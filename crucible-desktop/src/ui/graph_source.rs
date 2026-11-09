@@ -36,6 +36,7 @@ pub(crate) fn graph_frame<'a>(tasks: &'a [TaskView], id: &str) -> Option<(At<'a>
 pub(crate) enum Edit {
     Added,
     Changed,
+    Broken,
 }
 
 const TITLE_PAD: char = '\u{2800}';
@@ -704,6 +705,7 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
         let ink = match shown.marks.get(&task.name) {
             Some(Edit::Added) => ink.added,
             Some(Edit::Changed) => ink.changed,
+            Some(Edit::Broken) => ink.fail.stroke,
             None => continue,
         };
         if open_frame(i) {
@@ -1182,6 +1184,37 @@ mod tests {
             source.contains(&format!("style t{b} stroke:#000000ff")),
             "{source}"
         );
+    }
+
+    #[test]
+    fn a_task_the_pack_could_not_build_is_outlined_as_failing() {
+        let compiled: Vec<TaskView> = fold(TIMED)
+            .into_iter()
+            .map(|mut task| {
+                task.result = None;
+                task
+            })
+            .collect();
+        let marks = std::collections::HashMap::from([("b".to_owned(), Edit::Broken)]);
+        let folded = HashSet::new();
+        let source = mermaid_source(
+            &compiled,
+            &Shown {
+                open: None,
+                folded: &folded,
+                marks: &marks,
+                targets: &Targets::new(&[], None),
+                call_folds: &folded,
+                picked: None,
+            },
+            &ink(),
+        );
+        let b = compiled.iter().position(|t| t.name == "b").unwrap();
+        assert!(
+            source.contains(&format!("style t{b} stroke:#ffffffff")),
+            "{source}"
+        );
+        assert_eq!(source.matches("  style t").count(), 1, "{source}");
     }
 
     #[test]
