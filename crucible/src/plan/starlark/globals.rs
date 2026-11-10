@@ -656,8 +656,7 @@ fn call<'v>(
                         servers: Vec::new(),
                         history_record: None,
                     };
-                    workflow.validate()?;
-                    Ok(dsl::Value::Workflow(workflow))
+                    dsl::validated(workflow, state)
                 }),
             ("default_autoresearch", dsl::Value::List(tasks)) => {
                 dsl::task_list("default_autoresearch", tasks)
@@ -920,5 +919,6 @@ fn alloc_at<'v>(heap: Heap<'v>, value: dsl::Value, depth: usize) -> Value<'v> {
         dsl::Value::Item => heap.alloc(ItemValue),
         dsl::Value::Budget(budget) => heap.alloc(BudgetValue(budget)),
         dsl::Value::Target(built) => heap.alloc(TargetValue(built)),
+        dsl::Value::Poison => heap.alloc(PoisonValue),
     }
 }
