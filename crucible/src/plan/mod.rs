@@ -19,6 +19,7 @@ pub mod output;
 pub mod param;
 pub mod param_files;
 pub mod record;
+pub mod refusal;
 pub mod rerun;
 pub mod resume;
 pub mod route;
