@@ -564,7 +564,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dst);
         clone_local(ws, &dst).expect("clone");
         assert!(dst.join("tracked.txt").exists(), "workdir checked out");
-        let cloned = walk_one(&dst.join(".git/objects")).expect("a cloned object");
+        let cloned = dst
+            .join(".git/objects")
+            .join(source.strip_prefix(&object).expect("under objects"));
         use std::os::unix::fs::MetadataExt;
         assert_eq!(
             source.metadata().expect("stat").ino(),
