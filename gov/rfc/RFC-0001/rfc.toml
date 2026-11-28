@@ -63,7 +63,7 @@ added = [
     "[repo.overrides] and [agent.overrides]: static bounds on the refs and per-task agent settings a launch may change (C-MANIFEST)",
     "a choice may read its options from a dependency's field at run time, per element on a mapped route, bounded at 64 and recorded with the answer; a when on it lists only uncertain or declares otherwise (C-ROUTE-OPTIONS)",
     '[repo].filter = "blob:none": a partial clone that keeps every commit (C-MANIFEST)',
-    "pinned Starlark libraries ([deps]) and tool binaries ([tools]) locked by digest in crucible.lock; the name crucible is reserved (C-DEPS)",
+    "Starlark libraries pinned under [deps] in crucible.toml and vendored at deps/<name>/; compilation checks each against its pin and never fetches; the name crucible is reserved (C-DEPS)",
 ]
 changed = [
     "DSL grammar admits dictionaries, conditionals, comprehensions, iteration, user-defined functions, load() and the pure standard library",
@@ -101,7 +101,7 @@ changed = [
     "C-COMMANDS: the edition-2 base adds the run's identity, CRUCIBLE_RUN_NAME, CRUCIBLE_RUN_DISPLAY_NAME, and CRUCIBLE_UI_BASE_URL; the pod token and the controller URL reach a command only by declaration",
     "C-COMMANDS: [workflow].servers gives workflow command and evaluate tasks CRUCIBLE_TASK_SERVERS: each named server's URL and a file holding a token the engine keeps valid for that task",
     "C-CAPABILITY-DISCLOSURE: the servers [workflow].servers names are disclosed as reach the pack's commands hold as the run",
-    "load(), prompt_file() and schema_file() resolve @crucible// built-in modules and @name// locked libraries; a path in a library resolves in that library (C-WORKFLOW)",
+    "load(), prompt_file() and schema_file() resolve @crucible// built-in modules and @name// vendored libraries; a path in a library resolves in that library (C-WORKFLOW)",
 ]
 
 [[changelog]]

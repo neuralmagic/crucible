@@ -2,7 +2,7 @@
 
 [govctl]
 id = "ADR-0081"
-title = "A pack pins Starlark libraries and tool binaries by digest in crucible.lock"
+title = "A pack vendors Starlark libraries it pins in crucible.toml"
 status = "proposed"
 date = "2026-11-28"
 refs = [
@@ -12,48 +12,48 @@ refs = [
 
 [content]
 context = """
-A pack could reach nothing outside its own directory: [[RFC-0001:C-WORKFLOW]] confined load() to it, and a command task found only what the run image put on PATH. Packs that share gates, prompts or helper scripts copied them, and the copies drifted. Shipping a helper binary meant building it into the engine image or downloading it unpinned at run time.
+A pack could reach nothing outside its own directory: [[RFC-0001:C-WORKFLOW]] confined load() to it. Packs that share gates, prompts or helper modules copied them by hand, and the copies drifted.
 
-A pack's digest is what a run records and what a launch pins, so anything a pack depends on has to be covered by it. A run pod holds the pod token and no forge credentials, so it cannot clone a private library itself."""
+A pack's digest is what a run records and a launch pins, and a pack's files are all a run pod receives. A run pod holds no forge credentials, so it cannot fetch a private library itself, and the controller compiles a pack from its stored tree alone."""
 decision = """
-crucible.toml gains [deps.<name>] (a git URL and a revision) and [tools.<name>] (a URL per platform). `crucible deps lock` writes crucible.lock with each library's commit and tree digest and each tool download's sha256. The lock is a pack file, so the pack digest covers every pin. `crucible deps fetch` fills a cache keyed by digest and refuses anything that differs; compiling reads only that cache and never fetches.
+[deps.<name>] in crucible.toml names a git URL, the rev to follow, and the pin: commit and tree digest. `crucible deps vendor` fetches each entry at its pinned commit (or resolves rev when unpinned, or with --update), refuses a tree that differs from the pin, writes it to deps/<name>/, and writes the pin back into crucible.toml. The vendored files are ordinary pack files.
 
-- **Namespace.** load("@name//path") reads the locked library. A path written in a library resolves in that library, never in the pack. `crucible` is reserved because @crucible// names the engine's built-in modules.
-- **Pods.** A pack with libraries is compiled where the libraries are (the CLI, or the controller at dispatch) and the pod runs the compiled graph with `plan run --resolved-workflow`. Tools are fetched by sha256 from the controller with the pod token.
-- **Tools.** A locked tool is put on PATH, ahead of the inherited PATH, for command and evaluate tasks only."""
+- **Namespace.** load("@name//path") reads deps/<name>/. A path written in a library resolves in that library. A pack-relative path into deps/<name>/ is refused, so a library file is always evaluated as part of its library. `crucible` is reserved because @crucible// names the engine's built-in modules.
+- **Integrity.** Compilation hashes each vendored directory and refuses one that differs from its pin, so a hand edit to a vendored file cannot pass as the pinned library.
+- **No fetching outside vendor.** The compiler, the controller and run pods never fetch; they see a pack tree that already holds every library."""
 consequences = """
-- Shared Starlark and helper binaries are pinned and reviewed once, and a change to either changes the pack digest.
-- A pack with no [deps], [tools] or lock behaves as before.
-- The controller has to fetch and store every locked library and download before a pack can run from it, and serve tools to pods. A run with tools needs the controller reachable when its pod starts.
-- A pack now carries two locks, calls.lock and crucible.lock, read by different code.
-- Sandboxed agent tasks do not get the tools."""
+- Shared Starlark is pinned and reviewed once, and moving a pin is a pack diff a reviewer sees, files and all.
+- The controller, run pods and the engine image need no change: a vendored pack is a pack.
+- Vendored libraries count against the pack delivery budget, so a large library repository has to be trimmed or split.
+- Every compile hashes each vendored tree.
+- A pack with no [deps] behaves as before."""
 
 [[content.alternatives]]
-text = "Git-pinned libraries and sha256-pinned downloads in a pack-local lock, fetched apart from compiling"
+text = "Pin in crucible.toml and vendor each library into the pack"
 status = "accepted"
 pros = [
-    "The pack digest covers every pin, so a run records exactly what it loaded.",
-    "Compiling never touches the network, so a compile is reproducible from the cache.",
+    "The pack tree carries everything; nothing downstream changes.",
+    "One file holds the pins, and the pack digest covers them.",
 ]
-cons = ["The controller must fetch, store and serve what locks name."]
+cons = ["Vendored files enlarge the pack and its diffs."]
 
 [[content.alternatives]]
-text = "Vendor shared files into each pack"
+text = "Pin in a separate crucible.lock and fetch into a cache that compiles read, with the controller storing libraries for pods"
+status = "rejected"
+pros = ["Packs stay small, and a library is stored once per digest."]
+cons = ["A second lock file beside calls.lock, a fetch cache, a controller library store with forge credentials, and a precompiled-graph path for pods."]
+rejection_reason = "Every piece it adds exists only to move files the pack can carry itself."
+
+[[content.alternatives]]
+text = "Copy shared files into each pack by hand"
 status = "rejected"
 pros = ["No new mechanism."]
-cons = ["The copies drift; this is the problem being solved."]
-rejection_reason = "Copies are what drifted."
+cons = ["Nothing says where a copy came from or whether it changed."]
+rejection_reason = "Unpinned copies are what drifted."
 
 [[content.alternatives]]
-text = "A package registry for Starlark libraries and tools"
+text = "A package registry for Starlark libraries"
 status = "rejected"
 pros = ["Discovery and versioning by name."]
 cons = ["A service to run and secure; git already names and pins what is shared."]
 rejection_reason = "Git pins are enough and need no new service."
-
-[[content.alternatives]]
-text = "Build tools into the engine or a per-pack image"
-status = "rejected"
-pros = ["Nothing fetched at run time."]
-cons = ["An image build for every helper change, and the pack digest does not cover it."]
-rejection_reason = "The pack digest would not cover the tool."
