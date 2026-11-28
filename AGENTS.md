@@ -19,6 +19,8 @@ whether the code works.
 - Match the comment density of the surrounding pre-existing code. It is sparse.
 - Do not delete or reword pre-existing comments unless the code they describe
   changed.
+- CI's `comments` job (`scripts/no-new-comments.py`) fails only wseaton's PRs;
+  elsewhere it is advisory. Follow these rules either way.
 
 ## Errors
 
