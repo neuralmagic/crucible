@@ -150,6 +150,16 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
         return crate::scope::rank_grounded::run(args, engine.handle());
     }
 
+    if let Some(Cmd::Deps {
+        action: crate::cli::DepsAction::Vendor { pack, update },
+    }) = &cli.command
+    {
+        for dep in crucible::plan::deps::vendor(pack, *update)? {
+            println!("{} {} {}", dep.name, dep.commit, dep.tree);
+        }
+        return Ok(());
+    }
+
     if let Some(Cmd::Plan { action }) = &cli.command {
         return match action {
             crate::cli::PlanAction::CompileWorkflow {

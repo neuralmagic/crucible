@@ -1,6 +1,7 @@
 //! What the workflow compiler refuses, with the source span it refused at.
 
 use crate::errors::FileError;
+use crate::plan::deps::DepName;
 use crate::plan::diag;
 use crate::plan::ir::{MAX_FANOUT_CEILING, MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING};
 use crate::plan::workflow::WorkflowError;
@@ -330,6 +331,20 @@ pub enum CompileError {
     BuiltinModule { raw: String, detail: String },
     #[error("load({raw:?}) resolved to no module")]
     LoadUnresolved { raw: String },
+    #[error("{call}({raw:?}) names dependency \"{name}\", which crucible.toml does not declare")]
+    DepUnknown {
+        call: &'static str,
+        raw: String,
+        name: DepName,
+    },
+    #[error("{call}({raw:?}) reaches into vendored dependency \"{name}\"; write @{name}//path")]
+    DepByPath {
+        call: &'static str,
+        raw: String,
+        name: DepName,
+    },
+    #[error(transparent)]
+    Deps(#[from] crate::plan::deps::Error),
     #[error("unknown workflow variable {name:?}{}", diag::hint(.suggestion.as_deref()))]
     UnknownVariable {
         name: String,

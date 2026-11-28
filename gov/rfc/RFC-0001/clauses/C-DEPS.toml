@@ -1,0 +1,18 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-DEPS"
+title = "Pinned libraries and tools"
+kind = "normative"
+status = "active"
+since = "0.2.0"
+
+[content]
+text = """
+A pack MAY pin Starlark libraries under [deps.<name>] and tool binaries under [tools.<name>] in crucible.toml. A library names a git repository and a revision; a tool names, per platform, a URL of a binary or of a .tar.gz holding one. A name must be a lowercase identifier, and the name crucible must be refused for either table, because @crucible// names the engine's built-in modules.
+
+crucible.lock, beside crucible.toml, must record for each library the commit its revision resolved to and the digest of that commit's tree, and for each tool and platform the sha256 of the download. The lock is a pack file, so the pack's digest covers every pin. A reference to a library the lock does not list must be a compile error naming it, and a fetch must refuse a tool the lock does not pin for the platform asked for.
+
+Fetching is separate from compiling. A fetch must refuse a library whose tree digest, or a download whose sha256, differs from the lock, and must store nothing it refused. A library containing a symlink must be refused. Compilation must read a library only from a fetched tree whose digest the lock records, must not fetch, and must fail naming the library when its tree is absent.
+
+A command or evaluate task must find each locked tool for the platform it runs on on PATH under its name, ahead of the inherited PATH. A run given a graph compiled elsewhere must not need the libraries that graph was compiled from. A pack with no [deps], [tools], or lock must compile and run as it would without this clause."""

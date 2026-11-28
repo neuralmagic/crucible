@@ -1,0 +1,59 @@
+#:schema ../schema/adr.schema.json
+
+[govctl]
+id = "ADR-0081"
+title = "A pack pins Starlark libraries and tool binaries by digest in crucible.lock"
+status = "proposed"
+date = "2026-11-28"
+refs = [
+    "RFC-0001:C-DEPS",
+    "RFC-0001:C-WORKFLOW",
+]
+
+[content]
+context = """
+A pack could reach nothing outside its own directory: [[RFC-0001:C-WORKFLOW]] confined load() to it, and a command task found only what the run image put on PATH. Packs that share gates, prompts or helper scripts copied them, and the copies drifted. Shipping a helper binary meant building it into the engine image or downloading it unpinned at run time.
+
+A pack's digest is what a run records and what a launch pins, so anything a pack depends on has to be covered by it. A run pod holds the pod token and no forge credentials, so it cannot clone a private library itself."""
+decision = """
+crucible.toml gains [deps.<name>] (a git URL and a revision) and [tools.<name>] (a URL per platform). `crucible deps lock` writes crucible.lock with each library's commit and tree digest and each tool download's sha256. The lock is a pack file, so the pack digest covers every pin. `crucible deps fetch` fills a cache keyed by digest and refuses anything that differs; compiling reads only that cache and never fetches.
+
+- **Namespace.** load("@name//path") reads the locked library. A path written in a library resolves in that library, never in the pack. `crucible` is reserved because @crucible// names the engine's built-in modules.
+- **Pods.** A pack with libraries is compiled where the libraries are (the CLI, or the controller at dispatch) and the pod runs the compiled graph with `plan run --resolved-workflow`. Tools are fetched by sha256 from the controller with the pod token.
+- **Tools.** A locked tool is put on PATH, ahead of the inherited PATH, for command and evaluate tasks only."""
+consequences = """
+- Shared Starlark and helper binaries are pinned and reviewed once, and a change to either changes the pack digest.
+- A pack with no [deps], [tools] or lock behaves as before.
+- The controller has to fetch and store every locked library and download before a pack can run from it, and serve tools to pods. A run with tools needs the controller reachable when its pod starts.
+- A pack now carries two locks, calls.lock and crucible.lock, read by different code.
+- Sandboxed agent tasks do not get the tools."""
+
+[[content.alternatives]]
+text = "Git-pinned libraries and sha256-pinned downloads in a pack-local lock, fetched apart from compiling"
+status = "accepted"
+pros = [
+    "The pack digest covers every pin, so a run records exactly what it loaded.",
+    "Compiling never touches the network, so a compile is reproducible from the cache.",
+]
+cons = ["The controller must fetch, store and serve what locks name."]
+
+[[content.alternatives]]
+text = "Vendor shared files into each pack"
+status = "rejected"
+pros = ["No new mechanism."]
+cons = ["The copies drift; this is the problem being solved."]
+rejection_reason = "Copies are what drifted."
+
+[[content.alternatives]]
+text = "A package registry for Starlark libraries and tools"
+status = "rejected"
+pros = ["Discovery and versioning by name."]
+cons = ["A service to run and secure; git already names and pins what is shared."]
+rejection_reason = "Git pins are enough and need no new service."
+
+[[content.alternatives]]
+text = "Build tools into the engine or a per-pack image"
+status = "rejected"
+pros = ["Nothing fetched at run time."]
+cons = ["An image build for every helper change, and the pack digest does not cover it."]
+rejection_reason = "The pack digest would not cover the tool."
