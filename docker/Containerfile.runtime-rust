@@ -14,6 +14,7 @@ ENV RUSTUP_HOME=/usr/local/rustup \
 COPY rust-toolchain.toml /tmp/rust-toolchain.toml
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal \
         --default-toolchain "$(sed -n 's/^channel *= *"\(.*\)"/\1/p' /tmp/rust-toolchain.toml)" \
+    && (cd /tmp && rustup toolchain install) \
     && rm /tmp/rust-toolchain.toml
 
 COPY . /tmp/ws

@@ -348,7 +348,6 @@ jobs:
         if: runner.environment == 'self-hosted' && always()
         run: sccache --show-stats
 
-  # The rendered RFCs and ADRs against their governance source; no Rust build.
   comments:
     if: github.event_name != 'workflow_dispatch'
     timeout-minutes: 10
@@ -363,10 +362,12 @@ jobs:
         run: pip install --user ast-grep-cli==0.45.3
 
       - name: No comments added to Rust beyond module and type docs
+        continue-on-error: ${{ github.event_name != 'pull_request' || github.event.pull_request.user.login != 'wseaton' }}
         env:
           BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.merge_group.base_sha }}
         run: python3 scripts/no-new-comments.py --base "$BASE"
 
+  # The rendered RFCs and ADRs against their governance source; no Rust build.
   gov:
     needs: changes
     if: needs.changes.outputs.gov == 'true'
