@@ -108,6 +108,13 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: PlanAction,
     },
+    #[command(
+        about = "Starlark libraries a pack pins under `[deps]` and vendors under `deps/<name>/`."
+    )]
+    Deps {
+        #[command(subcommand)]
+        action: DepsAction,
+    },
     /// Print the loop's control states: the transition table the driver runs on, as the
     /// reference page (`docs/loop-states.md` is generated from it), as Graphviz dot (the
     /// page's diagram), or as mermaid.
@@ -207,6 +214,24 @@ pub(crate) struct FlowArgs {
     /// `.html` (self-contained explainer page).
     #[arg(long)]
     pub out: PathBuf,
+}
+
+/// `crucible deps vendor`.
+#[derive(clap::Subcommand)]
+pub(crate) enum DepsAction {
+    #[command(
+        about = "Write each `[deps]` entry under `deps/<name>/` at its pinned commit, and pin the commit and tree of any entry that has none."
+    )]
+    Vendor {
+        #[arg(
+            long,
+            default_value = ".",
+            help = "The pack directory holding `crucible.toml`."
+        )]
+        pack: PathBuf,
+        #[arg(long, help = "Resolve each entry's `rev` again and move its pin.")]
+        update: bool,
+    },
 }
 
 /// `crucible plan <show|run>`: compile and inspect a plan, or execute one.

@@ -398,7 +398,7 @@ uses agents and commands.
 
 This is Starlark over a constructor-only global surface: assignments, strings, numbers, booleans,
 lists, `def`, `if`/`else`, `for`, comprehensions, and calls to the functions below, at the top
-level or inside a `def`. `load()` resolves against the pack directory only. Task, session, and
+level or inside a `def`. `load()` resolves against the pack directory, or a library it vendors. Task, session, and
 workflow values are opaque and immutable, so they can be referenced directly in `depends_on`,
 `measurement`, and `result` without repeating names, and a library cannot mutate one after
 handing it back.
@@ -436,6 +436,13 @@ one is an unknown-name error where it was written, and a did-you-mean never offe
   same byte budget, their `session()` declarations precede every root reference, and a task they
   construct at module level must still appear in `workflow(tasks = ...)`. Re-export is off, so a symbol a library loads is
   not visible through it.
+- `@name//path` in `load()`, `prompt_file()`, or `schema_file()` names a file in a vendored
+  library. `[deps.<name>]` in the manifest gives its `git` URL and the `rev` to follow;
+  `crucible deps vendor` writes the library's tree to `deps/<name>/` and pins its `commit` and
+  `tree1:` digest in the same table (`--update` resolves `rev` again). Compiling checks each
+  vendored directory against its pin and never fetches. A plain path written in a library's
+  file resolves against that library, never the pack, and a pack path into `deps/<name>/` is
+  refused. The name `crucible` is reserved for `@crucible//`.
 - `workflow(type = ..., tasks = ..., result = ...)` is the explicit final expression. A list of
   tasks is accepted anywhere a list of task names is, in `tasks` and in `depends_on` alike, so a
   list never needs wrapping to be passed.

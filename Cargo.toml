@@ -17,6 +17,7 @@ members = [
     "crucible-git",
     "crucible-ci",
     "capability",
+    "crucible-task",
     "xtask",
 ]
 # Vendored upstream sources (see third_party/NOTICE). Excluded from the workspace so

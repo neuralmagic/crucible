@@ -7,6 +7,7 @@ pub mod admitted;
 pub mod attempt;
 pub mod call_run;
 pub mod decide;
+pub mod deps;
 pub mod diag;
 pub mod exec;
 pub mod files;

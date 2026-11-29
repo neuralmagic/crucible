@@ -364,6 +364,8 @@ pub struct Manifest {
     /// MCP servers by `[mcp.<key>]`, started on the loop pod.
     #[serde(default)]
     pub mcp: BTreeMap<String, McpCfg>,
+    #[serde(default)]
+    pub deps: crate::plan::deps::DepSpecs,
     /// The `[variant.<name>]` this manifest was read as; `None` for the base.
     #[serde(skip)]
     pub variant: Option<VariantName>,
