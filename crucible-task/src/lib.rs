@@ -41,13 +41,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-/// Names the JSON file holding the task's inputs.
 pub const INPUTS_FILE_ENV: &str = "CRUCIBLE_INPUTS_FILE";
-/// Names the task being run.
 pub const TASK_NAME_ENV: &str = "CRUCIBLE_TASK";
-/// The key of the inputs file that holds the workflow's bound parameters.
 pub const PARAMS_INPUT: &str = "params";
-/// The directory, under the task's working directory, holding its dependencies' declared files.
 pub const STAGED_INPUTS: &str = "inputs";
 
 #[derive(Debug, thiserror::Error)]
@@ -94,14 +90,12 @@ pub struct Task {
 }
 
 impl Task {
-    /// The task the engine started this process as.
     pub fn from_env() -> Result<Task> {
         let inputs = std::env::var_os(INPUTS_FILE_ENV).ok_or(Error::NotATask)?;
         let name = std::env::var(TASK_NAME_ENV).unwrap_or_default();
         Task::open(name, Path::new(&inputs), Path::new("."))
     }
 
-    /// A task named `name` reading `inputs_file`, working in `dir`.
     pub fn open(name: impl Into<String>, inputs_file: &Path, dir: &Path) -> Result<Task> {
         let text = std::fs::read_to_string(inputs_file).map_err(|source| Error::ReadInputs {
             path: inputs_file.to_path_buf(),
@@ -124,7 +118,6 @@ impl Task {
         &self.name
     }
 
-    /// The workflow's parameters as this run bound them.
     pub fn params<T: DeserializeOwned>(&self) -> Result<T> {
         let params = self.inputs.get(PARAMS_INPUT).ok_or(Error::NoParams)?;
         T::deserialize(params).map_err(|source| Error::InputShape {
@@ -133,7 +126,6 @@ impl Task {
         })
     }
 
-    /// The output of `task`, which this task lists in `depends_on`.
     pub fn input<T: DeserializeOwned>(&self, task: &str) -> Result<T> {
         let output = self
             .inputs
@@ -148,7 +140,6 @@ impl Task {
         })
     }
 
-    /// The names of the tasks whose outputs this task received.
     pub fn input_names(&self) -> impl Iterator<Item = &str> {
         self.inputs
             .keys()
@@ -156,7 +147,6 @@ impl Task {
             .filter(|name| *name != PARAMS_INPUT)
     }
 
-    /// The path of a file `task` declared in `emits_files`, as staged for this task.
     pub fn input_file(&self, task: &str, path: impl AsRef<Path>) -> Result<PathBuf> {
         let path = relative(path.as_ref())?;
         let staged = self
@@ -174,7 +164,6 @@ impl Task {
         }
     }
 
-    /// Write a file this task declares in `emits_files`, creating its directories.
     pub fn write_file(
         &self,
         path: impl AsRef<Path>,
@@ -226,7 +215,6 @@ pub struct Measured {
 }
 
 impl Measured {
-    /// A measurement graded by the task's declared threshold.
     pub fn score(score: f64) -> Self {
         Measured {
             score: Some(score),
@@ -241,7 +229,6 @@ impl Measured {
         }
     }
 
-    /// A failure, with the reason the run records.
     pub fn failed(note: impl Into<String>) -> Self {
         Measured {
             pass: Some(false),
@@ -255,21 +242,17 @@ impl Measured {
         self
     }
 
-    /// The digest of the candidate that was measured, for the rungs that follow.
     pub fn with_digest(mut self, digest: impl Into<String>) -> Self {
         self.digest = Some(digest.into());
         self
     }
 
-    /// Another field the task declares in `emits`.
     pub fn with(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
         self.fields.insert(name.into(), value.into());
         self
     }
 }
 
-/// Run `body` as the task and report its result to the engine: the value it returns as the last
-/// line of stdout, or its error as a failed result and a nonzero exit.
 pub fn run<O, E>(body: impl FnOnce(&Task) -> std::result::Result<O, E>) -> ExitCode
 where
     O: Serialize,
@@ -307,7 +290,6 @@ fn report<O: Serialize, E: Display>(
     }
 }
 
-/// `result` as the one line the engine reads. The engine takes a JSON object.
 fn result_line(result: &impl Serialize) -> Result<String> {
     let shape = |reason: String| Error::ResultShape { reason };
     match serde_json::to_value(result).map_err(|error| shape(error.to_string()))? {

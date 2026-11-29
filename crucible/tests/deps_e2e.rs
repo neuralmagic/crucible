@@ -93,7 +93,6 @@ impl World {
         String::from_utf8_lossy(&output.stderr).into_owned()
     }
 
-    /// Compile the pack's workflow and return each task's name and prompt.
     fn compile(&self) -> Vec<(String, String)> {
         prompts(&self.ok(&COMPILE))
     }
@@ -346,7 +345,6 @@ type = "playbook"
 file = "workflow.star"
 "#;
 
-/// A run holds the pack and nothing else: the library's repository is gone.
 #[test]
 fn a_run_loads_a_vendored_library_with_no_access_to_its_repository() {
     let world = World::new();
@@ -394,4 +392,86 @@ fn a_run_loads_a_vendored_library_with_no_access_to_its_repository() {
         std::fs::read_to_string(world.pack().join("ran.log")).unwrap(),
         "from-library\n"
     );
+}
+
+const LIBRARY_CALLS: &str = r#"
+load("@crucible//calls", "playbook")
+
+shared = playbook("shared")
+
+def gated(name, target):
+    return call(name = name, target = target, params = {"repo": "acme/app"})
+"#;
+
+fn write_calls_lock(pack: &Path, aliases: &[&str]) {
+    use crucible_contract::calls::{
+        CallAlias, CallsLock, LOCK_FILE, LOCK_VERSION, LockedCall, Pin, ProgressGraph,
+        TargetInterface,
+    };
+    let interface = TargetInterface {
+        params: serde_json::json!({
+            "type": "object",
+            "properties": {"repo": {"type": "string"}},
+            "required": ["repo"],
+        }),
+        result: vec![],
+        result_files: vec![],
+        graph: ProgressGraph::default(),
+    };
+    let lock = CallsLock {
+        version: LOCK_VERSION,
+        calls: aliases
+            .iter()
+            .map(|alias| {
+                (
+                    CallAlias::parse(alias).unwrap(),
+                    LockedCall::new(
+                        Pin::Revision {
+                            playbook: (*alias).into(),
+                            digest: "sha256:aa".into(),
+                        },
+                        interface.clone(),
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect(),
+    };
+    std::fs::write(pack.join(LOCK_FILE), lock.render().unwrap()).unwrap();
+}
+
+#[test]
+fn a_library_wraps_a_call_whose_target_the_pack_declares() {
+    let world = World::new();
+    std::fs::write(world.library().join("calls.star"), LIBRARY_CALLS).unwrap();
+    world.commit("calls");
+    world.ok(&VENDOR);
+    write_calls_lock(&world.pack(), &["triage", "shared"]);
+
+    world.workflow(
+        "load(\"@crucible//calls\", \"playbook\")\n\
+         load(\"@gates//calls.star\", \"gated\")\n\
+         triage = playbook(\"triage\")\n\
+         workflow(type = \"playbook\", tasks = [gated(\"t\", triage)])\n",
+    );
+    let compiled: serde_json::Value = serde_json::from_str(&world.ok(&COMPILE)).unwrap();
+    let tasks = compiled["task"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{compiled}");
+    assert_eq!(tasks[0]["name"], "t", "{compiled}");
+    let call = tasks[0].to_string();
+    assert!(call.contains("triage"), "{call}");
+    assert!(call.contains("acme/app"), "{call}");
+
+    world.workflow(
+        "load(\"@gates//calls.star\", \"gated\", \"shared\")\n\
+         workflow(type = \"playbook\", tasks = [gated(\"s\", shared)])\n",
+    );
+    let error = world.fails(&COMPILE);
+    assert!(
+        error.contains(
+            "call \"s\" cannot target \"playbook\": this target is not declared in workflow.star"
+        ),
+        "{error}"
+    );
+    assert!(error.contains("deps/gates/calls.star:7:"), "{error}");
 }

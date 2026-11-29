@@ -13,12 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::errors::FileError;
 
 pub const MANIFEST_FILE: &str = "crucible.toml";
-/// The pack directory a library is vendored under, as `deps/<name>/`.
 pub const VENDOR_DIR: &str = "deps";
 
 const MAX_NAME_BYTES: usize = 64;
 const ALLOWED_PROTOCOLS: &str = "file:https:ssh";
-/// The namespace of the built-in `@crucible//` modules.
 const RESERVED_NAME: &str = "crucible";
 
 #[derive(Debug, thiserror::Error)]
@@ -144,22 +142,19 @@ pub enum Root {
     Dep(DepName),
 }
 
-/// Split `@name//path` into its dependency and the path under it. `None` when `raw` does not
-/// start with `@`.
 pub fn split(raw: &str) -> Option<Result<(DepName, &str)>> {
     let rest = raw.strip_prefix('@')?;
     let (name, path) = rest.split_once("//").unwrap_or((rest, ""));
     Some(name.parse().map(|name| (name, path)))
 }
 
-/// One `[deps.<name>]` table. `commit` and `tree` are the pin; `crucible deps vendor` writes
-/// them.
+/// One `[deps.<name>]` table. `git` is a URL over https, ssh or file, and `rev` is the branch,
+/// tag or commit `crucible deps vendor --update` follows. `commit` and `tree` are the pin;
+/// `crucible deps vendor` writes them.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DepSpec {
-    /// A git URL over https, ssh or file.
     pub git: String,
-    /// The branch, tag or commit `crucible deps vendor --update` follows.
     pub rev: String,
     #[serde(default)]
     pub commit: Option<String>,
@@ -169,7 +164,6 @@ pub struct DepSpec {
 
 pub type DepSpecs = BTreeMap<DepName, DepSpec>;
 
-/// The `[deps]` table of the pack's manifest. A pack with no manifest has none.
 pub fn read_specs(pack_dir: &Path) -> Result<DepSpecs> {
     #[derive(Deserialize)]
     struct OnlyDeps {
@@ -191,13 +185,10 @@ pub fn read_specs(pack_dir: &Path) -> Result<DepSpecs> {
     Ok(manifest.deps)
 }
 
-/// Where `name` is vendored in the pack.
 pub fn vendor_dir(pack_dir: &Path, name: &DepName) -> PathBuf {
     pack_dir.join(VENDOR_DIR).join(name.as_str())
 }
 
-/// The canonical vendored directory of every dependency the manifest declares, each checked
-/// against the tree its pin names.
 pub fn locate(pack_dir: &Path) -> Result<BTreeMap<DepName, PathBuf>> {
     let mut located = BTreeMap::new();
     for (name, spec) in read_specs(pack_dir)? {
@@ -223,7 +214,6 @@ pub fn locate(pack_dir: &Path) -> Result<BTreeMap<DepName, PathBuf>> {
     Ok(located)
 }
 
-/// The digest of what is vendored at `dir`, or `None` when nothing is.
 fn vendored_tree(name: &DepName, dir: &Path) -> Result<Option<TreeDigest>> {
     if !dir.is_dir() {
         return Ok(None);
@@ -245,9 +235,6 @@ pub struct Vendored {
     pub tree: TreeDigest,
 }
 
-/// Write every `[deps]` entry under `deps/<name>/` and pin its commit and tree in the manifest.
-/// A pinned entry is fetched at its commit and refused when the tree differs from its pin, and
-/// left alone when what is vendored already matches. `update` resolves each `rev` again.
 pub fn vendor(pack_dir: &Path, update: bool) -> Result<Vec<Vendored>> {
     let mut vendored = Vec::new();
     for (name, spec) in read_specs(pack_dir)? {
@@ -290,7 +277,6 @@ pub fn vendor(pack_dir: &Path, update: bool) -> Result<Vec<Vendored>> {
     Ok(vendored)
 }
 
-/// Replace `dir` with exactly the files of `tree`.
 fn write_tree(dir: &Path, tree: &PackTree) -> Result<()> {
     let parent = dir.parent().unwrap_or(dir);
     std::fs::create_dir_all(parent).map_err(FileError::at("creating vendor directory", parent))?;
@@ -314,7 +300,6 @@ fn write_tree(dir: &Path, tree: &PackTree) -> Result<()> {
     Ok(())
 }
 
-/// Set `commit` and `tree` on each `[deps.<name>]`, keeping the rest of the manifest as written.
 fn write_pins(pack_dir: &Path, vendored: &[Vendored]) -> Result<()> {
     if vendored.is_empty() {
         return Ok(());
@@ -344,7 +329,6 @@ struct Fetched {
     tree: PackTree,
 }
 
-/// Fetch `rev` of `url` into a scratch directory and read its tree.
 fn fetch(name: &DepName, url: &str, rev: &str) -> Result<Fetched> {
     for (field, value) in [("git", url), ("rev", rev)] {
         if value.trim().is_empty() || value.starts_with('-') {
@@ -434,7 +418,6 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
     }
 
-    /// A library repo with a `v1` tag, and a later commit on the branch that changes it.
     fn library(root: &Path) -> (String, String) {
         let repo = root.join("library");
         std::fs::create_dir_all(repo.join("prompts")).unwrap();

@@ -108,7 +108,9 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: PlanAction,
     },
-    /// Starlark libraries a pack pins under `[deps]` and vendors under `deps/<name>/`.
+    #[command(
+        about = "Starlark libraries a pack pins under `[deps]` and vendors under `deps/<name>/`."
+    )]
     Deps {
         #[command(subcommand)]
         action: DepsAction,
@@ -217,14 +219,17 @@ pub(crate) struct FlowArgs {
 /// `crucible deps vendor`.
 #[derive(clap::Subcommand)]
 pub(crate) enum DepsAction {
-    /// Write each `[deps]` entry under `deps/<name>/` at its pinned commit, and pin the commit
-    /// and tree of any entry that has none.
+    #[command(
+        about = "Write each `[deps]` entry under `deps/<name>/` at its pinned commit, and pin the commit and tree of any entry that has none."
+    )]
     Vendor {
-        /// The pack directory holding `crucible.toml`.
-        #[arg(long, default_value = ".")]
+        #[arg(
+            long,
+            default_value = ".",
+            help = "The pack directory holding `crucible.toml`."
+        )]
         pack: PathBuf,
-        /// Resolve each entry's `rev` again and move its pin.
-        #[arg(long)]
+        #[arg(long, help = "Resolve each entry's `rev` again and move its pin.")]
         update: bool,
     },
 }

@@ -71,7 +71,6 @@ pub struct CompiledWorkflow {
 #[derive(Debug)]
 struct CompileContext {
     pack_dir: PathBuf,
-    /// The vendored directory of each `[deps]` entry, by the name `@name//path` uses.
     deps: BTreeMap<DepName, PathBuf>,
     /// Parameter values bound before evaluation, so `param()` is a lookup and the compiled graph
     /// carries no unresolved reference.
@@ -216,14 +215,11 @@ impl PathRejection {
 /// A path resolved to a file in the pack or in a dependency.
 struct Resolved {
     root: Root,
-    /// The path as recorded for the author: pack-relative, or `@name//path` in a dependency.
     shown: PathBuf,
     canonical: PathBuf,
 }
 
 impl CompileContext {
-    /// The tree the file holding `at` belongs to. A path written in a dependency's file resolves
-    /// in that dependency.
     fn root_of(&self, at: &FileSpan) -> Root {
         let file = Path::new(at.file.filename());
         self.deps
@@ -232,8 +228,6 @@ impl CompileContext {
             .map_or(Root::Pack, |(name, _)| Root::Dep(name.clone()))
     }
 
-    /// Resolve `raw` as written in a file under `from`: `@name//path` in that dependency, anything
-    /// else in `from` itself.
     fn resolve(&self, from: &Root, raw: &str, kind: PathKind) -> Result<Resolved> {
         let (root, path) = match deps::split(raw) {
             None => (from.clone(), raw),
@@ -281,7 +275,6 @@ impl CompileContext {
         })
     }
 
-    /// The dependency a pack-relative `path` reaches into by its vendored directory.
     fn vendored_under(&self, path: &str) -> Option<DepName> {
         let mut segments = Path::new(path)
             .components()
