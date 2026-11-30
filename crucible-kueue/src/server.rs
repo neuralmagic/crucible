@@ -717,14 +717,25 @@ pub struct KueueMcp {
 #[derive(Serialize)]
 struct PodSummary {
     name: String,
+    role: &'static str,
     phase: Option<String>,
     node: Option<String>,
     restarts: i32,
     waiting: Vec<String>,
     terminated: Vec<String>,
+    /// What each started container runs, as the kubelet resolved it: the image a controller
+    /// injected and the digest it pulled.
+    images: Vec<ContainerImage>,
 }
 
-fn pod_summary(p: &Pod) -> PodSummary {
+#[derive(Serialize)]
+struct ContainerImage {
+    container: String,
+    image: String,
+    image_id: String,
+}
+
+fn pod_summary(kind: WorkloadKind, p: &Pod) -> PodSummary {
     let statuses = p
         .status
         .as_ref()
@@ -732,6 +743,7 @@ fn pod_summary(p: &Pod) -> PodSummary {
         .unwrap_or_default();
     PodSummary {
         name: p.metadata.name.clone().unwrap_or_default(),
+        role: report::role(kind, p),
         phase: p.status.as_ref().and_then(|s| s.phase.clone()),
         node: p.spec.as_ref().and_then(|s| s.node_name.clone()),
         restarts: statuses.iter().map(|c| c.restart_count).sum(),
@@ -757,6 +769,14 @@ fn pod_summary(p: &Pod) -> PodSummary {
                     t.exit_code,
                     t.reason.clone().unwrap_or_default()
                 ))
+            })
+            .collect(),
+        images: statuses
+            .iter()
+            .map(|c| ContainerImage {
+                container: c.name.clone(),
+                image: c.image.clone(),
+                image_id: c.image_id.clone(),
             })
             .collect(),
     }
@@ -1636,7 +1656,12 @@ impl KueueMcp {
                 );
                 set(
                     "pod_list",
-                    json!(snap.pods.iter().map(pod_summary).collect::<Vec<_>>()),
+                    json!(
+                        snap.pods
+                            .iter()
+                            .map(|p| pod_summary(kind, p))
+                            .collect::<Vec<_>>()
+                    ),
                 );
             }
         }
@@ -2841,6 +2866,26 @@ impl ServerHandler for KueueMcp {
 mod tests {
     use crate::access::KueueRules;
     use crate::server::*;
+
+    #[test]
+    fn a_full_pod_list_names_each_pods_role_and_the_digests_it_runs() {
+        let pod: Pod = serde_json::from_value(json!({
+            "metadata": {"name": "llm-kserve-prefill-x", "labels": {"app.kubernetes.io/component": "llminferenceservice-workload-prefill"}},
+            "spec": {"nodeName": "gpu-1", "containers": []},
+            "status": {"phase": "Running", "containerStatuses": [{
+                "name": "main", "image": "registry.example/vllm:3.6", "imageID": "registry.example/vllm@sha256:ab",
+                "ready": true, "restartCount": 0
+            }]}
+        }))
+        .unwrap();
+        let line =
+            serde_json::to_value(pod_summary(WorkloadKind::LLMInferenceService, &pod)).unwrap();
+        assert_eq!(line["role"], "prefill");
+        assert_eq!(
+            line["images"],
+            json!([{"container": "main", "image": "registry.example/vllm:3.6", "image_id": "registry.example/vllm@sha256:ab"}])
+        );
+    }
     use crucible_mcp_auth::access::{AccessRules, Call};
     use crucible_mcp_auth::principal::{Callers, Principal};
 
