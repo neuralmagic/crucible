@@ -30,6 +30,8 @@ pub(in crate::live) enum Msg {
     /// Which draft save to read the pack of; `None` stops.
     Draft(Option<(String, i64)>),
     NodeLog(Option<crate::live::calls::NodeAsk>),
+    /// Which playbook's every launch to list; `None` lists only the newest launches.
+    History(Option<String>),
 }
 
 /// What the window asks for that runs as a task of its own.

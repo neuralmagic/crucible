@@ -260,6 +260,12 @@ impl Client {
         let _ = self.tx.send(Msg::Select(playbook.map(ToString::to_string)));
     }
 
+    pub fn history(&self, playbook: Option<&str>) {
+        let _ = self
+            .tx
+            .send(Msg::History(playbook.map(ToString::to_string)));
+    }
+
     pub fn compare(&self, base: Option<&str>) {
         let _ = self.tx.send(Msg::Compare(base.map(ToString::to_string)));
     }
@@ -372,6 +378,10 @@ async fn run_client(
             Ok(Some(Msg::NodeLog(ask))) => {
                 fetcher.node_ask = ask;
                 force = fetcher.refresh_detail(selected.as_deref(), false).await;
+            }
+            Ok(Some(Msg::History(playbook))) => {
+                fetcher.history = playbook;
+                next_list = Instant::now();
             }
             Ok(Some(Msg::Draft(shown))) => {
                 draft = shown;
