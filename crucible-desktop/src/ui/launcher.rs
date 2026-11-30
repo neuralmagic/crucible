@@ -18,6 +18,9 @@ use crate::{App, Stage};
 const SHEET: f32 = 520.0;
 const PAD: f32 = 20.0;
 const INNER: f32 = SHEET - 2.0 * PAD;
+/// How far a gated field sits in from the switch that enables it: its rule and the gap after.
+const RULE: f32 = 2.0;
+const INDENT: f32 = RULE + 10.0;
 /// The tallest the form gets before it scrolls, and how much it gives up while a refusal shows
 /// under it: the sheet does not scroll, so anything taller than the window is cut off.
 const BODY: f32 = 520.0;
@@ -378,10 +381,12 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
             .iter()
             .find(|(at, _)| *at == i)
             .map(|(_, why)| why.clone());
+        let gated = field.offer.enabled_by.is_some();
+        let width = if gated { INNER - INDENT } else { INNER };
         let typed = |id: String| {
             TextInput::new(buffer)
                 .placeholder(field.placeholder(&launcher.fields, answers))
-                .width(Some(INNER))
+                .width(Some(width))
                 .invalid(issue.is_some())
                 .on_edit(move |app: &mut App| edit(app, Slot::Answer(i)))
                 .build(p.k)
@@ -389,11 +394,11 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         };
         let offered = field.offered(&launcher.fields, answers);
         let control = match (&field.kind, offered) {
-            (Kind::File(_), _) => file_pick(app, i, &field.name, issue.is_some(), p),
+            (Kind::File(_), _) => file_pick(app, i, &field.name, issue.is_some(), width, p),
             (Kind::Multiline | Kind::Json(_), _) => TextArea::new(buffer)
                 .placeholder(field.placeholder(&launcher.fields, answers))
                 .rows(8)
-                .width(Some(INNER))
+                .width(Some(width))
                 .invalid(issue.is_some())
                 .on_edit(move |app: &mut App| edit(app, Slot::Answer(i)))
                 .build(p.k)
@@ -521,12 +526,12 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
             .child(label(&field.name, &about, field.required, p))
             .child(control)
             .children(issue.map(|why| text(why).font(p.k.ty.small).color(p.c.danger.fg)));
-        if field.offer.enabled_by.is_some() {
+        if gated {
             block = row()
                 .key(format!("gated-{}", field.name))
                 .w_full()
-                .gap(10.0)
-                .child(el().w(2.0).h_full().fill(p.c.border_muted))
+                .gap(INDENT - RULE)
+                .child(el().w(RULE).h_full().fill(p.c.border_muted))
                 .child(block.grow(1.0).min_w(0.0));
         }
         fields = fields.child(block);
@@ -561,7 +566,7 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
 
 const CHOOSE: f32 = 84.0;
 
-fn file_pick(app: &App, i: usize, name: &str, invalid: bool, p: &Paint) -> El {
+fn file_pick(app: &App, i: usize, name: &str, invalid: bool, width: f32, p: &Paint) -> El {
     let answer = app
         .remote
         .launcher
@@ -579,7 +584,7 @@ fn file_pick(app: &App, i: usize, name: &str, invalid: bool, p: &Paint) -> El {
         .center_y()
         .child(
             TextInput::new(answer)
-                .width(Some(INNER - CHOOSE - 8.0))
+                .width(Some(width - CHOOSE - 8.0))
                 .invalid(invalid)
                 .on_edit(move |app: &mut App| edit(app, Slot::Answer(i)))
                 .build(p.k)
