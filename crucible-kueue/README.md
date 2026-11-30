@@ -12,12 +12,22 @@ Tools: `whoami`, `queues_list`, `queue_describe`, `hardware_describe`, `workload
 
 Submittable kinds: batch/v1 Job, ray.io/v1 RayJob, leaderworkerset.x-k8s.io/v1 LeaderWorkerSet,
 apps/v1 Deployment, apps/v1 StatefulSet, jobset.x-k8s.io/v1alpha2 JobSet, kubeflow.org/v1
-PyTorchJob; `whoami` lists those the cluster installs. An object's pods are found through its own
+PyTorchJob, serving.kserve.io/v1alpha2 LLMInferenceService; `whoami` lists those the cluster installs. An object's pods are found through its own
 selector or its controller's pod labels, so a workload made by kubectl or a pipeline reads the
 same as one this server made. Kueue admits a Deployment pod by pod (it can run
 partially admitted and scale freely) and everything else all or nothing; a StatefulSet scales only
 to or from zero. Stop/resume deactivates the Kueue Workload for batch kinds and scales
-Deployments and StatefulSets to zero and back. A batch workload that sets no
+Deployments and StatefulSets to zero and back.
+
+An LLMInferenceService (KServe's llm-d serving, prefill/decode included) has no Kueue
+integration: the server puts the queue label on its decode (`spec.labels`) and prefill
+(`spec.prefill.labels`) pods, and Kueue's pod integration admits each pod. Its router is the
+cluster's preset (`scheduler`, `route` and `gateway` empty), its model is `hf://` or `pvc://`
+(the caller must be able to read the claim), it takes no worker (multi-node) or scaling block, and
+labels and annotations in the KServe, llm-d and OpenDataHub domains are refused. It serves through
+its Gateway route, so `expose` is refused; `workload_status` reports it `ready` once KServe's
+`Ready` condition holds and every decode and prefill replica is ready and admitted. It cannot be
+stopped, only deleted. A batch workload that sets no
 `activeDeadlineSeconds` gets 24 hours, and one that sets no `ttlSecondsAfterFinished` is deleted an
 hour after it finishes (a RayJob only when `shutdownAfterJobFinishes` is true, the only case
 KubeRay accepts a TTL; a JobSet's deadline goes on each replicated Job, a PyTorchJob's on its

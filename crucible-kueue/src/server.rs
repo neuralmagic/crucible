@@ -127,6 +127,10 @@ pub enum ToolError {
     },
     #[error("{kind} has no replicas to scale; workload_scale takes Deployment or StatefulSet")]
     NotScalable { kind: &'static str },
+    #[error(
+        "{kind} cannot be stopped: Kueue admits its pods one by one and it has no replicas to scale; delete it with workload_delete"
+    )]
+    NotStoppable { kind: &'static str },
     #[error("replicas must be between 0 and {max}, got {got}")]
     Replicas { got: i64, max: i64 },
     #[error("the API server rejected the {kind}: {message}")]
@@ -172,6 +176,7 @@ impl ToolError {
             | Self::TwoSinces
             | Self::NotStopped { .. }
             | Self::NotScalable { .. }
+            | Self::NotStoppable { .. }
             | Self::Replicas { .. }
             | Self::NoCaller => "refused",
             Self::Rejected { .. } => "rejected",
@@ -327,6 +332,19 @@ struct Snapshot {
 
 impl Snapshot {
     fn readiness(&self, kind: WorkloadKind) -> Option<Readiness> {
+        if kind == WorkloadKind::LLMInferenceService {
+            let ready_pods = self
+                .pods
+                .iter()
+                .filter(|p| matches!(report::role(kind, p), "decode" | "prefill"))
+                .filter(|p| report::pod_ready(p))
+                .count();
+            return Some(status::llm_service_readiness(
+                &self.object.data,
+                i64::try_from(ready_pods).unwrap_or(i64::MAX),
+                &self.rollup,
+            ));
+        }
         (!kind.is_batch()).then(|| status::readiness(&self.object.data, &self.rollup))
     }
 
@@ -501,7 +519,8 @@ pub struct PlanArgs {
     pub queue: String,
     /// The workload as a JSON object: batch/v1 Job, ray.io/v1 RayJob, leaderworkerset.x-k8s.io/v1
     /// LeaderWorkerSet, apps/v1 Deployment, apps/v1 StatefulSet, jobset.x-k8s.io/v1alpha2 JobSet,
-    /// or kubeflow.org/v1 PyTorchJob (whoami lists those installed). metadata.name is required;
+    /// kubeflow.org/v1 PyTorchJob, or serving.kserve.io/v1alpha2 LLMInferenceService (whoami lists
+    /// those installed). metadata.name is required;
     /// the namespace and queue label are filled in. Pod templates may not use host access,
     /// privilege, another service account, or scheduling fields that bypass Kueue; the server's
     /// allowlist profile (whoami) decides Secrets, volume claims and tolerations.
@@ -1332,6 +1351,11 @@ impl KueueMcp {
         r: &WorkloadRef,
         active: bool,
     ) -> Result<Value, ToolError> {
+        if !r.kind.is_scalable() && r.kind.admission() == manifest::Admission::PerPod {
+            return Err(ToolError::NotStoppable {
+                kind: r.kind.kind(),
+            });
+        }
         let obj = self.owned_object(caller, r.kind, &r.name).await?;
         if r.kind.is_scalable() {
             return self.scale_active(caller, r, &obj, active).await;
@@ -2532,7 +2556,7 @@ impl KueueMcp {
     }
 
     #[tool(
-        description = "Hold a submitted workload out of the queue until workload_resume. Jobs, RayJobs, and LeaderWorkerSets are deactivated in Kueue (evicted if admitted); Deployments and StatefulSets scale to zero and remember their replica count.",
+        description = "Hold a submitted workload out of the queue until workload_resume. Jobs, RayJobs, and LeaderWorkerSets are deactivated in Kueue (evicted if admitted); Deployments and StatefulSets scale to zero and remember their replica count. An LLMInferenceService cannot be stopped, only deleted.",
         annotations(
             title = "Stop a workload",
             read_only_hint = false,

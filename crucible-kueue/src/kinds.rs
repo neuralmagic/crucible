@@ -58,6 +58,15 @@ pub fn pod_selectors(kind: WorkloadKind, object: &Value) -> Vec<Selector> {
         WorkloadKind::LeaderWorkerSet => vec![equals("leaderworkerset.sigs.k8s.io/name", name)],
         WorkloadKind::JobSet => vec![equals("jobset.sigs.k8s.io/jobset-name", name)],
         WorkloadKind::PyTorchJob => vec![equals("training.kubeflow.org/job-name", name)],
+        WorkloadKind::LLMInferenceService => vec![
+            [
+                ("app.kubernetes.io/name", name),
+                ("app.kubernetes.io/part-of", "llminferenceservice"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        ],
         WorkloadKind::RayJob => {
             let mut out = vec![equals("batch.kubernetes.io/job-name", name)];
             if let Some(cluster) = object
@@ -134,6 +143,10 @@ mod tests {
         assert_eq!(
             shown(WorkloadKind::PyTorchJob, named("ddp")),
             ["training.kubeflow.org/job-name=ddp"]
+        );
+        assert_eq!(
+            shown(WorkloadKind::LLMInferenceService, named("llm")),
+            ["app.kubernetes.io/name=llm,app.kubernetes.io/part-of=llminferenceservice"]
         );
         assert_eq!(
             shown(WorkloadKind::RayJob, named("r")),

@@ -23,6 +23,7 @@ pub enum WorkloadKind {
     StatefulSet,
     JobSet,
     PyTorchJob,
+    LLMInferenceService,
 }
 
 /// The most ports one workload exposes.
@@ -42,7 +43,7 @@ pub enum Admission {
 }
 
 impl WorkloadKind {
-    pub const ALL: [WorkloadKind; 7] = [
+    pub const ALL: [WorkloadKind; 8] = [
         Self::Job,
         Self::RayJob,
         Self::LeaderWorkerSet,
@@ -50,11 +51,12 @@ impl WorkloadKind {
         Self::StatefulSet,
         Self::JobSet,
         Self::PyTorchJob,
+        Self::LLMInferenceService,
     ];
 
     pub fn admission(self) -> Admission {
         match self {
-            Self::Deployment => Admission::PerPod,
+            Self::Deployment | Self::LLMInferenceService => Admission::PerPod,
             _ => Admission::AllOrNothing,
         }
     }
@@ -69,7 +71,7 @@ impl WorkloadKind {
     }
 
     /// Kinds `expose` gives a Service. A RayJob, JobSet or PyTorchJob has Services its own
-    /// controller makes.
+    /// controller makes, and an LLMInferenceService a Gateway route.
     pub fn takes_service(self) -> bool {
         matches!(
             self,
@@ -83,6 +85,12 @@ impl WorkloadKind {
         matches!(self, Self::Deployment | Self::StatefulSet)
     }
 
+    /// Kueue has no integration for the kind, so its pods carry the queue label themselves and
+    /// Kueue's pod integration admits each one.
+    pub fn queues_pods(self) -> bool {
+        self == Self::LLMInferenceService
+    }
+
     pub fn api_version(self) -> &'static str {
         match self {
             Self::Job => "batch/v1",
@@ -91,6 +99,7 @@ impl WorkloadKind {
             Self::Deployment | Self::StatefulSet => "apps/v1",
             Self::JobSet => "jobset.x-k8s.io/v1alpha2",
             Self::PyTorchJob => "kubeflow.org/v1",
+            Self::LLMInferenceService => "serving.kserve.io/v1alpha2",
         }
     }
 
@@ -103,6 +112,7 @@ impl WorkloadKind {
             Self::StatefulSet => "StatefulSet",
             Self::JobSet => "JobSet",
             Self::PyTorchJob => "PyTorchJob",
+            Self::LLMInferenceService => "LLMInferenceService",
         }
     }
 
@@ -115,6 +125,7 @@ impl WorkloadKind {
             Self::StatefulSet => "statefulsets",
             Self::JobSet => "jobsets",
             Self::PyTorchJob => "pytorchjobs",
+            Self::LLMInferenceService => "llminferenceservices",
         }
     }
 
@@ -560,6 +571,11 @@ pub fn normalize(
     check_object_fields(kind, &root, cfg)?;
     let mut pod_sets = Vec::new();
     let mut server_changes = Vec::new();
+    let pod_labels: &[&str] = if kind.queues_pods() {
+        &[&l.workload, &l.run_id, QUEUE_LABEL]
+    } else {
+        &[&l.workload, &l.run_id]
+    };
     for slot in template_slots(kind, &root)? {
         let template = root
             .pointer_mut(&slot.pointer)
@@ -568,22 +584,20 @@ pub fn normalize(
                 kind: kind.kind(),
                 path: slot.pointer.clone(),
             })?;
-        let tmeta = object_entry(template, "metadata", &format!("{}/metadata", slot.pointer))?;
-        check_reserved(
-            tmeta,
-            &format!("{}/metadata", slot.pointer),
-            &[&l.workload, &l.run_id],
-            cfg,
-        )?;
-        let tlabels = object_entry(
-            tmeta,
-            "labels",
-            &format!("{}/metadata/labels", slot.pointer),
-        )?;
+        let meta_path = slot.meta_path();
+        let tmeta = match slot.meta {
+            Some(key) => object_entry(template, key, &meta_path)?,
+            None => &mut *template,
+        };
+        check_reserved(tmeta, &meta_path, pod_labels, cfg)?;
+        let tlabels = object_entry(tmeta, "labels", &format!("{meta_path}/labels"))?;
         set_label(tlabels, &l.workload, &name)?;
         set_label(tlabels, &l.run_id, caller.run_id.as_str())?;
-        let spec_path = format!("{}/spec", slot.pointer);
-        let spec = object_entry(template, "spec", &spec_path)?;
+        if kind.queues_pods() {
+            set_label(tlabels, QUEUE_LABEL, queue.as_str())?;
+        }
+        let spec_path = slot.spec_path();
+        let spec = object_entry(template, slot.spec, &spec_path)?;
         check_pod_spec(spec, &spec_path, cfg)?;
         spec.insert("automountServiceAccountToken".into(), Value::Bool(false));
         server_changes.extend(add_pull_secrets(spec, &spec_path, cfg)?);
@@ -645,7 +659,7 @@ fn own_pull_copies(name: &str, caller: &Caller, cfg: &Config) -> Vec<(PullCopy, 
 fn pull_secret_names(kind: WorkloadKind, object: &Value) -> Result<Vec<String>, ManifestError> {
     Ok(template_slots(kind, object)?
         .into_iter()
-        .filter_map(|slot| object.pointer(&format!("{}/spec/imagePullSecrets", slot.pointer)))
+        .filter_map(|slot| object.pointer(&format!("{}/imagePullSecrets", slot.spec_path())))
         .filter_map(Value::as_array)
         .flatten()
         .filter_map(|entry| entry.get("name").and_then(Value::as_str))
@@ -708,7 +722,7 @@ pub fn pod_sets_of(kind: WorkloadKind, object: &Value) -> Result<Vec<PodSet>, Ma
     template_slots(kind, object)?
         .into_iter()
         .map(|slot| {
-            let spec_path = format!("{}/spec", slot.pointer);
+            let spec_path = slot.spec_path();
             let spec = object
                 .pointer(&spec_path)
                 .and_then(Value::as_object)
@@ -764,10 +778,38 @@ fn write_canonical(v: &Value, out: &mut Vec<u8>) {
     }
 }
 
+/// Where one set of identical pods is described: `pointer` names the object holding the pod's
+/// labels under `meta` (the object itself when `None`) and its PodSpec under `spec`.
 struct TemplateSlot {
     name: String,
     pointer: String,
+    meta: Option<&'static str>,
+    spec: &'static str,
     count: u32,
+}
+
+impl TemplateSlot {
+    /// A PodTemplateSpec at `pointer`.
+    fn pod_template(name: impl Into<String>, pointer: impl Into<String>, count: u32) -> Self {
+        Self {
+            name: name.into(),
+            pointer: pointer.into(),
+            meta: Some("metadata"),
+            spec: "spec",
+            count,
+        }
+    }
+
+    fn meta_path(&self) -> String {
+        match self.meta {
+            Some(key) => format!("{}/{key}", self.pointer),
+            None => self.pointer.clone(),
+        }
+    }
+
+    fn spec_path(&self) -> String {
+        format!("{}/{}", self.pointer, self.spec)
+    }
 }
 
 fn template_slots(kind: WorkloadKind, root: &Value) -> Result<Vec<TemplateSlot>, ManifestError> {
@@ -796,20 +838,16 @@ fn template_slots(kind: WorkloadKind, root: &Value) -> Result<Vec<TemplateSlot>,
     match kind {
         WorkloadKind::Job => {
             require("/spec/template")?;
-            slots.push(TemplateSlot {
-                name: "main".into(),
-                pointer: "/spec/template".into(),
-                count: count_at("/spec/parallelism", 1)?,
-            });
+            slots.push(TemplateSlot::pod_template(
+                "main",
+                "/spec/template",
+                count_at("/spec/parallelism", 1)?,
+            ));
         }
         WorkloadKind::RayJob => {
             let head = "/spec/rayClusterSpec/headGroupSpec/template";
             require(head)?;
-            slots.push(TemplateSlot {
-                name: "head".into(),
-                pointer: head.into(),
-                count: 1,
-            });
+            slots.push(TemplateSlot::pod_template("head", head, 1));
             let groups = root
                 .pointer("/spec/rayClusterSpec/workerGroupSpecs")
                 .and_then(Value::as_array)
@@ -824,27 +862,27 @@ fn template_slots(kind: WorkloadKind, root: &Value) -> Result<Vec<TemplateSlot>,
                     .to_string();
                 let replicas = count_at(&format!("{base}/replicas"), 1)?;
                 let hosts = count_at(&format!("{base}/numOfHosts"), 1)?;
-                slots.push(TemplateSlot {
+                slots.push(TemplateSlot::pod_template(
                     name,
-                    pointer: format!("{base}/template"),
-                    count: replicas.saturating_mul(hosts),
-                });
+                    format!("{base}/template"),
+                    replicas.saturating_mul(hosts),
+                ));
             }
             if root.pointer("/spec/submitterPodTemplate").is_some() {
-                slots.push(TemplateSlot {
-                    name: "submitter".into(),
-                    pointer: "/spec/submitterPodTemplate".into(),
-                    count: 1,
-                });
+                slots.push(TemplateSlot::pod_template(
+                    "submitter",
+                    "/spec/submitterPodTemplate",
+                    1,
+                ));
             }
         }
         WorkloadKind::Deployment | WorkloadKind::StatefulSet => {
             require("/spec/template")?;
-            slots.push(TemplateSlot {
-                name: "main".into(),
-                pointer: "/spec/template".into(),
-                count: count_at("/spec/replicas", 1)?,
-            });
+            slots.push(TemplateSlot::pod_template(
+                "main",
+                "/spec/template",
+                count_at("/spec/replicas", 1)?,
+            ));
         }
         WorkloadKind::JobSet => {
             let jobs = root
@@ -862,11 +900,11 @@ fn template_slots(kind: WorkloadKind, root: &Value) -> Result<Vec<TemplateSlot>,
                     .to_string();
                 let replicas = count_at(&format!("{base}/replicas"), 1)?;
                 let parallelism = count_at(&format!("{base}/template/spec/parallelism"), 1)?;
-                slots.push(TemplateSlot {
+                slots.push(TemplateSlot::pod_template(
                     name,
                     pointer,
-                    count: replicas.saturating_mul(parallelism),
-                });
+                    replicas.saturating_mul(parallelism),
+                ));
             }
             if jobs == 0 {
                 require("/spec/replicatedJobs/0/template/spec/template")?;
@@ -884,10 +922,30 @@ fn template_slots(kind: WorkloadKind, root: &Value) -> Result<Vec<TemplateSlot>,
             for role in specs {
                 let base = format!("/spec/pytorchReplicaSpecs/{role}");
                 require(&format!("{base}/template"))?;
+                slots.push(TemplateSlot::pod_template(
+                    role.to_lowercase(),
+                    format!("{base}/template"),
+                    count_at(&format!("{base}/replicas"), 1)?,
+                ));
+            }
+        }
+        WorkloadKind::LLMInferenceService => {
+            require("/spec/template")?;
+            slots.push(TemplateSlot {
+                name: "decode".into(),
+                pointer: "/spec".into(),
+                meta: None,
+                spec: "template",
+                count: count_at("/spec/replicas", 1)?,
+            });
+            if root.pointer("/spec/prefill").is_some() {
+                require("/spec/prefill/template")?;
                 slots.push(TemplateSlot {
-                    name: role.to_lowercase(),
-                    pointer: format!("{base}/template"),
-                    count: count_at(&format!("{base}/replicas"), 1)?,
+                    name: "prefill".into(),
+                    pointer: "/spec/prefill".into(),
+                    meta: None,
+                    spec: "template",
+                    count: count_at("/spec/prefill/replicas", 1)?,
                 });
             }
         }
@@ -898,22 +956,18 @@ fn template_slots(kind: WorkloadKind, root: &Value) -> Result<Vec<TemplateSlot>,
             let size = count_at("/spec/leaderWorkerTemplate/size", 1)?;
             let leader = "/spec/leaderWorkerTemplate/leaderTemplate";
             if root.pointer(leader).is_some() {
-                slots.push(TemplateSlot {
-                    name: "leader".into(),
-                    pointer: leader.into(),
-                    count: replicas,
-                });
-                slots.push(TemplateSlot {
-                    name: "worker".into(),
-                    pointer: worker.into(),
-                    count: replicas.saturating_mul(size.saturating_sub(1)),
-                });
+                slots.push(TemplateSlot::pod_template("leader", leader, replicas));
+                slots.push(TemplateSlot::pod_template(
+                    "worker",
+                    worker,
+                    replicas.saturating_mul(size.saturating_sub(1)),
+                ));
             } else {
-                slots.push(TemplateSlot {
-                    name: "worker".into(),
-                    pointer: worker.into(),
-                    count: replicas.saturating_mul(size),
-                });
+                slots.push(TemplateSlot::pod_template(
+                    "worker",
+                    worker,
+                    replicas.saturating_mul(size),
+                ));
             }
         }
     }
@@ -1186,6 +1240,27 @@ const RUN_POLICY: &[&str] = &[
     "suspend",
 ];
 const REPLICA_SPEC: &[&str] = &["replicas", "restartPolicy", "template"];
+const LLMISVC_SPEC: &[&str] = &[
+    "model",
+    "replicas",
+    "parallelism",
+    "template",
+    "prefill",
+    "router",
+    "labels",
+    "annotations",
+    "storageInitializer",
+];
+const LLMISVC_PREFILL: &[&str] = &[
+    "replicas",
+    "parallelism",
+    "template",
+    "labels",
+    "annotations",
+];
+const LLMISVC_PARALLELISM: &[&str] = &["tensor", "pipeline", "data", "dataLocal", "expert"];
+const LLMISVC_MODEL_SCHEMES: &[&str] = &["hf://", "pvc://"];
+const LLMISVC_CONTROLLER_DOMAINS: &[&str] = &["kserve.io", "llm-d.ai", "opendatahub.io"];
 const PVC_TEMPLATE: &[&str] = &["metadata", "spec"];
 const PVC_SPEC: &[&str] = &["accessModes", "resources", "volumeMode"];
 const PVC_SPEC_CLASSED: &[&str] = &["accessModes", "resources", "storageClassName", "volumeMode"];
@@ -1224,7 +1299,89 @@ fn check_object_fields(
         WorkloadKind::RayJob => check_rayjob(spec),
         WorkloadKind::JobSet => check_jobset(spec),
         WorkloadKind::PyTorchJob => check_pytorchjob(spec),
+        WorkloadKind::LLMInferenceService => {
+            if let Some(meta) = top.get("metadata") {
+                check_controller_keys(object_at(meta, "/metadata")?, "/metadata")?;
+            }
+            check_llm_service(spec)
+        }
     }
+}
+
+/// Only the decode and prefill pod templates are the caller's: the router is the cluster's preset,
+/// and the model comes from a source whose access is checked.
+fn check_llm_service(spec: &Map<String, Value>) -> Result<(), ManifestError> {
+    only_fields(spec, LLMISVC_SPEC, "/spec")?;
+    check_controller_keys(spec, "/spec")?;
+    if let Some(model) = spec.get("model") {
+        let model = object_at(model, "/spec/model")?;
+        only_fields(model, &["uri", "name"], "/spec/model")?;
+        if let Some(uri) = model.get("uri")
+            && !uri
+                .as_str()
+                .is_some_and(|u| LLMISVC_MODEL_SCHEMES.iter().any(|s| u.starts_with(s)))
+        {
+            return Err(forbidden(
+                "/spec/model/uri".into(),
+                "a model source other than hf:// or pvc://",
+            ));
+        }
+    }
+    for (path, value) in [
+        ("/spec/parallelism", spec.get("parallelism")),
+        (
+            "/spec/prefill/parallelism",
+            spec.get("prefill").and_then(|p| p.get("parallelism")),
+        ),
+    ] {
+        if let Some(v) = value {
+            only_fields(object_at(v, path)?, LLMISVC_PARALLELISM, path)?;
+        }
+    }
+    if let Some(prefill) = spec.get("prefill") {
+        let prefill = object_at(prefill, "/spec/prefill")?;
+        only_fields(prefill, LLMISVC_PREFILL, "/spec/prefill")?;
+        check_controller_keys(prefill, "/spec/prefill")?;
+    }
+    if let Some(router) = spec.get("router") {
+        let router = object_at(router, "/spec/router")?;
+        only_fields(router, &["scheduler", "route", "gateway"], "/spec/router")?;
+        if let Some((part, _)) = router
+            .iter()
+            .find(|(_, v)| v.as_object().is_none_or(|m| !m.is_empty()))
+        {
+            return Err(forbidden(
+                format!("/spec/router/{part}"),
+                "configuring the router beyond the cluster's preset",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses labels and annotations in the domains KServe and llm-d read, which select pods,
+/// route traffic and switch the controller's behavior.
+fn check_controller_keys(meta: &Map<String, Value>, path: &str) -> Result<(), ManifestError> {
+    for field in ["labels", "annotations"] {
+        let Some(map) = meta.get(field).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let map = object_at(map, &format!("{path}/{field}"))?;
+        let controlled = |key: &str| {
+            key.split_once('/').is_some_and(|(domain, _)| {
+                LLMISVC_CONTROLLER_DOMAINS
+                    .iter()
+                    .any(|d| domain == *d || domain.ends_with(&format!(".{d}")))
+            }) || key.starts_with("app.kubernetes.io/")
+        };
+        if let Some(key) = map.keys().find(|k| controlled(k)) {
+            return Err(forbidden(
+                format!("{path}/{field}/{key}"),
+                "a label or annotation the inference service controller reads",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_jobset(spec: &Map<String, Value>) -> Result<(), ManifestError> {
@@ -1797,6 +1954,97 @@ mod tests {
             m["spec"]["template"]["spec"][k] = v.clone();
         }
         m
+    }
+
+    fn llm_service() -> Value {
+        let pod = json!({"containers": [{
+            "name": "main",
+            "resources": {"requests": {"nvidia.com/gpu": "1"}, "limits": {"nvidia.com/gpu": "1"}}
+        }]});
+        json!({
+            "apiVersion": "serving.kserve.io/v1alpha2",
+            "kind": "LLMInferenceService",
+            "metadata": {"name": "llm"},
+            "spec": {
+                "model": {"uri": "hf://Qwen/Qwen3-0.6B", "name": "Qwen/Qwen3-0.6B"},
+                "replicas": 2,
+                "template": pod,
+                "prefill": {"replicas": 3, "template": pod},
+                "router": {"scheduler": {}, "route": {}, "gateway": {}}
+            }
+        })
+    }
+
+    #[test]
+    fn an_inference_service_queues_its_decode_and_prefill_pods_itself() {
+        let n = normalize(llm_service(), &caller(), &queue(), &Config::default()).unwrap();
+        for labels in ["/spec/labels", "/spec/prefill/labels"] {
+            let labels = n.object.pointer(labels).unwrap();
+            assert_eq!(labels[QUEUE_LABEL], "gpu");
+            assert_eq!(labels["crucible.dev/workload"], "llm");
+            assert_eq!(labels["crucible.dev/run-id"], "run-7");
+        }
+        for spec in ["/spec/template", "/spec/prefill/template"] {
+            assert_eq!(
+                n.object
+                    .pointer(&format!("{spec}/automountServiceAccountToken")),
+                Some(&json!(false))
+            );
+        }
+        let sets: Vec<(&str, u32)> = n
+            .pod_sets
+            .iter()
+            .map(|s| (s.name.as_str(), s.count))
+            .collect();
+        assert_eq!(sets, [("decode", 2), ("prefill", 3)]);
+        let mut hostile = llm_service();
+        hostile["spec"]["prefill"]["template"]["hostNetwork"] = json!(true);
+        assert!(normalize(hostile, &caller(), &queue(), &Config::default()).is_err());
+    }
+
+    #[test]
+    fn an_inference_service_takes_only_the_preset_router_and_checked_model_sources() {
+        let refused = |path: &str, value: Value| {
+            let mut m = llm_service();
+            let (parent, key) = path.rsplit_once('/').unwrap();
+            m.pointer_mut(parent).unwrap()[key] = value;
+            match normalize(m, &caller(), &queue(), &Config::default()) {
+                Err(ManifestError::Forbidden { .. } | ManifestError::NotAllowed { .. }) => {}
+                other => panic!("{path}: {other:?}"),
+            }
+        };
+        refused(
+            "/spec/router/scheduler",
+            json!({"template": {"containers": []}}),
+        );
+        refused(
+            "/spec/router/route",
+            json!({"http": {"refs": [{"name": "other"}]}}),
+        );
+        refused(
+            "/spec/model",
+            json!({"uri": "s3://bucket/model", "name": "m"}),
+        );
+        refused("/spec/model", json!({"uri": "hf://m", "lora": {}}));
+        refused("/spec/prefill", json!({"worker": {}}));
+        refused("/spec/parallelism", json!({"dataRPCPort": 1}));
+        refused(
+            "/metadata",
+            json!({"name": "llm", "annotations": {"serving.kserve.io/stop": "true"}}),
+        );
+        refused(
+            "/spec/router",
+            json!({"scheduler": {}, "route": {}, "gateway": {}, "ingress": {}}),
+        );
+        let mut m = llm_service();
+        m["spec"]["labels"] = json!({"app.kubernetes.io/name": "other"});
+        assert!(normalize(m, &caller(), &queue(), &Config::default()).is_err());
+        let mut m = llm_service();
+        m["spec"]["prefill"]["labels"] = json!({"llm-d.ai/role": "decode"});
+        assert!(normalize(m, &caller(), &queue(), &Config::default()).is_err());
+        let mut m = llm_service();
+        m["spec"]["worker"] = json!({});
+        assert!(normalize(m, &caller(), &queue(), &Config::default()).is_err());
     }
 
     #[test]
@@ -2599,7 +2847,10 @@ mod tests {
                 kind.takes_service(),
                 !matches!(
                     kind,
-                    WorkloadKind::RayJob | WorkloadKind::JobSet | WorkloadKind::PyTorchJob
+                    WorkloadKind::RayJob
+                        | WorkloadKind::JobSet
+                        | WorkloadKind::PyTorchJob
+                        | WorkloadKind::LLMInferenceService
                 ),
                 "{kind:?}"
             );
