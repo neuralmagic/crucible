@@ -16,7 +16,7 @@ use crate::playbooks::providers::{KeyLookup, ModelProvider};
 use crate::secrets::grant::{self, GrantMint};
 use crate::secrets::manifest::DeclaredSecret;
 use crate::secrets::store::{self, BindingRow, SecretRow};
-use crate::secrets::{ScopeKind, SecretName};
+use crate::secrets::{ProjectionKind, ScopeKind, SecretName};
 use anyhow::Result;
 use std::fmt;
 
@@ -289,9 +289,87 @@ pub async fn resolve(
         if let Some(refusal) = check_disclosed(scope, binding, secret, exposure) {
             return Ok(Err(refusal));
         }
+        if binding.projection_kind == ProjectionKind::Call {
+            continue;
+        }
         mints.push(grant::mint_from(binding, secret));
     }
     Ok(Ok(mints))
+}
+
+/// Why a call may not use the credential its target names.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum CallCredentialRefusal {
+    #[error("{scope} has no call binding for secret {name}")]
+    Unbound { name: SecretName, scope: Scope },
+    #[error("secret {name} is bound to {scope} as a {kind} secret, and the target needs {wanted}")]
+    WrongKind {
+        name: SecretName,
+        scope: Scope,
+        kind: &'static str,
+        wanted: &'static str,
+    },
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+}
+
+pub async fn call_credential(
+    pool: &sqlx::PgPool,
+    engine: &Engine,
+    scope: &Scope,
+    name: &SecretName,
+    wanted: crate::secrets::SecretKind,
+    launcher: &Principals,
+    revision: Revision<'_>,
+) -> Result<Result<SecretRow, CallCredentialRefusal>> {
+    let bound = store::bindings_for_scope(pool, scope.kind, &scope.id).await?;
+    let Some((binding, secret)) = bound
+        .into_iter()
+        .find(|(b, _)| b.projection_kind == ProjectionKind::Call && &b.declared_name == name)
+    else {
+        return Ok(Err(CallCredentialRefusal::Unbound {
+            name: name.clone(),
+            scope: scope.clone(),
+        }));
+    };
+    if secret.kind != wanted || secret.consumer != crate::secrets::ConsumerClass::Hub {
+        return Ok(Err(CallCredentialRefusal::WrongKind {
+            name: name.clone(),
+            scope: scope.clone(),
+            kind: secret.kind.as_str(),
+            wanted: wanted.as_str(),
+        }));
+    }
+    let Some(subject) = Subject::of(launcher, launcher.group_paths().next().is_some()) else {
+        return Ok(Err(Refusal::Anonymous {
+            scope: scope.clone(),
+        }
+        .into()));
+    };
+    let resource = crate::authz::granted::attach(
+        pool,
+        launcher,
+        Resource::new(
+            ResourceType::Secret,
+            secret.id.clone(),
+            secret.owner.clone(),
+        ),
+    )
+    .await?;
+    let decision = engine.authorize(&subject, USE, &resource, jiff::Timestamp::now().as_second());
+    if !decision.allowed {
+        return Ok(Err(Refusal::NotUsable {
+            name: secret.name.clone(),
+            owner: secret.owner.to_string(),
+            rule: decision.reason(),
+            scope: scope.clone(),
+        }
+        .into()));
+    }
+    if let Some(refusal) = check_one(scope, &binding, &secret, revision) {
+        return Ok(Err(refusal.into()));
+    }
+    Ok(Ok(secret))
 }
 
 /// The secret a resolved provider spends, once the registry has been asked whether it would take
@@ -1548,5 +1626,248 @@ mod tests {
             .await
             .expect("share");
         assert_eq!(launch().await.expect("a launcher uses it").len(), 1);
+    }
+
+    async fn bind_call(
+        pool: &sqlx::PgPool,
+        owner: &str,
+        kind: SecretKind,
+        scope: &Scope,
+        declared: &str,
+        pack_rev: Option<&str>,
+    ) -> String {
+        let owner = Principal::parse(owner).expect("owner");
+        let id = uuid::Uuid::now_v7().to_string();
+        let declared = SecretName::parse(declared).expect("declared");
+        let name = SecretName::parse(&format!("{declared}-{}", scope.id)).expect("name");
+        let mut conn = pool.acquire().await.expect("conn");
+        store::insert(
+            &mut conn,
+            &NewSecret {
+                id: &id,
+                name: &name,
+                owner: &owner,
+                kind,
+                visibility: Visibility::BrokerOnly,
+                consumer: ConsumerClass::Hub,
+                mode: SecretMode::Managed,
+                vault_path: "user:x/call",
+                current_version: Some(1),
+                created_by: Some("alice"),
+            },
+        )
+        .await
+        .expect("register");
+        store::insert_binding(
+            &mut conn,
+            &NewBinding {
+                id: &uuid::Uuid::now_v7().to_string(),
+                secret_id: &id,
+                scope_kind: scope.kind,
+                scope_id: &scope.id,
+                projection_kind: ProjectionKind::Call,
+                projection: declared.as_str(),
+                declared_name: &declared,
+                pack_rev,
+                schema_digest: None,
+                created_by: Some("alice"),
+            },
+        )
+        .await
+        .expect("bind");
+        id
+    }
+
+    fn declared_call(name: &str, kind: SecretKind) -> Vec<DeclaredSecret> {
+        vec![DeclaredSecret {
+            name: SecretName::parse(name).expect("name"),
+            kind,
+            projection: Some((ProjectionKind::Call, name.to_owned())),
+        }]
+    }
+
+    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+    async fn a_call_binding_is_authorized_at_launch_and_never_delivered(pool: sqlx::PgPool) {
+        let scope = Scope::playbook("survey");
+        bind_call(
+            &pool,
+            "user:alice",
+            SecretKind::GitlabToken,
+            &scope,
+            "bot",
+            None,
+        )
+        .await;
+        let want = declared_call("bot", SecretKind::GitlabToken);
+        let mints = resolve(
+            &pool,
+            &engine(),
+            &scope,
+            &want,
+            &Principals::new(Some("alice"), &[]),
+            Revision::Published(None),
+            None,
+        )
+        .await
+        .expect("resolve")
+        .expect("the owner launches");
+        assert!(
+            mints.is_empty(),
+            "a call binding mints no delivery: {mints:?}"
+        );
+
+        let refusal = resolve(
+            &pool,
+            &engine(),
+            &scope,
+            &want,
+            &Principals::new(Some("bob"), &[]),
+            Revision::Published(None),
+            None,
+        )
+        .await
+        .expect("resolve")
+        .expect_err("a launcher who may not use the credential does not launch");
+        assert!(matches!(refusal, Refusal::NotUsable { .. }), "{refusal}");
+    }
+
+    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+    async fn a_call_credential_is_decided_at_every_read(pool: sqlx::PgPool) {
+        let scope = Scope::playbook("survey");
+        let id = bind_call(
+            &pool,
+            "user:alice",
+            SecretKind::GitlabToken,
+            &scope,
+            "bot",
+            None,
+        )
+        .await;
+        let alice = Principals::new(Some("alice"), &[]);
+        let read =
+            |name: &'static str, kind: SecretKind, who: Principals, revision: Revision<'static>| {
+                let pool = pool.clone();
+                let scope = scope.clone();
+                async move {
+                    call_credential(
+                        &pool,
+                        &engine(),
+                        &scope,
+                        &SecretName::parse(name).expect("name"),
+                        kind,
+                        &who,
+                        revision,
+                    )
+                    .await
+                    .expect("read")
+                }
+            };
+
+        let row = read(
+            "bot",
+            SecretKind::GitlabToken,
+            alice.clone(),
+            Revision::Published(None),
+        )
+        .await
+        .expect("the owner reads it");
+        assert_eq!(row.id, id);
+
+        let unbound = read(
+            "other",
+            SecretKind::GitlabToken,
+            alice.clone(),
+            Revision::Published(None),
+        )
+        .await
+        .expect_err("a name the scope does not bind");
+        assert!(
+            matches!(unbound, CallCredentialRefusal::Unbound { .. }),
+            "{unbound}"
+        );
+
+        let kind = read(
+            "bot",
+            SecretKind::TektonKubeconfig,
+            alice.clone(),
+            Revision::Published(None),
+        )
+        .await
+        .expect_err("a gitlab_token is no kubeconfig");
+        assert!(
+            matches!(
+                kind,
+                CallCredentialRefusal::WrongKind {
+                    wanted: "tekton_kubeconfig",
+                    ..
+                }
+            ),
+            "{kind}"
+        );
+
+        let bob = read(
+            "bot",
+            SecretKind::GitlabToken,
+            Principals::new(Some("bob"), &[]),
+            Revision::Published(None),
+        )
+        .await
+        .expect_err("bob may not use alice's secret");
+        assert!(
+            matches!(
+                bob,
+                CallCredentialRefusal::Refused(Refusal::NotUsable { .. })
+            ),
+            "{bob}"
+        );
+
+        let reviewed = Scope::playbook("reviewed");
+        bind_call(
+            &pool,
+            "user:alice",
+            SecretKind::GitlabToken,
+            &reviewed,
+            "bot",
+            Some("rev1"),
+        )
+        .await;
+        let draft = call_credential(
+            &pool,
+            &engine(),
+            &reviewed,
+            &SecretName::parse("bot").expect("name"),
+            SecretKind::GitlabToken,
+            &alice,
+            Revision::Draft,
+        )
+        .await
+        .expect("read")
+        .expect_err("a pinned binding does not follow a draft");
+        assert!(
+            matches!(
+                draft,
+                CallCredentialRefusal::Refused(Refusal::Unreviewed { .. })
+            ),
+            "{draft}"
+        );
+
+        let mut conn = pool.acquire().await.expect("conn");
+        sqlx::query("DELETE FROM secret_bindings WHERE secret_id = $1")
+            .bind(&id)
+            .execute(&mut *conn)
+            .await
+            .expect("unbind");
+        let gone = read(
+            "bot",
+            SecretKind::GitlabToken,
+            alice,
+            Revision::Published(None),
+        )
+        .await
+        .expect_err("an unbound credential stops at the next read");
+        assert!(
+            matches!(gone, CallCredentialRefusal::Unbound { .. }),
+            "{gone}"
+        );
     }
 }

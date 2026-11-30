@@ -63,16 +63,12 @@ fn forge_apps(state: &ApiState) -> Vec<ForgeAppDto> {
         client_id: state.github_client_id.clone(),
         keeps_tokens: keeps_tokens(state, Forge::Github),
     });
-    let gitlab = state
-        .gitlab_hosts
-        .iter()
-        .filter(|_| state.calls_gitlab.is_some())
-        .map(|host| ForgeAppDto {
-            forge: Forge::Gitlab,
-            host: host.as_str().to_owned(),
-            client_id: state.gitlab_client_ids.get(host).cloned(),
-            keeps_tokens: keeps_tokens(state, Forge::Gitlab),
-        });
+    let gitlab = state.gitlab_hosts.iter().map(|host| ForgeAppDto {
+        forge: Forge::Gitlab,
+        host: host.as_str().to_owned(),
+        client_id: state.gitlab_client_ids.get(host).cloned(),
+        keeps_tokens: keeps_tokens(state, Forge::Gitlab),
+    });
     github.into_iter().chain(gitlab).collect()
 }
 
@@ -450,6 +446,26 @@ mod tests {
                     keeps_tokens: false,
                 },
             ]
+        );
+
+        let gl = ForgeHost::parse("gitlab.example.com").unwrap();
+        let reach_only = crate::api::router(ApiState {
+            gitlab_hosts: std::sync::Arc::new(vec![gl.clone()]),
+            gitlab_client_ids: std::sync::Arc::new([(gl, "glid".to_owned())].into()),
+            ..ApiState::test(Db::new(pool.clone()))
+        });
+        let (status, body) = send(&reach_only, "GET", FORGE_APPS_PATH, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let apps: Vec<ForgeAppDto> = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            apps,
+            [ForgeAppDto {
+                forge: Forge::Gitlab,
+                host: "gitlab.example.com".into(),
+                client_id: Some("glid".into()),
+                keeps_tokens: false,
+            }],
+            "a host calls reach only with a target's own token is still a place people link"
         );
 
         let quiet = crate::api::router(ApiState::test(Db::new(pool)));

@@ -468,6 +468,8 @@ mod tests {
         let ctx = |dir: &std::path::Path| crate::calls::CallCtx {
             db: crate::client::Db::new(pool.clone()),
             scratch_dir: dir.to_path_buf(),
+            secrets: None,
+            on_behalf: None,
         };
         let backend = crate::calls::github::GithubWorkflowBackend::new(
             crate::calls::github::TokenSource::Person(Default::default()),

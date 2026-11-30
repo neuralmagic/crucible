@@ -40,6 +40,8 @@ pub enum SecretKind {
     RegistryAuthfile,
     Kubeconfig,
     InferenceApiKey,
+    GitlabToken,
+    TektonKubeconfig,
 }
 
 impl SecretKind {
@@ -50,6 +52,8 @@ impl SecretKind {
             Self::RegistryAuthfile => "registry_authfile",
             Self::Kubeconfig => "kubeconfig",
             Self::InferenceApiKey => "inference_api_key",
+            Self::GitlabToken => "gitlab_token",
+            Self::TektonKubeconfig => "tekton_kubeconfig",
         }
     }
 }
@@ -220,6 +224,8 @@ mod tests {
         assert_eq!(SecretKind::RegistryAuthfile.as_str(), "registry_authfile");
         assert_eq!(SecretKind::Kubeconfig.as_str(), "kubeconfig");
         assert_eq!(SecretKind::InferenceApiKey.as_str(), "inference_api_key");
+        assert_eq!(SecretKind::GitlabToken.as_str(), "gitlab_token");
+        assert_eq!(SecretKind::TektonKubeconfig.as_str(), "tekton_kubeconfig");
         assert_eq!(Visibility::BrokerOnly.as_str(), "broker_only");
         assert_eq!(Visibility::AgentVisible.as_str(), "agent_visible");
     }

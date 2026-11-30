@@ -25,6 +25,8 @@ const MODE: i32 = 0o400;
 /// Why a run's Secret could not be assembled.
 #[derive(Debug, thiserror::Error)]
 pub enum DeliverError {
+    #[error("the binding for {name} is read by the hub for call targets and never reaches a run")]
+    CallProjection { name: String },
     #[error("the binding for {name} projects to an empty path")]
     EmptyProjection { name: String },
     #[error("the binding for {name} projects to {path}, which is not an absolute path")]
@@ -186,6 +188,7 @@ pub fn assemble(
                     delivery.agent_visible.push(projection.to_string());
                 }
             }
+            ProjectionKind::Call => return Err(DeliverError::CallProjection { name }),
             ProjectionKind::File => {
                 if !projection.starts_with('/') {
                     return Err(DeliverError::RelativePath {
@@ -211,6 +214,7 @@ pub fn assemble(
         let github = match mint.item.projection_kind {
             ProjectionKind::Env => GITHUB_ENV.contains(&projection),
             ProjectionKind::File => minted,
+            ProjectionKind::Call => false,
         };
         if github {
             delivery.github.push(GithubBinding {
@@ -254,6 +258,7 @@ impl Delivery {
                     ));
                 }
                 ProjectionKind::File => self.files.retain(|(path, _)| path != &binding.projection),
+                ProjectionKind::Call => {}
             }
             self.git_token = Some(GitToken {
                 key: binding.key,
@@ -1009,5 +1014,19 @@ mod tests {
         let spec = p.spec.unwrap();
         assert!(spec.volumes.is_none());
         assert!(spec.containers[0].env.is_none());
+    }
+
+    #[test]
+    fn a_call_projection_is_never_delivered() {
+        let refused = assemble(
+            &[mint("bot", ProjectionKind::Call, "bot")],
+            &[row(Visibility::BrokerOnly)],
+            &["glpat-secret".to_string()],
+        )
+        .expect_err("a call projection is refused");
+        assert!(
+            matches!(&refused, DeliverError::CallProjection { name } if name == "bot"),
+            "{refused}"
+        );
     }
 }

@@ -512,6 +512,7 @@ A GitLab pipeline, created with typed `spec:inputs`.
 | `project` | `str` | The project path, `group/project`. |
 | `ref` | `str` | The branch or tag the pipeline runs on. |
 | `outputs` | `job_outputs(...)` | Where the pipeline's result is read from. Unset, the call reads none. |
+| `token` | `str` | A `[[secret]]` of kind `gitlab_token` the controller reaches the project with, in place of its own token. The playbook binds it with projection `call`; the run never receives it. |
 
 #### `tekton()`
 
@@ -524,6 +525,7 @@ Pipelines-as-Code runs on a Tekton cluster, for `watch()` only.
 | `repository` | `str` | The Pipelines-as-Code Repository name. |
 | `event` | `event.push \| event.pull_request` | Which runs to follow. Unset, both. |
 | `expected` | `list[pipeline_run(...)]` | The runs the watch waits for, and the results each declares. |
+| `kubeconfig` | `str` | A `[[secret]]` of kind `tekton_kubeconfig` the controller watches with, in place of its own. Its server must be the cluster's, and it must hold its token inline. The playbook binds it with projection `call`; the run never receives it. |
 
 #### `artifact_outputs()`
 

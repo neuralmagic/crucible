@@ -32,7 +32,7 @@ use crucible_contract::emits::{EmitWire, FieldType};
 use serde_json::{Map, Value, json};
 
 use crate::authz::model::Principal;
-use crate::calls::tekton::cluster::TektonCluster;
+use crate::calls::tekton::cluster::{Reach, TektonCluster};
 use crate::calls::{
     CallCtx, CallError, CallRecord, DispatchSpec, Dispatched, Outcome, Polled, Resolved,
     TargetBackend,
@@ -63,6 +63,7 @@ fn target(target: &CallTarget) -> Result<Target<'_>, CallError> {
             repository,
             event,
             expected,
+            ..
         } => Ok(Target {
             cluster,
             namespace: Namespace::parse(namespace)
@@ -99,6 +100,7 @@ impl TektonBackend {
     async fn reach(
         &self,
         name: &str,
+        bound: Option<&str>,
     ) -> Result<(Cluster, Option<Results>, BearerToken), CallError> {
         let cfg = self.clusters.get(name).ok_or_else(|| {
             CallError::Refused(format!(
@@ -106,15 +108,38 @@ impl TektonBackend {
                  (CONTROLLER_CALLS_TEKTON_CLUSTERS)"
             ))
         })?;
-        let text = tokio::fs::read_to_string(&cfg.kubeconfig)
-            .await
-            .map_err(|e| {
-                CallError::Refused(format!(
-                    "reading the kubeconfig of cluster {name:?} at {}: {e}",
-                    cfg.kubeconfig.display()
-                ))
-            })?;
-        let (api, token) = kube_endpoint(name, &text).await?;
+        let (configured, own) = match &cfg.reach {
+            Reach::Kubeconfig(path) => {
+                let text = tokio::fs::read_to_string(path).await.map_err(|e| {
+                    CallError::Refused(format!(
+                        "reading the kubeconfig of cluster {name:?} at {}: {e}",
+                        path.display()
+                    ))
+                })?;
+                let (api, token) = kube_endpoint(name, &text, TokenFrom::Either).await?;
+                (api.clone(), Some((api, token)))
+            }
+            Reach::Server(server) => (server.trim_end_matches('/').to_owned(), None),
+        };
+        let (api, token) = match (bound, own) {
+            (Some(text), _) => {
+                let (api, token) = kube_endpoint(name, text, TokenFrom::Inline).await?;
+                if api != configured {
+                    return Err(CallError::Refused(format!(
+                        "the kubeconfig the target names points at {api}, and cluster {name:?} \
+                         is {configured}"
+                    )));
+                }
+                (api, token)
+            }
+            (None, Some(own)) => own,
+            (None, None) => {
+                return Err(CallError::Refused(format!(
+                    "this controller holds no kubeconfig for cluster {name:?}; the target has to \
+                     name one (kubeconfig = \"<secret>\")"
+                )));
+            }
+        };
         let cluster = Cluster::new(self.http.clone(), &api).map_err(refused)?;
         let results = match &cfg.results {
             Some(url) => Some(Results::new(self.http.clone(), url).map_err(refused)?),
@@ -124,7 +149,19 @@ impl TektonBackend {
     }
 }
 
-async fn kube_endpoint(name: &str, text: &str) -> Result<(String, BearerToken), CallError> {
+/// Where a kubeconfig's bearer token may come from. A kubeconfig a target names is read from the
+/// registry, so a `token_file` in it would have the controller read its own filesystem.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TokenFrom {
+    Either,
+    Inline,
+}
+
+async fn kube_endpoint(
+    name: &str,
+    text: &str,
+    from: TokenFrom,
+) -> Result<(String, BearerToken), CallError> {
     use secrecy::ExposeSecret;
     let refused = |e: &dyn std::fmt::Display| CallError::Refused(format!("cluster {name:?}: {e}"));
     let kubeconfig = kube::config::Kubeconfig::from_yaml(text).map_err(|e| refused(&e))?;
@@ -136,6 +173,12 @@ async fn kube_endpoint(name: &str, text: &str) -> Result<(String, BearerToken), 
     .map_err(|e| refused(&e))?;
     let token = match (&config.auth_info.token, &config.auth_info.token_file) {
         (Some(token), _) => token.expose_secret().to_owned(),
+        (None, Some(_)) if from == TokenFrom::Inline => {
+            return Err(refused(
+                &"the kubeconfig the target names reads its token from a file; it must hold the \
+                  token inline",
+            ));
+        }
         (None, Some(file)) => tokio::fs::read_to_string(file)
             .await
             .map_err(|e| refused(&e))?
@@ -463,10 +506,11 @@ impl TargetBackend for TektonBackend {
 
     async fn authorize(
         &self,
-        _ctx: &CallCtx,
+        ctx: &CallCtx,
         who: &Principal,
         t: &CallTarget,
     ) -> Result<(), CallError> {
+        let bound = crate::calls::credential::bound(ctx, t, None).await?;
         let t = target(t)?;
         let granted = self
             .clusters
@@ -480,7 +524,7 @@ impl TargetBackend for TektonBackend {
                 t.cluster
             )));
         }
-        let (cluster, _, token) = self.reach(t.cluster).await?;
+        let (cluster, _, token) = self.reach(t.cluster, bound.as_deref()).await?;
         match cluster
             .may(&token, &t.namespace, "list")
             .await
@@ -531,10 +575,11 @@ impl TargetBackend for TektonBackend {
         })
     }
 
-    async fn poll(&self, _ctx: &CallCtx, call: &CallRecord) -> Result<Polled, CallError> {
+    async fn poll(&self, ctx: &CallCtx, call: &CallRecord) -> Result<Polled, CallError> {
         let t = target(&call.target)?;
         let (cluster_name, commit, mut detail) = watch_of(call)?;
-        let (cluster, results, token) = self.reach(&cluster_name).await?;
+        let bound = crate::calls::credential::bound(ctx, &call.target, Some(call)).await?;
+        let (cluster, results, token) = self.reach(&cluster_name, bound.as_deref()).await?;
         let now = jiff::Timestamp::now();
         let closes: jiff::Timestamp = detail
             .window_closes_at
@@ -724,7 +769,7 @@ impl TargetBackend for TektonBackend {
 
     async fn node_log(
         &self,
-        _ctx: &CallCtx,
+        ctx: &CallCtx,
         call: &CallRecord,
         node: &str,
     ) -> Result<String, CallError> {
@@ -737,7 +782,8 @@ impl TargetBackend for TektonBackend {
             .matched
             .get(name)
             .ok_or_else(|| CallError::Refused(format!("the watch matched no run {name:?}")))?;
-        let (cluster, _, token) = self.reach(&cluster_name).await?;
+        let bound = crate::calls::credential::bound(ctx, &call.target, Some(call)).await?;
+        let (cluster, _, token) = self.reach(&cluster_name, bound.as_deref()).await?;
         let Some(run) = cluster
             .pipeline_run(&token, &t.namespace, &m.pipeline_run)
             .await
@@ -995,5 +1041,155 @@ mod tests {
         }))
         .expect("a detail from before the cache parses");
         assert!(old.matched["server"].ended.is_none());
+    }
+
+    fn kubeconfig(server: &str, user: &str) -> String {
+        format!(
+            "apiVersion: v1\nkind: Config\ncurrent-context: c\n\
+             clusters:\n- name: k\n  cluster:\n    server: {server}\n\
+             contexts:\n- name: c\n  context:\n    cluster: k\n    user: u\n\
+             users:\n- name: u\n  user:\n{user}\n"
+        )
+    }
+
+    fn backend(reach: crate::calls::tekton::cluster::Reach) -> crate::calls::tekton::TektonBackend {
+        crate::calls::tekton::TektonBackend::new(BTreeMap::from([(
+            "konflux".to_owned(),
+            crate::calls::tekton::cluster::TektonCluster {
+                reach,
+                results: None,
+                grants: BTreeMap::new(),
+            },
+        )]))
+        .expect("backend")
+    }
+
+    #[tokio::test]
+    async fn a_named_kubeconfig_reaches_only_its_configured_server() {
+        use crate::calls::tekton::cluster::Reach;
+        let server = "https://api.konflux.example.com:6443";
+        let konflux = backend(Reach::Server(server.to_owned()));
+        let inline = kubeconfig(server, "    token: sha256~ro");
+        let (_, _, token) = konflux
+            .reach("konflux", Some(&inline))
+            .await
+            .expect("the configured server with an inline token");
+        assert_eq!(token, crucible_ci::token::BearerToken::new("sha256~ro"));
+
+        let elsewhere = kubeconfig("https://attacker.example.com", "    token: sha256~ro");
+        let refused = konflux
+            .reach("konflux", Some(&elsewhere))
+            .await
+            .expect_err("refused");
+        assert!(
+            refused
+                .to_string()
+                .contains("points at https://attacker.example.com"),
+            "{refused}"
+        );
+
+        for near in [
+            "https://api.konflux.example.com",
+            "https://api.konflux.example.com:6444",
+            "http://api.konflux.example.com:6443",
+        ] {
+            let refused = konflux
+                .reach("konflux", Some(&kubeconfig(near, "    token: sha256~ro")))
+                .await
+                .expect_err("scheme, host and port must all match");
+            assert!(
+                refused.to_string().contains("points at"),
+                "{near}: {refused}"
+            );
+        }
+
+        let file = kubeconfig(
+            server,
+            "    tokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token",
+        );
+        let refused = konflux
+            .reach("konflux", Some(&file))
+            .await
+            .expect_err("refused");
+        assert!(refused.to_string().contains("token inline"), "{refused}");
+
+        let none = konflux.reach("konflux", None).await.expect_err("refused");
+        assert!(
+            none.to_string().contains("kubeconfig = \"<secret>\""),
+            "{none}"
+        );
+
+        let unknown = konflux
+            .reach("other", Some(&inline))
+            .await
+            .expect_err("refused");
+        assert!(
+            unknown
+                .to_string()
+                .contains("CONTROLLER_CALLS_TEKTON_CLUSTERS"),
+            "{unknown}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_named_kubeconfig_matches_the_controllers_own_server() {
+        use crate::calls::tekton::cluster::Reach;
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("kubeconfig");
+        let server = "https://api.konflux.example.com:6443";
+        std::fs::write(&path, kubeconfig(server, "    token: sha256~controller")).expect("write");
+        let konflux = backend(Reach::Kubeconfig(path));
+        let (_, _, own) = konflux.reach("konflux", None).await.expect("its own");
+        assert_eq!(
+            own,
+            crucible_ci::token::BearerToken::new("sha256~controller")
+        );
+        let (_, _, named) = konflux
+            .reach(
+                "konflux",
+                Some(&kubeconfig(server, "    token: sha256~team")),
+            )
+            .await
+            .expect("the same server");
+        assert_eq!(named, crucible_ci::token::BearerToken::new("sha256~team"));
+        let refused = konflux
+            .reach(
+                "konflux",
+                Some(&kubeconfig(
+                    "https://other.example.com:6443",
+                    "    token: sha256~team",
+                )),
+            )
+            .await
+            .expect_err("refused");
+        assert!(
+            refused
+                .to_string()
+                .contains("is https://api.konflux.example.com:6443"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_cluster_entry_is_a_kubeconfig_path_or_an_https_server() {
+        use crate::calls::tekton::cluster::{Reach, clusters};
+        let c = clusters(
+            &[
+                "konflux=https://api.konflux.example.com:6443/".to_owned(),
+                "local=/etc/crucible/kubeconfig".to_owned(),
+            ],
+            &[],
+            &[],
+        )
+        .expect("parses");
+        assert_eq!(
+            c["konflux"].reach,
+            Reach::Server("https://api.konflux.example.com:6443".to_owned())
+        );
+        assert_eq!(
+            c["local"].reach,
+            Reach::Kubeconfig("/etc/crucible/kubeconfig".into())
+        );
+        assert!(clusters(&["k=http://api.example.com".to_owned()], &[], &[]).is_err());
     }
 }

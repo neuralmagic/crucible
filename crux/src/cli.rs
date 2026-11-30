@@ -418,6 +418,12 @@ pub struct SecretBindArgs {
     /// Projection: the absolute path the value is written to.
     #[arg(long, group = "projection")]
     file: Option<String>,
+    #[arg(
+        long,
+        group = "projection",
+        help = "Projection: none. The controller reads a gitlab_token or tekton_kubeconfig for the call targets that name the declared name, and the run never receives it."
+    )]
+    call: bool,
     /// The manifest's `[[secret]] name` this binding satisfies. Defaults to the secret's name.
     #[arg(long)]
     declared_name: Option<String>,
@@ -433,10 +439,11 @@ impl SecretBindArgs {
             (None, None, Some(id)) => ("domain", id),
             _ => bail!("secret-bind needs exactly one of --playbook, --repo, --domain"),
         };
-        let (projection_kind, projection) = match (self.env, self.file) {
-            (Some(name), None) => ("env", name),
-            (None, Some(path)) => ("file", path),
-            _ => bail!("secret-bind needs exactly one of --env, --file"),
+        let (projection_kind, projection) = match (self.env, self.file, self.call) {
+            (Some(name), None, false) => ("env", name),
+            (None, Some(path), false) => ("file", path),
+            (None, None, true) => ("call", self.declared_name.clone().unwrap_or_default()),
+            _ => bail!("secret-bind needs exactly one of --env, --file, --call"),
         };
         Ok(ops::secrets::SecretBind {
             secret_id: self.secret_id,
@@ -787,6 +794,43 @@ mod tests {
         assert!(
             read_secret_value("".as_bytes(), false).is_err(),
             "empty is refused"
+        );
+    }
+
+    #[test]
+    fn secret_bind_call_projects_nothing_under_the_declared_name() {
+        let cli = Cli::try_parse_from([
+            "crux",
+            "secret-bind",
+            "01a0",
+            "--playbook",
+            "deploys",
+            "--call",
+            "--declared-name",
+            "bot",
+        ])
+        .expect("parses");
+        let Command::SecretBind(args) = cli.command else {
+            panic!("expected secret-bind");
+        };
+        let op = args.into_op().expect("a call projection");
+        assert_eq!(
+            (op.projection_kind.as_str(), op.projection.as_str()),
+            ("call", "bot")
+        );
+        assert!(
+            Cli::try_parse_from([
+                "crux",
+                "secret-bind",
+                "01a0",
+                "--playbook",
+                "deploys",
+                "--call",
+                "--env",
+                "X"
+            ])
+            .is_err(),
+            "--call is a projection of its own"
         );
     }
 

@@ -1081,7 +1081,10 @@ pub(crate) async fn bind_secret(
         None => row.name.clone(),
     };
     let scope_id = body.scope_id.trim();
-    let projection = body.projection.trim();
+    let projection = match body.projection_kind {
+        crate::secrets::ProjectionKind::Call => declared.as_str(),
+        _ => body.projection.trim(),
+    };
     if scope_id.is_empty() || projection.is_empty() {
         return unprocessable("a binding needs a scope id and a projection");
     }

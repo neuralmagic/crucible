@@ -67,6 +67,7 @@ fn slots(ctor: &str) -> &'static [(&'static str, Slot)] {
             ("project", Slot::Plain),
             ("ref", Slot::Plain),
             ("outputs", Slot::Part("job_outputs")),
+            ("token", Slot::Plain),
         ],
         "tekton" => &[
             ("cluster", Slot::Plain),
@@ -74,6 +75,7 @@ fn slots(ctor: &str) -> &'static [(&'static str, Slot)] {
             ("repository", Slot::Plain),
             ("event", Slot::Part("event")),
             ("expected", Slot::Parts("pipeline_run")),
+            ("kubeconfig", Slot::Plain),
         ],
         "artifact_outputs" => &[
             ("artifact", Slot::Plain),

@@ -35,6 +35,18 @@ pub(crate) async fn write(
     if calls.is_empty() {
         return Ok(None);
     }
+    let on_behalf;
+    let ctx = match locking.draft {
+        Some(draft) => {
+            on_behalf = ctx.clone().on_behalf(crate::calls::credential::OnBehalf {
+                scope: crate::secrets::launch::Scope::playbook(draft),
+                launcher: locking.caller.actor_principals().clone(),
+                revision: crate::secrets::launch::OwnedRevision::Draft,
+            });
+            &on_behalf
+        }
+        None => ctx,
+    };
     let mut locked = BTreeMap::new();
     for (alias, target) in calls {
         if let CallTarget::Playbook { playbook } = target {

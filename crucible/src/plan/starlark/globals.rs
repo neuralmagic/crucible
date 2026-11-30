@@ -359,10 +359,39 @@ fn target<'v>(
     eval: &mut Evaluator<'v, '_, '_>,
 ) -> starlark::Result<Value<'v>> {
     let (state, at) = compile_site(eval)?;
-    let built = target_value(ctor, args, kwargs).map_err(|error| located(&at, error));
+    let built = target_value(ctor, args, kwargs)
+        .and_then(|value| {
+            credential_declared(state, ctor, &value)?;
+            Ok(value)
+        })
+        .map_err(|error| located(&at, error));
     match built {
         Ok(value) => Ok(alloc(eval.heap(), value)),
         Err(error) => Err(state.throw(error)),
+    }
+}
+
+fn credential_declared(
+    state: &dsl::CompileState,
+    ctor: &'static str,
+    value: &dsl::Value,
+) -> dsl::Result<()> {
+    let (argument, wanted) = match ctor {
+        "gitlab_pipeline" => ("token", crate::manifest::SecretKind::GitlabToken),
+        "tekton" => ("kubeconfig", crate::manifest::SecretKind::TektonKubeconfig),
+        _ => return Ok(()),
+    };
+    let dsl::Value::Target(built) = value else {
+        return Ok(());
+    };
+    match built.json.get(argument) {
+        None | Some(serde_json::Value::Null) => Ok(()),
+        Some(serde_json::Value::String(name)) => state
+            .context_mut()
+            .call_credential(ctor, argument, name, wanted),
+        Some(_) => Err(dsl::CompileError::CallTargetInvalid {
+            detail: format!("{ctor}(): {argument} takes the name of a [[secret]]"),
+        }),
     }
 }
 

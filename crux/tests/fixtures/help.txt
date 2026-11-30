@@ -3702,7 +3702,8 @@ Options:
           [env: CONTROLLER_CONFIG=]
 
       --kind <KIND>
-          [possible values: opaque, file, registry-authfile, kubeconfig, inference-api-key]
+          [possible values: opaque, file, registry-authfile, kubeconfig, inference-api-key,
+          gitlab-token, tekton-kubeconfig]
 
       --url <URL>
           Controller base URL: the API route. Defaults to a controller on this machine,
@@ -3744,7 +3745,7 @@ Options:
                                  absent; a path given here must exist. A flag or env var wins over
                                  the file [env: CONTROLLER_CONFIG=]
       --kind <KIND>              [possible values: opaque, file, registry-authfile, kubeconfig,
-                                 inference-api-key]
+                                 inference-api-key, gitlab-token, tekton-kubeconfig]
       --url <URL>                Controller base URL: the API route. Defaults to a controller on
                                  this machine, `http://127.0.0.1:8870` [env: CONTROLLER_URL=]
       --visibility <VISIBILITY>  Omit for `broker-only`: the run gets it, the agent in the sandbox
@@ -3856,6 +3857,10 @@ Options:
       --file <FILE>
           Projection: the absolute path the value is written to
 
+      --call
+          Projection: none. The controller reads a gitlab_token or tekton_kubeconfig for the call
+          targets that name the declared name, and the run never receives it.
+
       --declared-name <DECLARED_NAME>
           The manifest's `[[secret]] name` this binding satisfies. Defaults to the secret's name
 
@@ -3889,6 +3894,9 @@ Options:
       --domain <DOMAIN>                Scope: a domain id
       --env <ENV>                      Projection: the environment variable the value arrives in
       --file <FILE>                    Projection: the absolute path the value is written to
+      --call                           Projection: none. The controller reads a gitlab_token or
+                                       tekton_kubeconfig for the call targets that name the declared
+                                       name, and the run never receives it.
       --declared-name <DECLARED_NAME>  The manifest's `[[secret]] name` this binding satisfies.
                                        Defaults to the secret's name
       --json                           

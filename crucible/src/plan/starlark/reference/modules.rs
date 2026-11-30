@@ -84,6 +84,11 @@ pub fn modules() -> Vec<Module> {
                         "job_outputs(...)",
                         "Where the pipeline's result is read from. Unset, the call reads none.",
                     ),
+                    Kwarg::new(
+                        "token",
+                        "str",
+                        "A `[[secret]]` of kind `gitlab_token` the controller reaches the project with, in place of its own token. The playbook binds it with projection `call`; the run never receives it.",
+                    ),
                 ],
             },
             Function {
@@ -112,6 +117,11 @@ pub fn modules() -> Vec<Module> {
                         "expected",
                         "list[pipeline_run(...)]",
                         "The runs the watch waits for, and the results each declares.",
+                    ),
+                    Kwarg::new(
+                        "kubeconfig",
+                        "str",
+                        "A `[[secret]]` of kind `tekton_kubeconfig` the controller watches with, in place of its own. Its server must be the cluster's, and it must hold its token inline. The playbook binds it with projection `call`; the run never receives it.",
                     ),
                 ],
             },

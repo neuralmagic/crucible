@@ -152,6 +152,8 @@ pub(crate) fn narrow(error: CompileError, idents: &Idents) -> CompileError {
         | CompileError::OtherwiseWithAnswers
         | CompileError::UnreachableOtherwise { .. } => (None, "otherwise"),
         CompileError::RouteDecider { .. } => (Some("route"), "name"),
+        CompileError::CallCredentialUndeclared { ctor, argument, .. }
+        | CompileError::CallCredentialWrongKind { ctor, argument, .. } => (Some(*ctor), *argument),
         CompileError::OverNotAList { .. } | CompileError::OverItemsNotStrings { .. } => {
             (None, "over")
         }

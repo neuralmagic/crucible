@@ -7,11 +7,17 @@ use crucible_ci::tekton::Namespace;
 
 use crate::authz::model::Principal;
 
-/// One cluster a Tekton target may name: the kubeconfig whose current context reaches it, read at
-/// each operation and held in memory only, and its Tekton Results address.
+/// How the controller reaches a cluster on its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    Kubeconfig(PathBuf),
+    Server(String),
+}
+
+/// One cluster a Tekton target may name: how it is reached, and its Tekton Results address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TektonCluster {
-    pub kubeconfig: PathBuf,
+    pub reach: Reach,
     pub results: Option<String>,
     pub grants: BTreeMap<String, Vec<Principal>>,
 }
@@ -43,11 +49,18 @@ pub(crate) fn clusters(
     };
     let mut out = BTreeMap::new();
     for entry in kubeconfigs.iter().filter(|e| !e.trim().is_empty()) {
-        let (name, path) = pair(entry, "<kubeconfig path>")?;
+        let (name, value) = pair(entry, "<kubeconfig path or https:// API server>")?;
+        let reach = match value.strip_prefix("https://") {
+            Some(rest) if !rest.is_empty() => Reach::Server(value.trim_end_matches('/').to_owned()),
+            _ if value.contains("://") => {
+                return Err(format!("{entry:?} names a server that is not https://"));
+            }
+            _ => Reach::Kubeconfig(PathBuf::from(value)),
+        };
         out.insert(
             name,
             TektonCluster {
-                kubeconfig: PathBuf::from(path),
+                reach,
                 results: None,
                 grants: BTreeMap::new(),
             },

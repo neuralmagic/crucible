@@ -138,13 +138,15 @@ impl ScheduleForm {
 }
 
 /// The secret kinds a value can be typed in for, with what the form calls them.
-pub const SECRET_KINDS: [(&str, &str); 6] = [
+pub const SECRET_KINDS: [(&str, &str); 8] = [
     ("opaque", "Token"),
     ("github_token", "GitHub token"),
+    ("gitlab_token", "GitLab token for calls"),
     ("inference_api_key", "Model API key"),
     ("file", "File"),
     ("registry_authfile", "Registry auth"),
     ("kubeconfig", "Kubeconfig"),
+    ("tekton_kubeconfig", "Kubeconfig for Tekton watches"),
 ];
 
 /// A secret being registered from a typed value.
@@ -176,7 +178,10 @@ impl SecretForm {
 
     /// Whether the value is a document rather than one line.
     pub fn multiline(&self) -> bool {
-        matches!(self.kind(), "file" | "registry_authfile" | "kubeconfig")
+        matches!(
+            self.kind(),
+            "file" | "registry_authfile" | "kubeconfig" | "tekton_kubeconfig"
+        )
     }
 
     /// The registration body, or what is wrong with the form.
@@ -209,7 +214,7 @@ impl SecretForm {
                 }
                 serde_json::json!({ variable: self.value.text.trim() }).to_string()
             }
-            "opaque" | "github_token" => self.value.text.trim().to_string(),
+            "opaque" | "github_token" | "gitlab_token" => self.value.text.trim().to_string(),
             _ => self.value.text.clone(),
         };
         let visible = self.agent_visible && self.kind() == "opaque";

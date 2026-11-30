@@ -40,6 +40,7 @@ clauses = [
     "clauses/C-ROUTE-FILES.toml",
     "clauses/C-ROUTE-OPTIONS.toml",
     "clauses/C-DEPS.toml",
+    "clauses/C-CALL-CREDENTIALS.toml",
 ]
 
 [[changelog]]
