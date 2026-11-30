@@ -62,7 +62,17 @@ impl OnBehalf {
         ctx: &CallCtx,
         parent: &crate::calls::Parent,
     ) -> Result<OnBehalf, CallError> {
-        let groups = crate::launches::store::decode_groups(parent.groups.as_ref());
+        let groups: Vec<String> = parent
+            .groups
+            .as_ref()
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|g| g.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
         let launcher = crate::authz::resolve::dispatch_principals(
             ctx.db.pool(),
             parent.created_by.as_deref(),

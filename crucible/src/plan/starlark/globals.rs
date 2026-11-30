@@ -377,8 +377,8 @@ fn credential_declared(
     value: &dsl::Value,
 ) -> dsl::Result<()> {
     let (argument, wanted) = match ctor {
-        "gitlab_pipeline" => ("token", crate::manifest::SecretKind::GitlabToken),
-        "tekton" => ("kubeconfig", crate::manifest::SecretKind::TektonKubeconfig),
+        "gitlab_pipeline" => ("token", "gitlab_token"),
+        "tekton" => ("kubeconfig", "tekton_kubeconfig"),
         _ => return Ok(()),
     };
     let dsl::Value::Target(built) = value else {

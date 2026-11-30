@@ -106,7 +106,21 @@ struct CompileContext {
     declared_calls:
         BTreeMap<crucible_contract::calls::CallAlias, crucible_contract::calls::CallTarget>,
     calls_lock: Option<crucible_contract::calls::CallsLock>,
-    declared_secrets: Option<Vec<crate::manifest::SecretDecl>>,
+    declared_secrets: Option<Vec<DeclaredSecret>>,
+}
+
+/// A `[[secret]]` as the compiler reads it: its name and kind, and nothing it projects.
+#[derive(Debug, serde::Deserialize)]
+struct DeclaredSecret {
+    name: String,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+impl DeclaredSecret {
+    fn kind(&self) -> &str {
+        self.kind.as_deref().unwrap_or("opaque")
+    }
 }
 
 /// The route that answers a `when` reading `producer.field`.
@@ -441,11 +455,11 @@ impl CompileContext {
         Ok(String::from_utf8(bytes)?)
     }
 
-    fn declared_secrets(&mut self) -> Result<&[crate::manifest::SecretDecl]> {
+    fn declared_secrets(&mut self) -> Result<&[DeclaredSecret]> {
         #[derive(serde::Deserialize)]
         struct Secrets {
             #[serde(default)]
-            secret: Vec<crate::manifest::SecretDecl>,
+            secret: Vec<DeclaredSecret>,
         }
         if self.declared_secrets.is_none() {
             let manifest = self.pack_dir.join("crucible.toml");
@@ -474,7 +488,7 @@ impl CompileContext {
         ctor: &'static str,
         argument: &'static str,
         name: &str,
-        wanted: crate::manifest::SecretKind,
+        wanted: &'static str,
     ) -> Result<()> {
         let declared = self.declared_secrets()?;
         let Some(secret) = declared.iter().find(|s| s.name.eq_ignore_ascii_case(name)) else {
@@ -482,7 +496,7 @@ impl CompileContext {
                 name,
                 declared
                     .iter()
-                    .filter(|s| s.kind == wanted)
+                    .filter(|s| s.kind() == wanted)
                     .map(|s| s.name.as_str()),
             )
             .map(str::to_owned);
@@ -493,13 +507,13 @@ impl CompileContext {
                 suggestion,
             });
         };
-        if secret.kind != wanted {
+        if secret.kind() != wanted {
             return Err(CompileError::CallCredentialWrongKind {
                 ctor,
                 argument,
                 name: name.to_owned(),
-                kind: secret.kind.as_str(),
-                wanted: wanted.as_str(),
+                kind: secret.kind().to_owned(),
+                wanted,
             });
         }
         Ok(())

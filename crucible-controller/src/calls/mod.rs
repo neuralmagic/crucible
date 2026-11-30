@@ -76,18 +76,6 @@ pub(crate) struct CallCtx {
 }
 
 impl CallCtx {
-    pub(crate) fn serving(state: &crate::api::state::ApiState) -> CallCtx {
-        CallCtx {
-            db: state.db.clone(),
-            scratch_dir: state.scratch_dir.clone(),
-            secrets: credential::CallSecrets::of(
-                state.policy.current(),
-                state.secret_provider.as_ref(),
-            ),
-            on_behalf: None,
-        }
-    }
-
     pub(crate) fn following(db: Db, cfg: &crate::config::ControllerCfg) -> anyhow::Result<CallCtx> {
         Ok(CallCtx {
             db,

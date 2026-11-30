@@ -179,7 +179,7 @@ pub(crate) async fn launch_variant(
 /// The stored group snapshot as plain strings. A row written before the snapshot existed, or one
 /// holding anything but an array of strings, reads back as no groups — which refuses a
 /// group-owned secret rather than guessing at a membership.
-pub(crate) fn decode_groups(groups: Option<&serde_json::Value>) -> Vec<String> {
+fn decode_groups(groups: Option<&serde_json::Value>) -> Vec<String> {
     groups
         .and_then(|v| v.as_array())
         .map(|items| {

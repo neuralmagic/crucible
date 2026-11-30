@@ -52,8 +52,16 @@ fn not_this_run() -> Response {
     )
 }
 
-fn ctx(state: &ApiState) -> CallCtx {
-    CallCtx::serving(state)
+pub(crate) fn ctx(state: &ApiState) -> CallCtx {
+    CallCtx {
+        db: state.db.clone(),
+        scratch_dir: state.scratch_dir.clone(),
+        secrets: crate::calls::credential::CallSecrets::of(
+            state.policy.current(),
+            state.secret_provider.as_ref(),
+        ),
+        on_behalf: None,
+    }
 }
 
 /// Why a dispatch answered without a target run.

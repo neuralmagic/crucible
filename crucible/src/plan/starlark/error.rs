@@ -179,7 +179,7 @@ pub enum CompileError {
         ctor: &'static str,
         argument: &'static str,
         name: String,
-        kind: &'static str,
+        kind: String,
         wanted: &'static str,
     },
     #[error("reading the [[secret]] declarations of crucible.toml: {detail}")]
