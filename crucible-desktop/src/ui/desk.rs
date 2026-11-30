@@ -228,6 +228,7 @@ pub(crate) fn pills(
                 })
                 .on_press(move |app: &mut App| pick(app, &value))
                 .build(p.k)
+                .radius(999.0)
                 .key(format!(
                     "{key}-{}",
                     label.to_ascii_lowercase().replace(' ', "-")

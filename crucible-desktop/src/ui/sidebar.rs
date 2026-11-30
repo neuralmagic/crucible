@@ -193,7 +193,10 @@ pub(crate) fn sidebar(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
 /// The controller's pages, under the playbooks. Setup pages are behind the gear.
 fn pages_nav(app: &App, p: &Paint) -> El {
     let row_ = |key: &str, title: &str, glyph: &'static Icon, on: bool, badge: usize| {
-        let mut entry = SidebarRow::new(title).icon(glyph).height(28.0).selected(on);
+        let mut entry = SidebarRow::new(title)
+            .icon(glyph)
+            .height(28.0 * p.text)
+            .selected(on);
         if badge > 0 {
             entry = entry.badge(badge.to_string());
         }
@@ -252,13 +255,18 @@ fn search(app: &App, p: &Paint) -> El {
         .center_y()
         .child(input.build(p.k).key("playbook-search"))
         .children(filterable.then(|| {
-            IconButton::new(&oc::OUTLINE_DOTS)
-                .variant(if app.filters_open {
+            let set = app.filters();
+            let active = set.owner != OwnerFilter::All
+                || set.origin != OriginFilter::All
+                || set.landed != LandedFilter::Any;
+            IconButton::new(&oc::SLIDERS)
+                .variant(if app.filters_open || active {
                     IconButtonVariant::Neutral
                 } else {
                     IconButtonVariant::GhostMuted
                 })
                 .label("Filters")
+                .help("Filters")
                 .on_press(|app: &mut App| app.filters_open = !app.filters_open)
                 .build(p.k)
                 .key("filters-toggle")
@@ -274,6 +282,7 @@ fn active_filters(app: &App, p: &Paint) -> Option<El> {
             .icon(&oc::XMARK_SMALL)
             .on_press(move |app: &mut App| app.set_filters(cleared))
             .build(p.k)
+            .radius(999.0)
             .key(format!("filter-on-{}", slug(label)))
     };
     let stored = app.settings.filters;
@@ -378,6 +387,7 @@ fn filter_row(
     pick: impl Fn(&mut App, usize, &mut Tx) + Clone + 'static,
     p: &Paint,
 ) -> El {
+    let label_w = FILTER_LABEL * p.text;
     row()
         .key(format!("filter-{}", slug(label)))
         .w_full()
@@ -387,13 +397,13 @@ fn filter_row(
             text(label)
                 .font(p.k.ty.small)
                 .color(p.c.text_faint)
-                .w(FILTER_LABEL),
+                .w(label_w),
         )
         .child(
             SegmentedControl::new(choices, selected)
                 .label(label)
                 .width(Some(
-                    p.tune.sidebar - 2.0 * SIDEBAR_PAD - FILTER_LABEL - 8.0,
+                    (p.tune.sidebar - 2.0 * SIDEBAR_PAD - label_w - 8.0).max(120.0),
                 ))
                 .on_pick(pick)
                 .build(p.k),
@@ -555,6 +565,19 @@ fn unavailable(error: &Down, app: &App, p: &Paint) -> El {
             .truncate(),
         )
         .children(refused.then_some(action))
+        .children((!refused).then(|| {
+            row().child(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(rune_kit::ControlSize::Small)
+                    .on_press(|app: &mut App| {
+                        app.remote.live_client.reconnect();
+                        app.remote.admin_client.reconnect();
+                    })
+                    .build(p.k)
+                    .key("live-retry"),
+            )
+        }))
         .children(refused.then(|| {
             TextInput::new(&app.remote.key_paste)
                 .placeholder("or paste a crk_ key")
@@ -672,7 +695,15 @@ fn live_rows(app: &App, rows: &[Row], now: i64, p: &Paint) -> Vec<El> {
             if playbook.landed > 0 {
                 item = item.detail(age(playbook.landed, now));
             }
-            item.build(p.k).key(format!("live-{}", playbook.id))
+            let tip = format!(
+                "{}\n{} \u{b7} {}",
+                playbook.key,
+                crate::ui::detail::runs_note(playbook.runs),
+                playbook.landed_at
+            );
+            item.build(p.k)
+                .help(tip)
+                .key(format!("live-{}", playbook.id))
         })
         .collect()
 }

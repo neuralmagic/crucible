@@ -119,16 +119,17 @@ pub(crate) fn glyph(kind: PaneKind) -> &'static Icon {
         PaneKind::Log => &oc::CONSOLE,
         PaneKind::Agent => &oc::SPEECH_BUBBLE,
         PaneKind::History => &oc::OUTLINE_LIST_CHANGELOG,
-        PaneKind::Report => &oc::CHECKLIST,
+        PaneKind::Report => &oc::FILE_DOCUMENT,
     }
 }
 
 fn group_view(at: At, group: &Group, pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
     let closable = app.workspace().closed().count() + 1 < PaneKind::ALL.len();
+    let tab_bar = TAB_BAR * p.text;
     let mut bar = row()
         .key("tabs")
         .w_full()
-        .h(TAB_BAR)
+        .h(tab_bar)
         .px(5.0)
         .gap(2.0)
         .center_y()
@@ -255,7 +256,7 @@ fn tab(kind: PaneKind, active: bool, closable: bool, folded: bool, app: &App, p:
         .role("tab")
         .label(kind.label())
         .checked(active)
-        .h(26.0)
+        .h(26.0 * p.text)
         .pl(9.0)
         .pr(if closable && !folded { 3.0 } else { 9.0 })
         .gap(6.0)
@@ -272,7 +273,7 @@ fn tab(kind: PaneKind, active: bool, closable: bool, folded: bool, app: &App, p:
         .cursor(if dragging {
             Cursor::Grabbing
         } else {
-            Cursor::Default
+            Cursor::Pointer
         })
         .on_layout_tx(move |app: &mut App, rect, tx: &mut Tx| {
             app.geometry.tabs.insert(kind, rect);
@@ -344,7 +345,12 @@ fn drag_tab(app: &mut App, kind: PaneKind, d: &mut Drag, tx: &mut Tx) {
             drag.moved |= d.dx.hypot(d.dy) > DRAG_START;
             if drag.moved {
                 tx.instant();
-                drag.dock = hit(&ws, &groups, TAB_BAR, drag.pointer);
+                drag.dock = hit(
+                    &ws,
+                    &groups,
+                    TAB_BAR * app.settings.text_size.factor(),
+                    drag.pointer,
+                );
             }
         }
         Phase::Up => {
@@ -377,13 +383,14 @@ fn drop_preview(at: At, group: &Group, app: &App, p: &Paint) -> Option<El> {
         return None;
     }
     let [_, _, w, h] = app.geometry.groups.get(&at).copied()?;
-    let body = h - TAB_BAR;
+    let tab_bar = TAB_BAR * p.text;
+    let body = h - tab_bar;
     let [x, y, w, h] = match edge {
         None => [0.0, 0.0, w, h],
-        Some(Edge::Left) => [0.0, TAB_BAR, w / 2.0, body],
-        Some(Edge::Right) => [w / 2.0, TAB_BAR, w / 2.0, body],
-        Some(Edge::Top) => [0.0, TAB_BAR, w, body / 2.0],
-        Some(Edge::Bottom) => [0.0, TAB_BAR + body / 2.0, w, body / 2.0],
+        Some(Edge::Left) => [0.0, tab_bar, w / 2.0, body],
+        Some(Edge::Right) => [w / 2.0, tab_bar, w / 2.0, body],
+        Some(Edge::Top) => [0.0, tab_bar, w, body / 2.0],
+        Some(Edge::Bottom) => [0.0, tab_bar + body / 2.0, w, body / 2.0],
     };
     let inset = 4.0;
     Some(

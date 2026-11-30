@@ -3,7 +3,7 @@
 use crate::App;
 use crate::editor::Editor;
 use crate::settings::{Appearance, LogFont, TextSize, Theme};
-use crate::ui::{Paint, SECTION, TITLE, about, desk, profiles, rule};
+use crate::ui::{Paint, SECTION, TITLE, TITLE_BAND, about, desk, profiles, rule};
 use rune::{El, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, SegmentedControl, Switch, TextInput};
 
@@ -16,41 +16,19 @@ pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
         rows.push(font_option(font, app, p));
     }
 
-    col()
-        .key("detail")
+    let body = col()
+        .key("settings-body")
+        .w_full()
         .grow(1.0)
-        .h_full()
         .min_h(0.0)
-        .min_w(0.0)
         .px(40.0)
-        .pt(32.0)
+        .pt(8.0)
         .pb(32.0)
         .gap(24.0)
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         })
         .scroll_edge_fade(8.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(10.0)
-                .child(
-                    text("Settings")
-                        .font(p.sized(TITLE))
-                        .color(p.c.text_base)
-                        .grow(1.0),
-                )
-                .child(
-                    Button::new("Done")
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(|app: &mut App| app.page = crate::Page::Runs)
-                        .build(p.k)
-                        .key("settings-done"),
-                ),
-        )
-        .children(desk::group_tabs(app, p))
-        .child(settings_section("about", "About", about::rows(app, p), p))
         .child(settings_section(
             "profiles",
             "Profiles",
@@ -247,6 +225,44 @@ pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
         ))
         .child(settings_section("log-viewer", "Log font", rows, p))
         .child(settings_section("keys", "Keys", key_rows(app, p), p))
+        .child(settings_section("about", "About", about::rows(app, p), p));
+
+    col()
+        .key("detail")
+        .grow(1.0)
+        .h_full()
+        .min_h(0.0)
+        .min_w(0.0)
+        .gap(12.0)
+        .child(
+            col()
+                .w_full()
+                .px(40.0)
+                .gap(12.0)
+                .child(
+                    row()
+                        .w_full()
+                        .h(TITLE_BAND)
+                        .center_y()
+                        .gap(10.0)
+                        .window_drag()
+                        .child(
+                            text("Settings")
+                                .font(p.sized(TITLE))
+                                .color(p.c.text_base)
+                                .grow(1.0),
+                        )
+                        .child(
+                            Button::new("Done")
+                                .variant(ButtonVariant::Neutral)
+                                .on_press(|app: &mut App| app.page = crate::Page::Runs)
+                                .build(p.k)
+                                .key("settings-done"),
+                        ),
+                )
+                .children(desk::group_tabs(app, p)),
+        )
+        .child(p.k.scroll_bar(body).w_full().grow(1.0).min_h(0.0))
 }
 
 /// A row per command: its first key in a recorder, any others beside it, and a reset when the

@@ -75,10 +75,11 @@ pub(crate) fn finder(app: &App, p: &Paint, layer: &mut Vec<El>) {
                 .key("finder-status"),
         );
 
+    let row_h = ROW * p.text;
     let mut list = col()
         .key("finder-list")
         .w_full()
-        .max_h(ROW * 18.0)
+        .max_h(row_h * 18.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -86,7 +87,14 @@ pub(crate) fn finder(app: &App, p: &Paint, layer: &mut Vec<El>) {
     if query.is_empty() {
         list = list.child(note("Type a ticket, an error or a value", p));
     } else if found.hits.is_empty() {
-        list = list.child(note("Nothing matches", p));
+        list = list.child(note(
+            if found.indexed < found.total {
+                "Searching\u{2026}"
+            } else {
+                "Nothing matches"
+            },
+            p,
+        ));
     }
     let mut last_launch: Option<&str> = None;
     for (i, hit) in found.hits.iter().enumerate() {
@@ -116,7 +124,7 @@ pub(crate) fn finder(app: &App, p: &Paint, layer: &mut Vec<El>) {
         .modal(true, |app: &mut App| app.remote.finder = None)
         .child(input)
         .child(head)
-        .child(list);
+        .child(p.k.scroll_bar(list).w_full());
     layer.push(
         el().key("finder-scrim")
             .absolute(0.0, 0.0)
@@ -198,7 +206,7 @@ fn hit_row(i: usize, hit: &crate::search::Hit, on: bool, query: &str, p: &Paint)
         .label(hit.text.clone())
         .checked(on)
         .w_full()
-        .h(ROW)
+        .h(ROW * p.text)
         .px(10.0)
         .gap(10.0)
         .center_y()
@@ -218,7 +226,7 @@ fn hit_row(i: usize, hit: &crate::search::Hit, on: bool, query: &str, p: &Paint)
                 } else {
                     p.c.text_faint
                 })
-                .w(52.0),
+                .w(52.0 * p.text),
         )
         .child(
             text(hit.task.clone())

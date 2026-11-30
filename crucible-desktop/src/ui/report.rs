@@ -423,9 +423,13 @@ fn section<S: Slot>(
         .focusable(true)
         .focus_ring(2.0, 0.0, p.c.border_focus)
         .w_full()
-        .h(28.0)
+        .h(28.0 * p.text)
+        .px(6.0)
         .gap(6.0)
         .center_y()
+        .radius(p.k.radius.md)
+        .hover(p.c.hover)
+        .cursor(rune::Cursor::Pointer)
         .on_press(move |app: &mut App| S::shown_mut(app).toggle(&set, open))
         .child(icon(glyph, 14.0).color(p.c.icon_weaker))
         .child(
@@ -456,29 +460,55 @@ fn section<S: Slot>(
 
 fn tabs_view<S: Slot>(id: &str, tabs: &[Tab], fills: bool, app: &App, p: &Paint) -> El {
     let picked = S::shown(app).tab(id, tabs.len());
-    let options: Vec<(String, String)> = tabs
-        .iter()
-        .enumerate()
-        .map(|(i, tab)| {
-            let label = match tab.count {
-                Some(count) => format!("{} {count}", tab.label),
-                None => tab.label.clone(),
-            };
-            (i.to_string(), label)
-        })
-        .collect();
-    let set = id.to_string();
-    let bar = desk::pills(
-        &format!("report-tabs-{id}"),
-        &options,
-        Some(picked.to_string().as_str()),
-        move |app: &mut App, value: &str| {
-            if let Ok(tab) = value.parse() {
-                S::shown_mut(app).pick(&set, tab);
-            }
-        },
-        p,
-    );
+    let key = format!("report-tabs-{id}");
+    let mut bar = row().key(key.clone()).w_full().gap(6.0).flex_wrap();
+    for (i, tab) in tabs.iter().enumerate() {
+        let on = i == picked;
+        let set = id.to_string();
+        let slug = match tab.count {
+            Some(count) => format!("{} {count}", tab.label),
+            None => tab.label.clone(),
+        }
+        .to_ascii_lowercase()
+        .replace(' ', "-");
+        let fg = if on { p.c.text_contrast } else { p.c.text_base };
+        let count_fg = if on {
+            p.c.text_contrast.alpha(0.75)
+        } else {
+            p.c.text_faint
+        };
+        bar = bar.child(
+            row()
+                .key(format!("{key}-{slug}"))
+                .role("tab")
+                .label(tab.label.clone())
+                .checked(on)
+                .h(26.0 * p.text)
+                .px(11.0)
+                .gap(6.0)
+                .center_y()
+                .radius(999.0)
+                .fill(if on { p.c.bg_accent } else { p.c.layer_01 })
+                .border(
+                    p.hair,
+                    if on {
+                        Color::TRANSPARENT
+                    } else {
+                        p.c.border_muted
+                    },
+                )
+                .hover(if on { p.c.bg_accent } else { p.c.hover })
+                .focusable(true)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |app: &mut App| S::shown_mut(app).pick(&set, i))
+                .child(text(tab.label.clone()).font(p.k.ty.small_medium).color(fg))
+                .children(tab.count.map(|count| {
+                    text(count.to_string())
+                        .font(p.mono(10.5, 500.0).features("'tnum' 1"))
+                        .color(count_fg)
+                })),
+        );
+    }
     let mut shown = col()
         .key(format!("report-tabbed-{id}"))
         .w_full()
@@ -506,22 +536,25 @@ fn tabs_view<S: Slot>(id: &str, tabs: &[Tab], fills: bool, app: &App, p: &Paint)
 }
 
 fn stats(items: &[Stat], p: &Paint) -> El {
-    let mut tiles = row().key("report-stats").w_full().gap(10.0).flex_wrap();
+    let mut tiles = row().key("report-stats").w_full().gap(8.0).flex_wrap();
     for (i, item) in items.iter().enumerate() {
         tiles = tiles.child(
             desk::surface(p)
                 .key(format!("report-stat-{i}"))
-                .min_w(120.0)
-                .padding(12.0)
+                .grow(1.0)
+                .min_w(88.0)
+                .px(12.0)
+                .py(10.0)
                 .gap(2.0)
                 .child(
                     text(item.label.clone())
                         .font(p.k.ty.small_medium)
-                        .color(p.c.text_muted),
+                        .color(p.c.text_muted)
+                        .truncate(),
                 )
                 .child(
                     text(item.value.clone())
-                        .font(p.mono(20.0, 560.0))
+                        .font(p.mono(20.0, 560.0).features("'tnum' 1"))
                         .color(ink(item.tone, p.k)),
                 ),
         );
@@ -573,9 +606,9 @@ fn track(share: f32, tall: f32, color: Color, under: Color) -> El {
 /// `body` over a thin bar of `cell`'s share in its tone, when it has one.
 fn with_bar(body: El, cell: &Cell, k: &Kit) -> El {
     match cell.bar {
-        Some(bar) => col().grow(1.0).min_w(0.0).gap(3.0).child(body).child(track(
+        Some(bar) => col().grow(1.0).min_w(0.0).gap(4.0).child(body).child(track(
             unit(bar, 0.0),
-            3.0,
+            4.0,
             dot(cell.tone, k),
             k.c.border_muted,
         )),
@@ -600,11 +633,16 @@ fn grid(columns: &[String], rows: &[Vec<Cell>], p: &Paint) -> El {
         if i == 0 {
             row().grow(1.0).min_w(0.0).child(body)
         } else {
-            row().w(96.0).justify_end().child(body)
+            row().w(74.0).justify_end().child(body)
         }
     };
     let align = |i: usize| if i == 0 { Align::Start } else { Align::End };
-    let mut head = row().w_full().h(26.0).px(10.0).center_y();
+    let mut head = row()
+        .w_full()
+        .h(28.0 * p.text)
+        .px(10.0)
+        .center_y()
+        .fill(p.c.layer_02);
     for (i, title) in columns.iter().enumerate() {
         head = head.child(cell(
             i,
@@ -613,7 +651,7 @@ fn grid(columns: &[String], rows: &[Vec<Cell>], p: &Paint) -> El {
     }
     let mut lines = vec![head];
     for cells in rows {
-        let mut line = row().w_full().h(28.0).px(10.0).center_y();
+        let mut line = row().w_full().h(28.0 * p.text).px(10.0).center_y();
         for (i, value) in cells.iter().enumerate() {
             let font = p.mono(12.0, 440.0);
             let body = cut(&value.text, font, ink(value.tone, p.k), align(i));
@@ -625,6 +663,7 @@ fn grid(columns: &[String], rows: &[Vec<Cell>], p: &Paint) -> El {
         .key("report-grid")
         .w_full()
         .max_w(MEASURE)
+        .clip_rounded(p.k.radius.lg)
         .child(desk::stacked("report-grid-rows", lines, p))
 }
 
@@ -796,19 +835,27 @@ fn drawn<S: Slot>(cell: &Cell, kind: ColumnKind, link: Option<Color>, k: &Kit) -
         ));
     }
     match (kind, cell.bar) {
-        (ColumnKind::Badge, _) => rune_kit::Cell::el(with_bar(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(el().size(6.0, 6.0).radius(3.0).fill(dot(cell.tone, k)))
-                .child(
-                    text(cell.text.clone())
-                        .font(k.ty.text_small)
-                        .color(k.c.text_base),
-                ),
-            cell,
-            k,
-        )),
+        (ColumnKind::Badge, _) => {
+            let mark = dot(cell.tone, k);
+            rune_kit::Cell::el(with_bar(
+                row()
+                    .h(20.0)
+                    .px(8.0)
+                    .gap(5.0)
+                    .center_y()
+                    .radius(999.0)
+                    .fill(mark.alpha(0.14))
+                    .border(0.5, mark.alpha(0.3))
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(mark))
+                    .child(
+                        text(cell.text.clone())
+                            .font(k.ty.text_small)
+                            .color(k.c.text_base),
+                    ),
+                cell,
+                k,
+            ))
+        }
         (ColumnKind::Text | ColumnKind::Mono | ColumnKind::Number, Some(_)) => {
             let font = if kind == ColumnKind::Text {
                 k.ty.text_small

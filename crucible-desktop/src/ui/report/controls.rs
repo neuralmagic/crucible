@@ -1,8 +1,8 @@
 //! The row of controls a view declares above its body: selects, switches and ranges.
 
 use crucible_view::{Choice, Control, Param};
-use rune::{Drag, El, Phase, Tx, col, el, row, text};
-use rune_kit::{Select, Switch};
+use rune::{Cursor, Drag, El, Phase, Tx, col, el, row, text};
+use rune_kit::{Select, Spinner, Switch};
 
 use crate::App;
 use crate::report::shown::Shown;
@@ -55,10 +55,16 @@ pub(crate) fn controls<S: Slot>(shown: &Shown, p: &Paint, layer: &mut Vec<El>) -
     }
     if shown.pending() {
         bar = bar.child(
-            text("Updating\u{2026}")
+            row()
                 .key("report-pending")
-                .font(p.k.ty.small)
-                .color(p.c.text_faint),
+                .gap(6.0)
+                .center_y()
+                .child(Spinner::new().size(12.0).color(p.c.text_faint).build(p.k))
+                .child(
+                    text("Updating\u{2026}")
+                        .font(p.k.ty.small)
+                        .color(p.c.text_faint),
+                ),
         );
     }
     Some(bar)
@@ -140,7 +146,8 @@ fn range<S: Slot>(
         .label(label.to_string())
         .w(TRACK)
         .h(20.0)
-        .mx(6.0)
+        .mx(7.0)
+        .cursor(Cursor::Pointer)
         .on_drag(move |app: &mut App, drag: &mut Drag, tx: &mut Tx| {
             tx.instant();
             let width = drag.w.max(1.0);
@@ -175,11 +182,11 @@ fn range<S: Slot>(
                 ),
         )
         .child(
-            el().absolute(TRACK * frac - 6.0, 4.0)
-                .size(12.0, 12.0)
-                .radius(6.0)
+            el().absolute(TRACK * frac - 7.0, 3.0)
+                .size(14.0, 14.0)
+                .radius(7.0)
                 .fill(p.c.bg_base)
-                .border(p.hair.max(1.0), p.c.text_accent),
+                .border(p.hair.max(1.5), p.c.text_accent),
         );
     row().gap(8.0).center_y().child(track).child(
         text(stepped(value, step))

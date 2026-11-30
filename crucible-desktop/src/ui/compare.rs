@@ -85,10 +85,10 @@ fn picker(candidates: &[&crate::live::LivePlaybook], base: &str, p: &Paint) -> E
                 .key(format!("compare-{}", launch.key))
                 .role("button")
                 .label(format!("Compare against {}", launch.created))
-                .h(22.0)
-                .px(8.0)
+                .h(22.0 * p.text)
+                .px(9.0)
                 .center_y()
-                .radius(p.k.radius.sm)
+                .radius(999.0)
                 .fill(if on { p.c.bg_accent } else { p.c.layer_02 })
                 .border(p.hair, p.c.border_muted)
                 .hover(p.c.hover)
@@ -97,7 +97,11 @@ fn picker(candidates: &[&crate::live::LivePlaybook], base: &str, p: &Paint) -> E
                 .child(
                     text(launch.landed_at.clone())
                         .font(p.mono(10.0, 500.0))
-                        .color(if on { p.c.text_base } else { p.c.text_muted }),
+                        .color(if on {
+                            p.c.text_contrast
+                        } else {
+                            p.c.text_muted
+                        }),
                 ),
         );
     }

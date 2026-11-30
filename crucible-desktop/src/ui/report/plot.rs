@@ -26,7 +26,7 @@ const GUTTER: f32 = 48.0;
 /// Between the edge of a chart and its outermost marks.
 const INSET: f32 = 6.0;
 /// The side of the square a point is hovered in.
-const TARGET: f32 = 10.0;
+const TARGET: f32 = 14.0;
 /// The most characters of a label a tooltip shows.
 const BRIEF: usize = 80;
 /// The width an x tick's label is centred in.
@@ -50,7 +50,7 @@ fn tick_label(label: &str, p: &Paint) -> El {
 /// Each label once, in the order first seen, beside its colour.
 fn legend<'a>(items: impl Iterator<Item = (&'a str, Color)>, p: &Paint) -> El {
     let mut seen: HashSet<&str> = HashSet::new();
-    let mut key = row().w_full().gap(14.0).flex_wrap();
+    let mut key = row().w_full().gap(12.0).flex_wrap();
     for (label, color) in items {
         if !seen.insert(label) {
             continue;
@@ -59,7 +59,7 @@ fn legend<'a>(items: impl Iterator<Item = (&'a str, Color)>, p: &Paint) -> El {
             row()
                 .gap(6.0)
                 .center_y()
-                .child(el().size(8.0, 8.0).radius(2.0).fill(color))
+                .child(el().size(8.0, 8.0).radius(4.0).fill(color))
                 .child(
                     text(label.to_string())
                         .font(p.k.ty.small)
@@ -100,13 +100,20 @@ pub(crate) fn bars(all: &[Bar], p: &Paint) -> El {
     );
     let mut chart = card(p).key("report-bars").child(key);
     for (i, (bar, colours)) in all.iter().zip(&coloured).enumerate() {
-        let mut track = row().grow(1.0).min_w(0.0).h(12.0).gap(1.0);
+        let mut track = row()
+            .grow(1.0)
+            .min_w(0.0)
+            .h(12.0 * p.text)
+            .gap(1.5)
+            .radius(4.0)
+            .fill(p.c.layer_02)
+            .clip_rounded(4.0);
         for (segment, color) in bar.segments.iter().zip(colours) {
             if segment.value > 0.0 {
                 track = track.child(
                     el().grow(segment.value as f32)
                         .h_full()
-                        .radius(2.0)
+                        .radius(3.0)
                         .fill(*color)
                         .help(format!(
                             "{} {}",
@@ -124,7 +131,7 @@ pub(crate) fn bars(all: &[Bar], p: &Paint) -> El {
             row()
                 .key(format!("report-bar-{i}"))
                 .w_full()
-                .h(20.0)
+                .h(22.0 * p.text)
                 .gap(10.0)
                 .center_y()
                 .child(
@@ -302,7 +309,7 @@ pub(crate) fn plot(
             .map(|[px, py]| spot(x.place(*px), y.place(*py)))
             .collect();
         if kind == PlotKind::Line && placed.len() > 1 {
-            shape = shape.stroke(placed.clone(), 1.75, *color);
+            shape = shape.stroke(placed.clone(), 2.0, *color);
         }
         for [cx, cy] in &placed {
             let r = 3.0;
@@ -391,11 +398,11 @@ pub(crate) fn histogram(
         let top = down(y.place(*count as f64));
         let [left, _] = spot(from, 0.0);
         let [right, bottom] = spot(to, 0.0);
-        let (left, right) = (left + 0.5, (right - 0.5).max(left + 0.5));
+        let (left, right) = (left + 1.0, (right - 1.0).max(left + 1.0));
         if *count > 0 {
             shape = shape.fill(
                 vec![[left, top], [right, top], [right, bottom], [left, bottom]],
-                color,
+                color.alpha(0.88),
             );
         }
         marks.push(band(
@@ -422,6 +429,21 @@ fn shade(color: Color, at: f32) -> Color {
     color.alpha(0.1 + 0.85 * at)
 }
 
+fn contrast_ratio(a: f32, b: f32) -> f32 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn cell_ink(color: Color, at: f32, p: &Paint) -> Color {
+    let bg = p.c.layer_01.mix(color, 0.1 + 0.85 * at).luminance();
+    let on_text = contrast_ratio(p.c.text_base.luminance(), bg);
+    let on_base = contrast_ratio(p.c.bg_base.luminance(), bg);
+    if on_base > on_text {
+        p.c.bg_base
+    } else {
+        p.c.text_base
+    }
+}
+
 pub(crate) fn heatmap(
     columns: &[String],
     rows: &[String],
@@ -443,20 +465,16 @@ pub(crate) fn heatmap(
     if cells <= HOVER_CELLS {
         let written = columns.len() <= WRITTEN;
         for (row_label, row_values) in rows.iter().zip(values) {
-            let mut line = row().grow(1.0).min_w(0.0).h_full().gap(2.0);
+            let mut line = row().grow(1.0).min_w(0.0).h_full().gap(3.0);
             for (column, value) in columns.iter().zip(row_values) {
                 let at = share(*value, lo, hi);
-                let ink = if at > 0.55 {
-                    p.c.bg_base
-                } else {
-                    p.c.text_base
-                };
+                let ink = cell_ink(color, at, p);
                 line = line.child(
                     row()
                         .grow(1.0)
                         .min_w(0.0)
                         .h_full()
-                        .radius(3.0)
+                        .radius(4.0)
                         .fill(shade(color, at))
                         .center_y()
                         .justify_center()
@@ -464,7 +482,7 @@ pub(crate) fn heatmap(
                         .help_row(figure(*value))
                         .children(written.then(|| {
                             text(figure(*value))
-                                .font(p.mono(10.5, 460.0))
+                                .font(p.mono(10.5, 500.0).features("'tnum' 1"))
                                 .color(ink)
                                 .truncate()
                         })),
@@ -473,7 +491,7 @@ pub(crate) fn heatmap(
             chart = chart.child(
                 row()
                     .w_full()
-                    .h(ROW)
+                    .h(ROW * p.text)
                     .gap(8.0)
                     .center_y()
                     .child(row().w(ROW_LABEL).child(label(row_label)))
@@ -528,7 +546,7 @@ pub(crate) fn heatmap(
     for step in 0..5 {
         scale = scale.child(
             el().size(14.0, 8.0)
-                .radius(2.0)
+                .radius(3.0)
                 .fill(shade(color, step as f32 / 4.0)),
         );
     }

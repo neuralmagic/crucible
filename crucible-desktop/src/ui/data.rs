@@ -248,17 +248,17 @@ fn pick_chips(task: &TaskView, shown: Option<&Pick>, p: &Paint) -> El {
             .key(format!("pick-{label}"))
             .role("button")
             .label(format!("Show {label}"))
-            .h(20.0)
-            .px(7.0)
+            .h(22.0 * p.text)
+            .px(9.0)
             .center_y()
-            .radius(p.k.radius.sm)
+            .radius(999.0)
             .fill(if on { p.c.bg_accent } else { p.c.layer_02 })
             .border(p.hair, p.c.border_muted)
             .hover(p.c.hover)
             .focusable(true)
             .on_press(move |app: &mut App| app.run.inspect.pick = Some(pick.clone()))
             .child(text(label).font(p.mono(10.0, 500.0)).color(if on {
-                p.c.text_base
+                p.c.text_contrast
             } else {
                 ink
             }))
