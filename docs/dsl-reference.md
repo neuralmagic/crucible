@@ -16,6 +16,8 @@ Available in every workflow type, playbooks included.
 
 An agent turn driven by a prompt.
 
+Takes one positional argument, `name`.
+
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
@@ -48,6 +50,8 @@ An agent turn driven by a prompt.
 ### `skill()`
 
 An agent turn whose prompt is a skill's instructions plus its arguments.
+
+Takes one positional argument, `name`.
 
 | Argument | Type | Purpose |
 | --- | --- | --- |
@@ -83,6 +87,8 @@ An agent turn whose prompt is a skill's instructions plus its arguments.
 
 A deterministic shell task in the candidate workspace.
 
+Takes one positional argument, `name`.
+
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
@@ -109,6 +115,8 @@ A deterministic shell task in the candidate workspace.
 ### `evaluate()`
 
 A measurement command. Its last non-empty stdout line is a JSON object; `pass = false` vetoes the result and numeric `score` feeds `grade()` and `top_k()`.
+
+Takes one positional argument, `name`.
 
 | Argument | Type | Purpose |
 | --- | --- | --- |
@@ -157,6 +165,11 @@ Defaults for `workflow(defaults = ...)`.
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `required` | `bool` | False makes every task advisory unless it sets `required = True`. |
+| `isolated` | `bool` | Default `isolated` for agent, skill, command, and evaluate tasks. |
+| `timeout` | `str` | Default per-attempt timeout (e.g. `10m`) for agent, skill, command, and evaluate tasks. |
+| `repair` | `int` | Default repair turns (0 to 3) for agent and skill tasks. |
+| `sandbox` | `str` | Default `[agent.sandbox.<name>]` for agent and skill tasks. |
+| `join` | `"all" \| "passed" \| "settled"` | Default dependency join for agent, skill, command, evaluate, and route tasks. |
 
 ### `send_back()`
 
@@ -193,6 +206,8 @@ Takes one positional argument, `bound`.
 
 Publish a rendered template to a controller-configured destination. The workflow selects a destination key, never an endpoint or a credential.
 
+Takes one positional argument, `name`.
+
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
@@ -205,6 +220,8 @@ Publish a rendered template to a controller-configured destination. The workflow
 ### `session()`
 
 Declare a durable agent conversation. Tasks that share one run serially under one agent config, across dependency order and loop iterations.
+
+Takes one positional argument, `name`.
 
 | Argument | Type | Purpose |
 | --- | --- | --- |
@@ -253,6 +270,8 @@ Available to `type = "autoresearch"` and `type = "custom"`. A playbook does not 
 
 The loop's candidate-producing agent turn.
 
+Takes one positional argument, `name`.
+
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
@@ -263,6 +282,8 @@ The loop's candidate-producing agent turn.
 
 Make the candidate live through the configured world. A failure means unscoreable, not worse.
 
+Takes one positional argument, `name`.
+
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
@@ -272,6 +293,8 @@ Make the candidate live through the configured world. A failure means unscoreabl
 
 Run the manifest's frozen judge as one opaque measurement task.
 
+Takes one positional argument, `name`.
+
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
@@ -280,6 +303,8 @@ Run the manifest's frozen judge as one opaque measurement task.
 ### `grade()`
 
 Fold evaluation evidence into a measurement. Evidence includes tasks that failed or never ran, which is what the score source alone cannot see.
+
+Takes one positional argument, `name`.
 
 | Argument | Type | Purpose |
 | --- | --- | --- |
@@ -293,6 +318,8 @@ Fold evaluation evidence into a measurement. Evidence includes tasks that failed
 
 Apply the engine's keep-or-discard rule to a measurement. An `autoresearch` workflow must end here.
 
+Takes one positional argument, `name`.
+
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
@@ -302,6 +329,8 @@ Apply the engine's keep-or-discard rule to a measurement. An `autoresearch` work
 ### `top_k()`
 
 Engine-owned reducer: the best `k` dependency outputs by numeric score.
+
+Takes one positional argument, `name`.
 
 | Argument | Type | Purpose |
 | --- | --- | --- |
@@ -324,6 +353,8 @@ Available to `type = "playbook"` and `type = "custom"`. An autoresearch workflow
 ### `route()`
 
 Engine-owned decision: answers typed questions about its dependencies' outputs and records one label per question, which other tasks branch on with `when`. Every label of a question some `when` refers to, `"uncertain"` included, must be listed by a `when` or by the question's `drop`.
+
+Takes one positional argument, `name`.
 
 | Argument | Type | Purpose |
 | --- | --- | --- |
@@ -351,6 +382,8 @@ Engine-owned decision: answers typed questions about its dependencies' outputs a
 
 Engine-owned dispatch of a target from `@crucible//calls`, as a run of its own, compiled against the pack's `calls.lock`. The call waits for the target run and settles as it ended; its output is the target's result and its files are the target's result files.
 
+Takes one positional argument, `name`.
+
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
@@ -370,6 +403,8 @@ Engine-owned dispatch of a target from `@crucible//calls`, as a run of its own, 
 ### `watch()`
 
 Engine-owned wait for the runs a commit started on a target's system, such as the Pipelines-as-Code PipelineRuns a push or pull request triggered. The target is a `tekton(...)` from `@crucible//calls`. The watch adds every run that appears within `appear`, passes once every matched run passed, fails as soon as one fails, and never cancels a run. Its output has `runs` and, per expected run, the results it declares.
+
+Takes one positional argument, `name`.
 
 | Argument | Type | Purpose |
 | --- | --- | --- |
@@ -587,3 +622,4 @@ Present alongside the dependency entries, never wrapped in one.
 | `outcome` | `object` | How the main graph ended and what each of its tasks settled as, as `{"exit": str, "tasks": {name: {"status", "note", "output", "files"}}}`, in an epilogue task only: each entry is what a `settled` join receives, `per_instance` included for a mapped task. `files` says whether that task's declared files, passing or failing, are staged under `inputs/<name>/`. |
 | `params` | `object` | Every declared parameter's bound value under its name, in its declared type, and `{}` where the source declares none, in a command or evaluate task only. |
 | `revision` | `object` | The verdict that sent this task back, as `{"round": int, "max_rounds": int, "reviewer": str, "review": {"status", "note", "output", "files"}}`, from the second round of a revise loop on. |
+

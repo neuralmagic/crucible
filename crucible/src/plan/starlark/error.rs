@@ -564,6 +564,11 @@ pub enum CompileError {
     #[error("argument \"emits\" must be a list of field names, or a dict from field name to type")]
     EmitsNotList,
     #[error(
+        "emits may not declare a field named \"files\"; `<task>.files` is reserved for accessing \
+         emitted files"
+    )]
+    ReservedEmitField,
+    #[error(
         "emits field {field:?} has unknown type {got:?}{}; use \"string\", \"integer\", \
          \"number\", \"boolean\", \"list\", \"object\", \"link\", \"links\", a list of \
          labels, or schema_file(...)",

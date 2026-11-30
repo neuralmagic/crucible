@@ -157,6 +157,7 @@ pub(crate) fn narrow(error: CompileError, idents: &Idents) -> CompileError {
         }
         CompileError::EmitsNotList
         | CompileError::EmitsEntryNotString
+        | CompileError::ReservedEmitField
         | CompileError::UnknownFieldType { .. }
         | CompileError::FieldTypeWrongShape { .. }
         | CompileError::InvalidFieldLabel { .. }

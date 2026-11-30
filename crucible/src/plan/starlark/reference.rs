@@ -267,7 +267,7 @@ pub fn functions() -> Vec<Function> {
             name: "agent",
             lane: Lane::Common,
             purpose: "An agent turn driven by a prompt.",
-            positional: None,
+            positional: Some("name"),
             kwargs: with(
                 with(
                     vec![
@@ -283,7 +283,7 @@ pub fn functions() -> Vec<Function> {
             name: "skill",
             lane: Lane::Common,
             purpose: "An agent turn whose prompt is a skill's instructions plus its arguments.",
-            positional: None,
+            positional: Some("name"),
             kwargs: with(
                 with(
                     vec![
@@ -304,7 +304,7 @@ pub fn functions() -> Vec<Function> {
             name: "command",
             lane: Lane::Common,
             purpose: "A deterministic shell task in the candidate workspace.",
-            positional: None,
+            positional: Some("name"),
             kwargs: with(
                 vec![
                     name_kwarg(),
@@ -319,7 +319,7 @@ pub fn functions() -> Vec<Function> {
             purpose: "A measurement command. Its last non-empty stdout line is a JSON object; \
                       `pass = false` vetoes the result and numeric `score` feeds `grade()` and \
                       `top_k()`.",
-            positional: None,
+            positional: Some("name"),
             kwargs: with(
                 vec![
                     name_kwarg(),
@@ -374,11 +374,42 @@ pub fn functions() -> Vec<Function> {
             lane: Lane::Common,
             purpose: "Defaults for `workflow(defaults = ...)`.",
             positional: None,
-            kwargs: vec![Kwarg::new(
-                "required",
-                "bool",
-                "False makes every task advisory unless it sets `required = True`.",
-            )],
+            kwargs: vec![
+                Kwarg::new(
+                    "required",
+                    "bool",
+                    "False makes every task advisory unless it sets `required = True`.",
+                ),
+                Kwarg::new(
+                    "isolated",
+                    "bool",
+                    "Default `isolated` for agent, skill, command, and evaluate tasks.",
+                ),
+                Kwarg::new(
+                    "timeout",
+                    "str",
+                    "Default per-attempt timeout (e.g. `10m`) for agent, skill, command, and \
+                     evaluate tasks.",
+                ),
+                Kwarg::new(
+                    "repair",
+                    "int",
+                    format!(
+                        "Default repair turns (0 to {MAX_REPAIR_CEILING}) for agent and skill \
+                         tasks."
+                    ),
+                ),
+                Kwarg::new(
+                    "sandbox",
+                    "str",
+                    "Default `[agent.sandbox.<name>]` for agent and skill tasks.",
+                ),
+                Kwarg::new(
+                    "join",
+                    "\"all\" | \"passed\" | \"settled\"",
+                    "Default dependency join for agent, skill, command, evaluate, and route tasks.",
+                ),
+            ],
         },
         Function {
             name: "send_back",
@@ -422,7 +453,7 @@ pub fn functions() -> Vec<Function> {
             lane: Lane::Common,
             purpose: "Publish a rendered template to a controller-configured destination. The \
                       workflow selects a destination key, never an endpoint or a credential.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 name_kwarg(),
                 Kwarg::new(
@@ -458,7 +489,7 @@ pub fn functions() -> Vec<Function> {
             lane: Lane::Common,
             purpose: "Declare a durable agent conversation. Tasks that share one run serially \
                       under one agent config, across dependency order and loop iterations.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 Kwarg::new(
                     "name",
@@ -547,7 +578,7 @@ pub fn functions() -> Vec<Function> {
             name: "propose",
             lane: Lane::Scored,
             purpose: "The loop's candidate-producing agent turn.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 name_kwarg(),
                 Kwarg::new(
@@ -563,7 +594,7 @@ pub fn functions() -> Vec<Function> {
             lane: Lane::Scored,
             purpose: "Make the candidate live through the configured world. A failure means \
                       unscoreable, not worse.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 name_kwarg(),
                 Kwarg::new("depends_on", "list[task]", "Dependencies."),
@@ -573,7 +604,7 @@ pub fn functions() -> Vec<Function> {
             name: "measure",
             lane: Lane::Scored,
             purpose: "Run the manifest's frozen judge as one opaque measurement task.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 name_kwarg(),
                 Kwarg::new("depends_on", "list[task]", "Dependencies."),
@@ -584,7 +615,7 @@ pub fn functions() -> Vec<Function> {
             lane: Lane::Scored,
             purpose: "Fold evaluation evidence into a measurement. Evidence includes tasks that \
                       failed or never ran, which is what the score source alone cannot see.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 name_kwarg(),
                 Kwarg::new("score", "task", "The task whose score the decision uses."),
@@ -610,7 +641,7 @@ pub fn functions() -> Vec<Function> {
             lane: Lane::Scored,
             purpose: "Apply the engine's keep-or-discard rule to a measurement. An `autoresearch` \
                       workflow must end here.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 name_kwarg(),
                 Kwarg::new("measurement", "task", "The measurement being ruled on."),
@@ -625,7 +656,7 @@ pub fn functions() -> Vec<Function> {
             name: "top_k",
             lane: Lane::Scored,
             purpose: "Engine-owned reducer: the best `k` dependency outputs by numeric score.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 name_kwarg(),
                 Kwarg::new("k", "int", "How many dependencies survive."),
@@ -642,7 +673,7 @@ pub fn functions() -> Vec<Function> {
                       with `when`. Every label of a question some `when` refers to, \
                       `\"uncertain\"` included, must be listed by a `when` or by the question's \
                       `drop`.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 name_kwarg(),
                 Kwarg::new(
@@ -700,7 +731,7 @@ pub fn functions() -> Vec<Function> {
                       run and \
                       settles as it ended; its output is the target's result and its files are \
                       the target's result files.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 name_kwarg(),
                 Kwarg::new(
@@ -757,7 +788,7 @@ pub fn functions() -> Vec<Function> {
                       target is a `tekton(...)` from `@crucible//calls`. The watch adds every run that appears within `appear`, passes once every \
                       matched run passed, fails as soon as one fails, and never cancels a run. Its \
                       output has `runs` and, per expected run, the results it declares.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 name_kwarg(),
                 Kwarg::new(

@@ -94,7 +94,7 @@ impl<'v> StarlarkValue<'v> for TaskValue {
                 }),
             });
         }
-        if attribute == FILES_ATTRIBUTE && !self.0.emits.names().iter().any(|f| f == attribute) {
+        if attribute == FILES_ATTRIBUTE {
             return Some(heap.alloc(FilesValue {
                 task: self.0.name.clone(),
                 declared: self.0.emits_files.iter().map(|f| f.path.clone()).collect(),
@@ -635,9 +635,14 @@ impl Display for OthersValue {
 impl<'v> StarlarkValue<'v> for OthersValue {}
 
 /// `task_defaults(...)`: what a task takes for an argument it does not set.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct TaskDefaults {
     pub(crate) required: Option<bool>,
+    pub(crate) isolated: Option<bool>,
+    pub(crate) timeout: Option<TaskTimeout>,
+    pub(crate) repair: Option<u32>,
+    pub(crate) sandbox: Option<String>,
+    pub(crate) join: Option<crate::plan::ir::Join>,
 }
 
 #[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
