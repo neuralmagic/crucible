@@ -30,6 +30,13 @@ pub(crate) struct NoValidVerdict {
     exit: String,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{} has {count} pending migration(s); rerun with --write to apply", .path.display())]
+struct PendingMigrations {
+    path: std::path::PathBuf,
+    count: usize,
+}
+
 const MERMAID_COMMAND_PREVIEW_CHARS: usize = 72;
 
 /// Compile scope-time workflow authoring syntax. JSON on stdout is stable enough for a
@@ -56,6 +63,42 @@ pub fn compile_workflow(
         eprintln!("embedded schema: {}", schema_file.display());
     }
     print!("{}", compiled.canonical_json);
+    Ok(())
+}
+
+pub fn migrate_workflow(file: &Path, write: bool, check: bool, skip_verify: bool) -> Result<()> {
+    let source = std::fs::read_to_string(file)
+        .with_context(|| format!("reading workflow {}", file.display()))?;
+    let migration = if skip_verify {
+        crate::plan::starlark::migrate::migrate_source(&source, file)?
+    } else {
+        crate::plan::starlark::migrate::migrate_and_verify(
+            &source,
+            file,
+            crate::plan::starlark::parent_or_cwd(file),
+        )?
+    };
+    for change in &migration.changes {
+        eprintln!("migrated: {change}");
+    }
+    if check {
+        if migration.changed() {
+            return Err(PendingMigrations {
+                path: file.to_path_buf(),
+                count: migration.changes.len(),
+            }
+            .into());
+        }
+        return Ok(());
+    }
+    if write {
+        if migration.changed() {
+            std::fs::write(file, &migration.source)
+                .with_context(|| format!("writing migrated workflow {}", file.display()))?;
+        }
+        return Ok(());
+    }
+    print!("{}", migration.source);
     Ok(())
 }
 

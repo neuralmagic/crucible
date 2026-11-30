@@ -8,6 +8,7 @@ pub mod error;
 pub(crate) mod globals;
 pub mod idents;
 mod loader;
+pub mod migrate;
 pub mod params;
 pub mod placeholder;
 pub mod reference;

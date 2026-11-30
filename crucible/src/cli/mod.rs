@@ -294,6 +294,29 @@ pub(crate) enum PlanAction {
         #[arg(long)]
         file: PathBuf,
     },
+    #[command(
+        about = "Rewrite deprecated workflow DSL syntax in a Starlark source file and verify the compiled graph is unchanged."
+    )]
+    Migrate {
+        #[arg(long, help = "The workflow source to migrate.")]
+        file: PathBuf,
+        #[arg(
+            long,
+            conflicts_with = "check",
+            help = "Write the migrated source back to --file in place instead of printing to stdout."
+        )]
+        write: bool,
+        #[arg(
+            long,
+            help = "Exit non-zero if --file has pending migrations, without modifying it."
+        )]
+        check: bool,
+        #[arg(
+            long,
+            help = "Skip compiling before and after to check IR equivalence (for library modules without a workflow() call)."
+        )]
+        skip_verify: bool,
+    },
     /// Print a frozen pack's resolved output bounds and capability disclosure as JSON, computed
     /// without executing any pack content. The controller extracts this to show an approver what
     /// a pack may write and what it can reach.

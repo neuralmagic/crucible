@@ -221,6 +221,12 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&schema)?);
                 Ok(())
             }
+            crate::cli::PlanAction::Migrate {
+                file,
+                write,
+                check,
+                skip_verify,
+            } => crate::plan::cli::migrate_workflow(file, *write, *check, *skip_verify),
             crate::cli::PlanAction::Run {
                 file,
                 params,
