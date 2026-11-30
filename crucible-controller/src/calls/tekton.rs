@@ -42,8 +42,25 @@ const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MAX_APPEAR: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
 
 pub(crate) struct TektonBackend {
-    http: reqwest::Client,
     clusters: BTreeMap<String, TektonCluster>,
+    reached: std::sync::Mutex<BTreeMap<String, Reached>>,
+    max_wall_clock: std::time::Duration,
+}
+
+/// One cluster's API and Results clients, as built from the kubeconfig text they hold.
+#[derive(Clone)]
+struct Reached {
+    kubeconfig: String,
+    api: String,
+    cluster: Cluster,
+    results: Option<Results>,
+    auth: Auth,
+}
+
+#[derive(Clone)]
+enum Auth {
+    Token(BearerToken),
+    File(std::path::PathBuf),
 }
 
 /// The fields of a `tekton` target.
@@ -80,6 +97,9 @@ fn target(target: &CallTarget) -> Result<Target<'_>, CallError> {
 }
 
 fn refused(e: TektonError) -> CallError {
+    if let Some(after) = e.retry_after() {
+        return CallError::throttled(after, e.to_string());
+    }
     match e.is_transient() {
         true => CallError::Internal(anyhow::Error::new(e)),
         false => CallError::Refused(e.to_string()),
@@ -87,14 +107,16 @@ fn refused(e: TektonError) -> CallError {
 }
 
 impl TektonBackend {
-    pub(crate) fn new(clusters: BTreeMap<String, TektonCluster>) -> Result<Self, String> {
+    pub(crate) fn new(
+        clusters: BTreeMap<String, TektonCluster>,
+        max_wall_clock: std::time::Duration,
+    ) -> Self {
         crate::install_crypto_provider();
-        let http = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| format!("building the Tekton client: {e}"))?;
-        Ok(TektonBackend { http, clusters })
+        TektonBackend {
+            clusters,
+            reached: std::sync::Mutex::new(BTreeMap::new()),
+            max_wall_clock,
+        }
     }
 
     async fn reach(
@@ -116,21 +138,33 @@ impl TektonBackend {
                         path.display()
                     ))
                 })?;
-                let (api, token) = kube_endpoint(name, &text, TokenFrom::Either).await?;
-                (api.clone(), Some((api, token)))
+                let held = self.reached.lock().ok().and_then(|reached| {
+                    reached.get(name).filter(|r| r.kubeconfig == text).cloned()
+                });
+                let reached = match held {
+                    Some(reached) => reached,
+                    None => {
+                        let reached = connect(name, cfg, text, TokenFrom::Either, None).await?;
+                        if let Ok(mut map) = self.reached.lock() {
+                            map.insert(name.to_owned(), reached.clone());
+                        }
+                        reached
+                    }
+                };
+                (reached.api.clone(), Some(reached))
             }
             Reach::Server(server) => (server.trim_end_matches('/').to_owned(), None),
         };
-        let (api, token) = match (bound, own) {
+        let reach = match (bound, own) {
             (Some(text), _) => {
-                let (api, token) = kube_endpoint(name, text, TokenFrom::Inline).await?;
-                if api != configured {
-                    return Err(CallError::Refused(format!(
-                        "the kubeconfig the target names points at {api}, and cluster {name:?} \
-                         is {configured}"
-                    )));
-                }
-                (api, token)
+                connect(
+                    name,
+                    cfg,
+                    text.to_owned(),
+                    TokenFrom::Inline,
+                    Some(&configured),
+                )
+                .await?
             }
             (None, Some(own)) => own,
             (None, None) => {
@@ -140,12 +174,36 @@ impl TektonBackend {
                 )));
             }
         };
-        let cluster = Cluster::new(self.http.clone(), &api).map_err(refused)?;
-        let results = match &cfg.results {
-            Some(url) => Some(Results::new(self.http.clone(), url).map_err(refused)?),
-            None => None,
+        let token = match &reach.auth {
+            Auth::Token(token) => token.clone(),
+            Auth::File(file) => {
+                let text = tokio::fs::read_to_string(file).await.map_err(|e| {
+                    CallError::Refused(format!(
+                        "cluster {name:?}: reading the token file {}: {e}",
+                        file.display()
+                    ))
+                })?;
+                BearerToken::new(text.trim())
+            }
         };
-        Ok((cluster, results, token))
+        Ok((reach.cluster, reach.results, token))
+    }
+
+    fn deadline(&self, call: &CallRecord) -> Result<jiff::Timestamp, CallError> {
+        let bound = crate::calls::wall_clock(call.budget, self.max_wall_clock);
+        let started: jiff::Timestamp = call
+            .created_at
+            .parse()
+            .map_err(|e: jiff::Error| CallError::Internal(e.into()))?;
+        jiff::SignedDuration::try_from(bound)
+            .ok()
+            .and_then(|bound| started.checked_add(bound).ok())
+            .ok_or_else(|| {
+                CallError::Refused(format!(
+                    "a wall clock of {}s from {started} passes the last instant",
+                    bound.as_secs()
+                ))
+            })
     }
 }
 
@@ -157,47 +215,80 @@ enum TokenFrom {
     Inline,
 }
 
-async fn kube_endpoint(
+async fn connect(
     name: &str,
-    text: &str,
+    cfg: &TektonCluster,
+    text: String,
     from: TokenFrom,
-) -> Result<(String, BearerToken), CallError> {
-    use secrecy::ExposeSecret;
+    expected_api: Option<&str>,
+) -> Result<Reached, CallError> {
     let refused = |e: &dyn std::fmt::Display| CallError::Refused(format!("cluster {name:?}: {e}"));
-    let kubeconfig = kube::config::Kubeconfig::from_yaml(text).map_err(|e| refused(&e))?;
+    let kubeconfig = kube::config::Kubeconfig::from_yaml(&text).map_err(|e| refused(&e))?;
     let config = kube::Config::from_custom_kubeconfig(
         kubeconfig,
         &kube::config::KubeConfigOptions::default(),
     )
     .await
     .map_err(|e| refused(&e))?;
-    let token = match (&config.auth_info.token, &config.auth_info.token_file) {
-        (Some(token), _) => token.expose_secret().to_owned(),
+    let auth = match (&config.auth_info.token, &config.auth_info.token_file) {
+        (Some(token), _) => {
+            use secrecy::ExposeSecret;
+            Auth::Token(BearerToken::new(token.expose_secret()))
+        }
         (None, Some(_)) if from == TokenFrom::Inline => {
             return Err(refused(
                 &"the kubeconfig the target names reads its token from a file; it must hold the \
                   token inline",
             ));
         }
-        (None, Some(file)) => tokio::fs::read_to_string(file)
-            .await
-            .map_err(|e| refused(&e))?
-            .trim()
-            .to_owned(),
+        (None, Some(file)) => Auth::File(std::path::PathBuf::from(file)),
         (None, None) => {
             return Err(refused(
                 &"the current context holds no bearer token; sign in again",
             ));
         }
     };
-    Ok((
-        config
-            .cluster_url
-            .to_string()
-            .trim_end_matches('/')
-            .to_owned(),
-        BearerToken::new(token),
-    ))
+    let api = config
+        .cluster_url
+        .to_string()
+        .trim_end_matches('/')
+        .to_owned();
+    if let Some(configured) = expected_api
+        && api != configured
+    {
+        return Err(CallError::Refused(format!(
+            "the kubeconfig the target names points at {api}, and cluster {name:?} \
+             is {configured}"
+        )));
+    }
+    let http = http_client(&config).map_err(|e| refused(&e))?;
+    let cluster = Cluster::new(http.clone(), &api).map_err(|e| refused(&e))?;
+    let results = match &cfg.results {
+        Some(url) => Some(Results::new(http, url).map_err(|e| refused(&e))?),
+        None => None,
+    };
+    Ok(Reached {
+        kubeconfig: text,
+        api,
+        cluster,
+        results,
+        auth,
+    })
+}
+
+fn http_client(config: &kube::Config) -> Result<reqwest::Client, reqwest::Error> {
+    let roots = config
+        .root_cert
+        .iter()
+        .flatten()
+        .map(|der| reqwest::Certificate::from_der(der))
+        .collect::<Result<Vec<_>, _>>()?;
+    reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .tls_certs_merge(roots)
+        .tls_danger_accept_invalid_certs(config.accept_invalid_certs)
+        .build()
 }
 
 /// What a watch keeps between polls in its call's detail.
@@ -281,7 +372,7 @@ fn results_due(window_open: bool, read_at: Option<&str>, now: jiff::Timestamp) -
 fn settle(
     now: jiff::Timestamp,
     window_closes_at: jiff::Timestamp,
-    deadline: Option<jiff::Timestamp>,
+    deadline: jiff::Timestamp,
     expected: &[TektonExpected],
     seen: &BTreeMap<String, Seen>,
 ) -> Option<Outcome> {
@@ -300,7 +391,7 @@ fn settle(
         .filter(|(_, s)| s.state == RunState::Running)
         .map(|(name, _)| name.as_str())
         .collect();
-    if deadline.is_some_and(|d| now >= d) {
+    if now >= deadline {
         return Some(Outcome::failed(match unended.is_empty() {
             true => "the watch timed out before every run appeared".to_owned(),
             false => format!("the watch timed out; still running: {}", unended.join(", ")),
@@ -578,6 +669,7 @@ impl TargetBackend for TektonBackend {
     async fn poll(&self, ctx: &CallCtx, call: &CallRecord) -> Result<Polled, CallError> {
         let t = target(&call.target)?;
         let (cluster_name, commit, mut detail) = watch_of(call)?;
+        let deadline = self.deadline(call)?;
         let bound = crate::calls::credential::bound(ctx, &call.target, Some(call)).await?;
         let (cluster, results, token) = self.reach(&cluster_name, bound.as_deref()).await?;
         let now = jiff::Timestamp::now();
@@ -713,16 +805,6 @@ impl TargetBackend for TektonBackend {
             );
         }
 
-        let deadline = call
-            .budget
-            .and_then(|b| b.wall_clock_secs)
-            .and_then(|secs| {
-                call.created_at
-                    .parse::<jiff::Timestamp>()
-                    .ok()?
-                    .checked_add(jiff::SignedDuration::from_secs(i64::try_from(secs).ok()?))
-                    .ok()
-            });
         let outcome = settle(now, closes, deadline, t.expected, &seen);
         let mut recorded = Map::new();
         recorded.insert(
@@ -840,9 +922,45 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::calls::tekton::{
-        EndedAs, EndedRun, Matched, RunView, Seen, WatchDetail, appear_window, interface_of,
-        results_due, settle,
+        EndedAs, EndedRun, Matched, RunView, Seen, TektonBackend, WatchDetail, appear_window,
+        interface_of, refused, results_due, settle,
     };
+    use crate::calls::{CallError, CallRecord};
+
+    fn answered(status: u16, retry_after: Option<u64>) -> crucible_ci::tekton::TektonError {
+        crucible_ci::tekton::TektonError::Status {
+            doing: "listing PipelineRuns".into(),
+            status,
+            body: String::new(),
+            retry_after: retry_after.map(std::time::Duration::from_secs),
+        }
+    }
+
+    #[test]
+    fn a_throttled_cluster_is_asked_again_after_the_wait_it_names() {
+        for status in [429, 503] {
+            assert!(matches!(
+                refused(answered(status, Some(45))),
+                CallError::Throttled { after, .. } if after.as_secs() == 45
+            ));
+        }
+        assert!(matches!(
+            refused(answered(429, Some(86_400))),
+            CallError::Throttled { after, .. } if after.as_secs() == 600
+        ));
+        assert!(matches!(
+            refused(answered(429, None)),
+            CallError::Internal(_)
+        ));
+        assert!(matches!(
+            refused(answered(500, None)),
+            CallError::Internal(_)
+        ));
+        assert!(matches!(
+            refused(answered(403, None)),
+            CallError::Refused(_)
+        ));
+    }
 
     fn at(secs: i64) -> jiff::Timestamp {
         jiff::Timestamp::from_second(1_800_000_000 + secs).expect("in range")
@@ -891,12 +1009,12 @@ mod tests {
     fn nothing_settles_while_the_window_is_open_and_runs_pass() {
         let exp = expected(&["server", "operator"]);
         let s = seen(vec![("server", ended(Verdict::Passed, Some("sha256:a")))]);
-        assert_eq!(settle(at(0), at(600), None, &exp, &s), None);
+        assert_eq!(settle(at(0), at(600), at(86_400), &exp, &s), None);
         let s = seen(vec![
             ("server", ended(Verdict::Passed, Some("sha256:a"))),
             ("operator", running()),
         ]);
-        assert_eq!(settle(at(700), at(600), None, &exp, &s), None);
+        assert_eq!(settle(at(700), at(600), at(86_400), &exp, &s), None);
     }
 
     #[test]
@@ -906,21 +1024,21 @@ mod tests {
             ("server", ended(Verdict::Failed, None)),
             ("operator", running()),
         ]);
-        let out = settle(at(0), at(600), None, &exp, &s).expect("settled");
+        let out = settle(at(0), at(600), at(86_400), &exp, &s).expect("settled");
         assert_eq!(out.status, CallStatus::Failed);
         assert!(out.note.starts_with("server failed: "), "{}", out.note);
         let s = seen(vec![("server", ended(Verdict::Cancelled, None))]);
-        let out = settle(at(0), at(600), None, &exp, &s).expect("settled");
+        let out = settle(at(0), at(600), at(86_400), &exp, &s).expect("settled");
         assert!(out.note.contains("was cancelled"));
     }
 
     #[test]
     fn the_window_closing_settles_on_missing_or_passing_runs() {
         let exp = expected(&["server", "operator"]);
-        let none = settle(at(601), at(600), None, &exp, &BTreeMap::new()).expect("settled");
+        let none = settle(at(601), at(600), at(86_400), &exp, &BTreeMap::new()).expect("settled");
         assert!(none.note.starts_with("no PipelineRun appeared"));
         let one = seen(vec![("server", ended(Verdict::Passed, Some("sha256:a")))]);
-        let missing = settle(at(601), at(600), None, &exp, &one).expect("settled");
+        let missing = settle(at(601), at(600), at(86_400), &exp, &one).expect("settled");
         assert_eq!(
             missing.note,
             "no run appeared for operator within the appearance window"
@@ -929,7 +1047,7 @@ mod tests {
             ("server", ended(Verdict::Passed, Some("sha256:a"))),
             ("operator", ended(Verdict::Passed, Some("sha256:b"))),
         ]);
-        let passed = settle(at(601), at(600), None, &exp, &both).expect("settled");
+        let passed = settle(at(601), at(600), at(86_400), &exp, &both).expect("settled");
         assert_eq!(passed.status, CallStatus::Passed);
         assert_eq!(passed.result["server"], json!({"IMAGE_DIGEST": "sha256:a"}));
         let dashed = expected(&["odh-server"]);
@@ -937,7 +1055,7 @@ mod tests {
             "odh-server",
             ended(Verdict::Passed, Some("sha256:c")),
         )]);
-        let out = settle(at(601), at(600), None, &dashed, &one).expect("settled");
+        let out = settle(at(601), at(600), at(86_400), &dashed, &one).expect("settled");
         assert_eq!(
             out.result["odh_server"],
             json!({"IMAGE_DIGEST": "sha256:c"})
@@ -951,7 +1069,7 @@ mod tests {
             ("server", ended(Verdict::Passed, None)),
             ("operator", ended(Verdict::Passed, Some("sha256:b"))),
         ]);
-        let lacking = settle(at(601), at(600), None, &exp, &no_digest).expect("settled");
+        let lacking = settle(at(601), at(600), at(86_400), &exp, &no_digest).expect("settled");
         assert_eq!(lacking.status, CallStatus::Failed);
         assert!(lacking.note.contains("IMAGE_DIGEST"));
     }
@@ -959,7 +1077,7 @@ mod tests {
     #[test]
     fn unexpected_runs_count_but_return_no_results() {
         let s = seen(vec![("lint", ended(Verdict::Passed, None))]);
-        let out = settle(at(601), at(600), None, &[], &s).expect("settled");
+        let out = settle(at(601), at(600), at(86_400), &[], &s).expect("settled");
         assert_eq!(out.status, CallStatus::Passed);
         assert_eq!(
             out.result,
@@ -971,7 +1089,7 @@ mod tests {
     fn the_wall_clock_ends_a_watch_naming_what_still_runs() {
         let exp = expected(&["server"]);
         let s = seen(vec![("server", running())]);
-        let out = settle(at(4000), at(600), Some(at(3600)), &exp, &s).expect("settled");
+        let out = settle(at(4000), at(600), at(3600), &exp, &s).expect("settled");
         assert_eq!(out.note, "the watch timed out; still running: server");
     }
 
@@ -1053,15 +1171,17 @@ mod tests {
     }
 
     fn backend(reach: crate::calls::tekton::cluster::Reach) -> crate::calls::tekton::TektonBackend {
-        crate::calls::tekton::TektonBackend::new(BTreeMap::from([(
-            "konflux".to_owned(),
-            crate::calls::tekton::cluster::TektonCluster {
-                reach,
-                results: None,
-                grants: BTreeMap::new(),
-            },
-        )]))
-        .expect("backend")
+        crate::calls::tekton::TektonBackend::new(
+            BTreeMap::from([(
+                "konflux".to_owned(),
+                crate::calls::tekton::cluster::TektonCluster {
+                    reach,
+                    results: None,
+                    grants: BTreeMap::new(),
+                },
+            )]),
+            std::time::Duration::from_secs(4 * 3600),
+        )
     }
 
     #[tokio::test]
@@ -1191,5 +1311,218 @@ mod tests {
             Reach::Kubeconfig("/etc/crucible/kubeconfig".into())
         );
         assert!(clusters(&["k=http://api.example.com".to_owned()], &[], &[]).is_err());
+    }
+
+    struct Apiserver {
+        server: crate::agent_auth::people::cimd::testing::DocServer,
+        tokens: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    async fn apiserver() -> Apiserver {
+        let tokens = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = tokens.clone();
+        let app = axum::Router::new().route(
+            "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+            axum::routing::post(move |headers: axum::http::HeaderMap| {
+                let heard = heard.clone();
+                async move {
+                    let token = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    heard.lock().unwrap().push(token);
+                    axum::Json(json!({"status": {"allowed": true}}))
+                }
+            }),
+        );
+        Apiserver {
+            server: crate::agent_auth::people::cimd::testing::DocServer::start(app).await,
+            tokens,
+        }
+    }
+
+    fn kubeconfig_with_ca(server: &str, ca: Option<&[u8]>, user: &str) -> String {
+        use base64::Engine as _;
+        let ca = ca.map_or(String::new(), |pem| {
+            format!(
+                "\n    certificate-authority-data: {}",
+                base64::engine::general_purpose::STANDARD.encode(pem)
+            )
+        });
+        format!(
+            "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: {server}{ca}\n\
+             users:\n- name: u\n  user:\n{user}\ncontexts:\n- name: x\n  context:\n    cluster: c\n    user: u\n\
+             current-context: x\n"
+        )
+    }
+
+    fn file_backend(kubeconfig: &std::path::Path) -> TektonBackend {
+        backend(crate::calls::tekton::cluster::Reach::Kubeconfig(
+            kubeconfig.to_path_buf(),
+        ))
+    }
+
+    async fn asks(backend: &TektonBackend) -> Result<bool, CallError> {
+        let (cluster, _, token) = backend.reach("konflux", None).await?;
+        cluster
+            .may(
+                &token,
+                &crucible_ci::tekton::Namespace::parse("tenant").unwrap(),
+                "list",
+            )
+            .await
+            .map_err(refused)
+    }
+
+    #[tokio::test]
+    async fn a_cluster_behind_a_private_ca_is_reached_through_its_kubeconfig() {
+        let api = apiserver().await;
+        let url = format!("https://127.0.0.1:{}", api.server.addr.port());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kubeconfig");
+
+        std::fs::write(&path, kubeconfig_with_ca(&url, None, "    token: sha256~a")).unwrap();
+        let untrusted = file_backend(&path);
+        assert!(matches!(
+            asks(&untrusted).await,
+            Err(CallError::Internal(_))
+        ));
+        assert!(api.tokens.lock().unwrap().is_empty());
+
+        std::fs::write(
+            &path,
+            kubeconfig_with_ca(&url, Some(api.server.root_pem()), "    token: sha256~a"),
+        )
+        .unwrap();
+        assert!(asks(&untrusted).await.unwrap());
+        assert_eq!(*api.tokens.lock().unwrap(), ["Bearer sha256~a"]);
+
+        std::fs::write(
+            &path,
+            kubeconfig_with_ca(&url, None, "    token: sha256~b").replace(
+                "    server:",
+                "    insecure-skip-tls-verify: true\n    server:",
+            ),
+        )
+        .unwrap();
+        assert!(asks(&file_backend(&path)).await.unwrap());
+        assert_eq!(
+            *api.tokens.lock().unwrap(),
+            ["Bearer sha256~a", "Bearer sha256~b"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reached_cluster_is_kept_until_its_kubeconfig_changes_and_rereads_its_token_file() {
+        let api = apiserver().await;
+        let url = format!("https://127.0.0.1:{}", api.server.addr.port());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kubeconfig");
+        let token = dir.path().join("token");
+        std::fs::write(&token, "sha256~first\n").unwrap();
+        let user = format!("    tokenFile: {}", token.display());
+        std::fs::write(
+            &path,
+            kubeconfig_with_ca(&url, Some(api.server.root_pem()), &user),
+        )
+        .unwrap();
+        let backend = file_backend(&path);
+
+        assert!(asks(&backend).await.unwrap());
+        let held = |backend: &TektonBackend| {
+            backend
+                .reached
+                .lock()
+                .unwrap()
+                .get("konflux")
+                .map(|r| r.kubeconfig.clone())
+        };
+        let first = held(&backend).expect("reached");
+
+        std::fs::write(&token, "sha256~rotated\n").unwrap();
+        assert!(asks(&backend).await.unwrap());
+        assert_eq!(held(&backend).as_deref(), Some(first.as_str()));
+        assert_eq!(
+            *api.tokens.lock().unwrap(),
+            ["Bearer sha256~first", "Bearer sha256~rotated"]
+        );
+
+        std::fs::write(
+            &path,
+            kubeconfig_with_ca(
+                &url,
+                Some(api.server.root_pem()),
+                "    token: sha256~static",
+            ),
+        )
+        .unwrap();
+        assert!(asks(&backend).await.unwrap());
+        assert_ne!(held(&backend), Some(first));
+        assert_eq!(
+            api.tokens.lock().unwrap().last().map(String::as_str),
+            Some("Bearer sha256~static")
+        );
+
+        std::fs::write(
+            &path,
+            kubeconfig_with_ca(&url, None, "    username: someone"),
+        )
+        .unwrap();
+        assert!(matches!(
+            asks(&backend).await,
+            Err(CallError::Refused(note)) if note.contains("no bearer token")
+        ));
+    }
+
+    fn watch(budget: Option<u64>) -> CallRecord {
+        CallRecord {
+            id: crucible_contract::calls::CallId("c".into()),
+            parent_run: "r".into(),
+            task: "t".into(),
+            instance: None,
+            attempt: 1,
+            alias: crucible_contract::calls::CallAlias::parse("images").unwrap(),
+            kind: crucible_contract::calls::CallKind::Tekton,
+            target: crucible_contract::calls::CallTarget::Tekton {
+                cluster: "konflux".into(),
+                namespace: "tenant".into(),
+                repository: "server".into(),
+                event: None,
+                expected: Vec::new(),
+                kubeconfig: None,
+            },
+            interface: interface_of(&[]),
+            handle: None,
+            detail: json!({}),
+            budget: budget.map(|secs| crucible_contract::calls::CallBudget {
+                cost_usd: None,
+                wall_clock_secs: Some(secs),
+            }),
+            status: CallStatus::Running,
+            note: String::new(),
+            result: Value::Null,
+            result_files: Vec::new(),
+            progress: Default::default(),
+            link: None,
+            created_at: at(0).to_string(),
+        }
+    }
+
+    #[test]
+    fn a_watch_ends_by_its_own_wall_clock_or_the_controllers_whichever_is_sooner() {
+        let backend = file_backend(std::path::Path::new("/nonexistent"));
+        let deadline = |budget| backend.deadline(&watch(budget)).unwrap();
+        assert_eq!(deadline(None), at(4 * 3600));
+        assert_eq!(deadline(Some(0)), at(4 * 3600));
+        assert_eq!(deadline(Some(600)), at(600));
+        assert_eq!(deadline(Some(999_999)), at(4 * 3600));
+        assert_eq!(deadline(Some(u64::MAX)), at(4 * 3600));
+        let mut garbled = watch(None);
+        garbled.created_at = "yesterday".into();
+        assert!(matches!(
+            backend.deadline(&garbled),
+            Err(CallError::Internal(_))
+        ));
     }
 }

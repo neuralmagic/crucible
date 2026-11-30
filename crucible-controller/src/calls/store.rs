@@ -289,6 +289,12 @@ pub(crate) async fn owe_cancel(pool: &PgPool, id: &CallId, owed: bool) -> Result
 
 const DUE: &str = "handle IS NOT NULL AND (ended_at IS NULL OR cancel_owed)";
 
+pub(crate) struct DueCall {
+    pub record: CallRecord,
+    pub cancel_owed: bool,
+    pub cancel_attempts: u32,
+}
+
 pub(crate) async fn earliest_due(pool: &PgPool) -> Result<Option<String>> {
     sqlx::query_scalar(const_format::formatcp!(
         "SELECT MIN(COALESCE(next_poll_at, updated_at)) FROM call_target_runs WHERE {DUE}"
@@ -298,9 +304,9 @@ pub(crate) async fn earliest_due(pool: &PgPool) -> Result<Option<String>> {
     .context("reading when the next call is due")
 }
 
-pub(crate) async fn due(pool: &PgPool, now: &str, limit: i64) -> Result<Vec<(CallRecord, bool)>> {
+pub(crate) async fn due(pool: &PgPool, now: &str, limit: i64) -> Result<Vec<DueCall>> {
     let rows = sqlx::query(const_format::formatcp!(
-        "SELECT {COLUMNS}, cancel_owed FROM call_target_runs \
+        "SELECT {COLUMNS}, cancel_owed, cancel_attempts FROM call_target_runs \
          WHERE {DUE} AND COALESCE(next_poll_at, updated_at) <= $1 \
          ORDER BY COALESCE(next_poll_at, updated_at), id LIMIT $2"
     ))
@@ -310,8 +316,68 @@ pub(crate) async fn due(pool: &PgPool, now: &str, limit: i64) -> Result<Vec<(Cal
     .await
     .context("listing the calls due a refresh")?;
     rows.iter()
-        .map(|row| Ok((decode(row)?, row.try_get("cancel_owed")?)))
+        .map(|row| {
+            let attempts: i32 = row.try_get("cancel_attempts")?;
+            Ok(DueCall {
+                record: decode(row)?,
+                cancel_owed: row.try_get("cancel_owed")?,
+                cancel_attempts: u32::try_from(attempts)
+                    .context("a stored cancel_attempts is negative")?,
+            })
+        })
         .collect()
+}
+
+pub(crate) async fn orphaned_open(pool: &PgPool, limit: i64) -> Result<Vec<CallRecord>> {
+    let rows = sqlx::query(
+        "SELECT c.id, c.parent_run, c.task, c.instance, c.attempt, c.alias, c.kind, c.target, \
+         c.interface, c.handle, c.detail, c.budget, c.status, c.note, c.result, c.result_files, \
+         c.progress, c.link, c.created_at \
+         FROM call_target_runs c JOIN runs r ON r.run_id = c.parent_run \
+         WHERE c.ended_at IS NULL AND r.status <> 'running' \
+         ORDER BY c.created_at, c.id LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .context("listing open calls of ended parent runs")?;
+    rows.iter().map(decode).collect()
+}
+
+pub(crate) async fn settle_stale_claims(pool: &PgPool, cutoff: &str, now: &str) -> Result<u64> {
+    let note = "this controller lost the dispatch before it recorded a target; a target may have \
+                started that it does not follow";
+    let res = sqlx::query(
+        "UPDATE call_target_runs \
+         SET status = 'failed', note = $1, updated_at = $2, ended_at = $2 \
+         WHERE handle IS NULL AND ended_at IS NULL AND created_at < $3",
+    )
+    .bind(note)
+    .bind(now)
+    .bind(cutoff)
+    .execute(pool)
+    .await
+    .context("settling stale unclaimed calls")?;
+    Ok(res.rows_affected())
+}
+
+pub(crate) async fn record_cancel_attempt(
+    pool: &PgPool,
+    id: &CallId,
+    next_poll_at: &str,
+) -> Result<u32> {
+    let attempts: i32 = sqlx::query_scalar(
+        "UPDATE call_target_runs \
+         SET cancel_attempts = cancel_attempts + 1, updated_at = $2, next_poll_at = $3 \
+         WHERE id = $1 RETURNING cancel_attempts",
+    )
+    .bind(&id.0)
+    .bind(crate::clock::now_rfc3339())
+    .bind(next_poll_at)
+    .fetch_one(pool)
+    .await
+    .context("recording a failed cancel attempt")?;
+    u32::try_from(attempts).context("a stored cancel_attempts is negative")
 }
 
 pub(crate) async fn poll_at(pool: &PgPool, id: &CallId, at: &str) -> Result<()> {

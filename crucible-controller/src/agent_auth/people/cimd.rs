@@ -465,8 +465,8 @@ pub(crate) mod testing {
     /// Another host the same server answers for, which no test allowlists.
     pub const OTHER_HOST: &str = "elsewhere.example";
 
-    /// An HTTPS server for `DOC_HOST` and `OTHER_HOST` on 127.0.0.1, with its own self-signed
-    /// certificate.
+    /// An HTTPS server for `DOC_HOST`, `OTHER_HOST` and its own address on 127.0.0.1, with its own
+    /// self-signed certificate.
     pub struct DocServer {
         pub addr: SocketAddr,
         root: Vec<u8>,
@@ -502,9 +502,12 @@ pub(crate) mod testing {
     impl DocServer {
         pub async fn start(app: axum::Router) -> Self {
             crate::install_crypto_provider();
-            let issued =
-                rcgen::generate_simple_self_signed(vec![DOC_HOST.into(), OTHER_HOST.into()])
-                    .unwrap();
+            let issued = rcgen::generate_simple_self_signed(vec![
+                DOC_HOST.into(),
+                OTHER_HOST.into(),
+                Ipv4Addr::LOCALHOST.to_string(),
+            ])
+            .unwrap();
             let key =
                 rustls::pki_types::PrivateKeyDer::try_from(issued.signing_key.serialize_der())
                     .unwrap();
@@ -533,6 +536,10 @@ pub(crate) mod testing {
         /// `https://<host>:<port><path>`.
         pub fn url(&self, host: &str, path: &str) -> String {
             format!("https://{host}:{}{path}", self.addr.port())
+        }
+
+        pub fn root_pem(&self) -> &[u8] {
+            &self.root
         }
 
         /// A client builder that trusts this server and finds both hosts on it.

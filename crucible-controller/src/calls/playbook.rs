@@ -20,15 +20,15 @@ use crate::calls::{
 };
 use crate::playbooks::api::admission::{Admissible as _, LaunchPack, LaunchRequest, LaunchTarget};
 
-/// Launches and follows playbook target runs. Without a request's state it follows and cancels
-/// target runs but launches none.
+/// Launches and follows playbook target runs. Without a request's state it follows
+/// and cancels target runs but launches none.
 pub(crate) struct PlaybookBackend {
     state: Option<ApiState>,
 }
 
 impl PlaybookBackend {
     pub(crate) fn new(state: Option<ApiState>) -> Self {
-        PlaybookBackend { state }
+        Self { state }
     }
 }
 

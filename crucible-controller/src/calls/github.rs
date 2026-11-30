@@ -131,11 +131,7 @@ impl GithubWorkflowBackend {
     }
 
     pub fn wall_clock(&self, budget: Option<CallBudget>) -> Duration {
-        budget
-            .and_then(|b| b.wall_clock_secs)
-            .filter(|secs| *secs > 0)
-            .map(Duration::from_secs)
-            .map_or(self.max_wall_clock, |own| own.min(self.max_wall_clock))
+        crate::calls::wall_clock(budget, self.max_wall_clock)
     }
 
     pub async fn interface(&self, target: &CallTarget) -> Result<LockedCall, TargetError> {

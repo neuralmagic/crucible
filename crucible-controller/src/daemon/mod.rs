@@ -54,6 +54,7 @@ pub struct Wiring {
     completions: CompletionStream,
     /// The due-time triggers the launch loop drives. `None` runs no launch loop.
     launches: Option<Arc<dyn DueSource>>,
+    calls: Option<Arc<dyn DueSource>>,
     /// Fresh non-terminal keys for the manual reconcile-now pass (the API's kick-it-now button):
     /// the pass runs a discovery poll AND a full re-enqueue, so stuck rows re-drive immediately
     /// instead of waiting out the cadence.
@@ -163,11 +164,9 @@ pub async fn assemble(
         Arc::new(crate::daemon::overrides::PendingOverrides::new(
             db.pool().clone(),
         )),
-        Arc::new(crate::calls::refresh::CallRefresh::new(
-            db.clone(),
-            cfg.clone(),
-        )),
     ]));
+    let calls: Arc<dyn DueSource> =
+        Arc::new(crate::calls::refresh::CallRefresh::new(db.clone(), cfg));
     let mut sources: Vec<Arc<dyn DiscoverySource>> = vec![
         Arc::new(trigger_sweep(vec![Arc::new(
             crate::launches::watches::WatchTrigger::new(crate::launches::jira::trackers(
@@ -227,6 +226,7 @@ pub async fn assemble(
         discovery,
         completions,
         launches: Some(launches),
+        calls: Some(calls),
         reenqueue_all,
     }
 }
@@ -633,6 +633,7 @@ pub async fn run_led(
         discovery,
         completions,
         launches,
+        calls,
         reenqueue_all,
     } = wiring;
 
@@ -696,6 +697,24 @@ pub async fn run_led(
                 hold,
             },
             launch_wake.clone(),
+        ));
+    }
+    if let Some(calls) = calls {
+        let hold = match cfg.discovery_interval_fn.clone() {
+            Some(f) => f,
+            None => {
+                let fixed = cfg.discovery_interval;
+                Arc::new(move || fixed)
+            }
+        };
+        sources.spawn(launch_loop::run(
+            calls,
+            queue.clone(),
+            launch_loop::LaunchLoopCfg {
+                probe: cfg.launch_probe,
+                hold,
+            },
+            Arc::new(tokio::sync::Notify::new()),
         ));
     }
 
@@ -1193,6 +1212,7 @@ mod tests {
             discovery,
             completions,
             launches,
+            calls: None,
             reenqueue_all: Arc::new(move || {
                 let keys = reenqueue_keys.clone();
                 Box::pin(async move { Ok(keys) })

@@ -19,6 +19,8 @@ pub mod model;
 pub mod outcome;
 pub mod results;
 
+use std::time::Duration;
+
 use kube_core::params::{GetParams, ListParams, Patch, PatchParams, PostParams};
 use kube_core::subresource::LogParams;
 use serde::de::DeserializeOwned;
@@ -86,10 +88,30 @@ pub enum TektonError {
         doing: String,
         status: u16,
         body: String,
+        retry_after: Option<Duration>,
     },
 }
 
 impl TektonError {
+    pub(crate) async fn refusal(doing: &str, response: reqwest::Response) -> Self {
+        let status = response.status().as_u16();
+        let retry_after = crate::retry::retry_after(&response);
+        let body = response.text().await.unwrap_or_default();
+        TektonError::Status {
+            doing: doing.to_owned(),
+            status,
+            body: body.chars().take(ERR_BODY_CHARS).collect(),
+            retry_after,
+        }
+    }
+
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            TektonError::Status { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+
     pub fn is_denied(&self) -> bool {
         matches!(
             self,
@@ -347,12 +369,7 @@ impl Cluster {
         if status.is_success() {
             return Ok(response);
         }
-        let body = response.text().await.unwrap_or_default();
-        Err(TektonError::Status {
-            doing: doing.to_owned(),
-            status: status.as_u16(),
-            body: body.chars().take(ERR_BODY_CHARS).collect(),
-        })
+        Err(TektonError::refusal(doing, response).await)
     }
 }
 
@@ -362,6 +379,8 @@ fn path(template: &str, ns: &Namespace) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use crate::tekton::{Cluster, Namespace, TektonError};
 
     #[test]
@@ -392,10 +411,42 @@ mod tests {
             doing: "x".into(),
             status,
             body: String::new(),
+            retry_after: None,
         };
         assert!(status(403).is_denied() && !status(403).is_transient());
         assert!(status(401).is_denied());
         assert!(status(503).is_transient() && status(429).is_transient());
         assert!(!status(404).is_transient() && !status(404).is_denied());
+    }
+
+    fn answer(status: u16, retry: Option<&str>) -> reqwest::Response {
+        let mut builder = http::Response::builder().status(status);
+        if let Some(value) = retry {
+            builder = builder.header("retry-after", value);
+        }
+        reqwest::Response::from(builder.body("too many requests").unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_refusal_keeps_the_wait_the_api_server_asks_for() {
+        let limited = TektonError::refusal("listing PipelineRuns", answer(429, Some("45"))).await;
+        assert!(matches!(
+            &limited,
+            TektonError::Status { status: 429, body, .. } if body == "too many requests"
+        ));
+        assert_eq!(limited.retry_after(), Some(Duration::from_secs(45)));
+        assert!(limited.is_transient());
+
+        let busy = TektonError::refusal("listing PipelineRuns", answer(503, Some("3"))).await;
+        assert_eq!(busy.retry_after(), Some(Duration::from_secs(3)));
+
+        let unhinted = TektonError::refusal("listing PipelineRuns", answer(429, None)).await;
+        assert_eq!(unhinted.retry_after(), None);
+        assert!(unhinted.is_transient());
+
+        let denied = TektonError::refusal("listing PipelineRuns", answer(403, Some("45"))).await;
+        assert_eq!(denied.retry_after(), None);
+        assert!(denied.is_denied());
+        assert_eq!(TektonError::Api("x".into()).retry_after(), None);
     }
 }

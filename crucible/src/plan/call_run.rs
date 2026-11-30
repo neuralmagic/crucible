@@ -24,8 +24,10 @@ use crucible_contract::session::SessionEvent;
 
 pub const POLL_ENV: &str = "CRUCIBLE_CALL_POLL_SECS";
 const DEFAULT_POLL: Duration = Duration::from_secs(3);
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_ERROR_BACKOFF: Duration = Duration::from_secs(30);
+const MAX_LOST_WINDOW: Duration = Duration::from_secs(15 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_POLL_FAILURES: u32 = 20;
 const MAX_DISPATCH_TRIES: u32 = 10;
 const DISPATCH_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_DISPATCH_BACKOFF: Duration = Duration::from_secs(15);
@@ -570,7 +572,16 @@ pub fn run(
                 repairs: Vec::new(),
             };
         }
-        Waited::Lost(note) => return failed(format!("call {alias}: {note}")),
+        Waited::Lost(note) => {
+            return Attempt {
+                outcome: AttemptOutcome::Transport(TransportFailure::new(
+                    TransportCause::Orchestrator,
+                    format!("following call {alias}: {note}"),
+                )),
+                cost_usd: 0.0,
+                repairs: Vec::new(),
+            };
+        }
     };
     let outcome = match state.status {
         CallStatus::Passed => match publish(controller, task, &state, ctx.files) {
@@ -645,31 +656,59 @@ enum Waited {
     Lost(String),
 }
 
+fn poll_interval(base: Duration, elapsed: Duration) -> Duration {
+    let secs = elapsed.as_secs();
+    let aged = if secs < 120 {
+        base
+    } else if secs < 1800 {
+        base.max(Duration::from_secs(10))
+    } else {
+        base.max(MAX_POLL_INTERVAL)
+    };
+    aged.min(MAX_POLL_INTERVAL)
+}
+
+fn error_backoff(base: Duration, failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(5);
+    base.saturating_mul(1u32 << shift).min(MAX_ERROR_BACKOFF)
+}
+
 fn wait(
     controller: &Controller,
     call: &CallId,
     deadline: Option<crate::deadline::Deadline>,
 ) -> Waited {
-    let mut failures = 0;
+    let started = Instant::now();
+    let mut failures: u32 = 0;
+    let mut first_failure: Option<Instant> = None;
     loop {
-        match controller.state(call) {
+        let pause = match controller.state(call) {
             Ok(state) if state.status.ended() => return Waited::Ended(Box::new(state)),
-            Ok(_) => failures = 0,
+            Ok(_) => {
+                failures = 0;
+                first_failure = None;
+                poll_interval(controller.interval, started.elapsed())
+            }
             Err(error) => {
-                failures += 1;
+                let now = Instant::now();
+                failures = failures.saturating_add(1);
+                let since = *first_failure.get_or_insert(now);
                 tracing::warn!(%call, %error, failures, "polling a call failed");
-                if failures >= MAX_POLL_FAILURES {
+                let lost_for = now.duration_since(since);
+                if lost_for >= MAX_LOST_WINDOW {
                     return Waited::Lost(format!(
-                        "the controller did not answer for {failures} polls in a row: {error}"
+                        "the controller did not answer for {}s ({failures} polls): {error}",
+                        lost_for.as_secs()
                     ));
                 }
+                error_backoff(controller.interval, failures)
             }
-        }
+        };
         let now = Instant::now();
         let pause = match deadline {
             Some(deadline) if now >= deadline.at => return Waited::TimedOut(deadline),
-            Some(deadline) => controller.interval.min(deadline.at - now),
-            None => controller.interval,
+            Some(deadline) => pause.min(deadline.at - now),
+            None => pause,
         };
         std::thread::sleep(pause);
     }
@@ -975,5 +1014,34 @@ mod tests {
             DispatchError::of_status(StatusCode::FORBIDDEN, " not this run \n").note(),
             "HTTP 403 Forbidden: not this run"
         );
+    }
+
+    #[test]
+    fn poll_interval_ages_and_error_backoff_doubles_to_its_cap() {
+        use crate::plan::call_run::{error_backoff, poll_interval};
+        use std::time::Duration;
+
+        let base = Duration::from_secs(3);
+        assert_eq!(poll_interval(base, Duration::from_secs(0)), base);
+        assert_eq!(poll_interval(base, Duration::from_secs(119)), base);
+        assert_eq!(
+            poll_interval(base, Duration::from_secs(120)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            poll_interval(base, Duration::from_secs(1800)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            poll_interval(Duration::from_secs(60), Duration::from_secs(10)),
+            Duration::from_secs(30)
+        );
+
+        assert_eq!(error_backoff(base, 1), Duration::from_secs(3));
+        assert_eq!(error_backoff(base, 2), Duration::from_secs(6));
+        assert_eq!(error_backoff(base, 3), Duration::from_secs(12));
+        assert_eq!(error_backoff(base, 4), Duration::from_secs(24));
+        assert_eq!(error_backoff(base, 5), Duration::from_secs(30));
+        assert_eq!(error_backoff(base, 100), Duration::from_secs(30));
     }
 }

@@ -22,7 +22,6 @@ const PIPELINE_RUN_TYPE: &str = "tekton.dev/v1.PipelineRun";
 const TASK_RUN_TYPE: &str = "tekton.dev/v1.TaskRun";
 const PAGE_SIZE: u32 = 50;
 pub const MAX_PAGES: u32 = 10;
-const ERR_BODY_CHARS: usize = 300;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -143,12 +142,7 @@ impl Results {
             crate::trace::response(&span, &response);
             let status = response.status();
             if !status.is_success() {
-                let body = response.text().await.unwrap_or_default();
-                return Err(TektonError::Status {
-                    doing,
-                    status: status.as_u16(),
-                    body: body.chars().take(ERR_BODY_CHARS).collect(),
-                });
+                return Err(TektonError::refusal(&doing, response).await);
             }
             let records: Records = response.json().await.map_err(|source| TektonError::Http {
                 doing: doing.clone(),

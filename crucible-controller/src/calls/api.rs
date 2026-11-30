@@ -64,6 +64,13 @@ pub(crate) fn ctx(state: &ApiState) -> CallCtx {
     }
 }
 
+pub(crate) fn backends(state: &ApiState) -> Backends {
+    Backends::with_playbook(
+        crate::calls::playbook::PlaybookBackend::new(Some(state.clone())),
+        std::sync::Arc::clone(&state.call_backends),
+    )
+}
+
 /// Why a dispatch answered without a target run.
 #[derive(Debug)]
 enum NotDispatched {
@@ -171,7 +178,7 @@ async fn dispatch_call(
             request.alias
         ));
     }
-    if let Err(note) = planned(pool, &parent, tree.clone(), request).await? {
+    if let Err(note) = planned(state, &parent, tree.clone(), request).await? {
         return refused(note);
     }
     if let Err(note) = crate::calls::lock::check_bound(
@@ -249,7 +256,7 @@ async fn dispatch_call(
         Claimed::Existing(record) => return held(pool, &record).await,
         Claimed::Fresh(id) => id,
     };
-    let backends = Backends::new(state);
+    let backends = backends(state);
     let ctx = ctx(state);
     let ctx = match crate::calls::credential::named(target) {
         Some(_) => match crate::calls::credential::OnBehalf::of_parent(&ctx, &parent).await {
@@ -261,27 +268,14 @@ async fn dispatch_call(
         },
         None => ctx,
     };
-    let checked = async {
-        let backend = backends.get(target.kind())?;
-        let owner = crate::authz::model::Principal::stored(parent.owner.as_deref());
-        backend.authorize(&ctx, &owner, target).await?;
-        if locked.pin.moves() {
-            let now = backend.interface(&ctx, target).await?;
-            let digest = now
-                .interface
-                .digest()
-                .map_err(|e| CallError::Internal(e.into()))?;
-            if digest != locked.interface_digest {
-                return Err(CallError::Refused(format!(
-                    "the interface of call target {} changed since calls.lock was written: {}",
-                    request.alias,
-                    crate::calls::lock::drift(&locked.interface, &now.interface)
-                )));
-            }
-        }
-        Ok(backend)
-    }
-    .await;
+    let owner = crate::authz::model::Principal::stored(parent.owner.as_deref());
+    let checked = match backends.get(target.kind()) {
+        Ok(backend) => backend
+            .authorize(&ctx, &owner, target)
+            .await
+            .map(|()| backend),
+        Err(e) => Err(e),
+    };
     let backend = match checked {
         Ok(backend) => backend,
         Err(e) => {
@@ -376,19 +370,19 @@ async fn recorded(
 }
 
 async fn planned(
-    pool: &PgPool,
+    state: &ApiState,
     parent: &crate::calls::Parent,
     tree: crucible_contract::pack_tree::PackTree,
     request: &DispatchRequest,
 ) -> anyhow::Result<Result<(), String>> {
-    let variant = crate::launches::store::launch_variant(pool, &parent.launch).await?;
-    let compiled = match crate::calls::compile::compile_tree(tree, variant).await {
-        Ok(compiled) => compiled,
+    let variant = crate::launches::store::launch_variant(state.db.pool(), &parent.launch).await?;
+    let calls = match state.call_tasks.of(tree, variant).await {
+        Ok(calls) => calls,
         Err(CallError::Internal(e)) => return Err(e),
         Err(refused) => return Ok(Err(refused.note())),
     };
     let task = &request.task;
-    Ok(match compiled.calls.get(task) {
+    Ok(match calls.get(task) {
         None => Err(format!(
             "run {}'s plan has no call task {task:?}",
             parent.run
@@ -429,7 +423,7 @@ async fn calling_again(
     )))
 }
 
-const DISPATCH_LOST_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+pub(crate) const DISPATCH_LOST_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 async fn held(pool: &PgPool, record: &CallRecord) -> Result<DispatchResponse, NotDispatched> {
     if record.handle.is_some() {
@@ -546,14 +540,8 @@ async fn cancel(
         Err(response) => return response,
     };
     let ctx = ctx(&state);
-    match cancel_one(
-        &Backends::new(&state),
-        &ctx,
-        record,
-        "cancelled by its calling run",
-    )
-    .await
-    {
+    let backends = backends(&state);
+    match cancel_one(&backends, &ctx, record, "cancelled by its calling run").await {
         Ok(record) => answer(record),
         Err(e) => ApiError::from(e).into_response(),
     }
@@ -654,7 +642,7 @@ async fn result_file(
             "the call has not passed, so it has no result files",
         );
     }
-    let backends = Backends::new(&state);
+    let backends = backends(&state);
     let read = match backends.get(record.kind) {
         Ok(backend) => backend.result_file(&ctx(&state), &record, &path).await,
         Err(e) => Err(e),
@@ -703,10 +691,20 @@ async fn input_file(
     }
 }
 
+#[cfg(test)]
 impl Backends {
     pub(crate) fn new(state: &crate::api::state::ApiState) -> Self {
-        Backends {
-            playbook: crate::calls::playbook::PlaybookBackend::new(Some(state.clone())),
+        Backends::with_playbook(
+            crate::calls::playbook::PlaybookBackend::new(Some(state.clone())),
+            std::sync::Arc::new(crate::calls::ExternalBackends::for_state(state)),
+        )
+    }
+}
+
+#[cfg(test)]
+impl crate::calls::ExternalBackends {
+    pub(crate) fn for_state(state: &crate::api::state::ApiState) -> Self {
+        crate::calls::ExternalBackends {
             github: crate::calls::github_backend(
                 state.calls_github,
                 state.pack_pr_app.as_ref(),
@@ -721,10 +719,12 @@ impl Backends {
                 &state.forge_signed_in,
                 &state.playbook_caps.max_time,
             ),
-            tekton: state
-                .calls_tekton
-                .clone()
-                .and_then(crate::calls::tekton::TektonBackend::new),
+            tekton: state.calls_tekton.clone().map(|clusters| {
+                crate::calls::tekton::TektonBackend::new(
+                    clusters,
+                    std::time::Duration::from_secs(state.playbook_caps.max_time.secs()),
+                )
+            }),
         }
     }
 }
@@ -1943,7 +1943,7 @@ mod tests {
             .mount(&server)
             .await;
         let keys = tempfile::tempdir().expect("dir");
-        let state = ApiState {
+        let mut state = ApiState {
             calls_github: Some(crate::config::GithubToken::AppInstallation),
             pack_pr_app: Some(crate::secrets::github_app::GithubAppTokenSource::new(
                 "1",
@@ -1954,6 +1954,8 @@ mod tests {
             github_logins: crate::identity::github_logins::GithubLogins::parse(["wren-gh=wren"]),
             ..state(pool.clone())
         };
+        state.call_backends =
+            std::sync::Arc::new(crate::calls::ExternalBackends::for_state(&state));
         let interface = TargetInterface {
             params: json!({"type": "object", "properties": {}, "required": []}),
             result: vec![],

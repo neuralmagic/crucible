@@ -7,6 +7,7 @@
 
 pub mod commit;
 pub mod gitlab;
+mod retry;
 pub mod tekton;
 pub mod token;
 mod trace;

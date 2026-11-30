@@ -915,8 +915,9 @@ pub(crate) async fn save_playbook_draft(
         Err(refusal) => return refusal,
     };
     let mut files = body.files;
+    let backends = crate::calls::api::backends(&state);
     if let Err(refusal) = crate::calls::locking::into_files(
-        &crate::calls::Backends::new(&state),
+        &backends,
         &crate::calls::api::ctx(&state),
         &crate::calls::locking::Locking {
             state: &state,
