@@ -90,9 +90,9 @@ fn entry_row(entry: &Entry, style: TextStyle, p: &Paint) -> El {
         .py(1.0)
         .child(
             text(tag)
-                .font(TextStyle::new(9.5, 600.0).lh(12.0).tracking(0.4))
+                .font(p.sized(TextStyle::new(9.5, 600.0).lh(12.0).tracking(0.4)))
                 .color(ink)
-                .w(52.0),
+                .w(52.0 * p.text),
         )
         .child(
             text(body.clone())
@@ -115,9 +115,9 @@ fn queued(prompt: &str, style: TextStyle, p: &Paint) -> El {
         .center_y()
         .child(
             text("QUEUED")
-                .font(TextStyle::new(9.5, 600.0).lh(12.0).tracking(0.4))
+                .font(p.sized(TextStyle::new(9.5, 600.0).lh(12.0).tracking(0.4)))
                 .color(p.live)
-                .w(52.0),
+                .w(52.0 * p.text),
         )
         .child(
             text(prompt.to_string())

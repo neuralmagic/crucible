@@ -253,8 +253,18 @@ impl App {
 /// Return goes through the field's submit.
 pub fn palette_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
-        Key::Up => app.step_palette(-1),
-        Key::Down => app.step_palette(1),
+        Key::Up => {
+            app.step_palette(-1);
+            if let Some(open) = &app.palette {
+                tx.scroll_into_view_in("palette-list", format!("palette-{}", open.selected));
+            }
+        }
+        Key::Down => {
+            app.step_palette(1);
+            if let Some(open) = &app.palette {
+                tx.scroll_into_view_in("palette-list", format!("palette-{}", open.selected));
+            }
+        }
         Key::Escape => app.palette = None,
         _ if pressed(tx, ev).is_some_and(|s| app.keymap.command(&s) == Some(Command::Palette)) => {
             app.palette = None;
@@ -267,8 +277,18 @@ pub fn palette_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// The finder field's keys: the arrows move through hits, Escape and the finder's own key close it.
 pub fn finder_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
-        Key::Up => app.step_finder(-1),
-        Key::Down => app.step_finder(1),
+        Key::Up => {
+            app.step_finder(-1);
+            if let Some(open) = &app.remote.finder {
+                tx.scroll_into_view_in("finder-list", format!("finder-hit-{}", open.selected));
+            }
+        }
+        Key::Down => {
+            app.step_finder(1);
+            if let Some(open) = &app.remote.finder {
+                tx.scroll_into_view_in("finder-list", format!("finder-hit-{}", open.selected));
+            }
+        }
         Key::Escape => app.remote.finder = None,
         _ if pressed(tx, ev).is_some_and(|s| app.keymap.command(&s) == Some(Command::Search)) => {
             app.remote.finder = None;

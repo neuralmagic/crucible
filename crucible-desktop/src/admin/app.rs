@@ -76,6 +76,9 @@ impl crate::remote::Remote {
     /// Hands `action` to the worker and waits on its outcome.
     pub fn act(&mut self, action: Action) {
         self.desk.armed = None;
+        if let Action::CancelLaunch { key } = &action {
+            self.desk.cancelled_launch = Some(key.clone());
+        }
         self.desk.sent = Some(self.admin.acted.as_ref().map_or(0, |acted| acted.seq));
         self.desk.outcome = None;
         self.admin_client.act(action);

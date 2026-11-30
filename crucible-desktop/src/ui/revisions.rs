@@ -435,10 +435,10 @@ fn end(label: &'static str, on: bool, range: Range, version: i64, p: &Paint) -> 
         .key(format!("history-{label}-{version}"))
         .role("button")
         .label(format!("Compare {label} v{version}"))
-        .h(16.0)
-        .px(5.0)
+        .h(18.0 * p.text)
+        .px(7.0)
         .center_y()
-        .radius(p.k.radius.sm)
+        .radius(999.0)
         .fill(if on {
             p.c.bg_accent
         } else {
@@ -450,7 +450,11 @@ fn end(label: &'static str, on: bool, range: Range, version: i64, p: &Paint) -> 
         .child(
             text(label.to_string())
                 .font(p.mono(9.5, 500.0))
-                .color(if on { p.c.white } else { p.c.text_faint }),
+                .color(if on {
+                    p.c.text_contrast
+                } else {
+                    p.c.text_faint
+                }),
         );
     if on {
         chip

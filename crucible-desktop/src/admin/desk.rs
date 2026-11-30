@@ -79,6 +79,7 @@ pub struct Desk {
     pub new_key: crate::apikeys::KeyForm,
     /// The decision request a notification's button answered, until its outcome lands.
     pub quick: Option<String>,
+    pub cancelled_launch: Option<String>,
     /// The decision requests already announced; `None` until the first queue lands.
     seen: Option<HashSet<String>>,
 }
@@ -123,6 +124,7 @@ impl Default for Desk {
             rename_team: None,
             test_fire: None,
             quick: None,
+            cancelled_launch: None,
             seen: None,
         }
     }

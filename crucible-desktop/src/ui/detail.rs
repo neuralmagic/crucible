@@ -334,13 +334,29 @@ pub(crate) fn detail(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
             Err(why) => (why.clone(), p.fail),
         };
         body = body.child(
-            text(line)
-                .font(p.k.ty.small)
-                .color(color)
-                .selectable(true)
-                .selection_color(p.k.selection())
-                .truncate()
-                .key("handoff-note"),
+            row()
+                .key("handoff-note")
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(line)
+                        .font(p.k.ty.small)
+                        .color(color)
+                        .selectable(true)
+                        .selection_color(p.k.selection())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    IconButton::new(&rune_kit::glyphs::CLOSE)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .label("Dismiss")
+                        .on_press(|app: &mut App| app.run.handoff_note = None)
+                        .build(p.k)
+                        .key("handoff-note-dismiss"),
+                ),
         );
     }
 
@@ -367,28 +383,44 @@ fn cancel_button(app: &App, p: &Paint) -> Option<El> {
     let key = launch.key.clone();
     let armed_key = format!("cancel:{key}");
     let armed = app.remote.desk.armed.as_deref() == Some(armed_key.as_str());
-    Some(
-        Button::new(if armed { "Confirm cancel" } else { "Cancel" })
-            .variant(if armed {
-                ButtonVariant::Danger
+    let button = Button::new(if armed { "Confirm cancel" } else { "Cancel" })
+        .variant(if armed {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Ghost
+        })
+        .disabled(app.remote.desk.busy())
+        .on_press(move |app: &mut App| {
+            if app.remote.desk.armed.as_deref() == Some(armed_key.as_str()) {
+                app.act(crate::admin::Action::CancelLaunch { key: key.clone() });
             } else {
-                ButtonVariant::Ghost
-            })
-            .disabled(app.remote.desk.busy())
-            .on_press(move |app: &mut App| {
-                if app.remote.desk.armed.as_deref() == Some(armed_key.as_str()) {
-                    app.act(crate::admin::Action::CancelLaunch { key: key.clone() });
-                } else {
-                    app.remote.desk.armed = Some(armed_key.clone());
-                }
-            })
-            .build(p.k)
-            .key("cancel-launch"),
+                app.remote.desk.armed = Some(armed_key.clone());
+            }
+        })
+        .build(p.k)
+        .key("cancel-launch");
+    if !armed {
+        return Some(button);
+    }
+    Some(
+        row().gap(4.0).center_y().child(button).child(
+            IconButton::new(&rune_kit::glyphs::CLOSE)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Keep running")
+                .help("Keep running")
+                .on_press(|app: &mut App| app.remote.desk.armed = None)
+                .build(p.k)
+                .key("cancel-launch-disarm"),
+        ),
     )
 }
 
 /// What the last cancel came to, under the run header.
 fn cancel_note(app: &App, p: &Paint) -> Option<El> {
+    let launch = app.selected_live()?;
+    if app.remote.desk.cancelled_launch.as_deref() != Some(launch.key.as_str()) {
+        return None;
+    }
     let acted = app.remote.admin.acted.as_ref()?;
     if acted.did != crate::admin::Did::CancelLaunch {
         return None;
@@ -402,11 +434,27 @@ fn cancel_note(app: &App, p: &Paint) -> Option<El> {
         (Err(why), false) => (why.clone(), p.fail),
     };
     Some(
-        text(line)
-            .font(p.k.ty.small)
-            .color(color)
-            .truncate()
-            .key("cancel-note"),
+        row()
+            .key("cancel-note")
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                text(line)
+                    .font(p.k.ty.small)
+                    .color(color)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(
+                IconButton::new(&rune_kit::glyphs::CLOSE)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .label("Dismiss")
+                    .on_press(|app: &mut App| app.remote.desk.cancelled_launch = None)
+                    .build(p.k)
+                    .key("cancel-note-dismiss"),
+            ),
     )
 }
 
@@ -447,6 +495,9 @@ fn header(pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                         .color(p.c.text_base)
                         .selectable(true)
                         .selection_color(p.k.selection())
+                        .min_w(0.0)
+                        .shrink()
+                        .truncate()
                         .help(about),
                 )
                 .children(pane.streaming.then(|| {
@@ -630,7 +681,7 @@ fn status_stat(pane: &Pane, p: &Paint) -> El {
             .w_full()
             .gap(6.0)
             .center_y()
-            .child(stat_label("Status", p).grow(1.0))
+            .child(stat_label("Status", p).grow(1.0).min_w(0.0))
             .children(match pane.verdict {
                 Verdict::Running => Some(Spinner::new().size(14.0).color(ink).build(p.k)),
                 _ => glyph.map(|glyph| icon(glyph, 14.0).color(ink)),

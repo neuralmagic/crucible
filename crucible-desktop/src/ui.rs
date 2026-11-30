@@ -50,7 +50,7 @@ mod webhook_form;
 
 use rune::{Color, Cx, El, Icon, TextStyle, Tx, el, icon, row, text};
 
-use rune_kit::{Badge, IconButton, IconButtonVariant, Kit, Palette, StateColors};
+use rune_kit::{IconButton, IconButtonVariant, Kit, Palette, StateColors};
 use rune_theme_opencode::icons as oc;
 
 use crate::logline::LogLine;
@@ -198,7 +198,20 @@ pub(crate) fn title_flight(playbook: &str) -> String {
 
 /// A neutral tag: a task's kind, a pane's source.
 fn tag(label: &str, p: &Paint) -> El {
-    Badge::new(label).build(p.k)
+    row()
+        .role("status")
+        .label(label.to_string())
+        .h(18.0 * p.text)
+        .px(7.0)
+        .center_y()
+        .radius(999.0)
+        .fill(p.c.layer_02)
+        .border(p.hair, p.c.border_muted)
+        .child(
+            text(label.to_string())
+                .font(p.k.ty.small_medium)
+                .color(p.c.text_muted),
+        )
 }
 
 /// A tag in a status role's colours, with an optional leading icon.
@@ -207,11 +220,11 @@ fn flag(label: &str, tone: Tone, glyph: Option<&'static Icon>, p: &Paint) -> El 
     row()
         .role("status")
         .label(label.to_string())
-        .h(20.0)
-        .px(7.0)
+        .h(20.0 * p.text)
+        .px(8.0)
         .gap(4.0)
         .center_y()
-        .radius(p.k.radius.sm)
+        .radius(999.0)
         .fill(s.bg)
         .border(p.hair, s.border)
         .children(glyph.map(|g| icon(g, 12.0).color(s.icon)))
