@@ -1419,8 +1419,8 @@ way past Kueue. The object-level `spec` of each kind is also on a list, so field
 
 `normalize` (`crucible-kueue/src/manifest.rs:303`) does these steps:
 
-1. Find the kind from `apiVersion` and `kind`. Seven kinds are known: Job, RayJob,
-   LeaderWorkerSet, Deployment, StatefulSet, JobSet, PyTorchJob.
+1. Find the kind from `apiVersion` and `kind`. Eight kinds are known: Job, RayJob,
+   LeaderWorkerSet, Deployment, StatefulSet, JobSet, PyTorchJob, LLMInferenceService.
 2. Remove `status`, `uid`, `resourceVersion`, `creationTimestamp` and `managedFields`. Refuse
    `generateName`, `ownerReferences` and `finalizers`.
 3. Require `metadata.name` as a DNS-1123 label.
@@ -1605,13 +1605,14 @@ Serving kinds are never tasks. `workload_status` reports their `readiness` inste
 `workload_list` takes `filter`: `mine` (default, this run), `managed` (all objects of this
 server), or `all` (every Kueue-queued workload of a served kind). Stop and resume deactivate the
 Kueue Workload for Job, RayJob, LeaderWorkerSet, JobSet and PyTorchJob. For a Deployment or
-StatefulSet they scale to zero and keep the replica count in `<domain>/stopped-replicas`.
+StatefulSet they scale to zero and keep the replica count in `<domain>/stopped-replicas`. An
+LLMInferenceService is refused: Kueue admits its pods one by one and it has no replicas to scale.
 
 ### 7.11 Kueue version and kinds
 
 At startup the server reads `/apis/kueue.x-k8s.io` and uses `v1beta2`, else `v1beta1`. It does not
 start when the cluster serves neither (`crucible-kueue/src/kueue.rs:49`). It also lists which of
-the seven kinds the cluster installs (`crucible-kueue/src/kinds.rs:11`). `whoami` and the server
+the eight kinds the cluster installs (`crucible-kueue/src/kinds.rs:11`). `whoami` and the server
 instructions report them.
 
 ### 7.12 Generic configuration
@@ -2311,7 +2312,7 @@ the server account:
   - `localqueues`: get, list;
   - Kueue `workloads`: get, list, patch;
   - `localqueues/pendingworkloads`: get, list;
-  - the seven kinds: create, get, list, patch, delete;
+  - the eight kinds: create, get, list, patch, delete;
   - `pods`, `pods/log`, `events`: get, list.
 
 The workload namespace's labels follow the cluster's platform (section 11.2.1).

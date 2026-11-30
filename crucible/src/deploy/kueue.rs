@@ -492,6 +492,11 @@ fn workload_cluster_role(cfg: &KueueCfg) -> rbac::ClusterRole {
                 rule(&["apps"], &["deployments", "statefulsets"], WORKLOAD_VERBS),
                 rule(&["jobset.x-k8s.io"], &["jobsets"], WORKLOAD_VERBS),
                 rule(&["kubeflow.org"], &["pytorchjobs"], WORKLOAD_VERBS),
+                rule(
+                    &["serving.kserve.io"],
+                    &["llminferenceservices"],
+                    WORKLOAD_VERBS,
+                ),
                 rule(&[""], &["pods", "pods/log", "events"], &["get", "list"]),
                 rule(&[""], &["services"], &["get", "create"]),
             ]
@@ -561,6 +566,7 @@ const SERVED_KINDS: &[(&str, &str)] = &[
     ("apps", "statefulsets"),
     ("jobset.x-k8s.io", "jobsets"),
     ("kubeflow.org", "pytorchjobs"),
+    ("serving.kserve.io", "llminferenceservices"),
 ];
 
 const CALLER_KIND_VERBS: &[&str] = &["create", "get", "list", "patch", "update", "delete"];
@@ -1380,6 +1386,7 @@ mod tests {
             "StatefulSet",
             "JobSet",
             "PyTorchJob",
+            "LLMInferenceService",
         ];
         let mut calls: Vec<(&str, serde_json::Map<String, serde_json::Value>)> = Vec::new();
         fn tool(
@@ -1499,6 +1506,7 @@ mod tests {
             ("apps", "statefulsets"),
             ("jobset.x-k8s.io", "jobsets"),
             ("kubeflow.org", "pytorchjobs"),
+            ("serving.kserve.io", "llminferenceservices"),
         ]
     }
 

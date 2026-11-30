@@ -211,6 +211,13 @@ struct Cli {
         value_delimiter = ','
     )]
     accelerator_product_labels: Vec<String>,
+    /// Node labels naming the accelerator driver version, first match wins. Repeatable.
+    #[arg(
+        long = "accelerator-driver-label",
+        env = "CRUCIBLE_KUEUE_ACCELERATOR_DRIVER_LABELS",
+        value_delimiter = ','
+    )]
+    accelerator_driver_labels: Vec<String>,
     /// An image holding this binary. The server runs it as `collect` beside a Job planned with
     /// `results`, and workload_results reads the files it writes. Unset, `results` is refused.
     #[arg(long, env = "CRUCIBLE_KUEUE_RESULTS_IMAGE")]
@@ -295,6 +302,7 @@ impl Cli {
                     &self.accelerator_product_labels,
                     defaults.product_labels,
                 ),
+                driver_labels: or_default(&self.accelerator_driver_labels, defaults.driver_labels),
             },
             namespaces: self.namespaces.clone(),
             pull_secrets: config::merge_pull_secrets(self.pull_secrets.clone()),

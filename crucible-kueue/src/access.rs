@@ -234,6 +234,13 @@ fn referenced(manifest: &Value) -> (Vec<String>, Vec<String>) {
                         "secretKeyRef" | "secretRef" => secrets.extend(name("name")),
                         "secret" => secrets.extend(name("secretName").or_else(|| name("name"))),
                         "persistentVolumeClaim" => claims.extend(name("claimName")),
+                        "uri" => claims.extend(
+                            child
+                                .as_str()
+                                .and_then(|u| u.strip_prefix("pvc://"))
+                                .and_then(|path| path.split('/').next())
+                                .map(str::to_string),
+                        ),
                         _ => {}
                     }
                     walk(child, secrets, claims);
@@ -613,6 +620,22 @@ mod tests {
                 "secret-get /secrets/ get ns=team-b name=tls",
                 "pvc-get /persistentvolumeclaims/ get ns=team-b name=data",
             ]
+        );
+    }
+
+    #[test]
+    fn an_inference_service_model_claim_is_checked_for_the_caller() {
+        let manifest = json!({"kind": "LLMInferenceService",
+            "spec": {"model": {"uri": "pvc://weights/models/qwen", "name": "qwen"}}});
+        let checks = tool_checks_for(
+            &person(),
+            "workload_submit",
+            json!({"namespace": "team-b", "queue": "gpu", "manifest": manifest}),
+        )
+        .unwrap();
+        assert_eq!(
+            shown(checks)[2..],
+            ["pvc-get /persistentvolumeclaims/ get ns=team-b name=weights"]
         );
     }
 

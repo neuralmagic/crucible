@@ -127,6 +127,10 @@ pub enum ToolError {
     },
     #[error("{kind} has no replicas to scale; workload_scale takes Deployment or StatefulSet")]
     NotScalable { kind: &'static str },
+    #[error(
+        "{kind} cannot be stopped: Kueue admits its pods one by one and it has no replicas to scale; delete it with workload_delete"
+    )]
+    NotStoppable { kind: &'static str },
     #[error("replicas must be between 0 and {max}, got {got}")]
     Replicas { got: i64, max: i64 },
     #[error("the API server rejected the {kind}: {message}")]
@@ -172,6 +176,7 @@ impl ToolError {
             | Self::TwoSinces
             | Self::NotStopped { .. }
             | Self::NotScalable { .. }
+            | Self::NotStoppable { .. }
             | Self::Replicas { .. }
             | Self::NoCaller => "refused",
             Self::Rejected { .. } => "rejected",
@@ -327,6 +332,19 @@ struct Snapshot {
 
 impl Snapshot {
     fn readiness(&self, kind: WorkloadKind) -> Option<Readiness> {
+        if kind == WorkloadKind::LLMInferenceService {
+            let ready_pods = self
+                .pods
+                .iter()
+                .filter(|p| matches!(report::role(kind, p), "decode" | "prefill"))
+                .filter(|p| report::pod_ready(p))
+                .count();
+            return Some(status::llm_service_readiness(
+                &self.object.data,
+                i64::try_from(ready_pods).unwrap_or(i64::MAX),
+                &self.rollup,
+            ));
+        }
         (!kind.is_batch()).then(|| status::readiness(&self.object.data, &self.rollup))
     }
 
@@ -501,7 +519,8 @@ pub struct PlanArgs {
     pub queue: String,
     /// The workload as a JSON object: batch/v1 Job, ray.io/v1 RayJob, leaderworkerset.x-k8s.io/v1
     /// LeaderWorkerSet, apps/v1 Deployment, apps/v1 StatefulSet, jobset.x-k8s.io/v1alpha2 JobSet,
-    /// or kubeflow.org/v1 PyTorchJob (whoami lists those installed). metadata.name is required;
+    /// kubeflow.org/v1 PyTorchJob, or serving.kserve.io/v1alpha2 LLMInferenceService (whoami lists
+    /// those installed). metadata.name is required;
     /// the namespace and queue label are filled in. Pod templates may not use host access,
     /// privilege, another service account, or scheduling fields that bypass Kueue; the server's
     /// allowlist profile (whoami) decides Secrets, volume claims and tolerations.
@@ -698,14 +717,25 @@ pub struct KueueMcp {
 #[derive(Serialize)]
 struct PodSummary {
     name: String,
+    role: &'static str,
     phase: Option<String>,
     node: Option<String>,
     restarts: i32,
     waiting: Vec<String>,
     terminated: Vec<String>,
+    /// What each started container runs, as the kubelet resolved it: the image a controller
+    /// injected and the digest it pulled.
+    images: Vec<ContainerImage>,
 }
 
-fn pod_summary(p: &Pod) -> PodSummary {
+#[derive(Serialize)]
+struct ContainerImage {
+    container: String,
+    image: String,
+    image_id: String,
+}
+
+fn pod_summary(kind: WorkloadKind, p: &Pod) -> PodSummary {
     let statuses = p
         .status
         .as_ref()
@@ -713,6 +743,7 @@ fn pod_summary(p: &Pod) -> PodSummary {
         .unwrap_or_default();
     PodSummary {
         name: p.metadata.name.clone().unwrap_or_default(),
+        role: report::role(kind, p),
         phase: p.status.as_ref().and_then(|s| s.phase.clone()),
         node: p.spec.as_ref().and_then(|s| s.node_name.clone()),
         restarts: statuses.iter().map(|c| c.restart_count).sum(),
@@ -738,6 +769,14 @@ fn pod_summary(p: &Pod) -> PodSummary {
                     t.exit_code,
                     t.reason.clone().unwrap_or_default()
                 ))
+            })
+            .collect(),
+        images: statuses
+            .iter()
+            .map(|c| ContainerImage {
+                container: c.name.clone(),
+                image: c.image.clone(),
+                image_id: c.image_id.clone(),
             })
             .collect(),
     }
@@ -1332,6 +1371,11 @@ impl KueueMcp {
         r: &WorkloadRef,
         active: bool,
     ) -> Result<Value, ToolError> {
+        if !r.kind.is_scalable() && r.kind.admission() == manifest::Admission::PerPod {
+            return Err(ToolError::NotStoppable {
+                kind: r.kind.kind(),
+            });
+        }
         let obj = self.owned_object(caller, r.kind, &r.name).await?;
         if r.kind.is_scalable() {
             return self.scale_active(caller, r, &obj, active).await;
@@ -1612,7 +1656,12 @@ impl KueueMcp {
                 );
                 set(
                     "pod_list",
-                    json!(snap.pods.iter().map(pod_summary).collect::<Vec<_>>()),
+                    json!(
+                        snap.pods
+                            .iter()
+                            .map(|p| pod_summary(kind, p))
+                            .collect::<Vec<_>>()
+                    ),
                 );
             }
         }
@@ -2532,7 +2581,7 @@ impl KueueMcp {
     }
 
     #[tool(
-        description = "Hold a submitted workload out of the queue until workload_resume. Jobs, RayJobs, and LeaderWorkerSets are deactivated in Kueue (evicted if admitted); Deployments and StatefulSets scale to zero and remember their replica count.",
+        description = "Hold a submitted workload out of the queue until workload_resume. Jobs, RayJobs, and LeaderWorkerSets are deactivated in Kueue (evicted if admitted); Deployments and StatefulSets scale to zero and remember their replica count. An LLMInferenceService cannot be stopped, only deleted.",
         annotations(
             title = "Stop a workload",
             read_only_hint = false,
@@ -2817,6 +2866,26 @@ impl ServerHandler for KueueMcp {
 mod tests {
     use crate::access::KueueRules;
     use crate::server::*;
+
+    #[test]
+    fn a_full_pod_list_names_each_pods_role_and_the_digests_it_runs() {
+        let pod: Pod = serde_json::from_value(json!({
+            "metadata": {"name": "llm-kserve-prefill-x", "labels": {"app.kubernetes.io/component": "llminferenceservice-workload-prefill"}},
+            "spec": {"nodeName": "gpu-1", "containers": []},
+            "status": {"phase": "Running", "containerStatuses": [{
+                "name": "main", "image": "registry.example/vllm:3.6", "imageID": "registry.example/vllm@sha256:ab",
+                "ready": true, "restartCount": 0
+            }]}
+        }))
+        .unwrap();
+        let line =
+            serde_json::to_value(pod_summary(WorkloadKind::LLMInferenceService, &pod)).unwrap();
+        assert_eq!(line["role"], "prefill");
+        assert_eq!(
+            line["images"],
+            json!([{"container": "main", "image": "registry.example/vllm:3.6", "image_id": "registry.example/vllm@sha256:ab"}])
+        );
+    }
     use crucible_mcp_auth::access::{AccessRules, Call};
     use crucible_mcp_auth::principal::{Callers, Principal};
 

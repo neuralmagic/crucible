@@ -78,7 +78,7 @@ pub fn pod_state(p: &Pod) -> &str {
         .unwrap_or("Unknown")
 }
 
-fn pod_ready(p: &Pod) -> bool {
+pub fn pod_ready(p: &Pod) -> bool {
     p.status
         .as_ref()
         .and_then(|s| s.conditions.as_ref())
@@ -110,6 +110,12 @@ pub fn role(kind: WorkloadKind, p: &Pod) -> &'static str {
             {
                 "submitter"
             }
+            _ => "pod",
+        },
+        WorkloadKind::LLMInferenceService => match label(p, "app.kubernetes.io/component") {
+            Some("llminferenceservice-workload") => "decode",
+            Some("llminferenceservice-workload-prefill") => "prefill",
+            Some("llminferenceservice-router-scheduler") => "scheduler",
             _ => "pod",
         },
         WorkloadKind::LeaderWorkerSet => {

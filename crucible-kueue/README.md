@@ -12,12 +12,24 @@ Tools: `whoami`, `queues_list`, `queue_describe`, `hardware_describe`, `workload
 
 Submittable kinds: batch/v1 Job, ray.io/v1 RayJob, leaderworkerset.x-k8s.io/v1 LeaderWorkerSet,
 apps/v1 Deployment, apps/v1 StatefulSet, jobset.x-k8s.io/v1alpha2 JobSet, kubeflow.org/v1
-PyTorchJob; `whoami` lists those the cluster installs. An object's pods are found through its own
+PyTorchJob, serving.kserve.io/v1alpha2 LLMInferenceService; `whoami` lists those the cluster installs. An object's pods are found through its own
 selector or its controller's pod labels, so a workload made by kubectl or a pipeline reads the
 same as one this server made. Kueue admits a Deployment pod by pod (it can run
 partially admitted and scale freely) and everything else all or nothing; a StatefulSet scales only
 to or from zero. Stop/resume deactivates the Kueue Workload for batch kinds and scales
-Deployments and StatefulSets to zero and back. A batch workload that sets no
+Deployments and StatefulSets to zero and back.
+
+An LLMInferenceService (KServe's llm-d serving, prefill/decode included) has no Kueue
+integration: the server puts the queue label on its decode (`spec.labels`) and prefill
+(`spec.prefill.labels`) pods, and Kueue's pod integration admits each pod. Its router is the
+cluster's preset (`scheduler`, `route` and `gateway` empty), its model is `hf://` or `pvc://`
+(the caller must be able to read the claim), it takes no worker (multi-node) or scaling block, and
+labels and annotations in the KServe, llm-d and OpenDataHub domains are refused. Its pods keep the
+service account token mounted: they run as the account KServe creates for the object, whose role reads
+only pods and InferencePools, and KServe's routing sidecar needs it. It serves through
+its Gateway route, so `expose` is refused; `workload_status` reports it `ready` once KServe's
+`Ready` condition holds and every decode and prefill replica is ready and admitted. It cannot be
+stopped, only deleted. A batch workload that sets no
 `activeDeadlineSeconds` gets 24 hours, and one that sets no `ttlSecondsAfterFinished` is deleted an
 hour after it finishes (a RayJob only when `shutdownAfterJobFinishes` is true, the only case
 KubeRay accepts a TTL; a JobSet's deadline goes on each replicated Job, a PyTorchJob's on its
@@ -49,7 +61,8 @@ that did not answer). The auth guard answers a refused tool call the same way.
 estimate while pending, pod counts by state, up to five pods with problems (stuck, failed,
 restarted, unschedulable) with their exit code and termination message, recent events of the
 object, its Workloads and those pods, and a `next_action`. `detail: "full"` adds every
-Workload's conditions, the object's full status and every pod. A caller whose Kubernetes user
+Workload's conditions, the object's full status and every pod with its role and the image and
+digest each container runs. A caller whose Kubernetes user
 may not `get` and `list` Kueue Workloads, pods or events in the namespace gets the report
 without that part, and `omitted` says which parts were left out and why. `until`
 (`admitted`/`running`/`ready`/`finished`) waits on the server for up to `timeout_seconds` (max
@@ -191,6 +204,7 @@ crucible-kueue \
 | `--results-max-bytes` (`RESULTS_MAX_BYTES`) | `16777216` | The most bytes of files collected from one pod. Past it they are listed and not collected |
 | `--accelerator-resource` (`ACCELERATOR_RESOURCES`) | `nvidia.com/gpu`, `nvidia.com/mig-*`, `amd.com/gpu`, `habana.ai/gaudi`, `google.com/tpu` | Resources `hardware_describe` counts; `*` matches a prefix |
 | `--accelerator-product-label` (`ACCELERATOR_PRODUCT_LABELS`) | `nvidia.com/gpu.product`, `amd.com/gpu.product-name`, `habana.ai/gaudi.product`, `cloud.google.com/gke-tpu-accelerator` | Node labels naming the product |
+| `--accelerator-driver-label` (`ACCELERATOR_DRIVER_LABELS`) | `nvidia.com/cuda.driver-version.full` | Node labels naming the driver version; `hardware_describe` reports each product's `driver_versions` |
 
 The issuer, resource, JWKS, `--kube-authz` and `--tool-policy` flags are described under
 [Tokens](#tokens).

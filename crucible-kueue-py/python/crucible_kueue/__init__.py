@@ -46,6 +46,7 @@ Kind = Literal[
     "StatefulSet",
     "JobSet",
     "PyTorchJob",
+    "LLMInferenceService",
 ]
 Until = Literal["admitted", "running", "ready", "finished"]
 Detail = Literal["summary", "full"]
