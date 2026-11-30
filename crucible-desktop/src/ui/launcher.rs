@@ -348,7 +348,6 @@ fn answer_at(app: &mut App, i: usize) -> Option<&mut Answer> {
 /// The choice that switches an open list to a typed value; never sent.
 const OTHER: &str = "Other\u{2026}";
 /// The choice that leaves an optional field empty, so the pack's own default applies.
-const DEFAULT: &str = "Default";
 
 fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
     let Some(launcher) = &app.remote.launcher else {
@@ -441,7 +440,7 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                 let mut labels: Vec<String> = Vec::new();
                 if field.picks_default() {
                     picks.push(String::new());
-                    labels.push(DEFAULT.to_string());
+                    labels.push(field.default_label(&launcher.fields, answers));
                 }
                 picks.extend(values.iter().cloned());
                 labels.extend(values.iter().cloned());
@@ -465,14 +464,14 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                 }
                 let defaulted = field.picks_default();
                 if defaulted {
-                    values.insert(0, DEFAULT.to_string());
+                    values.insert(0, field.default_label(&launcher.fields, answers));
                 }
                 let current = if other {
-                    Some(OTHER)
+                    Some(OTHER.to_string())
                 } else if defaulted && answer.is_empty() {
-                    Some(DEFAULT)
+                    values.first().cloned()
                 } else {
-                    listed.then_some(answer)
+                    listed.then(|| answer.to_string())
                 };
                 let mut pick = row()
                     .key(format!("launch-choices-{}", field.name))
@@ -480,7 +479,7 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                     .gap(6.0)
                     .flex_wrap();
                 for (n, value) in values.into_iter().enumerate() {
-                    let chosen = current == Some(value.as_str());
+                    let chosen = current.as_deref() == Some(value.as_str());
                     pick = pick.child(
                         Button::new(value.clone())
                             .variant(if chosen {

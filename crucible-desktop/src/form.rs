@@ -356,6 +356,13 @@ impl Field {
         !self.required && self.default_text().is_empty()
     }
 
+    /// What the empty choice is called: what the pack says it stands for, else "Default".
+    pub fn default_label(&self, fields: &[Field], answers: &[Answer]) -> String {
+        Some(self.placeholder(fields, answers))
+            .filter(|named| !named.is_empty())
+            .unwrap_or_else(|| "Default".to_string())
+    }
+
     /// The values to pick from now: the declared choices, else the snapshot's, narrowed to the
     /// key field's answer. `None` when the field is typed.
     pub fn offered(&self, fields: &[Field], answers: &[Answer]) -> Option<Vec<String>> {
@@ -1280,6 +1287,26 @@ mod tests {
             json!({"stage": "dev", "picked": "prod"}),
             "the default is left out, so the pack's own applies"
         );
+    }
+
+    #[test]
+    fn the_empty_choice_takes_the_name_the_pack_gives_it_for_the_key() {
+        let f = fields(&json!({
+            "properties": {
+                "release": {"type": "string", "x-choices": ["3.1", "3.0"]},
+                "component": {"type": "string", "default": "",
+                    "x-choices-from": {"task": "sheet", "field": "components", "keyed_by": "release"},
+                    "x-choices-snapshot": {"value": {"3.1": ["vLLM [TPU]"], "3.0": []}},
+                    "x-placeholder-from": {"task": "sheet", "field": "main", "keyed_by": "release"},
+                    "x-placeholder-snapshot": {"value": {"3.1": "vLLM [CUDA]"}}},
+            },
+            "required": ["release"],
+            "x-order": ["release", "component"],
+        }));
+        let label =
+            |release: &str| f[1].default_label(&f, &answer(&f, &[("release", json!(release))]));
+        assert_eq!(label("3.1"), "vLLM [CUDA]");
+        assert_eq!(label("3.0"), "Default");
     }
 
     #[test]
