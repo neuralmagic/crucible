@@ -19,6 +19,7 @@ pub mod inputs;
 pub mod model;
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -79,10 +80,20 @@ pub enum GitlabError {
         doing: String,
         status: u16,
         body: String,
+        retry_after: Option<Duration>,
     },
+    #[error("{doing}: {message}")]
+    Malformed { doing: String, message: String },
 }
 
 impl GitlabError {
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            GitlabError::Status { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+
     pub fn is_denied(&self) -> bool {
         matches!(
             self,
@@ -163,10 +174,9 @@ impl Gitlab {
         let doing = format!("resolving {git_ref} of {}", project.as_str());
         let url = self.url(project, &["repository", "commits", git_ref], &[]);
         let commit: Commit = self.get_json(token, &doing, url).await?;
-        CommitId::parse(&commit.id).map_err(|e| GitlabError::Status {
+        CommitId::parse(&commit.id).map_err(|e| GitlabError::Malformed {
             doing,
-            status: 200,
-            body: e.to_string(),
+            message: e.to_string(),
         })
     }
 
@@ -401,10 +411,9 @@ impl Gitlab {
                 let bytes = capped(r, cap, &doing).await?;
                 String::from_utf8(bytes)
                     .map(Some)
-                    .map_err(|_| GitlabError::Status {
+                    .map_err(|_| GitlabError::Malformed {
                         doing,
-                        status: 200,
-                        body: "the file is not UTF-8".to_owned(),
+                        message: "the file is not UTF-8".to_owned(),
                     })
             }
             Err(GitlabError::Status { status: 404, .. }) => Ok(None),
@@ -585,12 +594,19 @@ impl Gitlab {
         if status.is_success() || status == reqwest::StatusCode::NOT_MODIFIED {
             return Ok(r);
         }
-        let body = r.text().await.unwrap_or_default();
-        Err(GitlabError::Status {
-            doing: doing.to_owned(),
-            status: status.as_u16(),
-            body: body.chars().take(ERR_BODY_CHARS).collect(),
-        })
+        Err(refusal(doing, r).await)
+    }
+}
+
+async fn refusal(doing: &str, r: reqwest::Response) -> GitlabError {
+    let status = r.status().as_u16();
+    let retry_after = crate::retry::retry_after(&r);
+    let body = r.text().await.unwrap_or_default();
+    GitlabError::Status {
+        doing: doing.to_owned(),
+        status,
+        body: body.chars().take(ERR_BODY_CHARS).collect(),
+        retry_after,
     }
 }
 
@@ -685,7 +701,46 @@ fn keep_last(buf: &mut Vec<u8>, keep: usize) {
 #[cfg(test)]
 mod tests {
     use crate::gitlab::model::{Member, ProtectedBranch, TokenInfo};
-    use crate::gitlab::{Gitlab, GitlabError, ProjectPath, char_start, keep_last};
+    use std::time::Duration;
+
+    use crate::gitlab::{Gitlab, GitlabError, ProjectPath, char_start, keep_last, refusal};
+
+    fn answer(status: u16, retry: Option<&str>) -> reqwest::Response {
+        let mut builder = http::Response::builder().status(status);
+        if let Some(value) = retry {
+            builder = builder.header("retry-after", value);
+        }
+        reqwest::Response::from(builder.body("Retry later").unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_refusal_keeps_the_wait_gitlab_asks_for() {
+        let limited = refusal("listing the jobs", answer(429, Some("45"))).await;
+        assert!(matches!(
+            &limited,
+            GitlabError::Status { status: 429, body, .. } if body == "Retry later"
+        ));
+        assert_eq!(limited.retry_after(), Some(Duration::from_secs(45)));
+        assert!(limited.is_transient());
+
+        let unhinted = refusal("listing the jobs", answer(429, None)).await;
+        assert_eq!(unhinted.retry_after(), None);
+        assert!(unhinted.is_transient());
+
+        let missing = refusal("reading the pipeline", answer(404, Some("45"))).await;
+        assert_eq!(missing.retry_after(), None);
+        assert!(!missing.is_transient());
+    }
+
+    #[test]
+    fn only_a_status_answer_carries_a_wait() {
+        let malformed = GitlabError::Malformed {
+            doing: "resolving main".into(),
+            message: "not a commit".into(),
+        };
+        assert_eq!(malformed.retry_after(), None);
+        assert!(!malformed.is_transient() && !malformed.is_denied());
+    }
 
     #[test]
     fn a_log_tail_keeps_its_last_bytes_from_a_char_boundary() {
