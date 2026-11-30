@@ -1,0 +1,801 @@
+//! Source-to-source migration for workflow Starlark files.
+//!
+//! Rewrites deprecated DSL syntax using the compiler's own AST parser and verifies that the
+//! migrated source compiles to the exact same canonical IR before any file is modified.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::path::Path;
+
+use starlark_syntax::codemap::{Span, Spanned};
+use starlark_syntax::syntax::AstModule;
+use starlark_syntax::syntax::ast::{
+    ArgumentP, AssignTarget, AstArgument, AstExpr, AstLiteral, AstStmt, Expr, Stmt,
+};
+
+use crate::plan::starlark::{
+    compile_source_with, declared_params, dialect, parse_error, placeholder,
+};
+
+const MAX_PASSES: usize = 10_000;
+
+/// Result of migrating one Starlark workflow source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Migration {
+    pub source: String,
+    pub changes: Vec<String>,
+}
+
+impl Migration {
+    pub fn changed(&self) -> bool {
+        !self.changes.is_empty()
+    }
+}
+
+/// Failure during migration or IR-equivalence verification.
+#[derive(Debug, thiserror::Error)]
+pub enum MigrateError {
+    #[error(transparent)]
+    Compile(#[from] crate::plan::starlark::error::CompileError),
+    #[error("migration did not converge after {MAX_PASSES} rewrites")]
+    DidNotConverge,
+    #[error("migrated source compiled to a different workflow graph; refusing to write changes")]
+    IrChanged,
+}
+
+#[derive(Debug, Clone)]
+struct Edit {
+    title: String,
+    edits: Vec<(Range<usize>, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct CallArg {
+    name: Option<(String, Range<usize>)>,
+    value_span: Range<usize>,
+    value: AstExpr,
+}
+
+#[derive(Debug, Clone)]
+struct CallSite {
+    callee: String,
+    args: Vec<CallArg>,
+}
+
+#[derive(Default)]
+struct Collected {
+    shadowed: BTreeSet<String>,
+    routes: BTreeSet<String>,
+    calls: Vec<CallSite>,
+}
+
+fn byte_range(span: Span) -> Range<usize> {
+    span.begin().get() as usize..span.end().get() as usize
+}
+
+fn collect_stmt(stmt: &AstStmt, out: &mut Collected) {
+    match &stmt.node {
+        Stmt::Statements(stmts) => {
+            for s in stmts {
+                collect_stmt(s, out);
+            }
+        }
+        Stmt::Assign(assign) => {
+            if let AssignTarget::Identifier(ident) = &assign.lhs.node {
+                let name = ident.node.ident.clone();
+                out.shadowed.insert(name.clone());
+                if let Expr::Call(callee, _) = &assign.rhs.node
+                    && let Expr::Identifier(func) = &callee.node
+                    && func.node.ident == "route"
+                {
+                    out.routes.insert(name);
+                }
+            }
+            collect_expr(&assign.rhs, out);
+        }
+        Stmt::AssignModify(_, _, rhs) => collect_expr(rhs, out),
+        Stmt::Def(def) => {
+            out.shadowed.insert(def.name.node.ident.clone());
+            collect_stmt(&def.body, out);
+        }
+        Stmt::Load(load) => {
+            for arg in &load.args {
+                out.shadowed.insert(arg.local.node.ident.clone());
+            }
+        }
+        Stmt::If(cond, then_branch) => {
+            collect_expr(cond, out);
+            collect_stmt(then_branch, out);
+        }
+        Stmt::IfElse(cond, branches) => {
+            collect_expr(cond, out);
+            collect_stmt(&branches.0, out);
+            collect_stmt(&branches.1, out);
+        }
+        Stmt::For(for_stmt) => {
+            collect_expr(&for_stmt.over, out);
+            collect_stmt(&for_stmt.body, out);
+        }
+        Stmt::Return(Some(expr)) | Stmt::Expression(expr) => collect_expr(expr, out),
+        Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Pass => {}
+    }
+}
+
+fn collect_expr(expr: &AstExpr, out: &mut Collected) {
+    match &expr.node {
+        Expr::Call(callee, args) => {
+            if let Expr::Identifier(ident) = &callee.node {
+                let call_args = args.args.iter().filter_map(extract_arg).collect::<Vec<_>>();
+                out.calls.push(CallSite {
+                    callee: ident.node.ident.clone(),
+                    args: call_args,
+                });
+            }
+            collect_expr(callee, out);
+            for arg in &args.args {
+                match &arg.node {
+                    ArgumentP::Positional(v)
+                    | ArgumentP::Named(_, v)
+                    | ArgumentP::Args(v)
+                    | ArgumentP::KwArgs(v) => collect_expr(v, out),
+                }
+            }
+        }
+        Expr::List(items) | Expr::Tuple(items) => {
+            for item in items {
+                collect_expr(item, out);
+            }
+        }
+        Expr::Dict(entries) => {
+            for (k, v) in entries {
+                collect_expr(k, out);
+                collect_expr(v, out);
+            }
+        }
+        Expr::Dot(obj, _) => collect_expr(obj, out),
+        Expr::Index(pair) => {
+            collect_expr(&pair.0, out);
+            collect_expr(&pair.1, out);
+        }
+        Expr::If(triple) => {
+            collect_expr(&triple.0, out);
+            collect_expr(&triple.1, out);
+            collect_expr(&triple.2, out);
+        }
+        Expr::Op(lhs, _, rhs) => {
+            collect_expr(lhs, out);
+            collect_expr(rhs, out);
+        }
+        Expr::Not(inner) | Expr::Minus(inner) | Expr::Plus(inner) | Expr::BitNot(inner) => {
+            collect_expr(inner, out);
+        }
+        Expr::Lambda(lambda) => collect_expr(&lambda.body, out),
+        Expr::ListComprehension(body, first, rest) => {
+            collect_expr(body, out);
+            collect_expr(&first.over, out);
+            for clause in rest {
+                match clause {
+                    starlark_syntax::syntax::ast::ClauseP::For(f) => collect_expr(&f.over, out),
+                    starlark_syntax::syntax::ast::ClauseP::If(c) => collect_expr(c, out),
+                }
+            }
+        }
+        Expr::DictComprehension(kv, first, rest) => {
+            collect_expr(&kv.0, out);
+            collect_expr(&kv.1, out);
+            collect_expr(&first.over, out);
+            for clause in rest {
+                match clause {
+                    starlark_syntax::syntax::ast::ClauseP::For(f) => collect_expr(&f.over, out),
+                    starlark_syntax::syntax::ast::ClauseP::If(c) => collect_expr(c, out),
+                }
+            }
+        }
+        Expr::Slice(obj, start, stop, step) => {
+            collect_expr(obj, out);
+            if let Some(s) = start {
+                collect_expr(s, out);
+            }
+            if let Some(s) = stop {
+                collect_expr(s, out);
+            }
+            if let Some(s) = step {
+                collect_expr(s, out);
+            }
+        }
+        Expr::Index2(triple) => {
+            collect_expr(&triple.0, out);
+            collect_expr(&triple.1, out);
+            collect_expr(&triple.2, out);
+        }
+        Expr::Identifier(_) | Expr::Literal(_) | Expr::FString(_) => {}
+    }
+}
+
+fn extract_arg(arg: &AstArgument) -> Option<CallArg> {
+    match &arg.node {
+        ArgumentP::Positional(value) => Some(CallArg {
+            name: None,
+            value_span: byte_range(value.span),
+            value: value.clone(),
+        }),
+        ArgumentP::Named(name, value) => Some(CallArg {
+            name: Some((name.node.clone(), byte_range(name.span))),
+            value_span: byte_range(value.span),
+            value: value.clone(),
+        }),
+        ArgumentP::Args(_) | ArgumentP::KwArgs(_) => None,
+    }
+}
+
+fn is_dsl_task(name: &str) -> bool {
+    matches!(
+        name,
+        "agent" | "skill" | "command" | "evaluate" | "route" | "call" | "watch"
+    )
+}
+
+fn is_none_lit(expr: &AstExpr) -> bool {
+    matches!(&expr.node, Expr::Identifier(id) if id.node.ident == "None")
+}
+
+fn bool_lit(expr: &AstExpr) -> Option<bool> {
+    match &expr.node {
+        Expr::Identifier(id) if id.node.ident == "True" => Some(true),
+        Expr::Identifier(id) if id.node.ident == "False" => Some(false),
+        _ => None,
+    }
+}
+
+fn str_lit(expr: &AstExpr) -> Option<&str> {
+    match &expr.node {
+        Expr::Literal(AstLiteral::String(s)) => Some(s.node.as_str()),
+        _ => None,
+    }
+}
+
+fn dot_receiver(expr: &AstExpr) -> Option<&str> {
+    match &expr.node {
+        Expr::Dot(obj, _) => match &obj.node {
+            Expr::Identifier(id) => Some(id.node.ident.as_str()),
+            _ => dot_receiver(obj),
+        },
+        _ => None,
+    }
+}
+
+struct Site<'a> {
+    call: &'a CallSite,
+    source: &'a str,
+    routes: &'a BTreeSet<String>,
+}
+
+impl<'a> Site<'a> {
+    fn arg(&self, name: &str) -> Option<(usize, &'a CallArg)> {
+        self.call
+            .args
+            .iter()
+            .enumerate()
+            .find(|(_, arg)| arg.name.as_ref().is_some_and(|(n, _)| n == name))
+    }
+
+    fn text(&self, arg: &CallArg) -> &'a str {
+        &self.source[arg.value_span.clone()]
+    }
+
+    fn start(&self, index: usize) -> usize {
+        let arg = &self.call.args[index];
+        arg.name
+            .as_ref()
+            .map_or(arg.value_span.start, |(_, at)| at.start)
+    }
+
+    fn end(&self, index: usize) -> usize {
+        self.call.args[index].value_span.end
+    }
+
+    fn whole(&self, index: usize) -> Range<usize> {
+        self.start(index)..self.end(index)
+    }
+
+    fn removal(&self, mut removed: Vec<usize>) -> Vec<(Range<usize>, String)> {
+        removed.sort_unstable();
+        let mut edits = Vec::new();
+        let mut run = removed.into_iter().peekable();
+        while let Some(first) = run.next() {
+            let mut last = first;
+            while run.peek() == Some(&(last + 1)) {
+                last += 1;
+                run.next();
+            }
+            let range = if last + 1 < self.call.args.len() {
+                self.start(first)..self.start(last + 1)
+            } else if first > 0 {
+                self.end(first - 1)..self.end(last)
+            } else {
+                self.start(first)..self.end(last)
+            };
+            edits.push((range, String::new()));
+        }
+        edits
+    }
+
+    fn rewrite(&self, title: &str, replaced: (Range<usize>, String), removed: Vec<usize>) -> Edit {
+        let mut edits = vec![replaced];
+        edits.extend(self.removal(removed));
+        Edit {
+            title: title.to_owned(),
+            edits,
+        }
+    }
+
+    fn next_edit(&self) -> Option<Edit> {
+        self.fanout()
+            .or_else(|| self.revise())
+            .or_else(|| self.bound())
+            .or_else(|| self.when())
+            .or_else(|| self.decider())
+            .or_else(|| self.implied_dep())
+    }
+
+    fn fanout(&self) -> Option<Edit> {
+        let (_, over) = self.arg("over")?;
+        let (width_at, width) = self.arg("max_fanout")?;
+        if matches!(over.value.node, Expr::Call(..)) {
+            return None;
+        }
+        let value = format!("each({}, max = {})", self.text(over), self.text(width));
+        Some(self.rewrite(
+            "over = each(..., max = N)",
+            (over.value_span.clone(), value),
+            vec![width_at],
+        ))
+    }
+
+    fn revise(&self) -> Option<Edit> {
+        let (_, tasks) = self.arg("revise")?;
+        let (rounds_at, rounds) = self.arg("max_rounds")?;
+        if matches!(tasks.value.node, Expr::Call(..)) {
+            return None;
+        }
+        let value = format!(
+            "send_back({}, rounds = {})",
+            self.text(tasks),
+            self.text(rounds)
+        );
+        Some(self.rewrite(
+            "revise = send_back(..., rounds = N)",
+            (tasks.value_span.clone(), value),
+            vec![rounds_at],
+        ))
+    }
+
+    fn bound(&self) -> Option<Edit> {
+        if self.call.callee != "evaluate" {
+            return None;
+        }
+        let (_, threshold) = self.arg("threshold")?;
+        let (direction_at, direction) = self.arg("direction")?;
+        let function = match str_lit(&direction.value)? {
+            "higher" => "at_least",
+            "lower" => "at_most",
+            _ => return None,
+        };
+        if matches!(threshold.value.node, Expr::Call(..)) {
+            return None;
+        }
+        let value = format!("{function}({})", self.text(threshold));
+        Some(self.rewrite(
+            &format!("threshold = {function}(n)"),
+            (threshold.value_span.clone(), value),
+            vec![direction_at],
+        ))
+    }
+
+    fn when(&self) -> Option<Edit> {
+        let (_, when) = self.arg("when")?;
+        if matches!(when.value.node, Expr::Call(..)) {
+            return None;
+        }
+        if let Some((at, otherwise)) = self.arg("otherwise")
+            && bool_lit(&otherwise.value) == Some(true)
+            && self.arg("answers").is_none()
+        {
+            let value = format!("{}.otherwise()", self.text(when));
+            return Some(self.rewrite(
+                "when = question.otherwise()",
+                (when.value_span.clone(), value),
+                vec![at],
+            ));
+        }
+        let (at, answers) = self.arg("answers")?;
+        let labels = match &answers.value.node {
+            Expr::Literal(AstLiteral::String(_)) => self.text(answers).to_owned(),
+            Expr::List(items) => {
+                let first = byte_range(items.first()?.span).start;
+                let last = byte_range(items.last()?.span).end;
+                self.source[first..last].to_owned()
+            }
+            _ => return None,
+        };
+        let mut removed = vec![at];
+        removed.extend(self.arg("otherwise").map(|(i, _)| i));
+        let value = format!("{}.any_of({labels})", self.text(when));
+        Some(self.rewrite(
+            "when = question.any_of(...)",
+            (when.value_span.clone(), value),
+            removed,
+        ))
+    }
+
+    fn decider(&self) -> Option<Edit> {
+        if self.call.callee != "route" || self.arg("decider").is_some() {
+            return None;
+        }
+        let set = |name: &str| self.arg(name).filter(|(_, arg)| !is_none_lit(&arg.value));
+        let human = set("human").filter(|(_, arg)| bool_lit(&arg.value) == Some(true));
+        match (set("min_confidence"), set("source"), human) {
+            (Some((at, confidence)), None, None) => {
+                let files = set("files");
+                let mut value =
+                    format!("decider = model(min_confidence = {}", self.text(confidence));
+                if let Some((_, files)) = files {
+                    value.push_str(&format!(", files = {}", self.text(files)));
+                }
+                value.push(')');
+                let removed: Vec<usize> = files.iter().map(|(i, _)| *i).collect();
+                Some(self.rewrite("decider = model(...)", (self.whole(at), value), removed))
+            }
+            (None, Some((at, task)), None) => Some(self.rewrite(
+                "decider = output(task)",
+                (
+                    self.whole(at),
+                    format!("decider = output({})", self.text(task)),
+                ),
+                Vec::new(),
+            )),
+            (None, None, Some((at, _))) => {
+                let knobs: Vec<(usize, String)> = ["review", "timeout"]
+                    .into_iter()
+                    .filter_map(|name| {
+                        let (i, arg) = set(name)?;
+                        Some((i, format!("{name} = {}", self.text(arg))))
+                    })
+                    .collect();
+                let inner: Vec<&str> = knobs.iter().map(|(_, t)| t.as_str()).collect();
+                let removed: Vec<usize> = knobs.iter().map(|(i, _)| *i).collect();
+                Some(self.rewrite(
+                    "decider = human(...)",
+                    (
+                        self.whole(at),
+                        format!("decider = human({})", inner.join(", ")),
+                    ),
+                    removed,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn implied_names(&self) -> Vec<(String, &'static str)> {
+        let mut implied = Vec::new();
+        if let Some((_, over)) = self.arg("over") {
+            let target = match &over.value.node {
+                Expr::Call(callee, args) if matches!(&callee.node, Expr::Identifier(id) if id.node.ident == "each") => {
+                    args.args.iter().find_map(|a| match &a.node {
+                        ArgumentP::Positional(v) => Some(v),
+                        ArgumentP::Named(k, v) if k.node == "list" => Some(v),
+                        _ => None,
+                    })
+                }
+                _ => Some(&over.value),
+            };
+            if let Some(name) = target.and_then(dot_receiver) {
+                implied.push((name.to_owned(), "over"));
+            }
+        }
+        if let Some((_, keyed)) = self.arg("keyed")
+            && let Expr::List(items) = &keyed.value.node
+        {
+            for item in items {
+                if let Some(name) = dot_receiver(item) {
+                    implied.push((name.to_owned(), "keyed"));
+                }
+            }
+        }
+        if let Some((_, when)) = self.arg("when") {
+            let subject = match &when.value.node {
+                Expr::Call(callee, _) => callee.as_ref(),
+                _ => &when.value,
+            };
+            if let Some(name) = dot_receiver(subject)
+                && self.routes.contains(name)
+            {
+                implied.push((name.to_owned(), "when"));
+            }
+        }
+        if let Some((_, decider)) = self.arg("decider")
+            && let Expr::Call(callee, args) = &decider.value.node
+            && matches!(&callee.node, Expr::Identifier(id) if id.node.ident == "output")
+        {
+            let task_expr = args.args.iter().find_map(|a| match &a.node {
+                ArgumentP::Positional(v) => Some(v),
+                ArgumentP::Named(k, v) if k.node == "task" => Some(v),
+                _ => None,
+            });
+            if let Some(Spanned {
+                node: Expr::Identifier(id),
+                ..
+            }) = task_expr
+            {
+                implied.push((id.node.ident.clone(), "decider"));
+            }
+        }
+        if let Some((_, questions)) = self.arg("questions")
+            && let Expr::Dict(entries) = &questions.value.node
+        {
+            for (_, q) in entries {
+                if let Expr::Call(callee, args) = &q.node
+                    && let Expr::Identifier(func) = &callee.node
+                {
+                    let key = match func.node.ident.as_str() {
+                        "choice" => "options",
+                        "pick" => "source",
+                        _ => continue,
+                    };
+                    for a in &args.args {
+                        if let ArgumentP::Named(k, v) = &a.node
+                            && k.node == key
+                            && let Some(name) = dot_receiver(v)
+                        {
+                            implied.push((name.to_owned(), "questions"));
+                        }
+                    }
+                }
+            }
+        }
+        implied
+    }
+
+    fn implied_dep(&self) -> Option<Edit> {
+        let (dep_idx, deps) = self.arg("depends_on")?;
+        let Expr::List(entries) = &deps.value.node else {
+            return None;
+        };
+        let implied = self.implied_names();
+        for (pos, entry) in entries.iter().enumerate() {
+            let Expr::Identifier(ident) = &entry.node else {
+                continue;
+            };
+            let name = ident.node.ident.as_str();
+            let Some((_, by)) = implied.iter().find(|(n, _)| n == name) else {
+                continue;
+            };
+            let span = byte_range(entry.span);
+            let edits = if entries.len() == 1 {
+                self.removal(vec![dep_idx])
+            } else if pos + 1 < entries.len() {
+                vec![(
+                    span.start..byte_range(entries[pos + 1].span).start,
+                    String::new(),
+                )]
+            } else {
+                vec![(
+                    byte_range(entries[pos - 1].span).end..span.end,
+                    String::new(),
+                )]
+            };
+            return Some(Edit {
+                title: format!("remove `{name}` from `depends_on` (`{by}` already implies it)"),
+                edits,
+            });
+        }
+        None
+    }
+}
+
+fn apply_edit(source: &str, edit: &Edit) -> String {
+    let mut edits = edit.edits.clone();
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    let mut out = source.to_owned();
+    for (range, text) in edits {
+        out.replace_range(range, &text);
+    }
+    out
+}
+
+fn next_edit(source: &str, filename: &Path) -> Result<Option<Edit>, MigrateError> {
+    let module = AstModule::parse(
+        &filename.display().to_string(),
+        source.to_owned(),
+        &dialect(),
+    )
+    .map_err(parse_error)?;
+    let mut collected = Collected::default();
+    collect_stmt(module.statement(), &mut collected);
+    for call in &collected.calls {
+        if !is_dsl_task(&call.callee) || collected.shadowed.contains(&call.callee) {
+            continue;
+        }
+        let site = Site {
+            call,
+            source,
+            routes: &collected.routes,
+        };
+        if let Some(edit) = site.next_edit() {
+            return Ok(Some(edit));
+        }
+    }
+    Ok(None)
+}
+
+pub fn migrate_source(source: &str, filename: &Path) -> Result<Migration, MigrateError> {
+    let mut current = source.to_owned();
+    let mut changes = Vec::new();
+    for _ in 0..MAX_PASSES {
+        let Some(edit) = next_edit(&current, filename)? else {
+            return Ok(Migration {
+                source: current,
+                changes,
+            });
+        };
+        current = apply_edit(&current, &edit);
+        changes.push(edit.title);
+    }
+    Err(MigrateError::DidNotConverge)
+}
+
+fn probe_params(source: &str, filename: &Path) -> BTreeMap<String, String> {
+    let Ok(schema) = declared_params(source, filename) else {
+        return BTreeMap::new();
+    };
+    let Some(properties) = schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return BTreeMap::new();
+    };
+    let required: BTreeSet<&str> = schema
+        .get("required")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let mut bound = BTreeMap::new();
+    for (name, prop) in properties {
+        if !required.contains(name.as_str()) {
+            continue;
+        }
+        if let Some(value) = placeholder::placeholder(name, prop) {
+            bound.insert(name.clone(), value);
+        }
+    }
+    bound
+}
+
+pub fn migrate_and_verify(
+    source: &str,
+    filename: &Path,
+    pack_dir: &Path,
+) -> Result<Migration, MigrateError> {
+    let migration = migrate_source(source, filename)?;
+    if !migration.changed() {
+        return Ok(migration);
+    }
+    let supplied = probe_params(source, filename);
+    let before = compile_source_with(source, filename, pack_dir, &supplied)?;
+    let after = compile_source_with(&migration.source, filename, pack_dir, &supplied)?;
+    if before.canonical_json != after.canonical_json {
+        return Err(MigrateError::IrChanged);
+    }
+    Ok(migration)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::plan::starlark::migrate::{MigrateError, migrate_and_verify, migrate_source};
+
+    const DEPRECATED: &str = r#"scan = command(name = "scan", run = "true", emits = {"items": "list", "q": "boolean"})
+author = agent(name = "author", prompt = "p")
+gate = route(
+    name = "gate",
+    min_confidence = 0.8,
+    files = [],
+    depends_on = [scan],
+    questions = {
+        "area": choice(ask = "which?", options = ["x", "y", "z"]),
+        "go": noul(ask = "go?", drop = ["no", "uncertain"]),
+    },
+)
+a = command(name = "a", run = "true", depends_on = [gate], when = gate.area, answers = ["x", "y"])
+b = command(
+    name = "b",
+    run = "true",
+    depends_on = [gate],
+    when = gate.area,
+    otherwise = True,
+)
+c = command(name = "c", run = "true", depends_on = [gate], when = gate.go, answers = "yes")
+fan = command(name = "fan", run = "true", max_fanout = 4, depends_on = [scan], over = scan.items)
+review = evaluate(name = "review", run = "true", depends_on = [author], threshold = 1, direction = "higher", revise = author, max_rounds = 3)
+ask = route(name = "ask", human = True, review = "review.md", timeout = "1h", depends_on = [scan], questions = {"ok": noul(ask = "ok?")})
+src = route(name = "src", source = scan, depends_on = [scan], questions = {"q": noul(ask = "q?")})
+workflow(type = "playbook", tasks = [scan, author, gate, a, b, c, fan, review, ask, src])
+"#;
+
+    const EXPECTED: &str = r#"scan = command(name = "scan", run = "true", emits = {"items": "list", "q": "boolean"})
+author = agent(name = "author", prompt = "p")
+gate = route(
+    name = "gate",
+    decider = model(min_confidence = 0.8, files = []),
+    depends_on = [scan],
+    questions = {
+        "area": choice(ask = "which?", options = ["x", "y", "z"]),
+        "go": noul(ask = "go?", drop = ["no", "uncertain"]),
+    },
+)
+a = command(name = "a", run = "true", when = gate.area.any_of("x", "y"))
+b = command(
+    name = "b",
+    run = "true",
+    when = gate.area.otherwise(),
+)
+c = command(name = "c", run = "true", when = gate.go.any_of("yes"))
+fan = command(name = "fan", run = "true", over = each(scan.items, max = 4))
+review = evaluate(name = "review", run = "true", depends_on = [author], threshold = at_least(1), revise = send_back(author, rounds = 3))
+ask = route(name = "ask", decider = human(review = "review.md", timeout = "1h"), depends_on = [scan], questions = {"ok": noul(ask = "ok?")})
+src = route(name = "src", decider = output(scan), questions = {"q": noul(ask = "q?")})
+workflow(type = "playbook", tasks = [scan, author, gate, a, b, c, fan, review, ask, src])
+"#;
+
+    #[test]
+    fn migrates_deprecated_arguments_and_verifies_identical_ir() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("review.md"), "launch?\n").unwrap();
+        let file = dir.path().join("workflow.star");
+        let result = migrate_and_verify(DEPRECATED, &file, dir.path()).unwrap();
+        assert_eq!(result.source, EXPECTED);
+        assert!(!result.changes.is_empty());
+
+        let second = migrate_and_verify(&result.source, &file, dir.path()).unwrap();
+        assert!(!second.changed());
+        assert_eq!(second.source, EXPECTED);
+    }
+
+    #[test]
+    fn migrates_parameterized_workflow_with_required_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        let source = r#"params = {
+    "target": {"type": "string", "required": True, "pattern": "^[a-z]+$"},
+}
+scan = command(name = "scan", run = "true", emits = {"items": "list"})
+fan = command(name = "fan", run = "true", depends_on = [scan], over = scan.items, max_fanout = 8)
+workflow(type = "playbook", tasks = [scan, fan])
+"#;
+        let result = migrate_and_verify(source, &file, dir.path()).unwrap();
+        assert!(result.source.contains("over = each(scan.items, max = 8)"));
+        assert!(!result.source.contains("depends_on"));
+    }
+
+    #[test]
+    fn leaves_shadowed_and_dynamic_calls_untouched() {
+        for source in [
+            "def command(**kw):\n    return kw\nx = command(over = s.items, max_fanout = 4)\n",
+            "e = evaluate(name = \"e\", run = \"true\", threshold = 1, direction = side)\n",
+            "a = command(name = \"a\", run = \"true\", when = g.q, answers = labels)\n",
+        ] {
+            let result = migrate_source(source, Path::new("workflow.star")).unwrap();
+            assert!(!result.changed(), "{source}");
+        }
+    }
+
+    #[test]
+    fn reports_parse_error_on_invalid_starlark() {
+        let err = migrate_source("a = command(", Path::new("workflow.star")).unwrap_err();
+        assert!(matches!(err, MigrateError::Compile(_)), "{err:?}");
+    }
+}
