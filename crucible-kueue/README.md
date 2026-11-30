@@ -202,6 +202,7 @@ crucible-kueue \
 | `--results-max-bytes` (`RESULTS_MAX_BYTES`) | `16777216` | The most bytes of files collected from one pod. Past it they are listed and not collected |
 | `--accelerator-resource` (`ACCELERATOR_RESOURCES`) | `nvidia.com/gpu`, `nvidia.com/mig-*`, `amd.com/gpu`, `habana.ai/gaudi`, `google.com/tpu` | Resources `hardware_describe` counts; `*` matches a prefix |
 | `--accelerator-product-label` (`ACCELERATOR_PRODUCT_LABELS`) | `nvidia.com/gpu.product`, `amd.com/gpu.product-name`, `habana.ai/gaudi.product`, `cloud.google.com/gke-tpu-accelerator` | Node labels naming the product |
+| `--accelerator-driver-label` (`ACCELERATOR_DRIVER_LABELS`) | `nvidia.com/cuda.driver-version.full` | Node labels naming the driver version; `hardware_describe` reports each product's `driver_versions` |
 
 The issuer, resource, JWKS, `--kube-authz` and `--tool-policy` flags are described under
 [Tokens](#tokens).

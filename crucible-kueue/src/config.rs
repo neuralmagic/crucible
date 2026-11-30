@@ -274,6 +274,7 @@ pub struct Hardware {
     /// Extended resource names; a trailing `*` matches a prefix (`nvidia.com/mig-*`).
     pub resources: Vec<String>,
     pub product_labels: Vec<String>,
+    pub driver_labels: Vec<String>,
 }
 
 impl Default for Hardware {
@@ -296,6 +297,7 @@ impl Default for Hardware {
             ]
             .map(String::from)
             .to_vec(),
+            driver_labels: vec!["nvidia.com/cuda.driver-version.full".into()],
         }
     }
 }

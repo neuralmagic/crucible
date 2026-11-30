@@ -8,7 +8,7 @@ use crate::kueue::ResourceFlavor;
 use k8s_openapi::api::core::v1::Node;
 use kube_quantity::ParsedQuantity;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProductCount {
@@ -23,6 +23,9 @@ pub struct ProductCount {
     pub gpus: ParsedQuantity,
     #[serde(serialize_with = "crate::quantity::serialize")]
     pub schedulable_gpus: ParsedQuantity,
+    /// The accelerator driver versions its nodes report; more than one means a pod's driver
+    /// depends on the node it lands on.
+    pub driver_versions: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -109,7 +112,17 @@ pub fn describe(
             max_per_node: crate::quantity::zero(),
             gpus: crate::quantity::zero(),
             schedulable_gpus: crate::quantity::zero(),
+            driver_versions: BTreeSet::new(),
         });
+        if let Some(v) = hw.driver_labels.iter().find_map(|k| {
+            node.metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get(k))
+                .cloned()
+        }) {
+            entry.driver_versions.insert(v);
+        }
         let count = gpus(node, hw);
         if count > entry.max_per_node {
             entry.max_per_node = count.clone();
@@ -184,6 +197,44 @@ mod tests {
     }
 
     #[test]
+    fn each_product_reports_the_driver_versions_its_nodes_run() {
+        let mut nodes = fleet();
+        for (n, driver) in nodes
+            .iter_mut()
+            .zip(["595.71.05", "580.1", "595.71.05", "595.71.05"])
+        {
+            n.metadata
+                .labels
+                .as_mut()
+                .unwrap()
+                .insert("nvidia.com/cuda.driver-version.full".into(), driver.into());
+        }
+        let hw = describe(
+            &flavor("any", json!({})),
+            &["nvidia.com/gpu".into()],
+            &nodes,
+            &Hardware::default(),
+        );
+        let drivers: Vec<(&str, Vec<&str>)> = hw
+            .gpu_products
+            .iter()
+            .map(|p| {
+                (
+                    p.product.as_str(),
+                    p.driver_versions.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            drivers,
+            [
+                ("NVIDIA-A100-SXM4-80GB", vec!["580.1", "595.71.05"]),
+                ("NVIDIA-B200", vec!["595.71.05"])
+            ]
+        );
+    }
+
+    #[test]
     fn a_labeled_gpu_flavor_reports_only_its_product_and_counts_cordoned_nodes_apart() {
         let hw = describe(
             &flavor("b200", json!({"nvidia.com/gpu.product": "NVIDIA-B200"})),
@@ -200,6 +251,7 @@ mod tests {
             ("16".into(), "8".into())
         );
         assert!(hw.warnings.is_empty());
+        assert!(p.driver_versions.is_empty());
     }
 
     #[test]
@@ -273,6 +325,7 @@ mod tests {
         let narrow = Hardware {
             resources: vec!["nvidia.com/gpu".into()],
             product_labels: vec!["nvidia.com/gpu.product".into()],
+            driver_labels: Vec::new(),
         };
         let none = describe(&flavor("any", json!({})), &["cpu".into()], &nodes, &narrow);
         assert!(none.gpu_products.is_empty(), "{:?}", none.gpu_products);
