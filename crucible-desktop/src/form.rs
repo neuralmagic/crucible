@@ -90,6 +90,28 @@ pub struct Offer {
     pub allow_other: bool,
     /// What the empty field shows for each value of a key field (`x-placeholder-snapshot`).
     pub placeholder: Option<Keyed<String>>,
+    /// The message a bool must be switched on to confirm, per value of a key field
+    /// (`x-confirm-from`).
+    pub confirm: Option<Confirm>,
+}
+
+/// Where a confirming bool's messages come from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Confirm {
+    /// The task that computes them has not passed yet.
+    Unread,
+    Read(Keyed<String>),
+}
+
+/// Whether a confirming bool is asked for now.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Confirmation {
+    /// Its key field's answer has this message, and the switch must be on to launch.
+    Needed(String),
+    /// Its key field's answer has no message: the field is neither shown nor sent.
+    Hidden,
+    /// The messages are not read yet, so it is an ordinary switch.
+    Optional,
 }
 
 /// Choices a task output computed: one list, or one per value of a key field.
@@ -234,9 +256,23 @@ fn offer(prop: &Value, props: &Map<String, Value>) -> Offer {
             })?,
         })
     });
+    let confirm = prop
+        .get("x-confirm-from")
+        .filter(|_| prop.get("type").and_then(Value::as_str) == Some("boolean"))
+        .and_then(|from| {
+            let by = keyed_by(from, props)??;
+            Some(match prop.get("x-confirm-snapshot") {
+                None | Some(Value::Null) => Confirm::Unread,
+                Some(snapshot) => Confirm::Read(Keyed {
+                    by,
+                    entries: entries(snapshot.get("value")?, |v| v.as_str().map(str::to_string))?,
+                }),
+            })
+        });
     Offer {
         enabled_by,
         snapshot,
+        confirm,
         allow_other: prop
             .get("x-allow-other")
             .and_then(Value::as_bool)
@@ -291,6 +327,33 @@ impl Field {
             .enabled_by
             .as_deref()
             .is_none_or(|gate| matches!(answer_to(fields, answers, gate), Some(Answer::Flag(true))))
+    }
+
+    /// Whether the form shows this field: it is sent, and it is not a confirmation nothing needs.
+    pub fn shown(&self, fields: &[Field], answers: &[Answer]) -> bool {
+        self.enabled(fields, answers)
+            && self.confirmation(fields, answers) != Some(Confirmation::Hidden)
+    }
+
+    /// Whether this confirming bool is asked for; `None` for any other field.
+    pub fn confirmation(&self, fields: &[Field], answers: &[Answer]) -> Option<Confirmation> {
+        Some(match self.offer.confirm.as_ref()? {
+            Confirm::Unread => Confirmation::Optional,
+            Confirm::Read(keyed) => match keyed
+                .entries
+                .get(answer_to(fields, answers, &keyed.by).map_or("", Answer::text))
+                .map(|message| message.trim())
+                .filter(|message| !message.is_empty())
+            {
+                Some(message) => Confirmation::Needed(message.to_string()),
+                None => Confirmation::Hidden,
+            },
+        })
+    }
+
+    /// Whether an empty answer is offered as a choice: an optional field with no default.
+    pub fn picks_default(&self) -> bool {
+        !self.required && self.default_text().is_empty()
     }
 
     /// The values to pick from now: the declared choices, else the snapshot's, narrowed to the
@@ -372,6 +435,14 @@ impl Field {
             }
         };
         match (&self.kind, answer) {
+            (Kind::Bool, Some(Answer::Flag(false)))
+                if matches!(
+                    self.confirmation(fields, answers),
+                    Some(Confirmation::Needed(_))
+                ) =>
+            {
+                Err("Switch this on to launch".to_string())
+            }
             (Kind::Bool, Some(Answer::Flag(on))) => Ok(Some(Value::Bool(*on))),
             (Kind::MultiChoice(_), Some(Answer::MultiChoice(held)))
                 if self.required && held.is_empty() =>
@@ -451,7 +522,7 @@ pub fn params(fields: &[Field], answers: &[Answer]) -> Result<Value, Problems> {
     let mut out = Map::new();
     let mut problems = Vec::new();
     for (i, field) in fields.iter().enumerate() {
-        if !field.enabled(fields, answers) || matches!(field.kind, Kind::File(_)) {
+        if !field.shown(fields, answers) || matches!(field.kind, Kind::File(_)) {
             continue;
         }
         match field.param(fields, answers, answers.get(i)) {
@@ -720,8 +791,8 @@ mod tests {
     use serde_json::Value;
 
     use crate::form::{
-        Answer, Field, FileSpec, Kind, Refusal, Scale, Upload, ceilings, duration, fields, minutes,
-        params, upload, uploads,
+        Answer, Confirmation, Field, FileSpec, Kind, Refusal, Scale, Upload, ceilings, duration,
+        fields, minutes, params, upload, uploads,
     };
 
     #[test]
@@ -1130,6 +1201,93 @@ mod tests {
         assert!(f[3].enabled(&f, &on));
         assert_eq!(params(&f, &on).unwrap()["branch"], json!("main"));
         assert!(f[0].enabled(&f, &on), "an ungated field is always sent");
+    }
+
+    fn tentative(snapshot: Value) -> Vec<Field> {
+        fields(&json!({
+            "properties": {
+                "release": {"type": "string"},
+                "accept": {
+                    "type": "boolean", "default": false,
+                    "x-confirm-from": {"task": "sheet", "field": "tentative", "keyed_by": "release"},
+                    "x-confirm-snapshot": snapshot,
+                },
+            },
+            "x-order": ["release", "accept"],
+        }))
+    }
+
+    #[test]
+    fn a_confirming_switch_is_asked_for_only_when_the_key_has_a_message() {
+        let f = tentative(json!({"value": {"3.7": "vLLM 0.33.0 is tentative.", "3.6": ""}}));
+        let on = |release: &str, accept: bool| {
+            answer(
+                &f,
+                &[("release", json!(release)), ("accept", json!(accept))],
+            )
+        };
+
+        assert_eq!(
+            f[1].confirmation(&f, &on("3.7", false)),
+            Some(Confirmation::Needed("vLLM 0.33.0 is tentative.".into()))
+        );
+        assert!(f[1].shown(&f, &on("3.7", false)));
+        assert_eq!(
+            params(&f, &on("3.7", false)).unwrap_err(),
+            vec![(1, "Switch this on to launch".to_string())]
+        );
+        assert_eq!(params(&f, &on("3.7", true)).unwrap()["accept"], json!(true));
+
+        for release in ["3.6", "9.9"] {
+            assert!(!f[1].shown(&f, &on(release, true)));
+            assert_eq!(
+                params(&f, &on(release, true)).unwrap(),
+                json!({"release": release}),
+                "a confirmation nothing needs is not sent"
+            );
+        }
+    }
+
+    #[test]
+    fn a_confirming_switch_is_an_ordinary_one_before_its_messages_are_read() {
+        let f = tentative(Value::Null);
+        let none = answer(&f, &[("release", json!("3.7"))]);
+        assert_eq!(f[1].confirmation(&f, &none), Some(Confirmation::Optional));
+        assert_eq!(params(&f, &none).unwrap()["accept"], json!(false));
+        assert_eq!(f[0].confirmation(&f, &none), None);
+    }
+
+    #[test]
+    fn only_an_optional_field_with_no_default_offers_the_default_as_a_choice() {
+        let f = fields(&json!({
+            "properties": {
+                "component": {"type": "string", "default": "", "x-choices": ["tpu", "spyre"]},
+                "stage": {"type": "string", "x-choices": ["dev", "prod"]},
+                "pinned": {"type": "string", "default": "dev", "x-choices": ["dev", "prod"]},
+                "picked": {"type": "string", "default": "", "x-choices": ["dev", "prod"]},
+            },
+            "required": ["picked"],
+            "x-order": ["component", "stage", "pinned", "picked"],
+        }));
+        let offers: Vec<bool> = f.iter().map(Field::picks_default).collect();
+        assert_eq!(offers, [true, false, false, false]);
+        assert_eq!(
+            params(
+                &f,
+                &answer(&f, &[("stage", json!("dev")), ("picked", json!("prod"))])
+            )
+            .unwrap(),
+            json!({"stage": "dev", "picked": "prod"}),
+            "the default is left out, so the pack's own applies"
+        );
+    }
+
+    #[test]
+    fn a_gated_field_is_shown_only_while_its_switch_is_on() {
+        let f = fields(&release());
+        let with = |on: bool| answer(&f, &[("override", json!(on))]);
+        assert!(!f[3].shown(&f, &with(false)));
+        assert!(f[3].shown(&f, &with(true)));
     }
 
     #[test]
