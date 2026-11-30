@@ -15,10 +15,7 @@ use crate::authz::Caller;
 use crate::calls::{Backends, CallCtx, CallError, CallRecord};
 
 fn ctx(state: &ApiState) -> CallCtx {
-    CallCtx {
-        db: state.db.clone(),
-        scratch_dir: state.scratch_dir.clone(),
-    }
+    crate::calls::api::ctx(state)
 }
 
 fn refuse(status: StatusCode, msg: impl Into<String>) -> Response {

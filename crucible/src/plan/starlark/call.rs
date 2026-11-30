@@ -728,10 +728,10 @@ mod tests {
     use crate::plan::ir::Binding;
     use crate::plan::ir::{Emits, OutputField, TaskKind, TaskName};
     use crate::plan::starlark::params::PARAM_TYPE_KEY as TYPE_KEY;
-    use crate::plan::starlark::{compile_source, compile_source_with};
+    use crate::plan::starlark::{CompiledWorkflow, compile_source, compile_source_with};
     use crucible_contract::calls::{
-        CallAlias, CallsLock, GitRefName, GithubRepo, LOCK_FILE, LOCK_VERSION, LockedCall, Pin,
-        ProgressGraph, TargetInterface, WorkflowPath,
+        CallAlias, CallTarget, CallsLock, GitRefName, GithubRepo, LOCK_FILE, LOCK_VERSION,
+        LockedCall, Pin, ProgressGraph, TargetInterface, WorkflowPath,
     };
     use crucible_contract::decision::Label;
     use crucible_contract::emits::{DeclaredFile, EmitWire, FieldType};
@@ -1502,6 +1502,117 @@ workflow(type = "playbook", tasks = [d], result = d)
         assert!(
             refused.contains("which a GitLab CI input cannot take"),
             "{refused}"
+        );
+    }
+
+    fn compile_declaring(
+        pack: &tempfile::TempDir,
+        manifest: &str,
+        source: &str,
+    ) -> Result<CompiledWorkflow, String> {
+        std::fs::write(pack.path().join("crucible.toml"), manifest).unwrap();
+        compile_source(source, Path::new("workflow.star"), pack.path())
+            .map_err(|e| crate::errors::report(&e))
+    }
+
+    const GITLAB_WITH_TOKEN: &str = r#"load("@crucible//calls", "gitlab_pipeline", "job_outputs")
+
+deploy = gitlab_pipeline(
+    host = "gitlab.example.com",
+    project = "group/app",
+    ref = "main",
+    outputs = job_outputs(job = "report", fields = {"version": "string"}),
+    token = "TOKEN",
+)
+d = call(name = "ship", target = deploy, params = {"target": "staging"})
+workflow(type = "playbook", tasks = [d], result = d)
+"#;
+
+    #[test]
+    fn a_gitlab_target_names_a_declared_gitlab_token_and_keeps_its_pin() {
+        let pack = gitlab_pack(false);
+        let source = GITLAB_WITH_TOKEN.replace("TOKEN", "bot");
+        compile_declaring(
+            &pack,
+            "[[secret]]\nname = \"bot\"\nkind = \"gitlab_token\"\n",
+            &source,
+        )
+        .expect("a declared gitlab_token compiles against the lock written without it");
+        let declared = crate::plan::starlark::declared_calls(&source, Path::new("workflow.star"))
+            .expect("declared");
+        let target = &declared[&CallAlias::parse("deploy").unwrap()];
+        assert!(
+            matches!(target, CallTarget::GitlabPipeline { token: Some(t), .. } if t == "bot"),
+            "{target:?}"
+        );
+    }
+
+    #[test]
+    fn a_gitlab_token_that_is_undeclared_or_another_kind_is_refused_at_the_target() {
+        let pack = gitlab_pack(false);
+        let undeclared = compile_declaring(
+            &pack,
+            "[[secret]]\nname = \"bot\"\nkind = \"gitlab_token\"\n",
+            &GITLAB_WITH_TOKEN.replace("TOKEN", "bto"),
+        )
+        .unwrap_err();
+        assert!(
+            undeclared.contains("token = \"bto\") names no [[secret]]")
+                && undeclared.contains("did you mean \"bot\"?")
+                && undeclared.contains("workflow.star:8:5"),
+            "{undeclared}"
+        );
+        let wrong = compile_declaring(
+            &pack,
+            "[[secret]]\nname = \"bot\"\nenv = \"BOT\"\n",
+            &GITLAB_WITH_TOKEN.replace("TOKEN", "bot"),
+        )
+        .unwrap_err();
+        assert!(
+            wrong.contains("names a [[secret]] of kind opaque; token takes a gitlab_token"),
+            "{wrong}"
+        );
+        let no_manifest = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            pack.path().join(LOCK_FILE),
+            no_manifest.path().join(LOCK_FILE),
+        )
+        .unwrap();
+        let bare = compile_source(
+            &GITLAB_WITH_TOKEN.replace("TOKEN", "bot"),
+            Path::new("workflow.star"),
+            no_manifest.path(),
+        )
+        .unwrap_err()
+        .message();
+        assert!(bare.contains("names no [[secret]]"), "{bare}");
+    }
+
+    #[test]
+    fn a_tekton_target_names_a_declared_tekton_kubeconfig() {
+        let with = |name: &str| {
+            WATCH_CALLS.replace(
+                "    repository = \"acme-app\",\n",
+                &format!("    repository = \"acme-app\",\n    kubeconfig = \"{name}\",\n"),
+            ) + "w = watch(name = \"builds\", target = konflux, commit = push.commit, timeout = \"2h\")\n\
+                 workflow(type = \"playbook\", tasks = [push, w], result = w)\n"
+        };
+        let pack = watch_pack();
+        compile_declaring(
+            &pack,
+            "[[secret]]\nname = \"konflux-ro\"\nkind = \"tekton_kubeconfig\"\n",
+            &with("konflux-ro"),
+        )
+        .expect("a declared tekton_kubeconfig compiles");
+        let wrong = compile_declaring(
+            &pack,
+            "[[secret]]\nname = \"konflux-ro\"\nkind = \"kubeconfig\"\n",
+            &with("konflux-ro"),
+        )
+        .unwrap_err();
+        assert!(
+            wrong.contains("tekton(kubeconfig = \"konflux-ro\") names a [[secret]] of kind kubeconfig; kubeconfig takes a tekton_kubeconfig"),
+            "{wrong}"
         );
     }
 

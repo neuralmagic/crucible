@@ -136,14 +136,14 @@ pub(crate) struct Place<'a> {
 /// The `gitlab_pipeline` target backend.
 pub struct GitlabPipelineBackend {
     http: reqwest::Client,
-    tokens: TokenSource,
+    tokens: Option<TokenSource>,
     hosts: Vec<ForgeHost>,
     max_wall_clock: Duration,
 }
 
 impl GitlabPipelineBackend {
     pub(crate) fn new(
-        tokens: TokenSource,
+        tokens: Option<TokenSource>,
         hosts: Vec<ForgeHost>,
         max_wall_clock: Duration,
     ) -> Result<Self, TargetError> {
@@ -174,6 +174,7 @@ impl GitlabPipelineBackend {
             project,
             git_ref,
             outputs,
+            ..
         } = target
         else {
             return Err(TargetError::WrongKind(target.kind().to_string()));
@@ -206,15 +207,27 @@ impl GitlabPipelineBackend {
         )?)
     }
 
-    async fn token(&self, host: &ForgeHost) -> Result<BearerToken, TargetError> {
+    async fn token(
+        &self,
+        host: &ForgeHost,
+        bound: Option<&BearerToken>,
+    ) -> Result<BearerToken, TargetError> {
+        if let Some(bound) = bound {
+            return Ok(bound.clone());
+        }
         match &self.tokens {
-            TokenSource::Person(held) => {
+            None => Err(TargetError::Refused(format!(
+                "this controller holds no GitLab token for {}; the target has to name one \
+                 (token = \"<secret>\")",
+                host.as_str()
+            ))),
+            Some(TokenSource::Person(held)) => {
                 match held.token(crate::identity::forge::Forge::Gitlab, host) {
                     Some(token) => Ok(BearerToken::new(token)),
                     None => glab_token(host).await,
                 }
             }
-            TokenSource::Bot(files) => {
+            Some(TokenSource::Bot(files)) => {
                 let path = files.get(host).ok_or_else(|| {
                     TargetError::Refused(format!(
                         "this controller has no GitLab token for {} (CONTROLLER_GITLAB_TOKEN_FILES)",
@@ -240,10 +253,14 @@ impl GitlabPipelineBackend {
         }
     }
 
-    pub async fn interface(&self, target: &CallTarget) -> Result<LockedCall, TargetError> {
+    pub async fn interface(
+        &self,
+        target: &CallTarget,
+        bound: Option<&BearerToken>,
+    ) -> Result<LockedCall, TargetError> {
         let place = self.place(target)?;
         let api = self.api(&place.host)?;
-        let token = self.token(&place.host).await?;
+        let token = self.token(&place.host, bound).await?;
         let commit = api
             .commit(&token, &place.project, place.git_ref.as_str())
             .await?;
@@ -307,9 +324,10 @@ impl GitlabPipelineBackend {
         who: &Principal,
         target: &CallTarget,
         linked: Option<u64>,
+        bound: Option<&BearerToken>,
     ) -> Result<(), TargetError> {
         let place = self.place(target)?;
-        if matches!(self.tokens, TokenSource::Person(_)) {
+        if matches!(self.tokens, Some(TokenSource::Person(_))) {
             return Ok(());
         }
         let Principal::User(_) = who else {
@@ -328,7 +346,7 @@ impl GitlabPipelineBackend {
             )));
         };
         let api = self.api(&place.host)?;
-        let token = self.token(&place.host).await?;
+        let token = self.token(&place.host, bound).await?;
         let member = match api.member_access(&token, &place.project, user_id).await? {
             Some(member) if member.is_active() && member.access_level >= DEVELOPER => member,
             held => {
@@ -363,6 +381,7 @@ impl GitlabPipelineBackend {
         locked: &LockedCall,
         values: &BTreeMap<String, Value>,
         files: &BTreeMap<String, FileRef>,
+        bound: Option<&BearerToken>,
     ) -> Result<GitlabDispatched, TargetError> {
         let place = self.place(target)?;
         if !locked.pin.pins(target) {
@@ -376,7 +395,7 @@ impl GitlabPipelineBackend {
         let inputs = pipeline_inputs(&locked.interface.params, values, files)
             .map_err(TargetError::Refused)?;
         let api = self.api(&place.host)?;
-        let token = self.token(&place.host).await?;
+        let token = self.token(&place.host, bound).await?;
         let commit = api
             .commit(&token, &place.project, place.git_ref.as_str())
             .await?;
@@ -413,10 +432,11 @@ impl GitlabPipelineBackend {
         graph: &ProgressGraph,
         caller_cancelled: bool,
         seen: Seen<'_>,
+        bound: Option<&BearerToken>,
     ) -> Result<PipelinePoll, TargetError> {
         let place = self.place(target)?;
         let api = self.api(&place.host)?;
-        let token = self.token(&place.host).await?;
+        let token = self.token(&place.host, bound).await?;
         let gone = || {
             TargetError::Refused(format!(
                 "pipeline {pipeline_id} of {} is gone",
@@ -615,10 +635,11 @@ impl GitlabPipelineBackend {
         target: &CallTarget,
         pipeline_id: u64,
         node: &str,
+        bound: Option<&BearerToken>,
     ) -> Result<Option<String>, TargetError> {
         let place = self.place(target)?;
         let api = self.api(&place.host)?;
-        let token = self.token(&place.host).await?;
+        let token = self.token(&place.host, bound).await?;
         let jobs = api.jobs(&token, &place.project, pipeline_id).await?;
         let Some(job) = latest_job(&jobs, node) else {
             return Ok(None);
@@ -629,10 +650,15 @@ impl GitlabPipelineBackend {
         Ok(Some(log))
     }
 
-    pub async fn cancel(&self, target: &CallTarget, pipeline_id: u64) -> Result<(), TargetError> {
+    pub async fn cancel(
+        &self,
+        target: &CallTarget,
+        pipeline_id: u64,
+        bound: Option<&BearerToken>,
+    ) -> Result<(), TargetError> {
         let place = self.place(target)?;
         let api = self.api(&place.host)?;
-        let token = self.token(&place.host).await?;
+        let token = self.token(&place.host, bound).await?;
         match api.cancel(&token, &place.project, pipeline_id).await {
             Ok(()) | Err(GitlabError::Status { status: 404, .. }) => Ok(()),
             Err(e) => Err(e.into()),
@@ -752,7 +778,7 @@ mod tests {
 
     fn backend(hosts: &[&str]) -> GitlabPipelineBackend {
         GitlabPipelineBackend::new(
-            TokenSource::Person(SignedIn::default()),
+            Some(TokenSource::Person(SignedIn::default())),
             hosts.iter().filter_map(|h| ForgeHost::parse(h)).collect(),
             Duration::from_secs(3600),
         )
@@ -812,7 +838,7 @@ mod tests {
     async fn a_person_controller_needs_a_linked_gitlab_sign_in() {
         let held = SignedIn::default();
         let backend = GitlabPipelineBackend::new(
-            TokenSource::Person(held.clone()),
+            Some(TokenSource::Person(held.clone())),
             vec![ForgeHost::parse("gitlab.example.com").unwrap()],
             Duration::from_secs(60),
         )
@@ -823,10 +849,10 @@ mod tests {
             &host,
             Some("glpat-x".into()),
         );
-        assert!(backend.token(&host).await.is_ok());
+        assert!(backend.token(&host, None).await.is_ok());
         let who = Principal::User("wren".into());
         backend
-            .authorize(&who, &target("gitlab.example.com", "g/app"), None)
+            .authorize(&who, &target("gitlab.example.com", "g/app"), None, None)
             .await
             .unwrap();
     }
@@ -838,16 +864,19 @@ mod tests {
         let file = dir.path().join("token");
         std::fs::write(&file, "glpat-bot\n").unwrap();
         let backend = GitlabPipelineBackend::new(
-            TokenSource::Bot(BTreeMap::from([(host.clone(), file.clone())])),
+            Some(TokenSource::Bot(BTreeMap::from([(
+                host.clone(),
+                file.clone(),
+            )]))),
             vec![host.clone()],
             Duration::from_secs(60),
         )
         .unwrap();
-        assert!(backend.token(&host).await.is_ok());
+        assert!(backend.token(&host, None).await.is_ok());
         let unknown = ForgeHost::parse("gitlab.com").unwrap();
         assert!(
             backend
-                .token(&unknown)
+                .token(&unknown, None)
                 .await
                 .err()
                 .unwrap()
@@ -856,12 +885,12 @@ mod tests {
         );
         std::fs::write(&file, "two tokens").unwrap();
         assert!(matches!(
-            backend.token(&host).await,
+            backend.token(&host, None).await,
             Err(TargetError::Token { .. })
         ));
         let team = Principal::Team(crate::authz::model::TeamSlug::parse("ops").unwrap());
         let refused = backend
-            .authorize(&team, &target("gitlab.example.com", "g/app"), Some(1))
+            .authorize(&team, &target("gitlab.example.com", "g/app"), Some(1), None)
             .await
             .err()
             .unwrap();
@@ -870,6 +899,7 @@ mod tests {
             .authorize(
                 &Principal::User("wren".into()),
                 &target("gitlab.example.com", "g/app"),
+                None,
                 None,
             )
             .await
@@ -1001,5 +1031,71 @@ mod tests {
             wall_clock_secs: Some(7200),
         };
         assert_eq!(backend.wall_clock(Some(over)), Duration::from_secs(3600));
+    }
+
+    #[tokio::test]
+    async fn a_bound_token_replaces_the_controllers_own_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = ForgeHost::parse("gitlab.example.com").unwrap();
+        let file = dir.path().join("token");
+        std::fs::write(&file, "glpat-controller\n").unwrap();
+        let bound = BearerToken::new("glpat-team");
+        let bot = GitlabPipelineBackend::new(
+            Some(TokenSource::Bot(BTreeMap::from([(host.clone(), file)]))),
+            vec![host.clone()],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert_eq!(
+            bot.token(&host, None).await.unwrap(),
+            BearerToken::new("glpat-controller")
+        );
+        assert_eq!(bot.token(&host, Some(&bound)).await.unwrap(), bound);
+
+        let reach_only =
+            GitlabPipelineBackend::new(None, vec![host.clone()], Duration::from_secs(60)).unwrap();
+        let refused = reach_only.token(&host, None).await.err().unwrap();
+        assert!(
+            refused.to_string().contains("token = \"<secret>\""),
+            "{refused}"
+        );
+        assert_eq!(reach_only.token(&host, Some(&bound)).await.unwrap(), bound);
+
+        let elsewhere = reach_only
+            .interface(&target("gitlab.com", "g/app"), Some(&bound))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            elsewhere.to_string().contains("CONTROLLER_GITLAB_HOSTS"),
+            "a bound token reaches no host the controller does not serve: {elsewhere}"
+        );
+
+        let unlinked = reach_only
+            .authorize(
+                &Principal::User("wren".into()),
+                &target("gitlab.example.com", "g/app"),
+                None,
+                Some(&bound),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            unlinked.to_string().contains("has no GitLab account"),
+            "the launcher's own GitLab access is still checked: {unlinked}"
+        );
+        let team = Principal::Team(crate::authz::model::TeamSlug::parse("ops").unwrap());
+        let refused = reach_only
+            .authorize(
+                &team,
+                &target("gitlab.example.com", "g/app"),
+                Some(1),
+                Some(&bound),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(refused.to_string().contains("not a person"), "{refused}");
     }
 }

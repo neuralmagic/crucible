@@ -106,6 +106,21 @@ struct CompileContext {
     declared_calls:
         BTreeMap<crucible_contract::calls::CallAlias, crucible_contract::calls::CallTarget>,
     calls_lock: Option<crucible_contract::calls::CallsLock>,
+    declared_secrets: Option<Vec<DeclaredSecret>>,
+}
+
+/// A `[[secret]]` as the compiler reads it: its name and kind, and nothing it projects.
+#[derive(Debug, serde::Deserialize)]
+struct DeclaredSecret {
+    name: String,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+impl DeclaredSecret {
+    fn kind(&self) -> &str {
+        self.kind.as_deref().unwrap_or("opaque")
+    }
 }
 
 /// Which `task_defaults` knobs a task explicitly supplied at its own call site.
@@ -451,6 +466,70 @@ impl CompileContext {
         Ok(String::from_utf8(bytes)?)
     }
 
+    fn declared_secrets(&mut self) -> Result<&[DeclaredSecret]> {
+        #[derive(serde::Deserialize)]
+        struct Secrets {
+            #[serde(default)]
+            secret: Vec<DeclaredSecret>,
+        }
+        if self.declared_secrets.is_none() {
+            let manifest = self.pack_dir.join("crucible.toml");
+            let secrets = match std::fs::read_to_string(&manifest) {
+                Ok(text) => {
+                    toml::from_str::<Secrets>(&text)
+                        .map_err(|e| CompileError::SecretsUnreadable {
+                            detail: e.to_string(),
+                        })?
+                        .secret
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => {
+                    return Err(CompileError::SecretsUnreadable {
+                        detail: e.to_string(),
+                    });
+                }
+            };
+            self.declared_secrets = Some(secrets);
+        }
+        Ok(self.declared_secrets.as_deref().unwrap_or_default())
+    }
+
+    fn call_credential(
+        &mut self,
+        ctor: &'static str,
+        argument: &'static str,
+        name: &str,
+        wanted: &'static str,
+    ) -> Result<()> {
+        let declared = self.declared_secrets()?;
+        let Some(secret) = declared.iter().find(|s| s.name.eq_ignore_ascii_case(name)) else {
+            let suggestion = crate::plan::diag::suggest(
+                name,
+                declared
+                    .iter()
+                    .filter(|s| s.kind() == wanted)
+                    .map(|s| s.name.as_str()),
+            )
+            .map(str::to_owned);
+            return Err(CompileError::CallCredentialUndeclared {
+                ctor,
+                argument,
+                name: name.to_owned(),
+                suggestion,
+            });
+        };
+        if secret.kind() != wanted {
+            return Err(CompileError::CallCredentialWrongKind {
+                ctor,
+                argument,
+                name: name.to_owned(),
+                kind: secret.kind().to_owned(),
+                wanted,
+            });
+        }
+        Ok(())
+    }
+
     fn calls_lock(&mut self) -> std::result::Result<&crucible_contract::calls::CallsLock, String> {
         use crucible_contract::calls::{CallsLock, LOCK_FILE};
         if self.calls_lock.is_none() {
@@ -555,6 +634,7 @@ impl CompileState {
                 thrown: None,
                 param_types: BTreeMap::new(),
                 declared_calls: BTreeMap::new(),
+                declared_secrets: None,
                 calls_lock: None,
             }),
         }

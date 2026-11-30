@@ -86,6 +86,8 @@ pub enum SecretKind {
     /// A GitHub token the hub pushes and opens pull requests with on its owner's behalf. Read by
     /// the hub only; never bound to a scope or projected into a run.
     GithubToken,
+    GitlabToken,
+    TektonKubeconfig,
 }
 
 wire_enum!(SecretKind, "secret kind", both, {
@@ -95,6 +97,8 @@ wire_enum!(SecretKind, "secret kind", both, {
     SecretKind::Kubeconfig => "kubeconfig",
     SecretKind::InferenceApiKey => "inference_api_key",
     SecretKind::GithubToken => "github_token",
+    SecretKind::GitlabToken => "gitlab_token",
+    SecretKind::TektonKubeconfig => "tekton_kubeconfig",
 });
 
 /// Whether the agent inside the sandbox may see the value. `BrokerOnly` is the default everywhere;
@@ -176,11 +180,13 @@ wire_enum!(ScopeKind, "binding scope kind", both, {
 pub enum ProjectionKind {
     Env,
     File,
+    Call,
 }
 
 wire_enum!(ProjectionKind, "projection kind", both, {
     ProjectionKind::Env => "env",
     ProjectionKind::File => "file",
+    ProjectionKind::Call => "call",
 });
 
 /// Every action the audit trail records.
@@ -298,10 +304,17 @@ pub const VALUE_KEY: &str = "value";
 pub enum PolicyError {
     #[error("a {kind} secret is broker-side only and cannot be agent_visible")]
     NotAgentVisible { kind: &'static str },
-    #[error("consumer class hub is only for kubeconfig and github_token secrets")]
+    #[error(
+        "consumer class hub is only for kubeconfig, github_token, gitlab_token and \
+         tekton_kubeconfig secrets"
+    )]
     HubNeedsKubeconfig,
-    #[error("a github_token secret is read by the hub itself; its consumer class is hub")]
-    GithubTokenIsHubOnly,
+    #[error("a {kind} secret is read by the hub itself; its consumer class is hub")]
+    HubOnly { kind: &'static str },
+    #[error("a {kind} secret is read by the hub for call targets; bind it with projection call")]
+    NeedsCallProjection { kind: &'static str },
+    #[error("only gitlab_token and tekton_kubeconfig secrets take projection call, not {kind}")]
+    CallNeedsCallKind { kind: &'static str },
     #[error("a {kind} secret is read by the hub itself and is never bound to a scope")]
     NotProjected { kind: &'static str },
     #[error("a reference secret has no version to rotate; re-point it instead")]
@@ -330,10 +343,17 @@ impl SecretKind {
         matches!(self, SecretKind::Opaque)
     }
 
+    pub fn is_call_credential(self) -> bool {
+        matches!(self, SecretKind::GitlabToken | SecretKind::TektonKubeconfig)
+    }
+
     /// The consumer class a registration that named none gets.
     pub fn default_consumer(self) -> ConsumerClass {
         match self {
-            SecretKind::Kubeconfig | SecretKind::GithubToken => ConsumerClass::Hub,
+            SecretKind::Kubeconfig
+            | SecretKind::GithubToken
+            | SecretKind::GitlabToken
+            | SecretKind::TektonKubeconfig => ConsumerClass::Hub,
             _ => ConsumerClass::Run,
         }
     }
@@ -352,11 +372,16 @@ pub fn check_shape(
     }
     if consumer == ConsumerClass::Hub
         && !matches!(kind, SecretKind::Kubeconfig | SecretKind::GithubToken)
+        && !kind.is_call_credential()
     {
         return Err(PolicyError::HubNeedsKubeconfig);
     }
-    if kind == SecretKind::GithubToken && consumer != ConsumerClass::Hub {
-        return Err(PolicyError::GithubTokenIsHubOnly);
+    if (kind == SecretKind::GithubToken || kind.is_call_credential())
+        && consumer != ConsumerClass::Hub
+    {
+        return Err(PolicyError::HubOnly {
+            kind: kind.as_str(),
+        });
     }
     Ok(())
 }
@@ -397,6 +422,13 @@ pub fn check_agent_visible_value(
 pub fn check_projection(kind: SecretKind, projection: ProjectionKind) -> Result<(), PolicyError> {
     match (kind, projection) {
         (SecretKind::GithubToken, _) => Err(PolicyError::NotProjected {
+            kind: kind.as_str(),
+        }),
+        (kind, ProjectionKind::Call) if kind.is_call_credential() => Ok(()),
+        (kind, ProjectionKind::Call) => Err(PolicyError::CallNeedsCallKind {
+            kind: kind.as_str(),
+        }),
+        (kind, _) if kind.is_call_credential() => Err(PolicyError::NeedsCallProjection {
             kind: kind.as_str(),
         }),
         (SecretKind::Opaque | SecretKind::InferenceApiKey, _) => Ok(()),
@@ -484,7 +516,9 @@ mod tests {
                 Visibility::BrokerOnly,
                 ConsumerClass::Run
             ),
-            Err(PolicyError::GithubTokenIsHubOnly)
+            Err(PolicyError::HubOnly {
+                kind: "github_token"
+            })
         );
         assert_eq!(
             check_shape(
@@ -668,5 +702,57 @@ mod tests {
         assert_eq!(format!("{value:?}"), "SecretValue(<redacted>)");
         assert!(!format!("{value:?}").contains("hunter2"));
         assert_eq!(value.expose(), "hunter2");
+    }
+
+    #[test]
+    fn call_credentials_are_hub_only_and_bound_as_calls() {
+        for kind in [SecretKind::GitlabToken, SecretKind::TektonKubeconfig] {
+            assert!(kind.is_call_credential());
+            assert_eq!(kind.default_consumer(), ConsumerClass::Hub);
+            assert!(check_shape(kind, Visibility::BrokerOnly, ConsumerClass::Hub).is_ok());
+            assert_eq!(
+                check_shape(kind, Visibility::BrokerOnly, ConsumerClass::Run),
+                Err(PolicyError::HubOnly {
+                    kind: kind.as_str()
+                })
+            );
+            assert!(check_shape(kind, Visibility::AgentVisible, ConsumerClass::Hub).is_err());
+            assert!(check_projection(kind, ProjectionKind::Call).is_ok());
+            for projection in [ProjectionKind::Env, ProjectionKind::File] {
+                assert_eq!(
+                    check_projection(kind, projection),
+                    Err(PolicyError::NeedsCallProjection {
+                        kind: kind.as_str()
+                    })
+                );
+            }
+        }
+        for kind in [
+            SecretKind::Opaque,
+            SecretKind::File,
+            SecretKind::RegistryAuthfile,
+            SecretKind::Kubeconfig,
+            SecretKind::InferenceApiKey,
+        ] {
+            assert!(!kind.is_call_credential());
+            assert_eq!(
+                check_projection(kind, ProjectionKind::Call),
+                Err(PolicyError::CallNeedsCallKind {
+                    kind: kind.as_str()
+                })
+            );
+        }
+        assert_eq!(
+            SecretKind::parse("gitlab_token").ok(),
+            Some(SecretKind::GitlabToken)
+        );
+        assert_eq!(
+            SecretKind::parse("tekton_kubeconfig").ok(),
+            Some(SecretKind::TektonKubeconfig)
+        );
+        assert_eq!(
+            ProjectionKind::parse("call").ok(),
+            Some(ProjectionKind::Call)
+        );
     }
 }

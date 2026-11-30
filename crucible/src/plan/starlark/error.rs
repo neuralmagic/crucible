@@ -162,6 +162,28 @@ pub enum CompileError {
     CallTargetInvalid { detail: String },
     #[error("{detail}")]
     CallsUnpinned { detail: String },
+    #[error(
+        "{ctor}({argument} = {name:?}) names no [[secret]] the pack's crucible.toml declares{}",
+        suggestion.as_ref().map(|s| format!("; did you mean {s:?}?")).unwrap_or_default()
+    )]
+    CallCredentialUndeclared {
+        ctor: &'static str,
+        argument: &'static str,
+        name: String,
+        suggestion: Option<String>,
+    },
+    #[error(
+        "{ctor}({argument} = {name:?}) names a [[secret]] of kind {kind}; {argument} takes a {wanted}"
+    )]
+    CallCredentialWrongKind {
+        ctor: &'static str,
+        argument: &'static str,
+        name: String,
+        kind: String,
+        wanted: &'static str,
+    },
+    #[error("reading the [[secret]] declarations of crucible.toml: {detail}")]
+    SecretsUnreadable { detail: String },
     #[error("params must be readable without evaluating the source: {detail}")]
     ParamsNotLiteral { detail: String },
     #[error("parameter {param:?} declares no type")]

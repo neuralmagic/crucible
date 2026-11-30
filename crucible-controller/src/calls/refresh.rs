@@ -39,10 +39,7 @@ impl DueSource for CallRefresh {
         let db = self.db.clone();
         let cfg = self.cfg.clone();
         Box::pin(async move {
-            let ctx = CallCtx {
-                db,
-                scratch_dir: cfg.scratch_root().to_path_buf(),
-            };
+            let ctx = CallCtx::following(db, &cfg)?;
             let claimed =
                 refresh_due(&Backends::following(&cfg), &ctx, jiff::Timestamp::now()).await?;
             Ok(Pass {
@@ -310,6 +307,8 @@ mod tests {
         let ctx = CallCtx {
             db: Db::new(pool.clone()),
             scratch_dir: dir.to_path_buf(),
+            secrets: None,
+            on_behalf: None,
         };
         (Backends::following(&cfg), ctx)
     }

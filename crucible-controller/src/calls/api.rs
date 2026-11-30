@@ -52,10 +52,15 @@ fn not_this_run() -> Response {
     )
 }
 
-fn ctx(state: &ApiState) -> CallCtx {
+pub(crate) fn ctx(state: &ApiState) -> CallCtx {
     CallCtx {
         db: state.db.clone(),
         scratch_dir: state.scratch_dir.clone(),
+        secrets: crate::calls::credential::CallSecrets::of(
+            state.policy.current(),
+            state.secret_provider.as_ref(),
+        ),
+        on_behalf: None,
     }
 }
 
@@ -246,6 +251,16 @@ async fn dispatch_call(
     };
     let backends = Backends::new(state);
     let ctx = ctx(state);
+    let ctx = match crate::calls::credential::named(target) {
+        Some(_) => match crate::calls::credential::OnBehalf::of_parent(&ctx, &parent).await {
+            Ok(behalf) => ctx.on_behalf(behalf),
+            Err(e) => {
+                crate::calls::store::release(pool, &id).await?;
+                return Err(e.into());
+            }
+        },
+        None => ctx,
+    };
     let checked = async {
         let backend = backends.get(target.kind())?;
         let owner = crate::authz::model::Principal::stored(parent.owner.as_deref());
@@ -595,10 +610,7 @@ pub(crate) async fn cancel_for_launch(
     key: &str,
 ) -> anyhow::Result<usize> {
     let backends = Backends::following(cfg);
-    let ctx = CallCtx {
-        db: db.clone(),
-        scratch_dir: cfg.scratch_root().to_path_buf(),
-    };
+    let ctx = CallCtx::following(db.clone(), cfg)?;
     let open = crate::calls::store::open_for_launch(db.pool(), key).await?;
     let count = open.len();
     let mut failed = Vec::new();
@@ -2064,5 +2076,195 @@ mod tests {
         assert_eq!(ordinal(1), "first");
         assert_eq!(ordinal(4), "fourth");
         assert_eq!(ordinal(7), "7th");
+    }
+
+    async fn bind_bot(pool: &PgPool, scope: &str, kind: crate::secrets::SecretKind) -> String {
+        let id = uuid::Uuid::now_v7().to_string();
+        let name = crate::secrets::SecretName::parse("team-bot").expect("name");
+        let declared = crate::secrets::SecretName::parse("bot").expect("declared");
+        let mut conn = pool.acquire().await.expect("conn");
+        crate::secrets::store::insert(
+            &mut conn,
+            &crate::secrets::store::NewSecret {
+                id: &id,
+                name: &name,
+                owner: &crate::authz::model::Principal::parse("user:wren").expect("owner"),
+                kind,
+                visibility: crate::secrets::Visibility::BrokerOnly,
+                consumer: crate::secrets::ConsumerClass::Hub,
+                mode: crate::secrets::SecretMode::Managed,
+                vault_path: "user:wren/team-bot",
+                current_version: Some(1),
+                created_by: Some("wren"),
+            },
+        )
+        .await
+        .expect("register");
+        crate::secrets::store::insert_binding(
+            &mut conn,
+            &crate::secrets::store::NewBinding {
+                id: &uuid::Uuid::now_v7().to_string(),
+                secret_id: &id,
+                scope_kind: crate::secrets::ScopeKind::Playbook,
+                scope_id: scope,
+                projection_kind: crate::secrets::ProjectionKind::Call,
+                projection: "bot",
+                declared_name: &declared,
+                pack_rev: None,
+                schema_digest: None,
+                created_by: Some("wren"),
+            },
+        )
+        .await
+        .expect("bind");
+        id
+    }
+
+    fn gitlab_record(run: &str, token: Option<&str>) -> crate::calls::CallRecord {
+        let mut target = json!({
+            "kind": "gitlab_pipeline",
+            "host": "gitlab.example.com",
+            "project": "g/app",
+            "ref": "main",
+        });
+        if let Some(token) = token {
+            target["token"] = json!(token);
+        }
+        crate::calls::CallRecord {
+            id: crucible_contract::calls::CallId("c".into()),
+            parent_run: run.into(),
+            task: "ship".into(),
+            instance: None,
+            attempt: 1,
+            alias: CallAlias::parse("ship").unwrap(),
+            kind: crucible_contract::calls::CallKind::GitlabPipeline,
+            target: serde_json::from_value(target).expect("target"),
+            interface: crucible_contract::calls::TargetInterface {
+                params: json!({}),
+                result: vec![],
+                result_files: vec![],
+                graph: Default::default(),
+            },
+            handle: None,
+            detail: json!({}),
+            budget: None,
+            status: crucible_contract::calls::CallStatus::Running,
+            note: String::new(),
+            result: json!(null),
+            result_files: vec![],
+            progress: Default::default(),
+            link: None,
+            created_at: "2026-11-30T00:00:00Z".into(),
+        }
+    }
+
+    #[sqlx::test(migrator = "crate::MIGRATOR")]
+    async fn a_call_reads_the_credential_its_playbook_binds(pool: PgPool) {
+        draft(&pool, "caller", files(CALLER_MANIFEST, CALLER_WORKFLOW)).await;
+        launched(&pool, "k1", "run-1", "caller").await;
+        running(&pool, "k1", "run-1", "running").await;
+        let secret = bind_bot(&pool, "caller", crate::secrets::SecretKind::GitlabToken).await;
+        let provider: std::sync::Arc<dyn crate::secrets::provider::SecretProvider> =
+            std::sync::Arc::new(crate::secrets::provider::MapProvider::new([(
+                "team-bot".to_owned(),
+                "glpat-team".to_owned(),
+            )]));
+        let policy = std::sync::Arc::new(
+            crate::authz::policy::Engine::load(crate::authz::policy::DEFAULT_POLICY)
+                .expect("policy"),
+        );
+        let dir = tempfile::tempdir().expect("dir");
+        let ctx = crate::calls::CallCtx {
+            db: Db::new(pool.clone()),
+            scratch_dir: dir.path().to_path_buf(),
+            secrets: crate::calls::credential::CallSecrets::of(policy, Some(&provider)),
+            on_behalf: None,
+        };
+        let record = gitlab_record("run-1", Some("bot"));
+        let read = crate::calls::credential::bound(&ctx, &record.target, Some(&record))
+            .await
+            .expect("bound");
+        assert_eq!(read.as_deref(), Some("glpat-team"));
+
+        let plain = gitlab_record("run-1", None);
+        assert_eq!(
+            crate::calls::credential::bound(&ctx, &plain.target, Some(&plain))
+                .await
+                .expect("no credential named"),
+            None
+        );
+
+        let unlocked = crate::calls::credential::bound(&ctx, &record.target, None)
+            .await
+            .expect_err("no record and no one on whose behalf");
+        assert!(
+            unlocked.to_string().contains("pin it from a draft"),
+            "{unlocked}"
+        );
+
+        let saver = ctx.clone().on_behalf(crate::calls::credential::OnBehalf {
+            scope: crate::secrets::launch::Scope::playbook("caller"),
+            launcher: caller(&pool, "wren").await.actor_principals().clone(),
+            revision: crate::secrets::launch::OwnedRevision::Draft,
+        });
+        assert_eq!(
+            crate::calls::credential::bound(&saver, &record.target, None)
+                .await
+                .expect("the saver reads it")
+                .as_deref(),
+            Some("glpat-team")
+        );
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM secret_audit WHERE secret_id = $1 AND action = 'hub_read'",
+        )
+        .bind(&secret)
+        .fetch_one(&pool)
+        .await
+        .expect("audit");
+        assert_eq!(
+            audited, 1,
+            "the lock read is audited and the followed one is not"
+        );
+
+        let stranger = ctx.clone().on_behalf(crate::calls::credential::OnBehalf {
+            scope: crate::secrets::launch::Scope::playbook("caller"),
+            launcher: crate::authz::model::Principals::new(Some("mallory"), &[]),
+            revision: crate::secrets::launch::OwnedRevision::Draft,
+        });
+        let refused = crate::calls::credential::bound(&stranger, &record.target, None)
+            .await
+            .expect_err("mallory may not use wren's secret");
+        assert!(
+            refused
+                .to_string()
+                .contains("does not let the launcher use it"),
+            "{refused}"
+        );
+
+        let registryless = crate::calls::CallCtx {
+            secrets: None,
+            ..ctx.clone()
+        };
+        let refused = crate::calls::credential::bound(&registryless, &record.target, Some(&record))
+            .await
+            .expect_err("no registry");
+        assert!(
+            refused.to_string().contains("no secrets registry"),
+            "{refused}"
+        );
+
+        sqlx::query("DELETE FROM secret_bindings WHERE secret_id = $1")
+            .bind(&secret)
+            .execute(&pool)
+            .await
+            .expect("unbind");
+        let gone = crate::calls::credential::bound(&ctx, &record.target, Some(&record))
+            .await
+            .expect_err("an unbound credential stops the next poll");
+        assert!(
+            gone.to_string()
+                .contains("has no call binding for secret bot"),
+            "{gone}"
+        );
     }
 }

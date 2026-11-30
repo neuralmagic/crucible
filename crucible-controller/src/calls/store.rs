@@ -470,8 +470,9 @@ pub(crate) async fn input_file_size(pool: &PgPool, run: &str, digest: &str) -> R
 
 pub(crate) async fn parent(pool: &PgPool, run_id: &str) -> Result<Option<Parent>> {
     let row = sqlx::query(
-        "SELECT l.key, l.owner, l.launcher_groups, l.created_by, l.call_depth, l.draft_version \
-         FROM runs r JOIN playbook_launches l ON l.key = r.issue WHERE r.run_id = $1",
+        "SELECT l.key, l.playbook, l.owner, l.launcher_groups, l.created_by, l.call_depth, \
+         l.draft_version FROM runs r JOIN playbook_launches l ON l.key = r.issue \
+         WHERE r.run_id = $1",
     )
     .bind(run_id)
     .fetch_optional(pool)
@@ -484,6 +485,7 @@ pub(crate) async fn parent(pool: &PgPool, run_id: &str) -> Result<Option<Parent>
     Ok(Some(Parent {
         run: run_id.to_string(),
         launch: row.try_get("key")?,
+        playbook: row.try_get("playbook")?,
         owner: row.try_get("owner")?,
         groups: row.try_get("launcher_groups")?,
         created_by: row.try_get("created_by")?,

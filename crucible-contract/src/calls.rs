@@ -422,6 +422,8 @@ pub enum CallTarget {
         git_ref: GitRefName,
         #[serde(default)]
         outputs: GitlabOutputs,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
     },
     Tekton {
         cluster: String,
@@ -431,6 +433,8 @@ pub enum CallTarget {
         event: Option<PacEvent>,
         #[serde(default)]
         expected: Vec<TektonExpected>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kubeconfig: Option<String>,
     },
 }
 
@@ -1569,6 +1573,61 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&handle).unwrap()["kind"],
             "gitlab_pipeline"
+        );
+    }
+
+    #[test]
+    fn a_credential_name_never_moves_a_pin() {
+        let gitlab = |token: Option<&str>| -> CallTarget {
+            let mut v = json!({
+                "kind": "gitlab_pipeline",
+                "host": "gitlab.example.com",
+                "project": "g/app",
+                "ref": "main",
+            });
+            if let Some(token) = token {
+                v["token"] = json!(token);
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let pin = Pin::GitlabRef {
+            host: "gitlab.example.com".into(),
+            project: "g/app".into(),
+            git_ref: GitRefName::parse("main").unwrap(),
+            commit: "abc".into(),
+        };
+        for token in [None, Some("bot"), Some("other")] {
+            assert!(pin.pins(&gitlab(token)), "{token:?}");
+        }
+        assert!(
+            serde_json::to_value(gitlab(None))
+                .unwrap()
+                .get("token")
+                .is_none()
+        );
+        assert_eq!(
+            serde_json::to_value(gitlab(Some("bot"))).unwrap()["token"],
+            "bot"
+        );
+
+        let tekton = |kubeconfig: Option<&str>| -> CallTarget {
+            let mut v = json!({
+                "kind": "tekton",
+                "cluster": "konflux",
+                "namespace": "tenant",
+                "repository": "app",
+            });
+            if let Some(kubeconfig) = kubeconfig {
+                v["kubeconfig"] = json!(kubeconfig);
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        assert!(Pin::TektonWatch.pins(&tekton(None)) && Pin::TektonWatch.pins(&tekton(Some("ro"))));
+        assert!(
+            serde_json::to_value(tekton(None))
+                .unwrap()
+                .get("kubeconfig")
+                .is_none()
         );
     }
 }

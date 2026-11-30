@@ -592,6 +592,10 @@ mod tests {
                 "0095_call_next_poll.sql",
                 "a007abf25510b4ad65a75572e503723e6c77169294c42185a2a2ad1ce8e68e3a",
             ),
+            (
+                "0097_call_credentials.sql",
+                "e287de956f309fea10e64a2a2141fe3910f35cb308d95fe4763d6cf762b7c2bd",
+            ),
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
         for (name, want) in pinned {

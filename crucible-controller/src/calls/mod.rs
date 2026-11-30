@@ -11,6 +11,7 @@
 pub(crate) mod access;
 pub(crate) mod api;
 pub(crate) mod compile;
+pub(crate) mod credential;
 mod github;
 mod gitlab;
 pub(crate) mod lock;
@@ -70,6 +71,27 @@ impl CallError {
 pub(crate) struct CallCtx {
     pub db: Db,
     pub scratch_dir: PathBuf,
+    pub secrets: Option<credential::CallSecrets>,
+    pub on_behalf: Option<credential::OnBehalf>,
+}
+
+impl CallCtx {
+    pub(crate) fn following(db: Db, cfg: &crate::config::ControllerCfg) -> anyhow::Result<CallCtx> {
+        Ok(CallCtx {
+            db,
+            scratch_dir: cfg.scratch_root().to_path_buf(),
+            secrets: credential::CallSecrets::of(
+                cfg.runtime.policy()?,
+                cfg.secret_provider.as_ref(),
+            ),
+            on_behalf: None,
+        })
+    }
+
+    pub(crate) fn on_behalf(mut self, behalf: credential::OnBehalf) -> CallCtx {
+        self.on_behalf = Some(behalf);
+        self
+    }
 }
 
 /// A target's pin and interface as its system holds them now.
@@ -84,6 +106,7 @@ pub(crate) struct Resolved {
 pub(crate) struct Parent {
     pub run: String,
     pub launch: String,
+    pub playbook: String,
     pub owner: Option<String>,
     pub groups: Option<Value>,
     pub created_by: Option<String>,
@@ -327,13 +350,9 @@ fn gitlab_backend(
     max_time: &crate::model::MaxTime,
 ) -> Result<gitlab::GitlabPipelineBackend, String> {
     let tokens = match token {
-        None => {
-            return Err(
-                "no GitLab token source is configured (CONTROLLER_CALLS_GITLAB_TOKEN)".to_owned(),
-            );
-        }
-        Some(GitlabToken::Person) => gitlab::TokenSource::Person(signed_in.clone()),
-        Some(GitlabToken::Bot) => gitlab::TokenSource::Bot(files.clone()?),
+        None => None,
+        Some(GitlabToken::Person) => Some(gitlab::TokenSource::Person(signed_in.clone())),
+        Some(GitlabToken::Bot) => Some(gitlab::TokenSource::Bot(files.clone()?)),
     };
     if hosts.is_empty() {
         return Err("no GitLab host is configured (CONTROLLER_GITLAB_HOSTS)".to_owned());
