@@ -54,7 +54,6 @@ pub struct Wiring {
     completions: CompletionStream,
     /// The due-time triggers the launch loop drives. `None` runs no launch loop.
     launches: Option<Arc<dyn DueSource>>,
-    /// The call-refresh loop source. `None` runs no call-refresh loop.
     calls: Option<Arc<dyn DueSource>>,
     /// Fresh non-terminal keys for the manual reconcile-now pass (the API's kick-it-now button):
     /// the pass runs a discovery poll AND a full re-enqueue, so stuck rows re-drive immediately

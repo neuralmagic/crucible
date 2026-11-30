@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use reqwest::StatusCode;
 
-/// The delta-seconds `Retry-After` of a 429 or 503 answer, at least one second.
 pub(crate) fn retry_after(response: &reqwest::Response) -> Option<Duration> {
     if !matches!(
         response.status(),
