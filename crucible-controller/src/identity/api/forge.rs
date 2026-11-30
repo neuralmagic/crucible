@@ -210,7 +210,7 @@ async fn issued_here(
                 Err(_) => Err(not_ours("this controller's GitHub App")),
             }
         }
-        Forge::Gitlab if state.calls_gitlab == Some(crate::config::GitlabToken::Bot) => {
+        Forge::Gitlab if state.calls_gitlab != Some(crate::config::GitlabToken::Person) => {
             let ours = state.gitlab_client_ids.get(host).ok_or_else(|| {
                 Whoami::Refused(format!(
                     "this controller names no OAuth application for {}",
@@ -503,6 +503,27 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("names no OAuth application"), "{body}");
+        assert!(links::list(&pool, "wren").await.unwrap().is_empty());
+
+        let reach_only = crate::api::router(ApiState {
+            gitlab_hosts: std::sync::Arc::new(vec![
+                ForgeHost::parse("gitlab.example.com").unwrap(),
+            ]),
+            ..ApiState::test(Db::new(pool.clone()))
+        });
+        let (status, body) = send(
+            &reach_only,
+            "PUT",
+            "/api/me/forge-accounts/gitlab/gitlab.example.com",
+            Some(serde_json::json!({"token": "glpat_anything"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body.contains("names no OAuth application"),
+            "a controller with no GitLab token of its own still links only its own app's \
+             tokens: {body}"
+        );
         assert!(links::list(&pool, "wren").await.unwrap().is_empty());
     }
 
