@@ -324,7 +324,7 @@ impl Settings {
                 .zoom
                 .filter(|z| ZOOMS.iter().any(|known| (known - z).abs() < 0.01))
                 .unwrap_or(1.0),
-            crt: config.crt.unwrap_or(true),
+            crt: config.crt.unwrap_or(false),
             compact_graph: config.compact_graph.unwrap_or(true),
             keychain: config.keychain.unwrap_or(false),
             updates: config.check_updates.unwrap_or(true),
