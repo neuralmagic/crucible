@@ -301,19 +301,17 @@ pub(crate) fn interface_moved(locked: &TargetInterface, now: &TargetInterface) -
     }
 }
 
-/// The backends of every target kind this controller implements.
-pub(crate) struct Backends {
-    playbook: playbook::PlaybookBackend,
-    github: Result<github::GithubWorkflowBackend, String>,
-    gitlab: Result<gitlab::GitlabPipelineBackend, String>,
-    tekton: Result<tekton::TektonBackend, String>,
+/// External target backends shared across requests and the refresh loop.
+pub(crate) struct ExternalBackends {
+    pub(crate) github: Result<github::GithubWorkflowBackend, String>,
+    pub(crate) gitlab: Result<gitlab::GitlabPipelineBackend, String>,
+    pub(crate) tekton: Result<tekton::TektonBackend, String>,
 }
 
-impl Backends {
+impl ExternalBackends {
     #[cfg(test)]
     pub(crate) fn empty() -> Self {
-        Backends {
-            playbook: playbook::PlaybookBackend,
+        ExternalBackends {
             github: Err(
                 "no GitHub token source is configured (CONTROLLER_CALLS_GITHUB_TOKEN)".to_owned(),
             ),
@@ -328,8 +326,7 @@ impl Backends {
     }
 
     pub(crate) fn following(cfg: &crate::config::ControllerCfg) -> Self {
-        Backends {
-            playbook: playbook::PlaybookBackend,
+        ExternalBackends {
             github: github_backend(
                 cfg.calls_github_token,
                 cfg.github_app.as_ref(),
@@ -352,25 +349,47 @@ impl Backends {
             }),
         }
     }
+}
+
+/// The backends of every target kind this controller implements.
+pub(crate) struct Backends {
+    playbook: playbook::PlaybookBackend,
+    external: std::sync::Arc<ExternalBackends>,
+}
+
+impl Backends {
+    pub(crate) fn with_playbook(
+        playbook: playbook::PlaybookBackend,
+        external: std::sync::Arc<ExternalBackends>,
+    ) -> Self {
+        Backends { playbook, external }
+    }
+
+    pub(crate) fn following(cfg: &crate::config::ControllerCfg) -> Self {
+        Backends {
+            playbook: playbook::PlaybookBackend::new(None),
+            external: std::sync::Arc::new(ExternalBackends::following(cfg)),
+        }
+    }
 
     pub(crate) fn get(&self, kind: CallKind) -> Result<&dyn TargetBackend, CallError> {
         match kind {
             CallKind::Playbook => Ok(&self.playbook),
-            CallKind::GithubWorkflow => match &self.github {
+            CallKind::GithubWorkflow => match &self.external.github {
                 Ok(github) => Ok(github),
                 Err(reason) => Err(CallError::NotBuilt {
                     kind,
                     reason: reason.clone(),
                 }),
             },
-            CallKind::GitlabPipeline => match &self.gitlab {
+            CallKind::GitlabPipeline => match &self.external.gitlab {
                 Ok(gitlab) => Ok(gitlab),
                 Err(reason) => Err(CallError::NotBuilt {
                     kind,
                     reason: reason.clone(),
                 }),
             },
-            CallKind::Tekton => match &self.tekton {
+            CallKind::Tekton => match &self.external.tekton {
                 Ok(tekton) => Ok(tekton),
                 Err(reason) => Err(CallError::NotBuilt {
                     kind,

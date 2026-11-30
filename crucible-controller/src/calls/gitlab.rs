@@ -1333,7 +1333,7 @@ mod tests {
         GitlabPipelineBackend {
             http: server.builder().build().unwrap(),
             ..GitlabPipelineBackend::new(
-                TokenSource::Person(held),
+                Some(TokenSource::Person(held)),
                 vec![host.clone()],
                 Duration::from_secs(3600),
             )
@@ -1361,12 +1361,12 @@ mod tests {
         .await;
         let backend = reaching(&server, &host);
         let target = target(host.as_str(), "g/app");
-        let locked = backend.interface(&target).await.unwrap();
+        let locked = backend.interface(&target, None).await.unwrap();
         let values = BTreeMap::from([("topic".to_owned(), json!("x"))]);
         asked(&shared);
 
         let refused = backend
-            .dispatch(&target, &locked, &values, &BTreeMap::new())
+            .dispatch(&target, &locked, &values, &BTreeMap::new(), None)
             .await
             .err()
             .unwrap();
@@ -1384,7 +1384,7 @@ mod tests {
 
         shared.lock().unwrap().cancel_status = 500;
         let uncancelled = backend
-            .dispatch(&target, &locked, &values, &BTreeMap::new())
+            .dispatch(&target, &locked, &values, &BTreeMap::new(), None)
             .await
             .err()
             .unwrap();
@@ -1397,7 +1397,7 @@ mod tests {
         asked(&shared);
         shared.lock().unwrap().configs.insert(commit('b'), CONFIG);
         let started = backend
-            .dispatch(&target, &locked, &values, &BTreeMap::new())
+            .dispatch(&target, &locked, &values, &BTreeMap::new(), None)
             .await
             .unwrap();
         assert_eq!(started.commit, commit('b'));
@@ -1416,11 +1416,11 @@ mod tests {
         .await;
         let backend = reaching(&server, &host);
         let target = target(host.as_str(), "g/app");
-        let locked = backend.interface(&target).await.unwrap();
+        let locked = backend.interface(&target, None).await.unwrap();
         asked(&shared);
         let values = BTreeMap::from([("topic".to_owned(), json!("x"))]);
         backend
-            .dispatch(&target, &locked, &values, &BTreeMap::new())
+            .dispatch(&target, &locked, &values, &BTreeMap::new(), None)
             .await
             .unwrap();
         let calls: Vec<String> = asked(&shared).into_iter().map(|(c, _)| c).collect();
@@ -1447,7 +1447,7 @@ mod tests {
         let target = target(host.as_str(), "g/app");
         let graph = ProgressGraph::default();
 
-        let first = backend.poll(&target, 9, &graph, false).await.unwrap();
+        let first = backend.poll(&target, 9, &graph, false, None).await.unwrap();
         assert!(first.outcome.is_none());
         assert_eq!(
             asked(&shared),
@@ -1459,7 +1459,7 @@ mod tests {
         );
 
         shared.lock().unwrap().versions.insert("pipeline", 1);
-        let second = backend.poll(&target, 9, &graph, false).await.unwrap();
+        let second = backend.poll(&target, 9, &graph, false, None).await.unwrap();
         assert_eq!(
             asked(&shared),
             [
@@ -1480,7 +1480,7 @@ mod tests {
         assert_eq!(second.progress, first.progress);
         assert_eq!(second.number, Some(3));
 
-        let third = backend.poll(&target, 9, &graph, false).await.unwrap();
+        let third = backend.poll(&target, 9, &graph, false, None).await.unwrap();
         assert_eq!(
             asked(&shared),
             [
@@ -1501,7 +1501,7 @@ mod tests {
         assert_eq!(third.progress, first.progress);
 
         let cold = reaching(&server, &host);
-        cold.poll(&target, 9, &graph, false).await.unwrap();
+        cold.poll(&target, 9, &graph, false, None).await.unwrap();
         assert!(asked(&shared).iter().all(|(_, sent)| sent.is_none()));
 
         {
@@ -1509,7 +1509,7 @@ mod tests {
             fake.pipeline_status = "canceled".into();
             fake.versions.insert("pipeline", 2);
         }
-        let ended = backend.poll(&target, 9, &graph, false).await.unwrap();
+        let ended = backend.poll(&target, 9, &graph, false, None).await.unwrap();
         assert!(ended.outcome.is_some());
         assert!(backend.looks.lock().unwrap().kept.is_empty());
         assert!(backend.looks.lock().unwrap().order.is_empty());

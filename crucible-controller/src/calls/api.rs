@@ -64,6 +64,13 @@ pub(crate) fn ctx(state: &ApiState) -> CallCtx {
     }
 }
 
+pub(crate) fn backends(state: &ApiState) -> Backends {
+    Backends::with_playbook(
+        crate::calls::playbook::PlaybookBackend::new(Some(state.clone())),
+        std::sync::Arc::clone(&state.call_backends),
+    )
+}
+
 /// Why a dispatch answered without a target run.
 #[derive(Debug)]
 enum NotDispatched {
@@ -249,7 +256,7 @@ async fn dispatch_call(
         Claimed::Existing(record) => return held(pool, &record).await,
         Claimed::Fresh(id) => id,
     };
-    let backends = &state.call_backends;
+    let backends = backends(state);
     let ctx = ctx(state);
     let ctx = match crate::calls::credential::named(target) {
         Some(_) => match crate::calls::credential::OnBehalf::of_parent(&ctx, &parent).await {
@@ -299,7 +306,7 @@ async fn dispatch_call(
             tracing::info!(%run, task = %request.task, alias = %request.alias, call = %id, "call dispatched");
             if stop && let Some(record) = crate::calls::store::get(pool, run, &id.0).await? {
                 tracing::info!(%run, call = %id, "call cancelled while it was dispatched; stopping its target run");
-                stop_target(backends, &ctx, &record).await?;
+                stop_target(&backends, &ctx, &record).await?;
                 crate::calls::store::settle(
                     pool,
                     &id,
@@ -533,14 +540,8 @@ async fn cancel(
         Err(response) => return response,
     };
     let ctx = ctx(&state);
-    match cancel_one(
-        &state.call_backends,
-        &ctx,
-        record,
-        "cancelled by its calling run",
-    )
-    .await
-    {
+    let backends = backends(&state);
+    match cancel_one(&backends, &ctx, record, "cancelled by its calling run").await {
         Ok(record) => answer(record),
         Err(e) => ApiError::from(e).into_response(),
     }
@@ -641,7 +642,8 @@ async fn result_file(
             "the call has not passed, so it has no result files",
         );
     }
-    let read = match state.call_backends.get(record.kind) {
+    let backends = backends(&state);
+    let read = match backends.get(record.kind) {
         Ok(backend) => backend.result_file(&ctx(&state), &record, &path).await,
         Err(e) => Err(e),
     };
@@ -692,8 +694,17 @@ async fn input_file(
 #[cfg(test)]
 impl Backends {
     pub(crate) fn new(state: &crate::api::state::ApiState) -> Self {
-        Backends {
-            playbook: crate::calls::playbook::PlaybookBackend,
+        Backends::with_playbook(
+            crate::calls::playbook::PlaybookBackend::new(Some(state.clone())),
+            std::sync::Arc::new(crate::calls::ExternalBackends::for_state(state)),
+        )
+    }
+}
+
+#[cfg(test)]
+impl crate::calls::ExternalBackends {
+    pub(crate) fn for_state(state: &crate::api::state::ApiState) -> Self {
+        crate::calls::ExternalBackends {
             github: crate::calls::github_backend(
                 state.calls_github,
                 state.pack_pr_app.as_ref(),
@@ -1943,7 +1954,8 @@ mod tests {
             github_logins: crate::identity::github_logins::GithubLogins::parse(["wren-gh=wren"]),
             ..state(pool.clone())
         };
-        state.call_backends = std::sync::Arc::new(Backends::new(&state));
+        state.call_backends =
+            std::sync::Arc::new(crate::calls::ExternalBackends::for_state(&state));
         let interface = TargetInterface {
             params: json!({"type": "object", "properties": {}, "required": []}),
             result: vec![],

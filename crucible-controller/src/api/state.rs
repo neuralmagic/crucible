@@ -163,7 +163,7 @@ pub struct ApiState {
     pub(crate) calls_github: Option<crate::config::GithubToken>,
     pub(crate) github_client_id: Option<String>,
     pub(crate) call_tasks: crate::calls::compile::CallTasks,
-    pub(crate) call_backends: Arc<crate::calls::Backends>,
+    pub(crate) call_backends: Arc<crate::calls::ExternalBackends>,
     #[cfg(test)]
     pub(crate) calls_tekton: Result<
         std::collections::BTreeMap<String, crate::calls::tekton::cluster::TektonCluster>,
@@ -289,7 +289,7 @@ impl ApiState {
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned),
             call_tasks: Default::default(),
-            call_backends: Arc::new(crate::calls::Backends::following(cfg)),
+            call_backends: Arc::new(crate::calls::ExternalBackends::following(cfg)),
             #[cfg(test)]
             calls_tekton: cfg.calls_tekton_clusters(),
             #[cfg(test)]
@@ -435,7 +435,7 @@ impl ApiState {
             calls_github: None,
             github_client_id: None,
             call_tasks: Default::default(),
-            call_backends: Arc::new(crate::calls::Backends::empty()),
+            call_backends: Arc::new(crate::calls::ExternalBackends::empty()),
             calls_tekton: Ok(Default::default()),
             github_logins: Default::default(),
             forge_signed_in: Default::default(),

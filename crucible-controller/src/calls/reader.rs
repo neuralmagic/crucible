@@ -173,7 +173,8 @@ pub(crate) async fn node_log(
             format!("call {call} has no node {node:?}"),
         );
     }
-    let read = match state.call_backends.get(record.kind) {
+    let backends = crate::calls::api::backends(&state);
+    let read = match backends.get(record.kind) {
         Ok(backend) => backend.node_log(&ctx(&state), &record, &node).await,
         Err(e) => Err(e),
     };
@@ -228,7 +229,8 @@ pub(crate) async fn write_lock(
         draft_pack: body.draft,
         draft: body.draft_id.as_deref(),
     };
-    match crate::calls::locking::write(&state.call_backends, &ctx(&state), &calls, &locking).await {
+    let backends = crate::calls::api::backends(&state);
+    match crate::calls::locking::write(&backends, &ctx(&state), &calls, &locking).await {
         Ok(lock) => match lock.map(|l| l.render()).transpose() {
             Ok(lock) => axum::Json(LockAnswer { lock }).into_response(),
             Err(e) => ApiError::from(anyhow::Error::from(e)).into_response(),

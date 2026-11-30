@@ -138,15 +138,13 @@ impl TektonBackend {
                         path.display()
                     ))
                 })?;
-                let held = self
-                    .reached
-                    .lock()
-                    .ok()
-                    .and_then(|reached| reached.get(name).filter(|r| r.kubeconfig == text).cloned());
+                let held = self.reached.lock().ok().and_then(|reached| {
+                    reached.get(name).filter(|r| r.kubeconfig == text).cloned()
+                });
                 let reached = match held {
                     Some(reached) => reached,
                     None => {
-                        let reached = connect(name, cfg, text, TokenFrom::Either).await?;
+                        let reached = connect(name, cfg, text, TokenFrom::Either, None).await?;
                         if let Ok(mut map) = self.reached.lock() {
                             map.insert(name.to_owned(), reached.clone());
                         }
@@ -159,15 +157,14 @@ impl TektonBackend {
         };
         let reach = match (bound, own) {
             (Some(text), _) => {
-                let reached = connect(name, cfg, text.to_owned(), TokenFrom::Inline).await?;
-                if reached.api != configured {
-                    return Err(CallError::Refused(format!(
-                        "the kubeconfig the target names points at {}, and cluster {name:?} \
-                         is {configured}",
-                        reached.api
-                    )));
-                }
-                reached
+                connect(
+                    name,
+                    cfg,
+                    text.to_owned(),
+                    TokenFrom::Inline,
+                    Some(&configured),
+                )
+                .await?
             }
             (None, Some(own)) => own,
             (None, None) => {
@@ -223,6 +220,7 @@ async fn connect(
     cfg: &TektonCluster,
     text: String,
     from: TokenFrom,
+    expected_api: Option<&str>,
 ) -> Result<Reached, CallError> {
     let refused = |e: &dyn std::fmt::Display| CallError::Refused(format!("cluster {name:?}: {e}"));
     let kubeconfig = kube::config::Kubeconfig::from_yaml(&text).map_err(|e| refused(&e))?;
@@ -250,8 +248,20 @@ async fn connect(
             ));
         }
     };
+    let api = config
+        .cluster_url
+        .to_string()
+        .trim_end_matches('/')
+        .to_owned();
+    if let Some(configured) = expected_api
+        && api != configured
+    {
+        return Err(CallError::Refused(format!(
+            "the kubeconfig the target names points at {api}, and cluster {name:?} \
+             is {configured}"
+        )));
+    }
     let http = http_client(&config).map_err(|e| refused(&e))?;
-    let api = config.cluster_url.to_string().trim_end_matches('/').to_owned();
     let cluster = Cluster::new(http.clone(), &api).map_err(|e| refused(&e))?;
     let results = match &cfg.results {
         Some(url) => Some(Results::new(http, url).map_err(|e| refused(&e))?),
@@ -911,7 +921,6 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use crate::calls::tekton::cluster::TektonCluster;
     use crate::calls::tekton::{
         EndedAs, EndedRun, Matched, RunView, Seen, TektonBackend, WatchDetail, appear_window,
         interface_of, refused, results_due, settle,
@@ -1333,7 +1342,7 @@ mod tests {
         }
     }
 
-    fn kubeconfig(server: &str, ca: Option<&[u8]>, user: &str) -> String {
+    fn kubeconfig_with_ca(server: &str, ca: Option<&[u8]>, user: &str) -> String {
         use base64::Engine as _;
         let ca = ca.map_or(String::new(), |pem| {
             format!(
@@ -1348,22 +1357,14 @@ mod tests {
         )
     }
 
-    fn backend(kubeconfig: &std::path::Path) -> TektonBackend {
-        TektonBackend::new(
-            BTreeMap::from([(
-                "konflux".to_owned(),
-                TektonCluster {
-                    kubeconfig: kubeconfig.to_path_buf(),
-                    results: None,
-                    grants: BTreeMap::new(),
-                },
-            )]),
-            std::time::Duration::from_secs(4 * 3600),
-        )
+    fn file_backend(kubeconfig: &std::path::Path) -> TektonBackend {
+        backend(crate::calls::tekton::cluster::Reach::Kubeconfig(
+            kubeconfig.to_path_buf(),
+        ))
     }
 
     async fn asks(backend: &TektonBackend) -> Result<bool, CallError> {
-        let (cluster, _, token) = backend.reach("konflux").await?;
+        let (cluster, _, token) = backend.reach("konflux", None).await?;
         cluster
             .may(
                 &token,
@@ -1381,8 +1382,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kubeconfig");
 
-        std::fs::write(&path, kubeconfig(&url, None, "    token: sha256~a")).unwrap();
-        let untrusted = backend(&path);
+        std::fs::write(&path, kubeconfig_with_ca(&url, None, "    token: sha256~a")).unwrap();
+        let untrusted = file_backend(&path);
         assert!(matches!(
             asks(&untrusted).await,
             Err(CallError::Internal(_))
@@ -1391,7 +1392,7 @@ mod tests {
 
         std::fs::write(
             &path,
-            kubeconfig(&url, Some(api.server.root_pem()), "    token: sha256~a"),
+            kubeconfig_with_ca(&url, Some(api.server.root_pem()), "    token: sha256~a"),
         )
         .unwrap();
         assert!(asks(&untrusted).await.unwrap());
@@ -1399,13 +1400,13 @@ mod tests {
 
         std::fs::write(
             &path,
-            kubeconfig(&url, None, "    token: sha256~b").replace(
+            kubeconfig_with_ca(&url, None, "    token: sha256~b").replace(
                 "    server:",
                 "    insecure-skip-tls-verify: true\n    server:",
             ),
         )
         .unwrap();
-        assert!(asks(&backend(&path)).await.unwrap());
+        assert!(asks(&file_backend(&path)).await.unwrap());
         assert_eq!(
             *api.tokens.lock().unwrap(),
             ["Bearer sha256~a", "Bearer sha256~b"]
@@ -1421,8 +1422,12 @@ mod tests {
         let token = dir.path().join("token");
         std::fs::write(&token, "sha256~first\n").unwrap();
         let user = format!("    tokenFile: {}", token.display());
-        std::fs::write(&path, kubeconfig(&url, Some(api.server.root_pem()), &user)).unwrap();
-        let backend = backend(&path);
+        std::fs::write(
+            &path,
+            kubeconfig_with_ca(&url, Some(api.server.root_pem()), &user),
+        )
+        .unwrap();
+        let backend = file_backend(&path);
 
         assert!(asks(&backend).await.unwrap());
         let held = |backend: &TektonBackend| {
@@ -1445,7 +1450,7 @@ mod tests {
 
         std::fs::write(
             &path,
-            kubeconfig(
+            kubeconfig_with_ca(
                 &url,
                 Some(api.server.root_pem()),
                 "    token: sha256~static",
@@ -1459,7 +1464,11 @@ mod tests {
             Some("Bearer sha256~static")
         );
 
-        std::fs::write(&path, kubeconfig(&url, None, "    username: someone")).unwrap();
+        std::fs::write(
+            &path,
+            kubeconfig_with_ca(&url, None, "    username: someone"),
+        )
+        .unwrap();
         assert!(matches!(
             asks(&backend).await,
             Err(CallError::Refused(note)) if note.contains("no bearer token")
@@ -1481,6 +1490,7 @@ mod tests {
                 repository: "server".into(),
                 event: None,
                 expected: Vec::new(),
+                kubeconfig: None,
             },
             interface: interface_of(&[]),
             handle: None,
@@ -1501,7 +1511,7 @@ mod tests {
 
     #[test]
     fn a_watch_ends_by_its_own_wall_clock_or_the_controllers_whichever_is_sooner() {
-        let backend = backend(std::path::Path::new("/nonexistent"));
+        let backend = file_backend(std::path::Path::new("/nonexistent"));
         let deadline = |budget| backend.deadline(&watch(budget)).unwrap();
         assert_eq!(deadline(None), at(4 * 3600));
         assert_eq!(deadline(Some(0)), at(4 * 3600));
