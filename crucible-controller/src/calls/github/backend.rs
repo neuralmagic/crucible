@@ -31,10 +31,7 @@ fn following(e: TargetError, call: &CallRecord, now: jiff::Timestamp) -> CallErr
     if let TargetError::Github(api) = &e
         && let Some(after) = api.retry_after()
     {
-        return CallError::Throttled {
-            after,
-            why: e.to_string(),
-        };
+        return CallError::throttled(after, e.to_string());
     }
     match &e {
         TargetError::Github(GithubError::Api {

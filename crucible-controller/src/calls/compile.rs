@@ -2,14 +2,16 @@
 //! call tasks of a calling pack, and a finished playbook run's verdict (RFC-0002
 //! C-PLAYBOOK-LANE).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use crucible_contract::calls::{
     CallAlias, NodeDetail, NodeStatus, ProgressEdge, ProgressGraph, ProgressNode, TargetInterface,
 };
 use crucible_contract::emits::{DeclaredFile, EmitWire};
+use crucible_contract::pack_tree::{PackTree, TreeDigest};
 use crucible_contract::session::{SessionEvent, TaskStatus};
 use serde::Deserialize;
 use serde_json::Value;
@@ -170,6 +172,58 @@ pub(crate) async fn compile_tree(
     .await
     .context("joining the pack compile")??
     .map_err(|e| CallError::Refused(format!("the pack does not compile: {e}")))
+}
+
+const CALL_TASKS_KEPT: usize = 256;
+
+type CallTaskKey = (TreeDigest, Option<crucible::manifest::variant::VariantName>);
+
+/// The call tasks of each pack tree and manifest variant compiled so far, oldest dropped first.
+#[derive(Clone, Default)]
+pub(crate) struct CallTasks {
+    kept: Arc<std::sync::Mutex<Kept>>,
+}
+
+#[derive(Default)]
+struct Kept {
+    calls: HashMap<CallTaskKey, Arc<BTreeMap<String, CallTask>>>,
+    order: VecDeque<CallTaskKey>,
+}
+
+impl Kept {
+    fn keep(&mut self, key: CallTaskKey, calls: Arc<BTreeMap<String, CallTask>>) {
+        if self.calls.insert(key.clone(), calls).is_none() {
+            self.order.push_back(key);
+        }
+        while self.order.len() > CALL_TASKS_KEPT {
+            if let Some(oldest) = self.order.pop_front() {
+                self.calls.remove(&oldest);
+            }
+        }
+    }
+}
+
+impl CallTasks {
+    pub(crate) async fn of(
+        &self,
+        tree: PackTree,
+        variant: Option<crucible::manifest::variant::VariantName>,
+    ) -> Result<Arc<BTreeMap<String, CallTask>>, CallError> {
+        let key = (tree.digest(), variant);
+        if let Some(hit) = self
+            .kept
+            .lock()
+            .ok()
+            .and_then(|kept| kept.calls.get(&key).cloned())
+        {
+            return Ok(hit);
+        }
+        let calls = Arc::new(compile_tree(tree, key.1.clone()).await?.calls);
+        if let Ok(mut kept) = self.kept.lock() {
+            kept.keep(key, calls.clone());
+        }
+        Ok(calls)
+    }
 }
 
 /// A finished playbook run's verdict (RFC-0002 C-PLAYBOOK-LANE), read from its session log.
@@ -381,5 +435,95 @@ mod tests {
             verdict(&session(&[PLAN, &pass("a"), &pass("b")])),
             Verdict::Invalid(why) if why.contains("no shutdown")
         ));
+    }
+
+    fn pack(workflow: &str) -> PackTree {
+        use crucible_contract::calls::{CallsLock, LOCK_VERSION, LockedCall, Pin};
+        let locked = LockedCall::new(
+            Pin::Revision {
+                playbook: "triage".into(),
+                digest: "sha256:0".into(),
+            },
+            TargetInterface {
+                params: serde_json::json!({"type": "object", "properties": {}, "required": []}),
+                result: vec![],
+                result_files: vec![],
+                graph: Default::default(),
+            },
+        )
+        .expect("locked");
+        let lock = CallsLock {
+            version: LOCK_VERSION,
+            calls: BTreeMap::from([(CallAlias::parse("ask").expect("alias"), locked)]),
+        }
+        .render()
+        .expect("lock");
+        PackTree::from_pairs(&[
+            (
+                "crucible.toml",
+                b"[agent]\n\n[workflow]\ntype = \"playbook\"\nfile = \"workflow.star\"\n",
+            ),
+            ("workflow.star", workflow.as_bytes()),
+            ("calls.lock", lock.as_bytes()),
+        ])
+        .expect("tree")
+    }
+
+    const CALLING: &str = concat!(
+        "params = {}\n",
+        "load(\"@crucible//calls\", \"playbook\")\n",
+        "hello = command(name = \"hello\", run = \"echo hello\")\n",
+        "ask = call(name = \"ask\", target = playbook(\"triage\"), params = {})\n",
+        "workflow(type = \"playbook\", tasks = [hello, ask], result = hello)\n",
+    );
+
+    #[tokio::test]
+    async fn a_pack_tree_compiles_once_for_its_call_tasks() {
+        let tasks = CallTasks::default();
+        let first = tasks.of(pack(CALLING), None).await.expect("compiles");
+        assert_eq!(first.get("ask").map(|t| t.mapped), Some(false));
+        assert!(!first.contains_key("hello"));
+        let again = tasks.of(pack(CALLING), None).await.expect("kept");
+        assert!(Arc::ptr_eq(&first, &again));
+        let shared = tasks.clone();
+        let other = shared
+            .of(pack(&CALLING.replace("echo hello", "echo again")), None)
+            .await
+            .expect("compiles");
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert_eq!(tasks.kept.lock().unwrap().calls.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_pack_that_does_not_compile_is_refused_every_time_and_never_kept() {
+        let tasks = CallTasks::default();
+        for _ in 0..2 {
+            assert!(matches!(
+                tasks.of(pack("workflow(\n"), None).await,
+                Err(CallError::Refused(note)) if note.starts_with("the pack does not compile")
+            ));
+        }
+        assert!(tasks.kept.lock().unwrap().calls.is_empty());
+    }
+
+    #[test]
+    fn the_oldest_compiled_pack_is_dropped_past_the_cap() {
+        let mut kept = Kept::default();
+        let key = |n: usize| {
+            let name = format!("f{n}");
+            let digest = PackTree::from_pairs(&[(name.as_str(), b"x".as_slice())])
+                .expect("tree")
+                .digest();
+            (digest, None)
+        };
+        for n in 0..=CALL_TASKS_KEPT {
+            kept.keep(key(n), Arc::new(BTreeMap::new()));
+        }
+        kept.keep(key(3), Arc::new(BTreeMap::new()));
+        assert_eq!(kept.calls.len(), CALL_TASKS_KEPT);
+        assert_eq!(kept.order.len(), CALL_TASKS_KEPT);
+        assert!(!kept.calls.contains_key(&key(0)));
+        assert!(kept.calls.contains_key(&key(1)));
+        assert!(kept.calls.contains_key(&key(CALL_TASKS_KEPT)));
     }
 }

@@ -593,6 +593,10 @@ mod tests {
                 "a007abf25510b4ad65a75572e503723e6c77169294c42185a2a2ad1ce8e68e3a",
             ),
             (
+                "0096_call_cancel_attempts.sql",
+                "cf14cc50eca8eec0a11d7c8e354173317bbff71e81c8aaa3b327017184c63875",
+            ),
+            (
                 "0097_call_credentials.sql",
                 "e287de956f309fea10e64a2a2141fe3910f35cb308d95fe4763d6cf762b7c2bd",
             ),

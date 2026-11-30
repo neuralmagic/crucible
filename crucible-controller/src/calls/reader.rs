@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::state::{ApiError, ApiState, ErrorBody, Json};
 use crate::authz::Caller;
-use crate::calls::{Backends, CallCtx, CallError, CallRecord};
+use crate::calls::{CallCtx, CallError, CallRecord};
 
 fn ctx(state: &ApiState) -> CallCtx {
     crate::calls::api::ctx(state)
@@ -20,6 +20,19 @@ fn ctx(state: &ApiState) -> CallCtx {
 
 fn refuse(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, axum::Json(ErrorBody::new(msg))).into_response()
+}
+
+fn unread(e: CallError) -> Response {
+    match e {
+        CallError::Internal(e) => ApiError::from(e).into_response(),
+        CallError::Throttled { after, why } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::RETRY_AFTER, after.as_secs().to_string())],
+            axum::Json(ErrorBody::new(why)),
+        )
+            .into_response(),
+        other => refuse(StatusCode::NOT_FOUND, other.note()),
+    }
 }
 
 fn no_run(run: &str) -> Response {
@@ -160,8 +173,7 @@ pub(crate) async fn node_log(
             format!("call {call} has no node {node:?}"),
         );
     }
-    let backends = Backends::new(&state);
-    let read = match backends.get(record.kind) {
+    let read = match state.call_backends.get(record.kind) {
         Ok(backend) => backend.node_log(&ctx(&state), &record, &node).await,
         Err(e) => Err(e),
     };
@@ -174,8 +186,7 @@ pub(crate) async fn node_log(
             text,
         )
             .into_response(),
-        Err(CallError::Internal(e)) => ApiError::from(e).into_response(),
-        Err(other) => refuse(StatusCode::NOT_FOUND, other.note()),
+        Err(e) => unread(e),
     }
 }
 
@@ -217,8 +228,7 @@ pub(crate) async fn write_lock(
         draft_pack: body.draft,
         draft: body.draft_id.as_deref(),
     };
-    match crate::calls::locking::write(&Backends::new(&state), &ctx(&state), &calls, &locking).await
-    {
+    match crate::calls::locking::write(&state.call_backends, &ctx(&state), &calls, &locking).await {
         Ok(lock) => match lock.map(|l| l.render()).transpose() {
             Ok(lock) => axum::Json(LockAnswer { lock }).into_response(),
             Err(e) => ApiError::from(anyhow::Error::from(e)).into_response(),
@@ -228,3 +238,51 @@ pub(crate) async fn write_lock(
 }
 
 pub(crate) const LOCK_ROUTE: &str = "/api/calls/lock";
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use axum::http::StatusCode;
+
+    use crate::calls::CallError;
+    use crate::calls::reader::unread;
+
+    async fn body(response: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_throttled_log_read_asks_the_reader_to_wait() {
+        let response = unread(CallError::throttled(
+            Duration::from_secs(45),
+            "GitLab answered 429".into(),
+        ));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("45")
+        );
+        assert_eq!(body(response).await["error"], "GitLab answered 429");
+    }
+
+    #[tokio::test]
+    async fn a_refused_log_read_is_not_found() {
+        let response = unread(CallError::Refused("the pipeline has no job \"x\"".into()));
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(
+            response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .is_none()
+        );
+        let internal = unread(CallError::Internal(anyhow::Error::msg("database gone")));
+        assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+}

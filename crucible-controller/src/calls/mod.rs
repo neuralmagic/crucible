@@ -36,6 +36,7 @@ use crate::client::Db;
 use crate::config::{GithubToken, GitlabToken};
 
 pub(crate) const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_THROTTLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// Why a backend operation did not do what it was asked.
 #[derive(Debug, thiserror::Error)]
@@ -58,6 +59,13 @@ pub(crate) enum CallError {
 }
 
 impl CallError {
+    pub(crate) fn throttled(after: std::time::Duration, why: String) -> Self {
+        CallError::Throttled {
+            after: after.min(MAX_THROTTLE),
+            why,
+        }
+    }
+
     pub(crate) fn note(&self) -> String {
         match self {
             CallError::Internal(e) => format!("{e:#}"),
@@ -265,6 +273,17 @@ pub(crate) trait TargetBackend: Send + Sync {
     ) -> Result<String, CallError>;
 }
 
+pub(crate) fn wall_clock(
+    budget: Option<CallBudget>,
+    max: std::time::Duration,
+) -> std::time::Duration {
+    budget
+        .and_then(|b| b.wall_clock_secs)
+        .filter(|secs| *secs > 0)
+        .map(std::time::Duration::from_secs)
+        .map_or(max, |own| own.min(max))
+}
+
 pub(crate) fn interface_moved(locked: &TargetInterface, now: &TargetInterface) -> Option<String> {
     let mut parts = Vec::new();
     if locked.params != now.params {
@@ -291,9 +310,26 @@ pub(crate) struct Backends {
 }
 
 impl Backends {
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Backends {
+            playbook: playbook::PlaybookBackend,
+            github: Err(
+                "no GitHub token source is configured (CONTROLLER_CALLS_GITHUB_TOKEN)".to_owned(),
+            ),
+            gitlab: Err(
+                "no GitLab token source is configured (CONTROLLER_CALLS_GITLAB_TOKEN)".to_owned(),
+            ),
+            tekton: Ok(tekton::TektonBackend::new(
+                BTreeMap::new(),
+                std::time::Duration::from_secs(crate::model::MaxTime::hours(4).secs()),
+            )),
+        }
+    }
+
     pub(crate) fn following(cfg: &crate::config::ControllerCfg) -> Self {
         Backends {
-            playbook: playbook::PlaybookBackend::new(None),
+            playbook: playbook::PlaybookBackend,
             github: github_backend(
                 cfg.calls_github_token,
                 cfg.github_app.as_ref(),
@@ -308,9 +344,12 @@ impl Backends {
                 &cfg.forge_signed_in,
                 &cfg.playbook_max_time_cap,
             ),
-            tekton: cfg
-                .calls_tekton_clusters()
-                .and_then(tekton::TektonBackend::new),
+            tekton: cfg.calls_tekton_clusters().map(|clusters| {
+                tekton::TektonBackend::new(
+                    clusters,
+                    std::time::Duration::from_secs(cfg.playbook_max_time_cap.secs()),
+                )
+            }),
         }
     }
 
@@ -394,6 +433,25 @@ fn github_backend(
 #[cfg(test)]
 mod tests {
     use crate::calls::*;
+
+    #[test]
+    fn a_throttle_waits_what_was_asked_up_to_ten_minutes() {
+        let wait = |secs| match CallError::throttled(
+            std::time::Duration::from_secs(secs),
+            "GitLab answered 429".into(),
+        ) {
+            CallError::Throttled { after, why } => {
+                assert_eq!(why, "GitLab answered 429");
+                after.as_secs()
+            }
+            other => panic!("not a throttle: {other}"),
+        };
+        assert_eq!(wait(1), 1);
+        assert_eq!(wait(45), 45);
+        assert_eq!(wait(600), 600);
+        assert_eq!(wait(601), 600);
+        assert_eq!(wait(u64::MAX), 600);
+    }
 
     #[test]
     fn every_kind_routes_to_its_backend_or_says_why_not() {

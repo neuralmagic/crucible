@@ -12,14 +12,14 @@
 mod backend;
 pub mod interface;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crucible_ci::commit::CommitId;
 use crucible_ci::gitlab::access::{Runner, refused_by};
 use crucible_ci::gitlab::graph::{PipelineState, pipeline_graph, pipeline_state};
-use crucible_ci::gitlab::model::{Job, Pipeline};
+use crucible_ci::gitlab::model::{Bridge, Job, Pipeline};
 use crucible_ci::gitlab::{Gitlab, GitlabError, ProjectPath, Since};
 use crucible_ci::token::BearerToken;
 use crucible_contract::calls::{
@@ -45,6 +45,8 @@ const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const GLAB_TIMEOUT: Duration = Duration::from_secs(20);
 const ERR_BODY_CHARS: usize = 300;
+const GLAB_TOKEN_TTL: Duration = Duration::from_secs(5 * 60);
+const LOOKS_KEPT: usize = 1024;
 
 /// Why a GitLab target operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -61,13 +63,22 @@ pub enum TargetError {
         "`glab` gave no token for {host}: {detail}; sign in to GitLab in the desktop app or run `glab auth login`"
     )]
     Glab { host: String, detail: String },
+    #[error("{why}, and cancelling pipeline {pipeline} failed: {source}")]
+    Uncancelled {
+        why: String,
+        pipeline: u64,
+        #[source]
+        source: GitlabError,
+    },
 }
 
 impl TargetError {
     pub fn is_transient(&self) -> bool {
         match self {
             TargetError::Gitlab(e) => e.is_transient(),
-            TargetError::Token { .. } | TargetError::Glab { .. } => true,
+            TargetError::Token { .. }
+            | TargetError::Glab { .. }
+            | TargetError::Uncancelled { .. } => true,
             TargetError::WrongKind(_) | TargetError::Refused(_) => false,
         }
     }
@@ -104,25 +115,62 @@ pub struct PipelinePoll {
     pub number: Option<u64>,
     pub outcome: Option<GitlabOutcome>,
     pub links: Option<Vec<NamedLink>>,
-    pub etags: Etags,
 }
 
-/// The ETags a look at a pipeline came back with, sent on the next look.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Etags {
-    pub pipeline: Option<String>,
-    pub jobs: Option<String>,
-    pub bridges: Option<String>,
+#[derive(Clone, Debug)]
+struct Tagged<T> {
+    value: T,
+    etag: Option<String>,
 }
 
-/// What the last look at a pipeline saw, so the next asks GitLab only for what changed.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Seen<'a> {
-    pub pipeline: Option<&'a str>,
-    pub jobs: Option<&'a str>,
-    pub bridges: Option<&'a str>,
-    pub number: Option<u64>,
-    pub progress: Option<&'a ProgressGraph>,
+/// A pipeline, its jobs and its trigger jobs as the last look read them.
+#[derive(Clone, Debug)]
+struct Look {
+    pipeline: Tagged<Pipeline>,
+    jobs: Tagged<Vec<Job>>,
+    bridges: Tagged<Vec<Bridge>>,
+}
+
+type LookKey = (ForgeHost, ProjectPath, u64);
+
+/// The last look at each unended pipeline this backend polled, oldest dropped first.
+#[derive(Default)]
+struct Looks {
+    kept: BTreeMap<LookKey, Look>,
+    order: VecDeque<LookKey>,
+}
+
+impl Looks {
+    fn keep(&mut self, key: LookKey, look: Look) {
+        if self.kept.insert(key.clone(), look).is_none() {
+            self.order.push_back(key);
+        }
+        while self.order.len() > LOOKS_KEPT {
+            if let Some(oldest) = self.order.pop_front() {
+                self.kept.remove(&oldest);
+            }
+        }
+    }
+
+    fn forget(&mut self, key: &LookKey) {
+        if self.kept.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+    }
+}
+
+fn current<T>(
+    since: Since<T>,
+    held: Option<Tagged<T>>,
+    what: &str,
+) -> Result<Tagged<T>, TargetError> {
+    match (since, held) {
+        (Since::Changed { value, etag }, _) => Ok(Tagged { value, etag }),
+        (Since::Unchanged, Some(held)) => Ok(held),
+        (Since::Unchanged, None) => Err(TargetError::Refused(format!(
+            "GitLab answered 304 Not Modified to a read of {what} that sent no ETag"
+        ))),
+    }
 }
 
 /// A target's parts, checked.
@@ -139,6 +187,8 @@ pub struct GitlabPipelineBackend {
     tokens: Option<TokenSource>,
     hosts: Vec<ForgeHost>,
     max_wall_clock: Duration,
+    looks: std::sync::Mutex<Looks>,
+    glab: std::sync::Mutex<BTreeMap<ForgeHost, (BearerToken, Instant)>>,
 }
 
 impl GitlabPipelineBackend {
@@ -157,15 +207,13 @@ impl GitlabPipelineBackend {
             tokens,
             hosts,
             max_wall_clock,
+            looks: std::sync::Mutex::new(Looks::default()),
+            glab: std::sync::Mutex::new(BTreeMap::new()),
         })
     }
 
     pub fn wall_clock(&self, budget: Option<CallBudget>) -> Duration {
-        budget
-            .and_then(|b| b.wall_clock_secs)
-            .filter(|secs| *secs > 0)
-            .map(Duration::from_secs)
-            .map_or(self.max_wall_clock, |own| own.min(self.max_wall_clock))
+        crate::calls::wall_clock(budget, self.max_wall_clock)
     }
 
     pub(crate) fn place<'a>(&self, target: &'a CallTarget) -> Result<Place<'a>, TargetError> {
@@ -200,6 +248,21 @@ impl GitlabPipelineBackend {
         }
     }
 
+    fn held_glab(&self, host: &ForgeHost, now: Instant) -> Option<BearerToken> {
+        let held = self.glab.lock().ok()?;
+        held.get(host)
+            .filter(|(_, at)| now.saturating_duration_since(*at) < GLAB_TOKEN_TTL)
+            .map(|(token, _)| token.clone())
+    }
+
+    pub(crate) fn forget_denied(&self, e: &TargetError) {
+        if let TargetError::Gitlab(GitlabError::Status { status: 401, .. }) = e
+            && let Ok(mut held) = self.glab.lock()
+        {
+            held.clear();
+        }
+    }
+
     fn api(&self, host: &ForgeHost) -> Result<Gitlab, TargetError> {
         Ok(Gitlab::new(
             self.http.clone(),
@@ -222,10 +285,17 @@ impl GitlabPipelineBackend {
                 host.as_str()
             ))),
             Some(TokenSource::Person(held)) => {
-                match held.token(crate::identity::forge::Forge::Gitlab, host) {
-                    Some(token) => Ok(BearerToken::new(token)),
-                    None => glab_token(host).await,
+                if let Some(token) = held.token(crate::identity::forge::Forge::Gitlab, host) {
+                    return Ok(BearerToken::new(token));
                 }
+                if let Some(token) = self.held_glab(host, Instant::now()) {
+                    return Ok(token);
+                }
+                let token = glab_token(host).await?;
+                if let Ok(mut held) = self.glab.lock() {
+                    held.insert(host.clone(), (token.clone(), Instant::now()));
+                }
+                Ok(token)
             }
             Some(TokenSource::Bot(files)) => {
                 let path = files.get(host).ok_or_else(|| {
@@ -411,6 +481,29 @@ impl GitlabPipelineBackend {
         let created = api
             .create_pipeline(&token, &place.project, place.git_ref.as_str(), &inputs)
             .await?;
+        if let Some(why) = self
+            .moved_head(
+                &api,
+                &token,
+                &place,
+                &locked.interface,
+                &commit,
+                &created.sha,
+            )
+            .await
+        {
+            return match api.cancel(&token, &place.project, created.id).await {
+                Ok(()) => Err(TargetError::Refused(format!(
+                    "{why}; pipeline {} was cancelled",
+                    created.id
+                ))),
+                Err(source) => Err(TargetError::Uncancelled {
+                    why,
+                    pipeline: created.id,
+                    source,
+                }),
+            };
+        }
         Ok(GitlabDispatched {
             handle: TargetHandle::GitlabPipeline {
                 host: place.host.as_str().to_owned(),
@@ -425,13 +518,44 @@ impl GitlabPipelineBackend {
         })
     }
 
+    async fn moved_head(
+        &self,
+        api: &Gitlab,
+        token: &BearerToken,
+        place: &Place<'_>,
+        locked: &TargetInterface,
+        commit: &CommitId,
+        head: &str,
+    ) -> Option<String> {
+        if head == commit.as_str() {
+            return None;
+        }
+        let moved = |what: String| {
+            format!(
+                "{} moved to commit {} during dispatch, {what}",
+                place.git_ref.as_str(),
+                head.chars().take(12).collect::<String>()
+            )
+        };
+        let Ok(head) = CommitId::parse(head) else {
+            return Some(format!(
+                "pipeline ran on an unreadable commit {head:?}, not {}",
+                commit.short()
+            ));
+        };
+        match self.interface_at(api, token, place, &head).await {
+            Ok(at_head) => crate::calls::interface_moved(locked, &at_head)
+                .map(|drift| moved(format!("whose CI config {drift} than calls.lock records"))),
+            Err(e) => Some(moved(format!("whose CI config could not be checked ({e})"))),
+        }
+    }
+
     pub async fn poll(
         &self,
         target: &CallTarget,
         pipeline_id: u64,
         graph: &ProgressGraph,
         caller_cancelled: bool,
-        seen: Seen<'_>,
         bound: Option<&BearerToken>,
     ) -> Result<PipelinePoll, TargetError> {
         let place = self.place(target)?;
@@ -444,69 +568,61 @@ impl GitlabPipelineBackend {
             ))
         };
         let project = &place.project;
+        let key: LookKey = (place.host.clone(), project.clone(), pipeline_id);
+        let held = self
+            .looks
+            .lock()
+            .ok()
+            .and_then(|looks| looks.kept.get(&key).cloned());
+        let pipeline_etag = held.as_ref().and_then(|l| l.pipeline.etag.clone());
+        let jobs_etag = held.as_ref().and_then(|l| l.jobs.etag.clone());
+        let bridges_etag = held.as_ref().and_then(|l| l.bridges.etag.clone());
         let pipeline = api
-            .pipeline_since(&token, project, pipeline_id, seen.pipeline)
+            .pipeline_since(&token, project, pipeline_id, pipeline_etag.as_deref())
             .await?
             .ok_or_else(gone)?;
         let jobs = api
-            .jobs_since(&token, project, pipeline_id, seen.jobs)
+            .jobs_since(&token, project, pipeline_id, jobs_etag.as_deref())
             .await?;
         let bridges = api
-            .bridges_since(&token, project, pipeline_id, seen.bridges)
+            .bridges_since(&token, project, pipeline_id, bridges_etag.as_deref())
             .await?;
-        if let (Since::Unchanged, Since::Unchanged, Since::Unchanged, Some(progress)) =
-            (&pipeline, &jobs, &bridges, seen.progress)
-        {
-            return Ok(PipelinePoll {
-                progress: progress.clone(),
-                number: seen.number,
-                outcome: None,
-                links: None,
-                etags: Etags {
-                    pipeline: seen.pipeline.map(str::to_owned),
-                    jobs: seen.jobs.map(str::to_owned),
-                    bridges: seen.bridges.map(str::to_owned),
-                },
-            });
-        }
-        let (pipeline, pipeline_etag) = match pipeline {
-            Since::Changed { value, etag } => (value, etag),
-            Since::Unchanged => match api
-                .pipeline_since(&token, project, pipeline_id, None)
-                .await?
-                .ok_or_else(gone)?
-            {
-                Since::Changed { value, etag } => (value, etag),
-                Since::Unchanged => return Err(gone()),
-            },
+        let (held_pipeline, held_jobs, held_bridges) = match held {
+            Some(Look {
+                pipeline,
+                jobs,
+                bridges,
+            }) => (Some(pipeline), Some(jobs), Some(bridges)),
+            None => (None, None, None),
         };
-        let (jobs, jobs_etag) = match jobs {
-            Since::Changed { value, etag } => (value, etag),
-            Since::Unchanged => (api.jobs(&token, project, pipeline_id).await?, None),
+        let look = Look {
+            pipeline: current(pipeline, held_pipeline, &format!("pipeline {pipeline_id}"))?,
+            jobs: current(jobs, held_jobs, "its jobs")?,
+            bridges: current(bridges, held_bridges, "its trigger jobs")?,
         };
-        let (bridges, bridges_etag) = match bridges {
-            Since::Changed { value, etag } => (value, etag),
-            Since::Unchanged => (api.bridges(&token, project, pipeline_id).await?, None),
-        };
-        let progress = pipeline_graph(&jobs, &bridges, &shape_of(graph)).graph;
-        let outcome = match pipeline_state(&pipeline, &jobs) {
+        let (pipeline, jobs, bridges) =
+            (&look.pipeline.value, &look.jobs.value, &look.bridges.value);
+        let progress = pipeline_graph(jobs, bridges, &shape_of(graph)).graph;
+        let outcome = match pipeline_state(pipeline, jobs) {
             PipelineState::Running | PipelineState::Blocked(_) => None,
             _ => Some(
-                self.outcome(&api, &token, &place, &pipeline, &jobs, caller_cancelled)
+                self.outcome(&api, &token, &place, pipeline, jobs, caller_cancelled)
                     .await?,
             ),
         };
-        Ok(PipelinePoll {
+        let polled = PipelinePoll {
             progress,
             number: pipeline.iid,
             outcome,
-            links: Some(pipeline_links(&place.host, &place.project, &pipeline)),
-            etags: Etags {
-                pipeline: pipeline_etag,
-                jobs: jobs_etag,
-                bridges: bridges_etag,
-            },
-        })
+            links: Some(pipeline_links(&place.host, &place.project, pipeline)),
+        };
+        if let Ok(mut looks) = self.looks.lock() {
+            match polled.outcome.is_some() {
+                true => looks.forget(&key),
+                false => looks.keep(key, look),
+            }
+        }
+        Ok(polled)
     }
 
     async fn outcome(
@@ -1010,6 +1126,7 @@ mod tests {
                     doing: "reading".into(),
                     status: 500,
                     body: String::new(),
+                    retry_after: None,
                 }),
                 "a"
             )
@@ -1097,5 +1214,374 @@ mod tests {
             .err()
             .unwrap();
         assert!(refused.to_string().contains("not a person"), "{refused}");
+    }
+
+    const CONFIG: &str =
+        "spec:\n  inputs:\n    topic:\n      type: string\n---\nbuild:\n  script: echo\n";
+    const WIDER: &str = "spec:\n  inputs:\n    topic:\n      type: string\n    extra:\n      type: string\n      default: x\n---\nbuild:\n  script: echo\n";
+
+    /// What the GitLab stand-in answers and what it was asked.
+    #[derive(Default)]
+    struct Fake {
+        head: String,
+        created_on: String,
+        configs: BTreeMap<String, &'static str>,
+        cancel_status: u16,
+        pipeline_status: String,
+        versions: BTreeMap<&'static str, u32>,
+        asked: Vec<(String, Option<String>)>,
+    }
+
+    type Shared = std::sync::Arc<std::sync::Mutex<Fake>>;
+
+    async fn answer(
+        fake: axum::extract::State<Shared>,
+        method: axum::http::Method,
+        uri: axum::http::Uri,
+        headers: axum::http::HeaderMap,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let mut fake = fake.lock().unwrap();
+        let sent = headers
+            .get(axum::http::header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let path = uri.path().trim_start_matches("/api/v4/projects/g%2Fapp/");
+        fake.asked.push((format!("{method} {path}"), sent.clone()));
+        let query = uri.query().unwrap_or_default().to_owned();
+        let tagged = |fake: &Fake, what: &'static str, body: Value| {
+            let etag = format!(
+                "W/\"{what}-{}\"",
+                fake.versions.get(what).copied().unwrap_or(0)
+            );
+            match sent.as_deref() == Some(etag.as_str()) {
+                true => axum::http::StatusCode::NOT_MODIFIED.into_response(),
+                false => ([(axum::http::header::ETAG, etag)], axum::Json(body)).into_response(),
+            }
+        };
+        match (method.as_str(), path) {
+            ("GET", "repository/commits/main") => {
+                axum::Json(json!({"id": fake.head})).into_response()
+            }
+            ("GET", "repository/files/.gitlab-ci.yml/raw") => {
+                let sha = query.trim_start_matches("ref=");
+                match fake.configs.get(sha) {
+                    Some(config) => (*config).into_response(),
+                    None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+            ("GET", "ci/lint") => axum::Json(json!({
+                "valid": true,
+                "jobs": [{"name": "build", "stage": "test", "needs": []}],
+            }))
+            .into_response(),
+            ("POST", "pipeline") => axum::Json(json!({
+                "id": 9, "iid": 3, "sha": fake.created_on, "ref": "main", "status": "created",
+            }))
+            .into_response(),
+            ("POST", "pipelines/9/cancel") => axum::http::StatusCode::from_u16(fake.cancel_status)
+                .unwrap()
+                .into_response(),
+            ("GET", "pipelines/9") => {
+                let body = json!({
+                    "id": 9, "iid": 3, "sha": fake.head, "ref": "main",
+                    "status": fake.pipeline_status,
+                });
+                tagged(&fake, "pipeline", body)
+            }
+            ("GET", "pipelines/9/jobs") => tagged(
+                &fake,
+                "jobs",
+                json!([{"id": 1, "name": "build", "stage": "test", "status": "running"}]),
+            ),
+            ("GET", "pipelines/9/bridges") => tagged(&fake, "bridges", json!([])),
+            _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    async fn gitlab(
+        fake: Fake,
+    ) -> (
+        crate::agent_auth::people::cimd::testing::DocServer,
+        Shared,
+        ForgeHost,
+    ) {
+        let shared: Shared = std::sync::Arc::new(std::sync::Mutex::new(fake));
+        let app = axum::Router::new()
+            .fallback(answer)
+            .with_state(shared.clone());
+        let server = crate::agent_auth::people::cimd::testing::DocServer::start(app).await;
+        let host = ForgeHost::parse(&format!(
+            "{}:{}",
+            crate::agent_auth::people::cimd::testing::DOC_HOST,
+            server.addr.port()
+        ))
+        .unwrap();
+        (server, shared, host)
+    }
+
+    fn reaching(
+        server: &crate::agent_auth::people::cimd::testing::DocServer,
+        host: &ForgeHost,
+    ) -> GitlabPipelineBackend {
+        let held = SignedIn::default();
+        held.set(
+            crate::identity::forge::Forge::Gitlab,
+            host,
+            Some("glpat-x".into()),
+        );
+        GitlabPipelineBackend {
+            http: server.builder().build().unwrap(),
+            ..GitlabPipelineBackend::new(
+                TokenSource::Person(held),
+                vec![host.clone()],
+                Duration::from_secs(3600),
+            )
+            .unwrap()
+        }
+    }
+
+    fn commit(c: char) -> String {
+        c.to_string().repeat(40)
+    }
+
+    fn asked(shared: &Shared) -> Vec<(String, Option<String>)> {
+        std::mem::take(&mut shared.lock().unwrap().asked)
+    }
+
+    #[tokio::test]
+    async fn a_ref_that_moves_to_a_different_ci_config_during_dispatch_cancels_the_pipeline() {
+        let (server, shared, host) = gitlab(Fake {
+            head: commit('a'),
+            created_on: commit('b'),
+            configs: BTreeMap::from([(commit('a'), CONFIG), (commit('b'), WIDER)]),
+            cancel_status: 200,
+            ..Fake::default()
+        })
+        .await;
+        let backend = reaching(&server, &host);
+        let target = target(host.as_str(), "g/app");
+        let locked = backend.interface(&target).await.unwrap();
+        let values = BTreeMap::from([("topic".to_owned(), json!("x"))]);
+        asked(&shared);
+
+        let refused = backend
+            .dispatch(&target, &locked, &values, &BTreeMap::new())
+            .await
+            .err()
+            .unwrap();
+        let TargetError::Refused(note) = &refused else {
+            panic!("not refused: {refused}");
+        };
+        assert!(note.contains("main moved to commit bbbbbbbbbbbb"), "{note}");
+        assert!(note.contains("has a different params"), "{note}");
+        assert!(note.ends_with("pipeline 9 was cancelled"), "{note}");
+        let calls: Vec<String> = asked(&shared).into_iter().map(|(c, _)| c).collect();
+        assert!(
+            calls.contains(&"POST pipelines/9/cancel".to_owned()),
+            "{calls:?}"
+        );
+
+        shared.lock().unwrap().cancel_status = 500;
+        let uncancelled = backend
+            .dispatch(&target, &locked, &values, &BTreeMap::new())
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(
+            uncancelled,
+            TargetError::Uncancelled { pipeline: 9, .. }
+        ));
+        assert!(uncancelled.is_transient(), "{uncancelled}");
+
+        asked(&shared);
+        shared.lock().unwrap().configs.insert(commit('b'), CONFIG);
+        let started = backend
+            .dispatch(&target, &locked, &values, &BTreeMap::new())
+            .await
+            .unwrap();
+        assert_eq!(started.commit, commit('b'));
+        let calls: Vec<String> = asked(&shared).into_iter().map(|(c, _)| c).collect();
+        assert!(!calls.iter().any(|c| c.ends_with("/cancel")), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_on_the_locked_commit_reads_its_ci_config_once() {
+        let (server, shared, host) = gitlab(Fake {
+            head: commit('a'),
+            created_on: commit('a'),
+            configs: BTreeMap::from([(commit('a'), CONFIG)]),
+            ..Fake::default()
+        })
+        .await;
+        let backend = reaching(&server, &host);
+        let target = target(host.as_str(), "g/app");
+        let locked = backend.interface(&target).await.unwrap();
+        asked(&shared);
+        let values = BTreeMap::from([("topic".to_owned(), json!("x"))]);
+        backend
+            .dispatch(&target, &locked, &values, &BTreeMap::new())
+            .await
+            .unwrap();
+        let calls: Vec<String> = asked(&shared).into_iter().map(|(c, _)| c).collect();
+        assert_eq!(
+            calls,
+            [
+                "GET repository/commits/main",
+                "GET repository/files/.gitlab-ci.yml/raw",
+                "GET ci/lint",
+                "POST pipeline",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_poll_asks_only_for_what_changed_and_reuses_what_did_not() {
+        let (server, shared, host) = gitlab(Fake {
+            head: commit('a'),
+            pipeline_status: "running".into(),
+            ..Fake::default()
+        })
+        .await;
+        let backend = reaching(&server, &host);
+        let target = target(host.as_str(), "g/app");
+        let graph = ProgressGraph::default();
+
+        let first = backend.poll(&target, 9, &graph, false).await.unwrap();
+        assert!(first.outcome.is_none());
+        assert_eq!(
+            asked(&shared),
+            [
+                ("GET pipelines/9".to_owned(), None),
+                ("GET pipelines/9/jobs".to_owned(), None),
+                ("GET pipelines/9/bridges".to_owned(), None),
+            ]
+        );
+
+        shared.lock().unwrap().versions.insert("pipeline", 1);
+        let second = backend.poll(&target, 9, &graph, false).await.unwrap();
+        assert_eq!(
+            asked(&shared),
+            [
+                (
+                    "GET pipelines/9".to_owned(),
+                    Some("W/\"pipeline-0\"".to_owned())
+                ),
+                (
+                    "GET pipelines/9/jobs".to_owned(),
+                    Some("W/\"jobs-0\"".to_owned())
+                ),
+                (
+                    "GET pipelines/9/bridges".to_owned(),
+                    Some("W/\"bridges-0\"".to_owned())
+                ),
+            ]
+        );
+        assert_eq!(second.progress, first.progress);
+        assert_eq!(second.number, Some(3));
+
+        let third = backend.poll(&target, 9, &graph, false).await.unwrap();
+        assert_eq!(
+            asked(&shared),
+            [
+                (
+                    "GET pipelines/9".to_owned(),
+                    Some("W/\"pipeline-1\"".to_owned())
+                ),
+                (
+                    "GET pipelines/9/jobs".to_owned(),
+                    Some("W/\"jobs-0\"".to_owned())
+                ),
+                (
+                    "GET pipelines/9/bridges".to_owned(),
+                    Some("W/\"bridges-0\"".to_owned())
+                ),
+            ]
+        );
+        assert_eq!(third.progress, first.progress);
+
+        let cold = reaching(&server, &host);
+        cold.poll(&target, 9, &graph, false).await.unwrap();
+        assert!(asked(&shared).iter().all(|(_, sent)| sent.is_none()));
+
+        {
+            let mut fake = shared.lock().unwrap();
+            fake.pipeline_status = "canceled".into();
+            fake.versions.insert("pipeline", 2);
+        }
+        let ended = backend.poll(&target, 9, &graph, false).await.unwrap();
+        assert!(ended.outcome.is_some());
+        assert!(backend.looks.lock().unwrap().kept.is_empty());
+        assert!(backend.looks.lock().unwrap().order.is_empty());
+    }
+
+    #[test]
+    fn the_oldest_pipeline_look_is_dropped_past_the_cap() {
+        let host = ForgeHost::parse("gitlab.example.com").unwrap();
+        let project = ProjectPath::parse("g/app").unwrap();
+        let look = Look {
+            pipeline: Tagged {
+                value: Pipeline {
+                    id: 1,
+                    iid: None,
+                    sha: commit('a'),
+                    git_ref: "main".into(),
+                    status: "running".into(),
+                    source: None,
+                    web_url: None,
+                    created_at: None,
+                },
+                etag: None,
+            },
+            jobs: Tagged {
+                value: vec![],
+                etag: None,
+            },
+            bridges: Tagged {
+                value: vec![],
+                etag: None,
+            },
+        };
+        let mut looks = Looks::default();
+        for id in 0..=u64::try_from(LOOKS_KEPT).unwrap() {
+            looks.keep((host.clone(), project.clone(), id), look.clone());
+        }
+        looks.keep((host.clone(), project.clone(), 5), look.clone());
+        assert_eq!(looks.kept.len(), LOOKS_KEPT);
+        assert_eq!(looks.order.len(), LOOKS_KEPT);
+        assert!(!looks.kept.contains_key(&(host.clone(), project.clone(), 0)));
+        assert!(looks.kept.contains_key(&(host.clone(), project.clone(), 1)));
+        looks.forget(&(host.clone(), project.clone(), 1));
+        assert_eq!(looks.order.len(), LOOKS_KEPT - 1);
+    }
+
+    #[test]
+    fn a_glab_token_is_kept_for_a_while_and_forgotten_on_a_401() {
+        let backend = backend(&["gitlab.example.com"]);
+        let host = ForgeHost::parse("gitlab.example.com").unwrap();
+        let now = Instant::now();
+        backend
+            .glab
+            .lock()
+            .unwrap()
+            .insert(host.clone(), (BearerToken::new("glpat-glab"), now));
+        assert_eq!(
+            backend.held_glab(&host, now + GLAB_TOKEN_TTL - Duration::from_secs(1)),
+            Some(BearerToken::new("glpat-glab"))
+        );
+        assert_eq!(backend.held_glab(&host, now + GLAB_TOKEN_TTL), None);
+        let status = |status| {
+            TargetError::Gitlab(GitlabError::Status {
+                doing: "reading pipeline 9".into(),
+                status,
+                body: String::new(),
+                retry_after: None,
+            })
+        };
+        backend.forget_denied(&status(403));
+        backend.forget_denied(&TargetError::Refused("no".into()));
+        assert!(backend.held_glab(&host, now).is_some());
+        backend.forget_denied(&status(401));
+        assert_eq!(backend.held_glab(&host, now), None);
     }
 }

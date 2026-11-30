@@ -11,16 +11,24 @@ use crate::daemon::queue::{BoxFuture, DueSource, Pass, WorkQueue};
 use crucible_contract::calls::{CallStatus, NodeStatus};
 
 const PASS_LIMIT: i64 = 64;
+const POLL_CONCURRENCY: usize = 8;
+const MAX_CANCEL_ATTEMPTS: u32 = 12;
+const MAX_CANCEL_BACKOFF_SECS: i64 = 600;
 
-/// The launch-loop source that refreshes calls.
+/// The call-refresh loop source that follows dispatched calls.
 pub(crate) struct CallRefresh {
     db: Db,
     cfg: crate::config::ControllerCfg,
+    backends: std::sync::Arc<Backends>,
 }
 
 impl CallRefresh {
-    pub(crate) fn new(db: Db, cfg: crate::config::ControllerCfg) -> Self {
-        CallRefresh { db, cfg }
+    pub(crate) fn new(db: Db, cfg: &crate::config::ControllerCfg) -> Self {
+        CallRefresh {
+            db,
+            cfg: cfg.clone(),
+            backends: std::sync::Arc::new(Backends::following(cfg)),
+        }
     }
 }
 
@@ -38,10 +46,10 @@ impl DueSource for CallRefresh {
     fn pass(&self, _queue: WorkQueue, _held: Vec<String>) -> BoxFuture<anyhow::Result<Pass>> {
         let db = self.db.clone();
         let cfg = self.cfg.clone();
+        let backends = self.backends.clone();
         Box::pin(async move {
             let ctx = CallCtx::following(db, &cfg)?;
-            let claimed =
-                refresh_due(&Backends::following(&cfg), &ctx, jiff::Timestamp::now()).await?;
+            let claimed = refresh_due(&backends, &ctx, jiff::Timestamp::now()).await?;
             Ok(Pass {
                 claimed,
                 held: Vec::new(),
@@ -55,42 +63,94 @@ pub(crate) async fn refresh_due(
     ctx: &CallCtx,
     now: jiff::Timestamp,
 ) -> anyhow::Result<usize> {
-    let due =
-        crate::calls::store::due(ctx.db.pool(), &crate::clock::stamp(now), PASS_LIMIT).await?;
-    let count = due.len();
-    for (record, cancel_owed) in due {
-        let id = record.id.clone();
-        let every = backends
-            .get(record.kind)
-            .map_or(REFRESH_EVERY, |b| b.cadence(&record, now));
-        let next = now.checked_add(jiff::SignedDuration::try_from(every)?)?;
-        crate::calls::store::poll_at(ctx.db.pool(), &id, &crate::clock::stamp(next)).await?;
-        let span = tracing::info_span!(
-            "calls.poll",
-            call = %id,
-            kind = %record.kind,
-            run = %record.parent_run,
-            task = %record.task,
-            "calls.next_poll_secs" = every.as_secs(),
-        );
-        let looked = async {
-            match record.status.ended() {
-                true if cancel_owed => stop_again(backends, ctx, &record).await,
-                true => Ok(()),
-                false => refresh(backends, ctx, record).await.map(drop),
+    use futures_util::stream::{self, StreamExt as _};
+
+    let stamp = crate::clock::stamp(now);
+    let cutoff = now.checked_sub(jiff::SignedDuration::try_from(
+        crate::calls::api::DISPATCH_LOST_AFTER,
+    )?)?;
+    if let Err(e) = crate::calls::store::settle_stale_claims(
+        ctx.db.pool(),
+        &crate::clock::stamp(cutoff),
+        &stamp,
+    )
+    .await
+    {
+        tracing::warn!(error = %format!("{e:#}"), "settling stale unclaimed calls failed");
+    }
+    match crate::calls::store::orphaned_open(ctx.db.pool(), PASS_LIMIT).await {
+        Ok(orphans) => {
+            for orphan in orphans {
+                let id = orphan.id.clone();
+                if let Err(e) = crate::calls::api::cancel_one(
+                    backends,
+                    ctx,
+                    orphan,
+                    "cancelled because its calling run ended",
+                )
+                .await
+                {
+                    tracing::warn!(call = %id, error = %format!("{e:#}"), "cancelling an orphaned call failed");
+                }
             }
         }
-        .instrument(span)
-        .await;
-        if let Err(e) = looked {
-            tracing::warn!(call = %id, error = %format!("{e:#}"), "refreshing a call failed");
-            crate::calls::store::touched(ctx.db.pool(), &id).await?;
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "listing orphaned calls failed");
         }
     }
+
+    let due = crate::calls::store::due(ctx.db.pool(), &stamp, PASS_LIMIT).await?;
+    let count = due.len();
+    stream::iter(due)
+        .for_each_concurrent(POLL_CONCURRENCY, |item| async move {
+            let record = item.record;
+            let id = record.id.clone();
+            let every = backends
+                .get(record.kind)
+                .map_or(REFRESH_EVERY, |b| b.cadence(&record, now));
+            if let Ok(delta) = jiff::SignedDuration::try_from(every)
+                && let Ok(next) = now.checked_add(delta)
+                && let Err(e) =
+                    crate::calls::store::poll_at(ctx.db.pool(), &id, &crate::clock::stamp(next))
+                        .await
+            {
+                tracing::warn!(call = %id, error = %format!("{e:#}"), "scheduling a call's next look failed");
+            }
+            let span = tracing::info_span!(
+                "calls.poll",
+                call = %id,
+                kind = %record.kind,
+                run = %record.parent_run,
+                task = %record.task,
+                "calls.next_poll_secs" = every.as_secs(),
+            );
+            let looked = async {
+                match record.status.ended() {
+                    true if item.cancel_owed => {
+                        stop_again(backends, ctx, &record, item.cancel_attempts, now).await
+                    }
+                    true => Ok(()),
+                    false => refresh(backends, ctx, record).await.map(drop),
+                }
+            }
+            .instrument(span)
+            .await;
+            if let Err(e) = looked {
+                tracing::warn!(call = %id, error = %format!("{e:#}"), "refreshing a call failed");
+                let _ = crate::calls::store::touched(ctx.db.pool(), &id).await;
+            }
+        })
+        .await;
     Ok(count)
 }
 
-async fn stop_again(backends: &Backends, ctx: &CallCtx, record: &CallRecord) -> anyhow::Result<()> {
+async fn stop_again(
+    backends: &Backends,
+    ctx: &CallCtx,
+    record: &CallRecord,
+    prior_attempts: u32,
+    now: jiff::Timestamp,
+) -> anyhow::Result<()> {
     let pool = ctx.db.pool();
     let stopped = match backends.get(record.kind) {
         Ok(backend) => backend.cancel(ctx, record).await,
@@ -99,8 +159,22 @@ async fn stop_again(backends: &Backends, ctx: &CallCtx, record: &CallRecord) -> 
     match stopped {
         Ok(()) => crate::calls::store::owe_cancel(pool, &record.id, false).await,
         Err(CallError::Internal(e)) => {
-            tracing::warn!(call = %record.id, error = %format!("{e:#}"), "stopping a call's target run failed again");
-            crate::calls::store::touched(pool, &record.id).await
+            let shift = prior_attempts.min(8);
+            let backoff_secs = (10i64 << shift).min(MAX_CANCEL_BACKOFF_SECS);
+            let next = now.checked_add(jiff::SignedDuration::from_secs(backoff_secs))?;
+            let attempts = crate::calls::store::record_cancel_attempt(
+                pool,
+                &record.id,
+                &crate::clock::stamp(next),
+            )
+            .await?;
+            if attempts >= MAX_CANCEL_ATTEMPTS {
+                tracing::warn!(call = %record.id, attempts, error = %format!("{e:#}"), "stopping a call's target run failed too many times; giving up");
+                crate::calls::store::owe_cancel(pool, &record.id, false).await
+            } else {
+                tracing::warn!(call = %record.id, attempts, backoff_secs, error = %format!("{e:#}"), "stopping a call's target run failed again");
+                Ok(())
+            }
         }
         Err(e) => {
             tracing::warn!(call = %record.id, error = %e.note(), "a call's target run cannot be stopped; giving up");
@@ -545,5 +619,78 @@ mod tests {
                 .is_err(),
             "a dispatch lands only on a claim"
         );
+    }
+
+    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+    async fn an_ended_parent_run_cancels_its_open_calls_including_tekton_watches(pool: PgPool) {
+        let dir = tempfile::tempdir().expect("dir");
+        let (backends, ctx) = ctx(&pool, dir.path());
+        run(&pool, "caller", "playbook:caller:1", "running").await;
+        run(&pool, "t-1", "playbook:triage:1", "running").await;
+        let child = claim(&pool, "caller", 1, &playbook()).await;
+        crate::calls::store::dispatched(&pool, &child, &started("playbook:triage:1", "t-1"))
+            .await
+            .expect("dispatched");
+        let tekton: CallTarget = serde_json::from_value(json!({
+            "kind": "tekton",
+            "cluster": "konflux",
+            "namespace": "tenant-a",
+            "repository": "acme/app",
+        }))
+        .expect("target");
+        let watch = claim(&pool, "caller", 2, &tekton).await;
+        crate::calls::store::dispatched(
+            &pool,
+            &watch,
+            &Dispatched {
+                handle: TargetHandle::TektonWatch {
+                    cluster: "konflux".into(),
+                    namespace: "tenant-a".into(),
+                    commit: "a".repeat(40),
+                },
+                link: None,
+                detail: json!({"window_closes_at": later(600).to_string()}),
+            },
+        )
+        .await
+        .expect("dispatched");
+
+        crate::runs::store::set_run_status(&pool, "caller", "failed")
+            .await
+            .expect("end parent");
+        refresh_due(&backends, &ctx, later(60)).await.expect("pass");
+
+        assert_eq!(status(&pool, &child).await.0, "cancelled");
+        assert_eq!(status(&pool, &watch).await.0, "cancelled");
+        let stashed: Vec<String> =
+            sqlx::query_scalar("SELECT key FROM pending_overrides WHERE kind = 'cancel'")
+                .fetch_all(&pool)
+                .await
+                .expect("overrides");
+        assert_eq!(stashed, ["playbook:triage:1"]);
+    }
+
+    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+    async fn stale_unclaimed_calls_are_settled_past_the_dispatch_window(pool: PgPool) {
+        let dir = tempfile::tempdir().expect("dir");
+        let (backends, ctx) = ctx(&pool, dir.path());
+        run(&pool, "caller", "playbook:caller:1", "running").await;
+        let stuck = claim(&pool, "caller", 1, &playbook()).await;
+        let fresh = claim(&pool, "caller", 2, &playbook()).await;
+        sqlx::query(
+            "UPDATE call_target_runs SET created_at = '2020-01-01T00:00:00Z' WHERE id = $1",
+        )
+        .bind(&stuck.0)
+        .execute(&pool)
+        .await
+        .expect("age stuck claim");
+
+        refresh_due(&backends, &ctx, jiff::Timestamp::now())
+            .await
+            .expect("pass");
+        let (stuck_status, _, stuck_note) = status(&pool, &stuck).await;
+        assert_eq!(stuck_status, "failed");
+        assert!(stuck_note.contains("lost the dispatch"), "{stuck_note}");
+        assert_eq!(status(&pool, &fresh).await.0, "pending");
     }
 }

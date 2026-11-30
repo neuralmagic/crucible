@@ -20,17 +20,9 @@ use crate::calls::{
 };
 use crate::playbooks::api::admission::{Admissible as _, LaunchPack, LaunchRequest, LaunchTarget};
 
-/// Launches and follows playbook target runs. Without a request's state it follows and cancels
-/// target runs but launches none.
-pub(crate) struct PlaybookBackend {
-    state: Option<ApiState>,
-}
-
-impl PlaybookBackend {
-    pub(crate) fn new(state: Option<ApiState>) -> Self {
-        PlaybookBackend { state }
-    }
-}
+/// Launches and follows playbook target runs. Without a request's state in [`CallCtx`] it follows
+/// and cancels target runs but launches none.
+pub(crate) struct PlaybookBackend;
 
 fn revision_digest(row: &crate::playbooks::registry::PlaybookRow) -> String {
     row.tree_digest
@@ -392,7 +384,7 @@ impl TargetBackend for PlaybookBackend {
         ctx: &CallCtx,
         spec: &DispatchSpec<'_>,
     ) -> Result<Dispatched, CallError> {
-        let Some(state) = &self.state else {
+        let Some(state) = &ctx.api else {
             return Err(CallError::FollowOnly(CallKind::Playbook));
         };
         let CallTarget::Playbook { playbook } = spec.target else {
@@ -693,7 +685,7 @@ impl TargetBackend for PlaybookBackend {
                 actor: None,
             })
             .await?;
-        if let Some(state) = &self.state {
+        if let Some(state) = &ctx.api {
             state
                 .queue
                 .enqueue_urgent(crate::daemon::queue::IssueKey(launch));

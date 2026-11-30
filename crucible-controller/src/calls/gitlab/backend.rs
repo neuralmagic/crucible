@@ -7,7 +7,7 @@ use crucible_contract::calls::{CallTarget, LockedCall, TargetHandle};
 use serde_json::json;
 
 use crate::authz::model::Principal;
-use crate::calls::gitlab::{GitlabOutcome, GitlabPipelineBackend, Seen, TargetError};
+use crate::calls::gitlab::{GitlabOutcome, GitlabPipelineBackend, TargetError};
 use crate::calls::{
     CallCtx, CallError, CallRecord, DispatchSpec, Dispatched, Outcome, Polled, Resolved,
     TargetBackend,
@@ -27,6 +27,11 @@ impl From<TargetError> for CallError {
 
 fn following(e: TargetError, call: &CallRecord, now: jiff::Timestamp) -> CallError {
     let fresh = call.age(now).is_some_and(|age| age < FRESH_PIPELINE);
+    if let TargetError::Gitlab(api) = &e
+        && let Some(after) = api.retry_after()
+    {
+        return CallError::throttled(after, e.to_string());
+    }
     match &e {
         TargetError::Gitlab(GitlabError::Status {
             status: 403 | 429, ..
@@ -35,24 +40,6 @@ fn following(e: TargetError, call: &CallRecord, now: jiff::Timestamp) -> CallErr
             CallError::Internal(anyhow::Error::new(e))
         }
         _ => e.into(),
-    }
-}
-
-const PIPELINE_ETAG: &str = "pipeline_etag";
-const JOBS_ETAG: &str = "jobs_etag";
-const BRIDGES_ETAG: &str = "bridges_etag";
-
-fn seen(call: &CallRecord) -> Seen<'_> {
-    let text = |key: &str| call.detail.get(key).and_then(serde_json::Value::as_str);
-    Seen {
-        pipeline: text(PIPELINE_ETAG),
-        jobs: text(JOBS_ETAG),
-        bridges: text(BRIDGES_ETAG),
-        number: call
-            .detail
-            .get("run_number")
-            .and_then(serde_json::Value::as_u64),
-        progress: Some(&call.progress),
     }
 }
 
@@ -103,7 +90,9 @@ impl TargetBackend for GitlabPipelineBackend {
     async fn interface(&self, ctx: &CallCtx, target: &CallTarget) -> Result<Resolved, CallError> {
         let token = bound(ctx, target, None).await?;
         let LockedCall { pin, interface, .. } =
-            GitlabPipelineBackend::interface(self, target, token.as_ref()).await?;
+            GitlabPipelineBackend::interface(self, target, token.as_ref())
+                .await
+                .inspect_err(|e| self.forget_denied(e))?;
         Ok(Resolved { pin, interface })
     }
 
@@ -137,7 +126,8 @@ impl TargetBackend for GitlabPipelineBackend {
             linked.map(|l| l.account_id),
             token.as_ref(),
         )
-        .await?)
+        .await
+        .inspect_err(|e| self.forget_denied(e))?)
     }
 
     async fn dispatch(
@@ -154,7 +144,8 @@ impl TargetBackend for GitlabPipelineBackend {
             spec.files,
             token.as_ref(),
         )
-        .await?;
+        .await
+        .inspect_err(|e| self.forget_denied(e))?;
         Ok(Dispatched {
             handle: dispatched.handle,
             link: dispatched.link,
@@ -176,10 +167,10 @@ impl TargetBackend for GitlabPipelineBackend {
             pipeline_id,
             &call.interface.graph,
             false,
-            seen(call),
             token.as_ref(),
         )
         .await
+        .inspect_err(|e| self.forget_denied(e))
         .map_err(|e| following(e, call, now))?;
         let mut recorded = serde_json::Map::new();
         if let Some(number) = polled.number {
@@ -187,15 +178,6 @@ impl TargetBackend for GitlabPipelineBackend {
         }
         if let Some(links) = &polled.links {
             crate::calls::record_links(&mut recorded, links);
-        }
-        for (key, etag) in [
-            (PIPELINE_ETAG, &polled.etags.pipeline),
-            (JOBS_ETAG, &polled.etags.jobs),
-            (BRIDGES_ETAG, &polled.etags.bridges),
-        ] {
-            if let Some(etag) = etag {
-                recorded.insert(key.to_owned(), etag.clone().into());
-            }
         }
         let outcome = match polled.outcome {
             Some(outcome) => Some(self.kept(ctx, call, outcome).await?),
@@ -210,6 +192,7 @@ impl TargetBackend for GitlabPipelineBackend {
                             token.as_ref(),
                         )
                         .await
+                        .inspect_err(|e| self.forget_denied(e))
                         .map_err(|e| following(e, call, now))?;
                         Some(Outcome::failed(format!(
                             "the pipeline ran past the call's wall clock of {}s",
@@ -247,7 +230,11 @@ impl TargetBackend for GitlabPipelineBackend {
     async fn cancel(&self, ctx: &CallCtx, call: &CallRecord) -> Result<(), CallError> {
         let pipeline_id = pipeline_of(call)?;
         let token = bound(ctx, &call.target, Some(call)).await?;
-        Ok(GitlabPipelineBackend::cancel(self, &call.target, pipeline_id, token.as_ref()).await?)
+        Ok(
+            GitlabPipelineBackend::cancel(self, &call.target, pipeline_id, token.as_ref())
+                .await
+                .inspect_err(|e| self.forget_denied(e))?,
+        )
     }
 
     async fn node_log(
@@ -260,6 +247,7 @@ impl TargetBackend for GitlabPipelineBackend {
         let token = bound(ctx, &call.target, Some(call)).await?;
         GitlabPipelineBackend::node_log(self, &call.target, pipeline_id, node, token.as_ref())
             .await
+            .inspect_err(|e| self.forget_denied(e))
             .map_err(|e| following(e, call, jiff::Timestamp::now()))?
             .ok_or_else(|| CallError::Refused(format!("the pipeline has no job {node:?}")))
     }
@@ -275,7 +263,7 @@ mod tests {
     use serde_json::json;
 
     use crate::calls::gitlab::TargetError;
-    use crate::calls::gitlab::backend::{following, pipeline_of, seen};
+    use crate::calls::gitlab::backend::{following, pipeline_of};
     use crate::calls::{CallError, CallRecord};
 
     fn record(created_at: &str, handle: Option<TargetHandle>) -> CallRecord {
@@ -314,6 +302,7 @@ mod tests {
             doing: "reading".into(),
             status: code,
             body: String::new(),
+            retry_after: None,
         })
     }
 
@@ -346,28 +335,29 @@ mod tests {
             following(status(400), &fresh, now),
             CallError::Refused(_)
         ));
-    }
-
-    #[test]
-    fn a_look_sends_the_etags_the_last_look_kept() {
-        let mut call = record("2026-11-26T11:58:00Z", None);
-        let first = seen(&call);
-        assert_eq!(
-            (first.pipeline, first.jobs, first.bridges, first.number),
-            (None, None, None, None)
-        );
-        call.detail = json!({
-            "pipeline_etag": "W/\"p\"",
-            "jobs_etag": "W/\"j\"",
-            "bridges_etag": "W/\"b\"",
-            "run_number": 4,
-        });
-        let kept = seen(&call);
-        assert_eq!(
-            (kept.pipeline, kept.jobs, kept.bridges, kept.number),
-            (Some("W/\"p\""), Some("W/\"j\""), Some("W/\"b\""), Some(4))
-        );
-        assert_eq!(kept.progress, Some(&call.progress));
+        let limited = |code| {
+            TargetError::Gitlab(GitlabError::Status {
+                doing: "listing the jobs".into(),
+                status: code,
+                body: String::new(),
+                retry_after: Some(std::time::Duration::from_secs(45)),
+            })
+        };
+        for code in [429, 503] {
+            assert!(matches!(
+                following(limited(code), &old, now),
+                CallError::Throttled { after, .. } if after.as_secs() == 45
+            ));
+        }
+        assert!(matches!(
+            following(TargetError::Gitlab(GitlabError::Status {
+                doing: "listing the jobs".into(),
+                status: 429,
+                body: String::new(),
+                retry_after: Some(std::time::Duration::from_secs(86_400)),
+            }), &old, now),
+            CallError::Throttled { after, .. } if after.as_secs() == 600
+        ));
     }
 
     #[test]
