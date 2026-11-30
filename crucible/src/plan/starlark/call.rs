@@ -16,8 +16,8 @@ use crate::plan::starlark::params::{ParamType, embedded, embedded_schema};
 use crate::plan::starlark::targets;
 use crate::plan::starlark::values::{CONVERTED, ExternalText, Segment};
 use crate::plan::starlark::{
-    CompileState, Result, Value, check_fanout, imply_dependencies, note_explicit_required,
-    parse_join, parse_stage, take_bool_default, take_declared_name, take_dependencies, take_fanout,
+    CompileState, Result, Value, check_fanout, imply_dependencies, note_explicit_knobs, parse_join,
+    parse_stage, take_bool_default, take_declared_name, take_dependencies, take_fanout,
     take_string_default, take_when, wrong_type,
 };
 use crucible_contract::calls::{
@@ -445,7 +445,7 @@ fn task(named: &mut BTreeMap<String, Value>, state: &CompileState, door: Door) -
             max: MAX_CALL_FANOUT,
         });
     }
-    note_explicit_required(named, state, &name);
+    note_explicit_knobs(named, state, &name);
     let required = take_bool_default(named, "required", true)?;
     let join = parse_join(&take_string_default(named, "join", "all")?)?;
     let stage = parse_stage(&take_string_default(named, "stage", "iteration")?)?;

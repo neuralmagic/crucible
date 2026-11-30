@@ -403,7 +403,11 @@ impl Reader {
             )));
         };
         let built = built?;
-        let name = match named("name").map(|value| &value.node) {
+        let name_expr = named("name").or_else(|| match arguments.first().map(|arg| &arg.node) {
+            Some(ArgumentP::Positional(value)) => Some(value),
+            _ => None,
+        });
+        let name = match name_expr.map(|value| &value.node) {
             Some(Expr::Literal(AstLiteral::String(name))) => name.node.clone(),
             _ => {
                 return Err(not_literal(

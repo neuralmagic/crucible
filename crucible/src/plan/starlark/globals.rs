@@ -44,6 +44,21 @@ const LEADING: &[(&str, &str)] = &[
     ("at_least", "bound"),
     ("at_most", "bound"),
     ("output", "task"),
+    ("agent", "name"),
+    ("skill", "name"),
+    ("command", "name"),
+    ("evaluate", "name"),
+    ("report", "name"),
+    ("session", "name"),
+    ("route", "name"),
+    ("call", "name"),
+    ("watch", "name"),
+    ("propose", "name"),
+    ("apply", "name"),
+    ("measure", "name"),
+    ("grade", "name"),
+    ("decide", "name"),
+    ("top_k", "name"),
 ];
 
 /// The constructors every lane has.
@@ -711,7 +726,7 @@ fn convert_at(value: Value<'_>, depth: usize) -> dsl::Result<dsl::Value> {
         return Ok(dsl::Value::Others);
     }
     if let Some(defaults) = TaskDefaultsValue::from_value(value) {
-        return Ok(dsl::Value::Defaults(defaults.0));
+        return Ok(dsl::Value::Defaults(defaults.0.clone()));
     }
     if let Some(param) = ParamRefValue::from_value(value) {
         return Ok(dsl::Value::ParamRef {

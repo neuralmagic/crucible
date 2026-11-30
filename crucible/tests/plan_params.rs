@@ -70,7 +70,9 @@ fn declarations_carry_their_kind_and_constraints() {
     assert_eq!(by_name("tier").choices, vec!["cheap", "rich"]);
     assert_eq!(ParamType::StringList.as_str(), "list<string>");
     assert_eq!(ParamType::parse("int"), Some(ParamType::Int));
-    assert_eq!(ParamType::parse("integer"), None);
+    assert_eq!(ParamType::parse("integer"), Some(ParamType::Int));
+    assert_eq!(ParamType::parse("boolean"), Some(ParamType::Bool));
+    assert_eq!(ParamType::parse("float"), None);
 }
 
 /// The bug this unblocks: a launcher that validates every supplied value as a string cannot

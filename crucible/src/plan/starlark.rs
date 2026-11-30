@@ -91,8 +91,7 @@ struct CompileContext {
     field_routes: BTreeMap<TaskName, FieldRoute>,
     /// Tasks whose `depends_on` lists `others()`, expanded in `workflow()`.
     others: BTreeSet<String>,
-    /// Tasks that set `required` themselves, which `task_defaults` leaves alone.
-    explicit_required: BTreeSet<String>,
+    explicit_knobs: BTreeMap<String, ExplicitKnobs>,
     /// `session(...)` declarations by name, with the declaring site.
     sessions: BTreeMap<String, (SessionDecl, FileSpan)>,
     /// Declared sessions bound to at least one task.
@@ -107,6 +106,17 @@ struct CompileContext {
     declared_calls:
         BTreeMap<crucible_contract::calls::CallAlias, crucible_contract::calls::CallTarget>,
     calls_lock: Option<crucible_contract::calls::CallsLock>,
+}
+
+/// Which `task_defaults` knobs a task explicitly supplied at its own call site.
+#[derive(Clone, Copy, Debug, Default)]
+struct ExplicitKnobs {
+    required: bool,
+    isolated: bool,
+    timeout: bool,
+    repair: bool,
+    sandbox: bool,
+    join: bool,
 }
 
 /// The route that answers a `when` reading `producer.field`.
@@ -538,7 +548,7 @@ impl CompileState {
                 otherwise: BTreeSet::new(),
                 field_routes: BTreeMap::new(),
                 others: BTreeSet::new(),
-                explicit_required: BTreeSet::new(),
+                explicit_knobs: BTreeMap::new(),
                 sessions: BTreeMap::new(),
                 bound_sessions: BTreeSet::new(),
                 string_session_refs: BTreeMap::new(),
@@ -979,7 +989,9 @@ fn known_kwargs(function: &str) -> &'static [&'static str] {
         "decide" => &["name", "measurement", "depends_on"],
         "session" => &["name", "harness", "model", "effort"],
         "others" => &[],
-        "task_defaults" => &["required"],
+        "task_defaults" => &[
+            "required", "isolated", "timeout", "repair", "sandbox", "join",
+        ],
         "workflow" => &["type", "tasks", "defaults", "result", "history_record"],
         _ => &[],
     }
@@ -1137,6 +1149,14 @@ fn constructor(
             let mut harness: Option<Harness> = take_choice(&mut named, "harness")?;
             let mut model = take_optional_string(&mut named, "model")?;
             let mut effort: Option<ReasoningEffort> = take_choice(&mut named, "effort")?;
+            if named.contains_key("sandbox") {
+                state
+                    .context_mut()
+                    .explicit_knobs
+                    .entry(name.0.clone())
+                    .or_default()
+                    .sandbox = true;
+            }
             let sandbox = take_optional_string(&mut named, "sandbox")?;
             let session = take_session(&mut named, state, at)?;
             if let Some(decl) = &session {
@@ -1287,7 +1307,7 @@ fn constructor(
             };
             let (depends_on, optional) = take_dependencies(&mut named, state, &name)?;
             let (over, max_fanout) = take_fanout(&mut named)?;
-            note_explicit_required(&named, state, &name);
+            note_explicit_knobs(&named, state, &name);
             let mut task = Task {
                 task: TaskKind::Route { questions, decider },
                 depends_on,
@@ -1435,13 +1455,41 @@ fn value_constructor(
         "others" => Value::Others,
         "item" => Value::Item,
         "budget" => call::budget(named)?,
-        "task_defaults" => Value::Defaults(TaskDefaults {
-            required: match named.remove("required") {
+        "task_defaults" => {
+            let required = match named.remove("required") {
                 None | Some(Value::None) => None,
                 Some(Value::Bool(required)) => Some(required),
                 Some(_) => return Err(wrong_type("required", "True or False")),
-            },
-        }),
+            };
+            let isolated = match named.remove("isolated") {
+                None | Some(Value::None) => None,
+                Some(Value::Bool(isolated)) => Some(isolated),
+                Some(_) => return Err(wrong_type("isolated", "True or False")),
+            };
+            let timeout = take_timeout(named)?;
+            let repair = match named.remove("repair") {
+                None | Some(Value::None) => None,
+                Some(Value::Int(n)) => match u32::try_from(n) {
+                    Ok(rounds) if rounds <= MAX_REPAIR_CEILING => Some(rounds),
+                    _ => return Err(CompileError::RepairOutOfRange { got: n }),
+                },
+                Some(_) => return Err(CompileError::RepairNotInteger),
+            };
+            let sandbox = take_optional_string(named, "sandbox")?;
+            let join = match named.remove("join") {
+                None | Some(Value::None) => None,
+                Some(Value::String(raw)) => Some(parse_join(&raw)?),
+                Some(_) => return Err(wrong_type("join", "a string")),
+            };
+            Value::Defaults(TaskDefaults {
+                required,
+                isolated,
+                timeout,
+                repair,
+                sandbox,
+                join,
+            })
+        }
         "at_least" | "at_most" => {
             let threshold = match take_value(named, "bound")? {
                 Value::Int(value) => f64::from(value),
@@ -1649,11 +1697,11 @@ fn dsl_task(
     kind: TaskKind,
     session: Option<String>,
 ) -> Result<Task> {
+    note_explicit_knobs(named, state, &name);
     let when = take_when(named, state, &name)?;
     let repair = take_repair(named, &kind)?;
     let (depends_on, optional) = take_dependencies(named, state, &name)?;
     let (over, max_fanout) = take_fanout(named)?;
-    note_explicit_required(named, state, &name);
     let mut task = Task {
         name,
         task: kind,
@@ -1697,9 +1745,26 @@ fn dsl_task(
     Ok(task)
 }
 
-fn note_explicit_required(named: &BTreeMap<String, Value>, state: &CompileState, name: &TaskName) {
+fn note_explicit_knobs(named: &BTreeMap<String, Value>, state: &CompileState, name: &TaskName) {
+    let mut ctx = state.context_mut();
+    let entry = ctx.explicit_knobs.entry(name.0.clone()).or_default();
     if named.contains_key("required") {
-        state.context_mut().explicit_required.insert(name.0.clone());
+        entry.required = true;
+    }
+    if named.contains_key("isolated") {
+        entry.isolated = true;
+    }
+    if named.contains_key("timeout") {
+        entry.timeout = true;
+    }
+    if named.contains_key("repair") {
+        entry.repair = true;
+    }
+    if named.contains_key("sandbox") {
+        entry.sandbox = true;
+    }
+    if named.contains_key("join") {
+        entry.join = true;
     }
 }
 
@@ -2038,21 +2103,54 @@ pub(crate) fn assemble(
 }
 
 fn apply_defaults(tasks: &mut [Task], defaults: TaskDefaults, state: &CompileState) {
-    let Some(required) = defaults.required else {
-        return;
-    };
     let context = state.context_mut();
-    for task in tasks.iter_mut().filter(|task| {
-        matches!(
+    for task in tasks.iter_mut() {
+        let explicit = context
+            .explicit_knobs
+            .get(&task.name.0)
+            .copied()
+            .unwrap_or_default();
+        let is_core = matches!(
             task.task,
-            TaskKind::Agent { .. }
-                | TaskKind::Command { .. }
-                | TaskKind::Evaluate { .. }
-                | TaskKind::Route { .. }
-        )
-    }) {
-        if !context.explicit_required.contains(&task.name.0) {
+            TaskKind::Agent { .. } | TaskKind::Command { .. } | TaskKind::Evaluate { .. }
+        );
+        let is_routed = is_core || matches!(task.task, TaskKind::Route { .. });
+        if is_routed
+            && let Some(required) = defaults.required
+            && !explicit.required
+        {
             task.required = required;
+        }
+        if is_routed
+            && let Some(join) = defaults.join
+            && !explicit.join
+            && (!task.depends_on.is_empty() || context.others.contains(&task.name.0))
+        {
+            task.join = join;
+        }
+        if is_core
+            && let Some(isolated) = defaults.isolated
+            && !explicit.isolated
+        {
+            task.isolation = isolation(isolated);
+        }
+        if is_core
+            && let Some(timeout) = defaults.timeout
+            && !explicit.timeout
+        {
+            task.timeout = Some(timeout);
+        }
+        if let TaskKind::Agent { sandbox, .. } = &mut task.task {
+            if let Some(repair) = defaults.repair
+                && !explicit.repair
+            {
+                task.repair = repair;
+            }
+            if let Some(default_sandbox) = &defaults.sandbox
+                && !explicit.sandbox
+            {
+                *sandbox = Some(default_sandbox.clone());
+            }
         }
     }
 }
@@ -2604,6 +2702,7 @@ fn take_output_fields(named: &mut BTreeMap<String, Value>) -> Result<Emits> {
         Value::List(fields) => fields
             .into_iter()
             .map(|field| match field {
+                Value::String(field) if field == "files" => Err(CompileError::ReservedEmitField),
                 Value::String(field) => Ok(OutputField(field)),
                 _ => Err(CompileError::EmitsEntryNotString),
             })
@@ -2612,6 +2711,9 @@ fn take_output_fields(named: &mut BTreeMap<String, Value>) -> Result<Emits> {
         Value::Map(fields) => fields
             .into_iter()
             .map(|(field, ty)| {
+                if field == "files" {
+                    return Err(CompileError::ReservedEmitField);
+                }
                 let ty = field_type(&field, ty)?;
                 Ok((OutputField(field), ty))
             })
@@ -6144,7 +6246,7 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
             ),
             (
                 "task_defaults",
-                "c = command(name = \"c\", run = \"true\")\nworkflow(type = \"playbook\", tasks = [c], defaults = task_defaults(required = False{extra}))\n",
+                "c = command(name = \"c\", run = \"true\")\nworkflow(type = \"playbook\", tasks = [c], defaults = task_defaults(required = False, isolated = True, timeout = \"10m\", repair = 1, sandbox = \"box\", join = \"passed\"{extra}))\n",
             ),
             (
                 "workflow",
@@ -10076,5 +10178,127 @@ workflow(type = "playbook", tasks = [plan, draft, lint, proof, side, check])
             }),
             "plan is before the target and side is not downstream of it"
         );
+    }
+
+    #[test]
+    fn params_and_emits_accept_int_integer_and_bool_boolean_aliases() {
+        let aliased = compiled(
+            "type-aliases-a",
+            r#"params = {
+    "count": {"type": "integer", "default": 2},
+    "flag": {"type": "boolean", "default": False},
+}
+a = command(name = "a", run = "true", emits = {"n": "int", "ok": "bool"})
+workflow(type = "playbook", tasks = [a])
+"#,
+        );
+        let canonical = compiled(
+            "type-aliases-b",
+            r#"params = {
+    "count": {"type": "int", "default": 2},
+    "flag": {"type": "bool", "default": False},
+}
+a = command(name = "a", run = "true", emits = {"n": "integer", "ok": "boolean"})
+workflow(type = "playbook", tasks = [a])
+"#,
+        );
+        assert_eq!(aliased.canonical_json, canonical.canonical_json);
+    }
+
+    #[test]
+    fn task_and_session_constructors_accept_a_leading_positional_name() {
+        let positional = compiled(
+            "positional-name-a",
+            r#"s = session("s")
+a = command("a", run = "true", emits = {"ok": "boolean"})
+b = agent("b", prompt = "p", session = s, depends_on = [a])
+g = route("g", decider = output(a), questions = {"ok": noul(ask = "ok?")})
+workflow(type = "playbook", tasks = [a, b, g])
+"#,
+        );
+        let keyword = compiled(
+            "positional-name-b",
+            r#"s = session(name = "s")
+a = command(name = "a", run = "true", emits = {"ok": "boolean"})
+b = agent(name = "b", prompt = "p", session = s, depends_on = [a])
+g = route(name = "g", decider = output(a), questions = {"ok": noul(ask = "ok?")})
+workflow(type = "playbook", tasks = [a, b, g])
+"#,
+        );
+        assert_eq!(positional.canonical_json, keyword.canonical_json);
+
+        let dup = refused(
+            "positional-name-dup",
+            r#"a = command("a", name = "a", run = "true")
+workflow(type = "playbook", tasks = [a])
+"#,
+        );
+        assert!(dup.contains("positional"), "{dup}");
+    }
+
+    #[test]
+    fn task_defaults_apply_isolated_timeout_repair_sandbox_and_join_to_eligible_tasks() {
+        let compiled = compiled(
+            "task-defaults-expanded",
+            r#"a = command("a", run = "true", isolated = False, timeout = "5m")
+b = agent("b", prompt = "p", depends_on = [a])
+c = agent("c", prompt = "p", depends_on = [a], sandbox = "custom", repair = 0, join = "all")
+g = route("g", decider = output(a), questions = {"q": noul(ask = "q?")})
+workflow(
+    type = "playbook",
+    tasks = [a, b, c, g],
+    defaults = task_defaults(
+        required = False,
+        isolated = True,
+        timeout = "20m",
+        repair = 2,
+        sandbox = "default-box",
+        join = "passed",
+    ),
+)
+"#,
+        );
+        let a = named(&compiled, "a");
+        assert!(!a.required);
+        assert_eq!(a.isolation, None, "explicit isolated = False wins");
+        assert_eq!(a.timeout, Some("5m".parse::<TaskTimeout>().unwrap()));
+        assert_eq!(
+            a.join,
+            Join::All,
+            "root tasks with no dependencies keep join = all"
+        );
+        let b = named(&compiled, "b");
+        assert_eq!(b.isolation, Some(Isolation::Worktree));
+        assert_eq!(b.timeout, Some("20m".parse::<TaskTimeout>().unwrap()));
+        assert_eq!(b.repair, 2);
+        assert_eq!(b.join, Join::Passed);
+        let TaskKind::Agent { sandbox, .. } = &b.task else {
+            panic!("b is an agent");
+        };
+        assert_eq!(sandbox.as_deref(), Some("default-box"));
+
+        let c = named(&compiled, "c");
+        assert_eq!(c.repair, 0, "explicit repair = 0 wins");
+        assert_eq!(c.join, Join::All, "explicit join = all wins");
+        let TaskKind::Agent { sandbox, .. } = &c.task else {
+            panic!("c is an agent");
+        };
+        assert_eq!(sandbox.as_deref(), Some("custom"), "explicit sandbox wins");
+
+        let g = named(&compiled, "g");
+        assert!(!g.required);
+        assert_eq!(g.join, Join::Passed);
+        assert_eq!(g.timeout, None, "route does not take task_defaults timeout");
+    }
+
+    #[test]
+    fn emits_refuses_reserved_files_field() {
+        for source in [
+            "a = command(\"a\", run = \"true\", emits = [\"files\"])\nworkflow(type = \"playbook\", tasks = [a])\n",
+            "a = command(\"a\", run = \"true\", emits = {\"files\": \"list\"})\nworkflow(type = \"playbook\", tasks = [a])\n",
+        ] {
+            let error = refused("reserved-files-emit", source);
+            assert!(error.contains("files"), "{error}");
+        }
     }
 }

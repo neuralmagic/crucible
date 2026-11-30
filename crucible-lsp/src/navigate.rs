@@ -228,7 +228,7 @@ impl Navigator<'_> {
                 return self.in_module(module, raw);
             }
             let task = index?.task_named(raw)?;
-            let at = task.kwarg("name")?.span.clone();
+            let at = task.name_value()?.span.clone();
             return Some(Target {
                 path: here,
                 bytes: at,
@@ -345,7 +345,7 @@ pub fn symbols(index: &Index, text: &Text) -> Vec<DocumentSymbol> {
             _ => continue,
         };
         let name = call.declared_name().filter(|name| !name.trim().is_empty());
-        if let (Some(name), Some(value)) = (name, call.kwarg("name")) {
+        if let (Some(name), Some(value)) = (name, call.name_value()) {
             found.push(symbol(&call.span, &value.span, name, &call.callee, kind));
         }
     }

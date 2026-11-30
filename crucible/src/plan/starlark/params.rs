@@ -51,9 +51,9 @@ impl ParamType {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "string" => Some(ParamType::String),
-            "int" => Some(ParamType::Int),
+            "int" | "integer" => Some(ParamType::Int),
             "number" => Some(ParamType::Number),
-            "bool" => Some(ParamType::Bool),
+            "bool" | "boolean" => Some(ParamType::Bool),
             "list<string>" => Some(ParamType::StringList),
             "json" => Some(ParamType::Json),
             "file" => Some(ParamType::File),

@@ -127,12 +127,13 @@ impl Call {
             .map(|arg| &arg.value)
     }
 
+    pub fn name_value(&self) -> Option<&Value> {
+        self.kwarg("name").or_else(|| self.positional(0))
+    }
+
     /// The literal `name = "..."` a task or session constructor was given.
     pub fn declared_name(&self) -> Option<&str> {
-        match &self.kwarg("name")?.kind {
-            ValueKind::Str(name) => Some(name),
-            _ => None,
-        }
+        self.name_value()?.as_str()
     }
 }
 

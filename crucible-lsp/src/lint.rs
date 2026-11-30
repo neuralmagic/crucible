@@ -307,25 +307,44 @@ impl Lints<'_> {
         }
     }
 
-    /// Whether `required` may have another default here: the file's `workflow()` sets
-    /// `defaults`, or the file is a module some other file's `workflow()` lists.
-    fn required_may_be_defaulted(&self) -> bool {
-        let mut workflows = self
+    fn defaulted_knobs(&self) -> BTreeSet<&'static str> {
+        const ALL: [&str; 4] = ["required", "isolated", "join", "repair"];
+        let workflows: Vec<_> = self
             .index
             .calls
             .iter()
             .filter(|call| call.callee == "workflow" && self.is_constructor(call))
-            .peekable();
-        workflows.peek().is_none() || workflows.any(|call| call.kwarg("defaults").is_some())
+            .collect();
+        if workflows.is_empty() {
+            return BTreeSet::from(["required"]);
+        }
+        let mut knobs = BTreeSet::new();
+        for wf in workflows {
+            let Some(defaults) = wf.kwarg("defaults") else {
+                continue;
+            };
+            match &defaults.kind {
+                ValueKind::Call(idx) if self.index.calls[*idx].callee == "task_defaults" => {
+                    let inner = &self.index.calls[*idx];
+                    for knob in ALL {
+                        if inner.kwarg(knob).is_some() {
+                            knobs.insert(knob);
+                        }
+                    }
+                }
+                _ => {
+                    knobs.extend(ALL);
+                }
+            }
+        }
+        knobs
     }
 
     fn redundant_defaults(&mut self, call: &Call) {
         let mut found = Vec::new();
-        let required_defaulted = self.required_may_be_defaulted();
+        let defaulted = self.defaulted_knobs();
         for (functions, kwarg, default) in DEFAULTS {
-            if !functions.contains(&call.callee.as_str())
-                || (*kwarg == "required" && required_defaulted)
-            {
+            if !functions.contains(&call.callee.as_str()) || defaulted.contains(kwarg) {
                 continue;
             }
             let Some(arg) = call
