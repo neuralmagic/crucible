@@ -686,10 +686,10 @@ fn table<S: Slot>(columns: &[Column], app: &App, p: &Paint) -> El {
             sized
         };
         table = table.column(match column.width {
-            Width::Narrow => sized.width(96.0).min(64.0),
-            Width::Medium => sized.width(150.0).min(80.0),
-            Width::Wide => sized.width(240.0).min(120.0),
-            Width::Fill => sized.flex(1.0).min(200.0).align(Align::Start),
+            Width::Narrow => sized.width(84.0).min(56.0),
+            Width::Medium => sized.width(126.0).min(72.0),
+            Width::Wide => sized.width(210.0).min(110.0),
+            Width::Fill => sized.flex(1.0).min(160.0).align(Align::Start),
         });
     }
     let kinds: Vec<(String, ColumnKind)> = columns
