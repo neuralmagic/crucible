@@ -24,7 +24,9 @@ integration: the server puts the queue label on its decode (`spec.labels`) and p
 (`spec.prefill.labels`) pods, and Kueue's pod integration admits each pod. Its router is the
 cluster's preset (`scheduler`, `route` and `gateway` empty), its model is `hf://` or `pvc://`
 (the caller must be able to read the claim), it takes no worker (multi-node) or scaling block, and
-labels and annotations in the KServe, llm-d and OpenDataHub domains are refused. It serves through
+labels and annotations in the KServe, llm-d and OpenDataHub domains are refused. Its pods keep the
+service account token mounted: they run as the account KServe creates for the object, whose role reads
+only pods and InferencePools, and KServe's routing sidecar needs it. It serves through
 its Gateway route, so `expose` is refused; `workload_status` reports it `ready` once KServe's
 `Ready` condition holds and every decode and prefill replica is ready and admitted. It cannot be
 stopped, only deleted. A batch workload that sets no

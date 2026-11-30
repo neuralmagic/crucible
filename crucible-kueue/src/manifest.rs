@@ -91,6 +91,12 @@ impl WorkloadKind {
         self == Self::LLMInferenceService
     }
 
+    /// The controller runs the pods as a service account it creates for the object, and injects a
+    /// sidecar that reads the API with its token, so the token stays mounted.
+    pub fn mounts_controller_token(self) -> bool {
+        self == Self::LLMInferenceService
+    }
+
     pub fn api_version(self) -> &'static str {
         match self {
             Self::Job => "batch/v1",
@@ -599,7 +605,9 @@ pub fn normalize(
         let spec_path = slot.spec_path();
         let spec = object_entry(template, slot.spec, &spec_path)?;
         check_pod_spec(spec, &spec_path, cfg)?;
-        spec.insert("automountServiceAccountToken".into(), Value::Bool(false));
+        if !kind.mounts_controller_token() {
+            spec.insert("automountServiceAccountToken".into(), Value::Bool(false));
+        }
         server_changes.extend(add_pull_secrets(spec, &spec_path, cfg)?);
         pod_sets.push(PodSet {
             name: slot.name,
@@ -1988,7 +1996,7 @@ mod tests {
             assert_eq!(
                 n.object
                     .pointer(&format!("{spec}/automountServiceAccountToken")),
-                Some(&json!(false))
+                None
             );
         }
         let sets: Vec<(&str, u32)> = n
