@@ -429,6 +429,11 @@ const KUEUE_GROUP: &str = "kueue.x-k8s.io";
 /// The label the Red Hat build of Kueue manages a namespace's workloads under.
 const KUEUE_MANAGED_LABEL: &str = "kueue.openshift.io/managed";
 const VISIBILITY_GROUP: &str = "visibility.kueue.x-k8s.io";
+
+const ENVIRONMENT_GROUP: &str = "llm.redhat.com";
+
+const ENVIRONMENTS: &str = "llmworkloadenvironments";
+
 const WORKLOAD_VERBS: &[&str] = &["create", "get", "list", "patch", "delete"];
 
 /// Cluster-scoped reads (queue capacity and hardware are cluster facts) and the reviews that
@@ -441,6 +446,16 @@ fn cluster_role(authz: KubeAuthz) -> rbac::ClusterRole {
             &["get", "list"],
         ),
         rule(&[""], &["nodes"], &["get", "list"]),
+        rule(
+            &[KUEUE_GROUP],
+            &["localqueues", "workloads"],
+            &["get", "list"],
+        ),
+        rule(
+            &[VISIBILITY_GROUP],
+            &["localqueues/pendingworkloads"],
+            &["get", "list"],
+        ),
         rule(
             &["authorization.k8s.io"],
             &["subjectaccessreviews"],
@@ -499,6 +514,11 @@ fn workload_cluster_role(cfg: &KueueCfg) -> rbac::ClusterRole {
                 ),
                 rule(&[""], &["pods", "pods/log", "events"], &["get", "list"]),
                 rule(&[""], &["services"], &["get", "create"]),
+                rule(
+                    &[ENVIRONMENT_GROUP],
+                    &[ENVIRONMENTS],
+                    &["create", "get", "list", "delete"],
+                ),
             ]
             .into_iter()
             .chain(copies)
@@ -528,6 +548,11 @@ fn caller_cluster_role(cfg: &KueueCfg) -> rbac::ClusterRole {
         rule(&[""], &["pods", "pods/log", "events"], &["get", "list"]),
         rule(&[""], &["persistentvolumeclaims"], &["get"]),
         rule(&[""], &["services"], &["create"]),
+        rule(
+            &[ENVIRONMENT_GROUP],
+            &[ENVIRONMENTS],
+            &["create", "get", "list", "update", "delete"],
+        ),
     ];
     for kind in SERVED_KINDS {
         let plural = kind.1;
@@ -1488,7 +1513,7 @@ mod tests {
             .collect();
         let mut expected: Vec<(String, String)> = crucible_kueue_kinds()
             .into_iter()
-            .chain([("", "services")])
+            .chain([("", "services"), (ENVIRONMENT_GROUP, ENVIRONMENTS)])
             .map(|(g, r)| (g.to_string(), r.to_string()))
             .collect();
         let mut granted_sorted = granted.clone();

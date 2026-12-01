@@ -3,9 +3,12 @@
 //! server created for the same run, unless the server runs with [`Ownership::Rbac`].
 
 use crate::access::StatusPart;
-use crate::caller::{ActError, Caller, Identity, NameError, Namespace, QueueName, Refusal};
+use crate::caller::{
+    ActError, Caller, EnvironmentName, Identity, NameError, Namespace, QueueName, Refusal,
+};
 use crate::collector::ResultsDir;
 use crate::config::{Config, Labels, Ownership, QUEUE_LABEL};
+use crate::environment::{self, EnvError};
 use crate::hardware;
 use crate::kinds;
 use crate::kueue::{
@@ -148,6 +151,18 @@ pub enum ToolError {
     },
     #[error("name a namespace: this token has no default one; {}", namespaces::describe(.usable))]
     NamespaceRequired { usable: Vec<String> },
+    #[error(transparent)]
+    Environment(#[from] EnvError),
+    #[error("expose is not served in an environment; reach the workload from inside the guest")]
+    GuestExpose,
+    #[error("this cluster serves no LLMWorkloadEnvironment, so it has no environments")]
+    NoEnvironments,
+    #[error("queue {got} is not environment {environment}'s; omit queue or pass {want}")]
+    GuestQueue {
+        got: String,
+        want: String,
+        environment: String,
+    },
 }
 
 /// Why a batch workload may be gone: a finished one is deleted after its TTL.
@@ -184,7 +199,12 @@ impl ToolError {
             | Self::NoCaller => "refused",
             Self::Rejected { .. } => "rejected",
             Self::NotFound { .. } | Self::NotServed { .. } => "not_found",
-            Self::NamespaceRequired { .. } => "refused",
+            Self::NamespaceRequired { .. }
+            | Self::GuestExpose
+            | Self::NoEnvironments
+            | Self::GuestQueue { .. } => "refused",
+            Self::Environment(EnvError::Guest { .. }) => "error",
+            Self::Environment(_) => "refused",
             Self::Kube(e) if e.is_not_found() => "not_found",
             Self::Kube(_) => "error",
         }
@@ -210,6 +230,9 @@ impl ToolError {
                 message.contains("admission webhook") || *code == 409 || *code == 429
             }
             Self::Kube(e) => e.retryable(),
+            Self::Environment(
+                EnvError::NotReady { .. } | EnvError::Guest { .. } | EnvError::UnknownKind { .. },
+            ) => true,
             _ => false,
         }
     }
@@ -491,17 +514,21 @@ fn identity(parts: &http::request::Parts) -> Result<&Identity, ToolError> {
         .ok_or(ToolError::NoCaller)
 }
 
-fn api_rejection(kind: WorkloadKind, err: kube::Error) -> ToolError {
+fn api_rejection_kind(kind: &'static str, err: kube::Error) -> ToolError {
     match err {
         kube::Error::Api(s) if (400..500).contains(&s.code) && s.code != 404 => {
             ToolError::Rejected {
-                kind: kind.kind(),
+                kind,
                 code: s.code,
                 message: s.message,
             }
         }
-        source => ToolError::Kube(KubeError::api("create", kind.kind().to_string(), source)),
+        source => ToolError::Kube(KubeError::api("create", kind.to_string(), source)),
     }
+}
+
+fn api_rejection(kind: WorkloadKind, err: kube::Error) -> ToolError {
+    api_rejection_kind(kind.kind(), err)
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -518,7 +545,13 @@ pub struct PlanArgs {
     /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
     #[serde(default)]
     pub namespace: Option<String>,
-    /// LocalQueue name in the namespace acted in (queues_list lists them).
+    /// An environment in the namespace (environment_create) to act in instead of the namespace
+    /// itself: the workload goes to the guest's `default` namespace and the environment's queue.
+    #[serde(default)]
+    pub environment: Option<String>,
+    /// LocalQueue name in the namespace acted in (queues_list lists them); in an environment,
+    /// omit it for the environment's own.
+    #[serde(default)]
     pub queue: String,
     /// The workload as a JSON object: batch/v1 Job, ray.io/v1 RayJob, leaderworkerset.x-k8s.io/v1
     /// LeaderWorkerSet, apps/v1 Deployment, apps/v1 StatefulSet, jobset.x-k8s.io/v1alpha2 JobSet,
@@ -549,7 +582,12 @@ pub struct SubmitArgs {
     /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
     #[serde(default)]
     pub namespace: Option<String>,
+    /// An environment in the namespace (environment_create) to act in instead of the namespace
+    /// itself: the workload goes to the guest's `default` namespace and the environment's queue.
+    #[serde(default)]
+    pub environment: Option<String>,
     /// LocalQueue name, the same one passed to workload_plan.
+    #[serde(default)]
     pub queue: String,
     /// The manifest exactly as passed to workload_plan.
     pub manifest: Value,
@@ -568,6 +606,10 @@ pub struct WorkloadRef {
     /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
     #[serde(default)]
     pub namespace: Option<String>,
+    /// An environment in the namespace (environment_create) to act in instead of the namespace
+    /// itself: the workload goes to the guest's `default` namespace and the environment's queue.
+    #[serde(default)]
+    pub environment: Option<String>,
     /// The submitted object's kind.
     pub kind: WorkloadKind,
     /// metadata.name of the submitted object.
@@ -579,6 +621,10 @@ pub struct StatusArgs {
     /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
     #[serde(default)]
     pub namespace: Option<String>,
+    /// An environment in the namespace (environment_create) to act in instead of the namespace
+    /// itself: the workload goes to the guest's `default` namespace and the environment's queue.
+    #[serde(default)]
+    pub environment: Option<String>,
     /// The submitted object's kind.
     pub kind: WorkloadKind,
     /// metadata.name of the submitted object.
@@ -603,6 +649,10 @@ pub struct LogArgs {
     /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
     #[serde(default)]
     pub namespace: Option<String>,
+    /// An environment in the namespace (environment_create) to act in instead of the namespace
+    /// itself: the workload goes to the guest's `default` namespace and the environment's queue.
+    #[serde(default)]
+    pub environment: Option<String>,
     /// The submitted object's kind.
     pub kind: WorkloadKind,
     /// metadata.name of the submitted object.
@@ -658,6 +708,10 @@ pub struct ScaleArgs {
     /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
     #[serde(default)]
     pub namespace: Option<String>,
+    /// An environment in the namespace (environment_create) to act in instead of the namespace
+    /// itself: the workload goes to the guest's `default` namespace and the environment's queue.
+    #[serde(default)]
+    pub environment: Option<String>,
     /// Deployment or StatefulSet.
     pub kind: WorkloadKind,
     /// metadata.name of the submitted object.
@@ -665,6 +719,41 @@ pub struct ScaleArgs {
     /// Target replica count. Kueue admits a StatefulSet only when scaling to or from zero.
     #[schemars(range(min = 0, max = 1000))]
     pub replicas: i64,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct EnvironmentCreateArgs {
+    /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// The environment's name, a DNS label the workload tools take as environment.
+    pub name: String,
+    /// LocalQueue in the namespace whose ClusterQueue admits the environment's pods.
+    pub queue: String,
+    /// How long the environment lives, in seconds (default 4 hours, at least 15 minutes, at
+    /// most 12 hours); then it and everything in it is deleted.
+    #[serde(default)]
+    pub duration_seconds: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct EnvironmentRef {
+    /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// The environment's name.
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct EnvironmentApplyArgs {
+    /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// The environment's name.
+    pub name: String,
+    /// Objects to apply, each a JSON object with apiVersion, kind and metadata.name.
+    pub objects: Vec<Value>,
 }
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
@@ -709,6 +798,13 @@ fn list_selector(filter: ListFilter, labels: &Labels, caller: &Caller) -> String
         ListFilter::Managed => format!("{}={}", labels.managed_by, labels.manager),
         ListFilter::All => QUEUE_LABEL.to_string(),
     }
+}
+
+/// Whether a call only reads its environment or writes into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
 }
 
 #[derive(Clone)]
@@ -879,6 +975,111 @@ impl KueueMcp {
         }
     }
 
+    /// The request's caller, in `environment`'s guest when one is named. A write needs the
+    /// environment to be this run's and puts the server's guest policies in place first.
+    async fn resolve(
+        &self,
+        parts: &http::request::Parts,
+        namespace: Option<&str>,
+        environment: Option<&str>,
+        access: Access,
+    ) -> Result<Caller, ToolError> {
+        let c = self.served_caller(parts, namespace).await?;
+        match environment.filter(|e| !e.is_empty()) {
+            None => Ok(c),
+            Some(name) => self.enter(c, name, access).await,
+        }
+    }
+
+    async fn enter(&self, c: Caller, name: &str, access: Access) -> Result<Caller, ToolError> {
+        let obj = match access {
+            Access::Read => self.environment_object(&c, name).await?,
+            Access::Write => self.owned_environment(&c, name).await?,
+        };
+        let guest = environment::guest(&obj).await?;
+        if access == Access::Write {
+            self.guest_policies(&guest).await?;
+        }
+        Ok(c.in_guest(guest, Namespace::parse(environment::GUEST_NAMESPACE)?))
+    }
+
+    async fn environments(&self, ns: &str) -> Result<Api<DynamicObject>, ToolError> {
+        let resource = environment::api_resource();
+        let served = match self
+            .client
+            .list_api_group_resources(&resource.api_version)
+            .await
+        {
+            Ok(list) => list.resources.iter().any(|r| r.name == resource.plural),
+            Err(kube::Error::Api(s)) if s.code == 404 => false,
+            Err(source) => {
+                return Err(
+                    KubeError::api("discover", resource.api_version.clone(), source).into(),
+                );
+            }
+        };
+        match served {
+            true => Ok(Api::namespaced_with(self.client.clone(), ns, &resource)),
+            false => Err(ToolError::NoEnvironments),
+        }
+    }
+
+    async fn environment_object(&self, c: &Caller, name: &str) -> Result<DynamicObject, ToolError> {
+        let name = EnvironmentName::parse(name)?;
+        let ns = c.namespace.as_str();
+        self.environments(ns)
+            .await?
+            .get_opt(name.as_str())
+            .await
+            .map_err(|source| {
+                KubeError::api("get", format!("{} {name}", environment::KIND), source)
+            })?
+            .ok_or_else(|| ToolError::NotFound {
+                kind: environment::KIND,
+                name: name.to_string(),
+                namespace: ns.to_string(),
+            })
+    }
+
+    async fn owned_environment(&self, c: &Caller, name: &str) -> Result<DynamicObject, ToolError> {
+        let obj = self.environment_object(c, name).await?;
+        if !controls(c, &obj, &self.config) {
+            return Err(ToolError::NotOwned {
+                kind: environment::KIND,
+                name: name.to_string(),
+                run: c.run_id.to_string(),
+            });
+        }
+        Ok(obj)
+    }
+
+    async fn guest_policies(&self, guest: &environment::Guest) -> Result<(), ToolError> {
+        environment::apply(
+            &guest.client,
+            self.config.labels.manager.as_str(),
+            &environment::policies(&guest.queue),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Whether the host's Kueue will admit the environment's pods: the operator's LocalQueue
+    /// is in the backing namespace.
+    async fn admits(&self, backing: &str) -> Result<bool, ToolError> {
+        match kueue::get::<LocalQueue>(
+            &self.client,
+            &self.kueue.local_queues(),
+            Some(backing),
+            environment::OPERATOR_QUEUE,
+        )
+        .await
+        {
+            Ok(_) => Ok(true),
+            Err(e) if e.is_not_found() => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// The caller a task request acts as, in the namespace its task id names. The guard has
     /// already checked the method's scope and RBAC on the task's object.
     async fn task_caller(
@@ -892,13 +1093,21 @@ impl KueueMcp {
             .map_err(refused)
     }
 
-    fn dynamic(&self, kind: WorkloadKind, ns: &str) -> Api<DynamicObject> {
-        Api::namespaced_with(self.client.clone(), ns, &kind.api_resource())
+    /// The cluster a call's objects, pods, events and logs live in: its environment's guest, or
+    /// the host.
+    fn objects(&self, c: &Caller) -> kube::Client {
+        c.guest
+            .as_ref()
+            .map_or_else(|| self.client.clone(), |g| g.client.clone())
+    }
+
+    fn dynamic(&self, c: &Caller, kind: WorkloadKind) -> Api<DynamicObject> {
+        Api::namespaced_with(self.objects(c), c.namespace.as_str(), &kind.api_resource())
     }
 
     async fn local_queue(&self, caller: &Caller, queue: &str) -> Result<LocalQueue, ToolError> {
         let queue = QueueName::parse(queue)?;
-        let ns = caller.namespace.as_str();
+        let ns = caller.kueue_namespace();
         kueue::get::<LocalQueue>(
             &self.client,
             &self.kueue.local_queues(),
@@ -936,7 +1145,7 @@ impl KueueMcp {
         name: &str,
     ) -> Result<DynamicObject, ToolError> {
         let ns = caller.namespace.as_str();
-        self.dynamic(kind, ns)
+        self.dynamic(caller, kind)
             .get(name)
             .await
             .map_err(|source| match source {
@@ -985,28 +1194,51 @@ impl KueueMcp {
     /// the set is scaled to zero).
     async fn workloads_of(
         &self,
-        ns: &str,
+        c: &Caller,
         obj: &DynamicObject,
         pods: &[Pod],
     ) -> Result<Vec<Workload>, ToolError> {
-        let all = self.namespace_workloads(ns).await?;
-        let owners = owner_uids(obj, pods);
-        Ok(owned_by(&all, &owners).into_iter().cloned().collect())
+        let all = self.namespace_workloads(c.kueue_namespace()).await?;
+        match &c.guest {
+            None => {
+                let owners = owner_uids(obj, pods);
+                Ok(owned_by(&all, &owners).into_iter().cloned().collect())
+            }
+            Some(guest) => {
+                let hosts: Vec<String> = pods
+                    .iter()
+                    .filter_map(|p| p.metadata.name.as_deref())
+                    .map(|name| {
+                        environment::host_name(name, c.namespace.as_str(), &guest.environment)
+                    })
+                    .collect();
+                Ok(all
+                    .into_iter()
+                    .filter(|w| {
+                        w.metadata
+                            .owner_references
+                            .iter()
+                            .any(|r| r.kind == "Pod" && hosts.contains(&r.name))
+                    })
+                    .collect())
+            }
+        }
     }
 
     /// The object's pods, found through its selector or its controller's labels.
     async fn pods_of(
         &self,
-        ns: &str,
+        c: &Caller,
         kind: WorkloadKind,
         obj: &DynamicObject,
     ) -> Result<Vec<Pod>, ToolError> {
+        let ns = c.namespace.as_str();
         let name = obj.metadata.name.as_deref().unwrap_or_default();
         let object = serde_json::to_value(obj).map_err(|source| KubeError::Decode {
             what: format!("{} {name}", kind.kind()),
             source,
         })?;
-        let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
+        let api: Api<Pod> = Api::namespaced(self.objects(c), ns);
         let api = &api;
         let lists = futures_util::future::try_join_all(
             kinds::pod_selectors(kind, &object)
@@ -1029,8 +1261,8 @@ impl KueueMcp {
     }
 
     /// The newest events about the named objects, oldest first.
-    async fn events_for(&self, ns: &str, names: &[&str]) -> Result<Vec<EventLine>, ToolError> {
-        let api: Api<Event> = Api::namespaced(self.client.clone(), ns);
+    async fn events_for(&self, c: &Caller, names: &[&str]) -> Result<Vec<EventLine>, ToolError> {
+        let api: Api<Event> = Api::namespaced(self.objects(c), c.namespace.as_str());
         let mut out = Vec::new();
         for name in names {
             let lp = ListParams::default().fields(&format!("involvedObject.name={name}"));
@@ -1071,6 +1303,17 @@ impl KueueMcp {
         expose: &[u16],
         results: Option<&str>,
     ) -> Result<(Normalized, ClusterQueue), ToolError> {
+        let queue = match &caller.guest {
+            None => queue,
+            Some(g) if queue.is_empty() || queue == g.queue.as_str() => g.queue.as_str(),
+            Some(g) => {
+                return Err(ToolError::GuestQueue {
+                    got: queue.to_string(),
+                    want: g.queue.to_string(),
+                    environment: g.environment.clone(),
+                });
+            }
+        };
         let lq = self.local_queue(caller, queue).await?;
         let queue = QueueName::parse(queue)?;
         let results = results.map(ResultsDir::parse).transpose()?;
@@ -1098,7 +1341,7 @@ impl KueueMcp {
             dry_run,
             field_manager: Some(self.config.labels.manager.to_string()),
         };
-        self.dynamic(n.kind, caller.namespace.as_str())
+        self.dynamic(caller, n.kind)
             .create(&pp, &object)
             .await
             .map_err(|e| api_rejection(n.kind, e))
@@ -1146,7 +1389,7 @@ impl KueueMcp {
     ) -> Result<(), ToolError> {
         let namespace = caller.namespace.as_str();
         let owner_uid = owner.and_then(|o| o.metadata.uid.as_deref());
-        let copies: Api<Secret> = Api::namespaced(self.client.clone(), namespace);
+        let copies: Api<Secret> = Api::namespaced(self.objects(caller), namespace);
         let pp = PostParams {
             dry_run: owner.is_none(),
             field_manager: Some(self.config.labels.manager.to_string()),
@@ -1213,6 +1456,9 @@ impl KueueMcp {
         owner: Option<&DynamicObject>,
         dry_run: bool,
     ) -> Result<Option<Value>, ToolError> {
+        if caller.guest.is_some() && !n.expose.is_empty() {
+            return Err(ToolError::GuestExpose);
+        }
         let namespace = caller.namespace.as_str();
         let owner_uid = owner.and_then(|o| o.metadata.uid.as_deref());
         let Some(wanted) = n.service(namespace, &self.config.labels.workload, owner_uid) else {
@@ -1310,7 +1556,7 @@ impl KueueMcp {
             patch["metadata"] =
                 json!({"annotations": {self.config.labels.stopped_replicas.as_str(): value}});
         }
-        self.dynamic(r.kind, caller.namespace.as_str())
+        self.dynamic(caller, r.kind)
             .patch(
                 &r.name,
                 &PatchParams {
@@ -1388,10 +1634,10 @@ impl KueueMcp {
         if r.kind.is_scalable() {
             return self.scale_active(caller, r, &obj, active).await;
         }
-        let ns = caller.namespace.as_str();
-        let pods = self.pods_of(ns, r.kind, &obj).await?;
+        let ns = caller.kueue_namespace();
+        let pods = self.pods_of(caller, r.kind, &obj).await?;
         let wl = self
-            .workloads_of(ns, &obj, &pods)
+            .workloads_of(caller, &obj, &pods)
             .await?
             .into_iter()
             .next()
@@ -1420,10 +1666,9 @@ impl KueueMcp {
         kind: WorkloadKind,
         name: &str,
     ) -> Result<Snapshot, ToolError> {
-        let ns = c.namespace.as_str();
         let object = self.get_object(c, kind, name).await?;
-        let pods = self.pods_of(ns, kind, &object).await?;
-        let workloads = self.workloads_of(ns, &object, &pods).await?;
+        let pods = self.pods_of(c, kind, &object).await?;
+        let workloads = self.workloads_of(c, &object, &pods).await?;
         let rollup = status::rollup(&workloads.iter().collect::<Vec<_>>());
         Ok(Snapshot {
             object,
@@ -1499,7 +1744,6 @@ impl KueueMcp {
         detail: Detail,
         omitted: &[Omitted],
     ) -> Value {
-        let ns = c.namespace.as_str();
         let reads = |part: StatusPart| !omitted.iter().any(|o| o.part == part);
         let (workloads_read, pods_read) = (reads(StatusPart::Workloads), reads(StatusPart::Pods));
         let head = &snap.rollup.headline;
@@ -1513,7 +1757,7 @@ impl KueueMcp {
             false => Vec::new(),
         };
         let ((queue_position, position), fit) =
-            tokio::join!(self.queue_positions(ns, &pending), async {
+            tokio::join!(self.queue_positions(c.kueue_namespace(), &pending), async {
                 match (workloads_read, head.phase) {
                     (true, Phase::Pending) => Some(self.refit(c, kind, snap).await),
                     _ => None,
@@ -1543,7 +1787,7 @@ impl KueueMcp {
             ),
         }
         let events = match reads(StatusPart::Events) {
-            true => Some(self.events_for(ns, &names).await),
+            true => Some(self.events_for(c, &names).await),
             false => None,
         };
         let retention_seconds = snap
@@ -1741,6 +1985,7 @@ impl KueueMcp {
             body["wait"] = wait;
         }
         if !args.kind.is_batch()
+            && c.guest.is_none()
             && let Some(service) = self
                 .exposed(c.namespace.as_str(), &args.name, &snap.object)
                 .await?
@@ -1783,7 +2028,7 @@ impl KueueMcp {
         key: &str,
         value: &str,
     ) -> Result<(), ToolError> {
-        self.dynamic(kind, c.namespace.as_str())
+        self.dynamic(c, kind)
             .patch(
                 name,
                 &PatchParams {
@@ -2097,7 +2342,7 @@ impl KueueMcp {
         let requested = args.namespace.clone();
         reply(
             self.explain(&parts, requested.as_deref(), async {
-                let c = self.served_caller(&parts, args.namespace.as_deref()).await?;
+                let c = self.resolve(&parts, args.namespace.as_deref(), args.environment.as_deref(), Access::Read).await?;
                 let actor = identity(&parts)?.actor.as_deref();
                 let (n, cq) = self
                     .plan(&c, &args.queue, args.manifest, &args.expose, args.results.as_deref())
@@ -2187,7 +2432,7 @@ impl KueueMcp {
         let requested = args.namespace.clone();
         let submitted: Result<(Value, Option<Task>), ToolError> = async {
                 let parts = parts.ok_or(ToolError::NoCaller)?;
-                let c = self.served_caller(parts, args.namespace.as_deref()).await?;
+                let c = self.resolve(parts, args.namespace.as_deref(), args.environment.as_deref(), Access::Write).await?;
                 let actor = identity(parts)?.actor.as_deref();
                 let (n, _) = self
                     .plan(&c, &args.queue, args.manifest, &args.expose, args.results.as_deref())
@@ -2202,7 +2447,7 @@ impl KueueMcp {
                 match self.create(&c, &n, actor, false).await {
                     Ok(obj) => {
                         tracing::info!(kind = n.kind.kind(), name = %n.name, namespace = %c.namespace, run = %c.run_id, "workload submitted");
-                        let task = n.kind.is_batch().then(|| new_task(&c.namespace, n.kind, &n.name, &obj));
+                        let task = (n.kind.is_batch() && c.guest.is_none()).then(|| new_task(&c.namespace, n.kind, &n.name, &obj));
                         self.copy_pull_secrets(&c, &n, &pull_sources, Some(&obj), true).await?;
                         let service = self.expose(&c, &n, Some(&obj), false).await?;
                         Ok((json!({"kind": n.kind, "name": n.name, "uid": obj.metadata.uid, "task_id": task.as_ref().map(|t| t.task_id.clone()), "finished_retention_seconds": n.retention_seconds(), "service": service, "submitted": true}), task))
@@ -2223,7 +2468,7 @@ impl KueueMcp {
                                 existing: hash,
                             });
                         }
-                        let task = n.kind.is_batch().then(|| new_task(&c.namespace, n.kind, &n.name, &existing));
+                        let task = (n.kind.is_batch() && c.guest.is_none()).then(|| new_task(&c.namespace, n.kind, &n.name, &existing));
                         self.copy_pull_secrets(&c, &n, &pull_sources, Some(&existing), false).await?;
                         let service = self.expose(&c, &n, Some(&existing), false).await?;
                         Ok((json!({"kind": n.kind, "name": n.name, "uid": existing.metadata.uid, "task_id": task.as_ref().map(|t| t.task_id.clone()), "finished_retention_seconds": n.retention_seconds(), "service": service, "submitted": false, "note": "already submitted with this plan"}), task))
@@ -2264,14 +2509,24 @@ impl KueueMcp {
                 requested.as_deref(),
                 async {
                     let c = self
-                        .served_caller(&parts, args.namespace.as_deref())
+                        .resolve(
+                            &parts,
+                            args.namespace.as_deref(),
+                            args.environment.as_deref(),
+                            Access::Read,
+                        )
                         .await?;
-                    let omitted = omitted_parts(
-                        self.namespaces.reviewer(),
-                        parts.extensions.get::<Principal>(),
-                        c.namespace.as_str(),
-                    )
-                    .await;
+                    let omitted = match c.guest {
+                        Some(_) => Vec::new(),
+                        None => {
+                            omitted_parts(
+                                self.namespaces.reviewer(),
+                                parts.extensions.get::<Principal>(),
+                                c.namespace.as_str(),
+                            )
+                            .await
+                        }
+                    };
                     self.status(&c, args, &omitted).await
                 }
                 .await,
@@ -2309,7 +2564,7 @@ impl KueueMcp {
                 let pods: Vec<Pod> = pods.items;
                 let mut rows = Vec::new();
                 for &kind in self.kinds.iter() {
-                    let objs = match self.dynamic(kind, ns).list(&ListParams::default().labels(&selector)).await {
+                    let objs = match self.dynamic(&c, kind).list(&ListParams::default().labels(&selector)).await {
                         Ok(list) => list.items,
                         Err(kube::Error::Api(s)) if s.code == 404 => continue,
                         Err(source) => {
@@ -2373,12 +2628,17 @@ impl KueueMcp {
                 requested.as_deref(),
                 async {
                     let c = self
-                        .served_caller(&parts, args.namespace.as_deref())
+                        .resolve(
+                            &parts,
+                            args.namespace.as_deref(),
+                            args.environment.as_deref(),
+                            Access::Read,
+                        )
                         .await?;
                     let ns = c.namespace.as_str();
                     let page = log_page_request(&args)?;
                     let obj = self.get_object(&c, args.kind, &args.name).await?;
-                    let mut pods = self.pods_of(ns, args.kind, &obj).await?;
+                    let mut pods = self.pods_of(&c, args.kind, &obj).await?;
                     if let Some(want) = &args.pod {
                         pods.retain(|p| p.metadata.name.as_deref() == Some(want.as_str()));
                         if pods.is_empty() {
@@ -2395,7 +2655,7 @@ impl KueueMcp {
                             .cmp(&(report::log_priority(args.kind, b), report::pod_name(b)))
                     });
                     pods.truncate(MAX_LOG_PODS);
-                    let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
+                    let api: Api<Pod> = Api::namespaced(self.objects(&c), ns);
                     let grep = args.grep.as_deref().filter(|g| !g.is_empty());
                     let default_tail = if grep.is_some() {
                         MAX_TAIL
@@ -2426,7 +2686,7 @@ impl KueueMcp {
                             previous: args.previous,
                             ..LogParams::default()
                         };
-                        return self.log_page(ns, args.kind, pod, lp, page).await;
+                        return self.log_page(&api, args.kind, pod, lp, page).await;
                     }
                     let tail_lines = match (args.tail_lines, since_time) {
                         (None, Some(_)) => None,
@@ -2571,7 +2831,7 @@ impl KueueMcp {
         let requested = args.namespace.clone();
         reply(
             self.explain(&parts, requested.as_deref(), async {
-                let c = self.served_caller(&parts, args.namespace.as_deref()).await?;
+                let c = self.resolve(&parts, args.namespace.as_deref(), args.environment.as_deref(), Access::Write).await?;
                 if !args.kind.is_scalable() {
                     return Err(ToolError::NotScalable {
                         kind: args.kind.kind(),
@@ -2585,6 +2845,7 @@ impl KueueMcp {
                 }
                 let r = WorkloadRef {
                     namespace: args.namespace,
+                    environment: args.environment,
                     kind: args.kind,
                     name: args.name,
                 };
@@ -2620,7 +2881,14 @@ impl KueueMcp {
                 &parts,
                 requested.as_deref(),
                 async {
-                    let c = self.served_caller(&parts, r.namespace.as_deref()).await?;
+                    let c = self
+                        .resolve(
+                            &parts,
+                            r.namespace.as_deref(),
+                            r.environment.as_deref(),
+                            Access::Write,
+                        )
+                        .await?;
                     self.set_active(&c, &r, false).await
                 }
                 .await,
@@ -2650,7 +2918,14 @@ impl KueueMcp {
                 &parts,
                 requested.as_deref(),
                 async {
-                    let c = self.served_caller(&parts, r.namespace.as_deref()).await?;
+                    let c = self
+                        .resolve(
+                            &parts,
+                            r.namespace.as_deref(),
+                            r.environment.as_deref(),
+                            Access::Write,
+                        )
+                        .await?;
                     self.set_active(&c, &r, true).await
                 }
                 .await,
@@ -2677,9 +2952,9 @@ impl KueueMcp {
         let requested = r.namespace.clone();
         reply(
             self.explain(&parts, requested.as_deref(), async {
-                let c = self.served_caller(&parts, r.namespace.as_deref()).await?;
+                let c = self.resolve(&parts, r.namespace.as_deref(), r.environment.as_deref(), Access::Write).await?;
                 self.owned_object(&c, r.kind, &r.name).await?;
-                self.dynamic(r.kind, c.namespace.as_str())
+                self.dynamic(&c, r.kind)
                     .delete(&r.name, &DeleteParams::background())
                     .await
                     .map_err(|source| KubeError::api("delete", format!("{} {}", r.kind.kind(), r.name), source))?;
@@ -2690,12 +2965,187 @@ impl KueueMcp {
             .await,
         )
     }
+
+    #[tool(
+        description = "Create an environment: a disposable vcluster with its own API server, CRDs and controllers, whose pods run on this cluster's nodes and are admitted through the named LocalQueue's ClusterQueue. Install a platform into it with environment_apply, then pass environment to the workload tools. environment_status says when it is ready.",
+        annotations(
+            title = "Create an environment",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn environment_create(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        Parameters(args): Parameters<EnvironmentCreateArgs>,
+    ) -> CallToolResult {
+        let requested = args.namespace.clone();
+        reply(
+            self.explain(&parts, requested.as_deref(), async {
+                let c = self.served_caller(&parts, args.namespace.as_deref()).await?;
+                let name = EnvironmentName::parse(&args.name)?;
+                let duration = environment::check_duration(
+                    args.duration_seconds.unwrap_or(environment::DEFAULT_SECONDS),
+                    environment::MAX_DURATION,
+                )?;
+                let lq = self.local_queue(&c, &args.queue).await?;
+                let l = &self.config.labels;
+                let labels = BTreeMap::from([
+                    (l.managed_by.clone(), l.manager.to_string()),
+                    (l.run_id.clone(), c.run_id.to_string()),
+                    (l.owner_kind.clone(), c.owner.as_str().to_string()),
+                    (l.launched_by.clone(), c.launched_by.as_str().to_string()),
+                ]);
+                let body = environment::manifest(name.as_str(), &lq.spec.cluster_queue, duration, labels);
+                let object: DynamicObject = serde_json::from_value(body).map_err(|source| KubeError::Decode {
+                    what: format!("{} {name}", environment::KIND),
+                    source,
+                })?;
+                let api = self.environments(c.namespace.as_str()).await?;
+                let pp = PostParams {
+                    dry_run: false,
+                    field_manager: Some(l.manager.to_string()),
+                };
+                let created = match api.create(&pp, &object).await {
+                    Ok(_) => true,
+                    Err(kube::Error::Api(e)) if e.code == 409 => {
+                        self.owned_environment(&c, name.as_str()).await?;
+                        false
+                    }
+                    Err(e) => return Err(api_rejection_kind(environment::KIND, e)),
+                };
+                tracing::info!(environment = %name, namespace = %c.namespace, run = %c.run_id, created, "environment created");
+                Ok(json!({"name": name.as_str(), "namespace": c.namespace.as_str(), "cluster_queue": lq.spec.cluster_queue, "duration_seconds": duration.as_secs(), "created": created}))
+            }
+            .await)
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "Where an environment is: the operator's conditions, its expiry, and ready once its guest answers and this cluster's Kueue will admit its pods.",
+        annotations(
+            title = "Environment status",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn environment_status(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        Parameters(args): Parameters<EnvironmentRef>,
+    ) -> CallToolResult {
+        let requested = args.namespace.clone();
+        reply(
+            self.explain(&parts, requested.as_deref(), async {
+                let c = self.served_caller(&parts, args.namespace.as_deref()).await?;
+                let obj = self.environment_object(&c, &args.name).await?;
+                let reported = environment::Reported::of(&obj);
+                let mut problems = Vec::new();
+                if let Some(reason) = reported.not_ready() {
+                    problems.push(reason);
+                } else if let Some(backing) = reported.backing_namespace.as_deref() {
+                    if !self.admits(backing).await? {
+                        problems.push(format!(
+                            "namespace {backing} has no LocalQueue {}, so this cluster's Kueue would not admit the environment's pods; the LLMWorkloadEnvironment operator's Kueue integration must be on",
+                            environment::OPERATOR_QUEUE
+                        ));
+                    } else if let Err(e) = environment::guest(&obj).await?.client.apiserver_version().await {
+                        problems.push(format!("the guest API did not answer: {e}"));
+                    }
+                }
+                let mut body = serde_json::to_value(&reported).map_err(|source| KubeError::Decode {
+                    what: format!("{} {}", environment::KIND, args.name),
+                    source,
+                })?;
+                body["ready"] = json!(problems.is_empty());
+                body["problems"] = json!(problems);
+                Ok(body)
+            }
+            .await)
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "Apply objects into an environment's guest with server-side apply, in order, stopping at the first refusal: CRDs, controllers, rendered charts, any kind. A namespaced object with no namespace goes to default. A kind whose CRD was just applied may need a moment before the guest serves it.",
+        annotations(
+            title = "Apply into an environment",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn environment_apply(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        Parameters(args): Parameters<EnvironmentApplyArgs>,
+    ) -> CallToolResult {
+        let requested = args.namespace.clone();
+        reply(
+            self.explain(
+                &parts,
+                requested.as_deref(),
+                async {
+                    environment::check_reserved(&args.objects)?;
+                    let c = self
+                        .served_caller(&parts, args.namespace.as_deref())
+                        .await?;
+                    let c = self.enter(c, &args.name, Access::Write).await?;
+                    let guest = c.guest.as_ref().ok_or(ToolError::NoEnvironments)?;
+                    let manager = self.config.labels.manager.as_str();
+                    let applied = environment::apply(&guest.client, manager, &args.objects).await?;
+                    Ok(json!({"applied": applied}))
+                }
+                .await,
+            )
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "Delete an environment this run created, with everything in its guest.",
+        annotations(
+            title = "Delete an environment",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn environment_delete(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        Parameters(args): Parameters<EnvironmentRef>,
+    ) -> CallToolResult {
+        let requested = args.namespace.clone();
+        reply(
+            self.explain(&parts, requested.as_deref(), async {
+                let c = self.served_caller(&parts, args.namespace.as_deref()).await?;
+                self.owned_environment(&c, &args.name).await?;
+                self.environments(c.namespace.as_str())
+                    .await?
+                    .delete(&args.name, &DeleteParams::background())
+                    .await
+                    .map_err(|source| KubeError::api("delete", format!("{} {}", environment::KIND, args.name), source))?;
+                tracing::info!(environment = %args.name, namespace = %c.namespace, "environment deleted");
+                Ok(json!({"name": args.name, "deleted": true}))
+            }
+            .await)
+            .await,
+        )
+    }
 }
 
 impl KueueMcp {
     async fn log_page(
         &self,
-        ns: &str,
+        api: &Api<Pod>,
         kind: WorkloadKind,
         pod: &Pod,
         mut lp: LogParams,
@@ -2704,7 +3154,6 @@ impl KueueMcp {
         let name = report::pod_name(pod);
         let failed = |source| KubeError::api("read logs of", name.to_string(), source);
         lp.limit_bytes = Some(req.limit_bytes);
-        let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
         let stream = api.log_stream(name, &lp).await.map_err(failed)?;
         let read = read_log_page(stream, req)
             .await
@@ -2937,7 +3386,8 @@ workload_status answers a summary by default with next_action, the pods with pro
 {results} \
 {lifetime} {control} \
 Manifests are allowlisted (profile {}): {}, and labels or annotations reserved for {} are refused. {storage} \
-Kueue chooses the node; pin hardware with a nodeSelector only when hardware_describe shows the flavor spans several GPU products.",
+Kueue chooses the node; pin hardware with a nodeSelector only when hardware_describe shows the flavor spans several GPU products. \
+To run against a platform this cluster does not run (its own CRDs and controllers, such as a given KServe release), environment_create makes a disposable vcluster whose pods queue here; wait for environment_status to answer ready, install the platform with environment_apply, pass environment to the workload tools, and environment_delete it when done.",
         names.join(", "),
         cfg.profile.name,
         refused.join(", "),
@@ -2990,6 +3440,7 @@ impl ServerHandler for KueueMcp {
         let (t, _) = self.task_object(&c, &request.task_id).await?;
         let r = WorkloadRef {
             namespace: t.namespace.clone(),
+            environment: None,
             kind: t.kind,
             name: t.name.clone(),
         };
@@ -3628,16 +4079,26 @@ mod tests {
             "workload_logs",
             "workload_results",
             "workload_plan",
+            "environment_status",
         ];
-        let destructive = ["workload_delete", "workload_stop", "workload_scale"];
+        let destructive = [
+            "workload_delete",
+            "workload_stop",
+            "workload_scale",
+            "environment_apply",
+            "environment_delete",
+        ];
         let idempotent = [
+            "environment_create",
+            "environment_apply",
+            "environment_delete",
             "workload_submit",
             "workload_stop",
             "workload_resume",
             "workload_delete",
         ];
         let tools = KueueMcp::tool_router().list_all();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 18);
         for tool in tools {
             let name = tool.name.as_ref();
             let a = tool
@@ -3848,6 +4309,7 @@ mod tests {
             kube_user: "alice".into(),
             pull_secrets: Vec::new(),
             served: crate::caller::Served::for_test(),
+            guest: None,
         };
         assert_eq!(
             list_selector(ListFilter::Mine, &l, &r1),
@@ -3889,6 +4351,7 @@ mod tests {
             kube_user: "alice".into(),
             pull_secrets: Vec::new(),
             served: crate::caller::Served::for_test(),
+            guest: None,
         };
         let with = |labels: Value| -> DynamicObject {
             serde_json::from_value(json!({"apiVersion": "batch/v1", "kind": "Job",

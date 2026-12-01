@@ -363,6 +363,7 @@ impl Client {
         name: &str,
         until: &str,
         namespace: Option<&str>,
+        environment: Option<&str>,
         timeout: Duration,
     ) -> Result<Value, Error> {
         let started = Instant::now();
@@ -376,8 +377,10 @@ impl Client {
                 "timeout_seconds".into(),
                 json!(left.as_secs().clamp(1, MAX_SERVER_WAIT_SECS)),
             );
-            if let Some(namespace) = namespace {
-                arguments.insert("namespace".into(), json!(namespace));
+            for (key, value) in [("namespace", namespace), ("environment", environment)] {
+                if let Some(value) = value {
+                    arguments.insert(key.into(), json!(value));
+                }
             }
             let report = self.call("workload_status", arguments).await?;
             let ended = report
