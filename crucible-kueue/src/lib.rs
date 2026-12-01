@@ -7,6 +7,7 @@ pub mod auth;
 pub mod caller;
 pub mod collector;
 pub mod config;
+pub mod environment;
 pub mod hardware;
 pub mod kinds;
 pub mod kueue;
