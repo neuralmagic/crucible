@@ -232,7 +232,10 @@ fn referenced(manifest: &Value) -> (Vec<String>, Vec<String>) {
                         |key: &str| child.get(key).and_then(Value::as_str).map(str::to_string);
                     match k.as_str() {
                         "secretKeyRef" | "secretRef" => secrets.extend(name("name")),
-                        "secret" => secrets.extend(name("secretName").or_else(|| name("name"))),
+                        "secret" => {
+                            secrets.extend(name("secretName"));
+                            secrets.extend(name("name"));
+                        }
                         "persistentVolumeClaim" => claims.extend(name("claimName")),
                         "uri" => claims.extend(
                             child
@@ -779,5 +782,54 @@ mod tests {
             ),
             Err(Refusal::ReviewError { .. })
         ));
+    }
+
+    #[test]
+    fn a_secret_object_naming_both_secret_name_and_name_checks_both() {
+        let checks = tool_checks_for(
+            &person(),
+            "workload_plan",
+            json!({
+                "namespace": "team-a",
+                "queue": "q",
+                "manifest": {
+                    "apiVersion": "batch/v1",
+                    "kind": "Job",
+                    "metadata": {"name": "j"},
+                    "spec": {
+                        "template": {
+                            "spec": {
+                                "volumes": [{
+                                    "name": "v",
+                                    "projected": {
+                                        "sources": [{
+                                            "secret": {
+                                                "secretName": "allowed-secret",
+                                                "name": "target-secret"
+                                            }
+                                        }]
+                                    }
+                                }],
+                                "containers": [{"name": "c", "image": "img"}]
+                            }
+                        }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let shown = shown(checks);
+        assert!(
+            shown
+                .iter()
+                .any(|s| s == "secret-get /secrets/ get ns=team-a name=allowed-secret"),
+            "{shown:?}"
+        );
+        assert!(
+            shown
+                .iter()
+                .any(|s| s == "secret-get /secrets/ get ns=team-a name=target-secret"),
+            "{shown:?}"
+        );
     }
 }

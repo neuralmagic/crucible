@@ -177,7 +177,7 @@ pub enum ManifestError {
     )]
     NoCollector,
     #[error(
-        "{api_version}/{kind} is not submittable; allowed: batch/v1 Job, ray.io/v1 RayJob, leaderworkerset.x-k8s.io/v1 LeaderWorkerSet, apps/v1 Deployment, apps/v1 StatefulSet, jobset.x-k8s.io/v1alpha2 JobSet, kubeflow.org/v1 PyTorchJob"
+        "{api_version}/{kind} is not submittable; allowed: batch/v1 Job, ray.io/v1 RayJob, leaderworkerset.x-k8s.io/v1 LeaderWorkerSet, apps/v1 Deployment, apps/v1 StatefulSet, jobset.x-k8s.io/v1alpha2 JobSet, kubeflow.org/v1 PyTorchJob, serving.kserve.io/v1alpha2 LLMInferenceService"
     )]
     Kind { api_version: String, kind: String },
     #[error("metadata.name is required and must be a DNS-1123 label, got {0:?}")]
@@ -413,6 +413,12 @@ pub fn total_requests(sets: &[PodSet]) -> BTreeMap<String, ParsedQuantity> {
 /// Bounds a batch workload's lifetime where its manifest does not: an active deadline, and a TTL
 /// after it finishes. A RayJob honors a TTL only when it shuts its cluster down after the job, and
 /// KubeRay refuses one otherwise, so it gets the TTL only then.
+fn insert_default_i64(map: &mut Map<String, Value>, key: &str, value: i64) {
+    if matches!(map.get(key), None | Some(Value::Null)) {
+        map.insert(key.to_string(), Value::from(value));
+    }
+}
+
 fn default_lifetimes(
     spec: &mut Map<String, Value>,
     kind: WorkloadKind,
@@ -421,8 +427,7 @@ fn default_lifetimes(
     match kind {
         WorkloadKind::JobSet => {
             if let Some(ttl) = lifetimes.ttl_seconds_after_finished {
-                spec.entry("ttlSecondsAfterFinished")
-                    .or_insert_with(|| Value::from(ttl));
+                insert_default_i64(spec, "ttlSecondsAfterFinished", ttl);
             }
             if let (Some(deadline), Some(Value::Array(jobs))) = (
                 lifetimes.active_deadline_seconds,
@@ -433,9 +438,7 @@ fn default_lifetimes(
                         .pointer_mut("/template/spec")
                         .and_then(Value::as_object_mut)
                     {
-                        job_spec
-                            .entry("activeDeadlineSeconds")
-                            .or_insert_with(|| Value::from(deadline));
+                        insert_default_i64(job_spec, "activeDeadlineSeconds", deadline);
                     }
                 }
             }
@@ -451,7 +454,7 @@ fn default_lifetimes(
                 ),
             ] {
                 if let Some(v) = value {
-                    run.entry(key).or_insert_with(|| Value::from(v));
+                    insert_default_i64(run, key, v);
                 }
             }
             return Ok(());
@@ -459,14 +462,12 @@ fn default_lifetimes(
         _ => {}
     }
     if let Some(deadline) = lifetimes.active_deadline_seconds {
-        spec.entry("activeDeadlineSeconds")
-            .or_insert_with(|| Value::from(deadline));
+        insert_default_i64(spec, "activeDeadlineSeconds", deadline);
     }
     let ttl_applies = kind == WorkloadKind::Job
         || spec.get("shutdownAfterJobFinishes") == Some(&Value::Bool(true));
     if let (true, Some(ttl)) = (ttl_applies, lifetimes.ttl_seconds_after_finished) {
-        spec.entry("ttlSecondsAfterFinished")
-            .or_insert_with(|| Value::from(ttl));
+        insert_default_i64(spec, "ttlSecondsAfterFinished", ttl);
     }
     Ok(())
 }
@@ -592,7 +593,11 @@ pub fn normalize(
             })?;
         let meta_path = slot.meta_path();
         let tmeta = match slot.meta {
-            Some(key) => object_entry(template, key, &meta_path)?,
+            Some(key) => {
+                let m = object_entry(template, key, &meta_path)?;
+                only_fields(m, &["labels", "annotations"], &meta_path)?;
+                m
+            }
             None => &mut *template,
         };
         check_reserved(tmeta, &meta_path, pod_labels, cfg)?;
@@ -1305,34 +1310,58 @@ fn check_object_fields(
             Ok(())
         }
         WorkloadKind::RayJob => check_rayjob(spec),
-        WorkloadKind::JobSet => check_jobset(spec),
+        WorkloadKind::JobSet => check_jobset(spec, cfg),
         WorkloadKind::PyTorchJob => check_pytorchjob(spec),
         WorkloadKind::LLMInferenceService => {
             if let Some(meta) = top.get("metadata") {
                 check_controller_keys(object_at(meta, "/metadata")?, "/metadata")?;
             }
-            check_llm_service(spec)
+            check_llm_service(spec, cfg)
         }
     }
 }
 
 /// Only the decode and prefill pod templates are the caller's: the router is the cluster's preset,
 /// and the model comes from a source whose access is checked.
-fn check_llm_service(spec: &Map<String, Value>) -> Result<(), ManifestError> {
+fn check_llm_service(spec: &Map<String, Value>, cfg: &Config) -> Result<(), ManifestError> {
     only_fields(spec, LLMISVC_SPEC, "/spec")?;
     check_controller_keys(spec, "/spec")?;
     if let Some(model) = spec.get("model") {
         let model = object_at(model, "/spec/model")?;
         only_fields(model, &["uri", "name"], "/spec/model")?;
-        if let Some(uri) = model.get("uri")
-            && !uri
-                .as_str()
-                .is_some_and(|u| LLMISVC_MODEL_SCHEMES.iter().any(|s| u.starts_with(s)))
+        if let Some(uri) = model.get("uri") {
+            let allow_pvc = cfg
+                .profile
+                .lists
+                .volume_sources
+                .contains("persistentVolumeClaim");
+            let u = uri.as_str().unwrap_or_default();
+            if u.starts_with("pvc://") {
+                if !allow_pvc {
+                    return Err(forbidden(
+                        "/spec/model/uri".into(),
+                        "pvc:// model sources under this profile",
+                    ));
+                }
+            } else if !LLMISVC_MODEL_SCHEMES.iter().any(|s| u.starts_with(s)) {
+                return Err(forbidden(
+                    "/spec/model/uri".into(),
+                    "a model source other than hf:// or pvc://",
+                ));
+            }
+        }
+    }
+    if let Some(si) = spec.get("storageInitializer") {
+        let si_path = "/spec/storageInitializer";
+        let si = object_at(si, si_path)?;
+        only_fields(si, &["enabled"], si_path)?;
+        if let Some(enabled) = si.get("enabled")
+            && !enabled.is_boolean()
         {
-            return Err(forbidden(
-                "/spec/model/uri".into(),
-                "a model source other than hf:// or pvc://",
-            ));
+            return Err(ManifestError::Shape {
+                path: format!("{si_path}/enabled"),
+                expected: "a boolean",
+            });
         }
     }
     for (path, value) in [
@@ -1392,7 +1421,7 @@ fn check_controller_keys(meta: &Map<String, Value>, path: &str) -> Result<(), Ma
     Ok(())
 }
 
-fn check_jobset(spec: &Map<String, Value>) -> Result<(), ManifestError> {
+fn check_jobset(spec: &Map<String, Value>, cfg: &Config) -> Result<(), ManifestError> {
     only_fields(spec, JOBSET_SPEC, "/spec")?;
     let Some(jobs) = spec.get("replicatedJobs") else {
         return Ok(());
@@ -1405,6 +1434,12 @@ fn check_jobset(spec: &Map<String, Value>) -> Result<(), ManifestError> {
             let t_path = format!("{path}/template");
             let template = object_at(template, &t_path)?;
             only_fields(template, &["metadata", "spec"], &t_path)?;
+            if let Some(meta) = template.get("metadata") {
+                let m_path = format!("{t_path}/metadata");
+                let meta = object_at(meta, &m_path)?;
+                only_fields(meta, &["labels", "annotations"], &m_path)?;
+                check_reserved(meta, &m_path, &[], cfg)?;
+            }
             if let Some(job_spec) = template.get("spec") {
                 let s_path = format!("{t_path}/spec");
                 only_fields(object_at(job_spec, &s_path)?, JOB_SPEC, &s_path)?;
@@ -1494,12 +1529,10 @@ fn check_claim_template(t: &Value, path: &str, cfg: &Config) -> Result<(), Manif
     let t = object_at(t, path)?;
     only_fields(t, PVC_TEMPLATE, path)?;
     if let Some(meta) = t.get("metadata") {
-        check_reserved(
-            object_at(meta, &format!("{path}/metadata"))?,
-            &format!("{path}/metadata"),
-            &[],
-            cfg,
-        )?;
+        let m_path = format!("{path}/metadata");
+        let meta = object_at(meta, &m_path)?;
+        only_fields(meta, &["name", "labels", "annotations"], &m_path)?;
+        check_reserved(meta, &m_path, &[], cfg)?;
     }
     let Some(spec) = t.get("spec") else {
         return Ok(());
@@ -1616,19 +1649,29 @@ fn check_pod_spec(
 fn check_volume(vol: &Value, path: &str, cfg: &Config) -> Result<(), ManifestError> {
     let lists = &cfg.profile.lists;
     let vol = object_at(vol, path)?;
-    let source = vol.keys().find(|k| k.as_str() != "name");
-    match source {
-        Some(k) if lists.volume_sources.contains(k) => {}
-        Some(k) => {
+    let mut source_count = 0usize;
+    for k in vol.keys().filter(|k| k.as_str() != "name") {
+        if !lists.volume_sources.contains(k) {
             return Err(forbidden(format!("{path}/{k}"), "this volume type"));
         }
-        None => return Ok(()),
+        source_count += 1;
     }
-    if vol.len() > 2 {
+    if source_count == 0 {
+        return Ok(());
+    }
+    if source_count > 1 {
         return Err(ManifestError::Shape {
             path: path.to_string(),
             expected: "a name and exactly one volume source",
         });
+    }
+    if let Some(secret) = vol.get("secret") {
+        let s_path = format!("{path}/secret");
+        only_fields(
+            object_at(secret, &s_path)?,
+            &["secretName", "items", "defaultMode", "optional"],
+            &s_path,
+        )?;
     }
     if let Some(ephemeral) = vol.get("ephemeral") {
         let e_path = format!("{path}/ephemeral");
@@ -1646,11 +1689,17 @@ fn check_volume(vol: &Value, path: &str, cfg: &Config) -> Result<(), ManifestErr
                 .iter()
                 .enumerate()
             {
-                only_fields(
-                    object_at(src, &format!("{p_path}/sources/{i}"))?,
-                    &lists.projected_sources,
-                    &format!("{p_path}/sources/{i}"),
-                )?;
+                let s_path = format!("{p_path}/sources/{i}");
+                let src = object_at(src, &s_path)?;
+                only_fields(src, &lists.projected_sources, &s_path)?;
+                if let Some(secret) = src.get("secret") {
+                    let sec_path = format!("{s_path}/secret");
+                    only_fields(
+                        object_at(secret, &sec_path)?,
+                        &["name", "items", "optional"],
+                        &sec_path,
+                    )?;
+                }
             }
         }
     }
@@ -1771,6 +1820,21 @@ fn check_security_context(
     if sc.get("runAsUser").and_then(Value::as_i64) == Some(0) {
         return Err(forbidden(field("runAsUser"), "running as root"));
     }
+    for key in ["runAsGroup", "fsGroup"] {
+        if sc.get(key).and_then(Value::as_i64) == Some(0) {
+            return Err(forbidden(field(key), "running as root group"));
+        }
+    }
+    if sc
+        .get("supplementalGroups")
+        .and_then(Value::as_array)
+        .is_some_and(|groups| groups.iter().any(|g| g.as_i64() == Some(0)))
+    {
+        return Err(forbidden(
+            field("supplementalGroups"),
+            "running as root group",
+        ));
+    }
     if let Some(mount) = sc.get("procMount").and_then(Value::as_str)
         && mount != "Default"
     {
@@ -1868,6 +1932,12 @@ fn container_requests(
                     path: format!("{path}/resources/{source}/{k}"),
                     value: text.clone(),
                 })?;
+            if q < crate::quantity::zero() {
+                return Err(ManifestError::Quantity {
+                    path: format!("{path}/resources/{source}/{k}"),
+                    value: text,
+                });
+            }
             out.insert(k.clone(), q);
         }
     }
@@ -3633,5 +3703,148 @@ mod tests {
         let mut m = statefulset();
         m["spec"]["selector"]["matchFields"] = json!([]);
         refused_with(m, "matchFields");
+    }
+
+    #[test]
+    fn projected_secret_rejects_unknown_secret_name_field() {
+        let cfg = Config {
+            profile: crate::profile::Profile::tenant(),
+            ..Default::default()
+        };
+        let mut m = job();
+        m["spec"]["template"]["spec"]["volumes"] = json!([{
+            "name": "v",
+            "projected": {
+                "sources": [{
+                    "secret": {
+                        "secretName": "allowed",
+                        "name": "target"
+                    }
+                }]
+            }
+        }]);
+        let err = normalize(m, &caller(), &queue(), &cfg).unwrap_err();
+        assert!(err.to_string().contains("secretName"), "{err}");
+    }
+
+    #[test]
+    fn volume_without_name_rejects_multiple_or_disallowed_sources() {
+        let mut m = job();
+        m["spec"]["template"]["spec"]["volumes"] = json!([{
+            "emptyDir": {},
+            "hostPath": {"path": "/"}
+        }]);
+        let err = normalize(m, &caller(), &queue(), &Config::default()).unwrap_err();
+        assert!(err.to_string().contains("hostPath"), "{err}");
+    }
+
+    #[test]
+    fn llm_inference_service_restricts_storage_initializer_and_strict_pvc_uri() {
+        let base = || {
+            json!({
+                "apiVersion": "serving.kserve.io/v1alpha2",
+                "kind": "LLMInferenceService",
+                "metadata": {"name": "llm"},
+                "spec": {
+                    "model": {"uri": "hf://org/model"},
+                    "template": {"containers": [{"name": "main", "image": "vllm:latest"}]}
+                }
+            })
+        };
+        let mut ok_si = base();
+        ok_si["spec"]["storageInitializer"] = json!({"enabled": false});
+        normalize(ok_si, &caller(), &queue(), &Config::default()).unwrap();
+
+        let mut bad_si = base();
+        bad_si["spec"]["storageInitializer"] = json!({"image": "attacker/init:latest"});
+        refused_with(bad_si, "storageInitializer");
+
+        let mut pvc_uri = base();
+        pvc_uri["spec"]["model"]["uri"] = json!("pvc://other-claim/model");
+        refused_with(pvc_uri.clone(), "pvc://");
+
+        let tenant_cfg = Config {
+            profile: crate::profile::Profile::tenant(),
+            ..Default::default()
+        };
+        normalize(pvc_uri, &caller(), &queue(), &tenant_cfg).unwrap();
+    }
+
+    #[test]
+    fn jobset_replicated_job_template_metadata_blocks_reserved_labels_and_finalizers() {
+        let mut m = json!({
+            "apiVersion": "jobset.x-k8s.io/v1alpha2",
+            "kind": "JobSet",
+            "metadata": {"name": "train"},
+            "spec": {
+                "replicatedJobs": [{
+                    "name": "w",
+                    "template": {
+                        "metadata": {"labels": {"crucible.dev/run-id": "victim"}},
+                        "spec": {"template": {"spec": {"containers": [{"name": "c", "image": "i"}]}}}
+                    }
+                }]
+            }
+        });
+        refused_with(m.clone(), "crucible.dev/run-id");
+        m["spec"]["replicatedJobs"][0]["template"]["metadata"] =
+            json!({"finalizers": ["example.com/hold"]});
+        refused_with(m, "finalizers");
+    }
+
+    #[test]
+    fn pod_and_pvc_templates_reject_finalizers_and_owner_references() {
+        let mut m = job();
+        m["spec"]["template"]["metadata"] = json!({"finalizers": ["example.com/hold"]});
+        refused_with(m, "finalizers");
+
+        let mut s = statefulset();
+        s["spec"]["volumeClaimTemplates"] = json!([{
+            "metadata": {"name": "data", "finalizers": ["example.com/hold"]},
+            "spec": {"accessModes": ["ReadWriteOnce"]}
+        }]);
+        refused_with(s, "finalizers");
+    }
+
+    #[test]
+    fn explicit_null_lifetimes_still_receive_defaults() {
+        let mut m = job();
+        m["spec"]["activeDeadlineSeconds"] = Value::Null;
+        m["spec"]["ttlSecondsAfterFinished"] = Value::Null;
+        let cfg = Config::default();
+        let n = normalize(m, &caller(), &queue(), &cfg).unwrap();
+        assert_eq!(
+            n.object
+                .pointer("/spec/activeDeadlineSeconds")
+                .and_then(Value::as_i64),
+            cfg.lifetimes.active_deadline_seconds
+        );
+        assert_eq!(
+            n.object
+                .pointer("/spec/ttlSecondsAfterFinished")
+                .and_then(Value::as_i64),
+            cfg.lifetimes.ttl_seconds_after_finished
+        );
+    }
+
+    #[test]
+    fn negative_quantities_and_root_gids_are_refused() {
+        let mut neg = job();
+        neg["spec"]["template"]["spec"]["containers"][0]["resources"] =
+            json!({"requests": {"nvidia.com/gpu": "-1"}});
+        assert!(matches!(
+            normalize(neg, &caller(), &queue(), &Config::default()),
+            Err(ManifestError::Quantity { .. })
+        ));
+
+        for (field, val) in [
+            ("runAsGroup", json!(0)),
+            ("fsGroup", json!(0)),
+            ("supplementalGroups", json!([1000, 0])),
+        ] {
+            let mut m = job();
+            m["spec"]["template"]["spec"]["securityContext"] = json!({ field: val });
+            refused_with(m, field);
+        }
     }
 }

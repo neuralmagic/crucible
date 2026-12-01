@@ -526,23 +526,23 @@ fn caller_cluster_role(cfg: &KueueCfg) -> rbac::ClusterRole {
         rule(&[KUEUE_GROUP], &["localqueues"], &["get", "list", "use"]),
         rule(&[KUEUE_GROUP], &["workloads"], &["get", "list", "patch"]),
         rule(&[""], &["pods", "pods/log", "events"], &["get", "list"]),
-        rule(&[""], &["persistentvolumeclaims"], &["get"]),
         rule(&[""], &["services"], &["create"]),
     ];
+    if cfg.allowlist_profile == crate::deploy::profile::KueueAllowlist::Tenant {
+        rules.push(rule(&[""], &["persistentvolumeclaims"], &["get"]));
+    }
     for kind in SERVED_KINDS {
         let plural = kind.1;
         rules.push(rule(&[kind.0], &[plural], CALLER_KIND_VERBS));
         rules.push(rule(&[kind.0], &[&format!("{plural}/scale")], &["update"]));
     }
-    let mut readable: Vec<String> = cfg
-        .pull_secrets
-        .iter()
-        .map(|entry| entry.split('=').next().unwrap_or_default().to_string())
-        .filter(|name| !name.is_empty())
-        .collect();
-    if cfg.allowlist_profile == crate::deploy::profile::KueueAllowlist::Tenant {
-        readable.extend(cfg.secrets.iter().map(|name| name.to_string()));
-    }
+    let mut readable: Vec<String> =
+        if cfg.allowlist_profile == crate::deploy::profile::KueueAllowlist::Tenant {
+            cfg.secrets.iter().map(ToString::to_string).collect()
+        } else {
+            Vec::new()
+        };
+    readable.sort();
     readable.dedup();
     if !readable.is_empty() {
         rules.push(rbac::PolicyRule {
@@ -1083,7 +1083,7 @@ mod tests {
             "pull_secrets = [\"quay-pull\"]\nsecrets = [\"hf-token\"]",
         ));
         assert!(!args(&strict).iter().any(|a| a == "--allowlist-profile"));
-        assert_eq!(secrets(&strict), Some(serde_json::json!(["quay-pull"])));
+        assert_eq!(secrets(&strict), None);
 
         let tenant = docs(&with(
             "allowlist_profile = \"tenant\"\npull_secrets = [\"quay-pull\"]\nsecrets = [\"hf-token\"]",
@@ -1095,10 +1095,7 @@ mod tests {
                 .any(|w| w == ["--allowlist-profile", "tenant"]),
             "{flags:?}"
         );
-        assert_eq!(
-            secrets(&tenant),
-            Some(serde_json::json!(["quay-pull", "hf-token"]))
-        );
+        assert_eq!(secrets(&tenant), Some(serde_json::json!(["hf-token"])));
 
         let none = docs(&with("allowlist_profile = \"tenant\""));
         assert_eq!(secrets(&none), None, "tenant alone reads no Secret");
@@ -1120,13 +1117,16 @@ mod tests {
         let role = find(&rendered, "ClusterRole", "crucible-kueue-caller");
         let rules = role["rules"].as_array().unwrap();
         assert!(
-            rules.contains(&serde_json::json!({
-                "apiGroups": [""],
-                "resources": ["secrets"],
-                "verbs": ["get"],
-                "resourceNames": ["quay-pull"],
-            })),
-            "{rules:?}"
+            !rules
+                .iter()
+                .any(|r| r["resources"] == serde_json::json!(["secrets"])),
+            "pull secrets are not data-plane readable: {rules:?}"
+        );
+        assert!(
+            !rules
+                .iter()
+                .any(|r| r["resources"] == serde_json::json!(["persistentvolumeclaims"])),
+            "strict profile grants no PVC reads: {rules:?}"
         );
         let binding = find(&rendered, "RoleBinding", "crucible-kueue-runs");
         assert_eq!(binding["metadata"]["namespace"], "crucible-kueue-e2e");
@@ -1327,7 +1327,7 @@ mod tests {
         use crucible_mcp_auth::principal::{Callers, Principal};
         let shared = PROFILE.replace(
             "[kueue]",
-            "[kueue]\nshared_namespaces = [\"crucible-kueue-e2e\"]\npull_secrets = [\"quay-pull\"]",
+            "[kueue]\nallowlist_profile = \"tenant\"\nshared_namespaces = [\"crucible-kueue-e2e\"]\npull_secrets = [\"quay-pull\"]\nsecrets = [\"hf-token\"]",
         );
         let rendered = docs(&shared);
         let role = find(&rendered, "ClusterRole", "crucible-kueue-caller");
@@ -1420,7 +1420,7 @@ mod tests {
                     "queue": "crucible-e2e",
                     "manifest": {"kind": kind, "spec": {"template": {"spec": {
                         "volumes": [
-                            {"name": "a", "secret": {"secretName": "quay-pull"}},
+                            {"name": "a", "secret": {"secretName": "hf-token"}},
                             {"name": "b", "persistentVolumeClaim": {"claimName": "data"}}
                         ]
                     }}}}
