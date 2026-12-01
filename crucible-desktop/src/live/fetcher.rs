@@ -64,6 +64,8 @@ pub(in crate::live) struct Fetcher {
     run_launches: HashMap<String, String>,
     callers: HashMap<String, crux::dto::CalledBy>,
     pub(in crate::live) node_ask: Option<calls::NodeAsk>,
+    /// The playbook whose every launch the list holds, past the controller's cap on it.
+    pub(in crate::live) history: Option<String>,
     node_logs: HashMap<calls::NodeAsk, (Result<String, String>, bool)>,
     parents: HashMap<String, Option<calls::Parent>>,
 }
@@ -299,6 +301,7 @@ impl Fetcher {
             run_launches: HashMap::new(),
             callers: HashMap::new(),
             node_ask: None,
+            history: None,
             node_logs: HashMap::new(),
             parents: HashMap::new(),
         }
@@ -503,11 +506,20 @@ impl Fetcher {
         let (endpoint, identity) = self.identity.clone().unwrap_or_default();
 
         let connection = self.connection().await?;
-        let launches: Vec<crux::dto::PlaybookRun> = reaching(
+        let mut launches: Vec<crux::dto::PlaybookRun> = reaching(
             "the launch list",
             connection.client.playbook_runs(None, None),
         )
         .await?;
+        if let Some(playbook) = self.history.as_deref() {
+            let older: Vec<crux::dto::PlaybookRun> = reaching(
+                "the playbook's launches",
+                connection.client.playbook_runs(None, Some(playbook)),
+            )
+            .await?;
+            let listed: HashSet<String> = launches.iter().map(|l| l.key.clone()).collect();
+            launches.extend(older.into_iter().filter(|l| !listed.contains(&l.key)));
+        }
         let zone = TimeZone::system();
         let mut launches: Vec<LivePlaybook> = launches
             .into_iter()

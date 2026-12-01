@@ -631,6 +631,55 @@ mod tests {
         });
     }
 
+    #[test]
+    fn the_selected_playbook_lists_launches_older_than_the_newest_ones_listed() {
+        let (url, _) =
+            crate::testserver::serve(move |request| match request.split_whitespace().nth(1) {
+                Some("/api/whoami") => r#"{"user":"wren","role":"operator"}"#.into(),
+                Some("/api/playbook-runs") => serde_json::json!([
+                    {"key": "playbook:busy:9", "playbook": "busy", "status": "done",
+                     "created_at": "2026-11-30T10:00:00Z"},
+                    {"key": "playbook:backport:3", "playbook": "backport", "status": "running",
+                     "created_at": "2026-11-30T09:00:00Z"},
+                ])
+                .to_string(),
+                Some("/api/playbook-runs?playbook=backport") => serde_json::json!([
+                    {"key": "playbook:backport:3", "playbook": "backport", "status": "running",
+                     "created_at": "2026-11-30T09:00:00Z"},
+                    {"key": "playbook:backport:1", "playbook": "backport", "status": "done",
+                     "created_at": "2026-11-17T09:00:00Z"},
+                ])
+                .to_string(),
+                _ => "[]".into(),
+            });
+        let keys = tempfile::tempdir().unwrap();
+        let net = crate::net::Net::uncached_for_tests();
+        let (wake, _rx) = mpsc::unbounded_channel();
+        let mut fetcher = Fetcher::new(
+            net.connector(crate::testserver::target("t", &url, keys.path())),
+            wake,
+        );
+        let keys_of = |fetcher: &Fetcher, playbook: &str| -> Vec<String> {
+            fetcher
+                .view
+                .launches_of(playbook)
+                .map(|launch| launch.key.clone())
+                .collect()
+        };
+        net.handle().unwrap().block_on(async {
+            fetcher.refresh_list().await.unwrap();
+            assert_eq!(keys_of(&fetcher, "backport"), ["playbook:backport:3"]);
+
+            fetcher.history = Some("backport".into());
+            fetcher.refresh_list().await.unwrap();
+            assert_eq!(
+                keys_of(&fetcher, "backport"),
+                ["playbook:backport:3", "playbook:backport:1"]
+            );
+            assert_eq!(keys_of(&fetcher, "busy"), ["playbook:busy:9"]);
+        });
+    }
+
     fn launch(status: &str) -> LivePlaybook {
         LivePlaybook {
             id: "demo".into(),

@@ -103,6 +103,11 @@ impl App {
             self.remote.live_client.select(key.as_deref());
             self.remote.live_sent = key;
         }
+        let playbook = self.selected_playbook().map(ToString::to_string);
+        if playbook != self.remote.history_sent {
+            self.remote.live_client.history(playbook.as_deref());
+            self.remote.history_sent = playbook;
+        }
         let base = self
             .workspace()
             .showing(PaneKind::Compare)

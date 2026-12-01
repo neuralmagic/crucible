@@ -23,6 +23,8 @@ pub struct Remote {
     /// The launch key the live worker was last told to read.
     pub live_sent: Option<String>,
     pub focus_sent: Option<bool>,
+    /// The playbook whose every launch the worker was last told to list.
+    pub history_sent: Option<String>,
     /// The launch the Compare pane reads against, as last asked of the worker.
     pub compare_sent: Option<String>,
     pub node_sent: Option<crate::live::calls::NodeAsk>,
@@ -119,6 +121,7 @@ impl Remote {
             live: Arc::default(),
             live_detail: None,
             live_sent: None,
+            history_sent: None,
             focus_sent: None,
             compare_sent: None,
             node_sent: None,
