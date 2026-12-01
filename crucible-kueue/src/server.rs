@@ -1162,7 +1162,24 @@ impl KueueMcp {
             loop {
                 match copies.create(&pp, &secret).await {
                     Ok(_) => break,
-                    Err(kube::Error::Api(e)) if e.code == 409 && !fresh => break,
+                    Err(kube::Error::Api(e)) if e.code == 409 && !fresh => {
+                        let existing = copies.get(&copy.name).await.map_err(|source| {
+                            KubeError::api("get", format!("Secret {}", copy.name), source)
+                        })?;
+                        let owned = existing
+                            .metadata
+                            .owner_references
+                            .iter()
+                            .flatten()
+                            .any(|r| owner_uid == Some(r.uid.as_str()));
+                        if !owned {
+                            return Err(ToolError::PullSecretTaken {
+                                kind: n.kind.kind(),
+                                name: copy.name.clone(),
+                            });
+                        }
+                        break;
+                    }
                     Err(kube::Error::Api(e)) if e.code == 409 => {
                         if waited >= STALE_PULL_SECRET_WAIT {
                             return Err(ToolError::PullSecretTaken {
@@ -2108,7 +2125,7 @@ impl KueueMcp {
                         self.copy_pull_secrets(&c, &n, &pull_sources, None, false).await?;
                         ("accepted", self.expose(&c, &n, None, true).await?)
                     }
-                    Err(ToolError::Rejected { .. })
+                    Err(ToolError::Rejected { code: 409, .. })
                         if self.get_object(&c, n.kind, &n.name).await.is_ok() =>
                     {
                         let existing = self.owned_object(&c, n.kind, &n.name).await?;
@@ -2203,11 +2220,42 @@ impl KueueMcp {
                     Ok(obj) => {
                         tracing::info!(kind = n.kind.kind(), name = %n.name, namespace = %c.namespace, run = %c.run_id, "workload submitted");
                         let task = n.kind.is_batch().then(|| new_task(&c.namespace, n.kind, &n.name, &obj));
-                        self.copy_pull_secrets(&c, &n, &pull_sources, Some(&obj), true).await?;
-                        let service = self.expose(&c, &n, Some(&obj), false).await?;
+                        let setup = async {
+                            self.copy_pull_secrets(&c, &n, &pull_sources, Some(&obj), true).await?;
+                            self.expose(&c, &n, Some(&obj), false).await
+                        }
+                        .await;
+                        let service = match setup {
+                            Ok(service) => service,
+                            Err(err) => {
+                                let dp = DeleteParams {
+                                    preconditions: obj.metadata.uid.clone().map(|uid| {
+                                        kube::api::Preconditions {
+                                            uid: Some(uid),
+                                            resource_version: None,
+                                        }
+                                    }),
+                                    ..DeleteParams::background()
+                                };
+                                if let Err(rollback_err) = self
+                                    .dynamic(n.kind, c.namespace.as_str())
+                                    .delete(&n.name, &dp)
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        kind = n.kind.kind(),
+                                        name = %n.name,
+                                        namespace = %c.namespace,
+                                        error = %rollback_err,
+                                        "failed to roll back workload after setup failure"
+                                    );
+                                }
+                                return Err(err);
+                            }
+                        };
                         Ok((json!({"kind": n.kind, "name": n.name, "uid": obj.metadata.uid, "task_id": task.as_ref().map(|t| t.task_id.clone()), "finished_retention_seconds": n.retention_seconds(), "service": service, "submitted": true}), task))
                     }
-                    Err(ToolError::Rejected { .. }) if self.get_object(&c, n.kind, &n.name).await.is_ok() => {
+                    Err(ToolError::Rejected { code: 409, .. }) if self.get_object(&c, n.kind, &n.name).await.is_ok() => {
                         let existing = self.owned_object(&c, n.kind, &n.name).await?;
                         let hash = existing
                             .metadata
@@ -2678,9 +2726,16 @@ impl KueueMcp {
         reply(
             self.explain(&parts, requested.as_deref(), async {
                 let c = self.served_caller(&parts, r.namespace.as_deref()).await?;
-                self.owned_object(&c, r.kind, &r.name).await?;
+                let obj = self.owned_object(&c, r.kind, &r.name).await?;
+                let dp = DeleteParams {
+                    preconditions: obj.metadata.uid.clone().map(|uid| kube::api::Preconditions {
+                        uid: Some(uid),
+                        resource_version: None,
+                    }),
+                    ..DeleteParams::background()
+                };
                 self.dynamic(r.kind, c.namespace.as_str())
-                    .delete(&r.name, &DeleteParams::background())
+                    .delete(&r.name, &dp)
                     .await
                     .map_err(|source| KubeError::api("delete", format!("{} {}", r.kind.kind(), r.name), source))?;
                 tracing::info!(kind = r.kind.kind(), name = %r.name, namespace = %c.namespace, "workload deleted");
