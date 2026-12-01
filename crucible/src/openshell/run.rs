@@ -955,8 +955,13 @@ async fn try_turn(
             let interactive_argv = backend
                 .sandbox_interactive_argv(&turn.agent, mcp_seeded, &active_session)
                 .context("building interactive sandbox harness argv")?;
+            let workdir = crate::agent::harness::SandboxLayout::workdir(&basename);
             let remote_script = crate::openshell::interactive::render_remote_script(
-                &basename,
+                crate::openshell::interactive::RemoteScriptPaths {
+                    workdir: &workdir,
+                    env_script: crate::agent::harness::SandboxLayout::ENV_SCRIPT,
+                    prompt: crate::agent::harness::SandboxLayout::PROMPT,
+                },
                 &interactive.task_name,
                 &name,
                 harness.as_str(),

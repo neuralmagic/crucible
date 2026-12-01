@@ -92,8 +92,7 @@ pub fn ensure_running(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawning the provisioning broker (`{}`)", cfg.bin))?;
-    let _stderr =
-        crate::control::mcp::StderrTail::follow(child.stderr.take(), cfg.log, std::io::stderr());
+    forward_stderr(child.stderr.take(), cfg.log);
 
     let deadline = Instant::now() + BOOT_TIMEOUT;
     while Instant::now() < deadline {
@@ -108,6 +107,22 @@ pub fn ensure_running(
         seconds: BOOT_TIMEOUT.as_secs(),
     }
     .into())
+}
+
+fn forward_stderr(stderr: Option<std::process::ChildStderr>, log: crate::manifest::McpLog) {
+    let Some(stderr) = stderr else { return };
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Write};
+        let mut reader = BufReader::new(stderr);
+        let mut out = std::io::stderr();
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            if log.passes(&String::from_utf8_lossy(&line)) {
+                let _ = out.write_all(&line);
+            }
+            line.clear();
+        }
+    });
 }
 
 /// A fresh random bearer token: 24 bytes of OS entropy, hex-encoded. Read from `/dev/urandom`

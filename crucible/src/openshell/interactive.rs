@@ -4,7 +4,6 @@
 //! sandbox over `openshell sandbox ssh-config` + `ssh -t`. The sandbox's egress policy, providers,
 //! workspace transfer, and teardown remain owned by [`crate::openshell::run`].
 
-use crate::agent::harness::SandboxLayout;
 use crate::agent::sandbox_env::sh_quote;
 use anyhow::{Context, Result};
 use std::future::Future;
@@ -807,15 +806,21 @@ pub(crate) fn osc7501(
     format!("\x1b]7501;{params}\x1b\\")
 }
 
+pub(crate) struct RemoteScriptPaths<'a> {
+    pub workdir: &'a str,
+    pub env_script: &'a str,
+    pub prompt: &'a str,
+}
+
 pub(crate) fn render_remote_script(
-    workdir_basename: &str,
+    paths: RemoteScriptPaths<'_>,
     task_name: &str,
     sandbox_name: &str,
     harness_name: &str,
     argv: &[String],
     auto_exit: bool,
 ) -> String {
-    let workdir = SandboxLayout::workdir(workdir_basename);
+    let workdir = paths.workdir;
     let quoted_argv = argv
         .iter()
         .map(|arg| sh_quote(arg))
@@ -876,9 +881,9 @@ pub(crate) fn render_remote_script(
          printf '%s\\n\\n' {banner}\n\
          echo $$ > /tmp/.crucible-agent.pid\n\
          exec {quoted_argv} \"$prompt\"\n",
-        workdir = sh_quote(&workdir),
-        env_script = sh_quote(SandboxLayout::ENV_SCRIPT),
-        prompt_path = sh_quote(SandboxLayout::PROMPT),
+        workdir = sh_quote(workdir),
+        env_script = sh_quote(paths.env_script),
+        prompt_path = sh_quote(paths.prompt),
         working_osc = sh_quote(&working_osc),
         task = sh_quote(task_name),
         sandbox = sh_quote(sandbox_name),
@@ -1573,8 +1578,13 @@ Host openshell-ci-1234
 
     #[test]
     fn render_remote_script_guards_leading_dash_only_without_end_of_options() {
+        let paths = || RemoteScriptPaths {
+            workdir: "/sandbox/ws",
+            env_script: "/tmp/.crucible-env.sh",
+            prompt: "/tmp/.crucible-prompt.txt",
+        };
         let claude = render_remote_script(
-            "ws",
+            paths(),
             "draft",
             "ci-1234",
             "claude",
@@ -1595,7 +1605,7 @@ Host openshell-ci-1234
         assert!(!claude.contains("case \"$prompt\" in"));
 
         let claude_keep_open = render_remote_script(
-            "ws",
+            paths(),
             "draft",
             "ci-1234",
             "claude",
@@ -1607,7 +1617,7 @@ Host openshell-ci-1234
         assert!(!claude_keep_open.contains("kill -TERM"));
 
         let pi = render_remote_script(
-            "ws",
+            paths(),
             "draft",
             "ci-1234",
             "pi",
@@ -1620,7 +1630,7 @@ Host openshell-ci-1234
         assert!(pi.contains("const AUTO_EXIT = true;"));
 
         let pi_keep_open = render_remote_script(
-            "ws",
+            paths(),
             "draft",
             "ci-1234",
             "pi",
