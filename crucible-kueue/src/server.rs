@@ -336,15 +336,17 @@ struct Snapshot {
 impl Snapshot {
     fn readiness(&self, kind: WorkloadKind) -> Option<Readiness> {
         if kind == WorkloadKind::LLMInferenceService {
-            let ready_pods = self
-                .pods
-                .iter()
-                .filter(|p| matches!(report::role(kind, p), "decode" | "prefill"))
-                .filter(|p| report::pod_ready(p))
-                .count();
+            let ready_role = |wanted: &str| {
+                self.pods
+                    .iter()
+                    .filter(|p| report::role(kind, p) == wanted)
+                    .filter(|p| report::pod_ready(p))
+                    .count()
+            };
             return Some(status::llm_service_readiness(
                 &self.object.data,
-                i64::try_from(ready_pods).unwrap_or(i64::MAX),
+                i64::try_from(ready_role("decode")).unwrap_or(i64::MAX),
+                i64::try_from(ready_role("prefill")).unwrap_or(i64::MAX),
                 &self.rollup,
             ));
         }
@@ -1390,28 +1392,34 @@ impl KueueMcp {
         }
         let ns = caller.namespace.as_str();
         let pods = self.pods_of(ns, r.kind, &obj).await?;
-        let wl = self
-            .workloads_of(ns, &obj, &pods)
-            .await?
-            .into_iter()
-            .next()
-            .ok_or(ToolError::NotFound {
+        let wls = self.workloads_of(ns, &obj, &pods).await?;
+        if wls.is_empty() {
+            return Err(ToolError::NotFound {
                 kind: "Workload",
                 name: format!("owned by {} {}", r.kind.kind(), r.name),
                 namespace: ns.to_string(),
-            })?;
+            });
+        }
         let api: Api<DynamicObject> =
             Api::namespaced_with(self.client.clone(), ns, &self.kueue.workloads());
-        api.patch(
-            &wl.metadata.name,
-            &PatchParams::default(),
-            &Patch::Merge(json!({"spec": {"active": active}})),
-        )
-        .await
-        .map_err(|source| {
-            KubeError::api("patch", format!("Workload {}", wl.metadata.name), source)
-        })?;
-        Ok(json!({"workload": wl.metadata.name, "active": active}))
+        let mut names = Vec::with_capacity(wls.len());
+        for wl in wls {
+            api.patch(
+                &wl.metadata.name,
+                &PatchParams::default(),
+                &Patch::Merge(json!({"spec": {"active": active}})),
+            )
+            .await
+            .map_err(|source| {
+                KubeError::api("patch", format!("Workload {}", wl.metadata.name), source)
+            })?;
+            names.push(wl.metadata.name);
+        }
+        let mut body = json!({"workload": names[0], "active": active});
+        if names.len() > 1 {
+            body["workloads"] = json!(names);
+        }
+        Ok(body)
     }
 
     async fn snapshot(
@@ -1481,13 +1489,29 @@ impl KueueMcp {
         let cq = self.cluster_queue(&lq).await.map_err(|e| e.to_string())?;
         let object = serde_json::to_value(&snap.object).map_err(|e| e.to_string())?;
         let sets = manifest::pod_sets_of(kind, &object).map_err(|e| e.to_string())?;
-        let requests = match kind.admission() {
+        match kind.admission() {
             manifest::Admission::PerPod => {
-                sets.first().map(|s| s.per_pod.clone()).unwrap_or_default()
+                let mut worst: Option<kueue::FitReport> = None;
+                for set in &sets {
+                    let fit = kueue::fit(&set.per_pod, &cq);
+                    let rank = |v: kueue::Verdict| match v {
+                        kueue::Verdict::FitsNow => 0,
+                        kueue::Verdict::WaitsForQuota => 1,
+                        kueue::Verdict::NeverFits => 2,
+                    };
+                    if worst
+                        .as_ref()
+                        .is_none_or(|cur| rank(fit.verdict) > rank(cur.verdict))
+                    {
+                        worst = Some(fit);
+                    }
+                }
+                Ok(worst.unwrap_or_else(|| kueue::fit(&BTreeMap::new(), &cq)))
             }
-            manifest::Admission::AllOrNothing => manifest::total_requests(&sets),
-        };
-        Ok(kueue::fit(&requests, &cq))
+            manifest::Admission::AllOrNothing => {
+                Ok(kueue::fit(&manifest::total_requests(&sets), &cq))
+            }
+        }
     }
 
     async fn report(
@@ -1740,7 +1764,7 @@ impl KueueMcp {
         if !wait.is_null() {
             body["wait"] = wait;
         }
-        if !args.kind.is_batch()
+        if args.kind.takes_service()
             && let Some(service) = self
                 .exposed(c.namespace.as_str(), &args.name, &snap.object)
                 .await?
@@ -3000,6 +3024,7 @@ impl ServerHandler for KueueMcp {
         if current.status().is_terminal() {
             return Ok(());
         }
+        self.set_active(&c, &r, false).await.map_err(internal)?;
         self.annotate(
             &c,
             t.kind,
@@ -3009,7 +3034,6 @@ impl ServerHandler for KueueMcp {
         )
         .await
         .map_err(internal)?;
-        self.set_active(&c, &r, false).await.map_err(internal)?;
         tracing::info!(task = %request.task_id, namespace = %c.namespace, "task cancelled");
         Ok(())
     }
