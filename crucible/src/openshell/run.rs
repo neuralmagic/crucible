@@ -493,11 +493,7 @@ async fn try_turn(
         turn.broker.enabled.then_some(turn.broker.name.as_str()),
         turn.mcp.iter().map(|s| s.key.as_str()),
     )?;
-    let broker_auth = BrokerAuth::resolve(
-        turn.broker.enabled,
-        turn.broker_token,
-        !agent_servers.is_empty(),
-    );
+    let broker_auth = BrokerAuth::resolve(turn.broker.enabled, turn.broker_token);
     if let Some(token) = turn.broker_token {
         redactor.add(token);
     }
@@ -506,7 +502,7 @@ async fn try_turn(
             redactor.add(value);
         }
     }
-    if let (BrokerAuth::Provider(_), Some(token)) = (&broker_auth, turn.broker_token) {
+    if let (BrokerAuth::Provider, Some(token)) = (&broker_auth, turn.broker_token) {
         ensure_static_provider(&gw, &StaticProvider::broker(), token).await?;
     }
 
@@ -840,11 +836,8 @@ async fn try_turn(
         //     resolved in step 4 so each URL and its egress entry agree. Each `[mcp]` server gets
         //     a fresh token naming this sandbox and its workdir.
         let seed_token = match &broker_auth {
-            BrokerAuth::Provider(Placeholder::Issued) => {
+            BrokerAuth::Provider => {
                 Some(issued_placeholder(&gw, &name, provider::BROKER_CRED_KEY, &cancel).await?)
-            }
-            BrokerAuth::Provider(Placeholder::Canonical) => {
-                Some(provider::broker_token_placeholder())
             }
             BrokerAuth::None => turn.broker_token.map(str::to_string),
         };
@@ -905,16 +898,7 @@ async fn try_turn(
             restore_private_session(p, harness, session, &gw, &name, &cancel).await?;
         }
 
-        // 8. Exec the agent (prompt over stdin), streaming its stdout through the harness decoder.
-        stage(redactor, sink, "sandbox ready — starting the agent");
         let mcp_seeded = !servers.is_empty();
-        let argv = match session {
-            Some(session) => backend
-                .sandbox_session_argv(&turn.agent, mcp_seeded, session)
-                .context("building continuing sandbox harness argv")?,
-            None => backend.sandbox_argv(&turn.agent, mcp_seeded),
-        };
-        let wrapper = crate::agent::harness::exec_wrapper(&basename, &argv);
         let exec_opts = ExecOpts {
             json,
             cancel: &cancel,
@@ -959,10 +943,134 @@ async fn try_turn(
             crate::agent::tool_chain::ToolChain::declared(turn.tool_plugins),
             turn.pricing,
         );
-        let exec_result = exec_and_stream(
-            &gw, &name, &wrapper, pump, &exec_opts, spent, redactor, sink,
-        )
-        .await;
+        let exec_result = if let Some(interactive) = turn.interactive {
+            let active_session =
+                session
+                    .cloned()
+                    .unwrap_or_else(|| crate::agent::agent_session::SessionTurn {
+                        logical_name: interactive.task_name.clone(),
+                        provider_id: uuid::Uuid::now_v7().to_string(),
+                        completed_turns: 0,
+                    });
+            let interactive_argv = backend
+                .sandbox_interactive_argv(&turn.agent, mcp_seeded, &active_session)
+                .context("building interactive sandbox harness argv")?;
+            let remote_script = crate::openshell::interactive::render_remote_script(
+                &basename,
+                &interactive.task_name,
+                &name,
+                harness.as_str(),
+                &interactive_argv,
+                !interactive.keep_open,
+            );
+            let script_tmp = write_temp("interactive", &remote_script).await?;
+            run_os(
+                &sandbox::file_upload_args(
+                    &name,
+                    &script_tmp.path().to_string_lossy(),
+                    crate::openshell::interactive::REMOTE_SCRIPT,
+                ),
+                "interactive launcher upload",
+                &cancel,
+            )
+            .await?;
+            stage(
+                redactor,
+                sink,
+                "sandbox ready — attaching interactive agent",
+            );
+            match crate::openshell::interactive::run_interactive_session(
+                &name,
+                interactive,
+                &cancel,
+            )
+            .await
+            {
+                Err(e) => Err(e),
+                Ok(()) => {
+                    let result_path = format!(
+                        "{}/PLAN_TASK_RESULT.json",
+                        SandboxLayout::workdir(&basename)
+                    );
+                    let has_result = gw
+                        .exec(
+                            &name,
+                            &["test".to_string(), "-f".to_string(), result_path],
+                            &cancel,
+                            |_| {},
+                        )
+                        .await
+                        .is_ok_and(|out| out.exit_code == Some(0));
+                    if has_result {
+                        Ok(crate::agent::turn::TurnCost::new(turn.pricing))
+                    } else {
+                        let has_transcript = match harness.spec().transcript {
+                            TranscriptLocator::NewestJsonl { sandbox_root, glob } => {
+                                newest_transcript_path(&gw, &name, sandbox_root, glob, &cancel)
+                                    .await
+                                    .is_some()
+                            }
+                            TranscriptLocator::File { .. } => true,
+                        };
+                        let handoff_argv = if has_transcript {
+                            stage(
+                                redactor,
+                                sink,
+                                "operator ceded control — resuming agent headlessly",
+                            );
+                            let handoff_tmp = write_temp(
+                                "handoff-prompt",
+                                crate::openshell::interactive::HANDOFF_PROMPT,
+                            )
+                            .await?;
+                            run_os(
+                                &sandbox::file_upload_args(
+                                    &name,
+                                    &handoff_tmp.path().to_string_lossy(),
+                                    SandboxLayout::PROMPT,
+                                ),
+                                "handoff prompt upload",
+                                &cancel,
+                            )
+                            .await?;
+                            let resumed = crate::agent::agent_session::SessionTurn {
+                                logical_name: active_session.logical_name,
+                                provider_id: active_session.provider_id,
+                                completed_turns: active_session.completed_turns.saturating_add(1),
+                            };
+                            backend
+                                .sandbox_session_argv(&turn.agent, mcp_seeded, &resumed)
+                                .context("building headless handoff argv")?
+                        } else {
+                            stage(
+                                redactor,
+                                sink,
+                                "interactive session ended before first turn — running agent headlessly",
+                            );
+                            backend.sandbox_argv(&turn.agent, mcp_seeded)
+                        };
+                        let wrapper = crate::agent::harness::exec_wrapper(&basename, &handoff_argv);
+                        exec_and_stream(
+                            &gw, &name, &wrapper, pump, &exec_opts, spent, redactor, sink,
+                        )
+                        .await
+                    }
+                }
+            }
+        } else {
+            stage(redactor, sink, "sandbox ready — starting the agent");
+            let argv = match session {
+                Some(session) => backend
+                    .sandbox_session_argv(&turn.agent, mcp_seeded, session)
+                    .context("building continuing sandbox harness argv")?,
+                None => backend.sandbox_argv(&turn.agent, mcp_seeded),
+            };
+            let wrapper = crate::agent::harness::exec_wrapper(&basename, &argv);
+            exec_and_stream(
+                &gw, &name, &wrapper, pump, &exec_opts, spent, redactor, sink,
+            )
+            .await
+        };
         if let Some(refresher) = &refresher {
             refresher.abort();
         }
@@ -1011,6 +1119,7 @@ async fn try_turn(
         // a backfill harness's ONLY source of result events + cost, so for those it runs
         // unconditionally and a failure is loud (see `graft_turn_telemetry`).
         if harness.spec().backfill_required
+            || turn.interactive.is_some()
             || crate::agent::engine::TurnExport::resolve().emits_anything()
         {
             graft_turn_telemetry(
@@ -1177,31 +1286,18 @@ fn binds_sandboxes(
         .and(target)
 }
 
-/// How the sandbox's `.mcp.json` names the broker token.
-#[derive(Debug, PartialEq, Eq)]
-enum Placeholder {
-    /// [`provider::broker_token_placeholder`].
-    Canonical,
-    /// The placeholder the gateway issued the workload, read from the sandbox.
-    Issued,
-}
-
 /// How the sandbox authenticates to the run's broker.
 #[derive(Debug, PartialEq, Eq)]
 enum BrokerAuth {
     /// No broker provider this turn: the seed carries whatever token the run holds, in clear.
     None,
-    /// The token is a static credential on the broker provider and the seed carries only a
-    /// placeholder, so the real token never enters the sandbox. The issued placeholder only
-    /// alongside a token grant; otherwise the canonical one.
-    Provider(Placeholder),
+    Provider,
 }
 
 impl BrokerAuth {
-    fn resolve(enabled: bool, token: Option<&str>, token_grant: bool) -> Self {
-        match (enabled, token, token_grant) {
-            (true, Some(_), true) => BrokerAuth::Provider(Placeholder::Issued),
-            (true, Some(_), false) => BrokerAuth::Provider(Placeholder::Canonical),
+    fn resolve(enabled: bool, token: Option<&str>) -> Self {
+        match (enabled, token) {
+            (true, Some(_)) => BrokerAuth::Provider,
             _ => BrokerAuth::None,
         }
     }
@@ -1209,7 +1305,7 @@ impl BrokerAuth {
     /// The gateway provider the sandbox attaches and the broker endpoint binds to.
     fn provider(&self) -> Option<&'static grpc::ProviderName> {
         match self {
-            BrokerAuth::Provider(_) => Some(&provider::BROKER_PROVIDER_NAME),
+            BrokerAuth::Provider => Some(&provider::BROKER_PROVIDER_NAME),
             BrokerAuth::None => None,
         }
     }
@@ -2087,23 +2183,13 @@ mod tests {
     }
 
     #[test]
-    fn the_broker_placeholder_reads_the_sandbox_only_alongside_a_token_grant() {
-        use crate::openshell::run::{BrokerAuth, Placeholder};
+    fn the_broker_auth_uses_the_issued_provider_placeholder_whenever_enabled_with_a_token() {
+        use crate::openshell::run::BrokerAuth;
+        assert_eq!(BrokerAuth::resolve(true, Some("t")), BrokerAuth::Provider);
+        assert_eq!(BrokerAuth::resolve(true, None), BrokerAuth::None);
+        assert_eq!(BrokerAuth::resolve(false, Some("t")), BrokerAuth::None);
         assert_eq!(
-            BrokerAuth::resolve(true, Some("t"), false),
-            BrokerAuth::Provider(Placeholder::Canonical)
-        );
-        assert_eq!(
-            BrokerAuth::resolve(true, Some("t"), true),
-            BrokerAuth::Provider(Placeholder::Issued)
-        );
-        assert_eq!(BrokerAuth::resolve(true, None, true), BrokerAuth::None);
-        assert_eq!(
-            BrokerAuth::resolve(false, Some("t"), true),
-            BrokerAuth::None
-        );
-        assert_eq!(
-            BrokerAuth::resolve(true, Some("t"), false).provider(),
+            BrokerAuth::resolve(true, Some("t")).provider(),
             Some(&crate::openshell::provider::BROKER_PROVIDER_NAME)
         );
         assert_eq!(BrokerAuth::None.provider(), None);

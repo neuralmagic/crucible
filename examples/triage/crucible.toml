@@ -20,3 +20,13 @@ binaries = ["/usr/bin/curl", "/usr/bin/gh", "/usr/local/bin/gh"]
 [workflow]
 type = "playbook"
 file = "workflow.star"
+
+[variant.pi.agent]
+backend = "openshell"
+harness = "pi"
+model = "qwen-3-8-27b"
+sandbox_image = "ghcr.io/neuralmagic/sandbox-triage-pi:latest"
+goal = "Triage open GitHub issues and draft maintainer responses."
+
+[variant.pi.agent.openshell]
+binaries = ["/usr/bin/curl", "/usr/bin/gh", "/usr/local/bin/gh"]

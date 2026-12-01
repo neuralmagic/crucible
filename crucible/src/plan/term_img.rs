@@ -19,6 +19,7 @@ const ASSUMED_CELL_HEIGHT_PX: f32 = 32.0;
 #[derive(Clone, Copy, Debug)]
 pub struct Geometry {
     pub cols: u16,
+    pub rows: u16,
     pub width_px: u32,
     pub cell_height_px: f32,
 }
@@ -41,6 +42,7 @@ pub fn geometry() -> Option<Geometry> {
     };
     Some(Geometry {
         cols: ws.ws_col,
+        rows: ws.ws_row,
         width_px,
         cell_height_px,
     })
@@ -53,6 +55,9 @@ pub fn detect() -> Option<ImageProtocol> {
     if term_program.contains("iTerm") || term_program.contains("WezTerm") {
         return Some(ImageProtocol::Iterm);
     }
+    if term_program.contains("ghostty") {
+        return Some(ImageProtocol::Kitty);
+    }
     let term = std::env::var("TERM").unwrap_or_default();
     if term.contains("kitty")
         || term.contains("ghostty")
@@ -61,6 +66,77 @@ pub fn detect() -> Option<ImageProtocol> {
         return Some(ImageProtocol::Kitty);
     }
     None
+}
+
+pub fn clear_inline(proto: ImageProtocol) -> &'static str {
+    match proto {
+        ImageProtocol::Kitty => "\x1b_Ga=d,d=A\x1b\\",
+        ImageProtocol::Iterm => "",
+    }
+}
+
+pub fn wrap_tmux_passthrough(seq: &str) -> String {
+    if seq.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(seq.len() + 16);
+    out.push_str("\x1bPtmux;");
+    for ch in seq.chars() {
+        if ch == '\x1b' {
+            out.push('\x1b');
+        }
+        out.push(ch);
+    }
+    out.push_str("\x1b\\");
+    out
+}
+
+pub fn emit_tmux_at(
+    proto: ImageProtocol,
+    png: &[u8],
+    fit_cols: Option<u16>,
+    row: usize,
+    col: usize,
+) -> String {
+    let b64 = B64.encode(png);
+    match proto {
+        ImageProtocol::Iterm => {
+            let width = match fit_cols {
+                Some(cols) => format!("width={cols};"),
+                None => String::new(),
+            };
+            let seq = format!(
+                "\x1b7\x1b[{row};{col}H\x1b]1337;File=inline=1;size={};{width}preserveAspectRatio=1:{}\x07\x1b8",
+                png.len(),
+                b64
+            );
+            format!("{}\n", wrap_tmux_passthrough(&seq))
+        }
+        ImageProtocol::Kitty => {
+            let mut out = String::new();
+            let chunks: Vec<&[u8]> = b64.as_bytes().chunks(4096).collect();
+            let last = chunks.len().saturating_sub(1);
+            for (i, chunk) in chunks.iter().enumerate() {
+                let payload = std::str::from_utf8(chunk).unwrap_or_default();
+                let seq = if i == 0 {
+                    let m = if last == 0 { 0 } else { 1 };
+                    format!("\x1b_Gf=100,a=t,i=42,q=2,m={m};{payload}\x1b\\")
+                } else {
+                    let m = if i == last { 0 } else { 1 };
+                    format!("\x1b_Gm={m};{payload}\x1b\\")
+                };
+                out.push_str(&wrap_tmux_passthrough(&seq));
+            }
+            let cols = match fit_cols {
+                Some(cols) => format!("c={cols},"),
+                None => String::new(),
+            };
+            let place =
+                format!("\x1b7\x1b[{row};{col}H\x1b_Ga=p,i=42,p=1,{cols}C=1,q=2\x1b\\\x1b8");
+            out.push_str(&wrap_tmux_passthrough(&place));
+            out
+        }
+    }
 }
 
 /// The escape-sequence payload that displays `png` inline.
@@ -151,5 +227,21 @@ mod tests {
         let kitty = emit(ImageProtocol::Kitty, b"x", None);
         assert!(kitty.starts_with("\x1b_Gf=100,a=T,m=0;"));
         assert!(!kitty.contains("c="), "no column count in {kitty:?}");
+    }
+
+    #[test]
+    fn tmux_passthrough_doubles_inner_escapes() {
+        let wrapped = wrap_tmux_passthrough("\x1b_Ga=d,d=A\x1b\\");
+        assert_eq!(wrapped, "\x1bPtmux;\x1b\x1b_Ga=d,d=A\x1b\x1b\\\x1b\\");
+        assert_eq!(wrap_tmux_passthrough(""), "");
+    }
+
+    #[test]
+    fn emit_tmux_at_transmits_chunks_then_places_atomically() {
+        let big = vec![0u8; 6000];
+        let out = emit_tmux_at(ImageProtocol::Kitty, &big, Some(48), 7, 1);
+        assert!(out.matches("\x1bPtmux;").count() >= 3);
+        assert!(out.contains("a=t,i=42,q=2,m=1;"));
+        assert!(out.contains("\x1b\x1b7\x1b\x1b[7;1H\x1b\x1b_Ga=p,i=42,p=1,c=48,C=1,q=2"));
     }
 }

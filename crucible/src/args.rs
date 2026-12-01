@@ -234,6 +234,8 @@ pub(crate) struct Args {
     /// run's top-level paths so every task and turn starts it the same way.
     #[arg(skip)]
     pub buildit_socket: Option<crate::openshell::buildit::RunSocket>,
+    #[arg(skip)]
+    pub interactive: Option<crate::openshell::interactive::InteractiveCfg>,
     /// Opt-in: when publish-on-keep opens draft PR(s), spawn a detached `crucible watch-pr` pointed
     /// at them, reseeding this run's `STEER.md` from review comments so the NEXT run picks up feedback
     /// without a human running `watch-pr` by hand. Best-effort: spawn failure only logs (the PR still
@@ -336,6 +338,7 @@ impl Args {
             secret_rules: &self.secret_rules,
             tool_plugins: self.tool_plugins.as_deref(),
             buildit_socket: self.buildit_socket.as_ref(),
+            interactive: self.interactive.as_ref(),
         }
     }
 }
@@ -387,6 +390,7 @@ pub(crate) struct SandboxTurn<'a> {
     /// The declared tool plugin chain; `None` runs the default chain.
     pub tool_plugins: Option<&'a [manifest::ToolPluginSpec]>,
     pub buildit_socket: Option<&'a crate::openshell::buildit::RunSocket>,
+    pub interactive: Option<&'a crate::openshell::interactive::InteractiveCfg>,
 }
 
 /// Runtime paths for a manifest run. Everything anchors off the manifest dir + an explicit

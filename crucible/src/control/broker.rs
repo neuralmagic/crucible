@@ -71,8 +71,7 @@ pub fn ensure_running(
         .env("BROKER_SANDBOX_NAME", sandbox_name)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        // Keep the broker's stderr (its one startup line + any error) in crucible's pod log.
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::piped());
     if let Some(port) = control_port {
         // The bridge binds 0.0.0.0:<port>; the broker is a same-pod child, so loopback reaches it.
         cmd.env("BROKER_CONTROL_ADDR", format!("127.0.0.1:{port}"));
@@ -90,8 +89,11 @@ pub fn ensure_running(
     for (k, v) in bounds_env {
         cmd.env(k, v);
     }
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("spawning the provisioning broker (`{}`)", cfg.bin))?;
+    let _stderr =
+        crate::control::mcp::StderrTail::follow(child.stderr.take(), cfg.log, std::io::stderr());
 
     let deadline = Instant::now() + BOOT_TIMEOUT;
     while Instant::now() < deadline {

@@ -316,6 +316,32 @@ impl Backend for Pi {
         Ok(a)
     }
 
+    fn sandbox_interactive_argv(
+        &self,
+        agent: &TurnAgent<'_>,
+        mcp_seeded: bool,
+        session: &crate::agent::agent_session::SessionTurn,
+    ) -> std::io::Result<Vec<String>> {
+        let mut a = vec![
+            "pi".to_string(),
+            "--approve".to_string(),
+            "--provider".to_string(),
+            CRUCIBLE_PROVIDER_ID.to_string(),
+            "--model".to_string(),
+            agent.model.to_string(),
+        ];
+        if let Some(effort) = agent.reasoning_effort {
+            a.push("--thinking".to_string());
+            a.push(thinking_level(effort).to_string());
+        }
+        if mcp_seeded {
+            a.push("--tools".to_string());
+            a.push("+codemode".to_string());
+        }
+        a.extend(session_flags(session));
+        Ok(a)
+    }
+
     fn is_session_transcript(
         &self,
         file_name: &str,
@@ -1018,5 +1044,34 @@ mod tests {
             assert!(Pi.parse_transcript(bytes).tool_calls.is_empty());
             assert!(Pi.content_records(bytes).is_empty());
         }
+    }
+
+    #[test]
+    fn sandbox_interactive_argv_omits_print_and_json_mode() {
+        let a = crate::testing::args_from(&["crucible", "--harness", "pi", "--effort", "high"]);
+        let start = crate::agent::agent_session::SessionTurn {
+            logical_name: "draft".into(),
+            provider_id: "sess-pi".into(),
+            completed_turns: 0,
+        };
+        let argv = Pi
+            .sandbox_interactive_argv(&a.turn_agent(), true, &start)
+            .expect("interactive pi argv");
+        assert!(!argv.contains(&"--print".to_string()));
+        assert!(!argv.contains(&"--mode".to_string()));
+        assert!(argv.contains(&"--approve".to_string()));
+        assert!(argv.windows(2).any(|w| w == ["--thinking", "high"]));
+        assert!(argv.windows(2).any(|w| w == ["--tools", "+codemode"]));
+        assert!(argv.windows(2).any(|w| w == ["--session-id", "sess-pi"]));
+
+        let resume = crate::agent::agent_session::SessionTurn {
+            completed_turns: 1,
+            ..start
+        };
+        let resumed = Pi
+            .sandbox_interactive_argv(&a.turn_agent(), false, &resume)
+            .expect("resumed interactive pi argv");
+        assert!(resumed.windows(2).any(|w| w == ["--session", "sess-pi"]));
+        assert!(!resumed.contains(&"--tools".to_string()));
     }
 }

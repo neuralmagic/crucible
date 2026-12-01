@@ -73,10 +73,10 @@ impl std::fmt::Display for StderrShown {
 /// A server's last [`STDERR_TAIL`] stderr lines, redacted. Each line `log` passes is copied to
 /// `out` (crucible's stderr) as it arrives.
 #[derive(Clone, Default)]
-struct StderrTail(Arc<Mutex<VecDeque<String>>>);
+pub(crate) struct StderrTail(Arc<Mutex<VecDeque<String>>>);
 
 impl StderrTail {
-    fn follow(
+    pub(crate) fn follow(
         stderr: Option<impl std::io::Read + Send + 'static>,
         log: McpLog,
         mut out: impl std::io::Write + Send + 'static,

@@ -266,6 +266,18 @@ pub(crate) trait Backend: Sync {
         Err(no_sessions(self.spec()))
     }
 
+    fn sandbox_interactive_argv(
+        &self,
+        _agent: &TurnAgent<'_>,
+        _mcp_seeded: bool,
+        _session: &crate::agent::agent_session::SessionTurn,
+    ) -> std::io::Result<Vec<String>> {
+        Err(std::io::Error::other(format!(
+            "{} does not support interactive turns (use claude or pi)",
+            self.spec().name
+        )))
+    }
+
     /// Whether `file_name` is the transcript this harness writes for `session`.
     fn is_session_transcript(
         &self,

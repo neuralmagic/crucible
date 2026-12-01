@@ -53,7 +53,7 @@ fn resolve_service_name(configured: Option<String>, fallback: &'static str) -> &
 pub fn init(fallback: &'static str) -> Telemetry {
     let service_name = resolve_service_name(std::env::var("BROKER_NAME").ok(), fallback);
     let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,rmcp=debug"));
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,rmcp=warn"));
     let fmt_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
     let registry = tracing_subscriber::registry().with(filter).with(fmt_layer);
 
