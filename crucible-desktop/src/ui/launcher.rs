@@ -347,7 +347,6 @@ fn answer_at(app: &mut App, i: usize) -> Option<&mut Answer> {
 
 /// The choice that switches an open list to a typed value; never sent.
 const OTHER: &str = "Other\u{2026}";
-/// The choice that leaves an optional field empty, so the pack's own default applies.
 
 fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
     let Some(launcher) = &app.remote.launcher else {
