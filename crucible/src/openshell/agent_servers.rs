@@ -193,6 +193,7 @@ impl AgentServers {
         })
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.servers.is_empty()
     }

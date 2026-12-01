@@ -834,9 +834,9 @@ pub(crate) fn render_remote_script(
     };
     let working_osc = osc7501("working", Some(task_name), None, None);
     let pre_launch = if harness_name == "claude" {
-        let onboarding = claude_onboarding_json(&workdir);
+        let onboarding = claude_onboarding_json(workdir);
         let settings = claude_stop_hook_settings_json();
-        let stop_hook = claude_stop_hook_script(&workdir, task_name, auto_exit);
+        let stop_hook = claude_stop_hook_script(workdir, task_name, auto_exit);
         format!(
             "mkdir -p \"${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}\"\n\
              for cfg in \"${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/.claude.json\" \"$HOME/.claude.json\"; do\n\
@@ -854,7 +854,7 @@ pub(crate) fn render_remote_script(
             settings = sh_quote(&settings),
         )
     } else if harness_name == "pi" {
-        let ext = pi_interactive_extension(&workdir, task_name, auto_exit);
+        let ext = pi_interactive_extension(workdir, task_name, auto_exit);
         format!(
             "mkdir -p \"${{PI_CODING_AGENT_DIR:-$HOME/.pi/agent}}/extensions\"\n\
              printf '%s' {ext} > \"${{PI_CODING_AGENT_DIR:-$HOME/.pi/agent}}/extensions/crucible-interactive.ts\"\n",
