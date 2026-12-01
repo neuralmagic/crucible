@@ -624,8 +624,43 @@ fn trace(raw: &str) -> Option<(String, Body)> {
 /// `  seed                 pass       attempts=1 cost=$0.0000  out={…}  (note)`.
 fn task_row(raw: &str) -> Option<Body> {
     let body = raw.strip_prefix("  ")?;
-    let mut words = body.split_whitespace();
-    let name = words.next()?;
+    let mut words = body.split_whitespace().peekable();
+    let first = words.next()?;
+    if let Some(status) = match first {
+        "✓" => Some("pass"),
+        "✗" => Some("fail"),
+        "!" => Some("transport"),
+        "⊘" => Some("blocked"),
+        "–" => Some("skipped"),
+        "○" => Some("not-taken"),
+        _ => None,
+    } {
+        let name = words.next()?;
+        let mut attempts = 1u32;
+        let mut cost = "$0.0000".to_string();
+        let mut rest_parts = Vec::new();
+        while let Some(word) = words.next() {
+            if let Some(inner) = word.strip_prefix('(')
+                && let Ok(n) = inner.parse::<u32>()
+                && words.peek().is_some_and(|w| *w == "attempts)")
+            {
+                attempts = n;
+                let _ = words.next();
+            } else if word.starts_with('$') && word[1..].parse::<f64>().is_ok() {
+                cost = word.to_string();
+            } else {
+                rest_parts.push(word);
+            }
+        }
+        return Some(Body::TaskRow {
+            name: name.to_string(),
+            status: status.to_string(),
+            attempts,
+            cost,
+            rest: rest_parts.join(" "),
+        });
+    }
+    let name = first;
     let status = words.next()?;
     let attempts = words.next()?.strip_prefix("attempts=")?.parse().ok()?;
     let cost = words.next()?.strip_prefix("cost=")?;
@@ -845,6 +880,29 @@ mod tests {
             LogLine::parse("plan v1: completed \u{2014} spent $0.0000 of $50").body,
             Body::Summary(_)
         ));
+        let tree_ok = LogLine::parse("  ✓ check    31.1s $0.1563  score=9  verdict=ok");
+        assert_eq!(
+            tree_ok.body,
+            Body::TaskRow {
+                name: "check".into(),
+                status: "pass".into(),
+                attempts: 1,
+                cost: "$0.1563".into(),
+                rest: "31.1s score=9 verdict=ok".into(),
+            }
+        );
+        let tree_fail = LogLine::parse("  ! check    30.5s (3 attempts)");
+        assert!(tree_fail.is_problem());
+        assert_eq!(
+            tree_fail.body,
+            Body::TaskRow {
+                name: "check".into(),
+                status: "transport".into(),
+                attempts: 3,
+                cost: "$0.0000".into(),
+                rest: "30.5s".into(),
+            }
+        );
     }
 
     const RUN: &str = "[crucible] OTLP span export enabled -> http://tempo

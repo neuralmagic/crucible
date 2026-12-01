@@ -130,6 +130,42 @@ impl Backend for Claude {
         Ok(a)
     }
 
+    fn sandbox_interactive_argv(
+        &self,
+        agent: &TurnAgent<'_>,
+        mcp_seeded: bool,
+        session: &crate::agent::agent_session::SessionTurn,
+    ) -> std::io::Result<Vec<String>> {
+        let mut a = vec![
+            "claude".to_string(),
+            "--permission-mode".to_string(),
+            "bypassPermissions".to_string(),
+            "--model".to_string(),
+            agent.model.to_string(),
+        ];
+        if let Some(effort) = agent.reasoning_effort {
+            a.push("--effort".to_string());
+            a.push(effort.as_flag().to_string());
+        }
+        if !agent.disallowed_tools.is_empty() {
+            a.push("--disallowed-tools".to_string());
+            a.push(agent.disallowed_tools.join(","));
+        }
+        a.push("--strict-mcp-config".to_string());
+        if mcp_seeded {
+            a.push("--mcp-config".to_string());
+            a.push(Harness::Claude.spec().config.to_string());
+        }
+        a.push(if session.is_resume() {
+            "--resume".to_string()
+        } else {
+            "--session-id".to_string()
+        });
+        a.push(session.provider_id.clone());
+        a.push(END_OF_OPTIONS.to_string());
+        Ok(a)
+    }
+
     fn is_session_transcript(
         &self,
         file_name: &str,
@@ -449,5 +485,35 @@ mod tests {
         assert_eq!(seeds[0].dest, MCP_CONFIG);
         let v: serde_json::Value = serde_json::from_str(&seeds[0].content).expect("valid json");
         assert_eq!(v["mcpServers"].as_object().map(|o| o.len()), Some(1));
+    }
+
+    #[test]
+    fn sandbox_interactive_argv_omits_print_flags_and_sets_session_flag() {
+        let a = args(&["--effort", "high"]);
+        let start = crate::agent::agent_session::SessionTurn {
+            logical_name: "draft".into(),
+            provider_id: "sess-1".into(),
+            completed_turns: 0,
+        };
+        let argv = Claude
+            .sandbox_interactive_argv(&a.turn_agent(), true, &start)
+            .expect("interactive argv");
+        assert!(!argv.contains(&"-p".to_string()));
+        assert!(!argv.contains(&"--output-format".to_string()));
+        assert!(argv.windows(2).any(|w| w == ["--session-id", "sess-1"]));
+        assert!(argv.windows(2).any(|w| w == ["--effort", "high"]));
+        assert!(argv.contains(&"--strict-mcp-config".to_string()));
+        assert!(argv.contains(&"--mcp-config".to_string()));
+        assert_eq!(argv.last().map(String::as_str), Some("--"));
+
+        let resume = crate::agent::agent_session::SessionTurn {
+            completed_turns: 1,
+            ..start
+        };
+        let resumed = Claude
+            .sandbox_interactive_argv(&a.turn_agent(), false, &resume)
+            .expect("resumed interactive argv");
+        assert!(resumed.windows(2).any(|w| w == ["--resume", "sess-1"]));
+        assert!(!resumed.contains(&"--mcp-config".to_string()));
     }
 }

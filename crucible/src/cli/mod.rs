@@ -335,69 +335,106 @@ pub(crate) enum PlanAction {
     /// Execute a plan with the shell runner: `command` tasks run as real subprocesses,
     /// `agent` tasks run `--agent-cmd` (the command-backend stand-in). Exits nonzero when
     /// the plan does not reach a valid verdict.
-    Run {
-        /// The plan file to execute. Omit it to build the plan from `--manifest`'s own
-        /// `[workflow]`, which is how a playbook runs: the pack names its graph and the engine
-        /// compiles it per run.
-        #[arg(long, required_unless_present = "manifest")]
-        file: Option<PathBuf>,
-        /// A parameter value, `name=value`, repeatable. What the pack's `params` block declares
-        /// is what it accepts; `crucible plan params --file <source>` prints the schema. Only a
-        /// `--manifest` run compiles a graph, so a precompiled `--file` plan takes none.
-        #[arg(long = "param", value_name = "NAME=VALUE", conflicts_with = "file")]
-        params: Vec<String>,
-        /// Total cost ceiling for the run, in USD. A playbook must be given one: its source may
-        /// not declare a limit its operator set.
-        #[arg(long)]
-        max_cost: Option<f64>,
-        /// Total wall-clock ceiling for the run (`90s`, `30m`, `2h`). A playbook must be given
-        /// one, for the same reason.
-        #[arg(long)]
-        max_time: Option<String>,
-        /// Substrate capabilities (repeatable). `any`-needs tasks always run.
-        #[arg(long = "cap")]
-        caps: Vec<String>,
-        /// Stand-in command for agent tasks; receives CRUCIBLE_PROMPT / _HARNESS / _MODEL /
-        /// _EFFORT in env. Without it, agent tasks are refused.
-        #[arg(long, conflicts_with = "manifest")]
-        agent_cmd: Option<String>,
-        /// Run agent tasks through the real harness path using this manifest's `[agent]`
-        /// config (workspace set up exactly as a loop run). Command tasks run in the
-        /// workspace.
-        #[arg(long)]
-        manifest: Option<PathBuf>,
-        /// OpenShell compute driver for an agent task's sandbox: `podman` (default, nests it
-        /// beside the runner) or `kubernetes` (schedules it as a sibling pod in-cluster). Fixed
-        /// per deployment, so a rendered wrapper passes it; the manifest cannot declare it.
-        #[arg(long, value_enum, default_value_t = openshell::gateway::ComputeDriver::Podman)]
-        compute_driver: openshell::gateway::ComputeDriver,
-        /// The harness every agent task runs, replacing the manifest's `[agent].harness`. A task
-        /// that pins its own harness keeps it. Only a `--manifest` run has an agent to replace.
-        #[arg(long, value_enum, requires = "manifest")]
-        harness: Option<crate::knobs::Harness>,
-        /// The model every agent task asks for, replacing the manifest's `[agent].model`. A task
-        /// that pins its own model keeps it.
-        #[arg(long, requires = "manifest")]
-        model: Option<String>,
-        /// Continue the playbook run the manifest's state dir holds: tasks its session log
-        /// settled are not dispatched again, and its spend and elapsed time count against the
-        /// ceilings. The graph compiled now must be the one the run started with.
-        #[arg(long, requires = "manifest")]
-        resume: bool,
-        /// The `[variant.<name>]` of the manifest to read; the base manifest without it.
-        #[arg(long, value_name = "NAME", requires = "manifest")]
-        variant: Option<crate::manifest::variant::VariantName>,
-        /// Rerun a finished playbook run: the tasks `--from` names, everything downstream of
-        /// them, and every task the run did not pass run again; every other task is reused with
-        /// its output, files, and commits. PARENT is that run's state directory, or its evidence
-        /// on the controller (`https://controller/api/evidence/runs/<id>`), fetched with the run token in
-        /// CRUCIBLE_POD_TOKEN or a person's CONTROLLER_API_TOKEN.
-        #[arg(long, value_name = "PARENT", requires = "manifest")]
-        rerun_of: Option<crucible::plan::rerun::ParentRef>,
-        /// A task the rerun dispatches again, with everything downstream of it. Repeatable.
-        #[arg(long, value_name = "TASK", requires = "rerun_of")]
-        from: Vec<String>,
-    },
+    Run(Box<PlanRunArgs>),
+}
+
+#[derive(clap::Args)]
+pub(crate) struct PlanRunArgs {
+    /// The plan file to execute. Omit it to build the plan from `--manifest`'s own
+    /// `[workflow]`, which is how a playbook runs: the pack names its graph and the engine
+    /// compiles it per run.
+    #[arg(long, required_unless_present = "manifest")]
+    pub file: Option<PathBuf>,
+    /// A parameter value, `name=value`, repeatable. What the pack's `params` block declares
+    /// is what it accepts; `crucible plan params --file <source>` prints the schema. Only a
+    /// `--manifest` run compiles a graph, so a precompiled `--file` plan takes none.
+    #[arg(long = "param", value_name = "NAME=VALUE", conflicts_with = "file")]
+    pub params: Vec<String>,
+    /// Total cost ceiling for the run, in USD. A playbook must be given one: its source may
+    /// not declare a limit its operator set.
+    #[arg(long)]
+    pub max_cost: Option<f64>,
+    /// Total wall-clock ceiling for the run (`90s`, `30m`, `2h`). A playbook must be given
+    /// one, for the same reason.
+    #[arg(long)]
+    pub max_time: Option<String>,
+    /// Substrate capabilities (repeatable). `any`-needs tasks always run.
+    #[arg(long = "cap")]
+    pub caps: Vec<String>,
+    /// Stand-in command for agent tasks; receives CRUCIBLE_PROMPT / _HARNESS / _MODEL /
+    /// _EFFORT in env. Without it, agent tasks are refused.
+    #[arg(long, conflicts_with = "manifest")]
+    pub agent_cmd: Option<String>,
+    /// Run agent tasks through the real harness path using this manifest's `[agent]`
+    /// config (workspace set up exactly as a loop run). Command tasks run in the
+    /// workspace.
+    #[arg(long)]
+    pub manifest: Option<PathBuf>,
+    /// OpenShell compute driver for an agent task's sandbox: `podman` (default, nests it
+    /// beside the runner) or `kubernetes` (schedules it as a sibling pod in-cluster). Fixed
+    /// per deployment, so a rendered wrapper passes it; the manifest cannot declare it.
+    #[arg(long, value_enum, default_value_t = openshell::gateway::ComputeDriver::Podman)]
+    pub compute_driver: openshell::gateway::ComputeDriver,
+    /// The harness every agent task runs, replacing the manifest's `[agent].harness`. A task
+    /// that pins its own harness keeps it. Only a `--manifest` run has an agent to replace.
+    #[arg(long, value_enum, requires = "manifest")]
+    pub harness: Option<crate::knobs::Harness>,
+    /// The model every agent task asks for, replacing the manifest's `[agent].model`. A task
+    /// that pins its own model keeps it.
+    #[arg(long, requires = "manifest")]
+    pub model: Option<String>,
+    /// Continue the playbook run the manifest's state dir holds: tasks its session log
+    /// settled are not dispatched again, and its spend and elapsed time count against the
+    /// ceilings. The graph compiled now must be the one the run started with.
+    #[arg(long, requires = "manifest")]
+    pub resume: bool,
+    /// The `[variant.<name>]` of the manifest to read; the base manifest without it.
+    #[arg(long, value_name = "NAME", requires = "manifest")]
+    pub variant: Option<crate::manifest::variant::VariantName>,
+    /// Rerun a finished playbook run: the tasks `--from` names, everything downstream of
+    /// them, and every task the run did not pass run again; every other task is reused with
+    /// its output, files, and commits. PARENT is that run's state directory, or its evidence
+    /// on the controller (`https://controller/api/evidence/runs/<id>`), fetched with the run token in
+    /// CRUCIBLE_POD_TOKEN or a person's CONTROLLER_API_TOKEN.
+    #[arg(long, value_name = "PARENT", requires = "manifest")]
+    pub rerun_of: Option<crucible::plan::rerun::ParentRef>,
+    /// A task the rerun dispatches again, with everything downstream of it. Repeatable.
+    #[arg(long, value_name = "TASK", requires = "rerun_of")]
+    pub from: Vec<String>,
+    #[arg(
+        long,
+        requires = "manifest",
+        help = "Run playbook agent tasks interactively inside a named terminal multiplexer session."
+    )]
+    pub interactive: bool,
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = crate::openshell::interactive::MultiplexerKind::Tmux,
+        requires = "interactive",
+        help = "Terminal multiplexer adapter used by `--interactive`."
+    )]
+    pub mux: crate::openshell::interactive::MultiplexerKind,
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "interactive",
+        help = "Named multiplexer session for `--interactive` (defaults to `crucible-<run>`)."
+    )]
+    pub mux_session: Option<String>,
+    #[arg(
+        long,
+        requires = "interactive",
+        help = "Keep interactive agent panes open after `PLAN_TASK_RESULT.json` is written until you exit."
+    )]
+    pub keep_open: bool,
+    #[arg(
+        long = "interactive-task",
+        value_name = "TASK",
+        requires = "interactive",
+        help = "Restrict `--interactive` to specific task names (repeatable; matches fan-out parents too). Omit to run every agent task interactively."
+    )]
+    pub interactive_tasks: Vec<String>,
 }
 
 /// How `crucible plan dsl-reference` renders the DSL surface.

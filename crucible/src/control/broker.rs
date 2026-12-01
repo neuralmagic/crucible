@@ -71,8 +71,7 @@ pub fn ensure_running(
         .env("BROKER_SANDBOX_NAME", sandbox_name)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        // Keep the broker's stderr (its one startup line + any error) in crucible's pod log.
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::piped());
     if let Some(port) = control_port {
         // The bridge binds 0.0.0.0:<port>; the broker is a same-pod child, so loopback reaches it.
         cmd.env("BROKER_CONTROL_ADDR", format!("127.0.0.1:{port}"));
@@ -90,8 +89,10 @@ pub fn ensure_running(
     for (k, v) in bounds_env {
         cmd.env(k, v);
     }
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("spawning the provisioning broker (`{}`)", cfg.bin))?;
+    forward_stderr(child.stderr.take(), cfg.log);
 
     let deadline = Instant::now() + BOOT_TIMEOUT;
     while Instant::now() < deadline {
@@ -106,6 +107,22 @@ pub fn ensure_running(
         seconds: BOOT_TIMEOUT.as_secs(),
     }
     .into())
+}
+
+fn forward_stderr(stderr: Option<std::process::ChildStderr>, log: crate::manifest::McpLog) {
+    let Some(stderr) = stderr else { return };
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader, Write};
+        let mut reader = BufReader::new(stderr);
+        let mut out = std::io::stderr();
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            if log.passes(&String::from_utf8_lossy(&line)) {
+                let _ = out.write_all(&line);
+            }
+            line.clear();
+        }
+    });
 }
 
 /// A fresh random bearer token: 24 bytes of OS entropy, hex-encoded. Read from `/dev/urandom`

@@ -316,6 +316,7 @@ pub const BROKER_PROFILE_ID: &str = "crucible-broker";
 pub const BROKER_CRED_KEY: &str = "BROKER_TOKEN";
 
 /// The placeholder the sandbox sends in place of the broker token.
+#[cfg(test)]
 pub fn broker_token_placeholder() -> String {
     format!(
         "{}{}",

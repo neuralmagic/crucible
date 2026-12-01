@@ -227,22 +227,28 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
                 check,
                 skip_verify,
             } => crate::plan::cli::migrate_workflow(file, *write, *check, *skip_verify),
-            crate::cli::PlanAction::Run {
-                file,
-                params,
-                max_cost,
-                max_time,
-                caps,
-                agent_cmd,
-                manifest,
-                compute_driver,
-                harness,
-                model,
-                resume,
-                variant,
-                rerun_of,
-                from,
-            } => {
+            crate::cli::PlanAction::Run(run_args) => {
+                let crate::cli::PlanRunArgs {
+                    file,
+                    params,
+                    max_cost,
+                    max_time,
+                    caps,
+                    agent_cmd,
+                    manifest,
+                    compute_driver,
+                    harness,
+                    model,
+                    resume,
+                    variant,
+                    rerun_of,
+                    from,
+                    interactive,
+                    mux,
+                    mux_session,
+                    keep_open,
+                    interactive_tasks,
+                } = run_args.as_ref();
                 let engine = crate::agent::engine::EngineCtx::new()?;
                 crate::plan::cli::run(
                     file.as_deref(),
@@ -273,6 +279,12 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
                                 .cloned()
                                 .map(crucible::plan::ir::TaskName)
                                 .collect(),
+                        }),
+                        interactive: interactive.then(|| crate::plan::cli::InteractiveOpts {
+                            mux: *mux,
+                            session: mux_session.clone(),
+                            keep_open: *keep_open,
+                            tasks: interactive_tasks.clone(),
                         }),
                     },
                 )
@@ -592,5 +604,62 @@ mod tests {
             "topic",
         ]);
         assert!(playbook_launch(&args).is_err());
+    }
+
+    #[test]
+    fn plan_run_interactive_flags_require_a_manifest_and_parse_with_mux() {
+        let without_manifest = [
+            "crucible",
+            "plan",
+            "run",
+            "--file",
+            "plan.toml",
+            "--interactive",
+        ];
+        assert!(<crate::cli::Cli as clap::Parser>::try_parse_from(without_manifest).is_err());
+
+        let mux_without_interactive = [
+            "crucible",
+            "plan",
+            "run",
+            "--manifest",
+            "crucible.toml",
+            "--mux",
+            "tmux",
+        ];
+        assert!(
+            <crate::cli::Cli as clap::Parser>::try_parse_from(mux_without_interactive).is_err()
+        );
+
+        let valid = [
+            "crucible",
+            "plan",
+            "run",
+            "--manifest",
+            "crucible.toml",
+            "--interactive",
+            "--mux",
+            "tmux",
+            "--mux-session",
+            "my-playbook",
+        ];
+        assert!(<crate::cli::Cli as clap::Parser>::try_parse_from(valid).is_ok());
+
+        let valid_rex = [
+            "crucible",
+            "plan",
+            "run",
+            "--manifest",
+            "crucible.toml",
+            "--interactive",
+            "--mux",
+            "rex",
+            "--mux-session",
+            "my-playbook",
+            "--keep-open",
+            "--interactive-task",
+            "refine",
+        ];
+        assert!(<crate::cli::Cli as clap::Parser>::try_parse_from(valid_rex).is_ok());
     }
 }

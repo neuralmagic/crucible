@@ -3,6 +3,7 @@
 use crate::args::AgentOverride;
 use crate::knobs::Harness;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::IsTerminal;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -550,6 +551,194 @@ pub fn render_png_to(
     Ok((diagram.width_px, diagram.height_px))
 }
 
+#[derive(Clone, Copy)]
+struct GraphViewport {
+    max_cols: u16,
+    max_rows: u16,
+}
+
+impl GraphViewport {
+    fn fit_cols(self, width_px: u32, height_px: u32, header_rows: usize) -> u16 {
+        let avail_rows = usize::from(self.max_rows)
+            .saturating_sub(header_rows)
+            .max(8);
+        let max_cols = u32::from(self.max_cols);
+        let by_height = if height_px > 0 {
+            let rows_u32 = u32::try_from(avail_rows).unwrap_or(u32::MAX);
+            rows_u32
+                .saturating_mul(2)
+                .saturating_mul(width_px)
+                .checked_div(height_px)
+                .unwrap_or(max_cols)
+        } else {
+            max_cols
+        };
+        u16::try_from(max_cols.min(by_height).max(16)).unwrap_or(self.max_cols)
+    }
+}
+
+fn render_live_graph_frame(
+    plan: &ValidPlan,
+    caps: &BTreeSet<String>,
+    statuses: &BTreeMap<TaskName, TaskStatus>,
+    mux: crate::openshell::interactive::MultiplexerKind,
+    proto: Option<crate::plan::term_img::ImageProtocol>,
+    viewport: GraphViewport,
+) -> String {
+    let mut out = String::new();
+    if mux == crate::openshell::interactive::MultiplexerKind::Rex {
+        let total = plan.tasks_topo().count();
+        let settled = plan
+            .tasks_topo()
+            .filter(|t| statuses.contains_key(&t.name))
+            .count();
+        let any_failed = plan.tasks_topo().any(|t| {
+            matches!(
+                statuses.get(&t.name),
+                Some(TaskStatus::Fail | TaskStatus::Transport)
+            )
+        });
+        let osc = if total > 0 && settled >= total {
+            crate::openshell::interactive::osc7501(
+                if any_failed { "error" } else { "done" },
+                Some("playbook"),
+                None,
+                None,
+            )
+        } else {
+            let pct = u8::try_from((settled * 100) / total.max(1)).unwrap_or(100);
+            crate::openshell::interactive::osc7501("working", Some("playbook"), None, Some(pct))
+        };
+        out.push_str(&osc);
+    }
+    out.push_str("Tasks:\n");
+    let mut header_rows: usize = 3;
+    for t in plan.tasks_topo() {
+        header_rows += 1;
+        let child_passed = statuses
+            .iter()
+            .filter(|(name, status)| {
+                name.instance_of()
+                    .is_some_and(|(parent, _)| parent == t.name.as_str())
+                    && **status == TaskStatus::Pass
+            })
+            .count();
+        let child_total = statuses
+            .iter()
+            .filter(|(name, _)| {
+                name.instance_of()
+                    .is_some_and(|(parent, _)| parent == t.name.as_str())
+            })
+            .count();
+        let marker = match statuses.get(&t.name) {
+            Some(TaskStatus::Pass) => "✓ pass".to_string(),
+            Some(TaskStatus::Fail | TaskStatus::Transport) => "✗ fail".to_string(),
+            Some(TaskStatus::Blocked) => "⊘ blocked".to_string(),
+            Some(TaskStatus::NotTaken | TaskStatus::Skipped) => "· skipped".to_string(),
+            Some(TaskStatus::Truncated) => "⊘ truncated".to_string(),
+            None if child_total > 0 => format!("● active ({child_passed}/{child_total} ✓)"),
+            None if t
+                .depends_on
+                .iter()
+                .all(|d| statuses.get(d) == Some(&TaskStatus::Pass)) =>
+            {
+                "● active".to_string()
+            }
+            None => "○ pending".to_string(),
+        };
+        out.push_str(&format!("  {:<18} {marker}\n", t.name.0));
+    }
+    out.push('\n');
+    if let Some(proto) = proto {
+        let mut overrides: BTreeMap<String, &'static str> = BTreeMap::new();
+        for (i, t) in plan.tasks_topo().enumerate() {
+            let style = match statuses.get(&t.name) {
+                Some(TaskStatus::Pass) => {
+                    Some("fill:#2d6a4f,color:#f8f9fa,stroke:#52b788,stroke-width:3px")
+                }
+                Some(TaskStatus::Fail | TaskStatus::Transport) => {
+                    Some("fill:#9d0208,color:#f8f9fa,stroke:#ff4d6d,stroke-width:3px")
+                }
+                Some(
+                    TaskStatus::Blocked
+                    | TaskStatus::NotTaken
+                    | TaskStatus::Skipped
+                    | TaskStatus::Truncated,
+                ) => Some("fill:#3c3836,color:#a89984,stroke:#665c54,stroke-width:1px"),
+                None if t
+                    .depends_on
+                    .iter()
+                    .all(|d| statuses.get(d) == Some(&TaskStatus::Pass)) =>
+                {
+                    Some("fill:#b57614,color:#fbf1c7,stroke:#fabd2f,stroke-width:3px")
+                }
+                None => None,
+            };
+            if let Some(style) = style {
+                overrides.insert(format!("t{i}"), style);
+            }
+        }
+        let styled_body: String =
+            render_mermaid_styled(plan, caps, Styling::PerNode, Metadata::Preview)
+                .lines()
+                .map(|line| {
+                    if let Some(rest) = line.trim_start().strip_prefix("style ")
+                        && let Some((id, _)) = rest.split_once(' ')
+                        && let Some(new_style) = overrides.get(id)
+                    {
+                        format!("    style {id} {new_style}")
+                    } else {
+                        line.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        let src = format!(
+            "---\nconfig:\n  fontSize: {PREVIEW_FONT_PX}\n  flowchart:\n    nodeSpacing: 26\n    rankSpacing: 26\n    padding: 8\n    wrappingWidth: 160\n---\n{styled_body}\n"
+        );
+        let params = RenderParams {
+            theme: MermaidTheme::Dark,
+            target_width_px: 0,
+            scale: 1.5,
+            max_height_px: 0,
+            ..RenderParams::default()
+        };
+        if let Ok(diagram) = render_checked(
+            default_engine().as_ref(),
+            &src,
+            &params,
+            &RenderLimits::default(),
+        ) {
+            let fit_cols = viewport.fit_cols(diagram.width_px, diagram.height_px, header_rows);
+            match mux {
+                crate::openshell::interactive::MultiplexerKind::Tmux => {
+                    let img_row = header_rows + 1;
+                    let clear = crate::plan::term_img::clear_inline(proto);
+                    if !clear.is_empty() {
+                        out.push_str(&crate::plan::term_img::wrap_tmux_passthrough(clear));
+                    }
+                    out.push_str(&crate::plan::term_img::emit_tmux_at(
+                        proto,
+                        &diagram.png,
+                        Some(fit_cols),
+                        img_row,
+                        1,
+                    ));
+                }
+                crate::openshell::interactive::MultiplexerKind::Rex => {
+                    out.push_str(crate::plan::term_img::clear_inline(proto));
+                    out.push_str(&crate::plan::term_img::emit(
+                        proto,
+                        &diagram.png,
+                        Some(fit_cols),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Compile and execute a plan: real subprocesses, real outputs, the executor's real
 /// semantics. With `--manifest`, agent tasks run through the real harness path; otherwise
 /// the shell runner handles everything (`--agent-cmd` as the agent stand-in). Exits nonzero
@@ -578,6 +767,16 @@ pub struct RunOpts {
     pub rerun: Option<Rerun>,
     /// The engine runtime the run's sandboxed turns run on.
     pub engine: Option<tokio::runtime::Handle>,
+    pub interactive: Option<InteractiveOpts>,
+}
+
+/// Interactive multiplexer options from the CLI.
+#[derive(Debug, Clone)]
+pub struct InteractiveOpts {
+    pub mux: crate::openshell::interactive::MultiplexerKind,
+    pub session: Option<String>,
+    pub keep_open: bool,
+    pub tasks: Vec<String>,
 }
 
 /// A rerun's parent and the tasks it dispatches again.
@@ -601,6 +800,12 @@ struct RerunIntoParent(std::path::PathBuf);
 #[derive(Debug, thiserror::Error)]
 #[error("--resume continues a playbook run; {manifest} does not declare a playbook")]
 struct ResumeNeedsPlaybook {
+    manifest: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("--interactive runs playbook agent tasks; {manifest} does not declare a playbook")]
+struct InteractiveNeedsPlaybook {
     manifest: String,
 }
 
@@ -715,6 +920,7 @@ pub fn run(
         variant,
         rerun,
         engine,
+        interactive,
     } = opts;
 
     if let (None, Some(raw)) = (ceilings.wall_clock, ceilings.wall_clock_raw.as_ref()) {
@@ -770,6 +976,31 @@ pub fn run(
                         manifest: m.display().to_string(),
                     }
                     .into());
+                }
+                if let Some(interactive) = interactive {
+                    if !playbook {
+                        return Err(InteractiveNeedsPlaybook {
+                            manifest: m.display().to_string(),
+                        }
+                        .into());
+                    }
+                    let session = interactive.session.unwrap_or_else(|| {
+                        crate::openshell::interactive::default_session_name(run)
+                    });
+                    let cfg = crate::openshell::interactive::InteractiveCfg {
+                        mux: interactive.mux,
+                        session,
+                        task_name: String::new(),
+                        keep_open: interactive.keep_open,
+                        tasks: interactive.tasks,
+                        state: crate::openshell::interactive::InteractiveState::default(),
+                    };
+                    crate::openshell::interactive::install_tracing(
+                        cfg.state.clone(),
+                        &prepared.paths.state.join("interactive.log"),
+                    );
+                    prepared.args.interactive = Some(cfg);
+                    agent_args = Some(prepared.args.clone());
                 }
                 if playbook {
                     series_entry = Some(None);
@@ -980,6 +1211,60 @@ pub fn run(
     write_report(&report);
     let mut statuses: BTreeMap<TaskName, TaskStatus> = BTreeMap::new();
     let mut completed_early = false;
+    let graph_mux = agent_args
+        .as_ref()
+        .and_then(|a| a.interactive.as_ref())
+        .map(|i| i.mux)
+        .unwrap_or_default();
+    let graph_proto = match graph_mux {
+        crate::openshell::interactive::MultiplexerKind::Rex => {
+            Some(crate::plan::term_img::ImageProtocol::Kitty)
+        }
+        crate::openshell::interactive::MultiplexerKind::Tmux => crate::plan::term_img::detect(),
+    };
+    let graph_width_pct = match graph_mux {
+        crate::openshell::interactive::MultiplexerKind::Rex => 22,
+        crate::openshell::interactive::MultiplexerKind::Tmux => 34,
+    };
+    let graph_viewport = crate::plan::term_img::geometry()
+        .map(|g| GraphViewport {
+            max_cols: u16::try_from(((u32::from(g.cols) * graph_width_pct) / 100).clamp(20, 56))
+                .unwrap_or(32),
+            max_rows: u16::try_from(((u32::from(g.rows) * 62) / 100).clamp(16, 40)).unwrap_or(24),
+        })
+        .unwrap_or(GraphViewport {
+            max_cols: 32,
+            max_rows: 24,
+        });
+    let graph_pane = match (
+        agent_args.as_ref().and_then(|a| a.interactive.as_ref()),
+        evidence.as_ref(),
+    ) {
+        (Some(interactive), Some(paths)) => {
+            let initial = render_live_graph_frame(
+                &plan,
+                &substrate.caps,
+                &statuses,
+                graph_mux,
+                graph_proto,
+                graph_viewport,
+            );
+            match crate::openshell::interactive::GraphPane::start(
+                interactive.mux,
+                &interactive.session,
+                &paths.state,
+                interactive.state.clone(),
+                &initial,
+            ) {
+                Ok(pane) => Some(pane),
+                Err(e) => {
+                    tracing::warn!(error = %e, "live task-graph pane unavailable");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let mut observe = |task: &crate::plan::ir::Task, result: &crate::plan::exec::TaskResult| {
         report.tasks.push(crucible_contract::TaskReport {
             name: task.name.0.clone(),
@@ -1014,6 +1299,17 @@ pub fn run(
             ));
         }
         write_report(&report);
+        if let Some(pane) = &graph_pane {
+            let frame = render_live_graph_frame(
+                &plan,
+                &substrate.caps,
+                &statuses,
+                graph_mux,
+                graph_proto,
+                graph_viewport,
+            );
+            pane.update(&frame);
+        }
     };
     if let Some(prior) = &prior {
         for (task, result) in prior.rows(&plan) {
@@ -1023,6 +1319,7 @@ pub fn run(
     let files = evidence
         .as_ref()
         .map(|p| crate::plan::files::CapturedFiles::new(&p.state));
+    let run_started = std::time::Instant::now();
     let clock = crate::plan::admission::TaskClock::default();
     let mut took = BTreeMap::new();
     let out = execute(
@@ -1067,28 +1364,13 @@ pub fn run(
     )?;
     report.verdict = crucible_contract::RunVerdict::of(out.valid);
     write_report(&report);
-    for t in plan.tasks_topo() {
-        if let Some(r) = out.results.get(&t.name) {
-            println!(
-                "  {:<20} {:<10} attempts={} cost=${:.4}{}{}{}",
-                t.name.0,
-                r.status.as_str(),
-                r.attempts,
-                r.cost_usd,
-                took.get(&t.name)
-                    .map(|secs| format!(" elapsed={}", elapsed(*secs)))
-                    .unwrap_or_default(),
-                r.output
-                    .as_ref()
-                    .map(|v| format!("  out={v}"))
-                    .unwrap_or_default(),
-                r.note
-                    .as_ref()
-                    .map(|n| format!("  ({n})"))
-                    .unwrap_or_default(),
-            );
-        }
+    if let Some(pane) = graph_pane {
+        pane.close();
     }
+    print!(
+        "{}",
+        format_run_summary(&plan, &out.results, &took, std::io::stdout().is_terminal(),)
+    );
     let exit = match &out.exit {
         PlanExit::Completed => "completed".to_string(),
         PlanExit::Truncated { task } => format!("truncated at {task}"),
@@ -1128,11 +1410,12 @@ pub fn run(
         crate::report::evidence_client::deliver_run_evidence(p);
     }
     println!(
-        "plan v{}: {} — spent ${:.4} of ${}",
+        "plan v{}: {} — spent ${:.4} of ${} in {}",
         plan.plan().version,
         exit,
         out.spent_usd,
-        plan.plan().budget.usd
+        plan.plan().budget.usd,
+        elapsed(run_started.elapsed().as_secs_f64()),
     );
     if !out.valid {
         return Err(NoValidVerdict {
@@ -1142,6 +1425,174 @@ pub fn run(
     }
     println!("verdict: valid");
     Ok(())
+}
+
+const SUMMARY_INLINE_SCALAR_MAX_CHARS: usize = 28;
+const SUMMARY_LEAF_MAX_CHARS: usize = 108;
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn status_glyph(status: TaskStatus, color: bool) -> String {
+    let (glyph, code) = match status {
+        TaskStatus::Pass => ("✓", "32"),
+        TaskStatus::Fail => ("✗", "31"),
+        TaskStatus::Transport => ("!", "31"),
+        TaskStatus::Blocked => ("⊘", "31"),
+        TaskStatus::Truncated => ("⊘", "33"),
+        TaskStatus::Skipped => ("–", "2"),
+        TaskStatus::NotTaken => ("○", "2"),
+    };
+    if color {
+        format!("\x1b[{code}m{glyph}\x1b[0m")
+    } else {
+        glyph.to_string()
+    }
+}
+
+fn paint(text: &str, code: &str, color: bool) -> String {
+    if color {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+#[derive(Default)]
+struct OutputSummary {
+    inline: Vec<(String, String)>,
+    leaves: Vec<(String, String)>,
+}
+
+fn split_output_fields(value: &serde_json::Value) -> OutputSummary {
+    let Some(map) = value.as_object() else {
+        let flat = truncate_chars(
+            &value
+                .to_string()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            SUMMARY_LEAF_MAX_CHARS,
+        );
+        return OutputSummary {
+            inline: Vec::new(),
+            leaves: vec![("out".to_string(), flat)],
+        };
+    };
+    let mut summary = OutputSummary::default();
+    for (key, val) in map {
+        match val {
+            serde_json::Value::Null => summary.inline.push((key.clone(), "null".to_string())),
+            serde_json::Value::Bool(b) => summary.inline.push((key.clone(), b.to_string())),
+            serde_json::Value::Number(n) => summary.inline.push((key.clone(), n.to_string())),
+            serde_json::Value::String(s) => {
+                let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                if flat.chars().count() <= SUMMARY_INLINE_SCALAR_MAX_CHARS {
+                    summary.inline.push((key.clone(), flat));
+                } else {
+                    summary
+                        .leaves
+                        .push((key.clone(), truncate_chars(&flat, SUMMARY_LEAF_MAX_CHARS)));
+                }
+            }
+            serde_json::Value::Array(items) if items.is_empty() => {
+                summary.inline.push((key.clone(), "[]".to_string()));
+            }
+            serde_json::Value::Array(items) => {
+                summary
+                    .leaves
+                    .push((key.clone(), format!("[{} items]", items.len())));
+            }
+            serde_json::Value::Object(obj) => {
+                summary
+                    .leaves
+                    .push((key.clone(), format!("{{{} keys}}", obj.len())));
+            }
+        }
+    }
+    summary
+}
+
+fn format_run_summary(
+    plan: &ValidPlan,
+    results: &BTreeMap<TaskName, crucible::plan::exec::TaskResult>,
+    took: &BTreeMap<TaskName, f64>,
+    color: bool,
+) -> String {
+    let rows: Vec<_> = plan
+        .tasks_topo()
+        .filter_map(|t| results.get(&t.name).map(|r| (t, r)))
+        .collect();
+    if rows.is_empty() {
+        return String::new();
+    }
+    let name_w = rows
+        .iter()
+        .map(|(t, _)| t.name.0.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut out = String::from("\n");
+    for (t, r) in rows {
+        let OutputSummary { inline, mut leaves } = r
+            .output
+            .as_ref()
+            .map(split_output_fields)
+            .unwrap_or_default();
+        if let Some(note) = &r.note {
+            leaves.push((
+                "note".to_string(),
+                truncate_chars(note, SUMMARY_LEAF_MAX_CHARS),
+            ));
+        }
+        let glyph = status_glyph(r.status, color);
+        let name = format!("{:<width$}", t.name.0, width = name_w);
+        let name_styled = if r.status == TaskStatus::Skipped || r.status == TaskStatus::NotTaken {
+            paint(&name, "2", color)
+        } else {
+            paint(&name, "1", color)
+        };
+        let time_col = took
+            .get(&t.name)
+            .map(|secs| format!("{:>6}", elapsed(*secs)))
+            .unwrap_or_else(|| "      ".to_string());
+        let mut line = format!("  {glyph} {name_styled}  {}", paint(&time_col, "2", color));
+        if r.attempts > 1 {
+            let label = format!("({} attempts)", r.attempts);
+            line.push(' ');
+            line.push_str(&paint(&label, "33", color));
+        }
+        if r.cost_usd > 0.0 {
+            let cost = format!("${:.4}", r.cost_usd);
+            line.push(' ');
+            line.push_str(&paint(&cost, "2", color));
+        }
+        for (k, v) in &inline {
+            line.push_str("  ");
+            line.push_str(&paint(&format!("{k}="), "2", color));
+            line.push_str(v);
+        }
+        out.push_str(&line);
+        out.push('\n');
+        let last_idx = leaves.len().saturating_sub(1);
+        for (idx, (k, v)) in leaves.iter().enumerate() {
+            let branch = if idx == last_idx { "└─" } else { "├─" };
+            out.push_str(&format!(
+                "    {} {} {}\n",
+                paint(branch, "2", color),
+                paint(&format!("{k}:"), "2", color),
+                v
+            ));
+        }
+    }
+    out.push('\n');
+    out
 }
 
 /// `secs` as the run summary prints a task's wall time: `4.2s`, `12m03s`, `1h05m09s`.
@@ -1169,6 +1620,23 @@ mod tests {
         assert_eq!(elapsed(4.24), "4.2s");
         assert_eq!(elapsed(723.9), "12m03s");
         assert_eq!(elapsed(3909.0), "1h05m09s");
+    }
+
+    #[test]
+    fn split_output_fields_puts_short_scalars_inline_and_long_fields_as_leaves() {
+        let v = serde_json::json!({
+            "notes": "Architecture and async topology are sound, and the refined strategy fixes most prior gaps.",
+            "verdict": "needs_attention",
+            "score": 7,
+            "issues": [],
+            "open_questions": ["q1", "q2", "q3"]
+        });
+        let OutputSummary { inline, leaves } = split_output_fields(&v);
+        assert!(inline.contains(&("verdict".to_string(), "needs_attention".to_string())));
+        assert!(inline.contains(&("score".to_string(), "7".to_string())));
+        assert!(inline.contains(&("issues".to_string(), "[]".to_string())));
+        assert!(leaves.contains(&("open_questions".to_string(), "[3 items]".to_string())));
+        assert!(leaves.iter().any(|(k, _)| k == "notes"));
     }
 
     const SRC: &str = r#"

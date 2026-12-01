@@ -924,6 +924,13 @@ fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
     // without matching prompt prose, and a real harness gets it for free in its transcript.
     args.env
         .push((crate::plan::TASK_NAME_ENV.to_string(), task.name.0.clone()));
+    if let Some(interactive) = &mut args.interactive {
+        if interactive.matches_task(&task.name.0) {
+            interactive.task_name = task.name.0.clone();
+        } else {
+            args.interactive = None;
+        }
+    }
     if let Some(name) = sandbox
         && let Err(err) = enter_sandbox(&mut args, name)
     {
@@ -1084,9 +1091,16 @@ fn stream_turn(
     let mut transport_error: Option<TransportFailure> = None;
     let mut reported = false;
     let log = Arc::new(Mutex::new(TurnLog::new(Instant::now())));
+    let interactive = cx.args.interactive.is_some();
     let heartbeat = {
         let name = name.clone();
-        Heartbeat::spawn(Arc::clone(&log), move |line| eprintln!("[{name}] {line}"))
+        Heartbeat::spawn(Arc::clone(&log), move |line| {
+            if interactive {
+                tracing::info!(task = %name, heartbeat = %line, "task heartbeat");
+            } else {
+                eprintln!("[{name}] {line}");
+            }
+        })
     };
     let mut live = TurnCost::new(cx.args.pricing());
     let turn = crate::agent::run_turn_with_session(
@@ -1098,13 +1112,21 @@ fn stream_turn(
         cx.deadline,
         |line, stream, ev| {
             if !line.trim().is_empty() && stream == RawStream::Stderr {
-                eprintln!("[{name}] {line}");
+                if interactive {
+                    tracing::info!(task = %name, line = %line, "task stderr");
+                } else {
+                    eprintln!("[{name}] {line}");
+                }
             }
             if let Some(ev) = ev
                 && let Ok(mut log) = log.lock()
             {
                 for progress in log.on_event(ev, Instant::now()) {
-                    eprintln!("[{name}] {progress}");
+                    if interactive {
+                        tracing::info!(task = %name, progress = %progress, "task progress");
+                    } else {
+                        eprintln!("[{name}] {progress}");
+                    }
                 }
             }
             if let (Some(lane), Some(ev)) = (cx.lane, ev) {
