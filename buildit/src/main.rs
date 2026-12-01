@@ -245,10 +245,11 @@ pub struct BuildArgs {
     #[arg(long, requires = "server", conflicts_with = "image")]
     pub no_wait: bool,
     /// A cache every RUN step sees at PATH, kept for the sandbox's later builds; `:cluster` also
-    /// keeps it in the server's shared cache; repeatable
+    /// keeps it in the server's shared cache, and `:newest` restores the newest snapshot when
+    /// none has its --cache-key; repeatable
     #[arg(
         long = "cache",
-        value_name = "NAME=PATH[:ro][:cluster]",
+        value_name = "NAME=PATH[:ro][:cluster][:newest]",
         value_parser = parse_cache,
         requires = "server",
         conflicts_with = "image"
@@ -290,8 +291,9 @@ pub struct BuildArgs {
 fn parse_cache(raw: &str) -> Result<mcp::CacheSpec, String> {
     let (name, mut path) = raw
         .split_once('=')
-        .ok_or_else(|| format!("{raw:?} is not NAME=PATH[:ro][:cluster]"))?;
+        .ok_or_else(|| format!("{raw:?} is not NAME=PATH[:ro][:cluster][:newest]"))?;
     let mut read_only = false;
+    let mut restore_newest = false;
     let mut scope = crate::mcp::CacheScope::Pod;
     loop {
         if let Some(rest) = path.strip_suffix(":ro") {
@@ -299,6 +301,9 @@ fn parse_cache(raw: &str) -> Result<mcp::CacheSpec, String> {
             path = rest;
         } else if let Some(rest) = path.strip_suffix(":cluster") {
             scope = crate::mcp::CacheScope::Cluster;
+            path = rest;
+        } else if let Some(rest) = path.strip_suffix(":newest") {
+            restore_newest = true;
             path = rest;
         } else {
             break;
@@ -310,6 +315,7 @@ fn parse_cache(raw: &str) -> Result<mcp::CacheSpec, String> {
         read_only,
         scope,
         key: Vec::new(),
+        restore_newest,
     })
 }
 
@@ -697,11 +703,15 @@ mod tests {
             "--cache",
             "pinned=/opt/pinned:ro:cluster",
             "--cache",
+            "objs=/src/vllm/build:cluster:newest",
+            "--cache",
             "ccache=/root/.cache/ccache",
             "--cache-key",
             "deps=vllm/CMakeLists.txt",
             "--cache-key",
             "deps=vllm/cmake/external_projects",
+            "--cache-key",
+            "objs=vllm/CMakeLists.txt",
         ]) else {
             panic!("a server build with cluster caches parses")
         };
@@ -714,6 +724,7 @@ mod tests {
                 (c.name.as_str(), c.path.as_str(), c.read_only, c.scope, key)
             })
             .collect();
+        let cluster = crate::mcp::CacheScope::Cluster;
         assert_eq!(
             caches,
             [
@@ -721,15 +732,16 @@ mod tests {
                     "deps",
                     "/src/vllm/.deps",
                     false,
-                    crate::mcp::CacheScope::Cluster,
+                    cluster,
                     vec!["vllm/CMakeLists.txt", "vllm/cmake/external_projects"]
                 ),
+                ("pinned", "/opt/pinned", true, cluster, vec![]),
                 (
-                    "pinned",
-                    "/opt/pinned",
-                    true,
-                    crate::mcp::CacheScope::Cluster,
-                    vec![]
+                    "objs",
+                    "/src/vllm/build",
+                    false,
+                    cluster,
+                    vec!["vllm/CMakeLists.txt"]
                 ),
                 (
                     "ccache",
@@ -740,6 +752,8 @@ mod tests {
                 ),
             ]
         );
+        let newest: Vec<bool> = params.caches.iter().map(|c| c.restore_newest).collect();
+        assert_eq!(newest, [false, false, true, false]);
         let Ok(Cmd::Build(stray)) = parse(&[
             "build",
             "--server",
