@@ -8,7 +8,8 @@ cluster with a stock OIDC provider and plain RBAC.
 
 Tools: `whoami`, `queues_list`, `queue_describe`, `hardware_describe`, `workload_plan`,
 `workload_submit`, `workload_status`, `workload_list`, `workload_logs`, `workload_results`,
-`workload_stop`, `workload_resume`, `workload_scale`, `workload_delete`.
+`workload_stop`, `workload_resume`, `workload_scale`, `workload_delete`, `environment_create`,
+`environment_status`, `environment_apply`, `environment_delete`.
 
 Submittable kinds: batch/v1 Job, ray.io/v1 RayJob, leaderworkerset.x-k8s.io/v1 LeaderWorkerSet,
 apps/v1 Deployment, apps/v1 StatefulSet, jobset.x-k8s.io/v1alpha2 JobSet, kubeflow.org/v1
@@ -103,6 +104,40 @@ listed, not collected. The files are in the pod's log and are deleted with the p
 them before `finished_retention_seconds` passes, and before `workload_stop` or
 `workload_delete`. A Job that exceeds its `activeDeadlineSeconds` loses its pods and their
 files. `whoami` answers `results_max_bytes`, or null on a server that collects none.
+
+## Environments
+
+An environment is a disposable vcluster (ADR-0083) for running against a platform
+the cluster does not run: its own API server, CRDs and controllers in one host namespace, its pods
+on the host's nodes. The server provisions it through the LLMWorkloadEnvironment operator
+(`llm.redhat.com/v1alpha1`, mode `VCluster`) and reads the guest's kubeconfig from the object's
+status on each call; it never answers it.
+
+- `environment_create {name, queue, duration_seconds}` creates one in the call's namespace; its
+  pods are admitted through `queue`'s ClusterQueue. Lifetimes run from 15 minutes to 12 hours
+  (default 4); the operator deletes it at expiry.
+- `environment_status` answers the operator's conditions and expiry, and `ready` once the guest
+  answers and the backing namespace holds the operator's LocalQueue `default`. Otherwise
+  `problems` says why.
+- `environment_apply {name, objects}` server-side applies objects into the guest, in order, any
+  kind, stopping at the first refusal.
+- `environment_delete` deletes one this run created.
+- `workload_plan`, `workload_submit`, `workload_status`, `workload_logs`, `workload_scale`,
+  `workload_stop`, `workload_resume` and `workload_delete` take `environment`: the object is in the
+  guest's `default` namespace and the queue is the environment's. Queue positions and Kueue
+  Workloads are read in the backing namespace. A submit there creates no task, and `expose` is
+  refused.
+
+Before any write into a guest the server applies two MutatingAdmissionPolicies there: one stamps
+the environment's queue label on every pod, so the host's Kueue manages it; one removes
+`runAsUser` and `fsGroup` so the host assigns them, and sets `HOME=/tmp` where a container has
+none. Objects named `crucible-kueue-*` are refused by `environment_apply`.
+
+A call in an environment is checked on the `llmworkloadenvironments` object: `get` to read, `update`
+to act, `create` (and the queue) to create, `delete` to delete. The host needs the operator with its
+Kueue integration on; a guest administrator can remove the queue-stamping policy, so a host that
+must hold that line refuses unlabelled pods in the operator's namespaces with a
+ValidatingAdmissionPolicy.
 
 ## Tasks
 

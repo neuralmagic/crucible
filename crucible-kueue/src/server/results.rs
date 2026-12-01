@@ -122,7 +122,7 @@ impl KueueMcp {
                 name: args.name,
             });
         }
-        let mut pods = self.pods_of(ns, args.kind, &obj).await?;
+        let mut pods = self.pods_of(c, args.kind, &obj).await?;
         pods.retain(collector::collects);
         pods.sort_by(|a, b| {
             (&b.metadata.creation_timestamp, report::pod_name(a))
@@ -174,7 +174,7 @@ impl KueueMcp {
             limit_bytes: i64::try_from(log_cap(collector.max_bytes)).ok(),
             ..LogParams::default()
         };
-        let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
+        let api: Api<Pod> = Api::namespaced(self.objects(c), ns);
         let stream = api
             .log_stream(name, &lp)
             .await

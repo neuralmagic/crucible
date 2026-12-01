@@ -3,6 +3,7 @@
 //! Kubernetes RBAC's to decide, for the user the token names.
 
 use crate::config::PullSecret;
+use crate::environment::Guest;
 use crate::namespaces::Namespaces;
 use std::fmt;
 
@@ -69,6 +70,7 @@ macro_rules! dns_label_newtype {
 dns_label_newtype!(Namespace, "namespace");
 dns_label_newtype!(QueueName, "local queue");
 dns_label_newtype!(Manager, "manager name");
+dns_label_newtype!(EnvironmentName, "environment");
 
 impl Default for Manager {
     /// `crucible-kueue`.
@@ -209,6 +211,7 @@ impl Identity {
             launched_by: self.launched_by.clone(),
             kube_user: self.kube_user.clone(),
             pull_secrets: self.pull_secrets.clone(),
+            guest: None,
             served: Served(()),
         })
     }
@@ -234,7 +237,27 @@ pub struct Caller {
     pub launched_by: Launcher,
     pub kube_user: String,
     pub pull_secrets: Vec<PullSecret>,
+    /// The environment the call acts in; `namespace` is then the guest's.
+    pub guest: Option<Guest>,
     pub served: Served,
+}
+
+impl Caller {
+    /// The same caller acting in `guest`'s workload namespace.
+    pub fn in_guest(self, guest: Guest, namespace: Namespace) -> Self {
+        Self {
+            namespace,
+            guest: Some(guest),
+            ..self
+        }
+    }
+
+    /// The namespace this call's Kueue objects live in on the host.
+    pub fn kueue_namespace(&self) -> &str {
+        self.guest
+            .as_ref()
+            .map_or(self.namespace.as_str(), |g| g.backing.as_str())
+    }
 }
 
 #[cfg(test)]
@@ -248,6 +271,7 @@ impl Caller {
             launched_by: Launcher::parse("alice").unwrap(),
             kube_user: "alice-k8s".into(),
             pull_secrets: Vec::new(),
+            guest: None,
             served: Served::for_test(),
         }
     }

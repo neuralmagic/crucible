@@ -28,10 +28,10 @@ decision = """
 crucible-kueue serves environments next to workloads.
 
 - `environment_create` creates an `LLMWorkloadEnvironment` in mode `VCluster` in the call's namespace, as the server, once the caller may create those there and use the named LocalQueue. Its ClusterQueue is that LocalQueue's. It is labelled with the run like a workload and refused past the server's maximum duration.
-- `environment_status` answers the operator's conditions. Once the guest answers, the server applies its guest policies there: one stamps the environment's queue label on every pod, one removes `runAsUser` and `fsGroup` so the host assigns them and gives each container without `HOME` a writable one. The environment is `ready` only when those policies are in place and the host's Kueue selects the backing namespace and it holds the LocalQueue the operator made.
+- `environment_status` answers the operator's conditions, and `ready` once the guest answers and the host's Kueue will admit its pods. Before any write into the guest the server applies its guest policies there: one stamps the environment's queue label on every pod, one removes `runAsUser` and `fsGroup` so the host assigns them and gives each container without `HOME` a writable one.
 - `environment_apply` applies objects into the guest with server-side apply, any kind, so a run can install a platform there. Objects named like the server's guest policies are refused.
 - `environment_delete` deletes the `LLMWorkloadEnvironment`; the operator removes the backing namespace.
-- `workload_plan`, `workload_submit`, `workload_status`, `workload_logs` and `workload_delete` take `environment`. The object, its pods, events and logs are in the guest's `default` namespace; the queue is the environment's; its Kueue Workloads are read in the backing namespace.
+- `workload_plan`, `workload_submit`, `workload_status`, `workload_logs`, `workload_scale`, `workload_stop`, `workload_resume` and `workload_delete` take `environment`. The object, its pods, events and logs are in the guest's `default` namespace; the queue is the environment's; its Kueue Workloads are read in the backing namespace.
 
 The server reads the guest kubeconfig from the object's status on each call and uses it only for that call. It never answers it.
 """
@@ -46,7 +46,7 @@ Environments need the operator, with its Kueue integration on, and the landing n
 
 A guest's own controllers run as guest pods, so the platform a run installs uses its queue's CPU and memory quota.
 
-Plan fit and queue position for an environment's workloads read the backing namespace's queue; `workload_list`, scaling, stop and resume are not served in an environment.
+Plan fit and queue position for an environment's workloads read the backing namespace's queue. `workload_list` is not served in an environment, and a submit there creates no task.
 """
 
 [[content.alternatives]]

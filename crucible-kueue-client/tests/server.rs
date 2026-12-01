@@ -78,7 +78,14 @@ async fn a_tool_refusal_and_a_kubernetes_failure_are_tool_errors() {
     assert_eq!((status.as_str(), *retryable), ("error", true));
 
     let waited = client
-        .wait("Job", "train", "finished", None, Duration::from_secs(1))
+        .wait(
+            "Job",
+            "train",
+            "finished",
+            None,
+            None,
+            Duration::from_secs(1),
+        )
         .await
         .unwrap_err();
     assert!(

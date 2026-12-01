@@ -125,7 +125,8 @@ impl NativeClient {
             .map_err(raise)
     }
 
-    #[pyo3(signature = (kind, name, until, namespace, timeout_seconds))]
+    #[pyo3(signature = (kind, name, until, namespace, environment, timeout_seconds))]
+    #[allow(clippy::too_many_arguments)]
     fn wait<'py>(
         &self,
         py: Python<'py>,
@@ -133,13 +134,21 @@ impl NativeClient {
         name: String,
         until: String,
         namespace: Option<String>,
+        environment: Option<String>,
         timeout_seconds: f64,
     ) -> PyResult<Bound<'py, PyAny>> {
         let timeout = timeout(timeout_seconds)?;
         let client = self.client.clone();
         future_into_py(py, async move {
             client
-                .wait(&kind, &name, &until, namespace.as_deref(), timeout)
+                .wait(
+                    &kind,
+                    &name,
+                    &until,
+                    namespace.as_deref(),
+                    environment.as_deref(),
+                    timeout,
+                )
                 .await
                 .map(|value| value.to_string())
                 .map_err(raise)
@@ -181,7 +190,8 @@ impl NativeClient {
             .map_err(raise)
     }
 
-    #[pyo3(signature = (kind, name, until, namespace, timeout_seconds))]
+    #[pyo3(signature = (kind, name, until, namespace, environment, timeout_seconds))]
+    #[allow(clippy::too_many_arguments)]
     fn wait_blocking(
         &self,
         py: Python<'_>,
@@ -189,11 +199,19 @@ impl NativeClient {
         name: &str,
         until: &str,
         namespace: Option<&str>,
+        environment: Option<&str>,
         timeout_seconds: f64,
     ) -> PyResult<String> {
         let timeout = timeout(timeout_seconds)?;
         py.detach(|| {
-            get_runtime().block_on(self.client.wait(kind, name, until, namespace, timeout))
+            get_runtime().block_on(self.client.wait(
+                kind,
+                name,
+                until,
+                namespace,
+                environment,
+                timeout,
+            ))
         })
         .map(|value| value.to_string())
         .map_err(raise)

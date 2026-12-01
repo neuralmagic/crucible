@@ -25,6 +25,10 @@ pub const GUEST_NAMESPACE: &str = "default";
 pub const OPERATOR_QUEUE: &str = "default";
 /// Guest objects this server owns; `environment_apply` refuses to touch them.
 pub const POLICY_PREFIX: &str = "crucible-kueue-";
+
+pub const DEFAULT_SECONDS: u64 = 4 * 3600;
+
+pub const MAX_DURATION: Duration = Duration::from_secs(12 * 3600);
 const STAMP_QUEUE: &str = "crucible-kueue-stamp-queue";
 const HOST_IDS: &str = "crucible-kueue-host-ids";
 const GUEST_PORT: u16 = 443;
@@ -55,10 +59,19 @@ pub enum EnvError {
     Incomplete { index: usize, field: &'static str },
     #[error("{kind} {name} is this server's own guest policy and cannot be applied")]
     Reserved { kind: String, name: String },
-    #[error("the guest serves no {api_version} {kind}; apply its CustomResourceDefinition first")]
-    UnknownKind { api_version: String, kind: String },
-    #[error("the guest refused {kind} {name}: {source}")]
+    #[error(
+        "object {index}: the guest serves no {api_version} {kind}; apply its CustomResourceDefinition first (the objects before it were applied)"
+    )]
+    UnknownKind {
+        index: usize,
+        api_version: String,
+        kind: String,
+    },
+    #[error(
+        "object {index}: the guest refused {kind} {name} (the objects before it were applied): {source}"
+    )]
     Apply {
+        index: usize,
         kind: String,
         name: String,
         #[source]
@@ -209,9 +222,10 @@ pub async fn guest(obj: &DynamicObject) -> Result<Guest, EnvError> {
         .map_err(|e| bad(format!("not base64: {e}")))?;
     let yaml = String::from_utf8(yaml).map_err(|e| bad(format!("not UTF-8: {e}")))?;
     let kubeconfig = Kubeconfig::from_yaml(&yaml).map_err(|e| bad(e.to_string()))?;
-    let mut config = kube::Config::from_custom_kubeconfig(kubeconfig, &KubeConfigOptions::default())
-        .await
-        .map_err(|e| bad(e.to_string()))?;
+    let mut config =
+        kube::Config::from_custom_kubeconfig(kubeconfig, &KubeConfigOptions::default())
+            .await
+            .map_err(|e| bad(e.to_string()))?;
     let service = format!("{name}.{backing}");
     config.cluster_url = format!("https://{service}.svc:{GUEST_PORT}")
         .parse()
@@ -228,6 +242,18 @@ pub async fn guest(obj: &DynamicObject) -> Result<Guest, EnvError> {
         backing,
         queue,
     })
+}
+
+/// The name the guest's syncer gives a guest object on the host: `<name>-x-<namespace>-x-<vcluster>`,
+/// cut to 52 characters plus a digest of the whole when longer than a label.
+pub fn host_name(name: &str, namespace: &str, vcluster: &str) -> String {
+    use sha2::Digest;
+    let full = format!("{name}-x-{namespace}-x-{vcluster}");
+    if full.len() <= 63 {
+        return full;
+    }
+    let digest = hex::encode(sha2::Sha256::digest(full.as_bytes()));
+    format!("{}-{}", &full[..52], &digest[..10])
 }
 
 /// The guest admission policies the server keeps in every environment: every pod names the
@@ -340,19 +366,17 @@ pub fn check_reserved(objects: &[Value]) -> Result<(), EnvError> {
     Ok(())
 }
 
-/// Server-side applies `objects` into the guest in order, stopping at the first refusal. A
-/// namespaced object without a namespace goes to [`GUEST_NAMESPACE`].
+/// Server-side applies `objects` into the guest in order, stopping at the first refusal, whose
+/// error names the object's index. A namespaced object without a namespace goes to
+/// [`GUEST_NAMESPACE`].
 pub async fn apply(
     client: &kube::Client,
     manager: &str,
     objects: &[Value],
-) -> Result<Vec<Applied>, (Vec<Applied>, EnvError)> {
+) -> Result<Vec<Applied>, EnvError> {
     let mut applied = Vec::new();
     for (index, object) in objects.iter().enumerate() {
-        match apply_one(client, manager, index, object).await {
-            Ok(done) => applied.push(done),
-            Err(e) => return Err((applied, e)),
-        }
+        applied.push(apply_one(client, manager, index, object).await?);
     }
     Ok(applied)
 }
@@ -368,6 +392,7 @@ async fn apply_one(
     let (resource, caps) = kube::discovery::pinned_kind(client, &t.gvk)
         .await
         .map_err(|_| EnvError::UnknownKind {
+            index,
             api_version: api_version.clone(),
             kind: t.gvk.kind.clone(),
         })?;
@@ -383,13 +408,18 @@ async fn apply_one(
     if let (Some(ns), Some(meta)) = (&namespace, body.get_mut("metadata")) {
         meta["namespace"] = json!(ns);
     }
-    api.patch(&t.name, &PatchParams::apply(manager).force(), &Patch::Apply(&body))
-        .await
-        .map_err(|source| EnvError::Apply {
-            kind: t.gvk.kind.clone(),
-            name: t.name.clone(),
-            source,
-        })?;
+    api.patch(
+        &t.name,
+        &PatchParams::apply(manager).force(),
+        &Patch::Apply(&body),
+    )
+    .await
+    .map_err(|source| EnvError::Apply {
+        index,
+        kind: t.gvk.kind.clone(),
+        name: t.name.clone(),
+        source,
+    })?;
     Ok(Applied {
         api_version,
         kind: t.gvk.kind,
@@ -453,22 +483,41 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_pod_is_found_on_the_host_under_the_syncers_name() {
+        assert_eq!(
+            host_name("qwen-kserve-658c6c9b-8dpr4", "default", "rp-proto"),
+            "qwen-kserve-658c6c9b-8dpr4-x-default-x-rp-proto"
+        );
+        assert_eq!(
+            host_name(
+                "ai-gateway-controller-59899b6864-6wknb",
+                "envoy-ai-gateway-system",
+                "rp-proto"
+            ),
+            "ai-gateway-controller-59899b6864-6wknb-x-envoy-ai-ga-8be5279f7d"
+        );
+    }
+
+    #[test]
     fn every_guest_pod_names_the_environments_queue() {
         let queue = QueueName::parse("default").unwrap();
         let policies = policies(&queue);
         let stamp = policies
             .iter()
-            .find(|p| p["metadata"]["name"] == STAMP_QUEUE && p["kind"] == "MutatingAdmissionPolicy")
+            .find(|p| {
+                p["metadata"]["name"] == STAMP_QUEUE && p["kind"] == "MutatingAdmissionPolicy"
+            })
             .unwrap();
         let expression = stamp["spec"]["mutations"][0]["applyConfiguration"]["expression"]
             .as_str()
             .unwrap();
         assert!(expression.contains(&format!("\"{QUEUE_LABEL}\": \"default\"")));
-        assert!(
-            policies
-                .iter()
-                .all(|p| p["metadata"]["name"].as_str().unwrap().starts_with(POLICY_PREFIX))
-        );
+        assert!(policies.iter().all(|p| {
+            p["metadata"]["name"]
+                .as_str()
+                .unwrap()
+                .starts_with(POLICY_PREFIX)
+        }));
     }
 
     #[test]
@@ -483,7 +532,10 @@ mod tests {
         let nameless = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {}});
         assert!(matches!(
             check_reserved(&[nameless]),
-            Err(EnvError::Incomplete { field: "metadata.name", .. })
+            Err(EnvError::Incomplete {
+                field: "metadata.name",
+                ..
+            })
         ));
     }
 
@@ -492,6 +544,9 @@ mod tests {
         let max = Duration::from_secs(8 * 3600);
         assert!(check_duration(600, max).is_err());
         assert!(check_duration(9 * 3600, max).is_err());
-        assert_eq!(check_duration(3600, max).unwrap(), Duration::from_secs(3600));
+        assert_eq!(
+            check_duration(3600, max).unwrap(),
+            Duration::from_secs(3600)
+        );
     }
 }
