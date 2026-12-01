@@ -77,6 +77,13 @@ answers what was written by then, so a pod that crashes and is deleted during th
 its end. A caller that repeats the call with `since_time` set to the last time it saw reads a log
 as it is written.
 
+To read one pod's whole log, name `pod` (and `container`, or its default container is read) and
+pass `offset: 0`; the answer holds `max_bytes` of the log from that byte, `next_offset` to pass
+next, and `eof`, with the log's `size` once it is reached. Pages end on a character boundary.
+`previous`, `since_time` and `timestamps` apply; `grep`, `tail_lines`, `since_seconds` and
+`follow_seconds` are refused with it. The Kubernetes log API reads only from a log's start, so
+each page reads and skips the bytes before `offset`.
+
 `workload_plan` and `workload_submit` take `results`, an absolute directory path in a Job's
 containers. The server mounts an `emptyDir` there in each of them and adds a `crucible-results`
 sidecar (an init container that restarts always, Kubernetes 1.29 and later) running this

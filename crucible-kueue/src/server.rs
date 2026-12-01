@@ -105,6 +105,8 @@ pub enum ToolError {
     SinceTime { got: String, reason: String },
     #[error("since_time and since_seconds both given; a log read starts at one of them")]
     TwoSinces,
+    #[error("offset pages one pod's whole log: {fix}")]
+    Offset { fix: &'static str },
     #[error(
         "a Service named {name} already exists and is not this {kind}'s; delete it or pick another name"
     )]
@@ -174,6 +176,7 @@ impl ToolError {
             | Self::NoResults { .. }
             | Self::SinceTime { .. }
             | Self::TwoSinces
+            | Self::Offset { .. }
             | Self::NotStopped { .. }
             | Self::NotScalable { .. }
             | Self::NotStoppable { .. }
@@ -622,8 +625,9 @@ pub struct LogArgs {
     /// Keep only lines containing this text (case-sensitive), applied before the byte budget.
     #[serde(default)]
     pub grep: Option<String>,
-    /// Total bytes of log text across all pods (default 16384, max 1048576). Each pod keeps the
-    /// end of its log; `bytes_omitted` counts what was cut from the front.
+    /// Total bytes of log text across all pods (default 16384, max 1048576), or the page size
+    /// with offset. Each pod keeps the end of its log; `bytes_omitted` counts what was cut from
+    /// the front.
     #[serde(default)]
     #[schemars(range(min = 1024, max = 1048576))]
     pub max_bytes: Option<usize>,
@@ -643,6 +647,10 @@ pub struct LogArgs {
     /// Start each line with the RFC 3339 time it was written.
     #[serde(default)]
     pub timestamps: bool,
+    /// Read the named pod's log from this byte, max_bytes at a time, in place of its tail. Each
+    /// answer gives next_offset to pass next and eof; start at 0 to read the whole log.
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2346,7 +2354,7 @@ impl KueueMcp {
     }
 
     #[tool(
-        description = "Tail container logs of a workload's pods within a byte budget (16 KiB by default, up to 1 MiB): failed pods first, then a RayJob's head and submitter or a LeaderWorkerSet's leader. Filter with grep and since_seconds or since_time. With follow_seconds it keeps reading for that long, so a pod that dies meanwhile is read to its end.",
+        description = "Tail container logs of a workload's pods within a byte budget (16 KiB by default, up to 1 MiB): failed pods first, then a RayJob's head and submitter or a LeaderWorkerSet's leader. Filter with grep and since_seconds or since_time. With follow_seconds it keeps reading for that long, so a pod that dies meanwhile is read to its end. To read one pod's whole log, name the pod and pass offset 0, then each answer's next_offset until eof; max_bytes is the page size.",
         annotations(
             title = "Workload logs",
             read_only_hint = true,
@@ -2368,6 +2376,7 @@ impl KueueMcp {
                         .served_caller(&parts, args.namespace.as_deref())
                         .await?;
                     let ns = c.namespace.as_str();
+                    let page = log_page_request(&args)?;
                     let obj = self.get_object(&c, args.kind, &args.name).await?;
                     let mut pods = self.pods_of(ns, args.kind, &obj).await?;
                     if let Some(want) = &args.pod {
@@ -2393,10 +2402,7 @@ impl KueueMcp {
                     } else {
                         DEFAULT_TAIL
                     };
-                    let budget = args
-                        .max_bytes
-                        .unwrap_or(DEFAULT_LOG_BUDGET)
-                        .clamp(MIN_LOG_BUDGET, MAX_LOG_BYTES as usize);
+                    let budget = log_budget(args.max_bytes);
                     let since_time = match args.since_time.as_deref() {
                         None => None,
                         Some(_) if args.since_seconds.is_some() => {
@@ -2409,6 +2415,19 @@ impl KueueMcp {
                             }
                         })?),
                     };
+                    if let (Some(page), [pod]) = (page, pods.as_slice()) {
+                        let lp = LogParams {
+                            container: args
+                                .container
+                                .clone()
+                                .or_else(|| report::default_container(pod)),
+                            since_time,
+                            timestamps: args.timestamps,
+                            previous: args.previous,
+                            ..LogParams::default()
+                        };
+                        return self.log_page(ns, args.kind, pod, lp, page).await;
+                    }
                     let tail_lines = match (args.tail_lines, since_time) {
                         (None, Some(_)) => None,
                         (lines, _) => Some(lines.unwrap_or(default_tail).clamp(1, MAX_TAIL)),
@@ -2671,6 +2690,140 @@ impl KueueMcp {
             .await,
         )
     }
+}
+
+impl KueueMcp {
+    async fn log_page(
+        &self,
+        ns: &str,
+        kind: WorkloadKind,
+        pod: &Pod,
+        mut lp: LogParams,
+        req: PageRequest,
+    ) -> Result<Value, ToolError> {
+        let name = report::pod_name(pod);
+        let failed = |source| KubeError::api("read logs of", name.to_string(), source);
+        lp.limit_bytes = Some(req.limit_bytes);
+        let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
+        let stream = api.log_stream(name, &lp).await.map_err(failed)?;
+        let read = read_log_page(stream, req)
+            .await
+            .map_err(|e| failed(kube::Error::ReadEvents(e)))?;
+        let mut body = json!({
+            "pod": name,
+            "role": report::role(kind, pod),
+            "phase": report::pod_state(pod),
+            "offset": req.offset,
+            "page_bytes": req.page,
+            "log": read.log,
+            "next_offset": read.next_offset,
+            "eof": read.size.is_some(),
+        });
+        if let Some(c) = lp.container {
+            body["container"] = json!(c);
+        }
+        if let Some(size) = read.size {
+            body["size"] = json!(size);
+        }
+        Ok(body)
+    }
+}
+
+/// The byte offset and page size of a paged log read, refused when the call does not name
+/// exactly one pod or narrows the log in a way that moves byte positions between calls.
+fn log_page_request(args: &LogArgs) -> Result<Option<PageRequest>, ToolError> {
+    let Some(offset) = args.offset else {
+        return Ok(None);
+    };
+    let fix = if args.pod.is_none() {
+        "name the pod to read"
+    } else if args.grep.is_some() {
+        "drop grep"
+    } else if args.tail_lines.is_some() {
+        "drop tail_lines"
+    } else if args.since_seconds.is_some() {
+        "drop since_seconds, or use since_time"
+    } else if args.follow_seconds.is_some() {
+        "drop follow_seconds"
+    } else {
+        let page = log_budget(args.max_bytes);
+        let limit_bytes = offset
+            .checked_add(page + 1)
+            .and_then(|end| i64::try_from(end).ok())
+            .ok_or(ToolError::Offset {
+                fix: "pass an offset a previous answer gave",
+            })?;
+        return Ok(Some(PageRequest {
+            offset,
+            page,
+            limit_bytes,
+        }));
+    };
+    Err(ToolError::Offset { fix })
+}
+
+fn log_budget(max_bytes: Option<usize>) -> usize {
+    max_bytes
+        .unwrap_or(DEFAULT_LOG_BUDGET)
+        .clamp(MIN_LOG_BUDGET, MAX_LOG_BYTES as usize)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageRequest {
+    offset: usize,
+    page: usize,
+    /// One byte past the page, so a full page shows whether the log goes on.
+    limit_bytes: i64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LogPage {
+    log: String,
+    next_offset: usize,
+    /// The log's length in bytes, known once the page reaches its end.
+    size: Option<usize>,
+}
+
+/// The `page` bytes of `log` from `offset`, ending on a UTF-8 character boundary, holding at
+/// most one page in memory.
+async fn read_log_page(
+    log: impl futures_util::AsyncRead,
+    PageRequest { offset, page, .. }: PageRequest,
+) -> std::io::Result<LogPage> {
+    use futures_util::AsyncReadExt;
+    let mut log = std::pin::pin!(log);
+    let mut skipped = 0;
+    let mut kept: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 16 * 1024];
+    while kept.len() <= page {
+        let n = log.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let skip = (offset - skipped).min(n);
+        skipped += skip;
+        let rest = &chunk[skip..n];
+        let take = (page + 1 - kept.len()).min(rest.len());
+        kept.extend_from_slice(&rest[..take]);
+    }
+    if kept.len() <= page {
+        return Ok(LogPage {
+            log: String::from_utf8_lossy(&kept).into_owned(),
+            next_offset: skipped + kept.len(),
+            size: Some(skipped + kept.len()),
+        });
+    }
+    kept.truncate(page);
+    let cut = (page.saturating_sub(3)..page)
+        .rev()
+        .find(|&i| kept[i] & 0xC0 != 0x80)
+        .filter(|&i| std::str::from_utf8(&kept[i..]).is_err_and(|e| e.error_len().is_none()))
+        .unwrap_or(page);
+    Ok(LogPage {
+        log: String::from_utf8_lossy(&kept[..cut]).into_owned(),
+        next_offset: skipped + cut,
+        size: None,
+    })
 }
 
 /// What `pod` writes to its log until `until` or until its log ends, keeping at most the last
@@ -3801,5 +3954,114 @@ mod tests {
                 "missing {want} in {names:?}"
             );
         }
+    }
+
+    async fn paged(log: &[u8], page: usize) -> Vec<LogPage> {
+        let mut pages = Vec::new();
+        let mut offset = 0;
+        loop {
+            let read = futures_util::io::Cursor::new(log.to_vec());
+            let got = read_log_page(
+                read,
+                PageRequest {
+                    offset,
+                    page,
+                    limit_bytes: 0,
+                },
+            )
+            .await
+            .unwrap();
+            offset = got.next_offset;
+            let done = got.size.is_some();
+            pages.push(got);
+            if done {
+                return pages;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn following_next_offset_from_zero_reads_a_whole_log_larger_than_one_read() {
+        let log: String = (0..4000).map(|i| format!("line {i} é\n")).collect();
+        let pages = paged(log.as_bytes(), 1024).await;
+        assert!(pages.len() > 40);
+        assert!(pages.iter().all(|p| p.log.len() <= 1024));
+        assert_eq!(
+            pages.iter().map(|p| p.log.as_str()).collect::<String>(),
+            log
+        );
+        assert_eq!(pages.last().unwrap().size, Some(log.len()));
+        assert!(pages[..pages.len() - 1].iter().all(|p| p.size.is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_page_ends_before_a_character_it_would_split() {
+        let log = "é".repeat(1000);
+        let pages = paged(log.as_bytes(), 1025).await;
+        assert_eq!(pages[0].next_offset, 1024);
+        assert_eq!(pages[0].log, "é".repeat(512));
+        assert_eq!(
+            pages.iter().map(|p| p.log.as_str()).collect::<String>(),
+            log
+        );
+    }
+
+    #[tokio::test]
+    async fn an_offset_past_the_end_answers_an_empty_last_page_with_the_size() {
+        let read = futures_util::io::Cursor::new(b"short log\n".to_vec());
+        let got = read_log_page(
+            read,
+            PageRequest {
+                offset: 4096,
+                page: 1024,
+                limit_bytes: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            got,
+            LogPage {
+                log: String::new(),
+                next_offset: 10,
+                size: Some(10),
+            }
+        );
+    }
+
+    #[test]
+    fn an_offset_needs_one_named_pod_and_a_log_whose_bytes_stay_put() {
+        let args = |extra: Value| -> LogArgs {
+            let mut v = json!({"kind": "Job", "name": "j", "pod": "j-0", "offset": 0});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(v).unwrap()
+        };
+        let refused = |extra: Value| match log_page_request(&args(extra)) {
+            Err(ToolError::Offset { fix }) => fix,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refused(json!({"pod": null})), "name the pod to read");
+        assert_eq!(refused(json!({"grep": "x"})), "drop grep");
+        assert_eq!(refused(json!({"tail_lines": 5})), "drop tail_lines");
+        assert!(refused(json!({"since_seconds": 5})).contains("since_time"));
+        assert_eq!(refused(json!({"follow_seconds": 5})), "drop follow_seconds");
+        assert!(refused(json!({"offset": usize::MAX})).contains("previous answer"));
+        assert_eq!(
+            log_page_request(&args(
+                json!({"since_time": "2026-01-01T00:00:00Z", "max_bytes": 1 << 30})
+            ))
+            .unwrap(),
+            Some(PageRequest {
+                offset: 0,
+                page: 1024 * 1024,
+                limit_bytes: 1024 * 1024 + 1,
+            })
+        );
+        assert_eq!(
+            log_page_request(&args(json!({"offset": null}))).unwrap(),
+            None
+        );
     }
 }
