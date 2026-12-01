@@ -175,35 +175,51 @@ impl KueueMcp {
             ..LogParams::default()
         };
         let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
-        let stream = api
-            .log_stream(name, &lp)
-            .await
-            .map_err(|source| KubeError::api("read the results of", name.to_string(), source))?;
-        let mut lines = stream.lines();
+        let timeout = std::time::Duration::from_secs(crate::server::MAX_WAIT_SECONDS);
         let mut reader = Reader::new(collector.max_bytes);
         let mut damage = None;
-        while let Some(line) = lines.next().await {
-            let read = match line {
-                Ok(line) => reader.line(&line).map_err(|e| e.to_string()),
-                Err(e) => Err(format!("reading the collector's log: {e}")),
-            };
-            if let Err(e) = read {
-                damage = Some(e);
-                break;
+        let streamed = tokio::time::timeout(timeout, async {
+            let stream = api.log_stream(name, &lp).await.map_err(|source| {
+                KubeError::api("read the results of", name.to_string(), source)
+            })?;
+            let mut lines = stream.lines();
+            while let Some(line) = lines.next().await {
+                let read = match line {
+                    Ok(line) => reader.line(&line).map_err(|e| e.to_string()),
+                    Err(e) => Err(format!("reading the collector's log: {e}")),
+                };
+                if let Err(e) = read {
+                    damage = Some(e);
+                    break;
+                }
+                if reader.ended() || (!read_all && reader.listed()) {
+                    break;
+                }
             }
-            if reader.ended() || (!read_all && reader.listed()) {
-                break;
-            }
+            Ok::<(), ToolError>(())
+        })
+        .await;
+        match streamed {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => damage = Some("timed out reading the collector's log".to_string()),
         }
 
         body["files"] = json!(reader.files);
         body["unread"] = json!(reader.unread);
-        body["total_bytes"] = json!(reader.files.iter().map(|f| f.bytes).sum::<u64>());
+        body["total_bytes"] = json!(
+            reader
+                .files
+                .iter()
+                .map(|f| f.bytes)
+                .fold(0u64, u64::saturating_add)
+        );
         let failed = |body: &mut Value, error: String| {
             body["state"] = json!("failed");
             body["error"] = json!(error);
         };
-        match (&reader.state, damage) {
+        let state = reader.state.clone();
+        match (state, damage) {
             (_, Some(error)) => failed(&mut body, error),
             (State::Withheld(reason), _) => {
                 body["state"] = json!("withheld");
@@ -231,7 +247,15 @@ impl KueueMcp {
             (State::Archive | State::Complete, _) => {
                 body["state"] = json!("collected");
                 if let Some(wanted) = wanted {
-                    match reader.unpack() {
+                    let unpacked = tokio::task::spawn_blocking(move || reader.unpack())
+                        .await
+                        .map_err(|e| {
+                            ToolError::Kube(KubeError::Decode {
+                                what: format!("the results of {name}"),
+                                source: serde_json::Error::io(std::io::Error::other(e.to_string())),
+                            })
+                        })?;
+                    match unpacked {
                         Err(e) => failed(&mut body, e.to_string()),
                         Ok(files) => {
                             let budget = args

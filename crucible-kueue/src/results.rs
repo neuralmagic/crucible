@@ -81,16 +81,19 @@ struct Found {
     bytes: u64,
 }
 
+const MAX_DEPTH: usize = 64;
+
 #[derive(Default)]
 struct Walk {
     files: Vec<Found>,
     unread: Vec<Unread>,
+    dirs_visited: usize,
     overflowed: bool,
 }
 
 impl Walk {
     fn full(&mut self) -> bool {
-        if self.files.len() + self.unread.len() >= MAX_FILES {
+        if self.files.len() + self.unread.len() >= MAX_FILES || self.dirs_visited >= MAX_FILES {
             self.overflowed = true;
         }
         self.overflowed
@@ -103,7 +106,12 @@ impl Walk {
         });
     }
 
-    fn visit(&mut self, dir: &Path, prefix: &str) {
+    fn visit(&mut self, dir: &Path, prefix: &str, depth: usize) {
+        if depth >= MAX_DEPTH || self.full() {
+            self.overflowed = true;
+            return;
+        }
+        self.dirs_visited += 1;
         let shown = || match prefix {
             "" => ".".to_string(),
             p => p.to_string(),
@@ -129,7 +137,7 @@ impl Walk {
             let full = entry.path();
             match fs::symlink_metadata(&full) {
                 Err(e) => self.unread(path, e),
-                Ok(meta) if meta.is_dir() => self.visit(&full, &path),
+                Ok(meta) if meta.is_dir() => self.visit(&full, &path, depth + 1),
                 Ok(meta) if meta.is_file() => match File::open(&full) {
                     Ok(_) => self.files.push(Found {
                         path,
@@ -215,7 +223,7 @@ fn archive(files: &[Found], out: &mut impl Write) -> io::Result<(String, u64)> {
 /// total at most `limit` bytes. An archive that breaks off is an error, after its record.
 pub fn write(dir: &Path, limit: u64, out: &mut impl Write) -> io::Result<()> {
     let mut walk = Walk::default();
-    walk.visit(dir, "");
+    walk.visit(dir, "", 0);
     for found in &walk.files {
         record(
             out,
@@ -395,8 +403,12 @@ impl Reader {
         let mut tar =
             tar::Archive::new(GzDecoder::new(self.archive.as_slice()).take(self.tar_cap()));
         let mut out = Vec::new();
+        let mut total: u64 = 0;
         for entry in tar.entries().map_err(unpack)? {
-            let mut entry = entry.map_err(unpack)?;
+            if out.len() >= MAX_FILES {
+                return Err(Damaged::Unpack("too many files in archive".into()));
+            }
+            let entry = entry.map_err(unpack)?;
             let path = entry
                 .path()
                 .map_err(unpack)?
@@ -406,8 +418,15 @@ impl Reader {
             if !entry.header().entry_type().is_file() || !confined(&path) {
                 return Err(Damaged::Path(path));
             }
+            let remaining = self.limit.saturating_sub(total);
             let mut data = Vec::new();
-            entry.read_to_end(&mut data).map_err(unpack)?;
+            let mut limited = entry.take(remaining.saturating_add(1));
+            limited.read_to_end(&mut data).map_err(unpack)?;
+            let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+            total = total.saturating_add(len);
+            if total > self.limit {
+                return Err(Damaged::Unpack("archive exceeds size limit".into()));
+            }
             out.push((path, data));
         }
         Ok(out)
@@ -670,5 +689,15 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "{\"results\":\"file\",\"path\":\"a\\nb\",\"bytes\":3}\n"
         );
+    }
+
+    #[test]
+    fn unpack_refuses_archive_exceeding_byte_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("big.bin"), vec![b'a'; 128]).unwrap();
+        let log = collected(dir.path(), 1024);
+        let reader = read(&log, 64).unwrap();
+        assert_eq!(reader.state, State::Complete);
+        assert!(matches!(reader.unpack(), Err(Damaged::Unpack(_))));
     }
 }
