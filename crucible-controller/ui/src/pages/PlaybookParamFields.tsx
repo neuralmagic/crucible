@@ -111,7 +111,7 @@ export function PlaybookParamFields({
       const value = field.value;
       const listed = offered.includes(value);
       const other = spec.allowOther && (typing.has(spec.name) || (value !== '' && !listed));
-      const blank = spec.required && spec.defaultValue !== null && listed ? [] : [{ value: '', label: spec.required ? 'Select…' : '—' }];
+      const blank = spec.required && spec.defaultValue !== null && listed ? [] : [{ value: '', label: spec.required ? 'Select…' : placeholder || '—' }];
       const stale = !listed && value !== '' && !spec.allowOther ? [{ value, label: `${value} (not offered)` }] : [];
       const options = [
         ...blank,
