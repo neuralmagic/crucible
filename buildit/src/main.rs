@@ -150,6 +150,9 @@ pub struct LogsArgs {
     /// Output cap in bytes (default 16384, max 65536)
     #[arg(long)]
     pub max_bytes: Option<u64>,
+    /// Print the log verbatim from this byte offset instead of lines; continue from next_offset until eof
+    #[arg(long, conflicts_with_all = ["grep", "from_line", "to_line", "tail"])]
+    pub offset: Option<u64>,
     #[command(flatten)]
     pub server: ServerArg,
 }
@@ -542,6 +545,7 @@ async fn main() -> Result<ExitCode> {
                 to_line,
                 tail,
                 max_bytes,
+                offset,
                 server,
             } = *args;
             let call = Call::Logs(LogsParams {
@@ -553,6 +557,7 @@ async fn main() -> Result<ExitCode> {
                 to_line,
                 tail_lines: tail,
                 max_bytes,
+                offset,
             });
             return Ok(remote(&server.server, Ok(call)).await);
         }
