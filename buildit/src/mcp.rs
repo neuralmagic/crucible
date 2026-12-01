@@ -606,9 +606,9 @@ fn cache_mounts(caches: &[CacheSpec]) -> Result<Vec<jobs::RunMount>> {
             if !names.insert(c.name.as_str()) || !paths.insert(c.path.as_str()) {
                 bail!("cache {:?} at {:?} repeats a name or path", c.name, c.path);
             }
-            if !c.key.is_empty() && c.scope != CacheScope::Cluster {
+            if (!c.key.is_empty() || c.restore_newest) && c.scope != CacheScope::Cluster {
                 bail!(
-                    "cache {:?} has a key, which only a cluster cache uses",
+                    "cache {:?} has a key or restore_newest, which only a cluster cache uses",
                     c.name
                 );
             }
@@ -780,6 +780,24 @@ impl SnapshotUse {
     }
 }
 
+/// Which snapshot a build restores a cluster cache from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotRestore {
+    /// Only the one under its key; a builder pod's copy under another key is emptied.
+    Key,
+    /// The one under its key, else the newest under its name; a builder pod's copy is kept.
+    Newest,
+}
+
+impl SnapshotRestore {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Key => "key",
+            Self::Newest => "newest",
+        }
+    }
+}
+
 /// A build's cluster caches: the snapshot plan, and the header its saves send.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Snapshots {
@@ -855,9 +873,14 @@ impl SharedCache {
                 (Some(_), false) => SnapshotUse::Save,
                 _ => SnapshotUse::Restore,
             };
+            let restore = match c.key.is_empty() || c.restore_newest {
+                true => SnapshotRestore::Newest,
+                false => SnapshotRestore::Key,
+            };
             snapshots.plan.push_str(&format!(
-                "{name} {key} {root}/{name} {}\n",
+                "{name} {key} {root}/{name} {} {}\n",
                 used.as_str(),
+                restore.as_str(),
                 name = c.name
             ));
             if used == SnapshotUse::Save {
@@ -1052,6 +1075,10 @@ pub struct CacheSpec {
     /// the cache holds, such as the files that pin its sources. Their hash keys its snapshot
     #[serde(default)]
     pub key: Vec<String>,
+    /// For a "cluster" cache with a `key`: when no snapshot has its key, restore the newest one
+    /// under its name, for contents a build tolerates stale, such as compiler outputs
+    #[serde(default)]
+    pub restore_newest: bool,
 }
 
 /// Where a cache lives between builds.
@@ -1063,8 +1090,9 @@ pub enum CacheScope {
     /// In the sandbox's builder pod, for its later builds there
     #[default]
     Pod,
-    /// Also in the shared cache. A new builder pod starts from the snapshot under its key, or
-    /// else the newest one, and a build that may write to the shared cache saves it under its key
+    /// Also in the shared cache. A build starts from the snapshot under its key, or with
+    /// `restore_newest` or no `key` else the newest one, and a build that may write to the
+    /// shared cache saves it under its key
     Cluster,
 }
 
@@ -5098,6 +5126,7 @@ mod tests {
             read_only,
             scope,
             key: key.iter().map(|k| k.to_string()).collect(),
+            restore_newest: false,
         };
         let caches = [
             spec("deps", false, CacheScope::Cluster, &["vllm/cmake"]),
@@ -5110,7 +5139,7 @@ mod tests {
         let pinned = crate::context::cache_key("pinned", &tar, &[]).unwrap();
         let plan = |uses: [&str; 2]| {
             format!(
-                "deps {deps} {CACHE_ROOT}/deps {}\npinned {pinned} {CACHE_ROOT}/pinned {}\n",
+                "deps {deps} {CACHE_ROOT}/deps {} key\npinned {pinned} {CACHE_ROOT}/pinned {} newest\n",
                 uses[0], uses[1]
             )
         };
@@ -5147,6 +5176,17 @@ mod tests {
                 .snapshots(&caches[2..], &tar, Starter::Run, CACHE_ROOT)
                 .unwrap(),
             Snapshots::default()
+        );
+        let stale = CacheSpec {
+            restore_newest: true,
+            ..caches[0].clone()
+        };
+        assert_eq!(
+            cache(CacheWriters::None)
+                .snapshots(&[stale], &tar, Starter::Run, CACHE_ROOT)
+                .unwrap()
+                .plan,
+            format!("deps {deps} {CACHE_ROOT}/deps restore newest\n")
         );
         assert_eq!(
             cache(CacheWriters::Run).base(),
@@ -5445,6 +5485,7 @@ mod tests {
             read_only,
             scope: CacheScope::Pod,
             key: Vec::new(),
+            restore_newest: false,
         };
         let ok = cache_mounts(&[
             spec("ccache", "/root/.cache/ccache", false),
@@ -5499,6 +5540,10 @@ mod tests {
             keyed(CacheScope::Cluster, "/vllm/cmake"),
             keyed(CacheScope::Cluster, "vllm/../cmake"),
             keyed(CacheScope::Cluster, "."),
+            CacheSpec {
+                restore_newest: true,
+                ..spec("deps", "/src/vllm/.deps", false)
+            },
         ] {
             assert!(cache_mounts(std::slice::from_ref(&bad)).is_err(), "{bad:?}");
         }
@@ -5910,6 +5955,7 @@ mod tests {
                 read_only: false,
                 scope: CacheScope::Pod,
                 key: Vec::new(),
+                restore_newest: false,
             }]
         };
         let build = |token: &'static str, nonce: String| {
@@ -6147,7 +6193,8 @@ mod tests {
         };
         let cache = format!("deps-{run}");
         let deps = serde_json::json!([
-            { "name": cache, "path": "/deps", "scope": "cluster", "key": ["pins.txt"] }
+            { "name": cache, "path": "/deps", "scope": "cluster", "key": ["pins.txt"],
+              "restore_newest": true }
         ]);
 
         let (first, status, log) = build(serde_json::json!({
@@ -6532,6 +6579,7 @@ mod tests {
                                 read_only: false,
                                 scope: CacheScope::Cluster,
                                 key: vec!["pins.txt".to_string()],
+                                restore_newest: true,
                             }],
                             ccache: false,
                             builder: None,
@@ -6571,7 +6619,8 @@ mod tests {
             async move {
                 let args = serde_json::json!({
                     "context": "svc", "timeout_s": 600,
-                    "caches": [{ "name": "deps", "path": "/deps", "scope": "cluster", "key": ["pins.txt"] }],
+                    "caches": [{ "name": "deps", "path": "/deps", "scope": "cluster", "key": ["pins.txt"],
+                                 "restore_newest": true }],
                     "build_args": { "NONCE": nonce },
                 });
                 let started = call(&addr, token, "build", args).await.unwrap();

@@ -256,12 +256,16 @@ every `RUN` step. A build pod starts empty, so a cache outlives its build only w
 
 ```mermaid
 flowchart TD
-    S["build starts"] --> K{"snapshot under<br/>this key?"}
+    S["build starts"] --> P{"pod's copy has this key,<br/>or the cache falls back?"}
+    P -- yes --> B["build"]
+    P -- no --> K{"snapshot under<br/>this key?"}
     K -- yes --> RK["restore it"]
-    K -- no --> N{"any snapshot<br/>under the name?"}
+    K -- no --> F{"cache falls<br/>back?"}
+    F -- yes --> N{"any snapshot<br/>under the name?"}
+    F -- no --> E["start empty"]
     N -- yes --> RN["restore the newest"]
-    N -- no --> E["start empty"]
-    RK --> B["build"]
+    N -- no --> E
+    RK --> B
     RN --> B
     E --> B
     B --> W{"succeeded, may write,<br/>key not saved yet?"}
@@ -272,6 +276,10 @@ flowchart TD
 
 - The snapshot key hashes the cache's name and the contents of the context paths in its `key`
   (`--cache-key NAME=PATH`), so it changes exactly when those sources do.
+- A cache with a `key` holds only its key's contents: a builder pod's copy under another key is
+  emptied, and a missing snapshot starts it empty. A cache falls back, keeping the pod's copy
+  and restoring the newest snapshot, when it has no `key` or sets `restore_newest: true`
+  (`NAME=PATH:cluster:newest`), for contents a build tolerates stale, such as compiler outputs.
 - `steps.log` stamps the two steps as `CACHE restore <name>` and `CACHE save <name>`.
 - Every `RUN` step, and a `run` of the build (read-only), sees `/buildit`. A `facts.json` object
   left there comes back as `status.facts`. buildit writes `cache.json` there: the shared cache's

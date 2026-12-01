@@ -74,17 +74,24 @@ wait "$stamper" 2> /dev/null
 [ -n "$term" ] && { cat "$log.exit"; printf '%s\n' "$log"; } > "$term" 2>/dev/null
 exit 0"#;
 
-/// Restores each cluster cache in a build's snapshot plan, `<name> <key> <dir> <use>` per line,
-/// whose directory is empty: the snapshot under its key, else the newest one under its name.
-/// Arguments: the plan and the shared cache's URL.
+/// Restores each cluster cache in a build's snapshot plan, `<name> <key> <dir> <use> <restore>`
+/// per line: a directory this pod holds is kept when `<dir>.key` names its key or `<restore>` is
+/// `newest`, else it is emptied and gets the snapshot under its key, or with `newest` the newest
+/// one under its name. `<dir>.key` then names the snapshot it holds. Arguments: the plan and the
+/// shared cache's URL.
 pub(crate) const RESTORE: &str = r#"plan=$1; url=$2
-while read -r name key dir use; do
+while read -r name key dir use restore; do
   echo "CACHE restore $name"
   if [ -n "$(ls -A "$dir" 2> /dev/null)" ]; then
-    echo "cache $name: kept in this pod"
-    continue
+    if [ "$restore" = newest ] || [ "$(cat "$dir.key" 2> /dev/null)" = "$key" ]; then
+      echo "cache $name: kept in this pod"
+      continue
+    fi
+    echo "cache $name: emptied, this pod's copy is not $key"
+    rm -rf "$dir" && mkdir -p "$dir"
   fi
-  newest=$(curl -fsS --max-time 30 "$url/dirs/$name/newest" 2> /dev/null)
+  newest=
+  [ "$restore" = newest ] && newest=$(curl -fsS --max-time 30 "$url/dirs/$name/newest" 2> /dev/null)
   got=
   for k in "$key" "$newest"; do
     case $k in "" | *[!0-9a-f]*) continue ;; esac
@@ -96,6 +103,7 @@ while read -r name key dir use; do
     rm -rf "$dir.part" "$dir.snap"
     [ -n "$got" ] && break
   done
+  printf '%s\n' "${got:-$key}" > "$dir.key"
   case $got in
     "") echo "cache $name: no snapshot" ;;
     "$key") echo "cache $name: restored $key" ;;
@@ -107,7 +115,7 @@ done < "$plan""#;
 /// key has a snapshot already or the cache is empty, and points its name's newest at it.
 /// Arguments: the plan, the shared cache's URL, and a file holding the `Authorization` header.
 pub(crate) const SAVE: &str = r#"plan=$1; url=$2; auth=$3
-while read -r name key dir use; do
+while read -r name key dir use restore; do
   [ "$use" = save ] || continue
   echo "CACHE save $name"
   if curl -fsS -o /dev/null -I "$url/dirs/$name/$key" 2> /dev/null; then
@@ -496,6 +504,118 @@ mod tests {
             crate::step::snapshotter(&recorded).as_deref(),
             Some("overlayfs")
         );
+    }
+
+    /// A shared cache on disk, as `file://` URLs reach it, holding `snapshots` of cache `deps`,
+    /// each `(key, file in it)`, with `newest` naming the last.
+    fn shared_cache(root: &std::path::Path, snapshots: &[(&str, &str)]) -> String {
+        let dirs = root.join("shared/dirs/deps");
+        std::fs::create_dir_all(&dirs).unwrap();
+        for (key, file) in snapshots {
+            let src = root.join("src").join(key);
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join(file), key).unwrap();
+            let out = std::process::Command::new("tar")
+                .args(["--zstd", "-cf"])
+                .arg(dirs.join(key))
+                .arg("-C")
+                .arg(&src)
+                .arg(".")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            std::fs::write(dirs.join("newest"), key).unwrap();
+        }
+        format!("file://{}", root.join("shared").display())
+    }
+
+    /// [`RESTORE`](crate::step::RESTORE) of cache `deps` at `dir`: what it logged and the files
+    /// the cache then holds.
+    fn restore(
+        url: &str,
+        dir: &std::path::Path,
+        key: &str,
+        restore: &str,
+    ) -> (String, Vec<String>) {
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        let plan = dir.with_extension("plan");
+        let line = format!("deps {key} {} restore {restore}\n", dir.display());
+        std::fs::write(&plan, line).unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", crate::step::RESTORE, "sh"])
+            .arg(&plan)
+            .arg(url)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let mut files: Vec<String> = std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort();
+        (String::from_utf8(out.stdout).unwrap(), files)
+    }
+
+    #[test]
+    fn a_keyed_cache_restores_only_the_snapshot_under_its_key_unless_it_takes_the_newest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let url = shared_cache(tmp.path(), &[("aa", "from-aa"), ("bb", "from-bb")]);
+        let dir = |name: &str| tmp.path().join("pods").join(name).join("deps");
+
+        let (log, files) = restore(&url, &dir("exact-miss"), "cc", "key");
+        assert!(log.contains("cache deps: no snapshot"), "{log}");
+        assert!(files.is_empty(), "{files:?}");
+
+        let (log, files) = restore(&url, &dir("exact-hit"), "aa", "key");
+        assert!(log.contains("cache deps: restored aa"), "{log}");
+        assert_eq!(files, ["from-aa"]);
+
+        let (log, files) = restore(&url, &dir("newest"), "cc", "newest");
+        assert!(
+            log.contains("cache deps: restored the newest snapshot, bb"),
+            "{log}"
+        );
+        assert_eq!(files, ["from-bb"]);
+    }
+
+    #[test]
+    fn a_pod_keeps_a_cache_only_while_it_holds_the_key_a_build_asks_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let url = shared_cache(tmp.path(), &[("aa", "from-aa"), ("bb", "from-bb")]);
+        let dir = tmp.path().join("pod/deps");
+
+        restore(&url, &dir, "aa", "key");
+        std::fs::write(dir.join("built"), "").unwrap();
+        let (log, files) = restore(&url, &dir, "aa", "key");
+        assert!(log.contains("cache deps: kept in this pod"), "{log}");
+        assert_eq!(files, ["built", "from-aa"]);
+
+        let (log, files) = restore(&url, &dir, "bb", "key");
+        assert!(
+            log.contains("cache deps: emptied") && log.contains("cache deps: restored bb"),
+            "{log}"
+        );
+        assert_eq!(files, ["from-bb"]);
+
+        let (log, files) = restore(&url, &dir, "cc", "key");
+        assert!(log.contains("cache deps: no snapshot"), "{log}");
+        assert!(files.is_empty(), "{files:?}");
+        std::fs::write(dir.join("built"), "").unwrap();
+        let (log, files) = restore(&url, &dir, "cc", "key");
+        assert!(log.contains("cache deps: kept in this pod"), "{log}");
+        assert_eq!(files, ["built"]);
+
+        let (log, files) = restore(&url, &dir, "dd", "newest");
+        assert!(log.contains("cache deps: kept in this pod"), "{log}");
+        assert_eq!(files, ["built"]);
+
+        std::fs::remove_file(dir.with_extension("key")).unwrap();
+        let (log, files) = restore(&url, &dir, "cc", "key");
+        assert!(log.contains("cache deps: emptied"), "{log}");
+        assert!(files.is_empty(), "{files:?}");
     }
 
     #[cfg(target_os = "linux")]
