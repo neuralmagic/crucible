@@ -332,7 +332,7 @@ pub(crate) async fn start(
         ]
         .contains(&name.as_str())
     });
-    env.extend(controller_env(db, cfg, run_id, deadline).await?);
+    env.extend(controller_env(db, run_id, deadline).await?);
     env.push((
         crucible_contract::ENV_RUN_NAME.to_string(),
         run_id.to_string(),
@@ -552,15 +552,25 @@ async fn write_engine_log(
     }
 }
 
-/// Where a local run reaches the controller that spawned it when no public URL is configured: the
-/// controller's default loopback bind.
-const LOCAL_CONTROLLER_URL: &str = "http://127.0.0.1:8870";
+/// Where a local run reaches its own controller. `public_url` is the address a browser uses and
+/// may be a port-forward the pod cannot reach; the run is on the same host as the API, so the
+/// API's own port is the address that works.
+fn local_controller_url(api_addr: Option<&str>) -> String {
+    use std::net::SocketAddr;
+    let Some(addr) = api_addr.and_then(|s| s.parse::<SocketAddr>().ok()) else {
+        return "http://127.0.0.1:8870".to_string();
+    };
+    if addr.ip().is_unspecified() {
+        format!("http://127.0.0.1:{}", addr.port())
+    } else {
+        format!("http://{addr}")
+    }
+}
 
-/// What a local run reaches its own controller with: the controller's URL and a pod token for this
+/// What a local run reaches its own controller with: its loopback URL and a pod token for this
 /// run, which revokes when the run completes.
 async fn controller_env(
     db: &Db,
-    cfg: &ControllerCfg,
     run_id: &str,
     lifetime: std::time::Duration,
 ) -> Result<Vec<(String, String)>> {
@@ -574,9 +584,7 @@ async fn controller_env(
     Ok(vec![
         (
             crucible_contract::ENV_CONTROLLER_URL.to_string(),
-            cfg.public_url
-                .clone()
-                .unwrap_or_else(|| LOCAL_CONTROLLER_URL.to_string()),
+            local_controller_url(std::env::var("CONTROLLER_API_ADDR").ok().as_deref()),
         ),
         (crucible_contract::ENV_POD_TOKEN.to_string(), token),
     ])
@@ -667,6 +675,23 @@ mod tests {
                 "MCP_REGISTRY_AUTH"
             ]
         );
+    }
+
+    #[test]
+    fn a_local_run_reaches_the_api_on_its_bind_port_not_the_public_url() {
+        assert_eq!(
+            local_controller_url(Some("0.0.0.0:8080")),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            local_controller_url(Some("10.0.0.5:9000")),
+            "http://10.0.0.5:9000"
+        );
+        assert_eq!(
+            local_controller_url(Some("not an address")),
+            "http://127.0.0.1:8870"
+        );
+        assert_eq!(local_controller_url(None), "http://127.0.0.1:8870");
     }
 
     /// The allowlist names what the operator is willing to hand over; the pack still has to say
