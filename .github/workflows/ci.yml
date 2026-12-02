@@ -382,7 +382,7 @@ jobs:
         uses: jaxxstorm/action-install-gh-release@v2.1.0
         with:
           repo: govctl-org/govctl
-          tag: latest
+          tag: v0.22.0
 
       - name: Rendered RFCs and ADRs match the governance source
         run: |
