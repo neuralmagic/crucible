@@ -397,11 +397,16 @@ pub async fn teardown(
 pub(crate) struct GatewaySweep {
     db: crate::client::Db,
     cfg: crate::config::ControllerCfg,
+    failing: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl GatewaySweep {
     pub(crate) fn new(db: crate::client::Db, cfg: crate::config::ControllerCfg) -> Self {
-        Self { db, cfg }
+        Self {
+            db,
+            cfg,
+            failing: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        }
     }
 }
 
@@ -412,20 +417,34 @@ impl crate::daemon::queue::DiscoverySource for GatewaySweep {
     ) -> crate::daemon::queue::BoxFuture<Result<()>> {
         let db = self.db.clone();
         let cfg = self.cfg.clone();
+        let failing = self.failing.clone();
         Box::pin(async move {
-            sweep_orphan_gateways(&db, cfg.runtime.dispatcher.as_ref(), &cfg).await;
+            sweep_orphan_gateways_tracked(
+                &db,
+                cfg.runtime.dispatcher.as_ref(),
+                &cfg,
+                Some(&failing),
+            )
+            .await;
             Ok(())
         })
     }
 }
 
-/// Delete the gateway objects in each cluster's sandbox namespace whose run pod's `work_pods` row is
-/// missing or no longer `running`. A no-op unless the deploy profile isolates gateways.
-/// Best-effort: a cluster or run that fails is logged and the sweep moves on.
+#[cfg(test)]
 pub(crate) async fn sweep_orphan_gateways(
     db: &crate::client::Db,
     dispatcher: &dyn PodDispatcher,
     cfg: &crate::config::ControllerCfg,
+) {
+    sweep_orphan_gateways_tracked(db, dispatcher, cfg, None).await;
+}
+
+async fn sweep_orphan_gateways_tracked(
+    db: &crate::client::Db,
+    dispatcher: &dyn PodDispatcher,
+    cfg: &crate::config::ControllerCfg,
+    failing: Option<&std::sync::Mutex<std::collections::HashSet<String>>>,
 ) {
     let hub_namespace = cfg.pod_namespace.as_str();
     let profile = match cfg.profile().await {
@@ -451,6 +470,9 @@ pub(crate) async fn sweep_orphan_gateways(
     };
     let ns = profile.cluster.sandbox_namespace().to_string();
     for cluster in clusters {
+        if !dispatcher.reaches(&cluster) {
+            continue;
+        }
         let Some(loop_namespace) =
             crate::runs::workpod::row_namespace(dispatcher, &cluster, hub_namespace).await
         else {
@@ -465,13 +487,34 @@ pub(crate) async fn sweep_orphan_gateways(
             )
             .await
         {
-            Ok(runs) => runs,
+            Ok(runs) => {
+                let recovered = failing
+                    .and_then(|m| m.lock().ok())
+                    .map(|mut s| s.remove(&cluster))
+                    .unwrap_or(false);
+                if recovered {
+                    tracing::info!(cluster, "gateway sweep: cluster recovered");
+                }
+                runs
+            }
             Err(e) => {
-                tracing::warn!(
-                    cluster,
-                    error = format!("{e:#}"),
-                    "gateway sweep: listing gateways failed"
-                );
+                let first = failing
+                    .and_then(|m| m.lock().ok())
+                    .map(|mut s| s.insert(cluster.clone()))
+                    .unwrap_or(true);
+                if first {
+                    tracing::warn!(
+                        cluster,
+                        error = format!("{e:#}"),
+                        "gateway sweep: listing gateways failed"
+                    );
+                } else {
+                    tracing::debug!(
+                        cluster,
+                        error = format!("{e:#}"),
+                        "gateway sweep: listing gateways still failing"
+                    );
+                }
                 continue;
             }
         };

@@ -145,6 +145,9 @@ pub trait PodDispatcher: Send + Sync {
     async fn pod_namespace(&self, _cluster: &str, hub_namespace: &str) -> Result<String> {
         Ok(hub_namespace.to_string())
     }
+    fn reaches(&self, _cluster: &str) -> bool {
+        true
+    }
 }
 
 /// A turn pod's terminal phase, as the dispatcher observed it.
