@@ -1907,6 +1907,7 @@ workflow(type = "playbook", tasks = [pick, gate, a, b, lint, optional, publish])
             inject = ["tool.py"]
             [agent]
             backend = "openshell"
+            model = "test-model"
             goal = "g"
             mcp = ["buildit"]
             [mcp.buildit]

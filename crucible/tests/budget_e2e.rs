@@ -61,6 +61,7 @@ dir = "workspace"
 setup_cmd = "mkdir -p workspace && git -C workspace init -q && git -C workspace -c user.email=c@l -c user.name=c -c commit.gpgsign=false commit -q --allow-empty -m baseline"
 [agent]
 backend = "command"
+model = "claude-opus-4-6"
 agent_cmd = "sh {}"
 goal = "audit every target"
 [workflow]

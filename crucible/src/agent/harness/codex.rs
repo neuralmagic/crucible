@@ -157,16 +157,8 @@ impl Backend for Codex {
         Harness::Codex.spec()
     }
 
-    /// `[agent.codex].model` overrides the shared `[agent].model`, and a Claude name in the shared
-    /// slot falls back to the codex default. Both `--model` and the manifest's `[agent].model`
-    /// default to a Claude model (the default harness owns that default), and the ChatGPT backend
-    /// rejects an Anthropic model name with a 400.
     fn model<'a>(&self, agent: &TurnAgent<'a>) -> &'a str {
-        match agent.codex.model.as_deref() {
-            Some(m) => m,
-            None if agent.model.starts_with("claude") => Harness::Codex.default_model(),
-            None => agent.model,
-        }
+        agent.codex.model.as_deref().unwrap_or(agent.model)
     }
 
     /// The prompt rides inline as the trailing positional.
@@ -576,25 +568,15 @@ mod tests {
         assert_eq!(sandbox.last().unwrap(), "-", "stdin marker stays last");
     }
 
-    /// The default model is what the ChatGPT backend actually accepts, and the shared Claude
-    /// default never reaches it: `gpt-5.2-codex` and `claude-*` are both 400s on a ChatGPT account.
     #[test]
-    fn a_claude_model_never_reaches_the_chatgpt_backend() {
-        assert_eq!(Harness::Codex.default_model(), "gpt-5.6-sol");
+    fn shared_agent_model_reaches_codex_when_no_override_is_set() {
         let mut a = args();
-        a.model = Some("claude-opus-4-6".to_string());
-        let v = sandbox_argv(&a.turn_agent(), false);
-        assert!(
-            v.windows(2)
-                .any(|w| w == ["-m", Harness::Codex.default_model()]),
-            "{v:?}"
-        );
         a.model = Some("gpt-5.6-terra".to_string());
         assert!(
             sandbox_argv(&a.turn_agent(), false)
                 .windows(2)
                 .any(|w| w == ["-m", "gpt-5.6-terra"]),
-            "an OpenAI name in the shared slot is honored"
+            "the shared model slot is honored"
         );
     }
 
