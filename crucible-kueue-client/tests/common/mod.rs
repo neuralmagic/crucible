@@ -46,6 +46,7 @@ pub async fn serve() -> String {
                 namespaces: vec!["team-e2e".into(), "team-b".into()],
                 ..crucible_kueue::config::Config::default()
             },
+            hooks: Vec::new(),
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

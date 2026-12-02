@@ -77,6 +77,7 @@ async fn serve(jwks: &JwksServer, policy: ToolPolicy, grants: Option<Grants>) ->
                 namespaces: vec!["team-e2e".into(), "team-b".into()],
                 ..crucible_kueue::config::Config::default()
             },
+            hooks: Vec::new(),
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -445,4 +446,129 @@ async fn a_caller_who_may_use_a_queue_may_describe_it_and_its_hardware() {
             "{tool}: {text}"
         );
     }
+}
+
+#[tokio::test]
+async fn concurrency_hook_gates_pools_and_enforces_token_caps_over_mcp_http() {
+    let jwks = JwksServer::start(vec![testing::jwk("a")]).await;
+    let policy_toml = r#"
+[pools.a100]
+parent_cohort = "cluster-gpus"
+flavor = "a100"
+queues = ["gpu-default"]
+default = true
+
+[pools.b200]
+parent_cohort = "cluster-gpus"
+flavor = "b200"
+queues = ["gpu-b200"]
+default = false
+
+[defaults]
+pools = ["a100"]
+run_max_gpus = { a100 = 4 }
+
+[[rules]]
+name = "perf"
+match = { kube_group = "perf-team" }
+parent_cohort = "team-perf"
+pools = ["a100", "b200"]
+run_max_gpus = { a100 = 8, b200 = 4 }
+
+[[rules]]
+name = "smoke"
+match = { claim = "workflow", equals = "smoke" }
+action = "static"
+queue = "smoke-cap-2"
+"#;
+    let kube = unreachable_kube();
+    let hook = Arc::new(crucible_kueue::concurrency::ConcurrencyHook::from_policy(
+        kube.clone(),
+        crucible_kueue::kueue::KueueVersion::default(),
+        "crucible.dev".to_string(),
+        crucible_kueue::caller::Manager::default(),
+        crucible_kueue::concurrency::ConcurrencyPolicy::from_toml(policy_toml).unwrap(),
+    ));
+    let config = testing::config(jwks.url.clone());
+    let server = ResourceServer::with_jwks(config, |t| {
+        crucible_mcp_auth::jwks::Jwks::new(reqwest::Client::new(), t.jwks_uri.clone())
+            .with_timing(Duration::from_secs(300), Duration::from_secs(1))
+    });
+    let submitter = Grants {
+        verbs: &["use", "create"],
+        namespaces: &["team-e2e"],
+    };
+    let app = crucible_kueue::router(
+        kube,
+        crucible_kueue::Options {
+            oidc: Arc::new(server),
+            policy: shipped_policy(),
+            reviewer: Some(Arc::new(submitter) as Arc<dyn AccessReview>),
+            kueue: crucible_kueue::kueue::KueueVersion::default(),
+            allowed_hosts: Vec::new(),
+            kinds: crucible_kueue::manifest::WorkloadKind::ALL.to_vec(),
+            config: crucible_kueue::config::Config {
+                namespaces: vec!["team-e2e".into()],
+                ..crucible_kueue::config::Config::default()
+            },
+            hooks: vec![hook],
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let url = format!("http://{addr}{}", crucible_kueue::MCP_PATH);
+
+    let plan_args = |queue: &str| {
+        let mut m = serde_json::Map::new();
+        m.insert("namespace".into(), json!("team-e2e"));
+        m.insert("queue".into(), json!(queue));
+        m.insert(
+            "manifest".into(),
+            json!({
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {"name": "j1"},
+                "spec": {"template": {"spec": {"containers": [{"name": "c", "image": "img"}]}}}
+            }),
+        );
+        m
+    };
+
+    let default_client = connect(&url, &run_token(|_| {})).await;
+    let b200_refused = refusal(&default_client, "workload_plan", plan_args("gpu-b200")).await;
+    assert!(
+        b200_refused.contains("only permitted on pools [a100]"),
+        "{b200_refused}"
+    );
+
+    let bad_cap = run_token(|c| {
+        c.insert("max_gpus".into(), json!(0));
+    });
+    let bad_client = connect(&url, &bad_cap).await;
+    let cap_refused = refusal(&bad_client, "workload_plan", plan_args("gpu-default")).await;
+    assert!(
+        cap_refused.contains("must be a positive integer"),
+        "{cap_refused}"
+    );
+
+    let smoke_token = run_token(|c| {
+        c.insert("workflow".into(), json!("smoke"));
+    });
+    let smoke_client = connect(&url, &smoke_token).await;
+    let smoke_res = refusal(&smoke_client, "workload_plan", plan_args("gpu-default")).await;
+    assert!(
+        !smoke_res.contains("refused by concurrency"),
+        "static workflow passes hook and hits kube: {smoke_res}"
+    );
+
+    let perf_token = run_token(|c| {
+        c.insert("kube_groups".into(), json!(["perf-team"]));
+    });
+    let perf_client = connect(&url, &perf_token).await;
+    let perf_res = refusal(&perf_client, "workload_plan", plan_args("gpu-b200")).await;
+    assert!(
+        perf_res.contains("concurrency-clusterqueue") && perf_res.contains("\"retryable\":true"),
+        "perf team passes pool gate and attempts dynamic ClusterQueue SSA: {perf_res}"
+    );
 }

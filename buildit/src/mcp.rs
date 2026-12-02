@@ -479,6 +479,7 @@ fn mount(hosts: &[String], policy: ToolPolicy, server: Option<Arc<ResourceServer
             rules: Arc::new(BuilditRules),
             server: server.clone(),
             reviewer: None,
+            hooks: Vec::new(),
         },
         metadata: server,
     }

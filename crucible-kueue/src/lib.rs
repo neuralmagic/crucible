@@ -6,6 +6,7 @@ pub mod access;
 pub mod auth;
 pub mod caller;
 pub mod collector;
+pub mod concurrency;
 pub mod config;
 pub mod hardware;
 pub mod kinds;
@@ -20,7 +21,7 @@ pub mod server;
 pub mod status;
 pub mod task;
 
-use crucible_mcp_auth::access::AccessReview;
+use crucible_mcp_auth::access::{AccessReview, CallHook};
 use crucible_mcp_auth::guard::PolicyGuard;
 use crucible_mcp_auth::mount::{Mount, mcp_router, stateless_config};
 use crucible_mcp_auth::policy::ToolPolicy;
@@ -55,6 +56,7 @@ pub struct Options {
     /// Labels, ownership, allowlist, claim names, queue verb, lifetimes and hardware.
     /// [`config::Config::default`] is crucible's deployment.
     pub config: config::Config,
+    pub hooks: Vec<Arc<dyn CallHook>>,
 }
 
 /// The HTTP app: the MCP endpoint behind authentication and the guard; plus an
@@ -68,6 +70,7 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
         kueue,
         kinds,
         config,
+        hooks,
     } = options;
     let people = reviewer.is_some();
     let namespaces = Arc::new(namespaces::Namespaces::new(
@@ -92,6 +95,7 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
         policy,
         server: Some(oidc.clone()),
         reviewer,
+        hooks,
     };
     mcp_router(
         move || {
