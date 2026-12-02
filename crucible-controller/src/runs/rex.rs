@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const CHUNK_SIZE: usize = 16 * 1024;
+const WS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn refuse_anonymous() -> Response {
     (
@@ -295,22 +296,31 @@ where
 
     let to_ws = async {
         let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut ping = tokio::time::interval(WS_PING_INTERVAL);
+        ping.tick().await;
         loop {
-            match up_rx.read(&mut buf).await {
-                Ok(0) => {
-                    let _ = ws_tx.send(Message::Close(None)).await;
-                    break;
-                }
-                Ok(n) => {
-                    if ws_tx
-                        .send(Message::Binary(buf[..n].to_vec().into()))
-                        .await
-                        .is_err()
-                    {
+            tokio::select! {
+                _ = ping.tick() => {
+                    if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
                         break;
                     }
                 }
-                Err(_) => break,
+                read = up_rx.read(&mut buf) => match read {
+                    Ok(0) => {
+                        let _ = ws_tx.send(Message::Close(None)).await;
+                        break;
+                    }
+                    Ok(n) => {
+                        if ws_tx
+                            .send(Message::Binary(buf[..n].to_vec().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
             }
         }
     };

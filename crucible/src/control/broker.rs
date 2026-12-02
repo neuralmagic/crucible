@@ -81,6 +81,12 @@ pub fn ensure_running(
         // FORGE_* env, which the broker inherits along with the rest of crucible's environment.
         cmd.env("BROKER_BUILD", "1");
     }
+    if let Some(allowed) = merged_allowed_hosts(
+        cfg.url.as_deref(),
+        std::env::var("BROKER_ALLOWED_HOSTS").ok().as_deref(),
+    ) {
+        cmd.env("BROKER_ALLOWED_HOSTS", allowed);
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -107,6 +113,39 @@ pub fn ensure_running(
         seconds: BOOT_TIMEOUT.as_secs(),
     }
     .into())
+}
+
+fn merged_allowed_hosts(url: Option<&str>, existing: Option<&str>) -> Option<String> {
+    let host = url.and_then(url_host);
+    let mut hosts: Vec<&str> = existing
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .collect();
+    if let Some(h) = host
+        && !hosts.contains(&h)
+    {
+        hosts.push(h);
+    }
+    if hosts.is_empty() {
+        None
+    } else {
+        Some(hosts.join(","))
+    }
+}
+
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
+    let authority = rest.split('/').next()?;
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next()?
+    } else {
+        authority.split(':').next()?
+    };
+    (!host.is_empty()).then_some(host)
 }
 
 fn forward_stderr(stderr: Option<std::process::ChildStderr>, log: crate::manifest::McpLog) {
@@ -180,5 +219,27 @@ mod tests {
         assert_eq!(a.len(), 48);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn merged_allowed_hosts_extracts_broker_url_host_and_deduplicates_existing() {
+        assert_eq!(
+            merged_allowed_hosts(Some("http://192.168.127.254:8849/mcp"), None).as_deref(),
+            Some("192.168.127.254")
+        );
+        assert_eq!(
+            merged_allowed_hosts(Some("http://192.168.127.254:8849/mcp"), Some("broker.svc"))
+                .as_deref(),
+            Some("broker.svc,192.168.127.254")
+        );
+        assert_eq!(
+            merged_allowed_hosts(
+                Some("http://192.168.127.254:8849/mcp"),
+                Some("192.168.127.254")
+            )
+            .as_deref(),
+            Some("192.168.127.254")
+        );
+        assert_eq!(merged_allowed_hosts(None, None), None);
     }
 }
