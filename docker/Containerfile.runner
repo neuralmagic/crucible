@@ -20,13 +20,14 @@ RUN case "$TARGETARCH" in \
     && protoc --version
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked -p crucible-runner --bin crucible-runner \
+RUN cargo build --release --locked -p crucible-runner -p buildit --bins \
     && ./target/release/crucible-runner --contract-version
 
 FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bash ca-certificates coreutils git python3 \
+        bash ca-certificates coreutils git gzip python3 tar \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/crucible-runner /usr/local/bin/crucible-runner
+COPY --from=build /src/target/release/buildit /usr/local/bin/buildit
 ENTRYPOINT ["crucible-runner"]
