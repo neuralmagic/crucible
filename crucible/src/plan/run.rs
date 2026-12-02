@@ -129,6 +129,12 @@ pub trait Engine {
         None
     }
 
+    /// What to flush before an exit signal leaves the process. Only an engine with buffered
+    /// writers registers one; a shell-only runner has nothing to lose.
+    fn flush_before_exit(&self) -> Option<fn()> {
+        None
+    }
+
     /// Start rendering the run's progress, if this engine renders it.
     fn progress_start(
         &mut self,
@@ -412,8 +418,12 @@ pub fn run<E: Engine>(
     }
     // A task under a deadline runs in a process group of its own, where the terminal's SIGINT
     // does not reach it.
-    let _ = ctrlc::set_handler(|| {
+    let flush = engine.flush_before_exit();
+    let _ = ctrlc::set_handler(move || {
         crate::deadline::terminate_live_children();
+        if let Some(flush) = flush {
+            flush();
+        }
         std::process::exit(130);
     });
     // Manifest runs append plan wire events to the run's session log so tailers (and the

@@ -827,6 +827,10 @@ impl crate::plan::run::Engine for FullEngine {
         crate::plan::events::trace_context()
     }
 
+    fn flush_before_exit(&self) -> Option<fn()> {
+        Some(crate::process::flush_all_before_exit)
+    }
+
     fn progress_start(&mut self, plan: &ValidPlan, caps: &BTreeSet<String>, state: Option<&Path>) {
         let (Some(cfg), Some(state)) = (self.graph_cfg.as_ref(), state) else {
             return;
