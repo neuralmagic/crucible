@@ -588,6 +588,7 @@ fn test_cfg(state_dir: &Path, repos: Vec<String>) -> ControllerCfg {
         dispatch_cluster_by_contract: Vec::new(),
         clusters_dir: None,
         control_port: 7777,
+        rex_port: 7297,
         playbook_executor: crucible_controller::PlaybookExecutor::Pod,
         playbook_max_cost_cap: 25.0,
         playbook_max_time_cap: crucible_controller::model::MaxTime::hours(4),

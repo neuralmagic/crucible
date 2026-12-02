@@ -26,6 +26,8 @@ FROM registry.access.redhat.com/ubi10/ubi:10.2
 ARG NU_VERSION=0.113.0
 ARG GH_VERSION=2.94.0
 ARG GH_SHA256=a757f1ba6db18f4de8cbadb244843a5f89bc75b5e7c6fc127d2bd77fbd12ed62
+ARG REX_COMMIT=e48af6d4128c107af629ecf395bd41f43d8d3670
+ARG REX_SHA256=b8914c5c0fb57304c45289417781c1ae152d9d265a34c7f0f9813cc251043c1c
 ARG VERSION=dev
 ARG REVISION=unknown
 # The controller/engine contract version. INJECTED like OPENSHELL_REV: docker.yml reads it from
@@ -99,6 +101,13 @@ RUN curl -fsSL "https://github.com/nushell/nushell/releases/download/${NU_VERSIO
     && cp /tmp/nu-${NU_VERSION}-x86_64-unknown-linux-gnu/nu /usr/local/bin/nu \
     && chmod +x /usr/local/bin/nu \
     && rm -rf /tmp/nu-${NU_VERSION}-x86_64-unknown-linux-gnu
+
+RUN curl -fsSL -o /tmp/rex.tar.gz \
+        "https://blob.superlogical.com/download/rex/preview/${REX_COMMIT}/rex-linux-amd64.tar.gz" \
+    && echo "${REX_SHA256}  /tmp/rex.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/rex.tar.gz -C /usr/local/bin rex \
+    && chmod +x /usr/local/bin/rex \
+    && rm -f /tmp/rex.tar.gz
 
 # crucible (engine) + crucible-broker + forge bins on PATH (staged by docker.yml).
 COPY prebuilt/bin/ /usr/local/bin/

@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+thiserror.workspace = true
 clap = { workspace = true, optional = true }
 crucible-contract = { path = "../crucible-contract" }
 serde.workspace = true
@@ -18,11 +19,13 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 async-trait = "0.1"
 # The MCP tool surface the controller hosts. Version tracks the controller's.
 rmcp = { workspace = true, features = ["server", "macros"], optional = true }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"], optional = true }
+futures-util = { version = "0.3", optional = true }
 # The config file. Same version the controller reads manifests with.
 toml = "1.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 gloo-timers = { version = "0.3", features = ["futures"] }
@@ -33,7 +36,7 @@ futures-util = { version = "0.3", default-features = false }
 default = ["cli"]
 # The command line, the operations it shares with the MCP tools, and that tool surface. Without
 # it the crate is the client: config, transport and DTOs.
-cli = ["dep:clap", "dep:rmcp"]
+cli = ["dep:clap", "dep:rmcp", "dep:tokio-tungstenite", "dep:futures-util"]
 
 [[bin]]
 name = "crux"

@@ -125,6 +125,8 @@ Commands:
   draft-publish         Publish a draft: register its newest compiling version as a playbook, with
                         no review
   draft-graduate        Graduate a draft: push its newest compiling version and open the export PR
+  rex-attach            Tunnel a running runner pod's loopback Rex server to localhost through the
+                        controller
   help                  Print this message or the help of the given subcommand(s)
 
 Options:
@@ -279,6 +281,8 @@ Commands:
   draft-publish         Publish a draft: register its newest compiling version as a playbook, with
                         no review
   draft-graduate        Graduate a draft: push its newest compiling version and open the export PR
+  rex-attach            Tunnel a running runner pod's loopback Rex server to localhost through the
+                        controller
   help                  Print this message or the help of the given subcommand(s)
 
 Options:
@@ -4682,6 +4686,70 @@ Options:
                                as nobody [env: CONTROLLER_API_TOKEN]
       --json                   
   -h, --help                   Print help
+==== crux rex-attach --help ====
+Tunnel a running runner pod's loopback Rex server to localhost through the controller
+
+Usage: crux rex-attach [OPTIONS] [RUN_ID]
+
+Arguments:
+  [RUN_ID]
+          Optional running run identifier to tunnel directly to (`/api/runs/{id}/rex`). Omit to
+          connect to the controller's persistent Rex host (`/api/rex`) where every live workflow
+          appears dynamically as a session
+
+Options:
+      --config <CONFIG>
+          Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux` (else
+          `~/.config/crux`), which may be absent; a path given here must exist. A flag or env var
+          wins over the file
+          
+          [env: CONTROLLER_CONFIG=]
+
+      --local <LOCAL>
+          Local loopback bind address and port (`127.0.0.1:0` picks an ephemeral port)
+          
+          [default: 127.0.0.1:17297]
+
+      --json
+          Print the bound local endpoint as JSON on startup
+
+      --url <URL>
+          Controller base URL: the API route. Defaults to a controller on this machine,
+          `http://127.0.0.1:8870`
+          
+          [env: CONTROLLER_URL=]
+
+      --api-token <API_TOKEN>
+          The bearer: a minted `crk_` key, which authenticates as the person who minted it, or the
+          controller's static token, which authenticates as nobody
+          
+          [env: CONTROLLER_API_TOKEN]
+
+  -h, --help
+          Print help
+==== crux rex-attach -h ====
+Tunnel a running runner pod's loopback Rex server to localhost through the controller
+
+Usage: crux rex-attach [OPTIONS] [RUN_ID]
+
+Arguments:
+  [RUN_ID]  Optional running run identifier to tunnel directly to (`/api/runs/{id}/rex`). Omit to
+            connect to the controller's persistent Rex host (`/api/rex`) where every live workflow
+            appears dynamically as a session
+
+Options:
+      --config <CONFIG>        Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux`
+                               (else `~/.config/crux`), which may be absent; a path given here must
+                               exist. A flag or env var wins over the file [env: CONTROLLER_CONFIG=]
+      --local <LOCAL>          Local loopback bind address and port (`127.0.0.1:0` picks an
+                               ephemeral port) [default: 127.0.0.1:17297]
+      --json                   Print the bound local endpoint as JSON on startup
+      --url <URL>              Controller base URL: the API route. Defaults to a controller on this
+                               machine, `http://127.0.0.1:8870` [env: CONTROLLER_URL=]
+      --api-token <API_TOKEN>  The bearer: a minted `crk_` key, which authenticates as the person
+                               who minted it, or the controller's static token, which authenticates
+                               as nobody [env: CONTROLLER_API_TOKEN]
+  -h, --help                   Print help
 ==== crux help --help ====
 Print this message or the help of the given subcommand(s)
 
@@ -4809,6 +4877,8 @@ Commands:
   draft-publish         Publish a draft: register its newest compiling version as a playbook, with
                         no review
   draft-graduate        Graduate a draft: push its newest compiling version and open the export PR
+  rex-attach            Tunnel a running runner pod's loopback Rex server to localhost through the
+                        controller
   help                  Print this message or the help of the given subcommand(s)
 ==== crux help -h ====
 Print this message or the help of the given subcommand(s)
@@ -4937,4 +5007,6 @@ Commands:
   draft-publish         Publish a draft: register its newest compiling version as a playbook, with
                         no review
   draft-graduate        Graduate a draft: push its newest compiling version and open the export PR
+  rex-attach            Tunnel a running runner pod's loopback Rex server to localhost through the
+                        controller
   help                  Print this message or the help of the given subcommand(s)

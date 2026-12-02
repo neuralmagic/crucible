@@ -776,7 +776,9 @@ pub struct InteractiveOpts {
     pub mux: crate::openshell::interactive::MultiplexerKind,
     pub session: Option<String>,
     pub keep_open: bool,
+    pub keep_open_tasks: Vec<String>,
     pub tasks: Vec<String>,
+    pub rex_port: Option<u16>,
 }
 
 /// A rerun's parent and the tasks it dispatches again.
@@ -992,7 +994,9 @@ pub fn run(
                         session,
                         task_name: String::new(),
                         keep_open: interactive.keep_open,
+                        keep_open_tasks: interactive.keep_open_tasks,
                         tasks: interactive.tasks,
+                        rex_port: interactive.rex_port,
                         state: crate::openshell::interactive::InteractiveState::default(),
                     };
                     crate::openshell::interactive::install_tracing(
@@ -1223,18 +1227,18 @@ pub fn run(
         crate::openshell::interactive::MultiplexerKind::Tmux => crate::plan::term_img::detect(),
     };
     let graph_width_pct = match graph_mux {
-        crate::openshell::interactive::MultiplexerKind::Rex => 22,
+        crate::openshell::interactive::MultiplexerKind::Rex => 32,
         crate::openshell::interactive::MultiplexerKind::Tmux => 34,
     };
     let graph_viewport = crate::plan::term_img::geometry()
         .map(|g| GraphViewport {
-            max_cols: u16::try_from(((u32::from(g.cols) * graph_width_pct) / 100).clamp(20, 56))
-                .unwrap_or(32),
-            max_rows: u16::try_from(((u32::from(g.rows) * 62) / 100).clamp(16, 40)).unwrap_or(24),
+            max_cols: u16::try_from(((u32::from(g.cols) * graph_width_pct) / 100).clamp(20, 80))
+                .unwrap_or(64),
+            max_rows: u16::try_from(((u32::from(g.rows) * 70) / 100).clamp(20, 56)).unwrap_or(40),
         })
         .unwrap_or(GraphViewport {
-            max_cols: 32,
-            max_rows: 24,
+            max_cols: 80,
+            max_rows: 48,
         });
     let graph_pane = match (
         agent_args.as_ref().and_then(|a| a.interactive.as_ref()),
@@ -1255,6 +1259,7 @@ pub fn run(
                 &paths.state,
                 interactive.state.clone(),
                 &initial,
+                interactive.rex_port,
             ) {
                 Ok(pane) => Some(pane),
                 Err(e) => {

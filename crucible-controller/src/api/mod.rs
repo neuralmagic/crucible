@@ -503,6 +503,14 @@ pub fn router(state: ApiState) -> Router {
         .routes(routes!(crate::runs::api::runs::export_runs))
         .routes(routes!(crate::runs::api::runs::export_iterations))
         .routes(routes!(crate::runs::api::runs::live_run))
+        .route(
+            "/api/rex",
+            axum::routing::get(crate::runs::api::runs::rex_host),
+        )
+        .route(
+            "/api/runs/{run_id}/rex",
+            axum::routing::get(crate::runs::api::runs::rex_tunnel_run),
+        )
         .routes(routes!(system::ledger_summary))
         .routes(routes!(system::ledger_by_tag))
         .routes(routes!(events::list_events))

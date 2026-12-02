@@ -273,6 +273,8 @@ enum Command {
 
     /// Graduate a draft: push its newest compiling version and open the export PR.
     DraftGraduate(ops::drafts::DraftGraduate),
+    /// Tunnel a running runner pod's loopback Rex server to localhost through the controller.
+    RexAttach(crate::rex_attach::RexAttachArgs),
 }
 
 /// The flags of `adopt`. The body comes from a file or stdin rather than an argument by default:
@@ -563,6 +565,10 @@ pub async fn run() -> Result<()> {
         Command::BlueprintPrivate(op) => op.run(&c).await?,
         Command::DraftPublish(op) => op.run(&c).await?,
         Command::DraftGraduate(op) => op.run(&c).await?,
+        Command::RexAttach(args) => {
+            crate::rex_attach::run(&cfg, &args).await?;
+            return Ok(());
+        }
     };
     println!("{}", out.trim_end());
     Ok(())

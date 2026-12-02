@@ -213,6 +213,10 @@ fn default_control_port() -> u16 {
     7777
 }
 
+fn default_rex_port() -> u16 {
+    7297
+}
+
 impl Default for Profile {
     fn default() -> Self {
         Profile {
@@ -348,6 +352,13 @@ pub struct ControllerCfg {
         default_value_t = default_control_port()
     )]
     pub control_port: u16,
+    /// Runner-pod loopback Rex server port tunneled by `GET /api/runs/{id}/rex`.
+    #[arg(
+        long = "rex-port",
+        env = "CONTROLLER_REX_PORT",
+        default_value_t = default_rex_port()
+    )]
+    pub rex_port: u16,
     /// DEPRECATED alias for `allowed_tiers`: `true` behaves exactly like adding `t3` to
     /// `allowed_tiers` (a union, not a replacement) — kept working this release so an existing
     /// `CONTROLLER_ALLOW_T3=true` deploy doesn't silently regress, but new deploys should set

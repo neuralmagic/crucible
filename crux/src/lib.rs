@@ -21,6 +21,8 @@ pub mod ops;
 #[cfg(feature = "cli")]
 pub mod render;
 #[cfg(feature = "cli")]
+pub mod rex_attach;
+#[cfg(feature = "cli")]
 pub mod server;
 pub mod sse;
 pub mod text;

@@ -429,12 +429,26 @@ pub(crate) struct PlanRunArgs {
     )]
     pub keep_open: bool,
     #[arg(
+        long = "keep-open-task",
+        value_name = "TASK",
+        requires = "interactive",
+        help = "Keep specific interactive task panes open after `PLAN_TASK_RESULT.json` is written until you exit (repeatable; matches fan-out parents too)."
+    )]
+    pub keep_open_tasks: Vec<String>,
+    #[arg(
         long = "interactive-task",
         value_name = "TASK",
         requires = "interactive",
         help = "Restrict `--interactive` to specific task names (repeatable; matches fan-out parents too). Omit to run every agent task interactively."
     )]
     pub interactive_tasks: Vec<String>,
+    #[arg(
+        long,
+        value_name = "PORT",
+        requires = "interactive",
+        help = "Start a loopback Rex server on 127.0.0.1:PORT (`--mux rex`) so remote clients can attach via port-forward."
+    )]
+    pub rex_port: Option<u16>,
 }
 
 /// How `crucible plan dsl-reference` renders the DSL surface.
