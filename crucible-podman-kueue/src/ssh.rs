@@ -157,11 +157,19 @@ impl SshHost {
             keepalive_max: 3,
             ..Default::default()
         });
+        let verify = self
+            .config
+            .host_key
+            .clone()
+            .ok_or_else(|| SshError::HostKey {
+                host: self.config.name.clone(),
+                reason: "host_key is required for SSH transport".into(),
+            })?;
         let handler = StrictHandler {
             host_name: self.config.name.clone(),
             host_addr: host_addr.clone(),
             port,
-            verify: self.config.host_key.clone(),
+            verify,
         };
 
         let mut session = tokio::time::timeout(
@@ -185,7 +193,20 @@ impl SshHost {
     }
 
     async fn authenticate(&self, session: &mut Handle<StrictHandler>) -> Result<(), SshError> {
-        match &self.config.auth {
+        let user = self
+            .config
+            .user
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| SshError::Auth {
+                host: self.config.name.clone(),
+                reason: "SSH user is required".into(),
+            })?;
+        let auth = self.config.auth.as_ref().ok_or_else(|| SshError::Auth {
+            host: self.config.name.clone(),
+            reason: "SSH auth is required".into(),
+        })?;
+        match auth {
             SshAuth::KeyFile { path } => {
                 let key = load_secret_key(path, None).map_err(|e| SshError::Auth {
                     host: self.config.name.clone(),
@@ -199,7 +220,7 @@ impl SshHost {
                     .flatten();
                 let res = session
                     .authenticate_publickey(
-                        &self.config.user,
+                        user,
                         PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
                     )
                     .await
@@ -238,7 +259,7 @@ impl SshHost {
                 for id in identities {
                     let res = session
                         .authenticate_publickey_with(
-                            &self.config.user,
+                            user,
                             id.public_key().into_owned(),
                             hash_alg,
                             &mut agent,

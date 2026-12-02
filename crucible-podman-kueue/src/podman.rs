@@ -20,7 +20,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-const API_PREFIX: &str = "/v4.0.0/libpod";
+pub(crate) const API_PREFIX: &str = "/v4.0.0/libpod";
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
@@ -176,7 +176,8 @@ pub struct ContainerLogOpts {
 pub struct GpuLease {
     pub gpu_indices: Vec<u32>,
     inner: Option<SshLease>,
-    synthetic_expired: Option<Arc<std::sync::atomic::AtomicBool>>,
+    expired: Option<Arc<std::sync::atomic::AtomicBool>>,
+    _release_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl GpuLease {
@@ -184,7 +185,8 @@ impl GpuLease {
         Self {
             gpu_indices,
             inner: None,
-            synthetic_expired: None,
+            expired: None,
+            _release_tx: None,
         }
     }
 
@@ -195,7 +197,21 @@ impl GpuLease {
         Self {
             gpu_indices,
             inner: None,
-            synthetic_expired: Some(expired),
+            expired: Some(expired),
+            _release_tx: None,
+        }
+    }
+
+    pub fn from_handle(
+        gpu_indices: Vec<u32>,
+        expired: Arc<std::sync::atomic::AtomicBool>,
+        release_tx: tokio::sync::oneshot::Sender<()>,
+    ) -> Self {
+        Self {
+            gpu_indices,
+            inner: None,
+            expired: Some(expired),
+            _release_tx: Some(release_tx),
         }
     }
 
@@ -203,7 +219,8 @@ impl GpuLease {
         Self {
             gpu_indices: lease.gpu_indices.clone(),
             inner: Some(lease),
-            synthetic_expired: None,
+            expired: None,
+            _release_tx: None,
         }
     }
 
@@ -211,7 +228,7 @@ impl GpuLease {
         if let Some(ssh) = &self.inner {
             return ssh.is_expired();
         }
-        self.synthetic_expired
+        self.expired
             .as_ref()
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
     }
@@ -343,7 +360,7 @@ where
     Ok((status, collected))
 }
 
-fn parse_podman_info(host: &str, body: &[u8]) -> Result<PodmanInfo, RuntimeError> {
+pub(crate) fn parse_podman_info(host: &str, body: &[u8]) -> Result<PodmanInfo, RuntimeError> {
     let v: Value = serde_json::from_slice(body).map_err(|e| RuntimeError::Decode {
         host: host.to_string(),
         path: format!("{API_PREFIX}/info"),
@@ -382,7 +399,7 @@ fn parse_podman_info(host: &str, body: &[u8]) -> Result<PodmanInfo, RuntimeError
     })
 }
 
-fn encode_query_component(s: &str) -> String {
+pub(crate) fn encode_query_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {

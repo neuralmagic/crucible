@@ -79,15 +79,36 @@ pub struct HostHardwareOverride {
     pub labels: BTreeMap<String, String>,
 }
 
-/// One remote SSH host running Podman.
+/// mTLS gRPC transport configuration for connecting to a target-side `crucible-podman-kueue agent`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrpcTransportConfig {
+    #[serde(default)]
+    pub ca_cert: Option<PathBuf>,
+    #[serde(default)]
+    pub client_cert: Option<PathBuf>,
+    #[serde(default)]
+    pub client_key: Option<PathBuf>,
+    #[serde(default)]
+    pub domain_name: Option<String>,
+    #[serde(default)]
+    pub insecure_plaintext: bool,
+}
+
+/// One remote host running Podman, reached either via SSH or via a target-side mTLS gRPC agent.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostConfig {
     pub name: String,
     pub address: String,
-    pub user: String,
-    pub auth: SshAuth,
-    pub host_key: HostKeyVerify,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub auth: Option<SshAuth>,
+    #[serde(default)]
+    pub host_key: Option<HostKeyVerify>,
+    #[serde(default)]
+    pub grpc: Option<GrpcTransportConfig>,
     #[serde(default = "default_podman_socket")]
     pub podman_socket: String,
     #[serde(default)]
@@ -346,6 +367,31 @@ impl Config {
         for host in file.hosts {
             if host.name.is_empty() {
                 return Err(ConfigError::Invalid("host name cannot be empty".into()));
+            }
+            match &host.grpc {
+                Some(grpc) => {
+                    if !grpc.insecure_plaintext
+                        && (grpc.ca_cert.is_none()
+                            || grpc.client_cert.is_none()
+                            || grpc.client_key.is_none())
+                    {
+                        return Err(ConfigError::Invalid(format!(
+                            "gRPC host {} requires ca_cert, client_cert, and client_key for mTLS",
+                            host.name
+                        )));
+                    }
+                }
+                None => {
+                    if host.user.as_deref().is_none_or(str::is_empty)
+                        || host.auth.is_none()
+                        || host.host_key.is_none()
+                    {
+                        return Err(ConfigError::Invalid(format!(
+                            "SSH host {} requires user, auth, and host_key (or configure [hosts.grpc])",
+                            host.name
+                        )));
+                    }
+                }
             }
             if hosts.insert(host.name.clone(), host).is_some() {
                 return Err(ConfigError::Invalid("duplicate host name".into()));

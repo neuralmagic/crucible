@@ -198,3 +198,46 @@ PrivateTmp=yes
 WantedBy=multi-user.target
 ```
 
+
+### 4. Target-Side mTLS gRPC Agent (When SSH Is Blocked)
+
+If SSH egress/ingress between the control plane and GPU hosts is blocked, run the same binary in `agent` mode as a `systemd` user/system service on each target GPU host. The agent speaks locally to `podman.sock`, `nvidia-smi`, and `canhazgpu` and serves `crucible.podman.v1.HostAgent` over inbound mTLS gRPC (`proto/host_agent.proto`):
+
+```ini
+# /etc/systemd/system/crucible-podman-agent.service
+[Unit]
+Description=Crucible Podman Host Agent (mTLS gRPC)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=crucible-podman
+Group=crucible-podman
+ExecStart=/usr/local/bin/crucible-podman-kueue agent \
+  --bind 0.0.0.0:8443 \
+  --podman-socket /run/user/1001/podman/podman.sock \
+  --tls-cert /etc/crucible-podman-agent/server.crt \
+  --tls-key /etc/crucible-podman-agent/server.key \
+  --client-ca /etc/crucible-podman-agent/ca.crt \
+  --gpu-coordinator auto
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Then configure the host in `config.toml` with `[hosts.grpc]` instead of SSH credentials:
+
+```toml
+[[hosts]]
+name = "gpu-box-1"
+address = "https://gpu-host.example.com:8443"
+gpu_coordinator = "auto"
+
+[hosts.grpc]
+ca_cert = "/etc/podman-kueue/tls/ca.crt"
+client_cert = "/etc/podman-kueue/tls/client.crt"
+client_key = "/etc/podman-kueue/tls/client.key"
+```
