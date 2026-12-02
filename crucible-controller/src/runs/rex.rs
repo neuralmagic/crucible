@@ -84,7 +84,7 @@ async fn authorize_run_rex(
     if caller.subject_principal().is_none() {
         return Ok(Some(refuse_anonymous()));
     }
-    let platform = Resource::platform(ResourceType::Run, path);
+    let platform = Resource::platform(ResourceType::Issue, path);
     if crate::authz::guard::is_operator(caller)
         && crate::authz::owner::may(state, caller, Verb::Update, &platform)
     {
@@ -117,7 +117,7 @@ pub(crate) async fn rex_host_response(
         return refuse_anonymous();
     };
     let principal = subject.to_string();
-    let platform = Resource::platform(ResourceType::Run, path);
+    let platform = Resource::platform(ResourceType::Issue, path);
     if crate::authz::guard::is_operator(caller)
         && crate::authz::owner::may(state, caller, Verb::Update, &platform)
     {
