@@ -28,6 +28,31 @@ export interface RowWire {
   phase?: string;
 }
 
+/// One task of the plan a playbook run admitted, as the engine emits it.
+export interface LivePlanTask {
+  name: string;
+  kind: string;
+  depends_on: string[];
+  session: string;
+  needs: string;
+  required: boolean;
+  over: string;
+  max_fanout: number;
+  when: string;
+  keyed: string[];
+}
+
+/// One task attempt's terminal result, as the engine emits it.
+export interface LiveTaskResult {
+  task: string;
+  status: string;
+  iter: number;
+  note: string;
+  cost_usd: number | null;
+  secs: number | null;
+  output: unknown;
+}
+
 /// One nested agent event (`crucible::event::AgentEvent`). Text/thinking deltas stream token-by-token
 /// and get coalesced upstream (see feed.ts); the rest render as single rows.
 export type AgentEvent =
@@ -62,6 +87,9 @@ export type SessionLine =
   | { kind: 'escalation'; category: string; reason: string; evidence: string }
   | { kind: 'segment'; fingerprint: string; baseline_score: number; regime: string }
   | { kind: 'identity'; digest: string }
+  | { kind: 'plan_admitted'; plan_version: number; tasks: LivePlanTask[] }
+  | { kind: 'task_started'; task: string; attempt: number }
+  | { kind: 'task_result'; result: LiveTaskResult }
   | { kind: 'finished' }
   | { kind: 'shutdown'; outcome: string; reason: string }
   | { kind: 'unknown'; raw: string };
@@ -83,6 +111,39 @@ function numOr(o: Record<string, unknown>, k: string, d: number): number {
 function boolOr(o: Record<string, unknown>, k: string, d: boolean): boolean {
   const v = o[k];
   return typeof v === 'boolean' ? v : d;
+}
+
+function strArray(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((item): item is string => typeof item === 'string') : [];
+}
+
+function parsePlanTask(v: unknown): LivePlanTask | null {
+  if (!isRecord(v) || typeof v.name !== 'string') return null;
+  return {
+    name: v.name,
+    kind: str(v, 'kind'),
+    depends_on: strArray(v.depends_on),
+    session: str(v, 'session'),
+    needs: str(v, 'needs'),
+    required: boolOr(v, 'required', false),
+    over: str(v, 'over'),
+    max_fanout: numOr(v, 'max_fanout', 0),
+    when: str(v, 'when'),
+    keyed: strArray(v.keyed),
+  };
+}
+
+function parseTaskResult(v: unknown): LiveTaskResult | null {
+  if (!isRecord(v) || typeof v.task !== 'string' || typeof v.status !== 'string') return null;
+  return {
+    task: v.task,
+    status: v.status,
+    iter: numOr(v, 'iter', 0),
+    note: str(v, 'note'),
+    cost_usd: optNum(v, 'cost_usd') ?? null,
+    secs: optNum(v, 'secs') ?? null,
+    output: v.output ?? null,
+  };
 }
 
 function parseRow(v: unknown): RowWire {
@@ -181,6 +242,23 @@ export function parseSessionLine(data: string): SessionLine {
       return { kind: 'segment', fingerprint: str(raw, 'fingerprint'), baseline_score: numOr(raw, 'baseline_score', 0), regime: str(raw, 'regime') };
     case 'identity':
       return { kind: 'identity', digest: isRecord(raw.identity) ? str(raw.identity, 'digest') : '' };
+    case 'plan_admitted':
+      return {
+        kind: 'plan_admitted',
+        plan_version: numOr(raw, 'plan_version', 0),
+        tasks: Array.isArray(raw.tasks)
+          ? raw.tasks.flatMap((task) => {
+              const parsed = parsePlanTask(task);
+              return parsed === null ? [] : [parsed];
+            })
+          : [],
+      };
+    case 'task_started':
+      return { kind: 'task_started', task: str(raw, 'task'), attempt: numOr(raw, 'attempt', 0) };
+    case 'task_result': {
+      const result = parseTaskResult(raw);
+      return result === null ? { kind: 'unknown', raw: data } : { kind: 'task_result', result };
+    }
     case 'finished':
       return { kind: 'finished' };
     case 'shutdown':

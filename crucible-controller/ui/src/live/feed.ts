@@ -132,6 +132,16 @@ export function describeLine(line: SessionLine): LineView {
       return { tone: 'info', tag: 'segment', title: `re-scoped · ${line.regime}`, detail: `baseline ${line.baseline_score.toFixed(1)}` };
     case 'identity':
       return { tone: 'muted', tag: 'identity', title: line.digest || 'run identity' };
+    case 'plan_admitted':
+      return { tone: 'info', tag: 'plan', title: `plan v${line.plan_version}`, detail: `${line.tasks.length} tasks` };
+    case 'task_started':
+      return { tone: 'info', tag: 'task', title: `${line.task} started`, detail: `attempt ${line.attempt}` };
+    case 'task_result': {
+      const status = line.result.status;
+      const tone: LineTone =
+        status === 'pass' ? 'success' : status === 'fail' || status === 'transport' || status === 'blocked' ? 'error' : 'info';
+      return { tone, tag: 'task', title: `${line.result.task} ${status}`, detail: line.result.note || undefined };
+    }
     case 'finished':
       return { tone: 'success', tag: 'finished', title: 'run finished' };
     case 'shutdown':
