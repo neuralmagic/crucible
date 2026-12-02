@@ -243,7 +243,6 @@ pub(crate) fn streamed_tasks(log: &[LogLine]) -> Vec<&str> {
     seen
 }
 
-/// A task known only from the log streaming in.
 fn streamed_card(name: &str, p: &Paint) -> El {
     row()
         .key(format!("streamed-{name}"))
