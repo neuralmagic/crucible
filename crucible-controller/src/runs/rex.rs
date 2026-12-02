@@ -376,9 +376,13 @@ pub(crate) async fn tmux_attach_response(
         .exec(
             &pod,
             [
+                "env",
+                "TERM=xterm-256color",
+                "LANG=C.UTF-8",
+                "LC_ALL=C.UTF-8",
                 "sh",
                 "-c",
-                "tmux attach-session -t \"$1\" 2>/dev/null || tmux attach-session",
+                "tmux -u attach-session -t \"$1\" 2>/dev/null || tmux -u attach-session",
                 "_",
                 &session,
             ],
