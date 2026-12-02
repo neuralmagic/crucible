@@ -27,6 +27,7 @@ import {
 import type { AppliedFilter, FacetRow } from '../ui';
 import { relativeTime } from './journeyView';
 import { launchPath, launchStatusColor, launchStatusLabel, originLabel, relaunchPath } from './launchView';
+import { formatSecs } from './runGrid';
 import { formatCost, transportLossLabel } from './runReport';
 import {
   DEFAULT_FILTERS,
@@ -111,6 +112,15 @@ const runColumns = runHelper.columns([
     enableSorting: false,
     meta: { shrink: true, className: 'font-mono text-data text-ink-2' },
     cell: ({ getValue }) => <span title={formatStamp(getValue())}>{relativeTime(getValue()) ?? '—'}</span>,
+  }),
+  runHelper.display({
+    id: 'duration',
+    header: 'Duration',
+    meta: { align: 'end', shrink: true, className: 'font-mono text-data text-ink-2' },
+    cell: ({ row }) => {
+      const secs = row.original.duration_secs;
+      return secs === null || secs === undefined ? '—' : formatSecs(secs);
+    },
   }),
   runHelper.display({
     id: 'cost',
