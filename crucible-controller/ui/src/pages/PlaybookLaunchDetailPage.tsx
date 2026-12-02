@@ -159,7 +159,7 @@ function LaunchView({ detail }: { detail: LaunchDetail }) {
             <span title={absoluteTime(launch.created_at) ?? undefined}>
               launched {relativeTime(launch.created_at) ?? launch.created_at}
             </span>
-            <LaunchWallTime launchKey={launch.key} />
+            <LaunchWallTime secs={launch.duration_secs} />
             {runId !== null && <RunLinks runId={runId} />}
             <CopyText value={launch.key} />
           </>
