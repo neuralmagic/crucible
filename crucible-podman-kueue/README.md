@@ -31,6 +31,16 @@ opportunistically so agent workloads do not collide with interactive use:
 - **Host headroom**: `reserved_cpu_millicores` and `reserved_memory_bytes` keep CPU/RAM free for
   interactive users.
 
+## Virtual Namespaces
+
+Podman's Kubernetes compatibility API (`play/kube`) has no native `Namespace` isolation object — all pods created against a single `podman.sock` share a flat pod namespace. `crucible-podman-kueue` implements **virtual namespaces** on top of Podman:
+
+- **Naming**: every Podman pod is prefixed as `<namespace>-<workload>` (or `<namespace>-<workload>-<replica>` for `Deployment`s) so different namespaces never collide on workload names.
+- **Labels & state**: every pod is stamped with `<label_domain>/namespace=<ns>` and SQLite records are keyed by `<namespace>/<kind>/<name>`.
+- **Queue visibility & ACLs**: `[[queues]].namespaces` decides which virtual namespaces expose each queue, and `[[acl]]` enforces per-namespace `read`/`submit`/`manage` access.
+
+**Isolation boundary**: virtual namespaces that share the same `[[hosts]]` entry run under the same rootless Podman Linux user. For OS-level tenant isolation between namespaces, map them to separate queues backed by separate Linux users (separate `podman.sock` instances) or separate hosts.
+
 ## Ports (`expose`) Limitation
 
 Publishing container ports via `expose` is **disabled by default** (`allow_expose = false` per
