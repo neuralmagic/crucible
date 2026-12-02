@@ -146,8 +146,17 @@ fn forge_root(dir: &Path) -> PathBuf {
     dir.join("forge")
 }
 
-/// Host variables every local run inherits.
-const HOST_ENV: [&str; 4] = ["PATH", "HOME", "USER", "OPENSHELL_PODMAN_SOCKET"];
+/// Host variables every local run inherits. The in-cluster endpoints are pointers, not
+/// credentials: a local run's cluster servers (buildit) reach the API with the pod's own
+/// service account, and the kube client cannot find it without them.
+const HOST_ENV: [&str; 6] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "OPENSHELL_PODMAN_SOCKET",
+    "KUBERNETES_SERVICE_HOST",
+    "KUBERNETES_SERVICE_PORT",
+];
 
 /// The environment one local run is spawned with. Local mode has no registry and no grant, so the
 /// only credentials handed over as environment are the ones an operator named in `allowlist`;
@@ -175,7 +184,13 @@ fn run_env(
         if allowlisted && !disclosed.is_some_and(|e| e.covers_agent_credential(&name)) {
             return Err(UndisclosedGrant { name });
         }
-        if HOST_ENV.contains(&name.as_str()) || name.starts_with("CRUCIBLE_") || allowlisted {
+        // MCP_ variables configure the local servers a run starts (buildit's image repository
+        // and registry auth mode); none of them carries a credential value.
+        if HOST_ENV.contains(&name.as_str())
+            || name.starts_with("CRUCIBLE_")
+            || name.starts_with("MCP_")
+            || allowlisted
+        {
             env.push((name, value));
         }
     }
@@ -625,6 +640,31 @@ mod tests {
                 "OPENSHELL_PODMAN_SOCKET",
                 "CRUCIBLE_BIN",
                 "GH_TOKEN"
+            ]
+        );
+    }
+
+    /// A local run's buildit reaches the cluster with the pod's service account, and the pack's
+    /// `MCP_` variables configure that server; neither is a credential.
+    #[test]
+    fn a_local_run_keeps_the_in_cluster_endpoints_and_mcp_configuration() {
+        let inherited = [
+            ("KUBERNETES_SERVICE_HOST", "10.0.0.1"),
+            ("KUBERNETES_SERVICE_PORT", "443"),
+            ("MCP_IMAGE_REPO", "registry.example/buildit"),
+            ("MCP_REGISTRY_AUTH", "insecure"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let env = run_env(inherited, &[], None, None).expect("no allowlisted value");
+        let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "KUBERNETES_SERVICE_HOST",
+                "KUBERNETES_SERVICE_PORT",
+                "MCP_IMAGE_REPO",
+                "MCP_REGISTRY_AUTH"
             ]
         );
     }
