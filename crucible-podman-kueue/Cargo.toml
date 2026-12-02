@@ -1,0 +1,55 @@
+[package]
+name = "crucible-podman-kueue"
+description = "Kueue-like MCP server for scheduling workloads over SSH onto Podman hosts using the Podman Kubernetes compatibility API."
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "crucible-podman-kueue"
+path = "src/bin/crucible-podman-kueue.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.23"
+clap.workspace = true
+crucible-mcp-auth = { path = "../crucible-mcp-auth" }
+futures-util = "0.3"
+hex = "0.4"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+jiff.workspace = true
+prost = "0.14"
+rmcp = { workspace = true, features = ["server", "macros", "transport-streamable-http-server"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+russh = "0.65"
+rustls = "0.23"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tar = "0.4"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "process", "signal", "sync"] }
+tokio-stream = "0.1"
+toml = "0.8"
+tonic = { version = "0.14", features = ["transport", "tls-aws-lc"] }
+tonic-prost = "0.14"
+tower = "0.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+crucible-kueue-client = { path = "../crucible-kueue-client" }
+crucible-mcp-auth = { path = "../crucible-mcp-auth", features = ["testing"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }

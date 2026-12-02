@@ -1,0 +1,92 @@
+syntax = "proto3";
+
+package crucible.podman.v1;
+
+service HostAgent {
+  rpc Info(Empty) returns (JsonPayload);
+  rpc PlayKube(JsonPayload) returns (JsonPayload);
+  rpc ListPods(ListPodsRequest) returns (JsonPayload);
+  rpc InspectPod(PodNameRequest) returns (OptionalJsonPayload);
+  rpc StopPod(PodNameRequest) returns (Empty);
+  rpc StartPod(PodNameRequest) returns (Empty);
+  rpc RemovePod(RemovePodRequest) returns (Empty);
+  rpc InspectContainer(ContainerIdRequest) returns (JsonPayload);
+  rpc ContainerLogs(ContainerLogsRequest) returns (BytesPayload);
+  rpc ContainerArchive(ContainerArchiveRequest) returns (BytesPayload);
+  rpc ExecContainer(ExecContainerRequest) returns (ExecContainerResponse);
+  rpc ProbeGpuOccupancy(Empty) returns (JsonPayload);
+  rpc HoldGpuLease(stream LeaseRequest) returns (stream LeaseEvent);
+}
+
+message Empty {}
+
+message JsonPayload {
+  bytes json = 1;
+}
+
+message OptionalJsonPayload {
+  bool found = 1;
+  bytes json = 2;
+}
+
+message BytesPayload {
+  bytes data = 1;
+}
+
+message LabelFilter {
+  string key = 1;
+  string value = 2;
+}
+
+message ListPodsRequest {
+  repeated LabelFilter labels = 1;
+}
+
+message PodNameRequest {
+  string name = 1;
+}
+
+message RemovePodRequest {
+  string name = 1;
+  bool force = 2;
+}
+
+message ContainerIdRequest {
+  string id = 1;
+}
+
+message ContainerLogsRequest {
+  string id = 1;
+  bool has_tail = 2;
+  int64 tail = 3;
+  string since = 4;
+  bool timestamps = 5;
+}
+
+message ContainerArchiveRequest {
+  string id = 1;
+  string path = 2;
+}
+
+message ExecContainerRequest {
+  string id = 1;
+  repeated string command = 2;
+  string working_dir = 3;
+  uint64 timeout_secs = 4;
+}
+
+message ExecContainerResponse {
+  int32 exit_code = 1;
+  bytes output = 2;
+}
+
+message LeaseRequest {
+  uint32 gpus = 1;
+  uint64 deadline_secs = 2;
+  string note = 3;
+}
+
+message LeaseEvent {
+  bool granted = 1;
+  repeated uint32 gpu_indices = 2;
+}

@@ -1,0 +1,36 @@
+# produces: quay.io/crucible-ai/crucible-podman-kueue
+# The crucible-podman-kueue MCP server: Kueue-compatible MCP endpoint scheduling workloads over
+# SSH onto remote Podman hosts using the Podman Kubernetes compatibility API. Self-contained:
+# compiles the one crate in a builder stage.
+# glibc: builder and runtime share the UBI10 base.
+
+ARG VERSION=dev
+ARG REVISION=unknown
+
+FROM registry.access.redhat.com/ubi10/ubi:10.2 AS build
+RUN dnf install -y --nodocs gcc gcc-c++ make cmake perl git curl \
+    && dnf clean all
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
+WORKDIR /src
+COPY rust-toolchain.toml .
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path \
+    && rustup toolchain install \
+    && cargo --version
+COPY . .
+RUN cargo build --release --locked -p crucible-podman-kueue --bin crucible-podman-kueue \
+    && cp target/release/crucible-podman-kueue /crucible-podman-kueue
+
+FROM registry.access.redhat.com/ubi10/ubi-minimal:10.2
+ARG VERSION
+ARG REVISION
+LABEL org.opencontainers.image.title="crucible-podman-kueue" \
+      org.opencontainers.image.description="Kueue-compatible MCP server for scheduling workloads over SSH onto Podman hosts" \
+      org.opencontainers.image.source="https://github.com/neuralmagic/crucible" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}"
+COPY --from=build /crucible-podman-kueue /usr/local/bin/crucible-podman-kueue
+RUN crucible-podman-kueue --help >/dev/null
+USER 65532
+EXPOSE 8851
+ENTRYPOINT ["crucible-podman-kueue"]
