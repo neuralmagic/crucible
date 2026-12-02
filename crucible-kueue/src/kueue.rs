@@ -2,7 +2,7 @@
 //! (whichever the cluster serves), and the quota-fit estimate. Only the fields the tools use are modeled; unknown fields are ignored so a newer
 //! Kueue does not break deserialization.
 
-use kube::api::{Api, DynamicObject, ListParams};
+use kube::api::{Api, DeleteParams, DynamicObject, ListParams, Patch, PatchParams};
 use kube::core::ApiResource;
 use kube_quantity::ParsedQuantity;
 use serde::de::DeserializeOwned;
@@ -80,6 +80,9 @@ impl KueueVersion {
     }
     pub fn workloads(self) -> ApiResource {
         self.resource("Workload", "workloads")
+    }
+    pub fn cohorts(self) -> ApiResource {
+        self.resource("Cohort", "cohorts")
     }
 }
 
@@ -185,6 +188,44 @@ pub async fn list<T: DeserializeOwned>(
     objs.items.into_iter().map(|o| decode(o, &what)).collect()
 }
 
+pub async fn apply(
+    client: &kube::Client,
+    ar: &ApiResource,
+    namespace: Option<&str>,
+    name: &str,
+    manager: &str,
+    body: Value,
+) -> Result<(), KubeError> {
+    let api: Api<DynamicObject> = match namespace {
+        Some(ns) => Api::namespaced_with(client.clone(), ns, ar),
+        None => Api::all_with(client.clone(), ar),
+    };
+    let what = format!("{} {name}", ar.kind);
+    let params = PatchParams::apply(manager).force();
+    api.patch(name, &params, &Patch::Apply(&body))
+        .await
+        .map_err(|source| KubeError::api("apply", what, source))?;
+    Ok(())
+}
+
+pub async fn delete(
+    client: &kube::Client,
+    ar: &ApiResource,
+    namespace: Option<&str>,
+    name: &str,
+) -> Result<(), KubeError> {
+    let api: Api<DynamicObject> = match namespace {
+        Some(ns) => Api::namespaced_with(client.clone(), ns, ar),
+        None => Api::all_with(client.clone(), ar),
+    };
+    let what = format!("{} {name}", ar.kind);
+    match api.delete(name, &DeleteParams::default()).await {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(s)) if s.code == 404 => Ok(()),
+        Err(source) => Err(KubeError::api("delete", what, source)),
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Meta {
@@ -222,6 +263,12 @@ pub fn condition<'a>(conditions: &'a [Condition], type_: &str) -> Option<&'a Con
 
 pub fn is_true(conditions: &[Condition], type_: &str) -> bool {
     condition(conditions, type_).is_some_and(|c| c.status == "True")
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Cohort {
+    pub metadata: Meta,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

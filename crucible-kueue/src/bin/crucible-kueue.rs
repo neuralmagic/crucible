@@ -230,6 +230,12 @@ struct Cli {
         default_value_t = collector::DEFAULT_MAX_BYTES
     )]
     results_max_bytes: u64,
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_CONCURRENCY_POLICY",
+        help = "Declarative TOML policy mapping principals to hardware pools and GPU concurrency caps; hot-reloaded on change"
+    )]
+    concurrency_policy: Option<PathBuf>,
 }
 
 #[derive(clap::Subcommand)]
@@ -434,6 +440,19 @@ async fn main() -> anyhow::Result<()> {
         }
         None => None,
     };
+    let mut hooks: Vec<Arc<dyn crucible_mcp_auth::access::CallHook>> = Vec::new();
+    if let Some(path) = &cli.concurrency_policy {
+        let hook = crucible_kueue::concurrency::ConcurrencyHook::load_and_spawn(
+            path.clone(),
+            client.clone(),
+            kueue,
+            config.labels.domain.clone(),
+            config.labels.manager.clone(),
+        )
+        .with_context(|| format!("loading concurrency policy {}", path.display()))?;
+        hooks.push(Arc::new(hook));
+        tracing::info!(path = %path.display(), "concurrency policy loaded with hot reload");
+    }
     let app = crucible_kueue::router(
         client,
         crucible_kueue::Options {
@@ -444,6 +463,7 @@ async fn main() -> anyhow::Result<()> {
             kueue,
             kinds,
             config,
+            hooks,
         },
     );
     let listener = tokio::net::TcpListener::bind(&cli.bind)

@@ -164,6 +164,7 @@ where
                 policy: ToolPolicy::default(),
                 server: server.clone(),
                 reviewer: None,
+                hooks: Vec::new(),
             },
             metadata: server,
         },
