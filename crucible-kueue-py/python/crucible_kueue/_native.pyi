@@ -20,6 +20,7 @@ class NativeClient:
         name: str,
         until: str,
         namespace: Optional[str],
+        environment: Optional[str],
         timeout_seconds: float,
     ) -> Awaitable[str]: ...
     def wait_blocking(
@@ -28,6 +29,7 @@ class NativeClient:
         name: str,
         until: str,
         namespace: Optional[str],
+        environment: Optional[str],
         timeout_seconds: float,
     ) -> str: ...
     def results(

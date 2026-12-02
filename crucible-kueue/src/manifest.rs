@@ -507,7 +507,7 @@ fn default_lifetimes(
 }
 
 /// Creates the object suspended where its controller has a suspend switch, for Kueue to start it
-/// on admission.
+/// on admission. Not in an environment: no Kueue runs in the guest, and the host admits each pod.
 fn suspend(obj: &mut Map<String, Value>, kind: WorkloadKind) -> Result<(), ManifestError> {
     match kind {
         WorkloadKind::Job | WorkloadKind::JobSet => {
@@ -594,7 +594,7 @@ pub fn normalize(
     set_label(labels, &l.owner_kind, caller.owner.as_str())?;
     set_label(labels, &l.launched_by, caller.launched_by.as_str())?;
 
-    if cfg.lifetimes.suspend {
+    if cfg.lifetimes.suspend && caller.guest.is_none() {
         suspend(&mut obj, kind)?;
     }
     if kind.is_batch() {
@@ -2613,6 +2613,24 @@ mod tests {
         );
         assert_eq!(n.object.pointer("/spec/suspend"), None);
         assert_eq!(n.retention_seconds(), Some(120));
+    }
+
+    #[tokio::test]
+    async fn a_job_in_an_environment_is_not_suspended_since_the_host_admits_its_pods() {
+        let client =
+            kube::Client::try_from(kube::Config::new("https://guest.invalid".parse().unwrap()))
+                .unwrap();
+        let guest = crate::environment::Guest {
+            environment: "kserve".into(),
+            client,
+            backing: crate::caller::Namespace::parse("env-kserve").unwrap(),
+            queue: queue(),
+        };
+        let inside = caller().in_guest(guest, crate::caller::Namespace::parse("default").unwrap());
+        let n = normalize(job(), &inside, &queue(), &Config::default()).unwrap();
+        assert_eq!(n.object.pointer("/spec/suspend"), None);
+        let n = normalize(job(), &caller(), &queue(), &Config::default()).unwrap();
+        assert_eq!(n.object.pointer("/spec/suspend"), Some(&json!(true)));
     }
 
     fn jobset() -> Value {

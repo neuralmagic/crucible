@@ -258,6 +258,22 @@ def test_results_from_a_server_that_collects_none_are_refused(
     assert not dest.exists()
 
 
+def test_environment_arguments_reach_the_server(served: Served) -> None:
+    client = Client(url=served.url, token=served.token)
+    with pytest.raises(ToolError) as short:
+        client.environment_create("kserve", "gpu", duration_seconds=60)
+    assert short.value.status == "refused"
+    policy = {
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "MutatingAdmissionPolicy",
+        "metadata": {"name": "crucible-kueue-host-ids"},
+    }
+    with pytest.raises(ToolError) as reserved:
+        client.environment_apply("kserve", [policy])
+    assert reserved.value.status == "refused"
+    assert "crucible-kueue-host-ids" in reserved.value.body["error"]
+
+
 @contextlib.contextmanager
 def mcp_stub(respond: Callable[[str, dict[str, Any]], dict[str, Any]]) -> Iterator[str]:
     class Handler(BaseHTTPRequestHandler):

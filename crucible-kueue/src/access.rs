@@ -23,6 +23,7 @@
 //! may `get` and `list` it in the namespace; the reply names each part it leaves out and why.
 
 use crate::config::QueueVerb;
+use crate::environment;
 use crate::manifest::WorkloadKind;
 use crate::task::TaskRef;
 use crucible_mcp_auth::access::{AccessCheck, AccessRules, Call};
@@ -111,11 +112,11 @@ impl AccessRules for KueueRules {
         match call {
             Call::Tool { name, .. } => match *name {
                 "whoami" | "queues_list" | "queue_describe" | "hardware_describe"
-                | "workload_status" | "workload_list" | "workload_logs" | "workload_results" => {
-                    Ok(READ)
-                }
+                | "workload_status" | "workload_list" | "workload_logs" | "workload_results"
+                | "environment_status" => Ok(READ),
                 "workload_plan" | "workload_submit" | "workload_scale" | "workload_stop"
-                | "workload_resume" | "workload_delete" => Ok(SUBMIT),
+                | "workload_resume" | "workload_delete" | "environment_create"
+                | "environment_apply" | "environment_delete" => Ok(SUBMIT),
                 _ => Err(call.unserved()),
             },
             Call::Method { name, .. } => match *name {
@@ -312,9 +313,63 @@ fn tool_checks(
         namespace: namespace.to_string(),
     };
     let queues = (KUEUE_GROUP, "localqueues", "");
+    let environments = (environment::GROUP, environment::PLURAL, "");
     let name = text(args, "name");
+    let within = text(args, "environment");
+    if tool.starts_with("workload_") && !within.is_empty() {
+        let (verb, message) = match tool {
+            "workload_status" | "workload_logs" | "workload_plan" => {
+                ("get", "you may not read this environment")
+            }
+            _ => ("update", "you may not change this environment"),
+        };
+        return Ok(vec![c.check(
+            "environment-use",
+            message,
+            environments,
+            verb,
+            within,
+        )]);
+    }
     Ok(match tool {
         "whoami" => Vec::new(),
+        "environment_create" => vec![
+            c.check(
+                "queue-use",
+                "you may not submit to this queue",
+                queues,
+                queue_verb.as_str(),
+                text(args, "queue"),
+            ),
+            c.check(
+                "environment-create",
+                "you may not create an environment in this namespace",
+                environments,
+                "create",
+                "",
+            ),
+        ],
+        "environment_status" => vec![c.check(
+            "environment-get",
+            "you may not read this environment",
+            environments,
+            "get",
+            name,
+        )],
+        "environment_apply" => vec![c.check(
+            "environment-use",
+            "you may not change this environment",
+            environments,
+            "update",
+            name,
+        )],
+        "environment_delete" => vec![c.check(
+            "environment-delete",
+            "you may not delete this environment",
+            environments,
+            "delete",
+            name,
+        )],
         "queues_list" => vec![c.check(
             "queues-list",
             "you may not list LocalQueues in this namespace",
@@ -858,6 +913,77 @@ mod tests {
             ),
             Err(Refusal::ReviewError { .. })
         ));
+    }
+
+    /// In an environment the object lives in the guest, so what the caller needs on the host is
+    /// the environment itself: reading it to observe, changing it to act.
+    #[test]
+    fn a_workload_call_in_an_environment_is_checked_on_the_environment() {
+        for (tool, verb) in [
+            ("workload_status", "get"),
+            ("workload_logs", "get"),
+            ("workload_submit", "update"),
+            ("workload_delete", "update"),
+        ] {
+            let checks = tool_checks_for(
+                &person(),
+                tool,
+                json!({"namespace": "team-a", "environment": "kserve", "kind": "Job", "name": "j", "manifest": {"kind": "Job"}}),
+            )
+            .unwrap();
+            assert_eq!(
+                shown(checks),
+                [format!(
+                    "environment-use llm.redhat.com/llmworkloadenvironments/ {verb} ns=team-a name=kserve"
+                )],
+                "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn creating_an_environment_checks_its_queue_and_creating_environments() {
+        let checks = tool_checks_for(
+            &person(),
+            "environment_create",
+            json!({"namespace": "team-a", "name": "kserve", "queue": "gpu"}),
+        )
+        .unwrap();
+        assert_eq!(
+            shown(checks),
+            [
+                "queue-use kueue.x-k8s.io/localqueues/ use ns=team-a name=gpu",
+                "environment-create llm.redhat.com/llmworkloadenvironments/ create ns=team-a name=",
+            ]
+        );
+    }
+
+    #[test]
+    fn each_environment_tool_has_its_own_verb_and_scope() {
+        for (tool, verb, scope) in [
+            ("environment_status", "get", READ),
+            ("environment_apply", "update", SUBMIT),
+            ("environment_delete", "delete", SUBMIT),
+        ] {
+            let checks = tool_checks_for(
+                &person(),
+                tool,
+                json!({"namespace": "team-a", "name": "kserve", "objects": []}),
+            )
+            .unwrap();
+            assert_eq!(checks.len(), 1, "{tool}");
+            assert_eq!(checks[0].verb, verb, "{tool}");
+            let empty = Map::new();
+            let call = Call::Tool {
+                name: tool,
+                args: &empty,
+            };
+            assert_eq!(
+                KueueRules::default().scopes(&call).unwrap(),
+                scope,
+                "{tool}"
+            );
+        }
     }
 
     #[test]
