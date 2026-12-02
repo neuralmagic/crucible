@@ -9,7 +9,7 @@ if ! command -v npm >/dev/null; then
         aarch64) narch=arm64 ;;
         *) echo "unsupported arch ${arch}" >&2; exit 1 ;;
     esac
-    curl -fsSL "https://nodejs.org/dist/v${PIN_NODE}/node-v${PIN_NODE}-linux-${narch}.tar.gz" \
+    curl -fsSL --retry 5 --retry-all-errors "https://nodejs.org/dist/v${PIN_NODE}/node-v${PIN_NODE}-linux-${narch}.tar.gz" \
         | tar -xz -C /usr/local --strip-components=1
 fi
 

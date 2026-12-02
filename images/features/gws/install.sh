@@ -8,8 +8,8 @@ case "${arch}" in
 esac
 name="google-workspace-cli-${arch}-unknown-linux-musl.tar.gz"
 url="https://github.com/googleworkspace/cli/releases/download/v${PIN_GWS}/${name}"
-curl -fsSL -o "/tmp/${name}" "${url}"
-curl -fsSL "${url}.sha256" | (cd /tmp && sha256sum -c -)
+curl -fsSL --retry 5 --retry-all-errors -o "/tmp/${name}" "${url}"
+curl -fsSL --retry 5 --retry-all-errors "${url}.sha256" | (cd /tmp && sha256sum -c -)
 tar -xzf "/tmp/${name}" -C /tmp ./gws
 mv /tmp/gws /usr/local/bin/gws
 rm -f "/tmp/${name}"
