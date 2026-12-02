@@ -242,7 +242,7 @@ impl RunRenderOpts {
                         from: r.from.clone(),
                     }),
                     variant: variant.clone(),
-                    rex_port: None,
+                    interactive_mux: None,
                 }),
                 harness: agent.harness,
                 model: agent.model.clone(),

@@ -287,6 +287,200 @@ pub(crate) async fn rex_tunnel_response(
     })
 }
 
+#[derive(Debug, serde::Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TerminalControl {
+    Resize { cols: u16, rows: u16 },
+}
+
+pub(crate) async fn tmux_attach_response(
+    state: &ApiState,
+    caller: &Caller,
+    run_id: &str,
+    path: &str,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if caller.subject_principal().is_none() {
+        return refuse_anonymous();
+    }
+
+    let run = match crate::runs::store::get_run(state.db.pool(), run_id).await {
+        Ok(Some(run)) => run,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(ErrorBody::new(format!("run not found: {run_id}"))),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return ApiError::Internal(e.context(format!("reading run {run_id}"))).into_response();
+        }
+    };
+
+    match authorize_run_rex(state, caller, run.issue.as_deref(), path).await {
+        Ok(Some(refusal)) => return refusal,
+        Ok(None) => {}
+        Err(e) => return e.into_response(),
+    }
+
+    if run.status != "running" {
+        return (
+            StatusCode::CONFLICT,
+            Json(ErrorBody::new(format!(
+                "run {run_id} is not running (status: {})",
+                run.status
+            ))),
+        )
+            .into_response();
+    }
+
+    let Some(pod) = run.pod.filter(|p| !p.is_empty()) else {
+        return (
+            StatusCode::CONFLICT,
+            Json(ErrorBody::new(format!(
+                "run {run_id} has no reachable runner pod"
+            ))),
+        )
+            .into_response();
+    };
+
+    let cluster = if run.location.cluster.is_empty() {
+        crate::runs::clusters::HUB_CLUSTER
+    } else {
+        run.location.cluster.as_str()
+    };
+    let namespace = run
+        .location
+        .namespace
+        .as_deref()
+        .unwrap_or(&state.pod_namespace);
+
+    let client = match state.clusters.client(cluster).await {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(ErrorBody::new(format!(
+                    "connecting to cluster {cluster} for tmux attach: {e:#}"
+                ))),
+            )
+                .into_response();
+        }
+    };
+
+    let api: kube::Api<k8s_openapi::api::core::v1::Pod> = kube::Api::namespaced(client, namespace);
+    let session = format!("crucible-{run_id}");
+    let params = kube::api::AttachParams::interactive_tty().container("loop");
+    let attached = match api
+        .exec(
+            &pod,
+            [
+                "sh",
+                "-c",
+                "tmux attach-session -t \"$1\" 2>/dev/null || tmux attach-session",
+                "_",
+                &session,
+            ],
+            &params,
+        )
+        .await
+    {
+        Ok(a) => a,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(ErrorBody::new(format!(
+                    "attaching tmux tty in pod {namespace}/{pod}: {e}"
+                ))),
+            )
+                .into_response();
+        }
+    };
+
+    let run_id = run_id.to_owned();
+    ws.on_upgrade(move |socket| async move {
+        tracing::info!(%run_id, %pod, "tmux attach tty connected");
+        bridge_ws_to_attached_tty(socket, attached).await;
+    })
+}
+
+async fn bridge_ws_to_attached_tty(ws: WebSocket, mut attached: kube::api::AttachedProcess) {
+    let Some(mut stdin) = attached.stdin() else {
+        return;
+    };
+    let Some(mut stdout) = attached.stdout() else {
+        return;
+    };
+    let mut resize_tx = attached.terminal_size();
+    let (mut ws_tx, mut ws_rx) = ws.split();
+
+    let to_ws = async {
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut ping = tokio::time::interval(WS_PING_INTERVAL);
+        ping.tick().await;
+        loop {
+            tokio::select! {
+                _ = ping.tick() => {
+                    if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        break;
+                    }
+                }
+                read = stdout.read(&mut buf) => match read {
+                    Ok(0) => {
+                        let _ = ws_tx.send(Message::Close(None)).await;
+                        break;
+                    }
+                    Ok(n) => {
+                        if ws_tx
+                            .send(Message::Binary(buf[..n].to_vec().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    };
+
+    let to_tty = async {
+        while let Some(Ok(msg)) = ws_rx.next().await {
+            match msg {
+                Message::Binary(data) => {
+                    if stdin.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+                Message::Text(text) => {
+                    if let Ok(TerminalControl::Resize { cols, rows }) =
+                        serde_json::from_str::<TerminalControl>(&text)
+                        && let Some(tx) = resize_tx.as_mut()
+                    {
+                        let _ = tx
+                            .send(kube::api::TerminalSize {
+                                width: cols,
+                                height: rows,
+                            })
+                            .await;
+                    }
+                }
+                Message::Close(_) => break,
+                Message::Ping(_) | Message::Pong(_) => {}
+            }
+        }
+        let _ = stdin.shutdown().await;
+    };
+
+    tokio::select! {
+        () = to_ws => {}
+        () = to_tty => {}
+    }
+    let _ = attached.join().await;
+}
+
 pub(crate) async fn bridge_ws_to_stream<S>(ws: WebSocket, upstream: S)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -367,5 +561,18 @@ mod tests {
     fn anonymous_refusal_returns_forbidden() {
         let resp = refuse_anonymous();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn terminal_control_parses_resize_message() {
+        let ctrl: TerminalControl =
+            serde_json::from_str(r#"{"type":"resize","cols":120,"rows":40}"#).expect("resize");
+        assert_eq!(
+            ctrl,
+            TerminalControl::Resize {
+                cols: 120,
+                rows: 40
+            }
+        );
     }
 }

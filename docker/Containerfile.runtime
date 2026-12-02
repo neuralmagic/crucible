@@ -54,7 +54,7 @@ USER root
 # every native build dies without.
 RUN dnf install -y --nodocs \
         podman buildah fuse-overlayfs \
-        python3 git curl jq tar gzip \
+        python3 git curl jq tar gzip tmux \
         openssl ca-certificates \
         gcc openssl-devel pkgconfig \
     && dnf clean all

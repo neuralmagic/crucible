@@ -188,6 +188,15 @@ pub struct PackDelivery {
 /// Default loopback TCP port for the runner pod's Rex server when live-attach is enabled.
 pub const DEFAULT_RUNNER_REX_PORT: u16 = 7297;
 
+/// Terminal multiplexer wired into a playbook runner pod for live attach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteractiveMux {
+    /// Open-source `tmux` session attached through `crux attach <run_id>`.
+    Tmux,
+    /// Native Rex server listening on loopback `port`, tunneled through `crux rex-attach`.
+    Rex { port: u16 },
+}
+
 /// The knobs a playbook launch supplies (see [`RenderOpts::playbook`]).
 #[derive(Debug, Clone)]
 pub struct PlaybookLaunch {
@@ -198,10 +207,10 @@ pub struct PlaybookLaunch {
     pub variant: Option<crate::manifest::variant::VariantName>,
     /// The finished run this launch reruns, fetched from the controller.
     pub rerun: Option<RerunLaunch>,
-    /// Explicit Rex server port for `--interactive --mux rex --rex-port <port>`.
-    /// When `None`, enabled automatically on [`DEFAULT_RUNNER_REX_PORT`] if the playbook declares
-    /// any interactive or keep-open agent task.
-    pub rex_port: Option<u16>,
+    /// Explicit interactive multiplexer for the runner pod.
+    /// When `None`, enabled automatically on Rex ([`DEFAULT_RUNNER_REX_PORT`]) if the playbook
+    /// declares any interactive or keep-open agent task.
+    pub interactive_mux: Option<InteractiveMux>,
 }
 
 /// A rerun launch: the parent run's controller id, and the tasks dispatched again.
@@ -1132,13 +1141,20 @@ impl Renderer<'_> {
                 .unwrap_or_default();
             let (rerun_setup, resume_flag) = self.playbook_resume(pb)?;
             let interactive_flag = pb
-                .rex_port
+                .interactive_mux
                 .or_else(|| {
                     self.input
                         .interactive_playbook
-                        .then_some(DEFAULT_RUNNER_REX_PORT)
+                        .then_some(InteractiveMux::Rex {
+                            port: DEFAULT_RUNNER_REX_PORT,
+                        })
                 })
-                .map(|port| format!(" --interactive --mux rex --rex-port {port}"))
+                .map(|mux| match mux {
+                    InteractiveMux::Tmux => " --interactive --mux tmux".to_string(),
+                    InteractiveMux::Rex { port } => {
+                        format!(" --interactive --mux rex --rex-port {port}")
+                    }
+                })
                 .unwrap_or_default();
             let (echo_setup, echo_stop) = self.session_echo();
             let invalid_verdict = crate::plan::INVALID_VERDICT_EXIT;
@@ -6022,26 +6038,39 @@ mod tests {
             ]),
             rerun: None,
             variant: None,
-            rex_port: None,
+            interactive_mux: None,
         }
     }
 
     #[test]
-    fn interactive_playbook_emits_rex_flags_and_non_interactive_omits_them() {
+    fn interactive_playbook_emits_mux_flags_and_non_interactive_omits_them() {
         let plain = render_playbook(&k8s_profile(""), playbook_launch());
         assert!(!plain.contains("--interactive"), "{plain}");
 
-        let forced = render_playbook(
+        let forced_rex = render_playbook(
             &k8s_profile(""),
             PlaybookLaunch {
-                rex_port: Some(7297),
+                interactive_mux: Some(InteractiveMux::Rex { port: 7297 }),
                 ..playbook_launch()
             },
         );
         assert!(
-            forced.contains("--interactive --mux rex --rex-port 7297"),
-            "{forced}"
+            forced_rex.contains("--interactive --mux rex --rex-port 7297"),
+            "{forced_rex}"
         );
+
+        let forced_tmux = render_playbook(
+            &k8s_profile(""),
+            PlaybookLaunch {
+                interactive_mux: Some(InteractiveMux::Tmux),
+                ..playbook_launch()
+            },
+        );
+        assert!(
+            forced_tmux.contains("--interactive --mux tmux"),
+            "{forced_tmux}"
+        );
+        assert!(!forced_tmux.contains("--rex-port"), "{forced_tmux}");
 
         let manifest = playbook_manifest();
         let mut input = RenderInput::from_playbook_manifest(&manifest, "alpha");

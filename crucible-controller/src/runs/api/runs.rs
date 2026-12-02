@@ -450,6 +450,18 @@ pub(crate) async fn rex_tunnel_run(
     crate::runs::rex::rex_tunnel_response(&state, &caller, &run_id, uri.path(), ws).await
 }
 
+/// `GET /api/runs/{run_id}/attach` — authenticated WebSocket TTY attached to the runner pod's
+/// `tmux` session (`crate::runs::rex`), enforced per run by Cedar.
+pub(crate) async fn attach_run(
+    State(state): State<ApiState>,
+    Path(run_id): Path<String>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    caller: crate::authz::Caller,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Response {
+    crate::runs::rex::tmux_attach_response(&state, &caller, &run_id, uri.path(), ws).await
+}
+
 /// `GET /api/turns/{pod_name}/live` — a read-only SSE relay of a *running* turn pod's lifecycle +
 /// logs (`crate::runs::turn_live`). Event types: `phase` (pod phase, on connect and change), `progress`
 /// (a `CRUCIBLE_SCOPE_PROGRESS` round-boundary beat, JSON), `log` (a capped raw log line), and a

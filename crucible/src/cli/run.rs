@@ -513,7 +513,7 @@ fn playbook_launch(args: &crate::cli::DeployArgs) -> Result<Option<deploy::Playb
             parent,
             from: args.from.clone(),
         }),
-        rex_port: None,
+        interactive_mux: None,
     }))
 }
 

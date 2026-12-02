@@ -16355,6 +16355,17 @@ async fn rex_endpoints_enforce_cedar_ownership_and_refuse_anonymous(pool: PgPool
     let (code, body) = ws_upgrade_status(addr, "/api/runs/run-rex-owned/rex", Some("wren")).await?;
     assert_eq!(code, 409, "{body}");
 
+    for (user, expected) in [
+        (None, 403),
+        (Some("mallory"), 404),
+        (Some("alice"), 409),
+        (Some("olive"), 409),
+        (Some("wren"), 409),
+    ] {
+        let (code, body) = ws_upgrade_status(addr, "/api/runs/run-rex-owned/attach", user).await?;
+        assert_eq!(code, expected, "user={user:?}: {body}");
+    }
+
     server.abort();
     Ok(())
 }

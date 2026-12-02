@@ -178,7 +178,7 @@ fn deploy_render_pack_playbook_matches_render_yaml() {
                 ]),
                 rerun: None,
                 variant: None,
-                rex_port: None,
+                interactive_mux: None,
             }),
             platform: None,
         },
@@ -242,7 +242,7 @@ fn deploy_render_variant_matches_render_yaml() {
                 params: BTreeMap::from([("topic".to_string(), "t".to_string())]),
                 rerun: None,
                 variant: Some("offline".parse().expect("variant name")),
-                rex_port: None,
+                interactive_mux: None,
             }),
             ..RenderOpts::default()
         },
@@ -319,7 +319,7 @@ fn deploy_render_rerun_matches_render_yaml() {
                     from: vec!["draft".to_string()],
                 }),
                 variant: None,
-                rex_port: None,
+                interactive_mux: None,
             }),
             ..RenderOpts::default()
         },
@@ -552,7 +552,7 @@ fn a_delivered_pack_renders_under_its_run_name_not_its_directory() {
                 params: BTreeMap::from([("topic".to_string(), "t".to_string())]),
                 rerun: None,
                 variant: None,
-                rex_port: None,
+                interactive_mux: None,
             }),
             ..RenderOpts::default()
         },
@@ -601,7 +601,7 @@ fn an_inject_resolves_through_the_run_inputs() {
                     params: BTreeMap::from([("topic".to_string(), "t".to_string())]),
                     rerun: None,
                     variant: None,
-                    rex_port: None,
+                    interactive_mux: None,
                 }),
                 ..RenderOpts::default()
             },

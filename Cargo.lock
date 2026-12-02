@@ -2418,6 +2418,7 @@ dependencies = [
  "crucible-contract",
  "futures-util",
  "gloo-timers",
+ "libc",
  "reqwest",
  "rmcp",
  "serde",
