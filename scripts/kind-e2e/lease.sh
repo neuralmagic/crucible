@@ -252,6 +252,8 @@ wait_for 75 "the peer to take the lease" lease_is kind-b
 N_HANDOVER=$(($(date +%s) - N_KILL))
 wait_for 60 "the peer to finish its startup" grep -q 'issues re-enqueued at startup' "$WORK/controller-peer.log"
 N_READY=$(($(date +%s) - N_KILL))
+# 60s leaves the peer's post-lease startup (schema re-derivation, re-enqueue) room on a loaded
+# runner; the one-shot must still fire within N_BOUND of its due.
 [ "$N_READY" -lt 60 ] || fail "[N] the peer took ${N_READY}s to lead, past the one-shot's due time"
 wait_for 60 "the failover one-shot's launch" new_launch e2e-lpub deferred "$N_ONCE_KEY"
 KEY=$(newest_launch e2e-lpub deferred)

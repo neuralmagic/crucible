@@ -1,0 +1,33 @@
+# produces: crucible-runner
+# A minimal, architecture-neutral image for the agentless engine: it builds the binary from
+# source and packages it on a slim base. No OpenShell gateway, podman, gh or cloud SDK, so it
+# builds and runs on arm64 as well as amd64. The pack is mounted at run time; nothing is baked.
+FROM rust:1.95-bookworm AS build
+ARG TARGETARCH
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates curl git unzip cmake pkg-config libssl-dev zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN case "$TARGETARCH" in \
+        amd64) protoc_arch=x86_64 ;; \
+        arm64) protoc_arch=aarch_64 ;; \
+        *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL -o /tmp/protoc.zip \
+        "https://github.com/protocolbuffers/protobuf/releases/download/v28.3/protoc-28.3-linux-${protoc_arch}.zip" \
+    && unzip -oq /tmp/protoc.zip -d /usr/local bin/protoc 'include/*' \
+    && rm /tmp/protoc.zip \
+    && protoc --version
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked -p crucible-runner -p buildit --bins \
+    && ./target/release/crucible-runner --contract-version
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash ca-certificates coreutils git gzip python3 tar \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/target/release/crucible-runner /usr/local/bin/crucible-runner
+COPY --from=build /src/target/release/buildit /usr/local/bin/buildit
+ENTRYPOINT ["crucible-runner"]
