@@ -6,6 +6,7 @@ use crate::link::Link;
 use crate::logline::LogView;
 use crate::model::Client;
 use crate::settings::{Settings, Theme};
+use crate::unfurl::LogMode;
 use crate::workspace::{Geometry, PaneKind};
 use crate::{
     App, Backend, LogSource, LoginEditor, Page, RunView, RunsTab, SETTINGS, StandIn, fleet,
@@ -76,9 +77,9 @@ pub(crate) fn init() -> App {
         selection: None,
         log_search: TextEdit::new(""),
         log_view: LogView::All,
-        log_source: LogSource::Transcript,
+        log_source: LogSource::Console,
         log_chatter: false,
-        log_mode: None,
+        log_mode: LogMode::Stream,
         keymap,
         keys_refused,
         palette: None,

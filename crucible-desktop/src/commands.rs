@@ -22,8 +22,8 @@ impl App {
                 self.show_pane(kind);
                 self.pane_focus = Some(kind);
             }
-            Command::LogStream => self.log_mode = Some(LogMode::Stream),
-            Command::LogByTask => self.log_mode = Some(LogMode::ByTask),
+            Command::LogStream => self.log_mode = LogMode::Stream,
+            Command::LogByTask => self.log_mode = LogMode::ByTask,
             Command::CopyLink => {
                 if let Some(link) = self.link_here(self.run.expanded.as_deref()) {
                     tx.copy(link.url());

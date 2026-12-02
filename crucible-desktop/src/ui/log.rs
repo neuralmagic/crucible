@@ -38,9 +38,7 @@ pub(crate) fn log_pane(pane: &Pane, app: &App, p: &Paint) -> El {
     let query = app.log_search.text.trim();
 
     let style = p.sized(TextStyle::new(11.5, 400.0).lh(17.0).family(font.family()));
-    let mode = app
-        .log_mode
-        .unwrap_or_else(|| unfurl::default_mode(&matched));
+    let mode = app.log_mode;
     let mut lines = col()
         .key("log-lines")
         .w_full()
@@ -182,7 +180,7 @@ fn modes(mode: LogMode, p: &Paint) -> El {
     )
     .label("Log layout")
     .width(Some(150.0))
-    .on_pick(|app: &mut App, i: usize, _: &mut Tx| app.log_mode = Some(MODES[i]))
+    .on_pick(|app: &mut App, i: usize, _: &mut Tx| app.log_mode = MODES[i])
     .build(p.k)
     .key("log-modes")
 }
@@ -523,7 +521,7 @@ fn line_row(line: &LogLine, style: TextStyle, scoped: bool, p: &Paint) -> El {
 }
 
 /// The tag, its colour, the text and its colour for one line.
-pub(crate) fn parts(line: &LogLine, p: &Paint) -> (Option<&'static str>, Color, String, Color) {
+fn parts(line: &LogLine, p: &Paint) -> (Option<&'static str>, Color, String, Color) {
     let dim = p.c.text_muted;
     match &line.body {
         Body::Tool {

@@ -14,12 +14,11 @@ use crate::logline::{Activity, LogLine, activity};
 use crate::session::{InstanceCounts, LinkView, Outcome, TaskState, TaskView};
 use crate::ui::tasks::expanded::expanded;
 use crate::ui::tasks::rounds::{round_of, round_spend, round_strip};
-use crate::ui::{Paint, Tone, flag, fx, log, meter, pulsing, tag};
+use crate::ui::{Paint, Tone, flag, fx, meter, pulsing, tag};
 use crate::{App, gfx};
 
 const LINK_CHIPS: usize = 4;
-/// Agent lines a running task's card streams.
-const TAIL: usize = 3;
+
 pub(crate) fn status_color(status: TaskStatus, p: &Paint) -> Color {
     match status {
         TaskStatus::Pass => p.pass,
@@ -58,34 +57,12 @@ pub(crate) fn task_list(
         if !live || named.is_empty() {
             return list.child(empty);
         }
-        for name in named {
-            let mut recent: Vec<&LogLine> = log
-                .iter()
-                .rev()
-                .filter(|line| line.task.as_deref() == Some(name))
-                .take(TAIL)
-                .collect();
-            recent.reverse();
-            list = list.child(streamed_card(name, &recent, p));
-        }
-        return list;
+        return list.children(named.into_iter().map(|name| streamed_card(name, p)));
     }
     let rerunnable = app.rerunnable().is_some();
     let editable = app.shown_preview().is_some_and(|p| p.source.is_some());
     for task in tasks {
         let open = app.run.expanded.as_deref() == Some(task.name.as_str());
-        let tail: Vec<&LogLine> = if task.state().is_running() {
-            let mut recent: Vec<&LogLine> = log
-                .iter()
-                .rev()
-                .filter(|line| line.is_for(&task.name))
-                .take(TAIL)
-                .collect();
-            recent.reverse();
-            recent
-        } else {
-            Vec::new()
-        };
         let rerun = rerunnable && !task.state().is_running();
         let link = open
             .then(|| app.link_here(Some(&task.name)))
@@ -98,14 +75,7 @@ pub(crate) fn task_list(
             link,
             target: open.then(|| calls::target(task, calls)).flatten(),
         };
-        list = list.child(card(
-            task,
-            tasks,
-            &activity(log, &task.name),
-            &tail,
-            shown,
-            p,
-        ));
+        list = list.child(card(task, tasks, &activity(log, &task.name), shown, p));
     }
     list
 }
@@ -121,14 +91,7 @@ struct Shown {
     target: Option<(&'static str, Jump)>,
 }
 
-fn card(
-    task: &TaskView,
-    tasks: &[TaskView],
-    activity: &Activity,
-    tail: &[&LogLine],
-    shown: Shown,
-    p: &Paint,
-) -> El {
+fn card(task: &TaskView, tasks: &[TaskView], activity: &Activity, shown: Shown, p: &Paint) -> El {
     let Shown {
         open,
         rerun,
@@ -201,9 +164,7 @@ fn card(
     if let Some(revised) = &task.revised {
         body = body.child(round_strip(task, revised.max_rounds, p));
     }
-    if !tail.is_empty() {
-        body = body.child(live_tail(&task.name, tail, p));
-    } else if let Some(line) = headline(task, state, activity, p) {
+    if let Some(line) = headline(task, state, activity, p) {
         body = body.child(line);
     }
     let links = task.links();
@@ -282,8 +243,7 @@ pub(crate) fn streamed_tasks(log: &[LogLine]) -> Vec<&str> {
     seen
 }
 
-/// A task known only from the log streaming in: its name and its newest lines.
-fn streamed_card(name: &str, tail: &[&LogLine], p: &Paint) -> El {
+fn streamed_card(name: &str, p: &Paint) -> El {
     row()
         .key(format!("streamed-{name}"))
         .role("listitem")
@@ -303,58 +263,13 @@ fn streamed_card(name: &str, tail: &[&LogLine], p: &Paint) -> El {
                 .child(state_mark(TaskState::Running(1), p)),
         )
         .child(
-            col()
+            text(name.to_string())
+                .font(p.mono(12.5, 500.0))
+                .color(p.c.text_base)
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(6.0)
-                .child(
-                    text(name.to_string())
-                        .font(p.mono(12.5, 500.0))
-                        .color(p.c.text_base)
-                        .truncate(),
-                )
-                .child(live_tail(name, tail, p)),
+                .truncate(),
         )
-}
-
-/// The newest lines a running task's agent wrote, oldest first and fading, as they stream in.
-fn live_tail(task: &str, tail: &[&LogLine], p: &Paint) -> El {
-    let mut lines = col()
-        .key(format!("tail-{task}"))
-        .w_full()
-        .gap(2.0)
-        .px(10.0)
-        .py(8.0)
-        .radius(p.k.radius.md)
-        .fill(p.c.bg_base)
-        .border(p.hair, p.c.border_muted);
-    let last = tail.len().saturating_sub(1);
-    for (i, line) in tail.iter().enumerate() {
-        let (tag, tag_ink, content, ink) = log::parts(line, p);
-        let fade = if i == last { 1.0 } else { 0.55 };
-        lines = lines.child(
-            row()
-                .key(format!("tail-{i}"))
-                .w_full()
-                .gap(8.0)
-                .children(tag.map(|tag| {
-                    text(tag)
-                        .font(p.sized(rune::TextStyle::new(9.5, 600.0).lh(15.0).tracking(0.4)))
-                        .color(tag_ink.alpha(fade))
-                        .w(48.0 * p.text)
-                }))
-                .child(
-                    text(content)
-                        .font(p.mono(11.0, 400.0).lh(15.0))
-                        .color(ink.alpha(fade))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .transition(rune::Transition::opacity()),
-        );
-    }
-    lines
 }
 
 /// Only states that need attention get a colour; the rest read as plain text.
