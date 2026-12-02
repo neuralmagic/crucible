@@ -12,6 +12,10 @@ Exposes the same 14 tools and MCP tasks extension (`tasks/get`, `tasks/cancel`) 
 `workload_status`, `workload_list`, `workload_logs`, `workload_results`, `workload_stop`,
 `workload_resume`, `workload_scale`, `workload_delete`.
 
+An optional debugging tool, `workload_exec`, is also available when explicitly enabled (`allow_exec = true`
+in `config.toml`, default `false`). It requires the dedicated `kueue.exec` OAuth scope, an ACL rule
+granting `exec` (or `manage`), and workload ownership.
+
 ## Opportunistic Scheduling & `canhazgpu` Awareness
 
 Remote multi-GPU systems are often shared with interactive users. `crucible-podman-kueue` schedules

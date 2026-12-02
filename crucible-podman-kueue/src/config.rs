@@ -179,6 +179,7 @@ pub enum AclCallerKind {
 pub enum AclVerb {
     Read,
     Submit,
+    Exec,
     Manage,
 }
 
@@ -324,6 +325,8 @@ pub struct FileConfig {
     #[serde(default = "default_results_max_bytes")]
     pub results_max_bytes: u64,
     #[serde(default)]
+    pub allow_exec: bool,
+    #[serde(default)]
     pub hosts: Vec<HostConfig>,
     #[serde(default)]
     pub queues: Vec<QueueConfig>,
@@ -340,6 +343,7 @@ pub struct Config {
     pub claims: ClaimMap,
     pub lifetimes: Lifetimes,
     pub results_max_bytes: u64,
+    pub allow_exec: bool,
     pub hosts: BTreeMap<String, HostConfig>,
     pub queues: BTreeMap<String, QueueConfig>,
     pub namespaces: BTreeSet<String>,
@@ -439,6 +443,7 @@ impl Config {
             claims: file.claims,
             lifetimes: file.lifetimes,
             results_max_bytes: file.results_max_bytes,
+            allow_exec: file.allow_exec,
             hosts,
             queues,
             namespaces,

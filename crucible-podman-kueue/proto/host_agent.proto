@@ -13,6 +13,7 @@ service HostAgent {
   rpc InspectContainer(ContainerIdRequest) returns (JsonPayload);
   rpc ContainerLogs(ContainerLogsRequest) returns (BytesPayload);
   rpc ContainerArchive(ContainerArchiveRequest) returns (BytesPayload);
+  rpc ExecContainer(ExecContainerRequest) returns (ExecContainerResponse);
   rpc ProbeGpuOccupancy(Empty) returns (JsonPayload);
   rpc HoldGpuLease(stream LeaseRequest) returns (stream LeaseEvent);
 }
@@ -65,6 +66,18 @@ message ContainerLogsRequest {
 message ContainerArchiveRequest {
   string id = 1;
   string path = 2;
+}
+
+message ExecContainerRequest {
+  string id = 1;
+  repeated string command = 2;
+  string working_dir = 3;
+  uint64 timeout_secs = 4;
+}
+
+message ExecContainerResponse {
+  int32 exit_code = 1;
+  bytes output = 2;
 }
 
 message LeaseRequest {

@@ -5,7 +5,7 @@ use crate::acl::AclReviewer;
 use crate::caller::{Caller, Identity, NameError, Namespace, QueueName, Refusal};
 use crate::config::{Config, Ownership};
 use crate::manifest::{self, ManifestError, ResourceDemand, WorkloadKind};
-use crate::podman::{ContainerLogOpts, RuntimeError};
+use crate::podman::{ContainerLogOpts, ExecOpts, RuntimeError};
 use crate::results::{ExtractedResults, extract_tar_results, format_collected};
 use crate::scheduler::{LivePodStatus, Scheduler, SchedulerError};
 use crate::store::{StoreError, WorkloadPhase, WorkloadRecord, now_ms, workload_id};
@@ -103,6 +103,12 @@ pub enum ToolError {
     NotScalable { kind: &'static str },
     #[error("replicas must be between 0 and {max}, got {got}")]
     Replicas { got: i64, max: i64 },
+    #[error("workload_exec is disabled on this server (set allow_exec = true in config.toml)")]
+    ExecDisabled,
+    #[error("workload_exec requires a non-empty command array")]
+    InvalidExec,
+    #[error("{kind} {name} has no running container to exec into")]
+    NotRunning { kind: &'static str, name: String },
 }
 
 impl ToolError {
@@ -123,6 +129,17 @@ impl ToolError {
             _ => false,
         }
     }
+}
+
+fn truncate_tail(text: &str, budget: usize) -> (String, usize) {
+    if text.len() <= budget {
+        return (text.to_string(), 0);
+    }
+    let mut start = text.len().saturating_sub(budget);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    (text[start..].to_string(), start)
 }
 
 fn text_result(body: &Value, is_error: bool) -> CallToolResult {
@@ -186,6 +203,27 @@ pub enum ListFilter {
     Mine,
     Managed,
     All,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ExecArgs {
+    #[serde(default)]
+    pub namespace: Option<String>,
+    pub kind: WorkloadKind,
+    pub name: String,
+    #[serde(default)]
+    pub pod: Option<String>,
+    #[serde(default)]
+    pub container: Option<String>,
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 50))]
+    pub timeout_seconds: Option<u64>,
+    #[serde(default)]
+    #[schemars(range(min = 1024, max = 1048576))]
+    pub max_bytes: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
@@ -734,6 +772,7 @@ impl PodmanKueueMcp {
                     "ownership": self.config().ownership,
                     "allowlist_profile": self.config().allowlist_profile.as_str(),
                     "results_max_bytes": self.config().results_max_bytes,
+                    "exec_enabled": self.config().allow_exec,
                     "backend": "podman-ssh",
                 }))
             }
@@ -1619,6 +1658,123 @@ impl PodmanKueueMcp {
                 self.check_owned(&c, &rec)?;
                 self.scheduler.delete_workload(&rec).await?;
                 Ok(json!({"kind": r.kind.kind(), "name": r.name, "deleted": true}))
+            }
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "Execute a debugging command inside a running container of a workload. Requires allow_exec = true on the server, the kueue.exec scope, and exec ACL permission.",
+        annotations(
+            title = "Exec into a workload container",
+            read_only_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn workload_exec(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        Parameters(args): Parameters<ExecArgs>,
+    ) -> CallToolResult {
+        reply(
+            async {
+                if !self.config().allow_exec {
+                    return Err(ToolError::ExecDisabled);
+                }
+                if args.command.is_empty() {
+                    return Err(ToolError::InvalidExec);
+                }
+                let c = self.resolve_caller(&parts, args.namespace.as_deref())?;
+                let rec = self
+                    .scheduler
+                    .store
+                    .get_workload(c.namespace.as_str(), args.kind, &args.name)?
+                    .ok_or_else(|| ToolError::NotFound {
+                        kind: args.kind.kind(),
+                        name: args.name.clone(),
+                        namespace: c.namespace.to_string(),
+                    })?;
+                self.check_owned(&c, &rec)?;
+                let Some(host_name) = rec.assigned_host.as_deref() else {
+                    return Err(ToolError::NotRunning {
+                        kind: args.kind.kind(),
+                        name: args.name,
+                    });
+                };
+                let Some(rt) = self.scheduler.host_runtime(host_name) else {
+                    return Err(ToolError::NotRunning {
+                        kind: args.kind.kind(),
+                        name: args.name,
+                    });
+                };
+                let pod_name = match &args.pod {
+                    Some(p) if rec.pod_names.contains(p) => p.clone(),
+                    Some(p) => {
+                        return Err(ToolError::NotFound {
+                            kind: "Pod",
+                            name: p.clone(),
+                            namespace: c.namespace.to_string(),
+                        });
+                    }
+                    None => {
+                        rec.pod_names
+                            .first()
+                            .cloned()
+                            .ok_or_else(|| ToolError::NotRunning {
+                                kind: args.kind.kind(),
+                                name: args.name.clone(),
+                            })?
+                    }
+                };
+                let Some(pod) = rt.inspect_pod(&pod_name).await? else {
+                    return Err(ToolError::NotRunning {
+                        kind: args.kind.kind(),
+                        name: args.name,
+                    });
+                };
+                let target_container = pod
+                    .containers
+                    .iter()
+                    .filter(|ct| !ct.name.ends_with("-infra"))
+                    .find(|ct| {
+                        args.container
+                            .as_deref()
+                            .is_none_or(|wanted| ct.name == wanted || ct.name.ends_with(wanted))
+                    })
+                    .ok_or_else(|| ToolError::NotRunning {
+                        kind: args.kind.kind(),
+                        name: args.name.clone(),
+                    })?;
+
+                let timeout_secs = args
+                    .timeout_seconds
+                    .unwrap_or(30)
+                    .clamp(1, MAX_WAIT_SECONDS);
+                let budget = args
+                    .max_bytes
+                    .unwrap_or(DEFAULT_LOG_BUDGET)
+                    .clamp(MIN_LOG_BUDGET, MAX_LOG_BYTES);
+
+                let res = rt
+                    .exec_container(
+                        &target_container.id,
+                        ExecOpts {
+                            command: args.command,
+                            working_dir: args.working_dir,
+                            timeout_secs,
+                        },
+                    )
+                    .await?;
+                let full_text = String::from_utf8_lossy(&res.output).into_owned();
+                let (output, bytes_omitted) = truncate_tail(&full_text, budget);
+                Ok(json!({
+                    "pod": pod_name,
+                    "container": target_container.name,
+                    "exit_code": res.exit_code,
+                    "output": output,
+                    "truncated": bytes_omitted > 0,
+                    "bytes_omitted": bytes_omitted,
+                }))
             }
             .await,
         )

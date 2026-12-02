@@ -2,7 +2,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use crucible_mcp_auth::policy::ToolPolicy;
 use crucible_mcp_auth::server::{JwksTls, ResourceServer, ResourceServerConfig, TrustedIssuer};
-use crucible_podman_kueue::acl::{SCOPE_READ, SCOPE_SUBMIT};
+use crucible_podman_kueue::acl::{SCOPE_EXEC, SCOPE_READ, SCOPE_SUBMIT};
 use crucible_podman_kueue::config::{Config, GpuCoordinatorMode};
 use crucible_podman_kueue::grpc::{AgentTlsConfig, GrpcPodmanHost, serve_agent};
 use crucible_podman_kueue::local_podman::{LocalHostConfig, LocalPodmanHost};
@@ -234,7 +234,11 @@ async fn main() -> anyhow::Result<()> {
                 issuers,
                 resources: cli.resources,
                 required_scopes: Vec::new(),
-                scopes_supported: vec![SCOPE_READ.to_string(), SCOPE_SUBMIT.to_string()],
+                scopes_supported: vec![
+                    SCOPE_READ.to_string(),
+                    SCOPE_SUBMIT.to_string(),
+                    SCOPE_EXEC.to_string(),
+                ],
                 resource_name: Some("crucible-podman-kueue".to_string()),
                 cluster: None,
             },

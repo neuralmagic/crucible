@@ -11,8 +11,9 @@ use crucible_podman_kueue::gpu_coord::{GpuOccupancy, ObservedGpu};
 use crucible_podman_kueue::grpc::{GrpcPodmanHost, serve_agent};
 use crucible_podman_kueue::hardware::PodmanInfo;
 use crucible_podman_kueue::podman::{
-    BoxFuture, ContainerInspect, ContainerLogOpts, ContainerState, GpuLease, HostRuntime,
-    PlayKubePod, PlayKubeReport, PodInspect, PodInspectContainer, PodSummary, RuntimeError,
+    BoxFuture, ContainerInspect, ContainerLogOpts, ContainerState, ExecOpts, ExecResult, GpuLease,
+    HostRuntime, PlayKubePod, PlayKubeReport, PodInspect, PodInspectContainer, PodSummary,
+    RuntimeError,
 };
 use crucible_podman_kueue::scheduler::Scheduler;
 use crucible_podman_kueue::store::Store;
@@ -231,6 +232,19 @@ impl HostRuntime for FakeTargetRuntime {
         })
     }
 
+    fn exec_container(
+        &self,
+        _id: &str,
+        opts: ExecOpts,
+    ) -> BoxFuture<'_, Result<ExecResult, RuntimeError>> {
+        Box::pin(async move {
+            Ok(ExecResult {
+                exit_code: 0,
+                output: format!("grpc-exec: {}", opts.command.join(" ")).into_bytes(),
+            })
+        })
+    }
+
     fn probe_gpu_occupancy(&self) -> BoxFuture<'_, Result<GpuOccupancy, RuntimeError>> {
         Box::pin(async move { Ok(self.occupancy.lock().unwrap().clone()) })
     }
@@ -311,6 +325,8 @@ async fn grpc_host_agent_runs_job_collects_results_and_propagates_lease_expiry()
 
     let toml_cfg = format!(
         r#"
+allow_exec = true
+
 [[hosts]]
 name = "grpc-box"
 address = "http://127.0.0.1:{}"
@@ -328,7 +344,7 @@ hosts = ["grpc-box"]
 users = ["alice"]
 namespaces = ["team-a"]
 queues = ["gpu-grpc"]
-verbs = ["read", "submit"]
+verbs = ["read", "submit", "exec"]
 "#,
         grpc_addr.port()
     );
@@ -383,7 +399,7 @@ verbs = ["read", "submit"]
             "kube_user": "alice",
             "run_id": "run-grpc",
             "namespace": "team-a",
-            "scope": "kueue.read kueue.submit",
+            "scope": "kueue.read kueue.submit kueue.exec",
             "exp": testing::now() + 3600,
             "iat": testing::now(),
         }),
@@ -449,6 +465,16 @@ verbs = ["read", "submit"]
         .unwrap();
     assert_eq!(st["phase"], "admitted");
     assert_eq!(st["allocated_gpus"], json!([1]));
+
+    let exec_res = client
+        .call(
+            "workload_exec",
+            obj(json!({"kind": "Job", "name": "grpc-job", "command": ["echo", "hi"]})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exec_res["exit_code"], 0);
+    assert_eq!(exec_res["output"], "grpc-exec: echo hi");
 
     target.finish_pod(
         "team-a-grpc-job",

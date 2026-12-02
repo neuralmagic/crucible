@@ -12,9 +12,11 @@ use std::collections::BTreeSet;
 
 pub const SCOPE_READ: &str = "kueue.read";
 pub const SCOPE_SUBMIT: &str = "kueue.submit";
+pub const SCOPE_EXEC: &str = "kueue.exec";
 
 const READ: &[&str] = &[SCOPE_READ];
 const SUBMIT: &[&str] = &[SCOPE_SUBMIT];
+const EXEC: &[&str] = &[SCOPE_EXEC];
 
 /// Declares the scopes and ACL checks for every tool and task method this server exposes.
 #[derive(Debug, Default)]
@@ -30,6 +32,7 @@ impl AccessRules for PodmanKueueRules {
                 }
                 "workload_plan" | "workload_submit" | "workload_scale" | "workload_stop"
                 | "workload_resume" | "workload_delete" => Ok(SUBMIT),
+                "workload_exec" => Ok(EXEC),
                 _ => Err(call.unserved()),
             },
             Call::Method { name, .. } => match *name {
@@ -129,6 +132,15 @@ fn tool_checks(
             "you may not control workloads in this namespace",
             "workload",
             "submit",
+            ns,
+            text(args, "name"),
+        )],
+        "workload_exec" => vec![check(
+            tool,
+            "workload-exec",
+            "you may not exec into workloads in this namespace",
+            "workload",
+            "exec",
             ns,
             text(args, "name"),
         )],
@@ -278,6 +290,7 @@ fn verb_satisfies(granted: AclVerb, needed: AclVerb) -> bool {
         (granted, needed),
         (AclVerb::Manage, _)
             | (AclVerb::Submit, AclVerb::Submit | AclVerb::Read)
+            | (AclVerb::Exec, AclVerb::Exec | AclVerb::Read)
             | (AclVerb::Read, AclVerb::Read)
     )
 }
@@ -287,6 +300,7 @@ impl AccessReview for AclReviewer {
         let needed = match check.verb.as_str() {
             "read" => AclVerb::Read,
             "submit" => AclVerb::Submit,
+            "exec" => AclVerb::Exec,
             "manage" => AclVerb::Manage,
             _ => return Box::pin(async { Ok(false) }),
         };
@@ -366,5 +380,45 @@ mod tests {
             }),
             Err(Refusal::Unlisted { .. })
         ));
+        assert_eq!(
+            PodmanKueueRules
+                .scopes(&Call::Tool {
+                    name: "workload_exec",
+                    args: &args
+                })
+                .unwrap(),
+            &[SCOPE_EXEC]
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_acl_verb_does_not_grant_workload_exec() {
+        let rules = vec![AclRule {
+            caller: None,
+            users: vec!["alice".into()],
+            groups: vec![],
+            namespaces: vec!["team-a".into()],
+            queues: vec!["*".into()],
+            verbs: vec![AclVerb::Submit],
+        }];
+        let reviewer = AclReviewer::new(
+            rules,
+            ClaimMap::default(),
+            BTreeSet::from(["team-a".to_string()]),
+        );
+        let alice = principal(
+            json!({"sub": "alice", "kube_user": "alice", "namespace": "team-a"}),
+            Callers::People,
+        );
+        let exec_check = check(
+            "workload_exec",
+            "workload-exec",
+            "denied",
+            "workload",
+            "exec",
+            "team-a",
+            "j1",
+        );
+        assert!(!allows(&reviewer, &alice, &exec_check).await.unwrap());
     }
 }

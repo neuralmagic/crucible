@@ -9,8 +9,8 @@ use crate::gpu_coord::{
 };
 use crate::hardware::PodmanInfo;
 use crate::podman::{
-    API_PREFIX, BoxFuture, ContainerInspect, ContainerLogOpts, GpuLease, HostRuntime,
-    PlayKubeReport, PodInspect, PodSummary, RuntimeError, demux_podman_logs,
+    API_PREFIX, BoxFuture, ContainerInspect, ContainerLogOpts, ExecOpts, ExecResult, GpuLease,
+    HostRuntime, PlayKubeReport, PodInspect, PodSummary, RuntimeError, demux_podman_logs,
     encode_query_component, http1_request, parse_podman_info,
 };
 use http::{Method, StatusCode};
@@ -318,6 +318,100 @@ impl HostRuntime for LocalPodmanHost {
                 encode_query_component(&archive_path)
             );
             self.call_ok(Method::GET, &path, None, Vec::new()).await
+        })
+    }
+
+    fn exec_container(
+        &self,
+        id: &str,
+        opts: ExecOpts,
+    ) -> BoxFuture<'_, Result<ExecResult, RuntimeError>> {
+        let id = id.to_string();
+        Box::pin(async move {
+            let mut create_body = serde_json::json!({
+                "AttachStdout": true,
+                "AttachStderr": true,
+                "Tty": false,
+                "Cmd": opts.command,
+            });
+            if let Some(wd) = opts.working_dir
+                && let Some(m) = create_body.as_object_mut()
+            {
+                m.insert("WorkingDir".into(), Value::String(wd));
+            }
+            let create_path = format!(
+                "{API_PREFIX}/containers/{}/exec",
+                encode_query_component(&id)
+            );
+            let created_bytes = self
+                .call_ok(
+                    Method::POST,
+                    &create_path,
+                    Some("application/json"),
+                    serde_json::to_vec(&create_body).unwrap_or_default(),
+                )
+                .await?;
+            let created: Value =
+                serde_json::from_slice(&created_bytes).map_err(|e| RuntimeError::Decode {
+                    host: self.host_name().to_string(),
+                    path: create_path,
+                    reason: e.to_string(),
+                })?;
+            let exec_id = created
+                .get("Id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| RuntimeError::Decode {
+                    host: self.host_name().to_string(),
+                    path: "exec".into(),
+                    reason: "missing Id in exec create response".into(),
+                })?
+                .to_string();
+
+            let start_path = format!(
+                "{API_PREFIX}/exec/{}/start",
+                encode_query_component(&exec_id)
+            );
+            let start_body = serde_json::to_vec(&serde_json::json!({
+                "Detach": false,
+                "Tty": false,
+            }))
+            .unwrap_or_default();
+            let raw_out = tokio::time::timeout(
+                Duration::from_secs(opts.timeout_secs.clamp(1, 50)),
+                self.call_ok(
+                    Method::POST,
+                    &start_path,
+                    Some("application/json"),
+                    start_body,
+                ),
+            )
+            .await
+            .map_err(|_| RuntimeError::Transport {
+                host: self.host_name().to_string(),
+                reason: "container exec timed out".into(),
+            })??;
+            let output = demux_podman_logs(&raw_out);
+
+            let inspect_path = format!(
+                "{API_PREFIX}/exec/{}/json",
+                encode_query_component(&exec_id)
+            );
+            let inspect_bytes = self
+                .call_ok(Method::GET, &inspect_path, None, Vec::new())
+                .await?;
+            let inspected: Value =
+                serde_json::from_slice(&inspect_bytes).map_err(|e| RuntimeError::Decode {
+                    host: self.host_name().to_string(),
+                    path: inspect_path,
+                    reason: e.to_string(),
+                })?;
+            let exit_code = inspected
+                .get("ExitCode")
+                .and_then(Value::as_i64)
+                .and_then(|c| i32::try_from(c).ok())
+                .unwrap_or(0);
+            Ok(ExecResult { exit_code, output })
         })
     }
 

@@ -9,8 +9,8 @@ use crate::config::{GrpcTransportConfig, HostConfig};
 use crate::gpu_coord::GpuOccupancy;
 use crate::hardware::PodmanInfo;
 use crate::podman::{
-    BoxFuture, ContainerInspect, ContainerLogOpts, GpuLease, HostRuntime, PlayKubeReport,
-    PodInspect, PodSummary, RuntimeError,
+    BoxFuture, ContainerInspect, ContainerLogOpts, ExecOpts, ExecResult, GpuLease, HostRuntime,
+    PlayKubeReport, PodInspect, PodSummary, RuntimeError,
 };
 use futures_util::StreamExt;
 use http::uri::PathAndQuery;
@@ -114,6 +114,26 @@ pub struct ContainerArchiveRequest {
     pub id: String,
     #[prost(string, tag = "2")]
     pub path: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ExecContainerRequest {
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(string, repeated, tag = "2")]
+    pub command: Vec<String>,
+    #[prost(string, tag = "3")]
+    pub working_dir: String,
+    #[prost(uint64, tag = "4")]
+    pub timeout_secs: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ExecContainerResponse {
+    #[prost(int32, tag = "1")]
+    pub exit_code: i32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub output: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -487,6 +507,33 @@ impl Service<http::Request<TonicBody>> for HostAgentServer {
                     )
                     .await
                 }
+                "/crucible.podman.v1.HostAgent/ExecContainer" => {
+                    let mut grpc = ServerGrpc::new(ProstCodec::<
+                        ExecContainerResponse,
+                        ExecContainerRequest,
+                    >::default());
+                    grpc.unary(
+                        unary(runtime, |rt, req: Request<ExecContainerRequest>| {
+                            Box::pin(async move {
+                                let r = req.into_inner();
+                                let opts = ExecOpts {
+                                    command: r.command,
+                                    working_dir: (!r.working_dir.is_empty())
+                                        .then_some(r.working_dir),
+                                    timeout_secs: r.timeout_secs,
+                                };
+                                let res =
+                                    rt.exec_container(&r.id, opts).await.map_err(to_status)?;
+                                Ok(Response::new(ExecContainerResponse {
+                                    exit_code: res.exit_code,
+                                    output: res.output,
+                                }))
+                            })
+                        }),
+                        req,
+                    )
+                    .await
+                }
                 "/crucible.podman.v1.HostAgent/ProbeGpuOccupancy" => {
                     let mut grpc = ServerGrpc::new(ProstCodec::<JsonPayload, Empty>::default());
                     grpc.unary(
@@ -793,6 +840,27 @@ impl HostRuntime for GrpcPodmanHost {
                 .unary("ContainerArchive", ContainerArchiveRequest { id, path })
                 .await?;
             Ok(payload.data)
+        })
+    }
+
+    fn exec_container(
+        &self,
+        id: &str,
+        opts: ExecOpts,
+    ) -> BoxFuture<'_, Result<ExecResult, RuntimeError>> {
+        let id = id.to_string();
+        Box::pin(async move {
+            let req = ExecContainerRequest {
+                id,
+                command: opts.command,
+                working_dir: opts.working_dir.unwrap_or_default(),
+                timeout_secs: opts.timeout_secs,
+            };
+            let resp: ExecContainerResponse = self.unary("ExecContainer", req).await?;
+            Ok(ExecResult {
+                exit_code: resp.exit_code,
+                output: resp.output,
+            })
         })
     }
 

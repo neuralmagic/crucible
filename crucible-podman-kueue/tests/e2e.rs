@@ -11,8 +11,9 @@ use crucible_podman_kueue::config::Config;
 use crucible_podman_kueue::gpu_coord::{GpuOccupancy, ObservedGpu};
 use crucible_podman_kueue::hardware::PodmanInfo;
 use crucible_podman_kueue::podman::{
-    BoxFuture, ContainerInspect, ContainerLogOpts, ContainerState, GpuLease, HostRuntime,
-    PlayKubePod, PlayKubeReport, PodInspect, PodInspectContainer, PodSummary, RuntimeError,
+    BoxFuture, ContainerInspect, ContainerLogOpts, ContainerState, ExecOpts, ExecResult, GpuLease,
+    HostRuntime, PlayKubePod, PlayKubeReport, PodInspect, PodInspectContainer, PodSummary,
+    RuntimeError,
 };
 use crucible_podman_kueue::scheduler::Scheduler;
 use crucible_podman_kueue::store::Store;
@@ -263,6 +264,19 @@ impl HostRuntime for FakeHost {
                 body: "not found".into(),
             })?;
             Ok(p.archive_tar.clone())
+        })
+    }
+
+    fn exec_container(
+        &self,
+        _id: &str,
+        opts: ExecOpts,
+    ) -> BoxFuture<'_, Result<ExecResult, RuntimeError>> {
+        Box::pin(async move {
+            Ok(ExecResult {
+                exit_code: 0,
+                output: format!("exec: {}", opts.command.join(" ")).into_bytes(),
+            })
         })
     }
 
@@ -706,4 +720,27 @@ async fn canhazgpu_lease_expiry_stops_pod_and_marks_deadline_exceeded() {
         .unwrap();
     assert_eq!(st["phase"], "finished");
     assert_eq!(st["reason"], "DeadlineExceeded");
+}
+
+#[tokio::test]
+async fn workload_exec_is_refused_without_kueue_exec_scope() {
+    let host = FakeHost::new("gpu-box-1", two_gpu_occupancy(0, 0));
+    let (url, _scheduler, jwks) = start_server(host).await;
+    let alice = Client::new(
+        &url,
+        Token::Static(mint_token(&jwks, "alice", "run-no-exec")),
+    )
+    .unwrap();
+
+    let err = alice
+        .call(
+            "workload_exec",
+            obj(json!({"kind": "Job", "name": "any", "command": ["id"]})),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        crucible_kueue_client::Error::Tool { .. } | crucible_kueue_client::Error::Refused { .. }
+    ));
 }
