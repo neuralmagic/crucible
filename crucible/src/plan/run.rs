@@ -12,13 +12,13 @@ use crucible_contract::session::{SessionEvent, TaskStatus};
 use crate::paths::Paths;
 use crate::plan::decide::DecisionDesk;
 use crate::plan::exec::{Prior, Substrate, required_tasks_held};
-use crate::plan::task_runner::TaskRunner;
 use crate::plan::history::SeriesHistory;
 use crate::plan::ir::{Plan, Stage, TaskKind, TaskName, ValidPlan};
 use crate::plan::record::declared_output;
 use crate::plan::rerun::ParentRef;
 use crate::plan::resume::RunStart;
 use crate::plan::setup::Start;
+use crate::plan::task_runner::TaskRunner;
 use crate::plan::workflow::WorkflowType;
 use crate::plan::workspace_runner::{Dispatch, WorkspaceRunner};
 
@@ -525,7 +525,11 @@ pub fn run<E: Engine>(
     let mut statuses: BTreeMap<TaskName, TaskStatus> = BTreeMap::new();
     let mut completed_early = false;
     let trace_context = engine.trace_context();
-    engine.progress_start(&plan, &substrate.caps, evidence.as_ref().map(|p| p.state.as_path()));
+    engine.progress_start(
+        &plan,
+        &substrate.caps,
+        evidence.as_ref().map(|p| p.state.as_path()),
+    );
     let mut observe = |task: &crate::plan::ir::Task, result: &crate::plan::exec::TaskResult| {
         report.tasks.push(crucible_contract::TaskReport {
             name: task.name.0.clone(),
@@ -858,7 +862,24 @@ fn elapsed(secs: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::plan::run::elapsed;
+    use crate::plan::run::{OutputSummary, elapsed, split_output_fields};
+
+    #[test]
+    fn split_output_fields_puts_short_scalars_inline_and_long_fields_as_leaves() {
+        let v = serde_json::json!({
+            "notes": "Architecture and async topology are sound, and the refined strategy fixes most prior gaps.",
+            "verdict": "needs_attention",
+            "score": 7,
+            "issues": [],
+            "open_questions": ["q1", "q2", "q3"]
+        });
+        let OutputSummary { inline, leaves } = split_output_fields(&v);
+        assert!(inline.contains(&("verdict".to_string(), "needs_attention".to_string())));
+        assert!(inline.contains(&("score".to_string(), "7".to_string())));
+        assert!(inline.contains(&("issues".to_string(), "[]".to_string())));
+        assert!(leaves.contains(&("open_questions".to_string(), "[3 items]".to_string())));
+        assert!(leaves.iter().any(|(k, _)| k == "notes"));
+    }
 
     #[test]
     fn a_tasks_wall_time_reads_in_the_largest_unit_it_reaches() {

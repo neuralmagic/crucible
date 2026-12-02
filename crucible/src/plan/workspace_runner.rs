@@ -16,9 +16,9 @@ use crate::paths::Paths;
 use crate::plan::STAGED_INPUTS;
 use crate::plan::admission::{Admission, Lane, Refusal};
 use crate::plan::attempt::{Attempt, AttemptOutcome, BatchItem};
-use crate::plan::task_runner::TaskRunner;
 use crate::plan::files::CapturedFiles;
 use crate::plan::ir::{Isolation, Task, TaskKind, TaskName};
+use crate::plan::task_runner::TaskRunner;
 
 /// Runs one attempt of one task in the root prepared for it.
 pub trait Dispatch: Sync {

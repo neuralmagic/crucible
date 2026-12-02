@@ -16,13 +16,13 @@ use crucible::manifest::variant::VariantName;
 use crucible::openshell::buildit::{self, RunSocket};
 use crucible::paths::Paths;
 use crucible::plan::attempt::Attempt;
-use crucible::plan::exec::TaskRunner;
 use crucible::plan::ir::{Isolation, Task, TaskKind, TaskName, ValidPlan};
 use crucible::plan::refusal::{Refusal, task_refusals, workflow_refusals};
 use crucible::plan::rerun::ParentRef;
 use crucible::plan::run::{Ceilings, Engine, Launch, NoValidVerdict, Rerun, Source};
 use crucible::plan::runner::ShellRunner;
 use crucible::plan::setup::Start;
+use crucible::plan::task_runner::TaskRunner;
 use crucible::plan::workspace_runner::{Dispatch, Job, WorkspaceRunner};
 use crucible_contract::TransportCause;
 

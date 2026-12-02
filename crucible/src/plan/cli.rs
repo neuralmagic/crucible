@@ -827,12 +827,7 @@ impl crate::plan::run::Engine for FullEngine {
         crate::plan::events::trace_context()
     }
 
-    fn progress_start(
-        &mut self,
-        plan: &ValidPlan,
-        caps: &BTreeSet<String>,
-        state: Option<&Path>,
-    ) {
+    fn progress_start(&mut self, plan: &ValidPlan, caps: &BTreeSet<String>, state: Option<&Path>) {
         let (Some(cfg), Some(state)) = (self.graph_cfg.as_ref(), state) else {
             return;
         };
@@ -841,9 +836,7 @@ impl crate::plan::run::Engine for FullEngine {
             crate::openshell::interactive::MultiplexerKind::Rex => {
                 Some(crate::plan::term_img::ImageProtocol::Kitty)
             }
-            crate::openshell::interactive::MultiplexerKind::Tmux => {
-                crate::plan::term_img::detect()
-            }
+            crate::openshell::interactive::MultiplexerKind::Tmux => crate::plan::term_img::detect(),
         };
         let width_pct = match mux {
             crate::openshell::interactive::MultiplexerKind::Rex => 22,
@@ -965,23 +958,6 @@ mod tests {
     use crate::manifest::variant::VariantName;
     use crate::plan::cli::*;
     use crate::plan::ir::Plan;
-
-    #[test]
-    fn split_output_fields_puts_short_scalars_inline_and_long_fields_as_leaves() {
-        let v = serde_json::json!({
-            "notes": "Architecture and async topology are sound, and the refined strategy fixes most prior gaps.",
-            "verdict": "needs_attention",
-            "score": 7,
-            "issues": [],
-            "open_questions": ["q1", "q2", "q3"]
-        });
-        let OutputSummary { inline, leaves } = split_output_fields(&v);
-        assert!(inline.contains(&("verdict".to_string(), "needs_attention".to_string())));
-        assert!(inline.contains(&("score".to_string(), "7".to_string())));
-        assert!(inline.contains(&("issues".to_string(), "[]".to_string())));
-        assert!(leaves.contains(&("open_questions".to_string(), "[3 items]".to_string())));
-        assert!(leaves.iter().any(|(k, _)| k == "notes"));
-    }
 
     const SRC: &str = r#"
         version = 1

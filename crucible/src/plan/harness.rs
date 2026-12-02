@@ -993,6 +993,7 @@ mod tests {
             commit_per_task: false,
             captured_bytes: AtomicU64::new(0),
             staged: Default::default(),
+            param_files: Vec::new(),
             budget_left: f64::INFINITY,
         };
         let a = runner.run(&t, 1, &BTreeMap::new(), None);
