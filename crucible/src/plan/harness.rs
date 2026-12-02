@@ -1658,17 +1658,8 @@ mod tests {
             "the task's own knobs win over the run's"
         );
 
-        let mut claude_named = args.clone();
-        claude_named.model = Some("claude-opus-4-6".into());
-        let codex = resolved_agent(&claude_named, &agent(Some(Harness::Codex), None, None))
-            .expect("an agent task");
-        assert_eq!(
-            codex.model,
-            crate::knobs::Harness::Codex.default_model(),
-            "codex refuses a Claude name and runs its own default"
-        );
-
-        let mut slotted = claude_named.clone();
+        let mut slotted = args.clone();
+        slotted.model = Some("claude-opus-4-6".into());
         slotted.codex.model = Some("gpt-5.6-terra".into());
         assert_eq!(
             resolved_agent(&slotted, &agent(Some(Harness::Codex), None, None))
@@ -1916,6 +1907,7 @@ mod tests {
                 setup_cmd = "mkdir -p workspace && git -C workspace init -q && git -C workspace -c user.email=c@l -c user.name=c -c commit.gpgsign=false commit -q --allow-empty -m baseline"
                 [agent]
                 backend = "command"
+                model = "claude-opus-4-6"
                 agent_cmd = "python3 {}"
                 goal = "pass artifacts along"
                 [agent.env]
@@ -2017,10 +2009,7 @@ mod tests {
 
         let (plain, _) = crate::cli::setup::prep_plan_runner(&manifest).unwrap();
         assert_eq!(plain.args.harness(), crate::knobs::Harness::Claude);
-        assert_eq!(
-            plain.args.model(),
-            crate::knobs::Harness::Claude.default_model()
-        );
+        assert_eq!(plain.args.model(), "");
 
         let (overridden, _) = crate::cli::setup::prep_plan_runner_with_params(
             &manifest,
@@ -2846,6 +2835,7 @@ workflow(type = "playbook", tasks = [draft, shape, polish, audit_a, audit_b, rou
                 setup_cmd = "mkdir -p workspace && git -C workspace init -q && git -C workspace -c user.email=c@l -c user.name=c -c commit.gpgsign=false commit -q --allow-empty -m baseline"
                 [agent]
                 backend = "command"
+                model = "claude-opus-4-6"
                 agent_cmd = "python3 {}"
                 goal = "draft release notes, then audit them"
                 [agent.env]
@@ -2995,6 +2985,7 @@ workflow(type = "playbook", tasks = [discover, audit, roundup])
                 setup_cmd = "mkdir -p workspace && git -C workspace init -q && git -C workspace -c user.email=c@l -c user.name=c -c commit.gpgsign=false commit -q --allow-empty -m baseline"
                 [agent]
                 backend = "command"
+                model = "claude-opus-4-6"
                 agent_cmd = "python3 {}"
                 goal = "audit each discovered target"
                 [agent.env]
@@ -3183,6 +3174,7 @@ workflow(type = "playbook", tasks = [discover, audit, tally])
                 setup_cmd = "mkdir -p workspace && git -C workspace init -q && git -C workspace -c user.email=c@l -c user.name=c -c commit.gpgsign=false commit -q --allow-empty -m baseline"
                 [agent]
                 backend = "command"
+                model = "claude-opus-4-6"
                 agent_cmd = "python3 {}"
                 goal = "audit each discovered target"
                 [agent.env]
@@ -3304,6 +3296,7 @@ workflow(type = "playbook", tasks = [good, bad, after])
                 setup_cmd = "mkdir -p workspace && git -C workspace init -q && git -C workspace -c user.email=c@l -c user.name=c -c commit.gpgsign=false commit -q --allow-empty -m baseline"
                 [agent]
                 backend = "command"
+                model = "claude-opus-4-6"
                 agent_cmd = "python3 {}"
                 goal = "prove git memory"
                 [agent.env]
@@ -3417,6 +3410,7 @@ workflow(type = "playbook", tasks = [good, bad, after])
                 setup_cmd = "mkdir -p workspace && git -C workspace init -q && git -C workspace -c user.email=c@l -c user.name=c -c commit.gpgsign=false commit -q --allow-empty -m baseline"
                 [agent]
                 backend = "command"
+                model = "claude-opus-4-6"
                 agent_cmd = "python3 {}"
                 goal = "launch a playbook"
                 [agent.env]
@@ -4209,6 +4203,7 @@ workflow(type = "playbook", tasks = [discover, audit, roundup])
                 setup_cmd = "mkdir -p workspace && git -C workspace init -q && git -C workspace -c user.email=c@l -c user.name=c -c commit.gpgsign=false commit -q --allow-empty -m baseline"
                 [agent]
                 backend = "command"
+                model = "claude-opus-4-6"
                 agent_cmd = "python3 {}"
                 goal = "audit each discovered target"
                 [agent.env]

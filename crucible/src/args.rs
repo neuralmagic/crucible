@@ -274,12 +274,8 @@ impl Args {
         self.harness.unwrap_or_default()
     }
 
-    /// The resolved model: CLI `--model` > manifest `[agent].model` (folded on by
-    /// `apply_agent_cfg`) > the resolved harness's default.
     pub(crate) fn model(&self) -> &str {
-        self.model
-            .as_deref()
-            .unwrap_or_else(|| self.harness().default_model())
+        self.model.as_deref().unwrap_or("")
     }
 
     /// How this run's agent turns are priced: the agent binding's price, else the model's
