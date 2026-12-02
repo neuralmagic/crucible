@@ -185,9 +185,6 @@ pub struct PackDelivery {
     pub inputs: BTreeMap<PackFilePath, Vec<u8>>,
 }
 
-/// Default loopback TCP port for the runner pod's Rex server when live-attach is enabled.
-pub const DEFAULT_RUNNER_REX_PORT: u16 = 7297;
-
 /// Terminal multiplexer wired into a playbook runner pod for live attach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InteractiveMux {
@@ -1145,9 +1142,7 @@ impl Renderer<'_> {
                 .or_else(|| {
                     self.input
                         .interactive_playbook
-                        .then_some(InteractiveMux::Rex {
-                            port: DEFAULT_RUNNER_REX_PORT,
-                        })
+                        .then_some(InteractiveMux::Tmux)
                 })
                 .map(|mux| match mux {
                     InteractiveMux::Tmux => " --interactive --mux tmux".to_string(),
@@ -6086,10 +6081,7 @@ mod tests {
             },
         )
         .expect("interactive playbook renders");
-        assert!(
-            auto.contains("--interactive --mux rex --rex-port 7297"),
-            "{auto}"
-        );
+        assert!(auto.contains("--interactive --mux tmux"), "{auto}");
     }
 
     fn render_playbook(profile: &DeployProfile, playbook: PlaybookLaunch) -> String {

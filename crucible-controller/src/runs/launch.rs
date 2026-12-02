@@ -231,6 +231,7 @@ async fn start(db: &Db, cfg: &ControllerCfg, issue: &Issue) -> Result<()> {
         agent,
         rerun: launch.rerun,
         variant: launch.variant,
+        interactive_mux: cfg.interactive_mux.resolve(cfg.rex_port),
     };
     let claim = RunClaim {
         key: &issue.key,

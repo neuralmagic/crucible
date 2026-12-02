@@ -725,6 +725,7 @@ mod tests {
             agent: crate::playbooks::providers::AgentSelection::default(),
             rerun: None,
             variant: None,
+            interactive_mux: None,
         };
         assert_eq!(playbook.tracker_item("playbook:fences:0199"), None);
         let looped = RunRenderOpts::Loop {
@@ -751,6 +752,7 @@ mod tests {
             agent: crate::playbooks::providers::AgentSelection::default(),
             rerun: None,
             variant: None,
+            interactive_mux: None,
         };
         assert_eq!(
             run_argv(Path::new("/runs/r1/pack/crucible.toml"), &opts),
@@ -783,6 +785,7 @@ mod tests {
             variant: Some(
                 crucible::manifest::variant::VariantName::parse("offline").expect("name"),
             ),
+            interactive_mux: None,
         };
         let argv = run_argv(Path::new("/runs/r1/pack/crucible.toml"), &opts);
         assert_eq!(
@@ -806,6 +809,7 @@ mod tests {
             },
             rerun: None,
             variant: None,
+            interactive_mux: None,
         };
         let argv = run_argv(Path::new("/runs/r1/pack/crucible.toml"), &opts);
         assert_eq!(

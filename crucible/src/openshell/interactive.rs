@@ -51,6 +51,42 @@ pub(crate) enum MultiplexerKind {
     Rex,
 }
 
+/// User-facing `--mux` choice; `Auto` picks `Rex` when running inside Rex (or when `--rex-port`
+/// is set) and falls back to open-source `Tmux`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum MuxSelection {
+    #[default]
+    Auto,
+    Tmux,
+    Rex,
+}
+
+impl MuxSelection {
+    pub(crate) fn in_rex_env() -> bool {
+        std::env::var_os("REX_BLOCK").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("REX_SERVER").is_some_and(|v| !v.is_empty())
+    }
+
+    pub(crate) fn resolve_with(
+        self,
+        in_rex: bool,
+        rex_port: Option<u16>,
+    ) -> Option<MultiplexerKind> {
+        match self {
+            Self::Auto => {
+                if rex_port.is_some() || in_rex {
+                    Some(MultiplexerKind::Rex)
+                } else {
+                    Some(MultiplexerKind::Tmux)
+                }
+            }
+            Self::Rex => Some(MultiplexerKind::Rex),
+            Self::Tmux if rex_port.is_some() => None,
+            Self::Tmux => Some(MultiplexerKind::Tmux),
+        }
+    }
+}
+
 impl MultiplexerKind {
     pub(crate) fn adapter(self) -> &'static dyn Multiplexer {
         match self {
@@ -1805,6 +1841,27 @@ Host openshell-ci-1234
         );
         assert_eq!(parse_rex_block_id(r#"{"block_ids":[]}"#), None);
         assert_eq!(parse_rex_block_id("not json"), None);
+    }
+
+    #[test]
+    fn mux_selection_auto_detects_rex_env_and_rejects_tmux_with_rex_port() {
+        assert_eq!(
+            MuxSelection::Auto.resolve_with(false, None),
+            Some(MultiplexerKind::Tmux)
+        );
+        assert_eq!(
+            MuxSelection::Auto.resolve_with(true, None),
+            Some(MultiplexerKind::Rex)
+        );
+        assert_eq!(
+            MuxSelection::Auto.resolve_with(false, Some(7297)),
+            Some(MultiplexerKind::Rex)
+        );
+        assert_eq!(MuxSelection::Tmux.resolve_with(false, Some(7297)), None);
+        assert_eq!(
+            MuxSelection::Rex.resolve_with(false, Some(7297)),
+            Some(MultiplexerKind::Rex)
+        );
     }
 
     #[test]

@@ -3014,6 +3014,7 @@ async fn a_loop_run_exports_its_item_and_a_playbook_launch_exports_none(
             agent: AgentSelection::default(),
             rerun: None,
             variant: None,
+            interactive_mux: None,
         },
         None,
     )
@@ -3387,6 +3388,7 @@ async fn a_resolved_provider_reaches_the_playbook_wrapper(pool: sqlx::PgPool) ->
             agent: AgentSelection::from_resolved(resolved.as_ref()),
             rerun: None,
             variant: None,
+            interactive_mux: None,
         },
         None,
     )
@@ -3554,6 +3556,7 @@ async fn dispatch_run_renders_a_playbook_launch_from_its_stored_row(
             agent: AgentSelection::default(),
             rerun: None,
             variant: None,
+            interactive_mux: None,
         },
         None,
     )
@@ -3639,6 +3642,7 @@ async fn dispatch_run_mints_the_run_token_into_its_secret(pool: sqlx::PgPool) ->
                 from: vec!["draft".to_string()],
             }),
             variant: None,
+            interactive_mux: None,
         },
         None,
     )

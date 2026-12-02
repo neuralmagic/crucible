@@ -4818,7 +4818,7 @@ Usage: crux attach [OPTIONS] <RUN_ID>
 
 Arguments:
   <RUN_ID>
-          Running run identifier to attach to (`/api/runs/{id}/attach`)
+          Running run identifier to attach to
 
 Options:
       --config <CONFIG>
@@ -4827,6 +4827,23 @@ Options:
           wins over the file
           
           [env: CONTROLLER_CONFIG=]
+
+      --mux <MUX>
+          Multiplexer protocol to use (`auto` detects Rex via `REX_BLOCK`/`REX_SERVER`, else `tmux`)
+
+          Possible values:
+          - auto: Detect Rex (`REX_BLOCK` / `REX_SERVER`) and use `rex-attach`; otherwise attach via
+            `tmux`
+          - tmux: Attach the current terminal directly to the pod's `tmux` session
+            (`/api/runs/{id}/attach`)
+          - rex:  Tunnel the pod's loopback Rex server to `--local` (`/api/runs/{id}/rex`)
+          
+          [default: auto]
+
+      --local <LOCAL>
+          Local loopback TCP bind or `unix://` socket path used when `--mux` resolves to `rex`
+          
+          [default: 127.0.0.1:17297]
 
       --url <URL>
           Controller base URL: the API route. Defaults to a controller on this machine,
@@ -4840,26 +4857,35 @@ Options:
           
           [env: CONTROLLER_API_TOKEN]
 
+      --json
+          Print the bound local endpoint as JSON when `--mux` resolves to `rex`
+
   -h, --help
-          Print help
+          Print help (see a summary with '-h')
 ==== crux attach -h ====
 Attach the current terminal directly to a running runner pod's tmux session
 
 Usage: crux attach [OPTIONS] <RUN_ID>
 
 Arguments:
-  <RUN_ID>  Running run identifier to attach to (`/api/runs/{id}/attach`)
+  <RUN_ID>  Running run identifier to attach to
 
 Options:
       --config <CONFIG>        Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux`
                                (else `~/.config/crux`), which may be absent; a path given here must
                                exist. A flag or env var wins over the file [env: CONTROLLER_CONFIG=]
+      --mux <MUX>              Multiplexer protocol to use (`auto` detects Rex via
+                               `REX_BLOCK`/`REX_SERVER`, else `tmux`) [default: auto] [possible
+                               values: auto, tmux, rex]
+      --local <LOCAL>          Local loopback TCP bind or `unix://` socket path used when `--mux`
+                               resolves to `rex` [default: 127.0.0.1:17297]
       --url <URL>              Controller base URL: the API route. Defaults to a controller on this
                                machine, `http://127.0.0.1:8870` [env: CONTROLLER_URL=]
       --api-token <API_TOKEN>  The bearer: a minted `crk_` key, which authenticates as the person
                                who minted it, or the controller's static token, which authenticates
                                as nobody [env: CONTROLLER_API_TOKEN]
-  -h, --help                   Print help
+      --json                   Print the bound local endpoint as JSON when `--mux` resolves to `rex`
+  -h, --help                   Print help (see more with '--help')
 ==== crux help --help ====
 Print this message or the help of the given subcommand(s)
 

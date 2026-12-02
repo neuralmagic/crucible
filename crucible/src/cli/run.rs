@@ -253,13 +253,12 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
                     interactive_tasks,
                     rex_port,
                 } = run_args.as_ref();
-                if rex_port.is_some() && *mux != crate::openshell::interactive::MultiplexerKind::Rex
-                {
-                    return Err(RunError::RexPortRequiresRexMux {
-                        mux: mux.adapter().name(),
-                    }
-                    .into());
-                }
+                let resolved_mux = mux
+                    .resolve_with(
+                        crate::openshell::interactive::MuxSelection::in_rex_env(),
+                        *rex_port,
+                    )
+                    .ok_or(RunError::RexPortRequiresRexMux { mux: "tmux" })?;
                 let engine = crate::agent::engine::EngineCtx::new()?;
                 crate::plan::cli::run(
                     file.as_deref(),
@@ -292,7 +291,7 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
                                 .collect(),
                         }),
                         interactive: interactive.then(|| crate::plan::cli::InteractiveOpts {
-                            mux: *mux,
+                            mux: resolved_mux,
                             session: mux_session.clone(),
                             keep_open: *keep_open,
                             keep_open_tasks: keep_open_tasks.clone(),

@@ -24,10 +24,58 @@ pub enum AttachError {
     },
 }
 
+/// Multiplexer backend selection for `crux attach`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum AttachMux {
+    /// Detect Rex (`REX_BLOCK` / `REX_SERVER`) and use `rex-attach`; otherwise attach via `tmux`.
+    #[default]
+    Auto,
+    /// Attach the current terminal directly to the pod's `tmux` session (`/api/runs/{id}/attach`).
+    Tmux,
+    /// Tunnel the pod's loopback Rex server to `--local` (`/api/runs/{id}/rex`).
+    Rex,
+}
+
+impl AttachMux {
+    fn in_rex_env() -> bool {
+        std::env::var_os("REX_BLOCK").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("REX_SERVER").is_some_and(|v| !v.is_empty())
+    }
+
+    fn resolve_with(self, in_rex: bool) -> ResolvedAttachMux {
+        match self {
+            Self::Auto => {
+                if in_rex {
+                    ResolvedAttachMux::Rex
+                } else {
+                    ResolvedAttachMux::Tmux
+                }
+            }
+            Self::Tmux => ResolvedAttachMux::Tmux,
+            Self::Rex => ResolvedAttachMux::Rex,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolvedAttachMux {
+    Tmux,
+    Rex,
+}
+
 #[derive(Debug, clap::Args)]
 pub struct AttachArgs {
-    /// Running run identifier to attach to (`/api/runs/{id}/attach`).
+    /// Running run identifier to attach to.
     pub run_id: String,
+    /// Multiplexer protocol to use (`auto` detects Rex via `REX_BLOCK`/`REX_SERVER`, else `tmux`).
+    #[arg(long, value_enum, default_value_t = AttachMux::Auto)]
+    pub mux: AttachMux,
+    /// Local loopback TCP bind or `unix://` socket path used when `--mux` resolves to `rex`.
+    #[arg(long, default_value = "127.0.0.1:17297")]
+    pub local: String,
+    /// Print the bound local endpoint as JSON when `--mux` resolves to `rex`.
+    #[arg(long)]
+    pub json: bool,
 }
 
 pub fn attach_ws_url(base_url: &str, run_id: &str) -> Result<String, AttachError> {
@@ -115,6 +163,17 @@ fn current_terminal_size() -> Option<(u16, u16)> {
 }
 
 pub async fn run(cfg: &Config, args: &AttachArgs) -> Result<()> {
+    if args.mux.resolve_with(AttachMux::in_rex_env()) == ResolvedAttachMux::Rex {
+        return crate::rex_attach::run(
+            cfg,
+            &crate::rex_attach::RexAttachArgs {
+                run_id: Some(args.run_id.clone()),
+                local: args.local.clone(),
+                json: args.json,
+            },
+        )
+        .await;
+    }
     let url = attach_ws_url(&cfg.url, &args.run_id)?;
     let headers = cfg.auth.headers();
     let mut req = url
@@ -266,6 +325,14 @@ mod tests {
     use crate::attach::*;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn attach_mux_auto_detects_rex_and_respects_explicit_override() {
+        assert_eq!(AttachMux::Auto.resolve_with(false), ResolvedAttachMux::Tmux);
+        assert_eq!(AttachMux::Auto.resolve_with(true), ResolvedAttachMux::Rex);
+        assert_eq!(AttachMux::Tmux.resolve_with(true), ResolvedAttachMux::Tmux);
+        assert_eq!(AttachMux::Rex.resolve_with(false), ResolvedAttachMux::Rex);
+    }
 
     #[test]
     fn attach_ws_url_maps_http_and_https_and_rejects_unknown_schemes() {

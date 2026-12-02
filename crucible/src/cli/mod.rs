@@ -410,11 +410,11 @@ pub(crate) struct PlanRunArgs {
     #[arg(
         long,
         value_enum,
-        default_value_t = crate::openshell::interactive::MultiplexerKind::Tmux,
+        default_value_t = crate::openshell::interactive::MuxSelection::Auto,
         requires = "interactive",
-        help = "Terminal multiplexer adapter used by `--interactive`."
+        help = "Terminal multiplexer adapter used by `--interactive` (`auto` detects Rex, else tmux)."
     )]
-    pub mux: crate::openshell::interactive::MultiplexerKind,
+    pub mux: crate::openshell::interactive::MuxSelection,
     #[arg(
         long,
         value_name = "NAME",
