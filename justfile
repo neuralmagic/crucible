@@ -71,7 +71,7 @@ runner:
 
 # Package crucible-runner as a container image. The platform defaults to the arm64 cluster;
 # `just runner-image linux/amd64` builds the x86_64 image.
-runner-image platform="linux/arm64" tag="crucible-stripped:local":
+runner-image platform="linux/arm64" tag="crucible-runner:local":
     podman build --platform {{platform}} -f docker/Containerfile.runner -t {{tag}} .
 
 # Lint + test the Rust workspace.

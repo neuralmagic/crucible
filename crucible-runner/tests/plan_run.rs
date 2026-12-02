@@ -2,7 +2,7 @@
 //! and a real git workspace.
 
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 
 const MANIFEST: &str = r#"
@@ -231,12 +231,10 @@ command = "echo '{\"where\": \"'$(basename $PWD)'\"}'"
 }
 
 #[test]
-fn a_precompiled_plan_that_asks_a_model_is_refused_before_any_task_runs() {
-    let dir = pack(PIPELINE, "");
-    let plan = dir.path().join("plan.toml");
-    std::fs::write(
-        &plan,
-        r#"
+fn a_precompiled_plan_with_unsupported_tasks_is_refused_before_any_task_runs() {
+    let cases = [
+        (
+            r#"
 version = 1
 [budget]
 usd = 1.0
@@ -250,58 +248,62 @@ kind = "agent"
 prompt = "decide"
 depends_on = ["first"]
 "#,
-    )
-    .expect("plan");
-    let out = plan_run(dir.path(), &["--file"])
-        .arg(&plan)
-        .output()
-        .expect("runs");
-    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-    assert!(
-        stderr(&out).contains("task think asks an agent turn"),
-        "{}",
-        stderr(&out)
-    );
-    assert!(
-        !dir.path().join("workspace/ran").exists(),
-        "a task ran before the plan was refused"
-    );
-}
-
-/// What the refusal of `workflow` says, with the workspace it must not have set up.
-fn refused(
-    workflow: &str,
-    workflow_extra: &str,
-    flags: &[&str],
-) -> (String, PathBuf, tempfile::TempDir) {
-    let dir = pack(workflow, workflow_extra);
-    let out = plan_run(dir.path(), flags).output().expect("runs");
-    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-    let workspace = dir.path().join("workspace");
-    (stderr(&out), workspace, dir)
+            "task think asks an agent turn",
+        ),
+        (
+            r#"
+version = 1
+[budget]
+usd = 1.0
+[[task]]
+name = "first"
+kind = "command"
+command = "touch ran"
+[[task]]
+name = "sub"
+kind = "call"
+alias = "child"
+target = "playbook"
+depends_on = ["first"]
+"#,
+            "task sub calls another workflow",
+        ),
+    ];
+    for (body, expected) in cases {
+        let dir = pack(PIPELINE, "");
+        let plan = dir.path().join("plan.toml");
+        std::fs::write(&plan, body).expect("plan");
+        let out = plan_run(dir.path(), &["--file"])
+            .arg(&plan)
+            .output()
+            .expect("runs");
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        assert!(
+            stderr(&out).contains(expected),
+            "expected {expected:?} in: {}",
+            stderr(&out)
+        );
+        assert!(
+            !dir.path().join("workspace/ran").exists(),
+            "a task ran before the plan was refused"
+        );
+    }
 }
 
 #[test]
-fn an_agent_task_is_refused_before_the_workspace_is_set_up() {
-    let (why, workspace, _dir) = refused(
-        r#"
+fn unsupported_packs_and_flags_are_refused_before_workspace_setup() {
+    let cases: &[(&str, &str, &[&str], &str)] = &[
+        (
+            r#"
 a = agent(name = "a", prompt = "do it")
 workflow(type = "playbook", tasks = [a])
 "#,
-        "",
-        &[],
-    );
-    assert!(why.contains("task a asks an agent turn"), "{why}");
-    assert!(
-        !workspace.exists(),
-        "the workspace was set up for a refused pack"
-    );
-}
-
-#[test]
-fn a_model_decided_route_is_refused_before_the_workspace_is_set_up() {
-    let (why, workspace, _dir) = refused(
-        r#"
+            "",
+            &[],
+            "task a asks an agent turn",
+        ),
+        (
+            r#"
 read = command(name = "read", run = "echo '{\"ticket\": \"down\"}'", emits = ["ticket"])
 gate = route(
     name = "gate",
@@ -309,23 +311,14 @@ gate = route(
     decider = model(min_confidence = 0.8),
     questions = {"urgent": noul(ask = "Is it urgent?", drop = ["no", "uncertain"])},
 )
-page = command(name = "page", run = "true", when = gate.urgent)
-workflow(type = "playbook", tasks = [read, gate, page])
+workflow(type = "playbook", tasks = [read, gate])
 "#,
-        "",
-        &[],
-    );
-    assert!(why.contains("task gate asks a decision model"), "{why}");
-    assert!(
-        !workspace.exists(),
-        "the workspace was set up for a refused pack"
-    );
-}
-
-#[test]
-fn a_required_human_decision_is_refused_before_the_workspace_is_set_up() {
-    let (why, workspace, _dir) = refused(
-        r#"
+            "",
+            &[],
+            "task gate asks a decision model",
+        ),
+        (
+            r#"
 read = command(name = "read", run = "true")
 sign = route(
     name = "sign",
@@ -335,42 +328,33 @@ sign = route(
 )
 workflow(type = "playbook", tasks = [read, sign])
 "#,
-        "",
-        &[],
-    );
-    assert!(
-        why.contains("task sign is required and needs a person's decision"),
-        "{why}"
-    );
-    assert!(
-        !workspace.exists(),
-        "the workspace was set up for a refused pack"
-    );
-}
-
-#[test]
-fn a_pack_naming_workflow_servers_is_refused() {
-    let (why, workspace, _dir) = refused(
-        r#"
+            "",
+            &[],
+            "task sign is required and needs a person's decision",
+        ),
+        (
+            r#"
 t = command(name = "t", run = "true")
 workflow(type = "playbook", tasks = [t])
 "#,
-        "servers = [\"tracker\"]\n",
-        &[],
-    );
-    assert!(why.contains("[workflow].servers (tracker)"), "{why}");
-    assert!(
-        !workspace.exists(),
-        "the workspace was set up for a refused pack"
-    );
-}
+            "servers = [\"tracker\"]\n",
+            &[],
+            "[workflow].servers (tracker)",
+        ),
+        (PIPELINE, "", &["--harness=claude"], "runs no agent task"),
+        (PIPELINE, "", &["--model=some-model"], "runs no agent task"),
+    ];
 
-#[test]
-fn the_full_engines_agent_flags_are_refused() {
-    for flag in ["--harness=claude", "--model=some-model"] {
-        let (why, workspace, _dir) = refused(PIPELINE, "", &[flag]);
-        assert!(why.contains("runs no agent task"), "{flag}: {why}");
-        assert!(!workspace.exists(), "{flag}: the workspace was set up");
+    for (workflow, extra, flags, expected) in cases {
+        let dir = pack(workflow, extra);
+        let out = plan_run(dir.path(), flags).output().expect("runs");
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        let why = stderr(&out);
+        assert!(why.contains(expected), "expected {expected:?} in: {why}");
+        assert!(
+            !dir.path().join("workspace").exists(),
+            "workspace was set up for refused pack ({expected})"
+        );
     }
 }
 

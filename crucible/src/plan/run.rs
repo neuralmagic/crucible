@@ -119,6 +119,11 @@ pub trait Engine {
         None
     }
 
+    /// Where `call` tasks dispatch child runs; none refuses them.
+    fn calls(&self) -> Option<crate::plan::call_run::Controller> {
+        None
+    }
+
     /// What the run's substrate can do, given the capabilities the launch named.
     fn substrate(&self, caps: BTreeSet<String>) -> Result<Substrate> {
         Ok(Substrate { caps })
@@ -535,6 +540,7 @@ pub fn run<E: Engine>(
     let mut statuses: BTreeMap<TaskName, TaskStatus> = BTreeMap::new();
     let mut completed_early = false;
     let trace_context = engine.trace_context();
+    let calls = engine.calls();
     engine.progress_start(
         &plan,
         &substrate.caps,
@@ -585,7 +591,6 @@ pub fn run<E: Engine>(
         .as_ref()
         .map(|p| crate::plan::files::CapturedFiles::new(&p.state));
     let clock = crate::plan::admission::TaskClock::default();
-    let calls = crate::plan::call_run::Controller::from_env();
     let mut took = BTreeMap::new();
     let out = execute(
         &plan,

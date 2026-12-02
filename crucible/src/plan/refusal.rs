@@ -1,7 +1,7 @@
 //! What `crucible-runner` refuses of a pack. The runner refuses it before it sets up a
 //! workspace, and `crucible check --engine runner` reports the same list as findings.
 
-use crate::plan::ir::{ModelAsk, NEEDS_HUMAN, Task, TaskName};
+use crate::plan::ir::{ModelAsk, NEEDS_HUMAN, Task, TaskKind, TaskName};
 use crate::plan::workflow::WorkflowCfg;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -11,6 +11,11 @@ pub enum Refusal {
          and report tasks and routes decided by a task's output. Run this pack on the full engine"
     )]
     AsksModel { task: TaskName, ask: ModelAsk },
+    #[error(
+        "task {task} calls another workflow, and crucible-runner does not dispatch child runs. \
+         Run this pack on the full engine"
+    )]
+    CallTask { task: TaskName },
     #[error(
         "task {task} is required and needs a person's decision, and crucible-runner opens no \
          decision desk. Run this pack on the full engine"
@@ -29,6 +34,11 @@ pub fn task_refusal(task: &Task) -> Option<Refusal> {
         return Some(Refusal::AsksModel {
             task: task.name.clone(),
             ask,
+        });
+    }
+    if matches!(task.task, TaskKind::Call { .. }) {
+        return Some(Refusal::CallTask {
+            task: task.name.clone(),
         });
     }
     (task.required && task.needs == NEEDS_HUMAN).then(|| Refusal::NeedsHuman {
@@ -156,6 +166,27 @@ workflow(type = "playbook", tasks = [read, gate, page])
     }
 
     #[test]
+    fn a_call_task_is_refused() {
+        let workflow = compiled(EVERY_REFUSAL);
+        let mut task = workflow.tasks[0].clone();
+        task.name = TaskName("child".into());
+        task.task = TaskKind::Call {
+            alias: crucible_contract::calls::CallAlias::parse("sub").expect("alias"),
+            target: crucible_contract::calls::CallKind::Playbook,
+            bindings: BTreeMap::new(),
+            budget: None,
+            interface_digest: String::new(),
+            file_params: Default::default(),
+        };
+        assert_eq!(
+            task_refusal(&task),
+            Some(Refusal::CallTask {
+                task: TaskName("child".into()),
+            })
+        );
+    }
+
+    #[test]
     fn each_refusal_says_what_the_runner_lacks() {
         let task = TaskName("t".into());
         let said = |refusal: Refusal| refusal.to_string();
@@ -166,6 +197,11 @@ workflow(type = "playbook", tasks = [read, gate, page])
             })
             .starts_with(
                 "task t asks the scored loop's propose turn, and crucible-runner calls no model"
+            )
+        );
+        assert!(
+            said(Refusal::CallTask { task: task.clone() }).starts_with(
+                "task t calls another workflow, and crucible-runner does not dispatch"
             )
         );
         assert!(

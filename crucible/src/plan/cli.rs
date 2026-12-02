@@ -816,6 +816,10 @@ impl crate::plan::run::Engine for FullEngine {
             .map(|desk| Box::new(desk) as Box<dyn crucible::plan::decide::DecisionDesk + 'a>)
     }
 
+    fn calls(&self) -> Option<crucible::plan::call_run::Controller> {
+        crucible::plan::call_run::Controller::from_env()
+    }
+
     fn substrate(&self, caps: BTreeSet<String>) -> Result<Substrate> {
         Ok(Substrate::detecting(
             caps,
