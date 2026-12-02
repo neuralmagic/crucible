@@ -1649,6 +1649,12 @@ fn check_pod_spec(
 fn check_volume(vol: &Value, path: &str, cfg: &Config) -> Result<(), ManifestError> {
     let lists = &cfg.profile.lists;
     let vol = object_at(vol, path)?;
+    if vol.get("name").and_then(Value::as_str) == Some(crate::collector::NAME) {
+        return Err(forbidden(
+            format!("{path}/name"),
+            "the name crucible-results, which the results collector takes,",
+        ));
+    }
     let mut source_count = 0usize;
     for k in vol.keys().filter(|k| k.as_str() != "name") {
         if !lists.volume_sources.contains(k) {
@@ -1709,6 +1715,12 @@ fn check_volume(vol: &Value, path: &str, cfg: &Config) -> Result<(), ManifestErr
 fn check_container(c: &Value, path: &str, cfg: &Config) -> Result<(), ManifestError> {
     let lists = &cfg.profile.lists;
     let c = object_at(c, path)?;
+    if c.get("name").and_then(Value::as_str) == Some(crate::collector::NAME) {
+        return Err(forbidden(
+            format!("{path}/name"),
+            "the name crucible-results, which the results collector takes,",
+        ));
+    }
     only_fields(c, &lists.container, path)?;
     if let Some(env) = c.get("env") {
         for (i, e) in array_of(env, &format!("{path}/env"))?.iter().enumerate() {
@@ -1932,7 +1944,7 @@ fn container_requests(
                     path: format!("{path}/resources/{source}/{k}"),
                     value: text.clone(),
                 })?;
-            if q < crate::quantity::zero() {
+            if !crate::quantity::in_bounds(&q) {
                 return Err(ManifestError::Quantity {
                     path: format!("{path}/resources/{source}/{k}"),
                     value: text,
@@ -3846,5 +3858,39 @@ mod tests {
             m["spec"]["template"]["spec"]["securityContext"] = json!({ field: val });
             refused_with(m, field);
         }
+    }
+
+    #[test]
+    fn huge_and_extreme_scale_quantities_are_refused_without_panicking() {
+        for (a, b) in [
+            (
+                "50000000000000000000000000000",
+                "50000000000000000000000000000",
+            ),
+            ("100Ei", "1n"),
+        ] {
+            let mut m = job();
+            m["spec"]["template"]["spec"]["containers"] = json!([
+                {"name": "a", "image": "img", "resources": {"requests": {"memory": a}}},
+                {"name": "b", "image": "img", "resources": {"requests": {"memory": b}}},
+            ]);
+            assert!(matches!(
+                normalize(m, &caller(), &queue(), &Config::default()),
+                Err(ManifestError::Quantity { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn collector_name_is_reserved_even_without_results() {
+        let mut init = job();
+        init["spec"]["template"]["spec"]["initContainers"] =
+            json!([{"name": "crucible-results", "image": "busybox"}]);
+        refused_with(init, "crucible-results");
+
+        let mut vol = job();
+        vol["spec"]["template"]["spec"]["volumes"] =
+            json!([{"name": "crucible-results", "emptyDir": {}}]);
+        refused_with(vol, "crucible-results");
     }
 }

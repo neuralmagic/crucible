@@ -2771,6 +2771,8 @@ impl KueueMcp {
     }
 }
 
+const MAX_PAGED_LOG_OFFSET: usize = 64 * 1024 * 1024;
+
 impl KueueMcp {
     async fn log_page(
         &self,
@@ -2784,10 +2786,20 @@ impl KueueMcp {
         let failed = |source| KubeError::api("read logs of", name.to_string(), source);
         lp.limit_bytes = Some(req.limit_bytes);
         let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
-        let stream = api.log_stream(name, &lp).await.map_err(failed)?;
-        let read = read_log_page(stream, req)
-            .await
-            .map_err(|e| failed(kube::Error::ReadEvents(e)))?;
+        let timeout = Duration::from_secs(MAX_WAIT_SECONDS);
+        let read = tokio::time::timeout(timeout, async {
+            let stream = api.log_stream(name, &lp).await.map_err(failed)?;
+            read_log_page(stream, req)
+                .await
+                .map_err(|e| failed(kube::Error::ReadEvents(e)))
+        })
+        .await
+        .map_err(|_| {
+            failed(kube::Error::ReadEvents(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out reading log page",
+            )))
+        })??;
         let mut body = json!({
             "pod": name,
             "role": report::role(kind, pod),
@@ -2824,6 +2836,8 @@ fn log_page_request(args: &LogArgs) -> Result<Option<PageRequest>, ToolError> {
         "drop since_seconds, or use since_time"
     } else if args.follow_seconds.is_some() {
         "drop follow_seconds"
+    } else if offset > MAX_PAGED_LOG_OFFSET {
+        "offset exceeds the 64 MiB paging limit; use tail_lines or since_time"
     } else {
         let page = log_budget(args.max_bytes);
         let limit_bytes = offset
@@ -2914,16 +2928,20 @@ async fn follow_log(
     until: tokio::time::Instant,
 ) -> Result<String, kube::Error> {
     use futures_util::AsyncReadExt;
+    use std::collections::VecDeque;
     let cap = usize::try_from(MAX_LOG_BYTES).unwrap_or(usize::MAX);
-    let stream = api.log_stream(pod, lp).await?;
+    let Ok(stream) = tokio::time::timeout_at(until, api.log_stream(pod, lp)).await else {
+        return Ok(String::new());
+    };
+    let stream = stream?;
     let mut stream = std::pin::pin!(stream);
-    let mut kept: Vec<u8> = Vec::new();
+    let mut kept: VecDeque<u8> = VecDeque::new();
     let mut chunk = vec![0u8; 16 * 1024];
     loop {
         match tokio::time::timeout_at(until, stream.read(&mut chunk)).await {
             Err(_) | Ok(Ok(0)) => break,
             Ok(Ok(n)) => {
-                kept.extend_from_slice(&chunk[..n]);
+                kept.extend(&chunk[..n]);
                 if kept.len() > cap {
                     kept.drain(..kept.len() - cap);
                 }
@@ -2934,7 +2952,8 @@ async fn follow_log(
             }
         }
     }
-    Ok(String::from_utf8_lossy(&kept).into_owned())
+    let slice = kept.make_contiguous();
+    Ok(String::from_utf8_lossy(slice).into_owned())
 }
 
 fn duration(seconds: i64) -> String {
@@ -4126,7 +4145,8 @@ mod tests {
         assert_eq!(refused(json!({"tail_lines": 5})), "drop tail_lines");
         assert!(refused(json!({"since_seconds": 5})).contains("since_time"));
         assert_eq!(refused(json!({"follow_seconds": 5})), "drop follow_seconds");
-        assert!(refused(json!({"offset": usize::MAX})).contains("previous answer"));
+        assert!(refused(json!({"offset": MAX_PAGED_LOG_OFFSET + 1})).contains("64 MiB"));
+        assert!(refused(json!({"offset": usize::MAX})).contains("64 MiB"));
         assert_eq!(
             log_page_request(&args(
                 json!({"since_time": "2026-01-01T00:00:00Z", "max_bytes": 1 << 30})
