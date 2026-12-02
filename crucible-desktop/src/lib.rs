@@ -477,8 +477,7 @@ pub struct App {
     pub log_source: LogSource,
     /// Show library `tracing` lines below WARN.
     pub log_chatter: bool,
-    /// The log's layout when picked; `None` takes the one the log suits.
-    pub log_mode: Option<unfurl::LogMode>,
+    pub log_mode: unfurl::LogMode,
     /// Which keys run which commands, and the bindings in the config file it could not use.
     pub keymap: keymap::Keymap,
     pub keys_refused: Vec<keymap::Refused>,

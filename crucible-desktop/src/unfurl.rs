@@ -6,9 +6,6 @@ use std::collections::HashMap;
 
 use crate::logline::{Body, LogLine};
 
-/// Tasks or instances speaking in one log before it reads better grouped than streamed.
-const GROUPED_FROM: usize = 5;
-
 /// How the Log pane lays lines out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogMode {
@@ -107,25 +104,10 @@ pub fn blocks<'a>(lines: &[&'a LogLine], plan: &[&str]) -> Vec<Block<'a>> {
     order
 }
 
-/// The layout a log takes unless one was picked: grouped once enough tasks or instances speak.
-pub fn default_mode(lines: &[&LogLine]) -> LogMode {
-    let mut speakers: Vec<&str> = lines
-        .iter()
-        .filter_map(|line| owner(line).map(|(task, instance)| instance.unwrap_or(task)))
-        .collect();
-    speakers.sort_unstable();
-    speakers.dedup();
-    if speakers.len() >= GROUPED_FROM {
-        LogMode::ByTask
-    } else {
-        LogMode::Stream
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::logline::LogLine;
-    use crate::unfurl::{LogMode, blocks, default_mode};
+    use crate::unfurl::blocks;
 
     fn line(task: Option<&str>, raw: &str) -> LogLine {
         let mut line = LogLine::parse(raw);
@@ -193,17 +175,5 @@ mod tests {
         let fix = &blocks(&refs, &[])[0];
         assert_eq!((fix.name.as_str(), fix.instances.len()), ("fix", 2));
         assert_eq!(fix.problems(), 2);
-    }
-
-    #[test]
-    fn many_speakers_read_grouped_and_a_few_stream() {
-        let few = [line(Some("a"), "x"), line(Some("b"), "y"), line(None, "z")];
-        let many: Vec<LogLine> = (0..5)
-            .map(|i| line(Some(&format!("fix[{i}]")), "x"))
-            .collect();
-        let few: Vec<&LogLine> = few.iter().collect();
-        let many: Vec<&LogLine> = many.iter().collect();
-        assert_eq!(default_mode(&few), LogMode::Stream);
-        assert_eq!(default_mode(&many), LogMode::ByTask);
     }
 }
