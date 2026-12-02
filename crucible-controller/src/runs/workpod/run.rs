@@ -242,6 +242,7 @@ impl RunRenderOpts {
                         from: r.from.clone(),
                     }),
                     variant: variant.clone(),
+                    rex_port: None,
                 }),
                 harness: agent.harness,
                 model: agent.model.clone(),

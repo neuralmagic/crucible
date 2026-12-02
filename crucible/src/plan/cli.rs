@@ -1042,6 +1042,18 @@ pub fn run(
                 if let Some(usd) = ceilings.usd {
                     plan = plan.with_budget(usd)?;
                 }
+                if let Some(ref mut cfg) = prepared.args.interactive {
+                    let plan_interactive = plan.plan().interactive_task_names();
+                    if cfg.tasks.is_empty() && !plan_interactive.is_empty() {
+                        cfg.tasks = plan_interactive;
+                    }
+                    for name in plan.plan().keep_open_task_names() {
+                        if !cfg.keep_open_tasks.contains(&name) {
+                            cfg.keep_open_tasks.push(name);
+                        }
+                    }
+                    agent_args = Some(prepared.args.clone());
+                }
                 match (resumed, &rerun) {
                     (Some(resumed), _) => {
                         resumed.continues(run, &plan, variant.as_ref())?;

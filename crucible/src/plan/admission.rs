@@ -518,6 +518,8 @@ mod tests {
                 model: None,
                 effort: None,
                 sandbox: None,
+                interactive: false,
+                keep_open: false,
             },
         )
     }

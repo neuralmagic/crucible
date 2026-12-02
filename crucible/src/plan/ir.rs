@@ -578,6 +578,10 @@ pub enum TaskKind {
         effort: Option<ReasoningEffort>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sandbox: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interactive: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_open: bool,
     },
     /// A plan-authored command. Trusted scripts require frozen manifest injects.
     Command { command: String },
@@ -1785,6 +1789,56 @@ pub fn declared_questions(
 }
 
 impl Plan {
+    pub fn has_interactive_tasks(&self) -> bool {
+        self.tasks.iter().any(|t| {
+            matches!(
+                t.task,
+                TaskKind::Agent {
+                    interactive: true,
+                    ..
+                } | TaskKind::Agent {
+                    keep_open: true,
+                    ..
+                }
+            )
+        })
+    }
+
+    pub fn interactive_task_names(&self) -> Vec<String> {
+        self.tasks
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.task,
+                    TaskKind::Agent {
+                        interactive: true,
+                        ..
+                    } | TaskKind::Agent {
+                        keep_open: true,
+                        ..
+                    }
+                )
+            })
+            .map(|t| t.name.0.clone())
+            .collect()
+    }
+
+    pub fn keep_open_task_names(&self) -> Vec<String> {
+        self.tasks
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.task,
+                    TaskKind::Agent {
+                        keep_open: true,
+                        ..
+                    }
+                )
+            })
+            .map(|t| t.name.0.clone())
+            .collect()
+    }
+
     /// A dynamic choice's `options_from`: a field of an unmapped dependency, typed as a list, or
     /// for a mapped route as an object keyed by element.
     fn validate_options_from(
@@ -2915,6 +2969,8 @@ mod tests {
                 model: None,
                 effort: None,
                 sandbox: None,
+                interactive: false,
+                keep_open: false,
             },
             depends_on: deps.iter().map(|d| (*d).into()).collect(),
             session: None,
