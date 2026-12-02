@@ -32,6 +32,15 @@ pub struct SweepReport {
 /// a repository whose read fails keeps its cached rows and records the error; the others still
 /// refresh.
 pub async fn sweep(db: &Db, reader: &dyn RegistryReader, entries: &[String]) -> SweepReport {
+    sweep_with_prior(db, reader, entries, None).await
+}
+
+async fn sweep_with_prior(
+    db: &Db,
+    reader: &dyn RegistryReader,
+    entries: &[String],
+    prev_failed: Option<&BTreeMap<String, String>>,
+) -> SweepReport {
     let mut report = SweepReport::default();
     let mut repositories: Vec<String> = Vec::new();
     for entry in entries {
@@ -41,7 +50,7 @@ pub async fn sweep(db: &Db, reader: &dyn RegistryReader, entries: &[String]) -> 
         }
         match reader.discover(entry).await {
             Ok(found) => repositories.extend(found),
-            Err(e) => record_failure(db, &mut report, entry, e.to_string()).await,
+            Err(e) => record_failure(db, &mut report, entry, e.to_string(), prev_failed).await,
         }
     }
     repositories.sort();
@@ -61,14 +70,26 @@ pub async fn sweep(db: &Db, reader: &dyn RegistryReader, entries: &[String]) -> 
                     tracing::warn!(repository, error = %format!("{e:#}"), "catalog: recording the poll failed");
                 }
             }
-            Err(e) => record_failure(db, &mut report, repository, format!("{e:#}")).await,
+            Err(e) => {
+                record_failure(db, &mut report, repository, format!("{e:#}"), prev_failed).await
+            }
         }
     }
     report
 }
 
-async fn record_failure(db: &Db, report: &mut SweepReport, entry: &str, error: String) {
-    tracing::warn!(entry, error = %error, "catalog: sweep failed; keeping the cached rows");
+async fn record_failure(
+    db: &Db,
+    report: &mut SweepReport,
+    entry: &str,
+    error: String,
+    prev_failed: Option<&BTreeMap<String, String>>,
+) {
+    if prev_failed.and_then(|m| m.get(entry)) == Some(&error) {
+        tracing::debug!(entry, error = %error, "catalog: sweep failure unchanged; keeping the cached rows");
+    } else {
+        tracing::warn!(entry, error = %error, "catalog: sweep failed; keeping the cached rows");
+    }
     report.failed.insert(entry.to_string(), error.clone());
     let status = RepositoryStatus {
         repository: entry.to_string(),
@@ -159,18 +180,31 @@ pub async fn watch_loop(
     let signal = shutdown.notified();
     tokio::pin!(signal);
     signal.as_mut().enable();
+    let mut prev_failed: BTreeMap<String, String> = BTreeMap::new();
+    let mut first = true;
     loop {
         tokio::select! {
             _ = timer.tick() => {}
             _ = refresh.notified() => {}
             _ = signal.as_mut() => break,
         }
-        let report = sweep(&db, reader.as_ref(), &cfg.repositories).await;
-        tracing::info!(
-            catalogued = ?report.catalogued,
-            failed = ?report.failed,
-            "catalog: sweep complete"
-        );
+        let prior = (!first).then_some(&prev_failed);
+        let report = sweep_with_prior(&db, reader.as_ref(), &cfg.repositories, prior).await;
+        if first || !report.catalogued.is_empty() || report.failed != prev_failed {
+            tracing::info!(
+                catalogued = ?report.catalogued,
+                failed = ?report.failed,
+                "catalog: sweep complete"
+            );
+        } else {
+            tracing::debug!(
+                catalogued = ?report.catalogued,
+                failed = ?report.failed,
+                "catalog: sweep complete (failures unchanged)"
+            );
+        }
+        prev_failed = report.failed;
+        first = false;
     }
 }
 

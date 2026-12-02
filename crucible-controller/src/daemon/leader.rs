@@ -23,9 +23,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// How long a holder's claim stands without renewal before another replica may take the lease.
-const LEASE_DURATION_SECS: i32 = 15;
-/// Renew cadence; three renew attempts fit inside one lease duration.
+const LEASE_DURATION_SECS: i32 = 45;
 const RENEW_INTERVAL: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 /// How often the fence connection is pinged; a dead session is noticed within this.
 const FENCE_PING_INTERVAL: Duration = Duration::from_secs(5);
 /// Backoff between campaign polls while another replica holds a live lease, and between fence
@@ -198,28 +198,33 @@ pub async fn campaign(
     if let (Some(api), Some(cfg)) = (lease, cfg) {
         let renew_tx = tx;
         tasks.push(tokio::spawn(async move {
+            let lease_duration = Duration::from_secs(u64::from(LEASE_DURATION_SECS.unsigned_abs()));
             let mut misses = 0u32;
+            let mut last_renewed = tokio::time::Instant::now();
             loop {
                 tokio::time::sleep(RENEW_INTERVAL).await;
-                match renew(&api, &cfg).await {
-                    Ok(true) => misses = 0,
-                    Ok(false) => {
+                let err = match tokio::time::timeout(REQUEST_TIMEOUT, renew(&api, &cfg)).await {
+                    Ok(Ok(true)) => {
+                        if misses > 0 {
+                            tracing::info!(misses, "lease renew recovered");
+                        }
+                        misses = 0;
+                        last_renewed = tokio::time::Instant::now();
+                        continue;
+                    }
+                    Ok(Ok(false)) => {
                         tracing::error!("lease taken by another holder");
                         let _ = renew_tx.send(Some("lease taken by another holder"));
                         return;
                     }
-                    Err(e) => {
-                        misses += 1;
-                        tracing::warn!(misses, error = %format!("{e:#}"), "lease renew failed");
-                        // Give up only once the lease we last wrote has actually expired:
-                        // until then no other replica can claim it.
-                        if u64::from(misses).saturating_mul(RENEW_INTERVAL.as_secs())
-                            >= u64::from(LEASE_DURATION_SECS.unsigned_abs())
-                        {
-                            let _ = renew_tx.send(Some("lease renewal failed past expiry"));
-                            return;
-                        }
-                    }
+                    Ok(Err(e)) => format!("{e:#}"),
+                    Err(_) => format!("timed out after {}s", REQUEST_TIMEOUT.as_secs()),
+                };
+                misses += 1;
+                tracing::warn!(misses, error = %err, "lease renew failed");
+                if last_renewed.elapsed() >= lease_duration {
+                    let _ = renew_tx.send(Some("lease renewal failed past expiry"));
+                    return;
                 }
             }
         }));
@@ -240,36 +245,95 @@ async fn win_lease(
     cfg: &LeaderConfig,
     shutdown: &tokio::sync::Notify,
 ) -> Result<Won> {
+    let mut failing = false;
     loop {
-        let current = api
-            .get_opt(&cfg.lease_name)
+        let current = match tokio::time::timeout(REQUEST_TIMEOUT, api.get_opt(&cfg.lease_name))
             .await
-            .context("reading the leader lease")?;
-        match decide(current.as_ref(), &cfg.identity, Timestamp::now()) {
-            Action::Create => match api.create(&PostParams::default(), &claim(cfg, None)).await {
-                Ok(_) => {
-                    tracing::info!(lease = %cfg.lease_name, identity = %cfg.identity, "lease created; leading");
-                    return Ok(Won::Lease);
+        {
+            Ok(Ok(lease)) => {
+                if failing {
+                    tracing::info!(lease = %cfg.lease_name, "leader lease polling recovered");
+                    failing = false;
                 }
-                Err(kube::Error::Api(e)) if e.code == 409 => {}
-                Err(e) => return Err(e).context("creating the leader lease"),
-            },
+                lease
+            }
+            Ok(Err(e)) => {
+                if !failing {
+                    tracing::warn!(lease = %cfg.lease_name, error = %e, "reading the leader lease failed; retrying");
+                    failing = true;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(CAMPAIGN_INTERVAL) => continue,
+                    _ = shutdown.notified() => return Ok(Won::Shutdown),
+                }
+            }
+            Err(_) => {
+                if !failing {
+                    tracing::warn!(
+                        lease = %cfg.lease_name,
+                        timeout_secs = REQUEST_TIMEOUT.as_secs(),
+                        "reading the leader lease timed out; retrying"
+                    );
+                    failing = true;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(CAMPAIGN_INTERVAL) => continue,
+                    _ = shutdown.notified() => return Ok(Won::Shutdown),
+                }
+            }
+        };
+        match decide(current.as_ref(), &cfg.identity, Timestamp::now()) {
+            Action::Create => {
+                match tokio::time::timeout(
+                    REQUEST_TIMEOUT,
+                    api.create(&PostParams::default(), &claim(cfg, None)),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {
+                        tracing::info!(lease = %cfg.lease_name, identity = %cfg.identity, "lease created; leading");
+                        return Ok(Won::Lease);
+                    }
+                    Ok(Err(kube::Error::Api(e))) if e.code == 409 => {}
+                    Ok(Err(e)) => {
+                        tracing::warn!(lease = %cfg.lease_name, error = %e, "creating the leader lease failed; retrying");
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            lease = %cfg.lease_name,
+                            timeout_secs = REQUEST_TIMEOUT.as_secs(),
+                            "creating the leader lease timed out; retrying"
+                        );
+                    }
+                }
+            }
             Action::Claim => {
                 let resource_version = current.and_then(|l| l.metadata.resource_version);
-                match api
-                    .replace(
+                match tokio::time::timeout(
+                    REQUEST_TIMEOUT,
+                    api.replace(
                         &cfg.lease_name,
                         &PostParams::default(),
                         &claim(cfg, resource_version),
-                    )
-                    .await
+                    ),
+                )
+                .await
                 {
-                    Ok(_) => {
+                    Ok(Ok(_)) => {
                         tracing::info!(lease = %cfg.lease_name, identity = %cfg.identity, "lease claimed; leading");
                         return Ok(Won::Lease);
                     }
-                    Err(kube::Error::Api(e)) if e.code == 409 => {}
-                    Err(e) => return Err(e).context("claiming the leader lease"),
+                    Ok(Err(kube::Error::Api(e))) if e.code == 409 => {}
+                    Ok(Err(e)) => {
+                        tracing::warn!(lease = %cfg.lease_name, error = %e, "claiming the leader lease failed; retrying");
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            lease = %cfg.lease_name,
+                            timeout_secs = REQUEST_TIMEOUT.as_secs(),
+                            "claiming the leader lease timed out; retrying"
+                        );
+                    }
                 }
             }
             Action::Wait => {}

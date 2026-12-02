@@ -16,10 +16,8 @@ use forge::fleet::Platform;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How often clusters not yet read are tried again.
-pub const RETRY: Duration = Duration::from_secs(60);
-/// How often clusters already read are read again, for a SPIRE that was reinstalled.
 pub const REFRESH: Duration = Duration::from_secs(600);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Where SPIRE runs by default on each platform: the namespace, the OIDC discovery Service, its
 /// port and whether it serves TLS.
@@ -176,54 +174,57 @@ fn parse_server_conf(raw: &str) -> Result<(String, String), String> {
     Ok((field("trust_domain")?, field("jwt_issuer")?))
 }
 
-/// Read every cluster `directory` has not read, and again every [`REFRESH`] once all are read,
-/// refusing a SPIRE whose namespace pack code reaches.
 pub fn spawn(
     directory: SpireDirectory,
     clusters: Arc<ClusterClients>,
     profile: Arc<DeployProfile>,
 ) {
     tokio::spawn(async move {
-        let mut since_refresh = Duration::ZERO;
         loop {
-            let unread = directory.unread();
-            let todo = match (unread.is_empty(), since_refresh >= REFRESH) {
-                (false, _) => unread,
-                (true, true) => directory.states().into_keys().collect(),
-                (true, false) => Vec::new(),
-            };
-            if since_refresh >= REFRESH {
-                since_refresh = Duration::ZERO;
-            }
-            for cluster in todo {
-                let state = match discover(&clusters, &profile, &cluster)
-                    .await
-                    .and_then(|spire| {
-                        crate::agent_auth::placement::check_spire_exposure(
-                            std::slice::from_ref(&spire),
-                            &profile,
-                        )
-                        .map(|()| spire)
-                        .map_err(|e| e.to_string())
-                    }) {
-                    Ok(spire) => {
-                        tracing::info!(
-                            cluster,
+            let previous = directory.states();
+            for cluster in previous.keys() {
+                let result =
+                    tokio::time::timeout(PROBE_TIMEOUT, discover(&clusters, &profile, cluster))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(format!(
+                                "SPIRE discovery timed out after {}s",
+                                PROBE_TIMEOUT.as_secs()
+                            ))
+                        })
+                        .and_then(|spire| {
+                            crate::agent_auth::placement::check_spire_exposure(
+                                std::slice::from_ref(&spire),
+                                &profile,
+                            )
+                            .map(|()| spire)
+                            .map_err(|e| e.to_string())
+                        });
+                let state = match result {
+                    Ok(spire) => SpireState::Ready(spire),
+                    Err(why) => SpireState::Unavailable(why),
+                };
+                if previous.get(cluster) != Some(&state) {
+                    match &state {
+                        SpireState::Ready(spire) => tracing::info!(
+                            cluster = cluster.as_str(),
                             svid_issuer = spire.svid_issuer.as_str(),
                             prefix = spire.gateway_prefix.as_str(),
                             "SPIRE discovered; agents may run there"
-                        );
-                        SpireState::Ready(spire)
+                        ),
+                        SpireState::Unavailable(why) => tracing::warn!(
+                            cluster = cluster.as_str(),
+                            why = why.as_str(),
+                            "SPIRE not discovered; agents are off there"
+                        ),
+                        SpireState::Pending => {}
                     }
-                    Err(why) => {
-                        tracing::warn!(cluster, why, "SPIRE not discovered; agents are off there");
-                        SpireState::Unavailable(why)
-                    }
-                };
-                directory.set(&cluster, state);
+                } else {
+                    tracing::debug!(cluster = cluster.as_str(), "SPIRE state unchanged");
+                }
+                directory.set(cluster, state);
             }
-            tokio::time::sleep(RETRY).await;
-            since_refresh += RETRY;
+            tokio::time::sleep(REFRESH).await;
         }
     });
 }
