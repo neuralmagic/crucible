@@ -127,6 +127,8 @@ Commands:
   draft-graduate        Graduate a draft: push its newest compiling version and open the export PR
   rex-attach            Tunnel a running runner pod's loopback Rex server to localhost through the
                         controller
+  rex-setup             Install Crucible's Rex command-palette actions into `~/.config/rex` and
+                        reload Rex
   attach                Attach the current terminal directly to a running runner pod's tmux session
   help                  Print this message or the help of the given subcommand(s)
 
@@ -284,6 +286,8 @@ Commands:
   draft-graduate        Graduate a draft: push its newest compiling version and open the export PR
   rex-attach            Tunnel a running runner pod's loopback Rex server to localhost through the
                         controller
+  rex-setup             Install Crucible's Rex command-palette actions into `~/.config/rex` and
+                        reload Rex
   attach                Attach the current terminal directly to a running runner pod's tmux session
   help                  Print this message or the help of the given subcommand(s)
 
@@ -4754,6 +4758,59 @@ Options:
                                who minted it, or the controller's static token, which authenticates
                                as nobody [env: CONTROLLER_API_TOKEN]
   -h, --help                   Print help
+==== crux rex-setup --help ====
+Install Crucible's Rex command-palette actions into `~/.config/rex` and reload Rex
+
+Usage: crux rex-setup [OPTIONS]
+
+Options:
+      --config <CONFIG>
+          Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux` (else
+          `~/.config/crux`), which may be absent; a path given here must exist. A flag or env var
+          wins over the file
+          
+          [env: CONTROLLER_CONFIG=]
+
+      --dir <DIR>
+          Override the Rex configuration directory (defaults to `$XDG_CONFIG_HOME/rex` or
+          `~/.config/rex`)
+
+      --no-reload
+          Write the Lua files without running `rex config check` / `rex config reload`
+
+      --url <URL>
+          Controller base URL: the API route. Defaults to a controller on this machine,
+          `http://127.0.0.1:8870`
+          
+          [env: CONTROLLER_URL=]
+
+      --api-token <API_TOKEN>
+          The bearer: a minted `crk_` key, which authenticates as the person who minted it, or the
+          controller's static token, which authenticates as nobody
+          
+          [env: CONTROLLER_API_TOKEN]
+
+  -h, --help
+          Print help
+==== crux rex-setup -h ====
+Install Crucible's Rex command-palette actions into `~/.config/rex` and reload Rex
+
+Usage: crux rex-setup [OPTIONS]
+
+Options:
+      --config <CONFIG>        Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux`
+                               (else `~/.config/crux`), which may be absent; a path given here must
+                               exist. A flag or env var wins over the file [env: CONTROLLER_CONFIG=]
+      --dir <DIR>              Override the Rex configuration directory (defaults to
+                               `$XDG_CONFIG_HOME/rex` or `~/.config/rex`)
+      --no-reload              Write the Lua files without running `rex config check` / `rex config
+                               reload`
+      --url <URL>              Controller base URL: the API route. Defaults to a controller on this
+                               machine, `http://127.0.0.1:8870` [env: CONTROLLER_URL=]
+      --api-token <API_TOKEN>  The bearer: a minted `crk_` key, which authenticates as the person
+                               who minted it, or the controller's static token, which authenticates
+                               as nobody [env: CONTROLLER_API_TOKEN]
+  -h, --help                   Print help
 ==== crux attach --help ====
 Attach the current terminal directly to a running runner pod's tmux session
 
@@ -4932,6 +4989,8 @@ Commands:
   draft-graduate        Graduate a draft: push its newest compiling version and open the export PR
   rex-attach            Tunnel a running runner pod's loopback Rex server to localhost through the
                         controller
+  rex-setup             Install Crucible's Rex command-palette actions into `~/.config/rex` and
+                        reload Rex
   attach                Attach the current terminal directly to a running runner pod's tmux session
   help                  Print this message or the help of the given subcommand(s)
 ==== crux help -h ====
@@ -5063,5 +5122,7 @@ Commands:
   draft-graduate        Graduate a draft: push its newest compiling version and open the export PR
   rex-attach            Tunnel a running runner pod's loopback Rex server to localhost through the
                         controller
+  rex-setup             Install Crucible's Rex command-palette actions into `~/.config/rex` and
+                        reload Rex
   attach                Attach the current terminal directly to a running runner pod's tmux session
   help                  Print this message or the help of the given subcommand(s)

@@ -275,6 +275,8 @@ enum Command {
     DraftGraduate(ops::drafts::DraftGraduate),
     /// Tunnel a running runner pod's loopback Rex server to localhost through the controller.
     RexAttach(crate::rex_attach::RexAttachArgs),
+    /// Install Crucible's Rex command-palette actions into `~/.config/rex` and reload Rex.
+    RexSetup(crate::rex_setup::RexSetupArgs),
     /// Attach the current terminal directly to a running runner pod's tmux session.
     Attach(crate::attach::AttachArgs),
 }
@@ -569,6 +571,10 @@ pub async fn run() -> Result<()> {
         Command::DraftGraduate(op) => op.run(&c).await?,
         Command::RexAttach(args) => {
             crate::rex_attach::run(&cfg, &args).await?;
+            return Ok(());
+        }
+        Command::RexSetup(args) => {
+            crate::rex_setup::run(&args)?;
             return Ok(());
         }
         Command::Attach(args) => {
