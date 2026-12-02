@@ -128,16 +128,16 @@ status on each call; it never answers it.
   Workloads are read in the backing namespace. A submit there creates no task, and `expose` is
   refused.
 
-Before any write into a guest the server applies two MutatingAdmissionPolicies there: one stamps
-the environment's queue label on every pod, so the host's Kueue manages it; one removes
-`runAsUser` and `fsGroup` so the host assigns them, and sets `HOME=/tmp` where a container has
-none. Objects named `crucible-kueue-*` are refused by `environment_apply`.
+The operator labels the backing namespace for the host's Kueue and gives it a LocalQueue `default`,
+which Kueue assigns to every synced pod without a queue label, so the guest's pods are admitted and
+counted like any other with nothing in the guest cooperating. Before any write into a guest the
+server applies one MutatingAdmissionPolicy there, which removes `runAsUser` and `fsGroup` so the
+host assigns them and sets `HOME=/tmp` where a container has none. Objects named `crucible-kueue-*`
+are refused by `environment_apply`.
 
 A call in an environment is checked on the `llmworkloadenvironments` object: `get` to read, `update`
 to act, `create` (and the queue) to create, `delete` to delete. The host needs the operator with its
-Kueue integration on; a guest administrator can remove the queue-stamping policy, so a host that
-must hold that line refuses unlabelled pods in the operator's namespaces with a
-ValidatingAdmissionPolicy.
+Kueue integration on.
 
 ## Tasks
 

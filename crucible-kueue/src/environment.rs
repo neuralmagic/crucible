@@ -3,7 +3,6 @@
 //! never leaves the server; the host's Kueue, not the guest, holds guest pods to quota.
 
 use crate::caller::{Namespace, QueueName};
-use crate::config::QUEUE_LABEL;
 use base64::Engine;
 use kube::api::{Api, ApiResource, DynamicObject, Patch, PatchParams};
 use kube::config::{KubeConfigOptions, Kubeconfig};
@@ -29,7 +28,6 @@ pub const POLICY_PREFIX: &str = "crucible-kueue-";
 pub const DEFAULT_SECONDS: u64 = 4 * 3600;
 
 pub const MAX_DURATION: Duration = Duration::from_secs(12 * 3600);
-const STAMP_QUEUE: &str = "crucible-kueue-stamp-queue";
 const HOST_IDS: &str = "crucible-kueue-host-ids";
 const GUEST_PORT: u16 = 443;
 
@@ -256,9 +254,10 @@ pub fn host_name(name: &str, namespace: &str, vcluster: &str) -> String {
     format!("{}-{}", &full[..52], &digest[..10])
 }
 
-/// The guest admission policies the server keeps in every environment: every pod names the
-/// environment's queue, and the host assigns pod UIDs, with a writable home for each container.
-pub fn policies(queue: &QueueName) -> Vec<Value> {
+/// The guest admission policy the server keeps in every environment: the host assigns pod UIDs,
+/// with a writable home for each container. The operator's LocalQueue `default` puts every pod in
+/// the backing namespace under Kueue.
+pub fn policies() -> Vec<Value> {
     let pods = json!({"resourceRules": [{
         "apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["pods"],
     }]});
@@ -283,15 +282,7 @@ pub fn policies(queue: &QueueName) -> Vec<Value> {
             "spec": {"policyName": name},
         })
     };
-    let stamp = format!(
-        "Object{{metadata: Object.metadata{{labels: {{\"{QUEUE_LABEL}\": \"{queue}\"}}}}}}"
-    );
     vec![
-        policy(
-            STAMP_QUEUE,
-            json!([{"patchType": "ApplyConfiguration", "applyConfiguration": {"expression": stamp}}]),
-        ),
-        binding(STAMP_QUEUE),
         policy(
             HOST_IDS,
             json!([
@@ -499,20 +490,8 @@ mod tests {
     }
 
     #[test]
-    fn every_guest_pod_names_the_environments_queue() {
-        let queue = QueueName::parse("default").unwrap();
-        let policies = policies(&queue);
-        let stamp = policies
-            .iter()
-            .find(|p| {
-                p["metadata"]["name"] == STAMP_QUEUE && p["kind"] == "MutatingAdmissionPolicy"
-            })
-            .unwrap();
-        let expression = stamp["spec"]["mutations"][0]["applyConfiguration"]["expression"]
-            .as_str()
-            .unwrap();
-        assert!(expression.contains(&format!("\"{QUEUE_LABEL}\": \"default\"")));
-        assert!(policies.iter().all(|p| {
+    fn every_guest_policy_is_named_in_the_servers_reserved_prefix() {
+        assert!(policies().iter().all(|p| {
             p["metadata"]["name"]
                 .as_str()
                 .unwrap()
@@ -522,7 +501,7 @@ mod tests {
 
     #[test]
     fn applying_the_servers_own_guest_policy_is_refused() {
-        let ours = policies(&QueueName::parse("default").unwrap());
+        let ours = policies();
         assert!(matches!(
             check_reserved(&ours[..1]),
             Err(EnvError::Reserved { .. })

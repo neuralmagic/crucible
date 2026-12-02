@@ -28,7 +28,7 @@ decision = """
 crucible-kueue serves environments next to workloads.
 
 - `environment_create` creates an `LLMWorkloadEnvironment` in mode `VCluster` in the call's namespace, as the server, once the caller may create those there and use the named LocalQueue. Its ClusterQueue is that LocalQueue's. It is labelled with the run like a workload and refused past the server's maximum duration.
-- `environment_status` answers the operator's conditions, and `ready` once the guest answers and the host's Kueue will admit its pods. Before any write into the guest the server applies its guest policies there: one stamps the environment's queue label on every pod, one removes `runAsUser` and `fsGroup` so the host assigns them and gives each container without `HOME` a writable one.
+- `environment_status` answers the operator's conditions, and `ready` once the guest answers and the host's Kueue will admit its pods. Before any write into the guest the server applies its guest policy there: it removes `runAsUser` and `fsGroup` so the host assigns them and gives each container without `HOME` a writable one.
 - `environment_apply` applies objects into the guest with server-side apply, any kind, so a run can install a platform there. Objects named like the server's guest policies are refused.
 - `environment_delete` deletes the `LLMWorkloadEnvironment`; the operator removes the backing namespace.
 - `workload_plan`, `workload_submit`, `workload_status`, `workload_logs`, `workload_scale`, `workload_stop`, `workload_resume` and `workload_delete` take `environment`. The object, its pods, events and logs are in the guest's `default` namespace; the queue is the environment's; its Kueue Workloads are read in the backing namespace.
@@ -38,7 +38,7 @@ The server reads the guest kubeconfig from the object's status on each call and 
 consequences = """
 A run validates against a platform version the host does not run, with no credential in the sandbox and no change to the host, and its GPU pods queue and count against quota like any other.
 
-The host's Kueue, not the guest, is what holds a pod to its quota. A guest administrator can delete the guest's queue-stamping policy, after which its pods carry no queue label and are not managed. A host that must hold that line adds a ValidatingAdmissionPolicy that refuses pods without a queue label in namespaces the operator labels; the server's policy makes ordinary installs comply.
+The host's Kueue, not the guest, is what holds a pod to its quota. The operator labels the backing namespace for Kueue and gives it a LocalQueue `default`, so Kueue gives every synced pod without a queue label that queue; nothing in the guest has to cooperate, and a guest administrator cannot take a pod out of Kueue.
 
 Removing a pinned UID breaks an image that needs one, as it would on the host. An image that writes to its home directory gets `/tmp`.
 
@@ -59,7 +59,6 @@ pros = [
 ]
 cons = [
     "Depends on the operator and its Kueue integration",
-    "A guest administrator can remove the guest-side queue stamp",
 ]
 
 [[content.alternatives]]

@@ -1057,7 +1057,7 @@ impl KueueMcp {
         environment::apply(
             &guest.client,
             self.config.labels.manager.as_str(),
-            &environment::policies(&guest.queue),
+            &environment::policies(),
         )
         .await?;
         Ok(())
