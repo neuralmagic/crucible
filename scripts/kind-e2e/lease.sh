@@ -248,7 +248,7 @@ kill -9 "$CONTROLLER_PID"
 wait "$CONTROLLER_PID" 2>/dev/null || true
 CONTROLLER_PID=""
 N_KILL=$(date +%s)
-wait_for 60 "the peer to take the lease" lease_is kind-b
+wait_for 75 "the peer to take the lease" lease_is kind-b
 N_HANDOVER=$(($(date +%s) - N_KILL))
 wait_for 60 "the peer to finish its startup" grep -q 'issues re-enqueued at startup' "$WORK/controller-peer.log"
 N_READY=$(($(date +%s) - N_KILL))

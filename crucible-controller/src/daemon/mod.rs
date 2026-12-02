@@ -443,9 +443,11 @@ impl ClusterWatchSource for KubeWatchSource {
     }
 }
 
+const POD_WATCH_TIMEOUT_SECS: u32 = 25;
+
 /// A namespaced pod watch over [`MANAGED_BY_SELECTOR`], mapped to completed pods' issue keys via
-/// [`pod_completion_key`]. Endless: `default_backoff` reconnects internally, so a watch error is
-/// logged with its cluster and the stream continues.
+/// [`pod_completion_key`]. Endless: `default_backoff` reconnects internally; routine 410-Expired
+/// relists log at debug and repeated identical errors warn only on transition.
 fn pod_completion_watch(
     client: kube::Client,
     namespace: &str,
@@ -456,23 +458,63 @@ fn pod_completion_watch(
     use kube::runtime::{WatchStreamExt, watcher};
 
     let api: Api<Pod> = Api::namespaced(client, namespace);
-    let cfg = watcher::Config::default().labels(MANAGED_BY_SELECTOR);
+    let cfg = watcher::Config::default()
+        .labels(MANAGED_BY_SELECTOR)
+        .timeout(POD_WATCH_TIMEOUT_SECS);
     let cluster = cluster.to_string();
+    let last_error: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
     Box::pin(
         watcher(api, cfg)
             .default_backoff()
             .applied_objects()
             .filter_map(move |res| {
                 let cluster = cluster.clone();
+                let last_error = last_error.clone();
                 async move {
                     match res {
-                        Ok(pod) => pod_completion_key(&pod),
-                        Err(e) => {
-                            tracing::warn!(
+                        Ok(pod) => {
+                            let recovered =
+                                last_error.lock().ok().and_then(|mut g| g.take()).is_some();
+                            if recovered {
+                                tracing::info!(%cluster, "daemon: pod watch recovered");
+                            }
+                            pod_completion_key(&pod)
+                        }
+                        Err(watcher::Error::WatchError(ref status)) if status.code == 410 => {
+                            tracing::debug!(
                                 %cluster,
-                                error = format!("{e:#}"),
-                                "daemon: pod watch error (reconnecting)"
+                                error = format!("{status}"),
+                                "daemon: pod watch resource version expired; relisting"
                             );
+                            None
+                        }
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            let changed = last_error
+                                .lock()
+                                .ok()
+                                .map(|mut g| {
+                                    if g.as_deref() == Some(msg.as_str()) {
+                                        false
+                                    } else {
+                                        *g = Some(msg.clone());
+                                        true
+                                    }
+                                })
+                                .unwrap_or(true);
+                            if changed {
+                                tracing::warn!(
+                                    %cluster,
+                                    error = msg,
+                                    "daemon: pod watch error (reconnecting)"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    %cluster,
+                                    error = msg,
+                                    "daemon: pod watch error unchanged (reconnecting)"
+                                );
+                            }
                             None
                         }
                     }

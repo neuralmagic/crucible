@@ -283,6 +283,10 @@ impl PodDispatcher for KubePodDispatcher {
     async fn pod_namespace(&self, cluster: &str, hub_namespace: &str) -> Result<String> {
         self.clusters.pod_namespace(cluster, hub_namespace).await
     }
+
+    fn reaches(&self, cluster: &str) -> bool {
+        self.clusters.reaches(cluster)
+    }
 }
 
 /// Delete every `K` in `namespace` matching `selector`, one by one: not every kind serves
