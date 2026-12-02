@@ -687,7 +687,7 @@ impl Scheduler {
             "queue": queue.name,
             "cluster_queue": queue.name,
             "cohort": "",
-            "queueing_strategy": "StrictFIFO",
+            "queueing_strategy": "BestEffortFIFO",
             "stop_policy": "None",
             "counts": {
                 "cluster_queue": {"pending": cq_pending, "reserving": 0, "admitted": cq_admitted},
