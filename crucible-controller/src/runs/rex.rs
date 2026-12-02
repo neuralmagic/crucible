@@ -450,7 +450,7 @@ async fn bridge_ws_to_attached_tty(ws: WebSocket, mut attached: kube::api::Attac
         while let Some(Ok(msg)) = ws_rx.next().await {
             match msg {
                 Message::Binary(data) => {
-                    if stdin.write_all(&data).await.is_err() {
+                    if stdin.write_all(&data).await.is_err() || stdin.flush().await.is_err() {
                         break;
                     }
                 }

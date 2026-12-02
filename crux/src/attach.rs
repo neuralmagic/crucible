@@ -5,7 +5,7 @@
 use crate::config::Config;
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
@@ -153,8 +153,23 @@ pub async fn run(cfg: &Config, args: &AttachArgs) -> Result<()> {
         }
     });
 
+    let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        while let Ok(n) = stdin.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if stdin_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
     let res = bridge_stdio_to_ws(
-        tokio::io::stdin(),
+        &mut stdin_rx,
         tokio::io::stdout(),
         ws,
         initial_size,
@@ -168,15 +183,14 @@ pub async fn run(cfg: &Config, args: &AttachArgs) -> Result<()> {
     res
 }
 
-async fn bridge_stdio_to_ws<R, W, S>(
-    mut input: R,
+async fn bridge_stdio_to_ws<W, S>(
+    input_rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
     mut output: W,
     ws: tokio_tungstenite::WebSocketStream<S>,
     initial_size: Option<(u16, u16)>,
     mut resize_rx: tokio::sync::mpsc::Receiver<(u16, u16)>,
 ) -> Result<()>
 where
-    R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -189,7 +203,6 @@ where
     }
 
     let to_ws = async {
-        let mut buf = vec![0u8; CHUNK_SIZE];
         let mut ping = tokio::time::interval(WS_PING_INTERVAL);
         ping.tick().await;
         loop {
@@ -208,21 +221,20 @@ where
                         break;
                     }
                 }
-                read = input.read(&mut buf) => match read {
-                    Ok(0) => {
+                chunk = input_rx.recv() => match chunk {
+                    None => {
                         let _ = ws_tx.send(Message::Close(None)).await;
                         break;
                     }
-                    Ok(n) => {
+                    Some(data) => {
                         if ws_tx
-                            .send(Message::Binary(buf[..n].to_vec().into()))
+                            .send(Message::Binary(data.into()))
                             .await
                             .is_err()
                         {
                             break;
                         }
                     }
-                    Err(_) => break,
                 }
             }
         }
@@ -252,6 +264,7 @@ where
 #[cfg(test)]
 mod tests {
     use crate::attach::*;
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
     #[test]
@@ -311,13 +324,13 @@ mod tests {
             .await
             .expect("connect");
 
-        let (mut in_writer, in_reader) = tokio::io::duplex(64);
+        let (in_tx, mut in_rx) = tokio::sync::mpsc::channel(4);
         let (out_writer, mut out_reader) = tokio::io::duplex(64);
         let (_resize_tx, resize_rx) = tokio::sync::mpsc::channel(4);
 
-        in_writer.write_all(b"hello tmux").await.expect("write");
+        in_tx.send(b"hello tmux".to_vec()).await.expect("send");
 
-        bridge_stdio_to_ws(in_reader, out_writer, ws, Some((100, 30)), resize_rx)
+        bridge_stdio_to_ws(&mut in_rx, out_writer, ws, Some((100, 30)), resize_rx)
             .await
             .expect("bridge");
 
