@@ -35,7 +35,7 @@ sha2 = "0.10"
 tar = "0.4"
 toml = "0.8"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["signal"] }
+tokio = { workspace = true, features = ["fs", "signal"] }
 moka = { workspace = true, features = ["future"] }
 url.workspace = true
 tracing = "0.1"
