@@ -1853,10 +1853,14 @@ impl Broker {
         let Some(pod) = self.pod_of(&name).await? else {
             return Ok(LogSource::Nothing);
         };
-        if job_ended(&job)
-            && let Err(e) = self.keep_log(&job).await
-        {
-            tracing::warn!("keeping {name}'s log: {e:#}");
+        if job_ended(&job) {
+            match self.keep_log(&job).await {
+                Ok(()) if tokio::fs::try_exists(&file).await.unwrap_or(false) => {
+                    return Ok(LogSource::Kept(file));
+                }
+                Ok(()) => {}
+                Err(e) => tracing::warn!("keeping {name}'s log: {e:#}"),
+            }
         }
         Ok(LogSource::Pod {
             pod: Box::new(pod),
@@ -1915,7 +1919,6 @@ impl Broker {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>> {
-        use futures_util::AsyncReadExt;
         let name = pod.metadata.name.as_deref().unwrap_or_default();
         let limit = i64::try_from(offset.saturating_add(len)).unwrap_or(i64::MAX);
         let params = LogParams {
@@ -1923,20 +1926,14 @@ impl Broker {
             limit_bytes: Some(limit),
             ..Default::default()
         };
-        let mut stream = self
+        let stream = self
             .pods_api()
             .log_stream(name, &params)
             .await
             .with_context(|| format!("reading pod {name}'s log"))?;
-        let mut read = Vec::new();
-        stream
-            .read_to_end(&mut read)
+        logs::read_from(stream, offset, len)
             .await
-            .with_context(|| format!("reading pod {name}'s log"))?;
-        let skip = usize::try_from(offset)
-            .unwrap_or(usize::MAX)
-            .min(read.len());
-        Ok(read.split_off(skip))
+            .with_context(|| format!("reading pod {name}'s log"))
     }
 
     /// Keeps the logs of Jobs as they end, so `logs` outlives the Jobs.

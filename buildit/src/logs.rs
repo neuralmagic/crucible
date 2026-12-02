@@ -87,10 +87,17 @@ pub struct Chunk {
 impl Chunk {
     /// `read` holds the log from `offset`; more than `max` bytes of it means the log goes on.
     pub fn new(offset: u64, read: &[u8], max: usize) -> Self {
-        let end = read.len().min(max);
-        let end = match utf8_end(&read[..end]) {
-            0 => end,
-            whole => whole,
+        let end = if read.len() <= max {
+            read.len()
+        } else {
+            (max.saturating_sub(3)..max)
+                .rev()
+                .find(|&i| read[i] & 0xC0 != 0x80)
+                .filter(|&i| {
+                    std::str::from_utf8(&read[i..max]).is_err_and(|e| e.error_len().is_none())
+                })
+                .filter(|&i| i > 0)
+                .unwrap_or(max)
         };
         Self {
             text: String::from_utf8_lossy(&read[..end]).into_owned(),
@@ -99,24 +106,6 @@ impl Chunk {
             eof: end == read.len(),
         }
     }
-}
-
-/// The length of `bytes` without a UTF-8 sequence cut short at its end.
-fn utf8_end(bytes: &[u8]) -> usize {
-    let n = bytes.len();
-    let Some(lead) = (1..=n.min(4))
-        .map(|back| n - back)
-        .find(|&i| bytes[i] & 0xC0 != 0x80)
-    else {
-        return n;
-    };
-    let width = match bytes[lead] {
-        0xC0..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        0xF0..=0xF7 => 4,
-        _ => 1,
-    };
-    if n - lead < width { lead } else { n }
 }
 
 /// Up to `len` bytes of `file` from `offset`.
@@ -134,6 +123,32 @@ pub async fn read_at(file: &Path, offset: u64, len: u64) -> Result<Vec<u8>> {
         .await
         .with_context(|| format!("reading {}", file.display()))?;
     Ok(read)
+}
+
+/// Up to `len` bytes of `log` after its first `offset`, which are read and dropped as they come.
+pub async fn read_from(
+    log: impl futures_util::AsyncRead,
+    offset: u64,
+    len: u64,
+) -> std::io::Result<Vec<u8>> {
+    use futures_util::AsyncReadExt;
+    let mut log = std::pin::pin!(log);
+    let len = usize::try_from(len).unwrap_or(usize::MAX);
+    let (mut skipped, mut kept) = (0u64, Vec::new());
+    let mut buf = vec![0u8; 16 * 1024];
+    while kept.len() < len {
+        let n = log.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let skip = usize::try_from(offset - skipped)
+            .unwrap_or(usize::MAX)
+            .min(n);
+        skipped += skip as u64;
+        let rest = &buf[skip..n];
+        kept.extend_from_slice(&rest[..(len - kept.len()).min(rest.len())]);
+    }
+    Ok(kept)
 }
 
 pub struct Log {
@@ -302,7 +317,7 @@ impl Budget {
 
 #[cfg(test)]
 mod tests {
-    use crate::logs::{Chunk, Log, LogName, MAX_READ, Query, read_at};
+    use crate::logs::{Chunk, Log, LogName, MAX_READ, Query, read_at, read_from};
 
     fn log(text: &str) -> Log {
         Log::from_bytes(text.as_bytes().to_vec(), MAX_READ)
@@ -524,6 +539,42 @@ mod tests {
             (cut.text.as_str(), cut.next_offset, cut.eof),
             ("\u{fffd}", 2, true)
         );
+        let ends_cut = Chunk::new(0, &"a€".as_bytes()[..3], 1024);
+        assert_eq!(
+            (ends_cut.text.as_str(), ends_cut.next_offset, ends_cut.eof),
+            ("a\u{fffd}", 3, true)
+        );
+        for bad in [0xC0, 0xF5, 0xF7] {
+            let c = Chunk::new(0, &[b'a', b'b', bad, b'c', b'd'], 3);
+            assert_eq!(
+                (c.text.as_str(), c.next_offset, c.eof),
+                ("ab\u{fffd}", 3, false),
+                "{bad:#x}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_log_drops_its_skipped_prefix_across_reads() {
+        let whole: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        for (offset, len) in [
+            (0, 10),
+            (16_383, 2),
+            (16_384, 40_000),
+            (99_990, 50),
+            (200_000, 5),
+        ] {
+            let got = read_from(futures_util::io::Cursor::new(&whole), offset, len)
+                .await
+                .unwrap();
+            let start = usize::try_from(offset).unwrap().min(whole.len());
+            let end = (start + usize::try_from(len).unwrap()).min(whole.len());
+            assert_eq!(got, whole[start..end], "{offset}+{len}");
+        }
+        let endless =
+            futures_util::io::AsyncReadExt::take(futures_util::io::repeat(b'x'), u64::MAX);
+        let far = read_from(endless, 1 << 30, 4).await.unwrap();
+        assert_eq!(far, b"xxxx");
     }
 
     #[tokio::test]
