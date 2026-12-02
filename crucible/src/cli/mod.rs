@@ -601,6 +601,12 @@ pub(crate) struct DeployArgs {
     /// namespace) from the profile's `[kueue]` table, no `--manifest` needed.
     #[arg(long, conflicts_with = "controller", group = "issuer_user")]
     pub kueue: bool,
+    #[arg(
+        long,
+        conflicts_with_all = ["controller", "kueue", "buildit_cache", "cluster_link"],
+        group = "issuer_user"
+    )]
+    pub podman_kueue: bool,
     /// Render the shared buildit cache (PersistentVolumeClaim, Deployment, Service, NetworkPolicy)
     /// from the profile's `[buildit.cache]` table, no `--manifest` needed.
     #[arg(long, conflicts_with_all = ["controller", "kueue", "cluster_link"])]

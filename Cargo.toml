@@ -12,6 +12,7 @@ members = [
     "crucible-lsp",
     "crucible-kueue",
     "crucible-kueue-client",
+    "crucible-podman-kueue",
     "crucible-mcp-auth",
     "buildit",
     "crucible-git",

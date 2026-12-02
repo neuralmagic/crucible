@@ -52,6 +52,8 @@ pub struct DeployProfile {
     /// The crucible-kueue MCP server: where it runs, and the scope each run's token gets.
     #[serde(default)]
     pub kueue: Option<KueueCfg>,
+    #[serde(default)]
+    pub podman_kueue: Option<PodmanKueueCfg>,
     /// buildit, started in each run's loop pod on the clusters it names.
     #[serde(default)]
     pub buildit: Option<BuilditCfg>,
@@ -261,6 +263,70 @@ pub struct KueueCfg {
     /// distinct one for each.
     #[serde(default)]
     pub people_urls: BTreeMap<String, url::Url>,
+}
+
+/// Optional `crucible-podman-kueue` MCP server add-on (`[podman_kueue]`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PodmanKueueCfg {
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default = "default_podman_kueue_namespace")]
+    pub namespace: KubeName,
+    #[serde(default = "default_podman_kueue_configmap")]
+    pub config_configmap: KubeName,
+    #[serde(default)]
+    pub ssh_secret: Option<KubeName>,
+    #[serde(default)]
+    pub state_pvc_size_gib: Option<u32>,
+    #[serde(default)]
+    pub storage_class: Option<String>,
+    #[serde(default)]
+    pub run_jwks_uri: Option<url::Url>,
+    #[serde(default = "default_cluster_domain")]
+    pub cluster_domain: String,
+    #[serde(default = "default_podman_kueue_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub people: bool,
+}
+
+impl PodmanKueueCfg {
+    pub const SERVICE_NAME: &'static str = "crucible-podman-kueue";
+    pub const DEFAULT_PORT: u16 = 8851;
+
+    pub fn service_host(&self) -> String {
+        format!(
+            "{}.{}.svc.{}",
+            Self::SERVICE_NAME,
+            self.namespace,
+            self.cluster_domain
+        )
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}:{}/mcp", self.service_host(), self.port)
+    }
+
+    pub fn run_jwks_uri(&self, issuer: &str) -> Result<url::Url, url::ParseError> {
+        if let Some(uri) = &self.run_jwks_uri {
+            return Ok(uri.clone());
+        }
+        let base = issuer.trim_end_matches('/');
+        url::Url::parse(&format!("{base}/.well-known/jwks.json"))
+    }
+}
+
+fn default_podman_kueue_namespace() -> KubeName {
+    KubeName("crucible-podman-kueue".to_string())
+}
+
+fn default_podman_kueue_configmap() -> KubeName {
+    KubeName("podman-kueue-config".to_string())
+}
+
+fn default_podman_kueue_port() -> u16 {
+    PodmanKueueCfg::DEFAULT_PORT
 }
 
 /// The dispatch name of the controller's own cluster.

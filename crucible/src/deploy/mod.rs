@@ -13,6 +13,7 @@ pub mod buildit_cache;
 pub mod cluster_link;
 mod controller;
 pub mod kueue;
+pub mod podman_kueue;
 pub mod profile;
 pub mod render;
 pub mod servers;
@@ -145,6 +146,18 @@ pub fn apply_kueue_cmd(
     let profile = DeployProfile::load(profile_path)?;
     let yaml = kueue::render(&profile, opts, target)?;
     forge::kube::apply_yaml(&yaml).context("applying the rendered crucible-kueue deployment")
+}
+
+pub fn render_podman_kueue_cmd(profile_path: &Path, opts: &RenderOpts, issuer: &str) -> Result<()> {
+    let profile = DeployProfile::load(profile_path)?;
+    print!("{}", podman_kueue::render(&profile, opts, issuer)?);
+    Ok(())
+}
+
+pub fn apply_podman_kueue_cmd(profile_path: &Path, opts: &RenderOpts, issuer: &str) -> Result<()> {
+    let profile = DeployProfile::load(profile_path)?;
+    let yaml = podman_kueue::render(&profile, opts, issuer)?;
+    forge::kube::apply_yaml(&yaml).context("applying the rendered crucible-podman-kueue deployment")
 }
 
 /// Emit the shared buildit cache's YAML, rendered from the profile's `[buildit.cache]` table.

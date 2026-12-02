@@ -402,6 +402,17 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
                 deploy::render_buildit_cache_cmd(&args.profile, &opts)
             };
         }
+        if args.podman_kueue {
+            let issuer = args
+                .issuer
+                .as_deref()
+                .context("--podman-kueue needs --issuer, the controller's agent issuer")?;
+            return if apply {
+                deploy::apply_podman_kueue_cmd(&args.profile, &opts, issuer)
+            } else {
+                deploy::render_podman_kueue_cmd(&args.profile, &opts, issuer)
+            };
+        }
         if args.kueue {
             let target = deploy::kueue::KueueTarget {
                 cluster: args.kueue_cluster.as_deref(),
