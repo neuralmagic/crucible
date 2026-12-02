@@ -18,11 +18,20 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, thiserror::Error)]
-#[error("provisioning broker (`{bin}`) did not start listening on {probe} within {seconds}s")]
-struct BrokerBootTimeout {
-    bin: String,
-    probe: String,
-    seconds: u64,
+enum BrokerError {
+    #[error("provisioning broker (`{bin}`) did not start listening on {probe} within {seconds}s")]
+    BootTimeout {
+        bin: String,
+        probe: String,
+        seconds: u64,
+    },
+    #[error(
+        "existing broker on {probe} rejected {credential} with 401; stop the stale broker or set matching BROKER_TOKEN"
+    )]
+    AuthMismatch {
+        probe: String,
+        credential: &'static str,
+    },
 }
 
 /// How long to wait for the broker to start listening before giving up.
@@ -54,6 +63,14 @@ pub fn ensure_running(
     let env_token = std::env::var("BROKER_TOKEN").ok().filter(|t| !t.is_empty());
     let probe = probe_addr(&cfg.bind);
     if port_open(&probe) {
+        if !probe_auth_matches(&probe, env_token.as_deref()) {
+            let credential = if env_token.is_some() {
+                "BROKER_TOKEN"
+            } else {
+                "unauthenticated request (BROKER_TOKEN unset)"
+            };
+            return Err(BrokerError::AuthMismatch { probe, credential }.into());
+        }
         // Already up (idempotent, a re-entry or an externally-started broker).
         return Ok(env_token);
     }
@@ -107,7 +124,7 @@ pub fn ensure_running(
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Err(BrokerBootTimeout {
+    Err(BrokerError::BootTimeout {
         bin: cfg.bin.clone(),
         probe: probe.to_string(),
         seconds: BOOT_TIMEOUT.as_secs(),
@@ -192,6 +209,40 @@ pub(crate) fn port_open(addr: &str) -> bool {
         .is_some()
 }
 
+/// Returns false if an existing HTTP server on `addr` answers 401 Unauthorized to our token.
+fn probe_auth_matches(addr: &str, token: Option<&str>) -> bool {
+    use std::io::{Read, Write};
+
+    let Ok(sa) = addr.parse::<SocketAddr>() else {
+        return true;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&sa, Duration::from_millis(500)) else {
+        return true;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+
+    let mut req = format!("GET /mcp HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    if let Some(tok) = token {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return true;
+    }
+
+    let mut buf = [0u8; 128];
+    let Ok(n) = stream.read(&mut buf) else {
+        return true;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1));
+    status != Some("401")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +292,34 @@ mod tests {
             Some("192.168.127.254")
         );
         assert_eq!(merged_allowed_hosts(None, None), None);
+    }
+
+    #[test]
+    fn probe_auth_matches_detects_401_and_accepts_matching_bearer_token() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 512];
+                let n = stream.read(&mut buf).expect("read");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.contains("Authorization: Bearer good-tok\r\n") {
+                    "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n"
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        assert!(!probe_auth_matches(&addr, None));
+        assert!(!probe_auth_matches(&addr, Some("wrong-tok")));
+        assert!(probe_auth_matches(&addr, Some("good-tok")));
+        server.join().expect("server");
     }
 }
