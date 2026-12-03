@@ -131,6 +131,29 @@ async fn current_run(db: &Db, launch_key: &str) -> Result<Option<StepRun>> {
         .transpose()
 }
 
+/// The reason a launch parked before dispatching a run, when it did. A parked launch is terminal;
+/// no repair turn can change what the controller refused before the engine started.
+async fn parked_reason(db: &Db, launch_key: &str) -> Result<Option<String>> {
+    let row = sqlx::query("SELECT status, parked_reason FROM issues WHERE key = $1")
+        .bind(launch_key)
+        .fetch_optional(db.pool())
+        .await
+        .context("reading a watchdog launch's status")?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let status: String = row.try_get("status")?;
+    if status != "parked" {
+        return Ok(None);
+    }
+    let reason: Option<String> = row.try_get("parked_reason")?;
+    Ok(Some(
+        reason
+            .filter(|reason| !reason.trim().is_empty())
+            .unwrap_or_else(|| "the launch parked without a recorded reason".to_string()),
+    ))
+}
+
 async fn step(
     db: &Db,
     cfg: &ControllerCfg,
@@ -167,6 +190,25 @@ async fn step(
         return Ok(());
     };
     let Some(run) = current_run(db, launch_key).await? else {
+        if let Some(reason) = parked_reason(db, launch_key).await? {
+            let failure = format!("the launch parked before dispatching a run: {reason}");
+            watchdog::event(
+                db.pool(),
+                &watchdog.id,
+                Some(watchdog.attempts + 1),
+                "error",
+                &one_line(&failure),
+            )
+            .await?;
+            watchdog::finish(
+                db.pool(),
+                &watchdog.id,
+                WatchdogState::Failed,
+                Some(failure.as_str()),
+            )
+            .await?;
+            return Ok(());
+        }
         let armed: Timestamp = watchdog.created_at.parse().map_err(|e| {
             anyhow::anyhow!(
                 "watchdog created_at {} is not an instant: {e}",

@@ -16586,6 +16586,85 @@ async fn an_infrastructure_failure_relaunches_the_same_version_without_a_repair(
     Ok(())
 }
 
+/// A launch the controller parked before dispatching a run is terminal: the watchdog fails at
+/// once with the park reason instead of waiting out the dispatch grace.
+#[cfg(feature = "autoresearch")]
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_launch_parked_before_a_run_fails_the_watchdog_with_its_reason(
+    pool: PgPool,
+) -> Result<()> {
+    let (db, dir) = db_with(pool.clone());
+    let app = app_with_playbook_caps(
+        db.clone(),
+        vec!["wren".to_string()],
+        crate::config::PlaybookCaps {
+            max_cost: 10.0,
+            max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: Default::default(),
+        },
+    );
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts",
+        serde_json::json!({"id": "studio", "description": "a drafted pack"}),
+    )
+    .await;
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/versions",
+        serde_json::json!({"files": draft_files()}),
+    )
+    .await;
+    let (status, ack) = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/launch",
+        serde_json::json!({
+            "params": {},
+            "max_cost": 2.0,
+            "max_time": "30m",
+            "watchdog": {"max_attempts": 2},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ack}");
+    let origin = ack["key"].as_str().expect("key");
+
+    const PARK: &str = "contract rejection: crucible carries engine contract 1.24.0, this \
+                        controller is built against 1.26.0";
+    let parked =
+        sqlx::query("UPDATE issues SET status = 'parked', parked_reason = $2 WHERE key = $1")
+            .bind(origin)
+            .bind(PARK)
+            .execute(&pool)
+            .await?;
+    assert_eq!(parked.rows_affected(), 1);
+
+    let cfg = crate::testing::cfg_with(dir.path());
+    let queue = WorkQueue::new();
+    crate::playbooks::watchdog::sweep::sweep_once(&db, &cfg, &queue).await?;
+
+    let watchdog = crate::playbooks::watchdog::latest_for_draft(db.pool(), "studio")
+        .await?
+        .expect("watchdog");
+    assert_eq!(
+        watchdog.state,
+        crate::playbooks::watchdog::WatchdogState::Failed,
+        "{watchdog:?}"
+    );
+    let reason = watchdog.stop_reason.expect("reason");
+    assert!(
+        reason.contains("parked before dispatching a run"),
+        "{reason}"
+    );
+    assert!(reason.contains(PARK), "{reason}");
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE issue = $1")
+        .bind(origin)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(runs, 0, "the parked launch never dispatched a run");
+    Ok(())
+}
+
 /// A repair turn really goes through the provider chain and the draft save: a canned model reply
 /// changes the pack, the save compiles it, and the loop would relaunch that version.
 #[cfg(feature = "autoresearch")]
