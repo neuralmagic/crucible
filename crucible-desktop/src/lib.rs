@@ -838,8 +838,9 @@ impl App {
                 return;
             }
         };
-        if let Err(e) = terminal::open_in_rex(cfg.url, run_id) {
-            self.terminal_error = Some(e);
+        match terminal::open_in_rex(cfg.url, run_id) {
+            Ok(()) => self.detach_terminal(),
+            Err(e) => self.terminal_error = Some(e),
         }
     }
 }
