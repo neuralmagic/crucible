@@ -132,10 +132,89 @@ async def main() -> None:
             ]
         }
 
+        import time
+        started_at = time.monotonic()
+
         async def handle_runs(request: web.Request) -> web.Response:
             if request.headers.get("Authorization") != f"Bearer {token}":
                 return web.json_response({"error": "unauthorized"}, status=401)
             return web.json_response(state["runs"])
+
+        async def handle_run_detail(request: web.Request) -> web.Response:
+            if request.headers.get("Authorization") != f"Bearer {token}":
+                return web.json_response({"error": "unauthorized"}, status=401)
+            run_id = request.match_info["run_id"]
+            for r in state["runs"]:
+                if r["run_id"] == run_id:
+                    return web.json_response(r)
+            return web.json_response({"run_id": run_id, "status": "completed"})
+
+        async def handle_run_graph(request: web.Request) -> web.Response:
+            if request.headers.get("Authorization") != f"Bearer {token}":
+                return web.json_response({"error": "unauthorized"}, status=401)
+            run_id = request.match_info["run_id"]
+            elapsed = int(time.monotonic() - started_at)
+            step = (elapsed // 4) % 4
+            results = [
+                {"iter": 1, "task": "checkout", "status": "passed", "secs": 1.2, "note": "repo synced"},
+                {
+                    "iter": 1,
+                    "task": "agent",
+                    "status": "running" if step < 2 else "passed",
+                    "secs": float(max(1, elapsed)),
+                    "cost_usd": 0.14,
+                    "note": f"editing workspace ({run_id})",
+                },
+            ]
+            if step >= 2:
+                results.append(
+                    {
+                        "iter": 1,
+                        "task": "verify",
+                        "status": "running" if step == 2 else "passed",
+                        "secs": 3.4,
+                        "note": "cargo test + clippy",
+                    }
+                )
+            return web.json_response(
+                {
+                    "plan_version": 1,
+                    "tasks": [
+                        {"name": "checkout", "kind": "command", "depends_on": [], "needs": "all", "required": True},
+                        {"name": "agent", "kind": "agent", "depends_on": ["checkout"], "needs": "all", "required": True},
+                        {"name": "verify", "kind": "gate", "depends_on": ["agent"], "needs": "all", "required": True},
+                        {"name": "publish", "kind": "command", "depends_on": ["verify"], "needs": "all", "required": True},
+                    ],
+                    "results": results,
+                }
+            )
+
+        async def handle_run_log(request: web.Request) -> web.Response:
+            if request.headers.get("Authorization") != f"Bearer {token}":
+                return web.json_response({"error": "unauthorized"}, status=401)
+            run_id = request.match_info["run_id"]
+            cursor = int(request.query.get("cursor", "0"))
+            elapsed = max(1, int(time.monotonic() - started_at))
+            lines = [
+                f"[crucible] run={run_id} dispatch=pod sandbox=openshell\n",
+                f"[crucible] task=checkout status=passed (1.2s)\n",
+                f"[crucible] task=agent status=running model=claude-sonnet\n",
+            ]
+            for tick in range(1, min(elapsed // 2 + 2, 40)):
+                lines.append(f"[crucible] {run_id} turn={tick} tool=edit_file ok\n")
+            full = "".join(lines).encode("utf-8")
+            chunk = full[cursor:]
+            return web.json_response(
+                {
+                    "dispatch": "pod",
+                    "text": chunk.decode("utf-8", errors="replace"),
+                    "truncated": False,
+                    "start": cursor,
+                    "next": len(full),
+                    "total_bytes": len(full),
+                    "source": "live",
+                }
+            )
 
         async def handle_rex_ws(request: web.Request) -> web.StreamResponse:
             if request.headers.get("Authorization") != f"Bearer {token}":
@@ -258,6 +337,9 @@ async def main() -> None:
         app = web.Application()
         app.on_shutdown.append(on_shutdown)
         app.router.add_get("/api/runs", handle_runs)
+        app.router.add_get("/api/runs/{run_id}", handle_run_detail)
+        app.router.add_get("/api/runs/{run_id}/graph", handle_run_graph)
+        app.router.add_get("/api/runs/{run_id}/log", handle_run_log)
         app.router.add_get("/api/runs/{run_id}/rex", handle_rex_ws)
         app.router.add_get("/api/runs/{run_id}/attach", handle_attach_ws)
         runner = web.AppRunner(app)

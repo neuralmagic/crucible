@@ -393,6 +393,41 @@ fn stop_hub_server(rex_bin: &str, unix_endpoint: &str) {
         .output();
 }
 
+fn parse_created_block_id(stdout: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(stdout).ok()?;
+    val.get("block_id")
+        .or_else(|| val.get("block").and_then(|b| b.get("block_id")))
+        .or_else(|| {
+            val.get("block_ids")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|a| a.first())
+        })
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn hub_rename_block(
+    rex_bin: &str,
+    unix_endpoint: &str,
+    session_id: &str,
+    block_id: &str,
+    label: &str,
+) {
+    let _ = std::process::Command::new(rex_bin)
+        .args([
+            "-S",
+            unix_endpoint,
+            "block",
+            "rename",
+            block_id,
+            label,
+            "-s",
+            session_id,
+        ])
+        .output();
+}
+
 fn hub_create_session(
     rex_bin: &str,
     unix_endpoint: &str,
@@ -401,6 +436,7 @@ fn hub_create_session(
     run_id: &str,
     label: &str,
 ) -> Result<String> {
+    let crux_str = crux_bin.to_string_lossy();
     let out = std::process::Command::new(rex_bin)
         .args([
             "-S",
@@ -411,7 +447,7 @@ fn hub_create_session(
             "--shell=none",
             "--json",
             "--",
-            &crux_bin.to_string_lossy(),
+            &crux_str,
             "--url",
             ctrl_url,
             "attach",
@@ -429,13 +465,83 @@ fn hub_create_session(
         .into());
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    parse_created_session_id(&stdout).ok_or_else(|| {
-        RexWatchError::HubCommandFailed {
+    let session_id =
+        parse_created_session_id(&stdout).ok_or_else(|| RexWatchError::HubCommandFailed {
             step: "session new",
             stderr: format!("missing session_id in output: {}", stdout.trim()),
+        })?;
+
+    if let Some(agent_block) = parse_created_block_id(&stdout) {
+        hub_rename_block(rex_bin, unix_endpoint, &session_id, &agent_block, "agent");
+    }
+
+    let graph_out = std::process::Command::new(rex_bin)
+        .args([
+            "-S",
+            unix_endpoint,
+            "split",
+            "-s",
+            &session_id,
+            "--split=right",
+            "--ratio=42",
+            "--focus=false",
+            "--shell=none",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "while true; do printf '\\033[H\\033[2J'; \"$1\" --url \"$2\" graph \"$3\" 2>&1 || true; sleep 2; done",
+            "_",
+            &crux_str,
+            ctrl_url,
+            run_id,
+        ])
+        .output();
+
+    let graph_block = graph_out
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_created_block_id(&String::from_utf8_lossy(&o.stdout)));
+
+    if let Some(ref gid) = graph_block {
+        hub_rename_block(rex_bin, unix_endpoint, &session_id, gid, "task-graph");
+
+        let log_out = std::process::Command::new(rex_bin)
+            .args([
+                "-S",
+                unix_endpoint,
+                "split",
+                "-s",
+                &session_id,
+                "-b",
+                gid,
+                "--split=below",
+                "--ratio=50",
+                "--focus=false",
+                "--shell=none",
+                "--json",
+                "--",
+                &crux_str,
+                "--url",
+                ctrl_url,
+                "run-log",
+                run_id,
+                "--follow",
+                "--interval",
+                "2",
+            ])
+            .output();
+
+        if let Some(log_block) = log_out
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_created_block_id(&String::from_utf8_lossy(&o.stdout)))
+        {
+            hub_rename_block(rex_bin, unix_endpoint, &session_id, &log_block, "run-logs");
         }
-        .into()
-    })
+    }
+
+    Ok(session_id)
 }
 
 fn hub_kill_session(rex_bin: &str, unix_endpoint: &str, session_id: &str) {
