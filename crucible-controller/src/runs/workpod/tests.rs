@@ -6349,6 +6349,7 @@ struct GatewayDispatcher {
     events: Arc<Mutex<Vec<GatewayEvent>>>,
     fail_network_policy: bool,
     gateways: std::collections::BTreeSet<String>,
+    created: std::collections::BTreeSet<String>,
     absent_secrets: std::collections::BTreeSet<String>,
 }
 
@@ -6464,13 +6465,19 @@ impl PodDispatcher for GatewayDispatcher {
         selector: &str,
         label: &str,
     ) -> Result<std::collections::BTreeSet<String>> {
+        use crucible::deploy::render::gateway as render;
         assert_eq!(ns, "sandboxes");
-        assert_eq!(
-            selector,
-            crucible::deploy::render::gateway::gateway_selector()
-        );
-        assert_eq!(label, crucible::deploy::render::gateway::GATEWAY_FOR_LABEL);
-        Ok(self.gateways.clone())
+        match label {
+            render::GATEWAY_FOR_LABEL => {
+                assert_eq!(selector, render::gateway_selector());
+                Ok(self.gateways.clone())
+            }
+            render::GATEWAY_ID_LABEL => {
+                assert_eq!(selector, render::GATEWAY_ID_LABEL);
+                Ok(self.created.clone())
+            }
+            other => panic!("unexpected label {other}"),
+        }
     }
     async fn await_terminal(
         &self,
@@ -7142,6 +7149,60 @@ async fn the_gateway_sweep_removes_gateways_whose_run_pod_is_not_running(
         untouched.events().is_empty(),
         "a profile without isolation sweeps nothing"
     );
+    Ok(())
+}
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn the_gateway_sweep_removes_sandboxes_whose_gateway_is_already_gone(
+    pool: sqlx::PgPool,
+) -> Result<()> {
+    use crucible::deploy::render::gateway::{GATEWAY_ID_LABEL, GatewayNames};
+    let tmp = tempfile::tempdir()?;
+    let db = Db::new(pool);
+    let long = format!("crucible-run-{}", "x".repeat(60));
+    insert_run_pod(&db, "crucible-run-live", WorkPodState::Running).await?;
+    insert_run_pod(&db, &long, WorkPodState::Running).await?;
+    insert_run_pod(&db, "crucible-run-cancelled", WorkPodState::Collected).await?;
+    let id = |pod: &str| GatewayNames::for_run_pod(pod).gateway_id;
+    let dispatcher = GatewayDispatcher {
+        created: [
+            id("crucible-run-live"),
+            id(&long),
+            id("crucible-run-cancelled"),
+            id("crucible-run-unknown"),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let mut cfg = crate::testing::cfg_from_args(["ctl", "--pod-namespace", "autoresearch"]);
+    cfg.deploy_profile = Some(isolated_profile(tmp.path()));
+    crate::runs::workpod::gateway::sweep_orphan_gateways(&db, &dispatcher, &cfg).await;
+    let stray = |pod: &str| format!("{GATEWAY_ID_LABEL}={}", id(pod));
+    let deleted: Vec<(&str, String)> = dispatcher
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            GatewayEvent::DeleteSandboxes {
+                namespace,
+                selector,
+            } if namespace == "sandboxes" => Some(("sandboxes", selector)),
+            GatewayEvent::DeleteSelected {
+                namespace,
+                selector,
+            } if namespace == "sandboxes" => Some(("selected", selector)),
+            _ => None,
+        })
+        .collect();
+    let mut expected = vec![
+        ("sandboxes", stray("crucible-run-cancelled")),
+        ("selected", stray("crucible-run-cancelled")),
+        ("sandboxes", stray("crucible-run-unknown")),
+        ("selected", stray("crucible-run-unknown")),
+    ];
+    expected.sort();
+    let mut deleted = deleted;
+    deleted.sort();
+    assert_eq!(deleted, expected);
     Ok(())
 }
 
