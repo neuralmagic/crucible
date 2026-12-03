@@ -552,7 +552,7 @@ impl OidcProvider {
             .map_err(|e| OidcError::rejected(format!("the ID token did not validate: {e}")))?;
         if !ACCEPTED_ALGORITHMS.contains(&header.alg) {
             return Err(OidcError::rejected(format!(
-                "the ID token uses an unsupported signing algorithm {:?}",
+                "the ID token did not validate: unsupported signing algorithm {:?}",
                 header.alg
             )));
         }
@@ -568,19 +568,23 @@ impl OidcProvider {
 
         if !claims.aud.contains(&self.cfg.client_id) {
             return Err(OidcError::rejected(
-                "the ID token audience does not include this client",
+                "the ID token did not validate: audience does not include this client",
             ));
         }
         if claims.aud.is_multiple() && claims.azp.as_deref() != Some(self.cfg.client_id.as_str()) {
             return Err(OidcError::rejected(
-                "the ID token has multiple audiences and does not name this client as azp",
+                "the ID token did not validate: multiple audiences without matching azp",
             ));
         }
         let Some(nonce) = claims.nonce.as_deref() else {
-            return Err(OidcError::rejected("the ID token carries no nonce"));
+            return Err(OidcError::rejected(
+                "the ID token did not validate: missing nonce",
+            ));
         };
         if !crucible_crypto::constant_time_eq(nonce.as_bytes(), expected_nonce.as_bytes()) {
-            return Err(OidcError::rejected("the ID token nonce does not match"));
+            return Err(OidcError::rejected(
+                "the ID token did not validate: nonce does not match",
+            ));
         }
 
         let email = verified_email(claims.email, claims.email_verified);
