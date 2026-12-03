@@ -37,7 +37,7 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer};
 use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -529,7 +529,7 @@ pub struct PlanArgs {
     /// the namespace and queue label are filled in. Pod templates may not use host access,
     /// privilege, another service account, or scheduling fields that bypass Kueue; the server's
     /// allowlist profile (whoami) decides Secrets, volume claims and tolerations.
-    pub manifest: Value,
+    pub manifest: Map<String, Value>,
     /// Ports of a Job, Deployment, StatefulSet or LeaderWorkerSet to expose in the namespace: the
     /// server creates a Service of the workload's name for them (a LeaderWorkerSet's leaders),
     /// deleted with the workload, and plan, submit and status report where to reach it. A Job
@@ -554,7 +554,7 @@ pub struct SubmitArgs {
     /// LocalQueue name, the same one passed to workload_plan.
     pub queue: String,
     /// The manifest exactly as passed to workload_plan.
-    pub manifest: Value,
+    pub manifest: Map<String, Value>,
     /// plan_hash returned by workload_plan for this queue, manifest, expose and results.
     pub plan_hash: String,
     /// The ports exactly as passed to workload_plan.
@@ -2141,7 +2141,13 @@ impl KueueMcp {
                 let c = self.served_caller(&parts, args.namespace.as_deref()).await?;
                 let actor = identity(&parts)?.actor.as_deref();
                 let (n, cq) = self
-                    .plan(&c, &args.queue, args.manifest, &args.expose, args.results.as_deref())
+                    .plan(
+                        &c,
+                        &args.queue,
+                        Value::Object(args.manifest),
+                        &args.expose,
+                        args.results.as_deref(),
+                    )
                     .await?;
                 let pull_sources = self.pull_sources(&n).await?;
                 let (dry_run, service) = match self.create(&c, &n, actor, true).await {
@@ -2231,7 +2237,13 @@ impl KueueMcp {
                 let c = self.served_caller(parts, args.namespace.as_deref()).await?;
                 let actor = identity(parts)?.actor.as_deref();
                 let (n, _) = self
-                    .plan(&c, &args.queue, args.manifest, &args.expose, args.results.as_deref())
+                    .plan(
+                        &c,
+                        &args.queue,
+                        Value::Object(args.manifest),
+                        &args.expose,
+                        args.results.as_deref(),
+                    )
                     .await?;
                 let pull_sources = self.pull_sources(&n).await?;
                 if n.plan_hash != args.plan_hash {
@@ -3814,6 +3826,13 @@ mod tests {
                     || p["anyOf"].is_array();
                 assert!(described, "{}.{field} has no description: {p}", tool.name);
             }
+        }
+    }
+
+    #[test]
+    fn the_manifest_is_advertised_as_an_object() {
+        for tool in ["workload_plan", "workload_submit"] {
+            assert_eq!(property(tool, "manifest")["type"], "object", "{tool}");
         }
     }
 
