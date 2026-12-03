@@ -298,11 +298,12 @@ fn render_prompt(
          reason, output, transcript tail, and command output lines). A `not_taken` node is \
          downstream of a failure, not a separate root cause.\n\n\
          You cannot run commands in this turn; the controller has already collected the evidence \
-         below. If a tool-enabled repair turn is used, the controller exposes the nodes and logs \
-         at these endpoints:\n",
+         below. If a tool-enabled repair turn is used, query the controller API rather than a \
+         container runtime — the run may be local and have no pod — at these endpoints:\n",
     );
     let run = &brief.run_id;
     for path in [
+        format!("{base}/api/runs/{run}"),
         format!("{base}/api/runs/{run}/graph"),
         format!("{base}/api/runs/{run}/tasks/<task>/evidence"),
         format!("{base}/api/runs/{run}/log"),
@@ -313,9 +314,16 @@ fn render_prompt(
         out.push_str(&format!("- GET {path}\n"));
     }
     if let Some(key) = brief.launch_key.as_deref() {
-        out.push_str(&format!("- GET {base}/api/playbook-runs/{key}\n"));
+        out.push_str(&format!(
+            "- GET {base}/api/playbook-runs/{key} (the launch's status, park reason, params, \
+             draft version, and runs)\n"
+        ));
         out.push_str(&format!("- GET {base}/api/playbook-runs/{key}/watchdog\n"));
     }
+    out.push_str(&format!(
+        "- GET {base}/api/playbook-runs?playbook={} (every launch of this draft, newest first)\n",
+        watchdog.draft_id
+    ));
     out.push_str(
         "\nThe stored evidence is the run-session NDJSON (`task_agent`, `task_output`, \
          `task_result` events), the captured-files tar, the git-memory tar, and the engine log \
@@ -963,9 +971,42 @@ fn render_local_prompt(
         watchdog.max_time
     ));
     if let Some(url) = controller_url {
+        let base = url.trim_end_matches('/');
+        out.push_str("## Querying this run\n\n");
+        out.push_str(
+            "The controller API has this run's facts whatever executor ran it; the run may be \
+             local, with no pod to inspect. Do not use podman, docker, or kubectl. The evidence \
+             under ./evidence is the same failure data; use it first, and the API when you need \
+             something fresher or not copied here.\n\n",
+        );
+        if let Some(key) = brief.launch_key.as_deref() {
+            out.push_str(&format!(
+                "- current failure reason, launch params, ceilings, draft version, and the \
+                 launch's runs:\n  curl -s '{base}/api/playbook-runs/{key}' | jq \
+                 '{{status: .launch.status, parked_reason: .launch.parked_reason, params: \
+                 .launch.params, draft_version: .launch.draft_version, runs: .runs}}'\n"
+            ));
+        }
         out.push_str(&format!(
-            "Controller: {url}; the run is at {url}/api/runs/{}/graph and {url}/api/runs/{}/tasks/<task>/evidence.\n",
-            brief.run_id, brief.run_id
+            "- what was run: the admitted graph and the run row (status, dispatch, pod, cost):\n  \
+             curl -s '{base}/api/runs/{run}/graph' | jq\n  \
+             curl -s '{base}/api/runs/{run}' | jq '.run | {{status, dispatch, pod, cost_usd}}'\n",
+            run = brief.run_id
+        ));
+        out.push_str(&format!(
+            "- one failed node's output and transcript tail:\n  \
+             curl -s '{base}/api/runs/{run}/tasks/<task>/evidence'\n",
+            run = brief.run_id
+        ));
+        out.push_str(&format!(
+            "- the engine log tail:\n  curl -s '{base}/api/runs/{run}/log'\n",
+            run = brief.run_id
+        ));
+        out.push_str(&format!(
+            "- earlier launches of this draft, newest first (run history):\n  \
+             curl -s '{base}/api/playbook-runs?playbook={draft}' | jq '.[] | \
+             {{key, draft_version, status, parked_reason, cost_usd, created_at}}'\n",
+            draft = watchdog.draft_id
         ));
     }
     out.push('\n');
@@ -1350,12 +1391,53 @@ mod tests {
             prompt.contains("http://127.0.0.1:18870/api/runs/run-1/graph"),
             "{prompt}"
         );
+        assert!(
+            prompt.contains("- GET http://127.0.0.1:18870/api/runs/run-1\n"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains(
+                "- GET http://127.0.0.1:18870/api/playbook-runs?playbook=studio \
+                 (every launch of this draft, newest first)\n"
+            ),
+            "{prompt}"
+        );
         assert!(prompt.contains("## Engine log tail"), "{prompt}");
         assert!(prompt.contains("engine stack trace"), "{prompt}");
         assert!(
             prompt.contains("pod on hub/runs (pod crucible-run-x)"),
             "{prompt}"
         );
+    }
+
+    #[test]
+    fn the_local_prompt_shows_how_to_query_the_run_over_the_api() {
+        let brief = FailureBrief {
+            run_id: "run-1".to_string(),
+            launch_key: Some("playbook:studio:1".to_string()),
+            ..Default::default()
+        };
+        let prompt = render_local_prompt(
+            &watchdog(None),
+            2,
+            &brief,
+            &[],
+            &[],
+            "crucible plan run --pack pack",
+            Some("http://127.0.0.1:18872/"),
+            0,
+        );
+        for needle in [
+            "## Querying this run",
+            "curl -s 'http://127.0.0.1:18872/api/playbook-runs/playbook:studio:1'",
+            "parked_reason",
+            "curl -s 'http://127.0.0.1:18872/api/runs/run-1/graph'",
+            "curl -s 'http://127.0.0.1:18872/api/playbook-runs?playbook=studio'",
+            "run history",
+        ] {
+            assert!(prompt.contains(needle), "{needle} missing from {prompt}");
+        }
+        assert!(!prompt.contains("18872//api"), "{prompt}");
     }
 
     #[test]
