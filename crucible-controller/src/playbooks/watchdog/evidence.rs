@@ -62,9 +62,40 @@ pub(crate) struct FailureBrief {
     pub run_status: String,
     pub shutdown_reason: String,
     pub run_cost_usd: f64,
+    /// The launch key the run belongs to, when it came from a playbook launch.
+    #[serde(default)]
+    pub launch_key: Option<String>,
+    /// The values the launch froze, so a repair knows what it must not change.
+    #[serde(default)]
+    pub launch_params: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub launch_max_cost: Option<f64>,
+    #[serde(default)]
+    pub launch_max_time: Option<String>,
+    #[serde(default)]
+    pub launch_draft_version: Option<i64>,
+    #[serde(default)]
+    pub launch_provider: Option<String>,
+    #[serde(default)]
+    pub launch_model: Option<String>,
+    #[serde(default)]
+    pub launch_dispatch_target: Option<String>,
+    /// Where the run itself executed, so a reader can find its pod logs.
+    #[serde(default)]
+    pub run_dispatch: String,
+    #[serde(default)]
+    pub run_cluster: Option<String>,
+    #[serde(default)]
+    pub run_namespace: Option<String>,
+    #[serde(default)]
+    pub run_pod: Option<String>,
     pub tasks: Vec<TaskNode>,
     pub failed: Vec<FailedTask>,
     pub graph: Vec<GraphNode>,
+    /// The last part of the run's engine log. Not serialized: it is prompt context, not a record
+    /// worth carrying on the attempt row.
+    #[serde(skip_serializing, default)]
+    pub engine_log: String,
 }
 
 fn cap(text: &str, bytes: usize) -> String {
@@ -229,6 +260,18 @@ fn parse_shutdown(session: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The last `bytes` of `text`, cut at a character boundary and marked.
+fn tail(text: &str, bytes: usize) -> String {
+    if text.len() <= bytes {
+        return text.to_string();
+    }
+    let mut start = text.len() - bytes;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", &text[start..])
+}
+
 /// Collect the brief for one terminal run. The run row supplies the status and cost; the stored
 /// plan supplies the graph; the task rows and session supply the failures and their context.
 pub(crate) async fn collect(db: &crate::client::Db, run_id: &str) -> Result<FailureBrief> {
@@ -303,14 +346,55 @@ pub(crate) async fn collect(db: &crate::client::Db, run_id: &str) -> Result<Fail
         }
         total += longest.transcript.len() + longest.output_lines.len();
     }
+    let launch_key = run.issue.clone();
+    let mut launch_params = std::collections::BTreeMap::new();
+    let mut launch_max_cost = None;
+    let mut launch_max_time = None;
+    let mut launch_draft_version = None;
+    let mut launch_provider = None;
+    let mut launch_model = None;
+    let mut launch_dispatch_target = None;
+    if let Some(key) = launch_key.as_deref() {
+        if let Ok(Some(launch)) = crate::launches::store::get_playbook_launch(db.pool(), key).await
+        {
+            launch_params = launch.params.iter().cloned().collect();
+            launch_max_cost = Some(launch.max_cost);
+            launch_max_time = Some(launch.max_time.as_str().to_string());
+            launch_draft_version = launch.draft_version;
+        }
+        if let Ok(Some(issue)) = crate::issues::store::get_issue(db.pool(), key).await {
+            launch_provider = issue.agent_provider.clone();
+            launch_model = issue.agent_model.clone();
+            launch_dispatch_target = issue.dispatch_target.clone();
+        }
+    }
+    let engine_log = crate::runs::blob_store::get_run_engine_log(db.pool(), run_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|log| tail(&log, 4 * 1024))
+        .unwrap_or_default();
     Ok(FailureBrief {
         run_id: run_id.to_string(),
         run_status: run.status.clone(),
         shutdown_reason: parse_shutdown(&session),
         run_cost_usd: run.cost_usd.unwrap_or(0.0),
+        launch_key,
+        launch_params,
+        launch_max_cost,
+        launch_max_time,
+        launch_draft_version,
+        launch_provider,
+        launch_model,
+        launch_dispatch_target,
+        run_dispatch: run.dispatch.as_str().to_string(),
+        run_cluster: Some(run.location.cluster.clone()),
+        run_namespace: run.location.namespace.clone(),
+        run_pod: run.pod.clone(),
         tasks,
         failed,
         graph,
+        engine_log,
     })
 }
 
