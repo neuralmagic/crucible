@@ -166,6 +166,7 @@ impl LogFont {
 #[derive(Clone)]
 pub struct Settings {
     pub log_font: LogFont,
+    pub log_pager: bool,
     /// The TX-02 face found on this machine, when there is one.
     pub tx02: Option<PathBuf>,
     /// The run workspace as the user last arranged it; `None` lays each run out by its graph.
@@ -228,6 +229,7 @@ pub struct Settings {
 struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     log_font: Option<LogFont>,
+    log_pager: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tx02_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -313,6 +315,7 @@ impl Settings {
         };
         Settings {
             log_font,
+            log_pager: config.log_pager.unwrap_or(false),
             tx02,
             layout: config.layout.and_then(Workspace::repaired),
             rails: config.rails,
@@ -666,12 +669,18 @@ impl Settings {
         self.save();
     }
 
+    pub fn set_log_pager(&mut self, on: bool) {
+        self.log_pager = on;
+        self.save();
+    }
+
     fn save(&self) {
         if self.unreadable.is_some() {
             return;
         }
         let config = Config {
             log_font: Some(self.log_font),
+            log_pager: Some(self.log_pager),
             tx02_path: None,
             layout: self.layout.clone(),
             rails: self.rails,

@@ -45,7 +45,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 54] = [
+    pub const ALL: [Command; 55] = [
         Command::Palette,
         Command::Search,
         Command::Focus(Edge::Left),
@@ -64,6 +64,7 @@ impl Command {
         Command::Show(PaneKind::Pack),
         Command::Show(PaneKind::Agent),
         Command::Show(PaneKind::History),
+        Command::Show(PaneKind::Terminal),
         Command::LogStream,
         Command::LogByTask,
         Command::CopyLink,
