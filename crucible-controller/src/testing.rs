@@ -107,6 +107,7 @@ pub(crate) fn cfg_with(state_dir: &std::path::Path) -> crate::config::Controller
         playbook_watchdog_max_cost: 25.0,
         playbook_watchdog_max_time: crate::model::MaxTime::hours(12),
         watchdog_model: None,
+        watchdog_local_claude: None,
         watchdog_max_tokens: 16_384,
         loop_run_max_age: crate::model::MaxTime::hours(24),
         schedule_auto_disable_failures: 5,

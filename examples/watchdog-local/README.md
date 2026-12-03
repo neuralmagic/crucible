@@ -43,6 +43,23 @@ The endpoint must speak OpenAI Chat Completions and accept an unauthenticated re
 local provider is registered without a secret). The pack is command-only, so no agent CLI is
 involved; only the repair turn calls the model.
 
+## The local workspace agent
+
+`WATCHDOG_LOCAL_CLAUDE` makes the repair a real workspace agent turn through the `claude` CLI
+already installed and authenticated on this machine:
+
+```sh
+WATCHDOG_LOCAL_CLAUDE=rits/deepseek-ai/DeepSeek-V4.1-Flash-1017 just watchdog-local
+```
+
+The controller copies the draft's pack and the failed run's evidence into a scratch
+workspace and runs `claude` there with editing and command tools. The agent can edit `pack/`
+and run the exact `crucible plan run` command in `RUN.md` to test the redraft; the controller
+then saves the changed pack, compiles it, and relaunches it. No provider registration or
+credential is needed, and the panel streams the agent's tool calls as it works. This is a
+trusted-laptop path: the agent runs on the host with tools, so it is opt-in and local only. A
+cluster deployment uses the provider chain.
+
 ## What the loop is doing
 
 The controller runs with the `autoresearch` build feature so the watchdog's model-call path is

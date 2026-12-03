@@ -595,6 +595,7 @@ fn test_cfg(state_dir: &Path, repos: Vec<String>) -> ControllerCfg {
         playbook_watchdog_max_cost: 25.0,
         playbook_watchdog_max_time: crucible_controller::model::MaxTime::hours(12),
         watchdog_model: None,
+        watchdog_local_claude: None,
         watchdog_max_tokens: 16_384,
         loop_run_max_age: crucible_controller::model::MaxTime::hours(24),
         schedule_auto_disable_failures: 5,

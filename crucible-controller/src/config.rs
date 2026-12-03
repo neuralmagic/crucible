@@ -750,6 +750,15 @@ pub struct ControllerCfg {
     /// default (`vertex::claude-sonnet-5`), the same fallback the tier ranker has.
     #[arg(long = "watchdog-model", env = "CONTROLLER_WATCHDOG_MODEL")]
     pub watchdog_model: Option<String>,
+    /// Run repair turns as a workspace agent turn through this model in the operator's local
+    /// `claude` CLI. The agent edits a scratch copy of the pack and may run its commands; the
+    /// controller saves the changed pack. Local-executor deployments only, and a trusted-laptop
+    /// path: the agent runs on the host with tools. Unset uses the controller's provider chain.
+    #[arg(
+        long = "watchdog-local-claude",
+        env = "CONTROLLER_WATCHDOG_LOCAL_CLAUDE"
+    )]
+    pub watchdog_local_claude: Option<String>,
     /// The repair turn's response cap, in tokens.
     #[arg(
         long = "watchdog-max-tokens",

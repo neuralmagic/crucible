@@ -16707,6 +16707,121 @@ async fn a_repair_turn_saves_a_compiling_version_from_the_model_reply(pool: PgPo
     Ok(())
 }
 
+/// A local workspace agent repairs the pack with its own tools: the fake `claude` edits
+/// `pack/workflow.star`, emits a tool event and a result, and the controller saves the change.
+#[cfg(feature = "autoresearch")]
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_local_claude_repair_edits_the_pack_in_a_workspace(pool: PgPool) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use crate::playbooks::watchdog::evidence::{FailedTask, FailureBrief};
+
+    let _env = crate::ENV_LOCK.lock().await;
+    let (db, dir) = db_with(pool.clone());
+    let app = app_with_playbook_caps(
+        db.clone(),
+        vec!["wren".to_string()],
+        crate::config::PlaybookCaps {
+            max_cost: 10.0,
+            max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: Default::default(),
+        },
+    );
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts",
+        serde_json::json!({"id": "studio", "description": "a drafted pack"}),
+    )
+    .await;
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/versions",
+        serde_json::json!({"files": draft_files()}),
+    )
+    .await;
+    let (status, ack) = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/launch",
+        serde_json::json!({
+            "params": {},
+            "max_cost": 1.0,
+            "max_time": "30m",
+            "watchdog": {"max_attempts": 2},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ack}");
+    let watchdog = crate::playbooks::watchdog::latest_for_draft(db.pool(), "studio")
+        .await?
+        .expect("watchdog");
+
+    let scripts = tempfile::tempdir()?;
+    let script = scripts.path().join("claude");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+cat > pack/workflow.star <<'EOF'
+params = {}
+hello = command(name = "hello", run = "echo fixed")
+workflow(type = "playbook", tasks = [hello], result = hello)
+EOF
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"pack/workflow.star"}}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"the hello command was wrong","total_cost_usd":0.02}'
+"#,
+    )?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    unsafe { std::env::set_var("CLAUDE_BIN", &script) };
+
+    let brief = FailureBrief {
+        run_id: "run-1".to_string(),
+        run_status: "error".to_string(),
+        shutdown_reason: "task hello failed".to_string(),
+        run_cost_usd: 0.1,
+        tasks: Vec::new(),
+        failed: vec![FailedTask {
+            task: "hello".to_string(),
+            status: "fail".to_string(),
+            note: "exit 1".to_string(),
+            blocked: None,
+            output: None,
+            transcript: "the agent saw the failure".to_string(),
+            output_lines: "boom".to_string(),
+        }],
+        graph: Vec::new(),
+        ..Default::default()
+    };
+    let mut cfg = crate::testing::cfg_with(dir.path());
+    cfg.watchdog_local_claude = Some("local-test".to_string());
+    let repair = crate::playbooks::watchdog::author::repair(&db, &cfg, &watchdog, &brief)
+        .await
+        .expect("local repair");
+    unsafe { std::env::remove_var("CLAUDE_BIN") };
+
+    assert_eq!(repair.saved_version, 3);
+    assert_eq!(repair.changed_files, vec!["workflow.star".to_string()]);
+    assert_eq!(repair.diagnosis, "the hello command was wrong");
+    assert!(
+        repair.model.contains("local claude local-test"),
+        "{}",
+        repair.model
+    );
+    assert_eq!(repair.cost_usd, 0.02);
+    let saved = crate::playbooks::drafts::files(db.pool(), "studio", Some(repair.saved_version))
+        .await
+        .map_err(anyhow::Error::new)?
+        .expect("saved version");
+    assert!(
+        saved.files["workflow.star"].contains("echo fixed"),
+        "{saved:?}"
+    );
+    let events = crate::playbooks::watchdog::events(db.pool(), &watchdog.id, 50).await?;
+    assert!(
+        events.iter().any(|event| event.line.contains("tool Edit")),
+        "{events:?}"
+    );
+    Ok(())
+}
+
 /// A failed draft run calls the watchdog's repair turn with that run's evidence: the model sees
 /// the failed task, its output and the shutdown reason, its fix compiles, and the loop relaunches.
 #[cfg(feature = "autoresearch")]

@@ -95,6 +95,10 @@ if [ -z "${WATCHDOG_PROVIDER_URL:-}" ]; then
 fi
 
 echo "starting the controller on $BASE (embedded Postgres; first start downloads it once)"
+local_claude=()
+if [ -n "${WATCHDOG_LOCAL_CLAUDE:-}" ]; then
+    local_claude=(CONTROLLER_WATCHDOG_LOCAL_CLAUDE="$WATCHDOG_LOCAL_CLAUDE")
+fi
 env -u CONTROLLER_API_TOKEN -u CONTROLLER_OIDC_ISSUER -u VAULT_ADDR -u CONTROLLER_AUTORESEARCH \
     KUBECONFIG=/dev/null \
     DATABASE_URL=embedded \
@@ -111,6 +115,7 @@ env -u CONTROLLER_API_TOKEN -u CONTROLLER_OIDC_ISSUER -u VAULT_ADDR -u CONTROLLE
     CONTROLLER_STATE_DIR="$STATE" \
     CONTROLLER_UI_DIR="$UI" \
     CRUCIBLE_BIN="$BIN/crucible" \
+    "${local_claude[@]}" \
     RUST_LOG="${RUST_LOG:-info,crucible_controller::playbooks::watchdog=debug}" \
     "$BIN/crucible-controller" autopilot >"$STATE/controller.log" 2>&1 &
 CONTROLLER_PID=$!
