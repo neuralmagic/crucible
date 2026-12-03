@@ -80,6 +80,7 @@ pub(crate) fn init() -> App {
         log_source: LogSource::Console,
         terminal: None,
         terminal_error: None,
+        terminal_expanded: false,
         log_chatter: false,
         log_mode: LogMode::Stream,
         keymap,

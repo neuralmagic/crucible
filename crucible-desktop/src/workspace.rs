@@ -270,6 +270,9 @@ impl Workspace {
             None if kind == PaneKind::Report && self.locate(PaneKind::Files).is_some() => {
                 return self.place(kind, PaneKind::Files, None);
             }
+            None if kind == PaneKind::Terminal && self.locate(PaneKind::Log).is_some() => {
+                return self.place(kind, PaneKind::Log, None);
+            }
             None => {
                 let default = Workspace::for_depth(0);
                 let home = default

@@ -305,6 +305,10 @@ pub(crate) fn detail(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
             );
     };
 
+    if app.terminal_expanded && app.terminal.is_some() {
+        return crate::ui::terminal::terminal_fullscreen(&pane, app, p);
+    }
+
     let mut body = col()
         .key("detail")
         .grow(1.0)
@@ -472,6 +476,19 @@ fn link_button(app: &App, p: &Paint) -> Option<El> {
     )
 }
 
+fn follow_button(app: &App, p: &Paint) -> Option<El> {
+    app.active_run_id()?;
+    Some(
+        Button::new("Follow")
+            .icon(&oc::CONSOLE)
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .on_press(|app: &mut App| app.follow_active_run())
+            .build(p.k)
+            .key("follow-terminal"),
+    )
+}
+
 fn header(pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
     let about = match &pane.meta {
         Some(meta) => format!("{}\n{meta}", pane.path),
@@ -510,6 +527,7 @@ fn header(pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                     .help("Streaming")
                 }))
                 .child(el().grow(1.0))
+                .children(follow_button(app, p))
                 .child(dock::tools(app, p, layer))
                 .children(link_button(app, p))
                 .children(cancel_button(app, p))

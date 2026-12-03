@@ -478,6 +478,7 @@ pub struct App {
     pub log_source: LogSource,
     pub(crate) terminal: Option<terminal::TerminalSession>,
     pub(crate) terminal_error: Option<String>,
+    pub(crate) terminal_expanded: bool,
     /// Show library `tracing` lines below WARN.
     pub log_chatter: bool,
     pub log_mode: unfurl::LogMode,
@@ -780,10 +781,31 @@ impl App {
             Ok(session) => {
                 self.terminal = Some(session);
                 self.terminal_error = None;
+                self.terminal_expanded = true;
             }
             Err(e) => {
                 self.terminal_error = Some(e);
             }
+        }
+    }
+
+    pub fn follow_active_run(&mut self) {
+        let same = self
+            .terminal
+            .as_ref()
+            .zip(self.active_run_id().as_deref())
+            .is_some_and(|(term, run_id)| term.run_id() == run_id);
+        if same {
+            self.terminal_expanded = true;
+        } else {
+            self.attach_active_run();
+        }
+    }
+
+    pub fn set_terminal_expanded(&mut self, expanded: bool) {
+        self.terminal_expanded = expanded;
+        if !expanded {
+            self.show_pane(PaneKind::Terminal);
         }
     }
 
@@ -793,6 +815,7 @@ impl App {
         }
         self.terminal = None;
         self.terminal_error = None;
+        self.terminal_expanded = false;
     }
 }
 

@@ -7,10 +7,92 @@ use rune_theme_opencode::icons as oc;
 
 use crate::App;
 use crate::terminal::{TerminalRow, TerminalStatus};
-use crate::ui::{Paint, Pane};
+use crate::ui::{Paint, Pane, SECTION, TITLE_BAND};
 
 const CELL_W: f32 = 7.2;
 const CELL_H: f32 = 16.0;
+
+pub(crate) fn terminal_fullscreen(pane: &Pane, app: &App, p: &Paint) -> El {
+    let active_run = app.active_run_id();
+    let attached = app.terminal.as_ref();
+    let (status_label, status_color) = status_badge(attached, p);
+
+    let mut bar = row()
+        .key("terminal-fullscreen-bar")
+        .w_full()
+        .h(TITLE_BAND)
+        .px(20.0)
+        .gap(10.0)
+        .center_y()
+        .window_drag()
+        .fill(p.c.layer_01)
+        .child(icon(&oc::CONSOLE, 14.0).color(status_color))
+        .child(
+            text(pane.title.clone())
+                .font(p.sized(SECTION))
+                .color(p.c.text_base),
+        )
+        .child(text(status_label).font(p.k.ty.ui).color(status_color));
+
+    if let Some(run_id) = attached
+        .map(|t| t.run_id().to_string())
+        .or_else(|| active_run.clone())
+    {
+        bar = bar.child(
+            text(run_id)
+                .font(p.mono(11.0, 400.0))
+                .color(p.c.text_muted)
+                .grow(1.0),
+        );
+    } else {
+        bar = bar.child(el().grow(1.0));
+    }
+
+    bar = bar
+        .child(
+            Button::new("Shrink to panes")
+                .icon(&oc::DOT_GRID)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|app: &mut App| app.set_terminal_expanded(false))
+                .build(p.k)
+                .key("terminal-shrink"),
+        )
+        .child(
+            Button::new("Detach")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(|app: &mut App| app.detach_terminal())
+                .build(p.k)
+                .key("terminal-detach"),
+        );
+
+    let body = match attached {
+        Some(session) => viewport(session.frame(), pane.log_font.family(), false, p),
+        None => empty_state(active_run.as_deref(), app.terminal_error.as_deref(), p),
+    };
+
+    col()
+        .key("detail")
+        .grow(1.0)
+        .h_full()
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(bar)
+        .child(body)
+}
+
+fn status_badge(
+    attached: Option<&crate::terminal::TerminalSession>,
+    p: &Paint,
+) -> (&'static str, Color) {
+    match attached.map(|t| t.status()) {
+        Some(TerminalStatus::Connected) => ("Connected", p.pass),
+        Some(TerminalStatus::Connecting) => ("Connecting…", p.live),
+        Some(TerminalStatus::Closed(_)) => ("Detached", p.c.text_muted),
+        None => ("Not attached", p.c.text_muted),
+    }
+}
 
 pub(crate) fn terminal_pane(pane: &Pane, app: &App, p: &Paint) -> El {
     let active_run = app.active_run_id();
@@ -19,12 +101,7 @@ pub(crate) fn terminal_pane(pane: &Pane, app: &App, p: &Paint) -> El {
         .zip(active_run.as_deref())
         .is_some_and(|(term, run_id)| term.run_id() == run_id);
 
-    let (status_label, status_color) = match attached.map(|t| t.status()) {
-        Some(TerminalStatus::Connected) => ("Connected", p.pass),
-        Some(TerminalStatus::Connecting) => ("Connecting…", p.live),
-        Some(TerminalStatus::Closed(_)) => ("Detached", p.c.text_muted),
-        None => ("Not attached", p.c.text_muted),
-    };
+    let (status_label, status_color) = status_badge(attached, p);
 
     let mut bar = row()
         .key("terminal-bar")
@@ -52,14 +129,23 @@ pub(crate) fn terminal_pane(pane: &Pane, app: &App, p: &Paint) -> El {
     }
 
     if attached.is_some() {
-        bar = bar.child(
-            Button::new("Detach")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .on_press(|app: &mut App| app.detach_terminal())
-                .build(p.k)
-                .key("terminal-detach"),
-        );
+        bar = bar
+            .child(
+                Button::new("Expand")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|app: &mut App| app.set_terminal_expanded(true))
+                    .build(p.k)
+                    .key("terminal-expand"),
+            )
+            .child(
+                Button::new("Detach")
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .on_press(|app: &mut App| app.detach_terminal())
+                    .build(p.k)
+                    .key("terminal-detach"),
+            );
     }
     if active_run.is_some() && !attached_same {
         bar = bar.child(
@@ -73,7 +159,7 @@ pub(crate) fn terminal_pane(pane: &Pane, app: &App, p: &Paint) -> El {
     }
 
     let body = match attached {
-        Some(session) => viewport(session.frame(), pane.log_font.family(), p),
+        Some(session) => viewport(session.frame(), pane.log_font.family(), true, p),
         None => empty_state(active_run.as_deref(), app.terminal_error.as_deref(), p),
     };
 
@@ -139,25 +225,37 @@ fn srgb_u8(rgb: [u8; 3]) -> Color {
     }
 }
 
-fn viewport(frame: &crate::terminal::TerminalFrame, font_family: Family, p: &Paint) -> El {
+fn viewport(
+    frame: &crate::terminal::TerminalFrame,
+    font_family: Family,
+    rounded: bool,
+    p: &Paint,
+) -> El {
     let base_style = p.sized(TextStyle::new(12.0, 400.0).lh(CELL_H).family(font_family));
     let bold_style = p.sized(TextStyle::new(12.0, 650.0).lh(CELL_H).family(font_family));
     let bg_default = srgb_u8([0x13, 0x15, 0x1a]);
     let fg_default = srgb_u8([0xe6, 0xe9, 0xef]);
+    let (pad_x, pad_y, radius) = if rounded {
+        (8.0, 6.0, p.k.radius.md)
+    } else {
+        (14.0, 10.0, 0.0)
+    };
 
     let mut screen = col()
         .key("terminal-viewport")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .px(8.0)
-        .py(6.0)
+        .px(pad_x)
+        .py(pad_y)
+        .clip_rounded(radius)
         .fill(bg_default)
         .focusable(true)
         .focus_ring(1.5, 0.0, p.c.border_focus)
-        .on_layout_tx(|app: &mut App, rect, tx: &mut Tx| {
-            let cols = ((rect[2] - 16.0).max(0.0) / CELL_W).floor() as u16;
-            let rows = ((rect[3] - 12.0).max(0.0) / CELL_H).floor() as u16;
+        .on_press(|_: &mut App| {})
+        .on_layout_tx(move |app: &mut App, rect, tx: &mut Tx| {
+            let cols = ((rect[2] - pad_x * 2.0).max(0.0) / CELL_W).floor() as u16;
+            let rows = ((rect[3] - pad_y * 2.0).max(0.0) / CELL_H).floor() as u16;
             if let Some(term) = &mut app.terminal {
                 term.resize(cols, rows);
                 tx.live_only();
