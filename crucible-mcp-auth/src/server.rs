@@ -455,6 +455,7 @@ mod tests {
     }
 
     async fn server_with(keys: Vec<Value>) -> (JwksServer, ResourceServer) {
+        crucible_crypto::jwt::install_default();
         let jwks = JwksServer::start(keys).await;
         let rs = testing::resource_server(&jwks, LONG, Duration::ZERO);
         (jwks, rs)
