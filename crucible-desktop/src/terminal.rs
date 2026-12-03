@@ -35,6 +35,87 @@ pub(crate) enum MouseButton {
     WheelDown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CellSelection {
+    pub(crate) anchor: (u16, u16),
+    pub(crate) focus: (u16, u16),
+}
+
+impl CellSelection {
+    pub(crate) fn normalized(self) -> ((u16, u16), (u16, u16)) {
+        if (self.anchor.1, self.anchor.0) <= (self.focus.1, self.focus.0) {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    pub(crate) fn row_bounds(self, row: u16) -> Option<(u16, u16)> {
+        let ((sc, sr), (ec, er)) = self.normalized();
+        if row < sr || row > er {
+            return None;
+        }
+        let start = if row == sr { sc } else { 0 };
+        let end = if row == er { ec } else { u16::MAX };
+        Some((start, end))
+    }
+
+    pub(crate) fn extract_text(self, frame: &TerminalFrame) -> String {
+        let ((sc, sr), (ec, er)) = self.normalized();
+        let mut out = Vec::new();
+        for (idx, line) in frame.lines.iter().enumerate() {
+            let Ok(row) = u16::try_from(idx) else {
+                break;
+            };
+            if row < sr || row > er {
+                continue;
+            }
+            let start = usize::from(if row == sr { sc } else { 0 });
+            let end = if row == er {
+                usize::from(ec)
+            } else {
+                usize::MAX
+            };
+            let mut row_text = String::new();
+            let mut col = 0usize;
+            for span in &line.spans {
+                for ch in span.text.chars() {
+                    if col >= start && col <= end {
+                        row_text.push(ch);
+                    }
+                    col += 1;
+                }
+            }
+            out.push(row_text.trim_end_matches(' ').to_string());
+        }
+        out.join("\n")
+    }
+}
+
+pub(crate) fn encode_paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
+    let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
+    if !bracketed {
+        return normalized.into_bytes();
+    }
+    let sanitized = normalized.replace("\x1b[200~", "").replace("\x1b[201~", "");
+    let mut out = Vec::with_capacity(sanitized.len() + 12);
+    out.extend_from_slice(b"\x1b[200~");
+    out.extend_from_slice(sanitized.as_bytes());
+    out.extend_from_slice(b"\x1b[201~");
+    out
+}
+
+pub(crate) fn is_copy_shortcut(ev: &KeyEvent) -> bool {
+    let copy_key = match &ev.key {
+        Key::Command('c' | 'C') => true,
+        Key::Text(t) => t.eq_ignore_ascii_case("c"),
+        _ => false,
+    };
+    copy_key
+        && ((ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt)
+            || (ev.mods.ctrl && ev.mods.shift && !ev.mods.alt && !ev.mods.cmd))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MouseGeometry {
     pub(crate) x: f32,
@@ -184,6 +265,12 @@ impl VtBackend {
 
     fn is_mouse_tracking(&self) -> bool {
         self.vt.is_mouse_tracking().unwrap_or(false)
+    }
+
+    fn bracketed_paste(&self) -> bool {
+        self.vt
+            .mode(ghostty_vt::terminal::Mode::BRACKETED_PASTE)
+            .unwrap_or(false)
     }
 
     fn encode_mouse(
@@ -376,6 +463,10 @@ impl VtBackend {
         )
     }
 
+    fn bracketed_paste(&self) -> bool {
+        self.parser.screen().bracketed_paste()
+    }
+
     fn encode_mouse(
         &mut self,
         phase: MousePhase,
@@ -518,6 +609,7 @@ pub(crate) struct TerminalSession {
     rows: u16,
     wheel_accum: f32,
     theme: Option<VtTheme>,
+    selection: Option<CellSelection>,
     out_tx: Option<mpsc::UnboundedSender<Outbound>>,
     in_rx: Option<mpsc::UnboundedReceiver<Inbound>>,
 }
@@ -541,6 +633,7 @@ impl TerminalSession {
             rows,
             wheel_accum: 0.0,
             theme: None,
+            selection: None,
             out_tx: None,
             in_rx: None,
         };
@@ -654,6 +747,37 @@ impl TerminalSession {
                 let _ = tx.send(Outbound::Resize { cols, rows });
             }
             self.refresh_frame();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn is_mouse_tracking(&self) -> bool {
+        self.backend.is_mouse_tracking()
+    }
+
+    pub(crate) fn selection(&self) -> Option<CellSelection> {
+        self.selection
+    }
+
+    pub(crate) fn set_selection(&mut self, sel: Option<CellSelection>) {
+        self.selection = sel;
+    }
+
+    pub(crate) fn selected_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        let text = sel.extract_text(&self.frame);
+        (!text.is_empty()).then_some(text)
+    }
+
+    pub(crate) fn send_paste(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let bytes = encode_paste_bytes(text, self.backend.bracketed_paste());
+        if let Some(tx) = &self.out_tx {
+            self.backend.scroll_bottom();
+            let _ = tx.send(Outbound::Input(bytes));
             return true;
         }
         false
@@ -996,6 +1120,7 @@ pub(crate) struct LogPagerState {
     pub(crate) rows: u16,
     pub(crate) scroll_offset: usize,
     pub(crate) follow: bool,
+    pub(crate) selection: Option<CellSelection>,
     wheel_accum: f32,
 }
 
@@ -1006,6 +1131,7 @@ impl Default for LogPagerState {
             rows: DEFAULT_ROWS,
             scroll_offset: 0,
             follow: true,
+            selection: None,
             wheel_accum: 0.0,
         }
     }
@@ -1433,5 +1559,31 @@ mod tests {
             .map(|s| s.text.as_str())
             .collect();
         assert!(scrolled_first.starts_with("row-5"), "{scrolled_first:?}");
+    }
+
+    #[test]
+    fn paste_encoding_handles_bracketed_mode_and_strips_nested_brackets() {
+        assert_eq!(encode_paste_bytes("a\r\nb\nc", false), b"a\rb\rc");
+        assert_eq!(
+            encode_paste_bytes("hi\x1b[201~evil\nnext", true),
+            b"\x1b[200~hievil\rnext\x1b[201~"
+        );
+    }
+
+    #[test]
+    fn cell_selection_extracts_single_and_multiline_text() {
+        let mut session = TerminalSession::new_offline("r1".into(), 20, 5).expect("vt init");
+        session.feed(b"alpha beta\r\ngamma delta\r\nepsilon");
+        let single = CellSelection {
+            anchor: (6, 0),
+            focus: (9, 0),
+        };
+        assert_eq!(single.extract_text(session.frame()), "beta");
+
+        let multi_rev = CellSelection {
+            anchor: (4, 1),
+            focus: (6, 0),
+        };
+        assert_eq!(multi_rev.extract_text(session.frame()), "beta\ngamma");
     }
 }

@@ -7,7 +7,8 @@ use rune_theme_opencode::icons as oc;
 
 use crate::App;
 use crate::terminal::{
-    MouseButton, MouseGeometry, MousePhase, TerminalRow, TerminalStatus, VtTheme,
+    CellSelection, MouseButton, MouseGeometry, MousePhase, TerminalRow, TerminalStatus, VtTheme,
+    is_copy_shortcut,
 };
 use crate::ui::{Paint, Pane, SECTION, TITLE_BAND};
 
@@ -83,7 +84,13 @@ pub(crate) fn terminal_fullscreen(pane: &Pane, app: &App, p: &Paint) -> El {
         );
 
     let body = match attached {
-        Some(session) => viewport(session.frame(), pane.log_font.family(), false, p),
+        Some(session) => viewport(
+            session.frame(),
+            session.selection(),
+            pane.log_font.family(),
+            false,
+            p,
+        ),
         None => empty_state(active_run.as_deref(), app.terminal_error.as_deref(), p),
     };
 
@@ -188,7 +195,13 @@ pub(crate) fn terminal_pane(pane: &Pane, app: &App, p: &Paint) -> El {
     }
 
     let body = match attached {
-        Some(session) => viewport(session.frame(), pane.log_font.family(), true, p),
+        Some(session) => viewport(
+            session.frame(),
+            session.selection(),
+            pane.log_font.family(),
+            true,
+            p,
+        ),
         None => empty_state(active_run.as_deref(), app.terminal_error.as_deref(), p),
     };
 
@@ -275,8 +288,15 @@ fn vt_theme(p: &Paint, bg: Color) -> VtTheme {
     }
 }
 
+fn cell_at(x: f32, y: f32, pad_x: f32, pad_y: f32, max_cols: u16, max_rows: u16) -> (u16, u16) {
+    let col = (((x - pad_x).max(0.0) / CELL_W).floor() as u16).min(max_cols.saturating_sub(1));
+    let row = (((y - pad_y).max(0.0) / CELL_H).floor() as u16).min(max_rows.saturating_sub(1));
+    (col, row)
+}
+
 fn viewport(
     frame: &crate::terminal::TerminalFrame,
+    selection: Option<CellSelection>,
     font_family: Family,
     rounded: bool,
     p: &Paint,
@@ -285,6 +305,7 @@ fn viewport(
     let bold_style = p.sized(TextStyle::new(12.0, 650.0).lh(CELL_H).family(font_family));
     let bg_default = if rounded { p.c.layer_01 } else { p.c.bg_base };
     let fg_default = p.c.text_base;
+    let sel_bg = p.k.selection();
     let theme = vt_theme(p, bg_default);
     let (pad_x, pad_y, radius) = if rounded {
         (8.0, 6.0, p.k.radius.md)
@@ -307,23 +328,44 @@ fn viewport(
             if matches!(drag.phase, Phase::Down) {
                 tx.focus("terminal-viewport", false);
             }
-            let phase = match drag.phase {
-                Phase::Down => MousePhase::Down,
-                Phase::Move => MousePhase::Move,
-                Phase::Up => MousePhase::Up,
+            let Some(term) = &mut app.terminal else {
+                return;
             };
-            let geom = MouseGeometry {
-                x: drag.x,
-                y: drag.y,
-                w: drag.w,
-                h: drag.h,
-                cell_w: CELL_W,
-                cell_h: CELL_H,
-                pad_x,
-                pad_y,
-            };
-            if let Some(term) = &mut app.terminal {
+            if term.is_mouse_tracking() {
+                let phase = match drag.phase {
+                    Phase::Down => MousePhase::Down,
+                    Phase::Move => MousePhase::Move,
+                    Phase::Up => MousePhase::Up,
+                };
+                let geom = MouseGeometry {
+                    x: drag.x,
+                    y: drag.y,
+                    w: drag.w,
+                    h: drag.h,
+                    cell_w: CELL_W,
+                    cell_h: CELL_H,
+                    pad_x,
+                    pad_y,
+                };
                 term.send_mouse(phase, MouseButton::Left, geom);
+                return;
+            }
+            let f = term.frame();
+            let pos = cell_at(drag.x, drag.y, pad_x, pad_y, f.cols, f.rows);
+            match drag.phase {
+                Phase::Down => term.set_selection(Some(CellSelection {
+                    anchor: pos,
+                    focus: pos,
+                })),
+                Phase::Move => {
+                    let anchor = term.selection().map_or(pos, |s| s.anchor);
+                    term.set_selection(Some(CellSelection { anchor, focus: pos }));
+                }
+                Phase::Up => {
+                    if term.selection().is_some_and(|s| s.anchor == s.focus) {
+                        term.set_selection(None);
+                    }
+                }
             }
         })
         .on_secondary_press_local(move |app: &mut App, ev: rune::PointerEvent, tx: &mut Tx| {
@@ -356,13 +398,22 @@ fn viewport(
                 tx.live_only();
             }
         })
-        .on_key(|app: &mut App, ev: &rune::KeyEvent, _: &mut Tx| {
-            if let Some(term) = &mut app.terminal
-                && term.send_key(ev)
+        .on_key(|app: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
+            let Some(term) = &mut app.terminal else {
+                return false;
+            };
+            if is_copy_shortcut(ev)
+                && let Some(text) = term.selected_text()
             {
+                tx.copy(text);
                 return true;
             }
-            false
+            term.send_key(ev)
+        })
+        .on_paste(|app: &mut App, text: &str, _: &mut Tx| {
+            if let Some(term) = &mut app.terminal {
+                term.send_paste(text);
+            }
         })
         .on_wheel(move |app: &mut App, ev: rune::WheelEvent, _: &mut Tx| {
             if let Some(term) = &mut app.terminal {
@@ -389,7 +440,7 @@ fn viewport(
 
     for (idx, line) in frame.lines.iter().enumerate() {
         screen = screen.child(render_row(
-            idx, line, base_style, bold_style, fg_default, bg_default,
+            idx, line, selection, base_style, bold_style, fg_default, bg_default, sel_bg,
         ));
     }
     screen
@@ -400,10 +451,16 @@ pub(crate) fn log_pager_view(lines: &[&str], font_family: Family, app: &App, p: 
     let bold_style = p.sized(TextStyle::new(12.0, 650.0).lh(CELL_H).family(font_family));
     let bg_default = p.c.layer_01;
     let fg_default = p.c.text_base;
+    let sel_bg = p.k.selection();
     let theme = vt_theme(p, bg_default);
     let total = lines.len();
     let (frame, start, end) = app.log_pager.render_lines(lines, theme);
     let follow = app.log_pager.follow;
+    let selection = app.log_pager.selection;
+    let selected_copy = selection.and_then(|sel| {
+        let text = sel.extract_text(&frame);
+        (!text.is_empty()).then_some(text)
+    });
 
     let mut screen = col()
         .key("log-pager-viewport")
@@ -416,7 +473,36 @@ pub(crate) fn log_pager_view(lines: &[&str], font_family: Family, app: &App, p: 
         .fill(bg_default)
         .focusable(true)
         .focus_ring(1.5, 0.0, p.c.border_focus)
-        .on_press_tx(|_: &mut App, tx: &mut Tx| tx.focus("log-pager-viewport", false))
+        .on_drag(|app: &mut App, drag: &mut Drag, tx: &mut Tx| {
+            if matches!(drag.phase, Phase::Down) {
+                tx.focus("log-pager-viewport", false);
+            }
+            let pos = cell_at(
+                drag.x,
+                drag.y,
+                10.0,
+                8.0,
+                app.log_pager.cols,
+                app.log_pager.rows,
+            );
+            match drag.phase {
+                Phase::Down => {
+                    app.log_pager.selection = Some(CellSelection {
+                        anchor: pos,
+                        focus: pos,
+                    });
+                }
+                Phase::Move => {
+                    let anchor = app.log_pager.selection.map_or(pos, |s| s.anchor);
+                    app.log_pager.selection = Some(CellSelection { anchor, focus: pos });
+                }
+                Phase::Up => {
+                    if app.log_pager.selection.is_some_and(|s| s.anchor == s.focus) {
+                        app.log_pager.selection = None;
+                    }
+                }
+            }
+        })
         .on_layout_tx(|app: &mut App, rect, tx: &mut Tx| {
             let cols = ((rect[2] - 20.0).max(0.0) / CELL_W).floor() as u16;
             let rows = ((rect[3] - 16.0).max(0.0) / CELL_H).floor() as u16;
@@ -426,7 +512,13 @@ pub(crate) fn log_pager_view(lines: &[&str], font_family: Family, app: &App, p: 
                 tx.live_only();
             }
         })
-        .on_key(move |app: &mut App, ev: &rune::KeyEvent, _: &mut Tx| {
+        .on_key(move |app: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
+            if is_copy_shortcut(ev)
+                && let Some(text) = &selected_copy
+            {
+                tx.copy(text.clone());
+                return true;
+            }
             app.log_pager.handle_key(ev, total)
         })
         .on_wheel(move |app: &mut App, ev: rune::WheelEvent, _: &mut Tx| {
@@ -435,7 +527,7 @@ pub(crate) fn log_pager_view(lines: &[&str], font_family: Family, app: &App, p: 
 
     for (idx, line) in frame.lines.iter().enumerate() {
         screen = screen.child(render_row(
-            idx, line, base_style, bold_style, fg_default, bg_default,
+            idx, line, selection, base_style, bold_style, fg_default, bg_default, sel_bg,
         ));
     }
 
@@ -477,16 +569,24 @@ pub(crate) fn log_pager_view(lines: &[&str], font_family: Family, app: &App, p: 
         .child(status)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_row(
     idx: usize,
     line: &TerminalRow,
+    selection: Option<CellSelection>,
     base_style: TextStyle,
     bold_style: TextStyle,
     fg_default: Color,
     bg_default: Color,
+    sel_bg: Color,
 ) -> El {
+    let row_sel = u16::try_from(idx)
+        .ok()
+        .and_then(|row| selection.and_then(|s| s.row_bounds(row)));
     let mut r = row().key(format!("trow-{idx}")).w_full().h(CELL_H);
-    for (sidx, span) in line.spans.iter().enumerate() {
+    let mut col = 0u16;
+    let mut chunk_idx = 0usize;
+    for span in &line.spans {
         let mut fg = span.fg.map(srgb_u8).unwrap_or(fg_default);
         let mut bg = span.bg.map(srgb_u8);
         if span.inverse {
@@ -495,14 +595,57 @@ fn render_row(
             bg = Some(prev_fg);
         }
         let style = if span.bold { bold_style } else { base_style };
-        let mut chunk = text(span.text.clone())
-            .key(format!("tcell-{idx}-{sidx}"))
-            .font(style)
-            .color(fg);
-        if let Some(bg_col) = bg {
-            chunk = chunk.fill(bg_col);
+        if let Some((sel_start, sel_end)) = row_sel {
+            let mut run = String::new();
+            let mut run_selected: Option<bool> = None;
+            for ch in span.text.chars() {
+                let in_sel = col >= sel_start && col <= sel_end;
+                if run_selected.is_some_and(|prev| prev != in_sel) {
+                    let mut chunk = text(std::mem::take(&mut run))
+                        .key(format!("tcell-{idx}-{chunk_idx}"))
+                        .font(style)
+                        .color(fg);
+                    if let Some(bg_col) = if run_selected == Some(true) {
+                        Some(sel_bg)
+                    } else {
+                        bg
+                    } {
+                        chunk = chunk.fill(bg_col);
+                    }
+                    r = r.child(chunk);
+                    chunk_idx += 1;
+                }
+                run.push(ch);
+                run_selected = Some(in_sel);
+                col = col.saturating_add(1);
+            }
+            if !run.is_empty() {
+                let mut chunk = text(run)
+                    .key(format!("tcell-{idx}-{chunk_idx}"))
+                    .font(style)
+                    .color(fg);
+                if let Some(bg_col) = if run_selected == Some(true) {
+                    Some(sel_bg)
+                } else {
+                    bg
+                } {
+                    chunk = chunk.fill(bg_col);
+                }
+                r = r.child(chunk);
+                chunk_idx += 1;
+            }
+        } else {
+            let mut chunk = text(span.text.clone())
+                .key(format!("tcell-{idx}-{chunk_idx}"))
+                .font(style)
+                .color(fg);
+            if let Some(bg_col) = bg {
+                chunk = chunk.fill(bg_col);
+            }
+            r = r.child(chunk);
+            chunk_idx += 1;
+            col = col.saturating_add(u16::try_from(span.text.chars().count()).unwrap_or(u16::MAX));
         }
-        r = r.child(chunk);
     }
     r
 }
