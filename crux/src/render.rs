@@ -1620,6 +1620,11 @@ pub fn launched(ack: &dto::LaunchAck, run_url: &str) -> String {
             None => out.push_str(&format!("  agent {provider} (its default model)\n")),
         }
     }
+    if let Some(watchdog) = &ack.watchdog_id {
+        out.push_str(&format!(
+            "  watchdog {watchdog} (repairs and relaunches on failure)\n"
+        ));
+    }
     if let Some(exposure) = ack.exposure.as_ref().filter(|e| !e.lines.is_empty()) {
         out.push_str(&format!(
             "  exposure {}\n",

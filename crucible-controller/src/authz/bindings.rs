@@ -583,6 +583,20 @@ pub static BINDINGS: &[Binding] = &[
         Route,
     ),
     bind(
+        "GET",
+        "/api/playbook-drafts/{id}/watchdog",
+        R::PlaybookDraft,
+        V::Read,
+        Route,
+    ),
+    bind(
+        "POST",
+        "/api/playbook-drafts/{id}/watchdog/stop",
+        R::PlaybookDraft,
+        V::Launch,
+        Route,
+    ),
+    bind(
         "POST",
         "/api/playbooks/import/candidates",
         R::PackImport,
@@ -643,6 +657,27 @@ pub static BINDINGS: &[Binding] = &[
     bind(
         "POST",
         "/api/playbook-runs/{key}/cancel",
+        R::Run,
+        V::Update,
+        Route,
+    ),
+    bind(
+        "GET",
+        "/api/playbook-runs/{key}/watchdog",
+        R::Run,
+        V::Read,
+        Route,
+    ),
+    bind(
+        "POST",
+        "/api/playbook-runs/{key}/watchdog",
+        R::Run,
+        V::Update,
+        Route,
+    ),
+    bind(
+        "POST",
+        "/api/playbook-runs/{key}/watchdog/stop",
         R::Run,
         V::Update,
         Route,

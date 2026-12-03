@@ -7,6 +7,8 @@ use crate::daemon::queue::IssueKey;
 
 use crate::playbooks::api::admission::{Admissible, DraftHead, LaunchRequest};
 
+use crate::playbooks::api::readable_draft;
+
 use crate::playbooks::api::registry::{PackDispatchDto, PlaybookLaunchAck};
 
 use crate::playbooks::blueprints::{Placeholder, PlaceholderReason};
@@ -409,31 +411,6 @@ pub(crate) async fn create_playbook_draft(
         Json(DraftCompileDto::from_saved(saved, &state, &catalog)),
     )
         .into_response()
-}
-
-/// The draft `id` names, decided for `verb` against its owner; a caller who may not read it is
-/// told it does not exist.
-#[allow(clippy::result_large_err)]
-async fn readable_draft(
-    state: &ApiState,
-    caller: &crate::authz::Caller,
-    id: &str,
-    verb: crate::authz::action::Verb,
-) -> Result<crate::playbooks::drafts::DraftRow, Response> {
-    let row = crate::playbooks::drafts::get(state.db.pool(), id)
-        .await
-        .map_err(|e| ApiError::from(e).into_response())?;
-    crate::authz::owner::decide_row(
-        state,
-        caller,
-        crate::authz::action::ResourceType::PlaybookDraft,
-        id,
-        verb,
-        row,
-        |r| r.owner.clone(),
-    )
-    .await
-    .map_err(IntoResponse::into_response)
 }
 
 /// `GET /api/playbook-drafts` — the drafts rail: what is being authored, and whether it compiles.
@@ -1238,6 +1215,10 @@ pub(crate) struct LaunchDraftBody {
     /// Rerun a finished run of this draft from some of its tasks, against the newest save.
     #[serde(default)]
     rerun: Option<crate::runs::api::rerun::RerunBody>,
+    /// Keep the controller watching this launch: on a failed run, repair the draft and relaunch,
+    /// until the playbook passes or the caps stop the loop.
+    #[serde(default)]
+    watchdog: Option<crate::playbooks::api::watchdog::WatchdogRequestDto>,
 }
 
 /// `POST /api/playbook-drafts/{id}/launch` — test-fire a draft. The values are validated against
@@ -1389,6 +1370,76 @@ pub(crate) async fn launch_playbook_draft(
         Err(e) => return ApiError::from(e).into_response(),
     };
 
+    let watchdog_plan = match body.watchdog.as_ref() {
+        Some(request) => {
+            if !authorized.files.is_empty() {
+                return crate::api::state::ApiError::invalid_fields(vec![
+                    crate::playbooks::registry::FieldError {
+                        field: "watchdog".to_string(),
+                        message: "a watchdog cannot carry uploaded param files; inline the values \
+                                  or launch without one"
+                            .to_string(),
+                    },
+                ])
+                .into_response();
+            }
+            if !crate::playbooks::api::watchdog::supported() {
+                return crate::api::state::ApiError::invalid_fields(vec![
+                    crate::playbooks::registry::FieldError {
+                        field: "watchdog".to_string(),
+                        message: "this controller build cannot run a watchdog (the autoresearch \
+                                  feature is off)"
+                            .to_string(),
+                    },
+                ])
+                .into_response();
+            }
+            match crate::playbooks::api::watchdog::plan(&state.playbook_caps.watchdog, request) {
+                Ok(plan) => Some(plan),
+                Err(fields) => {
+                    return crate::api::state::ApiError::invalid_fields(fields).into_response();
+                }
+            }
+        }
+        None => None,
+    };
+    let watchdog_id = watchdog_plan
+        .as_ref()
+        .map(|_| format!("wd_{}", uuid::Uuid::now_v7()));
+    if let (Some(plan), Some(watchdog_id)) = (watchdog_plan.as_ref(), watchdog_id.as_deref()) {
+        if let Ok(Some(existing)) =
+            crate::playbooks::watchdog::latest_for_draft(state.db.pool(), &id).await
+            && !existing.state.is_terminal()
+        {
+            return ApiError::Conflict(format!(
+                "draft {id} already has an active watchdog ({}); stop it before arming another",
+                existing.state.as_str()
+            ))
+            .into_response();
+        }
+        let groups: Vec<String> = serde_json::from_value(saver.groups.clone()).unwrap_or_default();
+        let new = crate::playbooks::watchdog::NewWatchdog {
+            id: watchdog_id.to_string(),
+            draft_id: id.clone(),
+            origin_key: key.clone(),
+            owner: owner.clone(),
+            created_by: saver.actor.clone(),
+            launcher_groups: groups,
+            max_attempts: plan.max_attempts,
+            max_cost: plan.max_cost,
+            max_time: plan.max_time.as_str().to_string(),
+            deadline_at: plan.deadline_at.clone(),
+            base_version: Some(head.version),
+            provider: saver.provider.clone(),
+            model: saver.model.clone(),
+            dispatch_target: Some(saver.dispatch_target.clone()),
+            prompt: plan.prompt.clone(),
+        };
+        if let Err(e) = crate::playbooks::watchdog::arm(state.db.pool(), &new).await {
+            return ApiError::from(e).into_response();
+        }
+    }
+
     use crate::launches::store::AdoptDraftOutcome;
     match crate::launches::store::adopt_draft_launch(
         state.db.pool(),
@@ -1403,8 +1454,16 @@ pub(crate) async fn launch_playbook_draft(
     .await
     {
         Ok(AdoptDraftOutcome::Adopted) => {}
-        Ok(AdoptDraftOutcome::UnknownDraft) => return not_found(format!("no draft {id:?}")),
+        Ok(AdoptDraftOutcome::UnknownDraft) => {
+            if let Some(watchdog_id) = &watchdog_id {
+                let _ = crate::playbooks::watchdog::disarm(state.db.pool(), watchdog_id).await;
+            }
+            return not_found(format!("no draft {id:?}"));
+        }
         Ok(AdoptDraftOutcome::Saved { current }) => {
+            if let Some(watchdog_id) = &watchdog_id {
+                let _ = crate::playbooks::watchdog::disarm(state.db.pool(), watchdog_id).await;
+            }
             return (
                 StatusCode::CONFLICT,
                 Json(ErrorBody::new(format!(
@@ -1414,7 +1473,12 @@ pub(crate) async fn launch_playbook_draft(
             )
                 .into_response();
         }
-        Err(e) => return ApiError::from(e).into_response(),
+        Err(e) => {
+            if let Some(watchdog_id) = &watchdog_id {
+                let _ = crate::playbooks::watchdog::disarm(state.db.pool(), watchdog_id).await;
+            }
+            return ApiError::from(e).into_response();
+        }
     }
 
     state
@@ -1454,6 +1518,7 @@ pub(crate) async fn launch_playbook_draft(
             actor: saver.actor,
             exposure: Some(exposure_dto),
             image,
+            watchdog_id,
         }),
     )
         .into_response()

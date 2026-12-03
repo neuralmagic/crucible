@@ -170,6 +170,12 @@ pub struct PlaybookCapsDto {
     pub max_cost: f64,
     /// The longest wall-clock ceiling a launcher may ask for, in the engine's duration grammar.
     pub max_time: String,
+    /// The most relaunches a development watchdog may make.
+    pub watchdog_max_attempts: u32,
+    /// The total a watchdog loop may spend, in USD.
+    pub watchdog_max_cost: f64,
+    /// The longest a watchdog loop may run, in the engine's duration grammar.
+    pub watchdog_max_time: String,
 }
 
 #[utoipa::path(
@@ -183,6 +189,9 @@ pub(crate) async fn get_playbook_caps(State(state): State<ApiState>) -> Response
     Json(PlaybookCapsDto {
         max_cost: state.playbook_caps.max_cost,
         max_time: state.playbook_caps.max_time.as_str().to_string(),
+        watchdog_max_attempts: state.playbook_caps.watchdog.max_attempts,
+        watchdog_max_cost: state.playbook_caps.watchdog.max_cost,
+        watchdog_max_time: state.playbook_caps.watchdog.max_time.as_str().to_string(),
     })
     .into_response()
 }

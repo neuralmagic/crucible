@@ -549,6 +549,9 @@ pub enum DraftSeed<'a> {
     Import { id: &'a str, tree: &'a PackTree },
     /// Another draft's newest save. The copy takes that draft's origin as its own.
     Draft { id: &'a str },
+    /// The pack a launch froze. A watchdog copies this when it attaches to a registry-pinned
+    /// launch, so the repair edits a draft while the production pack stays untouched.
+    Launch { key: &'a str },
 }
 
 /// The origin columns one create writes.
@@ -691,6 +694,29 @@ pub async fn create(
                     import_id: Some(import.to_string()),
                     rev,
                     digest: digest.flatten(),
+                },
+            )
+        }
+        DraftSeed::Launch { key } => {
+            let launch = crate::launches::store::get_playbook_launch(pool, key)
+                .await
+                .map_err(DraftError::Internal)?
+                .ok_or_else(|| DraftError::NotFound(format!("no playbook launch {key:?}")))?;
+            let slug = crate::model::sanitize_key(key);
+            let tree = crate::runs::blob_store::get_pack(pool, &slug)
+                .await
+                .map_err(DraftError::Internal)?
+                .ok_or_else(|| {
+                    DraftError::NotFound(format!("launch {key:?} froze no pack to copy"))
+                })?;
+            let digest = tree.digest().to_string();
+            (
+                crate::playbooks::packs::text_files(tree)?,
+                SeededOrigin {
+                    playbook: Some(launch.playbook.clone()),
+                    import_id: None,
+                    rev: Some(digest.clone()),
+                    digest: Some(digest),
                 },
             )
         }
@@ -1533,32 +1559,6 @@ pub async fn rename(
 
 fn internal(e: sqlx::Error) -> DraftError {
     DraftError::Internal(e.into())
-}
-
-/// Copy a draft version's tarball into `slug`'s `pack_tarballs` row, so a draft launch dispatches
-/// through the same materialization a registered launch does. `false` when the version is unknown.
-pub(crate) async fn copy_draft_pack_to<'e>(
-    ex: impl sqlx::PgExecutor<'e>,
-    id: &str,
-    version: i64,
-    slug: &str,
-) -> Result<bool> {
-    let res = sqlx::query(
-        r#"INSERT INTO pack_tarballs (issue_slug, tar_gz, digest, bytes, created_at, tree_digest)
-           SELECT $3, tar_gz, tar_digest, tar_bytes, $4, tree_digest FROM playbook_draft_versions
-           WHERE draft_id = $1 AND version = $2
-           ON CONFLICT (issue_slug) DO UPDATE SET
-               tar_gz = excluded.tar_gz, digest = excluded.digest, bytes = excluded.bytes,
-               created_at = excluded.created_at, tree_digest = excluded.tree_digest"#,
-    )
-    .bind(id)
-    .bind(version)
-    .bind(slug)
-    .bind(crate::clock::now_rfc3339())
-    .execute(ex)
-    .await
-    .context("copying a draft pack to a launch")?;
-    Ok(res.rows_affected() > 0)
 }
 
 /// The newest version of draft `id` that compiled, with its pack.

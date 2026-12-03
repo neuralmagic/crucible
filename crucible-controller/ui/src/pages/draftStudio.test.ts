@@ -363,4 +363,24 @@ describe('draftLaunchBody', () => {
     const body = draftLaunchBody(specs, {}, { ...ceilings, schemaDigest: null }, NO_AGENT_PICK);
     expect('schema_digest' in body && body.schema_digest !== undefined).toBe(false);
   });
+
+  it('sends the watchdog only when the launch form armed one', () => {
+    const plain = draftLaunchBody(specs, {}, ceilings, NO_AGENT_PICK);
+    expect('watchdog' in plain).toBe(false);
+
+    const watched = draftLaunchBody(specs, {}, ceilings, NO_AGENT_PICK, {
+      max_attempts: 2,
+      max_cost: 4,
+      max_time: '1h',
+    });
+    expect(watched.watchdog).toEqual({ max_attempts: 2, max_cost: 4, max_time: '1h' });
+
+    const guided = draftLaunchBody(specs, {}, ceilings, NO_AGENT_PICK, {
+      max_attempts: 2,
+      max_cost: 4,
+      max_time: '1h',
+      prompt: ' keep the graph ',
+    });
+    expect(guided.watchdog).toMatchObject({ prompt: ' keep the graph ' });
+  });
 });

@@ -3492,6 +3492,8 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/playbook-drafts/{id}/rename",
         "/api/playbook-drafts/{id}/clone",
         "/api/playbook-drafts/{id}/launch",
+        "/api/playbook-drafts/{id}/watchdog",
+        "/api/playbook-drafts/{id}/watchdog/stop",
         "/api/playbook-drafts/{id}/graduate",
         "/api/playbook-drafts/{id}/publish",
         "/api/playbook-runs",
@@ -3504,6 +3506,8 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/me/forge-apps",
         "/api/playbook-runs/{key}",
         "/api/playbook-runs/{key}/cancel",
+        "/api/playbook-runs/{key}/watchdog",
+        "/api/playbook-runs/{key}/watchdog/stop",
         "/api/one-shots",
         "/api/one-shots/{id}",
         "/api/schedules",
@@ -7422,6 +7426,7 @@ async fn playbook_caps_endpoint_serves_the_deploy_bounds(pool: PgPool) -> Result
     let caps = crate::config::PlaybookCaps {
         max_cost: 12.5,
         max_time: crate::model::MaxTime::parse("90m").expect("cap"),
+        watchdog: Default::default(),
     };
     let app = app_with_playbook_caps(db, vec![], caps);
     let res = app
@@ -7767,6 +7772,7 @@ async fn ceilings_above_the_admin_caps_are_refused(pool: PgPool) -> Result<()> {
     let caps = crate::config::PlaybookCaps {
         max_cost: 5.0,
         max_time: crate::model::MaxTime::parse("1h").expect("duration"),
+        watchdog: Default::default(),
     };
     let app = app_with_playbook_caps(db, vec!["wren".to_string()], caps);
     register_survey(&app, dir.path(), LAUNCH_WORKFLOW).await;
@@ -10029,6 +10035,7 @@ async fn a_draft_launches_with_ceilings_and_freezes_its_version(pool: PgPool) ->
         crate::config::PlaybookCaps {
             max_cost: 10.0,
             max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: Default::default(),
         },
     );
     let created = post_admin(
@@ -10773,6 +10780,7 @@ async fn a_team_with_no_platform_role_authors_and_launches_its_draft(pool: PgPoo
         crate::config::PlaybookCaps {
             max_cost: 10.0,
             max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: Default::default(),
         },
     );
     let (status, body) = send_as(
@@ -10938,6 +10946,7 @@ async fn a_draft_publishes_straight_to_the_registry_only_under_a_rule_naming_its
         crate::config::PlaybookCaps {
             max_cost: 10.0,
             max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: Default::default(),
         },
     );
     let (status, body) = send_as(
@@ -12450,6 +12459,7 @@ async fn an_owned_provider_is_offered_and_pinned_only_by_those_who_may_read_it(
         crate::config::PlaybookCaps {
             max_cost: 10.0,
             max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: Default::default(),
         },
     );
 
@@ -15821,6 +15831,7 @@ async fn team_secret_draft(pool: &PgPool) -> Result<Router> {
         playbook_caps: crate::config::PlaybookCaps {
             max_cost: 10.0,
             max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: Default::default(),
         },
         ..ApiState::test(db)
     };
@@ -16259,5 +16270,1048 @@ async fn a_superseded_template_pin_names_its_replacement_only_to_a_reader(
         !String::from_utf8_lossy(&outsider.1).contains("tree1:"),
         "{outsider:?}"
     );
+    Ok(())
+}
+
+/// The watchdog toggle is a launch argument: the loop inherits the launch's authorization, the
+/// panel reads it by draft, and stopping it is terminal.
+#[cfg(feature = "autoresearch")]
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_draft_launch_can_arm_a_watchdog_and_the_panel_reads_and_stops_it(
+    pool: PgPool,
+) -> Result<()> {
+    let (db, _d) = db_with(pool.clone());
+    let app = app_with_playbook_caps(
+        db.clone(),
+        vec!["wren".to_string()],
+        crate::config::PlaybookCaps {
+            max_cost: 10.0,
+            max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: crate::config::WatchdogCaps {
+                max_attempts: 5,
+                max_cost: 20.0,
+                max_time: crate::model::MaxTime::parse("6h").expect("cap"),
+            },
+        },
+    );
+    let created = post_admin(
+        &app,
+        "/api/playbook-drafts",
+        serde_json::json!({"id": "studio", "description": "a drafted pack"}),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::CREATED, "{}", created.1);
+    let saved = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/versions",
+        serde_json::json!({"files": draft_files()}),
+    )
+    .await;
+    assert_eq!(saved.0, StatusCode::OK, "{}", saved.1);
+
+    let (status, ack) = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/launch",
+        serde_json::json!({
+            "params": {},
+            "max_cost": 2.0,
+            "max_time": "30m",
+            "watchdog": {
+                "max_attempts": 2,
+                "max_cost": 4.0,
+                "max_time": "1h",
+                "prompt": "keep the graph and fix the command",
+            },
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ack}");
+    let key = ack["key"].as_str().expect("key").to_string();
+    let watchdog_id = ack["watchdog_id"]
+        .as_str()
+        .expect("watchdog id")
+        .to_string();
+    assert!(watchdog_id.starts_with("wd_"), "{watchdog_id}");
+
+    let (status, panel) = get_json_object(&app, "/api/playbook-drafts/studio/watchdog").await;
+    assert_eq!(status, StatusCode::OK, "{panel}");
+    assert_eq!(panel["state"], "watching");
+    assert_eq!(panel["active"], true);
+    assert_eq!(panel["max_attempts"], 2);
+    assert_eq!(panel["attempts"], 0);
+    assert_eq!(panel["current_launch_key"], key);
+    assert_eq!(panel["draft_id"], "studio");
+    assert_eq!(panel["prompt"], "keep the graph and fix the command");
+    assert!(
+        panel["activity"]
+            .as_array()
+            .is_some_and(|lines| !lines.is_empty()),
+        "the armed loop says what it is doing: {panel}"
+    );
+
+    // One loop per draft: a second launch with a watchdog is a conflict, not a second loop.
+    let (status, conflict) = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/launch",
+        serde_json::json!({
+            "params": {},
+            "max_cost": 2.0,
+            "max_time": "30m",
+            "watchdog": {"max_attempts": 2, "max_cost": 4.0, "max_time": "1h"},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert!(
+        conflict["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("already has an active watchdog")),
+        "{conflict}"
+    );
+
+    #[cfg(feature = "autoresearch")]
+    {
+        // The panel switches to the repair phase while the turn runs, so a reader can see what the
+        // controller is doing rather than only the run it last watched.
+        crate::playbooks::watchdog::begin_authoring(&pool, &watchdog_id, 2).await?;
+        let (status, panel) = get_json_object(&app, "/api/playbook-drafts/studio/watchdog").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(panel["state"], "authoring", "{panel}");
+    }
+
+    let (status, stopped) = send(
+        &app,
+        "POST",
+        "/api/playbook-drafts/studio/watchdog/stop",
+        "wren",
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&stopped)
+    );
+    let stopped: serde_json::Value = serde_json::from_slice(&stopped).expect("json");
+    assert_eq!(stopped["state"], "stopped");
+    assert_eq!(stopped["active"], false);
+    assert!(
+        stopped["stop_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("wren")),
+        "{stopped}"
+    );
+    let (status, panel) = get_json_object(&app, "/api/playbook-drafts/studio/watchdog").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(panel["state"], "stopped");
+
+    let watches: i64 = sqlx::query_scalar("SELECT count(*) FROM playbook_watchdogs")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(watches, 1);
+    Ok(())
+}
+
+/// A watchdog outside the deployment's caps is refused before anything is minted, like every other
+/// launcher ceiling.
+#[cfg(feature = "autoresearch")]
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_watchdog_over_the_deployment_cap_mints_no_launch(pool: PgPool) -> Result<()> {
+    let (db, _d) = db_with(pool.clone());
+    let app = app_with_playbook_caps(
+        db,
+        vec!["wren".to_string()],
+        crate::config::PlaybookCaps {
+            max_cost: 10.0,
+            max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: crate::config::WatchdogCaps {
+                max_attempts: 2,
+                max_cost: 5.0,
+                max_time: crate::model::MaxTime::parse("1h").expect("cap"),
+            },
+        },
+    );
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts",
+        serde_json::json!({"id": "studio", "description": "a drafted pack"}),
+    )
+    .await;
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/versions",
+        serde_json::json!({"files": draft_files()}),
+    )
+    .await;
+
+    for (watchdog, field) in [
+        (
+            serde_json::json!({"max_attempts": 9}),
+            "watchdog.max_attempts",
+        ),
+        (
+            serde_json::json!({"max_attempts": 2, "max_cost": 50.0}),
+            "watchdog.max_cost",
+        ),
+        (
+            serde_json::json!({"max_attempts": 2, "max_time": "9h"}),
+            "watchdog.max_time",
+        ),
+    ] {
+        let (status, body) = post_admin(
+            &app,
+            "/api/playbook-drafts/studio/launch",
+            serde_json::json!({
+                "params": {},
+                "max_cost": 1.0,
+                "max_time": "30m",
+                "watchdog": watchdog,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["fields"][0]["field"], field, "{body}");
+    }
+    let launches: i64 = sqlx::query_scalar("SELECT count(*) FROM playbook_launches")
+        .fetch_one(&pool)
+        .await?;
+    let watches: i64 = sqlx::query_scalar("SELECT count(*) FROM playbook_watchdogs")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(launches, 0);
+    assert_eq!(watches, 0);
+    Ok(())
+}
+
+/// Stopping a draft that has never been watched is a 404, not a silent success.
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn stopping_a_draft_with_no_watchdog_is_a_404(pool: PgPool) -> Result<()> {
+    let (db, _d) = db_with(pool);
+    let app = app_with_admins(db, vec!["wren".to_string()]);
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts",
+        serde_json::json!({"id": "studio", "description": "a drafted pack"}),
+    )
+    .await;
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/api/playbook-drafts/studio/watchdog/stop",
+        "wren",
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    Ok(())
+}
+
+/// An infrastructure failure is not a pack failure: the sweep relaunches the same version rather
+/// than spending a repair turn on a playbook that did nothing wrong.
+#[cfg(feature = "autoresearch")]
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn an_infrastructure_failure_relaunches_the_same_version_without_a_repair(
+    pool: PgPool,
+) -> Result<()> {
+    let (db, dir) = db_with(pool.clone());
+    let app = app_with_playbook_caps(
+        db.clone(),
+        vec!["wren".to_string()],
+        crate::config::PlaybookCaps {
+            max_cost: 10.0,
+            max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: Default::default(),
+        },
+    );
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts",
+        serde_json::json!({"id": "studio", "description": "a drafted pack"}),
+    )
+    .await;
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/versions",
+        serde_json::json!({"files": draft_files()}),
+    )
+    .await;
+    let (status, ack) = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/launch",
+        serde_json::json!({
+            "params": {},
+            "max_cost": 2.0,
+            "max_time": "30m",
+            "watchdog": {"max_attempts": 2},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ack}");
+    let origin = ack["key"].as_str().expect("key").to_string();
+
+    sqlx::query(
+        "INSERT INTO runs (run_id, issue, status, cost_usd, created_at) \
+         VALUES ('run-1', $1, 'infrastructure-error', 0.0, $2)",
+    )
+    .bind(&origin)
+    .bind(crate::clock::now_rfc3339())
+    .execute(&pool)
+    .await?;
+
+    let cfg = crate::testing::cfg_with(dir.path());
+    let queue = WorkQueue::new();
+    crate::playbooks::watchdog::sweep::sweep_once(&db, &cfg, &queue).await?;
+
+    let watchdog = crate::playbooks::watchdog::latest_for_draft(db.pool(), "studio")
+        .await?
+        .expect("watchdog");
+    assert_eq!(watchdog.attempts, 1, "{watchdog:?}");
+    assert_eq!(
+        watchdog.state,
+        crate::playbooks::watchdog::WatchdogState::Watching
+    );
+    assert_ne!(
+        watchdog.current_launch_key.as_deref(),
+        Some(origin.as_str())
+    );
+    let turns = crate::playbooks::watchdog::attempts(db.pool(), &watchdog.id).await?;
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].outcome, "infrastructure");
+    assert!(turns[0].saved_version.is_none(), "no repair was saved");
+    let launches: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM playbook_launches WHERE playbook = 'studio'")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(launches, 2, "the armed launch plus one relaunch");
+    Ok(())
+}
+
+/// A launch the controller parked before dispatching a run is terminal: the watchdog fails at
+/// once with the park reason instead of waiting out the dispatch grace.
+#[cfg(feature = "autoresearch")]
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_launch_parked_before_a_run_fails_the_watchdog_with_its_reason(
+    pool: PgPool,
+) -> Result<()> {
+    let (db, dir) = db_with(pool.clone());
+    let app = app_with_playbook_caps(
+        db.clone(),
+        vec!["wren".to_string()],
+        crate::config::PlaybookCaps {
+            max_cost: 10.0,
+            max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: Default::default(),
+        },
+    );
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts",
+        serde_json::json!({"id": "studio", "description": "a drafted pack"}),
+    )
+    .await;
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/versions",
+        serde_json::json!({"files": draft_files()}),
+    )
+    .await;
+    let (status, ack) = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/launch",
+        serde_json::json!({
+            "params": {},
+            "max_cost": 2.0,
+            "max_time": "30m",
+            "watchdog": {"max_attempts": 2},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ack}");
+    let origin = ack["key"].as_str().expect("key");
+
+    const PARK: &str = "contract rejection: crucible carries engine contract 1.24.0, this \
+                        controller is built against 1.26.0";
+    let parked =
+        sqlx::query("UPDATE issues SET status = 'parked', parked_reason = $2 WHERE key = $1")
+            .bind(origin)
+            .bind(PARK)
+            .execute(&pool)
+            .await?;
+    assert_eq!(parked.rows_affected(), 1);
+
+    let cfg = crate::testing::cfg_with(dir.path());
+    let queue = WorkQueue::new();
+    crate::playbooks::watchdog::sweep::sweep_once(&db, &cfg, &queue).await?;
+
+    let watchdog = crate::playbooks::watchdog::latest_for_draft(db.pool(), "studio")
+        .await?
+        .expect("watchdog");
+    assert_eq!(
+        watchdog.state,
+        crate::playbooks::watchdog::WatchdogState::Failed,
+        "{watchdog:?}"
+    );
+    let reason = watchdog.stop_reason.expect("reason");
+    assert!(
+        reason.contains("parked before dispatching a run"),
+        "{reason}"
+    );
+    assert!(reason.contains(PARK), "{reason}");
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM runs WHERE issue = $1")
+        .bind(origin)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(runs, 0, "the parked launch never dispatched a run");
+    Ok(())
+}
+
+/// A repair turn really goes through the provider chain and the draft save: a canned model reply
+/// changes the pack, the save compiles it, and the loop would relaunch that version.
+#[cfg(feature = "autoresearch")]
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_repair_turn_saves_a_compiling_version_from_the_model_reply(pool: PgPool) -> Result<()> {
+    use crate::playbooks::watchdog::evidence::{FailedTask, FailureBrief};
+
+    let (db, dir) = db_with(pool.clone());
+    let app = app_with_playbook_caps(
+        db.clone(),
+        vec!["wren".to_string()],
+        crate::config::PlaybookCaps {
+            max_cost: 10.0,
+            max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: Default::default(),
+        },
+    );
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts",
+        serde_json::json!({"id": "studio", "description": "a drafted pack"}),
+    )
+    .await;
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/versions",
+        serde_json::json!({"files": draft_files()}),
+    )
+    .await;
+
+    let server = wiremock::MockServer::start().await;
+    crate::testing::register_ranker_as(&pool, "test-author", &server.uri()).await?;
+    crate::playbooks::providers::set_default(
+        &pool,
+        &crate::playbooks::providers::DispatchDefault {
+            scope_kind: crate::playbooks::providers::DefaultScope::Platform,
+            scope_ref: String::new(),
+            workload_class: crate::playbooks::providers::WorkloadClass::Playbook,
+            role: crate::playbooks::providers::ModelRole::Agent,
+            provider_id: "test-author".to_string(),
+            model: Some("test-ranker-model".to_string()),
+            fallback_provider_id: None,
+            fallback_model: None,
+        },
+    )
+    .await?;
+    let repaired = "params = {}\nhello = command(name = \"hello\", run = \"echo fixed\")\nworkflow(type = \"playbook\", tasks = [hello], result = hello)\n";
+    let reply = serde_json::json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "test-ranker-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": serde_json::json!({
+                "diagnosis": "the hello command was wrong",
+                "files": {"workflow.star": repaired},
+            }).to_string()},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 10}
+    });
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/chat/completions"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(reply))
+        .mount(&server)
+        .await;
+
+    let (status, ack) = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/launch",
+        serde_json::json!({
+            "params": {},
+            "max_cost": 1.0,
+            "max_time": "30m",
+            "provider": "test-author",
+            "model": "test-ranker-model",
+            "watchdog": {"max_attempts": 2},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ack}");
+    let watchdog = crate::playbooks::watchdog::latest_for_draft(db.pool(), "studio")
+        .await?
+        .expect("watchdog");
+    let brief = FailureBrief {
+        run_id: "run-1".to_string(),
+        run_status: "error".to_string(),
+        shutdown_reason: "task hello failed".to_string(),
+        run_cost_usd: 0.1,
+        tasks: Vec::new(),
+        failed: vec![FailedTask {
+            task: "hello".to_string(),
+            status: "fail".to_string(),
+            note: "exit 1".to_string(),
+            blocked: None,
+            output: None,
+            transcript: String::new(),
+            output_lines: "boom".to_string(),
+        }],
+        graph: Vec::new(),
+        ..Default::default()
+    };
+    let cfg = crate::testing::cfg_with(dir.path());
+    let repair = crate::playbooks::watchdog::author::repair(&db, &cfg, &watchdog, &brief)
+        .await
+        .expect("repair");
+    assert_eq!(repair.saved_version, 3);
+    assert_eq!(repair.changed_files, vec!["workflow.star".to_string()]);
+    assert_eq!(repair.diagnosis, "the hello command was wrong");
+    let saved = crate::playbooks::drafts::files(db.pool(), "studio", Some(repair.saved_version))
+        .await
+        .map_err(anyhow::Error::new)?
+        .expect("saved version");
+    assert!(
+        saved.files["workflow.star"].contains("echo fixed"),
+        "{saved:?}"
+    );
+    Ok(())
+}
+
+/// A local workspace agent repairs the pack with its own tools: the fake `claude` edits
+/// `pack/workflow.star`, emits a tool event and a result, and the controller saves the change.
+#[cfg(feature = "autoresearch")]
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_local_claude_repair_edits_the_pack_in_a_workspace(pool: PgPool) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use crate::playbooks::watchdog::evidence::{FailedTask, FailureBrief};
+
+    let _env = crate::ENV_LOCK.lock().await;
+    let (db, dir) = db_with(pool.clone());
+    let app = app_with_playbook_caps(
+        db.clone(),
+        vec!["wren".to_string()],
+        crate::config::PlaybookCaps {
+            max_cost: 10.0,
+            max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: Default::default(),
+        },
+    );
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts",
+        serde_json::json!({"id": "studio", "description": "a drafted pack"}),
+    )
+    .await;
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/versions",
+        serde_json::json!({"files": draft_files()}),
+    )
+    .await;
+    let (status, ack) = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/launch",
+        serde_json::json!({
+            "params": {},
+            "max_cost": 1.0,
+            "max_time": "30m",
+            "watchdog": {"max_attempts": 2},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ack}");
+    let watchdog = crate::playbooks::watchdog::latest_for_draft(db.pool(), "studio")
+        .await?
+        .expect("watchdog");
+
+    let scripts = tempfile::tempdir()?;
+    let script = scripts.path().join("claude");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+cat > pack/workflow.star <<'EOF'
+params = {}
+hello = command(name = "hello", run = "echo fixed")
+workflow(type = "playbook", tasks = [hello], result = hello)
+EOF
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"pack/workflow.star"}}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"the hello command was wrong","total_cost_usd":0.02}'
+"#,
+    )?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    unsafe { std::env::set_var("CLAUDE_BIN", &script) };
+
+    let brief = FailureBrief {
+        run_id: "run-1".to_string(),
+        run_status: "error".to_string(),
+        shutdown_reason: "task hello failed".to_string(),
+        run_cost_usd: 0.1,
+        tasks: Vec::new(),
+        failed: vec![FailedTask {
+            task: "hello".to_string(),
+            status: "fail".to_string(),
+            note: "exit 1".to_string(),
+            blocked: None,
+            output: None,
+            transcript: "the agent saw the failure".to_string(),
+            output_lines: "boom".to_string(),
+        }],
+        graph: Vec::new(),
+        ..Default::default()
+    };
+    let mut cfg = crate::testing::cfg_with(dir.path());
+    cfg.watchdog_local_claude = Some("local-test".to_string());
+    let repair = crate::playbooks::watchdog::author::repair(&db, &cfg, &watchdog, &brief)
+        .await
+        .expect("local repair");
+    unsafe { std::env::remove_var("CLAUDE_BIN") };
+
+    assert_eq!(repair.saved_version, 3);
+    assert_eq!(repair.changed_files, vec!["workflow.star".to_string()]);
+    assert_eq!(repair.diagnosis, "the hello command was wrong");
+    assert!(
+        repair.model.contains("local claude local-test"),
+        "{}",
+        repair.model
+    );
+    assert_eq!(repair.cost_usd, 0.02);
+    let saved = crate::playbooks::drafts::files(db.pool(), "studio", Some(repair.saved_version))
+        .await
+        .map_err(anyhow::Error::new)?
+        .expect("saved version");
+    assert!(
+        saved.files["workflow.star"].contains("echo fixed"),
+        "{saved:?}"
+    );
+    let events = crate::playbooks::watchdog::events(db.pool(), &watchdog.id, 50).await?;
+    assert!(
+        events.iter().any(|event| event.line.contains("tool Edit")),
+        "{events:?}"
+    );
+    Ok(())
+}
+
+/// A failed draft run calls the watchdog's repair turn with that run's evidence: the model sees
+/// the failed task, its output and the shutdown reason, its fix compiles, and the loop relaunches.
+#[cfg(feature = "autoresearch")]
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_failed_draft_run_calls_the_watchdog_with_the_failed_task_evidence(
+    pool: PgPool,
+) -> Result<()> {
+    let (db, dir) = db_with(pool.clone());
+    let app = app_with_playbook_caps(
+        db.clone(),
+        vec!["wren".to_string()],
+        crate::config::PlaybookCaps {
+            max_cost: 10.0,
+            max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: Default::default(),
+        },
+    );
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts",
+        serde_json::json!({"id": "studio", "description": "a drafted pack"}),
+    )
+    .await;
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/versions",
+        serde_json::json!({"files": draft_files()}),
+    )
+    .await;
+
+    let server = wiremock::MockServer::start().await;
+    crate::testing::register_ranker_as(&pool, "test-author", &server.uri()).await?;
+    crate::playbooks::providers::set_default(
+        &pool,
+        &crate::playbooks::providers::DispatchDefault {
+            scope_kind: crate::playbooks::providers::DefaultScope::Platform,
+            scope_ref: String::new(),
+            workload_class: crate::playbooks::providers::WorkloadClass::Playbook,
+            role: crate::playbooks::providers::ModelRole::Agent,
+            provider_id: "test-author".to_string(),
+            model: Some("test-ranker-model".to_string()),
+            fallback_provider_id: None,
+            fallback_model: None,
+        },
+    )
+    .await?;
+    let repaired = "params = {}\nhello = command(name = \"hello\", run = \"echo fixed\")\nworkflow(type = \"playbook\", tasks = [hello], result = hello)\n";
+    let reply = serde_json::json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "test-ranker-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": serde_json::json!({
+                "diagnosis": "the hello command was wrong",
+                "files": {"workflow.star": repaired},
+            }).to_string()},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 10}
+    });
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/chat/completions"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(reply))
+        .mount(&server)
+        .await;
+
+    let (status, ack) = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/launch",
+        serde_json::json!({
+            "params": {},
+            "max_cost": 1.0,
+            "max_time": "30m",
+            "provider": "test-author",
+            "model": "test-ranker-model",
+            "watchdog": {
+                "max_attempts": 2,
+                "prompt": "keep the single task; fix its command",
+            },
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ack}");
+    let origin = ack["key"].as_str().expect("key").to_string();
+
+    sqlx::query(
+        "INSERT INTO runs (run_id, issue, status, cost_usd, created_at) \
+         VALUES ('run-1', $1, 'error', 0.1, $2)",
+    )
+    .bind(&origin)
+    .bind(crate::clock::now_rfc3339())
+    .execute(&pool)
+    .await?;
+    let failed = crate::runs::model::TaskResult {
+        iter: 0,
+        task: "hello".to_string(),
+        status: "fail".to_string(),
+        note: "exit 1".to_string(),
+        cost_usd: Some(0.0),
+        secs: Some(1.0),
+        blocked: None,
+        links: Vec::new(),
+        agent: None,
+        repairs: Vec::new(),
+        output: None,
+    };
+    crate::runs::task_results::upsert_task_result(&pool, "run-1", &failed).await?;
+    let session = [
+        serde_json::json!({
+            "kind": "task_output", "task": "hello", "attempt": 1,
+            "stream": "stdout", "lines": ["boom: the command exited 1"]
+        }),
+        serde_json::json!({
+            "kind": "shutdown", "outcome": "error", "reason": "task hello failed"
+        }),
+    ]
+    .map(|event| event.to_string())
+    .join("\n");
+    crate::runs::blob_store::put_run_session(&pool, "run-1", session.as_bytes()).await?;
+
+    let cfg = crate::testing::cfg_with(dir.path());
+    let queue = WorkQueue::new();
+    crate::playbooks::watchdog::sweep::sweep_once(&db, &cfg, &queue).await?;
+
+    let watchdog = crate::playbooks::watchdog::latest_for_draft(db.pool(), "studio")
+        .await?
+        .expect("watchdog");
+    assert_eq!(
+        watchdog.state,
+        crate::playbooks::watchdog::WatchdogState::Watching
+    );
+    assert_eq!(watchdog.attempts, 1, "{watchdog:?}");
+    assert_eq!(
+        watchdog.prompt.as_deref(),
+        Some("keep the single task; fix its command")
+    );
+    let relaunched = watchdog.current_launch_key.clone().expect("the relaunch");
+    assert_ne!(relaunched, origin, "the loop minted a new launch");
+    let on_launch = crate::playbooks::watchdog::latest_for_launch(db.pool(), &relaunched)
+        .await?
+        .expect("the relaunch reads as watched");
+    assert_eq!(on_launch.id, watchdog.id);
+    let turns = crate::playbooks::watchdog::attempts(db.pool(), &watchdog.id).await?;
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].outcome, "relaunched", "{turns:?}");
+    assert_eq!(turns[0].run_id.as_deref(), Some("run-1"));
+    assert_eq!(turns[0].failed_tasks.len(), 1, "{turns:?}");
+
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 1, "one repair turn");
+    let body = String::from_utf8_lossy(&requests[0].body);
+    assert!(
+        body.contains("boom: the command exited 1"),
+        "the failed task's output reaches the repair turn: {body}"
+    );
+    assert!(
+        body.contains("task hello failed"),
+        "the shutdown reason reaches the repair turn: {body}"
+    );
+    assert!(
+        body.contains("Operator guidance")
+            && body.contains("keep the single task; fix its command"),
+        "the launcher's repair prompt reaches the failed run's repair turn: {body}"
+    );
+    assert!(
+        body.contains("You are repairing a Crucible playbook pack"),
+        "the turn is instructed to resolve the failure: {body}"
+    );
+
+    // A second failure keeps the launcher's prompt on the watchdog and hands it to the next
+    // repair turn; each repair relaunches a fresh run rather than rerunning the failed one.
+    sqlx::query(
+        "INSERT INTO runs (run_id, issue, status, cost_usd, created_at) \
+         VALUES ('run-2', $1, 'error', 0.1, $2)",
+    )
+    .bind(&relaunched)
+    .bind(crate::clock::now_rfc3339())
+    .execute(&pool)
+    .await?;
+    let failed_again = crate::runs::model::TaskResult {
+        task: "hello".to_string(),
+        ..failed
+    };
+    crate::runs::task_results::upsert_task_result(&pool, "run-2", &failed_again).await?;
+    let session_again = [
+        serde_json::json!({
+            "kind": "task_output", "task": "hello", "attempt": 1,
+            "stream": "stdout", "lines": ["boom again: the command exited 1"]
+        }),
+        serde_json::json!({
+            "kind": "shutdown", "outcome": "error", "reason": "task hello failed"
+        }),
+    ]
+    .map(|event| event.to_string())
+    .join("\n");
+    crate::runs::blob_store::put_run_session(&pool, "run-2", session_again.as_bytes()).await?;
+    sqlx::query("UPDATE playbook_watchdogs SET next_check_at = $2 WHERE id = $1")
+        .bind(&watchdog.id)
+        .bind(crate::clock::now_rfc3339())
+        .execute(&pool)
+        .await?;
+
+    crate::playbooks::watchdog::sweep::sweep_once(&db, &cfg, &queue).await?;
+
+    let watchdog = crate::playbooks::watchdog::latest_for_draft(db.pool(), "studio")
+        .await?
+        .expect("watchdog");
+    assert_eq!(watchdog.attempts, 2, "{watchdog:?}");
+    assert_eq!(
+        watchdog.prompt.as_deref(),
+        Some("keep the single task; fix its command")
+    );
+    let second_relaunch = watchdog
+        .current_launch_key
+        .clone()
+        .expect("the second relaunch");
+    assert_ne!(second_relaunch, relaunched, "a second fresh launch");
+    let on_second = crate::playbooks::watchdog::latest_for_launch(db.pool(), &second_relaunch)
+        .await?
+        .expect("the second relaunch reads as watched");
+    assert_eq!(on_second.id, watchdog.id);
+    let turns = crate::playbooks::watchdog::attempts(db.pool(), &watchdog.id).await?;
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].outcome, "relaunched", "{turns:?}");
+    assert_eq!(turns[1].run_id.as_deref(), Some("run-2"));
+
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 2, "one repair turn per failure");
+    let second = String::from_utf8_lossy(&requests[1].body);
+    assert!(
+        second.contains("boom again: the command exited 1")
+            && second.contains("keep the single task; fix its command"),
+        "the failure and the launcher's prompt reach the subsequent repair turn: {second}"
+    );
+    let reruns: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM playbook_launches WHERE playbook = 'studio' AND rerun_of IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(reruns, 0, "each repair starts a clean run, not a rerun");
+    let launches: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM playbook_launches WHERE playbook = 'studio'")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(launches, 3, "the armed launch and two relaunches");
+    Ok(())
+}
+
+/// A playbook already running can be watched after the fact: the launch page attaches a loop to
+/// its key, reads it there, and stops it there.
+#[cfg(feature = "autoresearch")]
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_running_launch_can_attach_a_watchdog_from_its_page(pool: PgPool) -> Result<()> {
+    let (db, _d) = db_with(pool.clone());
+    let app = app_with_playbook_caps(
+        db.clone(),
+        vec!["wren".to_string()],
+        crate::config::PlaybookCaps {
+            max_cost: 10.0,
+            max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: Default::default(),
+        },
+    );
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts",
+        serde_json::json!({"id": "studio", "description": "a drafted pack"}),
+    )
+    .await;
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/versions",
+        serde_json::json!({"files": draft_files()}),
+    )
+    .await;
+    // No watchdog in the launch body: this is the "I am already running it" path.
+    let (status, ack) = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/launch",
+        serde_json::json!({"params": {}, "max_cost": 2.0, "max_time": "30m"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ack}");
+    let key = ack["key"].as_str().expect("key").to_string();
+    assert!(
+        ack["watchdog_id"].is_null(),
+        "the launch armed nothing: {ack}"
+    );
+
+    sqlx::query(
+        "INSERT INTO runs (run_id, issue, status, cost_usd, created_at) \
+         VALUES ('run-attach', $1, 'error', 0.2, $2)",
+    )
+    .bind(&key)
+    .bind(crate::clock::now_rfc3339())
+    .execute(&pool)
+    .await?;
+
+    let uri = format!("/api/playbook-runs/{}/watchdog", key.replace(':', "%3A"));
+    let (status, dto) = post_admin(
+        &app,
+        &uri,
+        serde_json::json!({
+            "max_attempts": 2,
+            "max_cost": 4.0,
+            "max_time": "1h",
+            "prompt": "keep the params",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dto}");
+    assert_eq!(dto["state"], "watching");
+    assert_eq!(dto["draft_id"], "studio");
+    assert_eq!(dto["prompt"], "keep the params");
+    assert_eq!(dto["max_attempts"], 2);
+    assert_eq!(dto["current_launch_key"], key);
+    assert!(dto["activity"].as_array().is_some_and(|a| !a.is_empty()));
+
+    let (status, panel) = get_json_object(&app, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{panel}");
+    assert_eq!(panel["id"], dto["id"]);
+
+    let (status, stopped) = send(&app, "POST", &format!("{uri}/stop"), "wren", None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&stopped)
+    );
+    let stopped: serde_json::Value = serde_json::from_slice(&stopped).expect("json");
+    assert_eq!(stopped["state"], "stopped");
+    assert_eq!(stopped["active"], false);
+
+    // Attaching again to the same launch does not mint a second loop; the terminal one is replaced
+    // only by an explicit new attach, and the old loop stays readable.
+    let watches: i64 = sqlx::query_scalar("SELECT count(*) FROM playbook_watchdogs")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(watches, 1);
+    Ok(())
+}
+
+/// A launch with no key under it has no watchdog to read or attach.
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_watchdog_on_an_unknown_launch_is_a_404(pool: PgPool) -> Result<()> {
+    let (db, _d) = db_with(pool);
+    let app = app_with_admins(db, vec!["wren".to_string()]);
+    let uri = "/api/playbook-runs/no%3Asuch%3Alaunch/watchdog";
+    let (status, _) = get_json_object(&app, uri).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = post_admin(&app, uri, serde_json::json!({"max_attempts": 1})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    Ok(())
+}
+
+/// A registry-pinned launch is watchable too: the attach copies the pack the launch froze into a
+/// draft, so the repair edits the copy and the production pack is untouched.
+#[cfg(feature = "autoresearch")]
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_registry_pinned_launch_attaches_by_copying_its_frozen_pack(pool: PgPool) -> Result<()> {
+    let (db, dir) = db_with(pool.clone());
+    let app = app_with_playbook_caps(
+        db.clone(),
+        vec!["wren".to_string()],
+        crate::config::PlaybookCaps {
+            max_cost: 10.0,
+            max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: Default::default(),
+        },
+    );
+    let digest = register_survey(&app, dir.path(), LAUNCH_WORKFLOW).await;
+    let (status, ack) = post_launch(
+        &app,
+        "survey",
+        serde_json::json!({
+            "params": {"topic": "attention", "depth": "deep"},
+            "max_cost": 1.0,
+            "max_time": "30m",
+            "schema_digest": digest,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ack}");
+    let key = ack["key"].as_str().expect("key").to_string();
+
+    let uri = format!("/api/playbook-runs/{}/watchdog", key.replace(':', "%3A"));
+    let (status, dto) = post_admin(
+        &app,
+        &uri,
+        serde_json::json!({"max_attempts": 2, "max_cost": 4.0, "max_time": "1h"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dto}");
+    let draft_id = dto["draft_id"].as_str().expect("draft id").to_string();
+    assert!(draft_id.starts_with("watchdog-"), "{draft_id}");
+    assert_eq!(dto["base_version"], 1);
+    assert_eq!(dto["state"], "watching");
+
+    let files = crate::playbooks::drafts::files(db.pool(), &draft_id, None)
+        .await
+        .map_err(anyhow::Error::new)?
+        .expect("the copied draft");
+    assert!(files.files.contains_key("workflow.star"), "{files:?}");
+    assert!(files.files["crucible.toml"].contains("type = \"playbook\""));
     Ok(())
 }

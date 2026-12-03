@@ -654,6 +654,9 @@ pub struct PlaybookLaunchAck {
     /// The capability preflight this launch passed: the resolved digest, what it matched, and
     /// the warnings it proceeds under (an unverified-image override among them).
     pub image: crate::playbooks::preflight::ImagePreflight,
+    /// The watchdog a draft launch armed, null for every other launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchdog_id: Option<String>,
 }
 
 /// Launch a registered playbook: validate the supplied values against the pack's stored schema,
@@ -851,6 +854,7 @@ pub(crate) async fn launch_playbook(
             actor: saver.actor,
             exposure: None,
             image,
+            watchdog_id: None,
         }),
     )
         .into_response()

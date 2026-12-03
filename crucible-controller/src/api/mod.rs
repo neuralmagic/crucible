@@ -118,6 +118,8 @@ pub(crate) mod tests;
         crate::playbooks::api::drafts::launch_playbook_draft,
         crate::playbooks::api::drafts::graduate_playbook_draft,
         crate::playbooks::api::drafts::publish_playbook_draft,
+        crate::playbooks::api::watchdog::get_draft_watchdog,
+        crate::playbooks::api::watchdog::stop_draft_watchdog,
         crate::playbooks::api::registry::list_playbooks,
         crate::playbooks::api::registry::get_playbook,
         crate::playbooks::api::registry::get_playbook_schema,
@@ -125,6 +127,9 @@ pub(crate) mod tests;
         crate::launches::api::playbook_runs::list_playbook_runs,
         crate::launches::api::playbook_runs::get_playbook_run,
         crate::launches::api::playbook_runs::cancel_playbook_run,
+        crate::launches::api::playbook_runs::get_launch_watchdog,
+        crate::launches::api::playbook_runs::attach_launch_watchdog,
+        crate::launches::api::playbook_runs::stop_launch_watchdog,
         crate::launches::api::playbook_runs::create_one_shot,
         crate::launches::api::playbook_runs::list_one_shots,
         crate::launches::api::playbook_runs::cancel_one_shot,
@@ -256,6 +261,10 @@ pub(crate) mod tests;
         crate::playbooks::preflight::RankedImage,
         crate::playbooks::preflight::ExcludedImage,
         crate::playbooks::api::images::RankImagesBody,
+        crate::playbooks::api::watchdog::WatchdogRequestDto,
+        crate::playbooks::api::watchdog::WatchdogDto,
+        crate::playbooks::api::watchdog::WatchdogAttemptDto,
+        crate::playbooks::api::watchdog::WatchdogEventDto,
         dto::CandidateDto,
         dto::RunDetail,
         dto::PlanTaskDto,
@@ -583,6 +592,10 @@ pub fn router(state: ApiState) -> Router {
         .routes(routes!(
             crate::playbooks::api::drafts::publish_playbook_draft
         ))
+        .routes(routes!(crate::playbooks::api::watchdog::get_draft_watchdog))
+        .routes(routes!(
+            crate::playbooks::api::watchdog::stop_draft_watchdog
+        ))
         .routes(routes!(crate::playbooks::api::drafts::get_co_draft_skill))
         .routes(routes!(crate::playbooks::api::drafts::get_co_draft))
         .routes(routes!(crate::playbooks::api::registry::list_playbooks))
@@ -599,6 +612,15 @@ pub fn router(state: ApiState) -> Router {
         ))
         .routes(routes!(
             crate::launches::api::playbook_runs::cancel_playbook_run
+        ))
+        .routes(routes!(
+            crate::launches::api::playbook_runs::get_launch_watchdog
+        ))
+        .routes(routes!(
+            crate::launches::api::playbook_runs::attach_launch_watchdog
+        ))
+        .routes(routes!(
+            crate::launches::api::playbook_runs::stop_launch_watchdog
         ))
         .routes(routes!(
             crate::launches::api::playbook_runs::create_one_shot

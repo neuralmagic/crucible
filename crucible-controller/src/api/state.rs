@@ -258,6 +258,11 @@ impl ApiState {
             playbook_caps: crate::config::PlaybookCaps {
                 max_cost: cfg.playbook_max_cost_cap,
                 max_time: cfg.playbook_max_time_cap.clone(),
+                watchdog: crate::config::WatchdogCaps {
+                    max_attempts: cfg.playbook_watchdog_max_attempts,
+                    max_cost: cfg.playbook_watchdog_max_cost,
+                    max_time: cfg.playbook_watchdog_max_time.clone(),
+                },
             },
             dispatch: crate::playbooks::dispatch::DispatchCapability::from_cfg(cfg),
             default_cluster: cfg.dispatch_cluster.clone(),
@@ -476,7 +481,8 @@ pub enum ApiError {
         action: crate::authz::action::Action,
         decision: crate::authz::decision::Decision,
     },
-    /// Something unplanned went wrong: a 500 that logs the error chain and names none of it.
+    /// Something unplanned went wrong: a 500 that logs the error chain under a request id and
+    /// answers with that id, naming none of the chain.
     Internal(anyhow::Error),
 }
 
@@ -524,10 +530,15 @@ impl IntoResponse for ApiError {
                     .into_response();
             }
             ApiError::Internal(e) => {
-                tracing::error!(error = format!("{e:#}"), "request failed");
+                let request_id = uuid::Uuid::now_v7();
+                tracing::error!(
+                    request_id = %request_id,
+                    error = format!("{e:#}"),
+                    "request failed"
+                );
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal error".to_string(),
+                    format!("internal error (request id {request_id}; see the controller log)"),
                 )
             }
         };
@@ -619,7 +630,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_internal_error_answers_a_fixed_body_and_logs_its_chain() {
+    async fn an_internal_error_answers_its_request_id_and_logs_its_chain() {
         let log = Log::default();
         let writer = log.clone();
         let dispatch = tracing::Dispatch::new(
@@ -645,11 +656,18 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        assert_eq!(&body[..], br#"{"error":"internal error"}"#);
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let message = body["error"].as_str().unwrap();
+        let request_id = message
+            .strip_prefix("internal error (request id ")
+            .and_then(|rest| rest.strip_suffix("; see the controller log)"))
+            .unwrap();
+        assert!(!request_id.is_empty());
 
         let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         assert!(logged.contains("ERROR"), "{logged}");
         assert!(logged.contains("request failed"), "{logged}");
+        assert!(logged.contains(request_id), "{logged}");
         assert!(
             logged.contains("listing the api keys: connection reset by peer"),
             "{logged}"

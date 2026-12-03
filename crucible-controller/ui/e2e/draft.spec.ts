@@ -837,3 +837,117 @@ test.describe('editor preferences', () => {
     await expect(excluded).toContainText('unverified');
   });
 });
+
+/// The watchdog panel is the visible half of the unattended loop: state, attempts, the repair
+/// turn's narration, and the stop button. The stop is terminal and the panel reflects it without a
+/// reload.
+test('a watchdog panel shows the live loop and stops it', async ({ page }) => {
+  await stubApi(page);
+  const active = {
+    id: 'wd_1',
+    draft_id: 'studio',
+    state: 'authoring',
+    created_by: 'wren',
+    created_at: '2026-12-03T00:00:00Z',
+    updated_at: '2026-12-03T00:05:00Z',
+    max_attempts: 3,
+    attempts: 1,
+    max_cost: 10,
+    spent_usd: 2,
+    max_time: '2h',
+    deadline_at: '2026-12-03T02:00:00Z',
+    current_launch_key: 'playbook:studio:1',
+    current_run_id: 'RUN-0412',
+    base_version: 1,
+    produced_version: 2,
+    stop_requested: false,
+    stop_reason: null,
+    last_outcome: 'error',
+    active: true,
+    turns: [
+      {
+        attempt: 1,
+        launch_key: 'playbook:studio:1',
+        run_id: 'RUN-0412',
+        run_status: 'error',
+        run_cost_usd: 1,
+        base_version: 1,
+        saved_version: 2,
+        outcome: 'relaunched',
+        diagnosis: 'the hello command exits early',
+        changed_files: ['workflow.star'],
+        failed_tasks: [{ task: 'hello', status: 'fail', note: 'exit 1' }],
+        author_model: 'test/model',
+        author_cost_usd: 1,
+        compile_diagnostics: [],
+        started_at: '2026-12-03T00:04:00Z',
+        ended_at: '2026-12-03T00:05:00Z',
+      },
+    ],
+    activity: [
+      {
+        seq: 1,
+        at: '2026-12-03T00:04:00Z',
+        attempt: 1,
+        kind: 'author',
+        line: 'repairing version 1 from 1 failed task(s)',
+      },
+    ],
+  };
+  const stopped = {
+    ...active,
+    state: 'stopped',
+    active: false,
+    stop_requested: true,
+    stop_reason: 'stopped by wren',
+  };
+  let isStopped = false;
+  await page.route('**/api/playbook-drafts/studio/watchdog', (route: Route) =>
+    route.request().method() === 'GET'
+      ? route.fulfill({ status: 200, json: isStopped ? stopped : active })
+      : route.fallback(),
+  );
+  await page.route('**/api/playbook-drafts/studio/watchdog/stop', (route: Route) => {
+    isStopped = true;
+    return route.fulfill({ status: 200, json: stopped });
+  });
+  await ready(page, STUDIO);
+
+  const panel = page.getByTestId('watchdog-panel');
+  await expect(panel).toBeVisible();
+  await expect(panel.getByText('repairing the playbook')).toBeVisible();
+  await expect(page.getByTestId('watchdog-activity')).toContainText(
+    'repairing version 1 from 1 failed task(s)',
+  );
+  await expect(panel.getByText('hello: fail — exit 1').first()).toBeVisible();
+
+  await panel.getByRole('button', { name: 'Stop watchdog' }).click();
+  await expect(panel.getByText('stopped by wren')).toBeVisible();
+  await expect(panel.getByRole('button', { name: 'Stop watchdog' })).toHaveCount(0);
+});
+
+/// The watchdog toggle opens the loop's knobs and its repair prompt, and the prompt rides the
+/// launch body.
+test('the launch form turns on a watchdog with a repair prompt', async ({ page }) => {
+  await stubApi(page);
+  await ready(page, STUDIO);
+
+  await expect(page.getByLabel('Watchdog repair prompt (optional)')).toHaveCount(0);
+  await page.getByText('Watchdog this draft', { exact: true }).click();
+  await expect(page.getByLabel('Relaunches')).toBeVisible();
+  const prompt = page.getByLabel('Watchdog repair prompt (optional)');
+  await expect(prompt).toBeVisible();
+  await prompt.fill('keep the graph and params; the command is the failing part');
+
+  let sent: Record<string, unknown> | null = null;
+  await page.route('**/api/playbook-drafts/studio/launch', (route: Route) => {
+    const body = route.request().postDataJSON();
+    sent = typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : null;
+    return route.fulfill({ status: 201, json: { key: 'playbook:studio:1' } });
+  });
+  await page.getByRole('button', { name: 'Launch draft' }).click();
+  await expect.poll(() => sent !== null).toBe(true);
+  expect(sent?.['watchdog']).toMatchObject({
+    prompt: 'keep the graph and params; the command is the failing part',
+  });
+});

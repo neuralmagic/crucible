@@ -167,6 +167,12 @@ controller-local port="8870" user=env_var("USER"):
         RUST_LOG="${RUST_LOG:-info}" \
         "$bin/crucible-controller" autopilot
 
+# Run the development watchdog locally: a controller with an embedded Postgres and the local
+# playbook executor, a scripted repair provider, and a draft whose first run fails. `--once` runs
+# the whole loop and exits 0 only when the playbook passes; see examples/watchdog-local/README.md.
+watchdog-local *args:
+    ./examples/watchdog-local/up.sh {{args}}
+
 # The ci call dispatches CALLS_DEMO_REPO (owner/name) with the linked GitHub token, else `gh auth token`.
 # Save examples/calls/{child,parent} as drafts on `just controller-local`, launch the parent.
 calls-example port="8870" max_cost="1" max_time="30m":

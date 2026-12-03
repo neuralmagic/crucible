@@ -55,6 +55,10 @@ pub struct Wiring {
     /// The due-time triggers the launch loop drives. `None` runs no launch loop.
     launches: Option<Arc<dyn DueSource>>,
     calls: Option<Arc<dyn DueSource>>,
+    /// The development watchdog's sweep, when this build can repair drafts. The leader alone runs
+    /// it, like every other loop.
+    #[cfg(feature = "autoresearch")]
+    watchdog: Option<WatchdogWiring>,
     /// Fresh non-terminal keys for the manual reconcile-now pass (the API's kick-it-now button):
     /// the pass runs a discovery poll AND a full re-enqueue, so stuck rows re-drive immediately
     /// instead of waiting out the cadence.
@@ -227,8 +231,21 @@ pub async fn assemble(
         completions,
         launches: Some(launches),
         calls: Some(calls),
+        #[cfg(feature = "autoresearch")]
+        watchdog: Some(WatchdogWiring {
+            db: db.clone(),
+            cfg: cfg.clone(),
+        }),
         reenqueue_all,
     }
+}
+
+/// What the watchdog sweep needs: the ledger, the provider/config pin resolution, and the queue a
+/// relaunch enqueues into (the queue itself is the daemon's own handle).
+#[cfg(feature = "autoresearch")]
+pub struct WatchdogWiring {
+    pub db: crate::client::Db,
+    pub cfg: crate::config::ControllerCfg,
 }
 
 /// The sources the deploy profile's agent features add: the sweep of isolated gateways, only when
@@ -676,6 +693,8 @@ pub async fn run_led(
         completions,
         launches,
         calls,
+        #[cfg(feature = "autoresearch")]
+        watchdog,
         reenqueue_all,
     } = wiring;
 
@@ -740,6 +759,13 @@ pub async fn run_led(
             },
             launch_wake.clone(),
         ));
+    }
+    #[cfg(feature = "autoresearch")]
+    if let Some(watchdog) = watchdog {
+        let watchdog_queue = queue.clone();
+        sources.spawn(async move {
+            crate::playbooks::watchdog::sweep::run(watchdog.db, watchdog.cfg, watchdog_queue).await;
+        });
     }
     if let Some(calls) = calls {
         let hold = match cfg.discovery_interval_fn.clone() {
@@ -1255,6 +1281,8 @@ mod tests {
             completions,
             launches,
             calls: None,
+            #[cfg(feature = "autoresearch")]
+            watchdog: None,
             reenqueue_all: Arc::new(move || {
                 let keys = reenqueue_keys.clone();
                 Box::pin(async move { Ok(keys) })

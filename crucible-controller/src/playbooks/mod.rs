@@ -18,3 +18,4 @@ pub mod preflight;
 pub mod preview;
 pub mod providers;
 pub mod registry;
+pub mod watchdog;

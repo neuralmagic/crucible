@@ -106,3 +106,11 @@ from a `curl` delivery to a finished run.
   controller uses the configuration that it parsed at start.
 - Discovery, triage, and the work-pod paths have no cluster and no watched repositories, so
   they do nothing.
+
+## Trying the development watchdog
+
+`just watchdog-local` runs a second local controller with the `autoresearch` build feature
+(the watchdog's repair turn uses the same model-call boundary as the tier ranker), a scripted
+OpenAI-compatible provider, and a draft whose first run fails. The watchdog repairs the draft
+and relaunches it; the studio's watchdog panel shows the loop. See
+[examples/watchdog-local/README.md](../examples/watchdog-local/README.md).

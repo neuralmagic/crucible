@@ -44,6 +44,7 @@ import { RerunSection } from './RerunSection';
 import { LaunchWallTime } from './LaunchWallTime';
 import { RunLinks } from './RunLinks';
 import { RunTaskGraph } from './RunTaskGraph';
+import { LaunchWatchdogPanel } from './DraftWatchdogPanel';
 
 type LaunchDetail = components['schemas']['PlaybookLaunchDetailDto'];
 
@@ -181,6 +182,11 @@ function LaunchView({ detail }: { detail: LaunchDetail }) {
       {dispatchNews && <DispatchSection detail={detail} />}
 
       <ParamsSection launch={launch} />
+
+      <LaunchWatchdogPanel
+        launchKey={launch.key}
+        isDraft={launch.draft_version !== null && launch.draft_version !== undefined}
+      />
 
       {runId !== null && <RunTaskGraph runId={runId} engineBounds />}
 
