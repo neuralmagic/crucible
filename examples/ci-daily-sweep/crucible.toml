@@ -1,0 +1,33 @@
+# ci-daily-sweep: once a day, list the failed Buildkite builds of a pipeline that match a
+# query (the vLLM nightly by default), reproduce each build's failed jobs from its commit, and
+# attempt a minimal fix. Every scrape is a public Buildkite page or JSON feed.
+
+edition = 2
+
+[workspace]
+inject = ["sweep.py", "report.py"]
+
+[agent]
+backend       = "openshell"
+harness       = "claude"
+model         = "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017"
+sandbox_image = "ghcr.io/neuralmagic/sandbox-vllm-0.28-cc@sha256:71139d08893865c9cd8d5ecbc3ac8a49a2ddd991fa86a5b22733fd42320608b1"
+goal          = "Explain a failing nightly CI build, reproduce it where the sandbox allows, and attempt a minimal fix."
+
+[agent.openshell]
+binaries = [
+  "/usr/bin/git",
+  "/usr/lib/git-core/git-remote-https",
+  "/usr/bin/curl",
+  "/usr/bin/python3",
+  "/usr/local/bin/python3",
+  "/bin/bash",
+]
+endpoints = [
+  "buildkite.com:443:full",
+  "api.buildkite.com:443:full",
+]
+
+[workflow]
+type = "playbook"
+file = "workflow.star"
