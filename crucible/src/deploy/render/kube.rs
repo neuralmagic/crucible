@@ -2025,12 +2025,20 @@ exit $rc
                 ..Default::default()
             }]),
         };
-        vec![
+        let mut objects = vec![
             SandboxRbacObject::Role(role),
             SandboxRbacObject::RoleBinding(binding),
             SandboxRbacObject::RoleBinding(pushers),
             SandboxRbacObject::RoleBinding(pullers),
-        ]
+        ];
+        if !cluster.sandbox_readers.is_empty() {
+            objects.extend(self.reader_grant(
+                "crucible-buildit-reaper",
+                buildit.namespace.as_str(),
+                vec![rule("batch", &["jobs"], &["list", "delete"])],
+            ));
+        }
+        objects
     }
 
     /// With `[buildit]`, the builder pods' NetworkPolicy in buildit's namespace: no ingress, and
@@ -5371,6 +5379,42 @@ mod tests {
         assert!(
             !render_k8s_manifest(&manifest, &k8s_profile("")).contains("-buildit"),
             "no buildit rights without [buildit]"
+        );
+        assert!(
+            !yaml.contains("crucible-buildit-reaper"),
+            "no reaper grant without sandbox_readers"
+        );
+        let with_readers = k8s_profile(
+            "sandbox_readers = [\"crucible-control/crucible-controller\"]\n\
+             [buildit]\nnamespace = \"crucible-builds\"\n",
+        );
+        let reaper_yaml = render_k8s_manifest(&manifest, &with_readers);
+        let reaper_docs: Vec<serde_json::Value> =
+            serde_norway::Deserializer::from_str(&reaper_yaml)
+                .map(|d| <serde_json::Value as serde::Deserialize>::deserialize(d).unwrap())
+                .collect();
+        let reaper_role = reaper_docs
+            .iter()
+            .find(|d| d["kind"] == "Role" && d["metadata"]["name"] == "crucible-buildit-reaper")
+            .unwrap_or_else(|| panic!("buildit reaper Role: {reaper_yaml}"));
+        assert_eq!(reaper_role["metadata"]["namespace"], "crucible-builds");
+        assert_eq!(
+            reaper_role["rules"],
+            serde_json::json!([
+                {"apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["list", "delete"]},
+            ])
+        );
+        let reaper_binding = reaper_docs
+            .iter()
+            .find(|d| {
+                d["kind"] == "RoleBinding" && d["metadata"]["name"] == "crucible-buildit-reaper"
+            })
+            .unwrap_or_else(|| panic!("buildit reaper RoleBinding: {reaper_yaml}"));
+        assert_eq!(reaper_binding["metadata"]["namespace"], "crucible-builds");
+        assert_eq!(reaper_binding["subjects"][0]["name"], "crucible-controller");
+        assert_eq!(
+            reaper_binding["subjects"][0]["namespace"],
+            "crucible-control"
         );
         let builders = docs
             .iter()

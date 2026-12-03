@@ -67,6 +67,8 @@ const LABEL_SANDBOX: &str = "buildit.dev/sandbox";
 const LABEL_BUILD_ID: &str = "buildit.dev/build-id";
 /// The person a realm token acted for, on every builder pod it starts.
 const LABEL_LAUNCHED_BY: &str = "crucible.dev/launched-by";
+const LABEL_RUN_POD: &str = "crucible.dev/run-pod";
+const ANNOTATION_RUN_ID: &str = "crucible.dev/run-id";
 /// The [`ContextDigest`] of what buildit uploaded for a builder pod's first build.
 const ANNOTATION_CONTEXT_DIGEST: &str = "buildit.dev/context-digest";
 const ANNOTATION_BUILDER: &str = "buildit.dev/builder";
@@ -110,6 +112,7 @@ const MAX_STEPS: u64 = 1024 * 1024;
 const MAX_CCACHE_STATS: u64 = 64 * 1024 * 1024;
 const DEFAULT_LOG_BYTES: u64 = 16 * 1024;
 const MAX_LOG_BYTES: u64 = 64 * 1024;
+const SHUTDOWN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Args)]
 pub struct McpArgs {
@@ -244,6 +247,17 @@ pub struct McpArgs {
     /// The directory the socket's builds read their contexts from and `run` publishes into
     #[arg(long, env = "MCP_SOCKET_WORKDIR", requires = "socket")]
     pub socket_workdir: Option<PathBuf>,
+}
+
+pub fn run_pod_label(run_id: &str) -> String {
+    use sha2::Digest;
+    if is_label_value(run_id) {
+        return run_id.to_string();
+    }
+    sha2::Sha256::digest(run_id.as_bytes())[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// The sandbox name the run itself builds under on the socket: `loop-` and a hash of the run,
@@ -405,25 +419,94 @@ pub async fn serve(client: kube::Client, args: McpArgs) -> Result<()> {
         args.bind,
         broker.site.namespace
     );
-    let http = axum::serve(
-        listener,
-        router(broker.clone(), &args.allowed_hosts, policy),
-    )
-    .into_future();
-    let Some((path, caller)) = socket else {
-        return http.await.context("serving buildit mcp");
+    let local = match socket {
+        Some((path, caller)) => {
+            let unix = bind_socket(&path)?;
+            tracing::info!(
+                sandbox = caller.sandbox.as_str(),
+                path = %path.display(),
+                "buildit mcp serving run caller"
+            );
+            let policy = load_policy(policy_text.as_deref())?;
+            Some((unix, socket_router(broker.clone(), caller, policy)))
+        }
+        None => None,
     };
-    let unix = bind_socket(&path)?;
-    tracing::info!(
-        "buildit mcp serving run caller {} on {}",
-        caller.sandbox.as_str(),
-        path.display()
-    );
-    let policy = load_policy(policy_text.as_deref())?;
-    let local = axum::serve(unix, socket_router(broker, caller, policy)).into_future();
-    tokio::try_join!(http, local)
-        .map(|_| ())
-        .context("serving buildit mcp")
+    let http_router = router(broker.clone(), &args.allowed_hosts, policy);
+    serve_until_shutdown(listener, http_router, local, broker, shutdown_signal()).await
+}
+
+async fn serve_until_shutdown<F>(
+    listener: tokio::net::TcpListener,
+    http_router: axum::Router,
+    local: Option<(tokio::net::UnixListener, axum::Router)>,
+    broker: Arc<Broker>,
+    shutdown: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = &'static str>,
+{
+    let served = async move {
+        let http = axum::serve(listener, http_router).into_future();
+        let Some((unix, local_router)) = local else {
+            return http.await.context("serving buildit mcp");
+        };
+        let local = axum::serve(unix, local_router).into_future();
+        tokio::try_join!(http, local)
+            .map(|_| ())
+            .context("serving buildit mcp")
+    };
+    tokio::select! {
+        res = served => return res,
+        signal = shutdown => {
+            tracing::info!(signal, "buildit mcp shutting down; cleaning up active Jobs");
+        }
+    }
+    match tokio::time::timeout(SHUTDOWN_CLEANUP_TIMEOUT, broker.cleanup_active_jobs()).await {
+        Ok(Ok(deleted)) => {
+            tracing::info!(
+                deleted = deleted.len(),
+                "buildit mcp cleaned up active Jobs on shutdown"
+            );
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(
+                error = format!("{e:#}"),
+                "buildit mcp failed to clean up active Jobs on shutdown"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout_secs = SHUTDOWN_CLEANUP_TIMEOUT.as_secs(),
+                "buildit mcp timed out cleaning up active Jobs on shutdown"
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = term.recv() => "SIGTERM",
+                    _ = tokio::signal::ctrl_c() => "SIGINT",
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "installing SIGTERM handler failed; falling back to SIGINT");
+                let _ = tokio::signal::ctrl_c().await;
+                "SIGINT"
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
+    }
 }
 
 /// The MCP endpoint behind authentication and the guard: [`BuilditRules`] decide which calls
@@ -1674,7 +1757,18 @@ impl Broker {
         if let Some(launcher) = &caller.launched_by {
             labels.insert(LABEL_LAUNCHED_BY.to_string(), launcher.as_str().to_string());
         }
+        if let Some(run_id) = &self.run_id {
+            labels.insert(LABEL_RUN_POD.to_string(), run_pod_label(run_id));
+        }
         labels
+    }
+
+    fn base_annotations(&self) -> BTreeMap<String, String> {
+        let mut annotations = BTreeMap::new();
+        if let Some(run_id) = &self.run_id {
+            annotations.insert(ANNOTATION_RUN_ID.to_string(), run_id.clone());
+        }
+        annotations
     }
 
     /// The Job of `id`'s step `log`, listed by the caller's sandbox so no other's is seen.
@@ -2220,13 +2314,12 @@ impl Broker {
             );
         }
         let labels = self.labels(caller, &id);
-        let mut annotations = BTreeMap::from([
-            (
-                ANNOTATION_CONTEXT_DIGEST.to_string(),
-                digest.as_str().to_string(),
-            ),
-            (ANNOTATION_REQUEST_DIGEST.to_string(), request),
-        ]);
+        let mut annotations = self.base_annotations();
+        annotations.insert(
+            ANNOTATION_CONTEXT_DIGEST.to_string(),
+            digest.as_str().to_string(),
+        );
+        annotations.insert(ANNOTATION_REQUEST_DIGEST.to_string(), request);
         if let Some(builder) = builder {
             annotations.insert(ANNOTATION_BUILDER.to_string(), builder.as_str().to_string());
         }
@@ -2416,7 +2509,7 @@ impl Broker {
             build: id.as_str(),
             sandbox: caller.sandbox.as_str(),
             labels: &labels,
-            annotations: BTreeMap::new(),
+            annotations: self.base_annotations(),
         };
         let spec = jobs::push_job(
             &self.site,
@@ -2617,7 +2710,7 @@ impl Broker {
                 build: id.as_str(),
                 sandbox: caller.sandbox.as_str(),
                 labels: &labels,
-                annotations: BTreeMap::new(),
+                annotations: self.base_annotations(),
             };
             let spec = jobs::run_job(
                 &self.site,
@@ -2894,6 +2987,46 @@ impl Broker {
                 self.read_chunk(sandbox, &id, name, offset, max).await?,
             )),
         }
+    }
+
+    pub async fn cleanup_active_jobs(&self) -> Result<Vec<String>> {
+        let Some(run_id) = &self.run_id else {
+            return Ok(Vec::new());
+        };
+        let sel = format!(
+            "{LABEL_MANAGED_BY}={MANAGED_BY},{LABEL_RUN_POD}={}",
+            run_pod_label(run_id)
+        );
+        let list = self
+            .jobs_api()
+            .list(&ListParams::default().labels(&sel))
+            .await
+            .with_context(|| format!("listing active builds ({sel})"))?;
+        let mut deleted = Vec::new();
+        for job in list.items {
+            if job.metadata.deletion_timestamp.is_some() || job_ended(&job) {
+                continue;
+            }
+            let Some(name) = job.metadata.name else {
+                continue;
+            };
+            match self
+                .jobs_api()
+                .delete(&name, &DeleteParams::background())
+                .await
+            {
+                Ok(_) => deleted.push(name),
+                Err(kube::Error::Api(s)) if s.code == 404 => {}
+                Err(e) => {
+                    tracing::warn!(
+                        job = %name,
+                        error = %e,
+                        "deleting active buildit Job on shutdown failed"
+                    );
+                }
+            }
+        }
+        Ok(deleted)
     }
 
     // one build's Jobs, or every Job of the sandbox; logs this server kept stay readable
@@ -7533,6 +7666,268 @@ mod tests {
             cleaned.reply["deleted"],
             serde_json::json!(both),
             "both builds and the first's runs"
+        );
+    }
+
+    #[test]
+    fn run_pod_label_keeps_valid_pod_names_and_hashes_long_or_invalid_ids() {
+        assert_eq!(
+            crate::mcp::run_pod_label("crucible-run-brave-otter-abc12"),
+            "crucible-run-brave-otter-abc12"
+        );
+        let long = format!("playbook_{}_1234567890", "x".repeat(60));
+        let hashed = crate::mcp::run_pod_label(&long);
+        assert_eq!(hashed.len(), 16);
+        assert!(crate::sandbox::is_label_value(&hashed));
+        assert_eq!(hashed, crate::mcp::run_pod_label(&long));
+
+        let invalid = "bad/run:id";
+        let hashed_invalid = crate::mcp::run_pod_label(invalid);
+        assert_eq!(hashed_invalid.len(), 16);
+        assert!(crate::sandbox::is_label_value(&hashed_invalid));
+        assert_ne!(hashed_invalid, hashed);
+    }
+
+    #[tokio::test]
+    async fn broker_stamps_run_pod_label_and_run_id_annotation_when_run_id_is_set() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("tokens");
+        std::fs::write(&tokens, "").unwrap();
+        let caller = Caller {
+            sandbox: SandboxName::parse("sb-1").unwrap(),
+            workspace: Workspace::Local {
+                dir: dir.path().to_path_buf(),
+            },
+            launched_by: None,
+        };
+        let id = BuildId::parse("buildit-0123456789abcdef").unwrap();
+
+        let client =
+            kube::Client::try_from(kube::Config::new("http://127.0.0.1:9".parse().unwrap()))
+                .unwrap();
+        let mut b = broker_value(client, &tokens, None);
+        assert!(
+            !b.labels(&caller, &id)
+                .contains_key(crate::mcp::LABEL_RUN_POD)
+        );
+        assert!(
+            !b.base_annotations()
+                .contains_key(crate::mcp::ANNOTATION_RUN_ID)
+        );
+
+        let long_run_id = format!("playbook_{}_9999", "a".repeat(60));
+        b.run_id = Some(long_run_id.clone());
+        let labels = b.labels(&caller, &id);
+        let annotations = b.base_annotations();
+        assert_eq!(
+            labels.get(crate::mcp::LABEL_RUN_POD).map(String::as_str),
+            Some(crate::mcp::run_pod_label(&long_run_id).as_str())
+        );
+        assert_eq!(
+            annotations
+                .get(crate::mcp::ANNOTATION_RUN_ID)
+                .map(String::as_str),
+            Some(long_run_id.as_str())
+        );
+    }
+
+    type DeletedJobs = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+    async fn fake_k8s_jobs_server(
+        jobs: serde_json::Value,
+    ) -> (
+        kube::Client,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        DeletedJobs,
+    ) {
+        use axum::extract::{Path as AxumPath, State};
+        use axum::http::Uri;
+        use axum::routing::{delete, get};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        #[derive(Clone)]
+        struct FakeK8s {
+            jobs: serde_json::Value,
+            listed_selectors: Arc<std::sync::Mutex<Vec<String>>>,
+            deleted: DeletedJobs,
+        }
+
+        let listed_selectors = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = FakeK8s {
+            jobs,
+            listed_selectors: listed_selectors.clone(),
+            deleted: deleted.clone(),
+        };
+
+        let app = axum::Router::new()
+            .route(
+                "/apis/batch/v1/namespaces/{ns}/jobs",
+                get(|State(s): State<FakeK8s>, uri: Uri| async move {
+                    if let Ok(parsed) = url::Url::parse(&format!("http://localhost{uri}"))
+                        && let Some((_, sel)) =
+                            parsed.query_pairs().find(|(k, _)| k == "labelSelector")
+                    {
+                        s.listed_selectors.lock().unwrap().push(sel.into_owned());
+                    }
+                    axum::Json(s.jobs)
+                }),
+            )
+            .route(
+                "/apis/batch/v1/namespaces/{ns}/jobs/{name}",
+                delete(
+                    |State(s): State<FakeK8s>,
+                     AxumPath((_ns, name)): AxumPath<(String, String)>,
+                     body: axum::body::Bytes| async move {
+                        let policy = serde_json::from_slice::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("propagationPolicy")
+                                    .and_then(|p| p.as_str())
+                                    .map(String::from)
+                            });
+                        s.deleted.lock().unwrap().push((name, policy));
+                        axum::Json(serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Status",
+                            "status": "Success"
+                        }))
+                    },
+                ),
+            )
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client =
+            kube::Client::try_from(kube::Config::new(format!("http://{addr}").parse().unwrap()))
+                .unwrap();
+        (client, listed_selectors, deleted)
+    }
+
+    #[tokio::test]
+    async fn cleanup_active_jobs_deletes_only_active_jobs_for_this_run() {
+        let jobs = serde_json::json!({
+            "apiVersion": "batch/v1",
+            "kind": "JobList",
+            "metadata": {},
+            "items": [
+                {
+                    "metadata": { "name": "job-running" },
+                    "status": { "active": 1 }
+                },
+                {
+                    "metadata": { "name": "job-queued" },
+                    "spec": { "suspend": true },
+                    "status": {}
+                },
+                {
+                    "metadata": { "name": "job-complete" },
+                    "status": {
+                        "conditions": [
+                            { "type": "Complete", "status": "True" }
+                        ]
+                    }
+                },
+                {
+                    "metadata": { "name": "job-failed" },
+                    "status": {
+                        "conditions": [
+                            { "type": "Failed", "status": "True" }
+                        ]
+                    }
+                },
+                {
+                    "metadata": {
+                        "name": "job-deleting",
+                        "deletionTimestamp": "2026-01-01T00:00:00Z"
+                    },
+                    "status": { "active": 1 }
+                }
+            ]
+        });
+        let (client, selectors, deleted) = fake_k8s_jobs_server(jobs).await;
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("tokens");
+        std::fs::write(&tokens, "").unwrap();
+        let mut b = broker_value(client, &tokens, None);
+        b.run_id = Some("crucible-run-cleanup".to_string());
+
+        let removed = b.cleanup_active_jobs().await.unwrap();
+        assert_eq!(removed, vec!["job-running", "job-queued"]);
+        assert_eq!(
+            *selectors.lock().unwrap(),
+            vec!["buildit.dev/managed-by=mcp,crucible.dev/run-pod=crucible-run-cleanup"]
+        );
+        assert_eq!(
+            *deleted.lock().unwrap(),
+            vec![
+                ("job-running".to_string(), Some("Background".to_string())),
+                ("job-queued".to_string(), Some("Background".to_string())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_active_jobs_is_a_noop_without_run_id() {
+        let jobs = serde_json::json!({
+            "apiVersion": "batch/v1",
+            "kind": "JobList",
+            "metadata": {},
+            "items": [{ "metadata": { "name": "job-running" }, "status": { "active": 1 } }]
+        });
+        let (client, selectors, deleted) = fake_k8s_jobs_server(jobs).await;
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("tokens");
+        std::fs::write(&tokens, "").unwrap();
+        let b = broker_value(client, &tokens, None);
+
+        let removed = b.cleanup_active_jobs().await.unwrap();
+        assert!(removed.is_empty());
+        assert!(selectors.lock().unwrap().is_empty());
+        assert!(deleted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn serve_until_shutdown_cleans_up_active_jobs_on_signal() {
+        let jobs = serde_json::json!({
+            "apiVersion": "batch/v1",
+            "kind": "JobList",
+            "metadata": {},
+            "items": [
+                { "metadata": { "name": "job-active" }, "status": { "active": 1 } },
+                {
+                    "metadata": { "name": "job-done" },
+                    "status": { "conditions": [{ "type": "Complete", "status": "True" }] }
+                }
+            ]
+        });
+        let (client, _selectors, deleted) = fake_k8s_jobs_server(jobs).await;
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("tokens");
+        std::fs::write(&tokens, "").unwrap();
+        let mut b = broker_value(client, &tokens, None);
+        b.run_id = Some("crucible-run-sigterm".to_string());
+        let broker = Arc::new(b);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_router = router(broker.clone(), &[], ToolPolicy::default());
+        let (tx, rx) = tokio::sync::oneshot::channel::<&'static str>();
+        let server = tokio::spawn(crate::mcp::serve_until_shutdown(
+            listener,
+            http_router,
+            None,
+            broker,
+            async move { rx.await.unwrap_or("SIGTERM") },
+        ));
+        let _ = tx.send("SIGTERM");
+        server.await.unwrap().unwrap();
+        assert_eq!(
+            *deleted.lock().unwrap(),
+            vec![("job-active".to_string(), Some("Background".to_string()))]
         );
     }
 }
