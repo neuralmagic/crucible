@@ -50,6 +50,18 @@ pub(crate) fn terminal_fullscreen(pane: &Pane, app: &App, p: &Paint) -> El {
         bar = bar.child(el().grow(1.0));
     }
 
+    if app.rex_available && (attached.is_some() || active_run.is_some()) {
+        bar = bar.child(
+            IconButton::new(&oc::ARROW_UP_RIGHT)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Open in Rex")
+                .help("Open in Rex")
+                .on_press(|app: &mut App| app.open_active_run_in_rex())
+                .build(p.k)
+                .key("terminal-open-rex"),
+        );
+    }
+
     bar = bar
         .child(
             IconButton::new(&oc::COLLAPSE)
@@ -129,6 +141,18 @@ pub(crate) fn terminal_pane(pane: &Pane, app: &App, p: &Paint) -> El {
         );
     } else {
         bar = bar.child(el().grow(1.0));
+    }
+
+    if app.rex_available && (attached.is_some() || active_run.is_some()) {
+        bar = bar.child(
+            IconButton::new(&oc::ARROW_UP_RIGHT)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Open in Rex")
+                .help("Open in Rex")
+                .on_press(|app: &mut App| app.open_active_run_in_rex())
+                .build(p.k)
+                .key("terminal-open-rex"),
+        );
     }
 
     if attached.is_some() {

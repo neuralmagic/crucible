@@ -1205,6 +1205,65 @@ impl LogPagerState {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn rex_bin() -> Option<std::path::PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("rex");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(home) = home {
+        #[cfg(target_os = "macos")]
+        candidates.push(home.join(
+            "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
+        ));
+        candidates.push(home.join(".local/bin/rex"));
+    }
+    candidates.push(std::path::PathBuf::from("/opt/homebrew/bin/rex"));
+    candidates.push(std::path::PathBuf::from("/usr/local/bin/rex"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn rex_bin() -> Option<std::path::PathBuf> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_in_rex(controller_url: String, run_id: String) -> Result<(), String> {
+    let bin = rex_bin().ok_or_else(|| "rex CLI was not found on this machine".to_string())?;
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new(&bin)
+            .args([
+                "run",
+                "--",
+                "crux",
+                "--url",
+                controller_url.as_str(),
+                "attach",
+                run_id.as_str(),
+            ])
+            .status();
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open")
+                .args(["-a", "Rex"])
+                .status();
+        }
+    });
+    Ok(())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn open_in_rex(_controller_url: String, _run_id: String) -> Result<(), String> {
+    Err("opening Rex is only supported in the desktop app".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use crate::terminal::*;

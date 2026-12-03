@@ -479,6 +479,7 @@ pub struct App {
     pub(crate) terminal: Option<terminal::TerminalSession>,
     pub(crate) terminal_error: Option<String>,
     pub(crate) terminal_expanded: bool,
+    pub(crate) rex_available: bool,
     pub(crate) log_pager: terminal::LogPagerState,
     /// Show library `tracing` lines below WARN.
     pub log_chatter: bool,
@@ -817,6 +818,28 @@ impl App {
         self.terminal = None;
         self.terminal_error = None;
         self.terminal_expanded = false;
+    }
+
+    pub fn open_active_run_in_rex(&mut self) {
+        let Some(run_id) = self
+            .terminal
+            .as_ref()
+            .map(|t| t.run_id().to_string())
+            .or_else(|| self.active_run_id())
+        else {
+            self.terminal_error = Some("No running controller run selected".to_string());
+            return;
+        };
+        let cfg = match self.remote.target.config() {
+            Ok(c) => c,
+            Err(e) => {
+                self.terminal_error = Some(e);
+                return;
+            }
+        };
+        if let Err(e) = terminal::open_in_rex(cfg.url, run_id) {
+            self.terminal_error = Some(e);
+        }
     }
 }
 

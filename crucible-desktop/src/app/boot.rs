@@ -81,6 +81,7 @@ pub(crate) fn init() -> App {
         terminal: None,
         terminal_error: None,
         terminal_expanded: false,
+        rex_available: crate::terminal::rex_bin().is_some(),
         log_pager: crate::terminal::LogPagerState::default(),
         log_chatter: false,
         log_mode: LogMode::Stream,
