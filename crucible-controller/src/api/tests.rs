@@ -3444,6 +3444,8 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/export/runs.parquet",
         "/api/export/iterations.parquet",
         "/api/runs/{run_id}/live",
+        "/api/runs/{run_id}/rex",
+        "/api/runs/{run_id}/attach",
         "/api/ledger/summary",
         "/api/ledger/by-tag",
         "/api/events",
