@@ -5,7 +5,7 @@
 @id("platform-admin-all")
 permit(principal, action, resource)
 when { principal.platform_admin }
-unless { action == Action::"secret:use" };
+unless { action in [Action::"secret:use", Action::"secret:bind"] };
 
 @id("user-owner-all")
 permit(principal, action, resource)
@@ -22,7 +22,7 @@ permit(principal, action in [Action::"read", Action::"launch", Action::"dispatch
 when { resource.owner_kind == "team" && resource has owner_role };
 
 @id("team-maintainer-write")
-permit(principal, action in [Action::"create", Action::"update", Action::"bind", Action::"rotate"], resource)
+permit(principal, action in [Action::"create", Action::"update", Action::"rotate"], resource)
 when {
     resource.owner_kind == "team" && resource has owner_role
     && ["maintainer", "owner"].contains(resource.owner_role)
@@ -42,7 +42,7 @@ permit(principal, action == Action::"playbook_draft:create", resource)
 when { resource.owner_kind == "team" && resource has owner_role };
 
 @id("team-member-use-secrets")
-permit(principal, action == Action::"secret:use", resource)
+permit(principal, action in [Action::"secret:use", Action::"secret:bind"], resource)
 when { resource.owner_kind == "team" && resource has owner_role };
 
 @id("team-member-one-shot")
@@ -101,23 +101,16 @@ when { principal.hasTag("team:platform-operators") && resource.owner == "team:pl
 permit(principal is UserPrincipal, action == Action::"playbook:read", resource)
 when { resource has public && resource.public };
 
-@id("team-member-bind-carried")
-permit(principal, action == Action::"secret:bind", resource)
-when {
-    resource.owner_kind == "team" && resource has owner_role
-    && resource has origin_owner && resource.origin_owner == resource.owner
-};
-
 @id("share-viewer")
 permit(principal, action in [Action::"read"], resource)
 when { resource has share && ["viewer", "launcher", "editor"].contains(resource.share) };
 
 @id("share-launcher")
-permit(principal, action in [Action::"launch", Action::"use"], resource)
+permit(principal, action in [Action::"launch", Action::"use", Action::"bind"], resource)
 when { resource has share && ["launcher", "editor"].contains(resource.share) };
 
 @id("share-editor")
-permit(principal, action in [Action::"update", Action::"bind"], resource)
+permit(principal, action in [Action::"update"], resource)
 when { resource has share && resource.share == "editor" };
 
 @id("run-read-own-tree")
