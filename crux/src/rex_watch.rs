@@ -21,6 +21,12 @@ const WATCH_KEY_PREFIX: &str = "watch:";
 pub enum RexWatchError {
     #[error("could not resolve state directory (HOME is not set)")]
     MissingHome,
+    #[error("hub listen address {addr:?} must be a loopback host:port (e.g. 127.0.0.1:17297)")]
+    NonLoopbackHub { addr: String },
+    #[error("rex binary not found on PATH or standard install locations")]
+    MissingRexBinary,
+    #[error("rex hub command `{step}` failed: {stderr}")]
+    HubCommandFailed { step: &'static str, stderr: String },
 }
 
 #[derive(Debug, clap::Args)]
@@ -30,6 +36,11 @@ pub struct RexWatchArgs {
         help = "Override the Crucible state directory for `hosts.{json,lua}` (defaults to `$HOME/.local/state/crucible`)."
     )]
     pub state_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Run a single local Rex hub on a loopback `host:port` (e.g. `127.0.0.1:17297`) and dynamically open/close one live session per running run for zero-click viewing in Rex.app."
+    )]
+    pub hub: Option<String>,
     #[arg(
         long,
         default_value_t = 3,
@@ -273,11 +284,285 @@ fn announce_event(event: &str, run_id: &str, label: &str, endpoint: &str, json: 
     }
 }
 
+fn parse_hub_addr(raw: &str) -> Result<SocketAddr, RexWatchError> {
+    let addr: SocketAddr = raw.parse().map_err(|_| RexWatchError::NonLoopbackHub {
+        addr: raw.to_owned(),
+    })?;
+    if !addr.ip().is_loopback() {
+        return Err(RexWatchError::NonLoopbackHub {
+            addr: raw.to_owned(),
+        });
+    }
+    Ok(addr)
+}
+
+fn find_rex_bin() -> Result<String, RexWatchError> {
+    let candidates = [
+        "rex",
+        "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex",
+    ];
+    for bin in candidates {
+        if std::process::Command::new(bin)
+            .arg("--help")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Ok(bin.to_string());
+        }
+    }
+    Err(RexWatchError::MissingRexBinary)
+}
+
+fn auth_token(auth: &crate::config::Auth) -> Option<&str> {
+    match auth {
+        crate::config::Auth::ApiKey { token } | crate::config::Auth::Bearer { token } => {
+            Some(token.as_str())
+        }
+        crate::config::Auth::None => None,
+    }
+}
+
+fn parse_created_session_id(stdout: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(stdout).ok()?;
+    val.get("session_id")
+        .or_else(|| val.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+struct HubSession {
+    label: String,
+    session_id: String,
+}
+
+fn start_hub_server(
+    rex_bin: &str,
+    hub_dir: &Path,
+    hub_addr: SocketAddr,
+    token: Option<&str>,
+) -> Result<String> {
+    std::fs::create_dir_all(hub_dir)
+        .with_context(|| format!("creating rex hub dir {}", hub_dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(hub_dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting permissions on {}", hub_dir.display()))?;
+    }
+    let sock_path = hub_dir.join("server.sock");
+    let state_path = hub_dir.join("state");
+    let unix_endpoint = format!("unix://{}", sock_path.display());
+    let http_listen = format!("http://{hub_addr}");
+
+    let mut cmd = std::process::Command::new(rex_bin);
+    cmd.args([
+        "-S",
+        &unix_endpoint,
+        "server",
+        "start",
+        "--state-dir",
+        &state_path.to_string_lossy(),
+        "--restore=false",
+        "--extra-listen",
+        &http_listen,
+        "--allow-anonymous",
+    ]);
+    if let Some(tok) = token {
+        cmd.args(["--env", "CONTROLLER_API_TOKEN"]);
+        cmd.env("CONTROLLER_API_TOKEN", tok);
+    }
+    let out = cmd
+        .output()
+        .with_context(|| format!("starting local rex hub on {http_listen}"))?;
+    if !out.status.success() {
+        return Err(RexWatchError::HubCommandFailed {
+            step: "server start",
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        }
+        .into());
+    }
+    Ok(unix_endpoint)
+}
+
+fn stop_hub_server(rex_bin: &str, unix_endpoint: &str) {
+    let _ = std::process::Command::new(rex_bin)
+        .args(["-S", unix_endpoint, "server", "stop"])
+        .output();
+}
+
+fn hub_create_session(
+    rex_bin: &str,
+    unix_endpoint: &str,
+    crux_bin: &Path,
+    ctrl_url: &str,
+    run_id: &str,
+    label: &str,
+) -> Result<String> {
+    let out = std::process::Command::new(rex_bin)
+        .args([
+            "-S",
+            unix_endpoint,
+            "session",
+            "new",
+            label,
+            "--shell=none",
+            "--json",
+            "--",
+            &crux_bin.to_string_lossy(),
+            "--url",
+            ctrl_url,
+            "attach",
+            run_id,
+            "--mux",
+            "tmux",
+        ])
+        .output()
+        .with_context(|| format!("creating hub session for run {run_id}"))?;
+    if !out.status.success() {
+        return Err(RexWatchError::HubCommandFailed {
+            step: "session new",
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        }
+        .into());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_created_session_id(&stdout).ok_or_else(|| {
+        RexWatchError::HubCommandFailed {
+            step: "session new",
+            stderr: format!("missing session_id in output: {}", stdout.trim()),
+        }
+        .into()
+    })
+}
+
+fn hub_kill_session(rex_bin: &str, unix_endpoint: &str, session_id: &str) {
+    let _ = std::process::Command::new(rex_bin)
+        .args(["-S", unix_endpoint, "kill", session_id])
+        .output();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_hub_once(
+    rex_bin: &str,
+    unix_endpoint: &str,
+    hub_http: &str,
+    crux_bin: &Path,
+    ctrl_url: &str,
+    rows: &[RunRow],
+    active: &mut BTreeMap<String, HubSession>,
+    json: bool,
+) -> Result<()> {
+    let live_ids: BTreeSet<&str> = rows.iter().map(|r| r.run_id.as_str()).collect();
+    let stale: Vec<String> = active
+        .keys()
+        .filter(|id| !live_ids.contains(id.as_str()))
+        .cloned()
+        .collect();
+    for id in stale {
+        if let Some(session) = active.remove(&id) {
+            hub_kill_session(rex_bin, unix_endpoint, &session.session_id);
+            announce_event("removed", &id, &session.label, hub_http, json);
+        }
+    }
+
+    for row in rows {
+        if active.contains_key(&row.run_id) {
+            continue;
+        }
+        let label = run_label(row);
+        let session_id = hub_create_session(
+            rex_bin,
+            unix_endpoint,
+            crux_bin,
+            ctrl_url,
+            &row.run_id,
+            &label,
+        )?;
+        active.insert(
+            row.run_id.clone(),
+            HubSession {
+                label: label.clone(),
+                session_id,
+            },
+        );
+        announce_event("added", &row.run_id, &label, hub_http, json);
+    }
+    Ok(())
+}
+
+async fn run_hub(
+    cfg: &Config,
+    client: &Client,
+    state_dir: &Path,
+    hub_raw: &str,
+    args: &RexWatchArgs,
+) -> Result<()> {
+    let hub_addr = parse_hub_addr(hub_raw)?;
+    let rex_bin = find_rex_bin()?;
+    let crux_bin =
+        std::env::current_exe().context("resolving current crux executable path for rex hub")?;
+    let hub_dir = state_dir.join("rex-hub");
+    let unix_endpoint = start_hub_server(&rex_bin, &hub_dir, hub_addr, auth_token(&cfg.auth))?;
+    let hub_http = format!("http://{hub_addr}");
+
+    if !args.json {
+        println!(
+            "Crucible Rex hub listening on {hub_http} (add once in Rex.app; watching {})",
+            cfg.url
+        );
+    }
+
+    let mut active: BTreeMap<String, HubSession> = BTreeMap::new();
+    let interval = Duration::from_secs(args.interval.max(1));
+    let mut ticker = tokio::time::interval(interval);
+
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                break;
+            }
+            _ = ticker.tick() => {
+                match client.runs::<Vec<RunRow>>(Some("running"), None, None, None).await {
+                    Ok(rows) => {
+                        if let Err(e) = reconcile_hub_once(
+                            &rex_bin,
+                            &unix_endpoint,
+                            &hub_http,
+                            &crux_bin,
+                            &cfg.url,
+                            &rows,
+                            &mut active,
+                            args.json,
+                        ) {
+                            eprintln!("crux rex-watch: hub reconcile failed: {e:#}");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("crux rex-watch: polling runs failed: {e:#}");
+                    }
+                }
+            }
+        }
+    }
+
+    for (_, session) in std::mem::take(&mut active) {
+        hub_kill_session(&rex_bin, &unix_endpoint, &session.session_id);
+    }
+    stop_hub_server(&rex_bin, &unix_endpoint);
+    Ok(())
+}
+
 pub async fn run(cfg: &Config, client: &Client, args: &RexWatchArgs) -> Result<()> {
     let state_dir = match &args.state_dir {
         Some(dir) => dir.clone(),
         None => default_state_dir()?,
     };
+    if let Some(hub_raw) = args.hub.as_deref() {
+        return run_hub(cfg, client, &state_dir, hub_raw, args).await;
+    }
     let headers = Arc::new(cfg.auth.headers());
     let mut active: BTreeMap<String, ActiveTunnel> = BTreeMap::new();
     let interval = Duration::from_secs(args.interval.max(1));
@@ -456,5 +741,27 @@ mod tests {
         assert!(!lua.contains("live-demo"));
 
         server.abort();
+    }
+
+    #[test]
+    fn parse_hub_addr_accepts_loopback_and_rejects_wildcard_or_remote() {
+        assert!(parse_hub_addr("127.0.0.1:17297").is_ok());
+        assert!(parse_hub_addr("[::1]:17297").is_ok());
+        assert!(parse_hub_addr("0.0.0.0:17297").is_err());
+        assert!(parse_hub_addr("192.168.1.5:17297").is_err());
+        assert!(parse_hub_addr("not-an-addr").is_err());
+    }
+
+    #[test]
+    fn parse_created_session_id_extracts_id_field() {
+        assert_eq!(
+            parse_created_session_id(r#"{"session_id":"session:abc","label":"demo"}"#),
+            Some("session:abc".to_string())
+        );
+        assert_eq!(
+            parse_created_session_id(r#"{"id":"session:xyz"}"#),
+            Some("session:xyz".to_string())
+        );
+        assert_eq!(parse_created_session_id(r#"{}"#), None);
     }
 }
