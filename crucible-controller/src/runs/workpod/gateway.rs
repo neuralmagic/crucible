@@ -370,15 +370,9 @@ pub async fn teardown(
 ) -> Result<()> {
     let names = GatewayNames::for_run_pod(run_pod);
     let sandbox_ns = profile.cluster.sandbox_namespace();
-    let created = render::gateway_created_selector(&names);
     let own = render::run_gateway_selector(run_pod);
     let context = || format!("deleting the gateway of {run_pod}");
-    dispatcher
-        .delete_sandboxes(cluster, sandbox_ns, &created)
-        .await
-        .with_context(context)?;
-    dispatcher
-        .delete_selected(cluster, sandbox_ns, &created)
+    delete_created(dispatcher, cluster, sandbox_ns, &names.gateway_id)
         .await
         .with_context(context)?;
     dispatcher
@@ -389,6 +383,21 @@ pub async fn teardown(
         .delete_selected(cluster, sandbox_ns, &own)
         .await
         .with_context(context)
+}
+
+async fn delete_created(
+    dispatcher: &dyn PodDispatcher,
+    cluster: &str,
+    namespace: &str,
+    gateway_id: &str,
+) -> Result<()> {
+    let created = format!("{}={gateway_id}", render::GATEWAY_ID_LABEL);
+    dispatcher
+        .delete_sandboxes(cluster, namespace, &created)
+        .await?;
+    dispatcher
+        .delete_selected(cluster, namespace, &created)
+        .await
 }
 
 /// A [`crate::daemon::queue::DiscoverySource`] that runs [`sweep_orphan_gateways`] on the daemon's
@@ -468,6 +477,22 @@ async fn sweep_orphan_gateways_tracked(
             return;
         }
     };
+    let running: std::collections::BTreeSet<String> =
+        match crate::runs::work_pods::work_pods_in_states(db.pool(), &[WorkPodState::Running]).await
+        {
+            Ok(rows) => rows.into_iter().map(|r| r.pod_name).collect(),
+            Err(e) => {
+                tracing::warn!(
+                    error = format!("{e:#}"),
+                    "gateway sweep: reading running run pods failed"
+                );
+                return;
+            }
+        };
+    let running_ids: std::collections::BTreeSet<String> = running
+        .iter()
+        .map(|pod| GatewayNames::for_run_pod(pod).gateway_id)
+        .collect();
     let ns = profile.cluster.sandbox_namespace().to_string();
     for cluster in clusters {
         if !dispatcher.reaches(&cluster) {
@@ -518,22 +543,8 @@ async fn sweep_orphan_gateways_tracked(
                 continue;
             }
         };
-        for run_pod in runs {
-            let live = match crate::runs::work_pods::get_work_pod(db.pool(), &run_pod).await {
-                Ok(row) => row.is_some_and(|r| r.state == WorkPodState::Running),
-                Err(e) => {
-                    tracing::warn!(
-                        run_pod,
-                        error = format!("{e:#}"),
-                        "gateway sweep: reading the run pod row failed"
-                    );
-                    continue;
-                }
-            };
-            if live {
-                continue;
-            }
-            match teardown(dispatcher, &cluster, &profile, &run_pod, &loop_namespace).await {
+        for run_pod in runs.difference(&running) {
+            match teardown(dispatcher, &cluster, &profile, run_pod, &loop_namespace).await {
                 Ok(()) => tracing::info!(
                     cluster,
                     run_pod,
@@ -544,6 +555,40 @@ async fn sweep_orphan_gateways_tracked(
                     run_pod,
                     error = format!("{e:#}"),
                     "gateway sweep: teardown failed"
+                ),
+            }
+        }
+        let ids = match dispatcher
+            .selected_label_values(
+                &cluster,
+                &ns,
+                render::GATEWAY_ID_LABEL,
+                render::GATEWAY_ID_LABEL,
+            )
+            .await
+        {
+            Ok(ids) => ids,
+            Err(e) => {
+                tracing::warn!(
+                    cluster,
+                    error = format!("{e:#}"),
+                    "gateway sweep: listing sandbox gateway ids failed"
+                );
+                continue;
+            }
+        };
+        for id in ids.difference(&running_ids) {
+            match delete_created(dispatcher, &cluster, &ns, id).await {
+                Ok(()) => tracing::info!(
+                    cluster,
+                    gateway_id = id,
+                    "gateway sweep: removed sandboxes left by an ended run"
+                ),
+                Err(e) => tracing::warn!(
+                    cluster,
+                    gateway_id = id,
+                    error = format!("{e:#}"),
+                    "gateway sweep: deleting sandboxes failed"
                 ),
             }
         }
