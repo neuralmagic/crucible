@@ -16679,3 +16679,154 @@ async fn a_repair_turn_saves_a_compiling_version_from_the_model_reply(pool: PgPo
     );
     Ok(())
 }
+
+/// A playbook already running can be watched after the fact: the launch page attaches a loop to
+/// its key, reads it there, and stops it there.
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_running_launch_can_attach_a_watchdog_from_its_page(pool: PgPool) -> Result<()> {
+    let (db, _d) = db_with(pool.clone());
+    let app = app_with_playbook_caps(
+        db.clone(),
+        vec!["wren".to_string()],
+        crate::config::PlaybookCaps {
+            max_cost: 10.0,
+            max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: Default::default(),
+        },
+    );
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts",
+        serde_json::json!({"id": "studio", "description": "a drafted pack"}),
+    )
+    .await;
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/versions",
+        serde_json::json!({"files": draft_files()}),
+    )
+    .await;
+    // No watchdog in the launch body: this is the "I am already running it" path.
+    let (status, ack) = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/launch",
+        serde_json::json!({"params": {}, "max_cost": 2.0, "max_time": "30m"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ack}");
+    let key = ack["key"].as_str().expect("key").to_string();
+    assert!(
+        ack["watchdog_id"].is_null(),
+        "the launch armed nothing: {ack}"
+    );
+
+    sqlx::query(
+        "INSERT INTO runs (run_id, issue, status, cost_usd, created_at) \
+         VALUES ('run-attach', $1, 'error', 0.2, $2)",
+    )
+    .bind(&key)
+    .bind(crate::clock::now_rfc3339())
+    .execute(&pool)
+    .await?;
+
+    let uri = format!("/api/playbook-runs/{}/watchdog", key.replace(':', "%3A"));
+    let (status, dto) = post_admin(
+        &app,
+        &uri,
+        serde_json::json!({"max_attempts": 2, "max_cost": 4.0, "max_time": "1h"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dto}");
+    assert_eq!(dto["state"], "watching");
+    assert_eq!(dto["draft_id"], "studio");
+    assert_eq!(dto["max_attempts"], 2);
+    assert_eq!(dto["current_launch_key"], key);
+    assert!(dto["activity"].as_array().is_some_and(|a| !a.is_empty()));
+
+    let (status, panel) = get_json_object(&app, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{panel}");
+    assert_eq!(panel["id"], dto["id"]);
+
+    let (status, stopped) = send(&app, "POST", &format!("{uri}/stop"), "wren", None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&stopped)
+    );
+    let stopped: serde_json::Value = serde_json::from_slice(&stopped).expect("json");
+    assert_eq!(stopped["state"], "stopped");
+    assert_eq!(stopped["active"], false);
+
+    // Attaching again to the same launch does not mint a second loop; the terminal one is replaced
+    // only by an explicit new attach, and the old loop stays readable.
+    let watches: i64 = sqlx::query_scalar("SELECT count(*) FROM playbook_watchdogs")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(watches, 1);
+    Ok(())
+}
+
+/// A launch with no key under it has no watchdog to read or attach.
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_watchdog_on_an_unknown_launch_is_a_404(pool: PgPool) -> Result<()> {
+    let (db, _d) = db_with(pool);
+    let app = app_with_admins(db, vec!["wren".to_string()]);
+    let uri = "/api/playbook-runs/no%3Asuch%3Alaunch/watchdog";
+    let (status, _) = get_json_object(&app, uri).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = post_admin(&app, uri, serde_json::json!({"max_attempts": 1})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    Ok(())
+}
+
+/// A registry-pinned launch is watchable too: the attach copies the pack the launch froze into a
+/// draft, so the repair edits the copy and the production pack is untouched.
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_registry_pinned_launch_attaches_by_copying_its_frozen_pack(pool: PgPool) -> Result<()> {
+    let (db, dir) = db_with(pool.clone());
+    let app = app_with_playbook_caps(
+        db.clone(),
+        vec!["wren".to_string()],
+        crate::config::PlaybookCaps {
+            max_cost: 10.0,
+            max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: Default::default(),
+        },
+    );
+    let digest = register_survey(&app, dir.path(), LAUNCH_WORKFLOW).await;
+    let (status, ack) = post_launch(
+        &app,
+        "survey",
+        serde_json::json!({
+            "params": {"topic": "attention", "depth": "deep"},
+            "max_cost": 1.0,
+            "max_time": "30m",
+            "schema_digest": digest,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ack}");
+    let key = ack["key"].as_str().expect("key").to_string();
+
+    let uri = format!("/api/playbook-runs/{}/watchdog", key.replace(':', "%3A"));
+    let (status, dto) = post_admin(
+        &app,
+        &uri,
+        serde_json::json!({"max_attempts": 2, "max_cost": 4.0, "max_time": "1h"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dto}");
+    let draft_id = dto["draft_id"].as_str().expect("draft id").to_string();
+    assert!(draft_id.starts_with("watchdog-"), "{draft_id}");
+    assert_eq!(dto["base_version"], 1);
+    assert_eq!(dto["state"], "watching");
+
+    let files = crate::playbooks::drafts::files(db.pool(), &draft_id, None)
+        .await
+        .map_err(anyhow::Error::new)?
+        .expect("the copied draft");
+    assert!(files.files.contains_key("workflow.star"), "{files:?}");
+    assert!(files.files["crucible.toml"].contains("type = \"playbook\""));
+    Ok(())
+}

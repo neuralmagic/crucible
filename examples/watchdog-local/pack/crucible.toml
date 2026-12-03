@@ -1,0 +1,8 @@
+# A playbook in development: the first version's only task exits nonzero.
+# The watchdog's repair turn replaces workflow.star with fixed/workflow.star.
+[agent]
+backend = "command"
+
+[workflow]
+type = "playbook"
+file = "workflow.star"

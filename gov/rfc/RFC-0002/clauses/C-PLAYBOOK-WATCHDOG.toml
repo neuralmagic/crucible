@@ -9,7 +9,7 @@ since = "0.2.0"
 
 [content]
 text = """
-A draft launch MAY arm a development watchdog: a controller-owned loop that watches the launch's runs and, on a run that did not pass, repairs the draft and relaunches it. A registered pack's launch MUST NOT arm one; editing a registered pack is not the controller's to do.
+A playbook launch MAY be watched by a development watchdog: the loop is armed when a draft launch is launched, or attached afterwards to a draft launch or a registry-pinned launch, including after it has failed. It is a controller-owned loop that watches the launch's runs and, on a run that did not pass, repairs a draft and relaunches it. The controller MUST NOT edit a registered pack: an attach to a registry-pinned launch MUST copy the pack that launch froze into a new draft and repair that copy, leaving the registered pack untouched. An attach on a running launch watches it from wherever it is now; the run already in flight is not restarted to attach.
 
 The watchdog MUST inherit the armed launch's authorization exactly: its params, its per-run ceilings, its owner and group snapshot, its provider and model pin, and its dispatch target. A relaunch is an ordinary draft launch under those terms; the watchdog MUST NOT widen any of them. Each attempt mints its own launch row, so a relaunched run is a run downstream of the one launch path.
 

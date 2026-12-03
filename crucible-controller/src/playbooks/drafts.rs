@@ -549,6 +549,9 @@ pub enum DraftSeed<'a> {
     Import { id: &'a str, tree: &'a PackTree },
     /// Another draft's newest save. The copy takes that draft's origin as its own.
     Draft { id: &'a str },
+    /// The pack a launch froze. A watchdog copies this when it attaches to a registry-pinned
+    /// launch, so the repair edits a draft while the production pack stays untouched.
+    Launch { key: &'a str },
 }
 
 /// The origin columns one create writes.
@@ -691,6 +694,29 @@ pub async fn create(
                     import_id: Some(import.to_string()),
                     rev,
                     digest: digest.flatten(),
+                },
+            )
+        }
+        DraftSeed::Launch { key } => {
+            let launch = crate::launches::store::get_playbook_launch(pool, key)
+                .await
+                .map_err(DraftError::Internal)?
+                .ok_or_else(|| DraftError::NotFound(format!("no playbook launch {key:?}")))?;
+            let slug = crate::model::sanitize_key(key);
+            let tree = crate::runs::blob_store::get_pack(pool, &slug)
+                .await
+                .map_err(DraftError::Internal)?
+                .ok_or_else(|| {
+                    DraftError::NotFound(format!("launch {key:?} froze no pack to copy"))
+                })?;
+            let digest = tree.digest().to_string();
+            (
+                crate::playbooks::packs::text_files(tree)?,
+                SeededOrigin {
+                    playbook: Some(launch.playbook.clone()),
+                    import_id: None,
+                    rev: Some(digest.clone()),
+                    digest: Some(digest),
                 },
             )
         }

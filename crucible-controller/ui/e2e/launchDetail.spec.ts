@@ -373,3 +373,93 @@ test.describe('the launch view', () => {
     await expect(page.getByRole('button', { name: 'Rerun 3' })).toBeEnabled();
   });
 });
+
+/// A running draft launch offers the watchdog on its own page: attach, watch, stop. A
+/// registry-pinned launch has no editable pack, so it offers no attach.
+test('a running draft launch can attach a watchdog and stop it', async ({ page }) => {
+  await stubApi(page);
+  const detail = ROUTES['/api/playbook-runs/playbook:survey:0199'];
+  if (typeof detail !== 'object' || detail === null || Array.isArray(detail)) {
+    throw new Error('launch 0199 fixture is an object');
+  }
+  const launch = detail.launch;
+  if (typeof launch !== 'object' || launch === null || Array.isArray(launch)) {
+    throw new Error('launch fixture has a launch');
+  }
+  const body = {
+    ...detail,
+    launch: { ...launch, draft_version: 2, origin: 'draft', status: 'running' },
+    runs: [{ run_id: 'RUN-0412', status: 'running', dispatch: 'local', pod: null, cost_usd: 0.1 }],
+  };
+  await page.route(/\/api\/playbook-runs\/playbook(%3A|:)survey(%3A|:)0199$/, (route: Route) =>
+    route.fulfill({ status: 200, json: body }),
+  );
+  const active = {
+    id: 'wd_1',
+    draft_id: 'survey',
+    state: 'watching',
+    created_by: 'wren',
+    created_at: '2026-12-03T00:00:00Z',
+    updated_at: '2026-12-03T00:00:00Z',
+    max_attempts: 3,
+    attempts: 0,
+    max_cost: 10,
+    spent_usd: 0,
+    max_time: '2h',
+    deadline_at: '2026-12-03T02:00:00Z',
+    current_launch_key: 'playbook:survey:0199',
+    current_run_id: null,
+    base_version: 2,
+    produced_version: null,
+    stop_requested: false,
+    stop_reason: null,
+    last_outcome: null,
+    active: true,
+    turns: [],
+    activity: [
+      {
+        seq: 1,
+        at: '2026-12-03T00:00:00Z',
+        attempt: null,
+        kind: 'state',
+        line: 'watching the armed launch playbook:survey:0199',
+      },
+    ],
+  };
+  const stopped = { ...active, state: 'stopped', active: false, stop_reason: 'stopped by wren' };
+  let current: unknown = null;
+  await page.route(/\/api\/playbook-runs\/playbook(%3A|:)survey(%3A|:)0199\/watchdog$/, (route: Route) => {
+    if (route.request().method() === 'POST') {
+      current = active;
+      return route.fulfill({ status: 201, json: active });
+    }
+    return route.fulfill({ status: 200, json: current });
+  });
+  await page.route(/\/api\/playbook-runs\/playbook(%3A|:)survey(%3A|:)0199\/watchdog\/stop$/, (route: Route) => {
+    current = stopped;
+    return route.fulfill({ status: 200, json: stopped });
+  });
+  await ready(page, LAUNCH);
+
+  await expect(page.getByTestId('watchdog-attach')).toBeVisible();
+  await page.getByRole('button', { name: 'Attach watchdog' }).click();
+  const panel = page.getByTestId('watchdog-panel');
+  await expect(panel).toBeVisible();
+  await expect(panel.getByText('watching the run')).toBeVisible();
+  await expect(page.getByTestId('watchdog-activity')).toContainText(
+    'watching the armed launch',
+  );
+  await page.getByRole('button', { name: 'Stop watchdog' }).click();
+  await expect(page.getByText('stopped by wren')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Stop watchdog' })).toHaveCount(0);
+});
+
+/// A registry-pinned launch is watchable too: the attach form says the controller will copy the
+/// frozen pack into a draft, not edit the registered one.
+test('a registry-pinned launch offers an attach that repairs a draft copy', async ({ page }) => {
+  await stubApi(page);
+  await ready(page, FAILED);
+  await expect(page.getByTestId('watchdog-attach')).toBeVisible();
+  await expect(page.getByText(/copies this launch's frozen pack into a new draft/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Attach watchdog' })).toBeVisible();
+});

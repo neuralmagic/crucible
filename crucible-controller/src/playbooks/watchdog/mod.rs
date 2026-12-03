@@ -315,6 +315,21 @@ pub(crate) async fn latest_for_draft(pool: &PgPool, draft_id: &str) -> Result<Op
     row.as_ref().map(row_to_watchdog).transpose()
 }
 
+/// The newest watchdog armed for a launch, live or terminal. A launch's watchdog is identified by
+/// the launch it was armed against; a relaunch mints a new launch row inside the same loop.
+pub(crate) async fn latest_for_launch(pool: &PgPool, launch_key: &str) -> Result<Option<Watchdog>> {
+    let sql = const_format::formatcp!(
+        "SELECT {COLS} FROM playbook_watchdogs WHERE origin_key = $1 \
+         ORDER BY created_at DESC, id DESC LIMIT 1"
+    );
+    let row = sqlx::query(sql)
+        .bind(launch_key)
+        .fetch_optional(pool)
+        .await
+        .context("reading a launch's watchdog")?;
+    row.as_ref().map(row_to_watchdog).transpose()
+}
+
 /// Claim one due watchdog for this sweep, leasing it so a crashed step is retried after the
 /// lease, not held forever.
 #[cfg(feature = "autoresearch")]

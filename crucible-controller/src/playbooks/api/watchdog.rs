@@ -200,7 +200,7 @@ pub(crate) struct WatchdogDto {
 /// How many activity lines the panel receives. The table keeps more; the panel shows a tail.
 const ACTIVITY_LINES: i64 = 200;
 
-async fn dto(db: &crate::client::Db, watchdog: Watchdog) -> Result<WatchdogDto> {
+pub(crate) async fn dto(db: &crate::client::Db, watchdog: Watchdog) -> Result<WatchdogDto> {
     let turns = crate::playbooks::watchdog::attempts(db.pool(), &watchdog.id).await?;
     let activity =
         crate::playbooks::watchdog::events(db.pool(), &watchdog.id, ACTIVITY_LINES).await?;

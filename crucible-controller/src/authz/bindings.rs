@@ -661,6 +661,27 @@ pub static BINDINGS: &[Binding] = &[
         V::Update,
         Route,
     ),
+    bind(
+        "GET",
+        "/api/playbook-runs/{key}/watchdog",
+        R::Run,
+        V::Read,
+        Route,
+    ),
+    bind(
+        "POST",
+        "/api/playbook-runs/{key}/watchdog",
+        R::Run,
+        V::Update,
+        Route,
+    ),
+    bind(
+        "POST",
+        "/api/playbook-runs/{key}/watchdog/stop",
+        R::Run,
+        V::Update,
+        Route,
+    ),
     bind("GET", "/api/one-shots", R::OneShot, V::Read, Route),
     bind("POST", "/api/one-shots", R::OneShot, V::Create, Route),
     bind(

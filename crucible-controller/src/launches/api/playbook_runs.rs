@@ -431,6 +431,291 @@ pub(crate) async fn cancel_playbook_run(
         .into_response())
 }
 
+// --- the run watchdog: attach to a running launch, read it, stop it ---------------------------
+
+/// The launch's newest watchdog, or null when it has never been watched. The panel also polls
+/// this while a loop is live.
+#[utoipa::path(
+    get,
+    path = "/api/playbook-runs/{key}/watchdog",
+    params(("key" = String, Path, description = "The launch's issue key")),
+    responses(
+        (status = 200, description = "The launch's newest watchdog, or null", body = Option<crate::playbooks::api::watchdog::WatchdogDto>),
+        (status = 404, description = "No launch under that key", body = ErrorBody)
+    )
+)]
+pub(crate) async fn get_launch_watchdog(
+    State(state): State<ApiState>,
+    Path(key): Path<String>,
+) -> Response {
+    let exists: Option<i64> =
+        match sqlx::query_scalar("SELECT 1::bigint FROM playbook_launches WHERE key = $1")
+            .bind(&key)
+            .fetch_optional(state.db.pool())
+            .await
+        {
+            Ok(found) => found,
+            Err(e) => return ApiError::from(anyhow::Error::from(e)).into_response(),
+        };
+    if exists.is_none() {
+        return not_found(format!("no playbook launch {key:?}"));
+    }
+    match crate::playbooks::watchdog::latest_for_launch(state.db.pool(), &key).await {
+        Ok(Some(watchdog)) => match crate::playbooks::api::watchdog::dto(&state.db, watchdog).await
+        {
+            Ok(dto) => Json(Some(dto)).into_response(),
+            Err(e) => ApiError::from(e).into_response(),
+        },
+        Ok(None) => Json(None::<crate::playbooks::api::watchdog::WatchdogDto>).into_response(),
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+/// Attach a watchdog to a launch that is already running (or already finished). The loop inherits
+/// this launch's authorization and watches it from wherever it is now; a launch that has already
+/// failed starts its repair on the next sweep.
+#[utoipa::path(
+    post,
+    path = "/api/playbook-runs/{key}/watchdog",
+    params(("key" = String, Path, description = "The launch's issue key")),
+    request_body = crate::playbooks::api::watchdog::WatchdogRequestDto,
+    responses(
+        (status = 201, description = "The watchdog is watching the launch", body = crate::playbooks::api::watchdog::WatchdogDto),
+        (status = 200, description = "The launch already has an active watchdog", body = crate::playbooks::api::watchdog::WatchdogDto),
+        (status = 403, description = "The caller may not update the launch", body = ErrorBody),
+        (status = 404, description = "No launch under that key", body = ErrorBody),
+        (status = 409, description = "The launch's draft is retired", body = ErrorBody),
+        (status = 422, description = "The launch has no editable draft, or the caps were refused", body = ValidationErrorBody)
+    )
+)]
+pub(crate) async fn attach_launch_watchdog(
+    State(state): State<ApiState>,
+    Path(key): Path<String>,
+    identity: crate::identity::session::Identity,
+    caller: crate::authz::Caller,
+    Json(request): Json<crate::playbooks::api::watchdog::WatchdogRequestDto>,
+) -> Response {
+    match decide_launch_update(&state, &caller, &key).await {
+        Ok(LaunchUpdate::NoLaunch) => return not_found(format!("no playbook launch {key:?}")),
+        Ok(LaunchUpdate::Refused(refusal)) => return refusal.into_response(),
+        Ok(LaunchUpdate::Allowed) => {}
+        Err(e) => return e.into_response(),
+    }
+    if !crate::playbooks::api::watchdog::supported() {
+        return ApiError::invalid_fields(vec![crate::playbooks::registry::FieldError {
+            field: "watchdog".to_string(),
+            message:
+                "this controller build cannot run a watchdog (the autoresearch feature is off)"
+                    .to_string(),
+        }])
+        .into_response();
+    }
+    if let Ok(Some(existing)) =
+        crate::playbooks::watchdog::latest_for_launch(state.db.pool(), &key).await
+        && !existing.state.is_terminal()
+    {
+        return match crate::playbooks::api::watchdog::dto(&state.db, existing).await {
+            Ok(dto) => (StatusCode::OK, Json(dto)).into_response(),
+            Err(e) => ApiError::from(e).into_response(),
+        };
+    }
+    let plan = match crate::playbooks::api::watchdog::plan(&state.playbook_caps.watchdog, &request)
+    {
+        Ok(plan) => plan,
+        Err(fields) => return ApiError::invalid_fields(fields).into_response(),
+    };
+    let launch = match crate::launches::store::get_playbook_launch(state.db.pool(), &key).await {
+        Ok(Some(launch)) => launch,
+        Ok(None) => return not_found(format!("no playbook launch {key:?}")),
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    let actor = identity.0.clone();
+    // A draft launch's watchdog edits that draft. A registry-pinned launch has no editable pack,
+    // so the controller copies the pack the launch froze into a new draft and the loop repairs
+    // that copy; the registered pack itself is untouched.
+    let (draft_id, base_version) = match launch.draft_version {
+        Some(version) => {
+            let draft = match crate::playbooks::drafts::get(state.db.pool(), &launch.playbook).await
+            {
+                Ok(Some(draft)) => draft,
+                Ok(None) => {
+                    return ApiError::NotFound(format!("draft {:?} is gone", launch.playbook))
+                        .into_response();
+                }
+                Err(e) => return ApiError::from(e).into_response(),
+            };
+            if draft.retired_at.is_some() {
+                return ApiError::Conflict(format!(
+                    "draft {} retired when its pack graduated; watch a new draft instead",
+                    draft.id
+                ))
+                .into_response();
+            }
+            (draft.id, version)
+        }
+        None => {
+            let draft_owner = match crate::authz::owner::owner_for_create(
+                &state,
+                &caller,
+                None,
+                crate::authz::action::ResourceType::PlaybookDraft,
+            )
+            .await
+            {
+                Ok(owner) => owner,
+                Err(refused) => return refused.into_response(),
+            };
+            let id = format!("watchdog-{}", &uuid::Uuid::now_v7().to_string()[..8]);
+            let description = format!("watchdog copy of launch {key}");
+            match crate::playbooks::drafts::create(
+                state.db.pool(),
+                &id,
+                &description,
+                crate::playbooks::drafts::DraftSeed::Launch { key: &key },
+                actor.as_deref(),
+                &draft_owner,
+            )
+            .await
+            {
+                Ok(saved) => (id, saved.version),
+                Err(e) => return crate::playbooks::api::drafts::draft_refusal(e).into_response(),
+            }
+        }
+    };
+    let launch_owner: Option<String> =
+        match sqlx::query_scalar("SELECT owner FROM playbook_launches WHERE key = $1")
+            .bind(&key)
+            .fetch_one(state.db.pool())
+            .await
+        {
+            Ok(owner) => owner,
+            Err(e) => return ApiError::from(anyhow::Error::from(e)).into_response(),
+        };
+    let issue = crate::issues::store::get_issue(state.db.pool(), &key)
+        .await
+        .ok()
+        .flatten();
+    let (dispatch_target, provider, model) = match &issue {
+        Some(issue) => (
+            issue.dispatch_target.clone(),
+            issue.agent_provider.clone(),
+            issue.agent_model.clone(),
+        ),
+        None => (None, None, None),
+    };
+    let watchdog_id = format!("wd_{}", uuid::Uuid::now_v7());
+    let new = crate::playbooks::watchdog::NewWatchdog {
+        id: watchdog_id.clone(),
+        draft_id,
+        origin_key: key.clone(),
+        owner: launch_owner,
+        created_by: launch.created_by.clone(),
+        launcher_groups: launch.launcher_groups.clone(),
+        max_attempts: plan.max_attempts,
+        max_cost: plan.max_cost,
+        max_time: plan.max_time.as_str().to_string(),
+        deadline_at: plan.deadline_at,
+        base_version: Some(base_version),
+        provider,
+        model,
+        dispatch_target,
+    };
+    if let Err(e) = crate::playbooks::watchdog::arm(state.db.pool(), &new).await {
+        return ApiError::from(e).into_response();
+    }
+    state
+        .audit(
+            crate::event_log::Event::now(
+                &key,
+                "running",
+                "running",
+                Some(&format!(
+                    "watchdog {watchdog_id} attached by {}",
+                    actor.as_deref().unwrap_or("an operator")
+                )),
+                None,
+            )
+            .by(actor.as_deref()),
+            "attach_playbook_watchdog",
+        )
+        .await;
+    match crate::playbooks::watchdog::get(state.db.pool(), &watchdog_id).await {
+        Ok(Some(watchdog)) => match crate::playbooks::api::watchdog::dto(&state.db, watchdog).await
+        {
+            Ok(dto) => (StatusCode::CREATED, Json(dto)).into_response(),
+            Err(e) => ApiError::from(e).into_response(),
+        },
+        Ok(None) => ApiError::NotFound(format!("watchdog {watchdog_id} vanished")).into_response(),
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
+/// Stop the launch's active watchdog. The launch's own run keeps running; the loop saves and
+/// launches nothing further.
+#[utoipa::path(
+    post,
+    path = "/api/playbook-runs/{key}/watchdog/stop",
+    params(("key" = String, Path, description = "The launch's issue key")),
+    responses(
+        (status = 200, description = "The stopped watchdog", body = crate::playbooks::api::watchdog::WatchdogDto),
+        (status = 403, description = "The caller may not update the launch", body = ErrorBody),
+        (status = 404, description = "No launch or watchdog under that key", body = ErrorBody),
+        (status = 409, description = "The launch's watchdog is not active", body = ErrorBody)
+    )
+)]
+pub(crate) async fn stop_launch_watchdog(
+    State(state): State<ApiState>,
+    Path(key): Path<String>,
+    identity: crate::identity::session::Identity,
+    caller: crate::authz::Caller,
+) -> Response {
+    match decide_launch_update(&state, &caller, &key).await {
+        Ok(LaunchUpdate::NoLaunch) => return not_found(format!("no playbook launch {key:?}")),
+        Ok(LaunchUpdate::Refused(refusal)) => return refusal.into_response(),
+        Ok(LaunchUpdate::Allowed) => {}
+        Err(e) => return e.into_response(),
+    }
+    let Some(watchdog) =
+        (match crate::playbooks::watchdog::latest_for_launch(state.db.pool(), &key).await {
+            Ok(found) => found,
+            Err(e) => return ApiError::from(e).into_response(),
+        })
+    else {
+        return ApiError::NotFound(format!("launch {key} has no watchdog")).into_response();
+    };
+    let actor = identity.0.clone();
+    let reason = format!("stopped by {}", actor.as_deref().unwrap_or("an operator"));
+    match crate::playbooks::watchdog::stop(state.db.pool(), &watchdog.id, &reason).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return ApiError::Conflict(format!(
+                "launch {key}'s watchdog is already {}",
+                watchdog.state.as_str()
+            ))
+            .into_response();
+        }
+        Err(e) => return ApiError::from(e).into_response(),
+    }
+    state
+        .audit(
+            crate::event_log::Event::now(&key, "running", "stopped", Some(&reason), None)
+                .by(actor.as_deref()),
+            "stop_playbook_watchdog",
+        )
+        .await;
+    let Some(watchdog) = (match crate::playbooks::watchdog::get(state.db.pool(), &watchdog.id).await
+    {
+        Ok(found) => found,
+        Err(e) => return ApiError::from(e).into_response(),
+    }) else {
+        return ApiError::NotFound(format!("watchdog {} vanished", watchdog.id)).into_response();
+    };
+    match crate::playbooks::api::watchdog::dto(&state.db, watchdog).await {
+        Ok(dto) => Json(dto).into_response(),
+        Err(e) => ApiError::from(e).into_response(),
+    }
+}
+
 /// Fold the launch's history into its dispatch state: a run means the engine started, and the
 /// failed attempts are the events [`crate::runs::claim::PLAYBOOK_DISPATCH_FAILED`] stamps.
 fn dispatch_state(
