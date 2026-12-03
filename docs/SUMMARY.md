@@ -133,3 +133,4 @@
   - [ADR-0080: Images live in one quay.io organisation and clusters pull them with a read-only robot](./adr/ADR-0080.md)
   - [ADR-0081: A pack vendors Starlark libraries it pins in crucible.toml](./adr/ADR-0081.md)
   - [ADR-0082: A call target can name a hub credential the playbook binds, in place of the controller's own](./adr/ADR-0082.md)
+  - [ADR-0083: A development watchdog repairs a draft and relaunches](./adr/ADR-0083.md)
