@@ -20,6 +20,7 @@ pub fn jwk(name: &str) -> Value {
 }
 
 pub fn signing_key(name: &str) -> EncodingKey {
+    crucible_crypto::jwt::install_default();
     let pem = match name {
         "a" => include_str!("../../testdata/rsa-a.pem"),
         "b" => include_str!("../../testdata/rsa-b.pem"),
