@@ -16686,6 +16686,163 @@ async fn a_repair_turn_saves_a_compiling_version_from_the_model_reply(pool: PgPo
     Ok(())
 }
 
+/// A failed draft run calls the watchdog's repair turn with that run's evidence: the model sees
+/// the failed task, its output and the shutdown reason, its fix compiles, and the loop relaunches.
+#[cfg(feature = "autoresearch")]
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_failed_draft_run_calls_the_watchdog_with_the_failed_task_evidence(
+    pool: PgPool,
+) -> Result<()> {
+    let (db, dir) = db_with(pool.clone());
+    let app = app_with_playbook_caps(
+        db.clone(),
+        vec!["wren".to_string()],
+        crate::config::PlaybookCaps {
+            max_cost: 10.0,
+            max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+            watchdog: Default::default(),
+        },
+    );
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts",
+        serde_json::json!({"id": "studio", "description": "a drafted pack"}),
+    )
+    .await;
+    let _ = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/versions",
+        serde_json::json!({"files": draft_files()}),
+    )
+    .await;
+
+    let server = wiremock::MockServer::start().await;
+    crate::testing::register_ranker_as(&pool, "test-author", &server.uri()).await?;
+    crate::playbooks::providers::set_default(
+        &pool,
+        &crate::playbooks::providers::DispatchDefault {
+            scope_kind: crate::playbooks::providers::DefaultScope::Platform,
+            scope_ref: String::new(),
+            workload_class: crate::playbooks::providers::WorkloadClass::Playbook,
+            role: crate::playbooks::providers::ModelRole::Agent,
+            provider_id: "test-author".to_string(),
+            model: Some("test-ranker-model".to_string()),
+            fallback_provider_id: None,
+            fallback_model: None,
+        },
+    )
+    .await?;
+    let repaired = "params = {}\nhello = command(name = \"hello\", run = \"echo fixed\")\nworkflow(type = \"playbook\", tasks = [hello], result = hello)\n";
+    let reply = serde_json::json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "test-ranker-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": serde_json::json!({
+                "diagnosis": "the hello command was wrong",
+                "files": {"workflow.star": repaired},
+            }).to_string()},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 10}
+    });
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/chat/completions"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(reply))
+        .mount(&server)
+        .await;
+
+    let (status, ack) = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/launch",
+        serde_json::json!({
+            "params": {},
+            "max_cost": 1.0,
+            "max_time": "30m",
+            "provider": "test-author",
+            "model": "test-ranker-model",
+            "watchdog": {"max_attempts": 2},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ack}");
+    let origin = ack["key"].as_str().expect("key").to_string();
+
+    sqlx::query(
+        "INSERT INTO runs (run_id, issue, status, cost_usd, created_at) \
+         VALUES ('run-1', $1, 'error', 0.1, $2)",
+    )
+    .bind(&origin)
+    .bind(crate::clock::now_rfc3339())
+    .execute(&pool)
+    .await?;
+    let failed = crate::runs::model::TaskResult {
+        iter: 0,
+        task: "hello".to_string(),
+        status: "fail".to_string(),
+        note: "exit 1".to_string(),
+        cost_usd: Some(0.0),
+        secs: Some(1.0),
+        blocked: None,
+        links: Vec::new(),
+        agent: None,
+        repairs: Vec::new(),
+        output: None,
+    };
+    crate::runs::task_results::upsert_task_result(&pool, "run-1", &failed).await?;
+    let session = [
+        serde_json::json!({
+            "kind": "task_output", "task": "hello", "attempt": 1,
+            "stream": "stdout", "lines": ["boom: the command exited 1"]
+        }),
+        serde_json::json!({
+            "kind": "shutdown", "outcome": "error", "reason": "task hello failed"
+        }),
+    ]
+    .map(|event| event.to_string())
+    .join("\n");
+    crate::runs::blob_store::put_run_session(&pool, "run-1", session.as_bytes()).await?;
+
+    let cfg = crate::testing::cfg_with(dir.path());
+    let queue = WorkQueue::new();
+    crate::playbooks::watchdog::sweep::sweep_once(&db, &cfg, &queue).await?;
+
+    let watchdog = crate::playbooks::watchdog::latest_for_draft(db.pool(), "studio")
+        .await?
+        .expect("watchdog");
+    assert_eq!(
+        watchdog.state,
+        crate::playbooks::watchdog::WatchdogState::Watching
+    );
+    assert_eq!(watchdog.attempts, 1, "{watchdog:?}");
+    let relaunched = watchdog.current_launch_key.clone().expect("the relaunch");
+    assert_ne!(relaunched, origin, "the loop minted a new launch");
+    let turns = crate::playbooks::watchdog::attempts(db.pool(), &watchdog.id).await?;
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].outcome, "relaunched", "{turns:?}");
+    assert_eq!(turns[0].run_id.as_deref(), Some("run-1"));
+    assert_eq!(turns[0].failed_tasks.len(), 1, "{turns:?}");
+
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 1, "one repair turn");
+    let body = String::from_utf8_lossy(&requests[0].body);
+    assert!(
+        body.contains("boom: the command exited 1"),
+        "the failed task's output reaches the repair turn: {body}"
+    );
+    assert!(
+        body.contains("task hello failed"),
+        "the shutdown reason reaches the repair turn: {body}"
+    );
+    assert!(
+        body.contains("You are repairing a Crucible playbook pack"),
+        "the turn is instructed to resolve the failure: {body}"
+    );
+    Ok(())
+}
+
 /// A playbook already running can be watched after the fact: the launch page attaches a loop to
 /// its key, reads it there, and stops it there.
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
