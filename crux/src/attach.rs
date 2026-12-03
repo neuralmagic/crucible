@@ -168,7 +168,7 @@ fn should_fallback_to_tmux(err: &tokio_tungstenite::tungstenite::Error) -> bool 
     matches!(
         err,
         tokio_tungstenite::tungstenite::Error::Http(resp)
-            if matches!(resp.status().as_u16(), 404 | 405 | 409 | 501 | 502 | 503)
+            if matches!(resp.status().as_u16(), 200 | 404 | 405 | 409 | 501 | 502 | 503)
     )
 }
 
@@ -461,6 +461,7 @@ mod tests {
                     .expect("response"),
             ))
         };
+        assert!(should_fallback_to_tmux(&http_err(200)));
         assert!(should_fallback_to_tmux(&http_err(404)));
         assert!(should_fallback_to_tmux(&http_err(409)));
         assert!(should_fallback_to_tmux(&http_err(502)));
