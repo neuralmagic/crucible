@@ -164,17 +164,54 @@ fn current_terminal_size() -> Option<(u16, u16)> {
     None
 }
 
+fn should_fallback_to_tmux(err: &tokio_tungstenite::tungstenite::Error) -> bool {
+    matches!(
+        err,
+        tokio_tungstenite::tungstenite::Error::Http(resp)
+            if matches!(resp.status().as_u16(), 404 | 405 | 409 | 501 | 502 | 503)
+    )
+}
+
+async fn probe_rex_available(cfg: &Config, run_id: &str) -> Result<bool> {
+    let url = crate::rex_attach::ws_url(&cfg.url, run_id)?;
+    let mut req = url
+        .as_str()
+        .into_client_request()
+        .with_context(|| format!("building rex probe request for {url}"))?;
+    for (name, value) in cfg.auth.headers() {
+        let header_name = HeaderName::from_static(name);
+        let header_value = HeaderValue::from_str(&value)
+            .map_err(|source| AttachError::InvalidHeader { name, source })?;
+        req.headers_mut().insert(header_name, header_value);
+    }
+    match tokio_tungstenite::connect_async(req).await {
+        Ok((mut ws, _)) => {
+            let _ = ws.close(None).await;
+            Ok(true)
+        }
+        Err(err) if should_fallback_to_tmux(&err) => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("probing rex websocket at {url}")),
+    }
+}
+
 pub async fn run(cfg: &Config, args: &AttachArgs) -> Result<()> {
     if args.mux.resolve_with(AttachMux::in_rex_env()) == ResolvedAttachMux::Rex {
-        return crate::rex_attach::run(
-            cfg,
-            &crate::rex_attach::RexAttachArgs {
-                run_id: args.run_id.clone(),
-                local: args.local.clone(),
-                json: args.json,
-            },
-        )
-        .await;
+        let use_rex = match args.mux {
+            AttachMux::Rex => true,
+            AttachMux::Auto => probe_rex_available(cfg, &args.run_id).await?,
+            AttachMux::Tmux => false,
+        };
+        if use_rex {
+            return crate::rex_attach::run(
+                cfg,
+                &crate::rex_attach::RexAttachArgs {
+                    run_id: args.run_id.clone(),
+                    local: args.local.clone(),
+                    json: args.json,
+                },
+            )
+            .await;
+        }
     }
     let url = attach_ws_url(&cfg.url, &args.run_id)?;
     let headers = cfg.auth.headers();
@@ -412,5 +449,22 @@ mod tests {
         assert!(resize_seen.contains("\"rows\":30"), "{resize_seen}");
 
         server.await.expect("server");
+    }
+
+    #[test]
+    fn rex_probe_fallback_skips_auth_errors_and_handles_missing_rex() {
+        let http_err = |code: u16| {
+            tokio_tungstenite::tungstenite::Error::Http(Box::new(
+                tokio_tungstenite::tungstenite::http::Response::builder()
+                    .status(code)
+                    .body(None)
+                    .expect("response"),
+            ))
+        };
+        assert!(should_fallback_to_tmux(&http_err(404)));
+        assert!(should_fallback_to_tmux(&http_err(409)));
+        assert!(should_fallback_to_tmux(&http_err(502)));
+        assert!(!should_fallback_to_tmux(&http_err(401)));
+        assert!(!should_fallback_to_tmux(&http_err(403)));
     }
 }
