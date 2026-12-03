@@ -1,12 +1,14 @@
 //! Live terminal pane powered by `libghostty-vt` (`crate::terminal`), attached to the active
 //! controller run's `/api/runs/{run_id}/attach` WebSocket.
 
-use rune::{Color, El, Family, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, Drag, El, Family, Phase, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant};
 use rune_theme_opencode::icons as oc;
 
 use crate::App;
-use crate::terminal::{TerminalRow, TerminalStatus, VtTheme};
+use crate::terminal::{
+    MouseButton, MouseGeometry, MousePhase, TerminalRow, TerminalStatus, VtTheme,
+};
 use crate::ui::{Paint, Pane, SECTION, TITLE_BAND};
 
 const CELL_W: f32 = 7.2;
@@ -277,7 +279,47 @@ fn viewport(
         .fill(bg_default)
         .focusable(true)
         .focus_ring(1.5, 0.0, p.c.border_focus)
-        .on_press_tx(|_: &mut App, tx: &mut Tx| tx.focus("terminal-viewport", false))
+        .on_drag(move |app: &mut App, drag: &mut Drag, tx: &mut Tx| {
+            if matches!(drag.phase, Phase::Down) {
+                tx.focus("terminal-viewport", false);
+            }
+            let phase = match drag.phase {
+                Phase::Down => MousePhase::Down,
+                Phase::Move => MousePhase::Move,
+                Phase::Up => MousePhase::Up,
+            };
+            let geom = MouseGeometry {
+                x: drag.x,
+                y: drag.y,
+                w: drag.w,
+                h: drag.h,
+                cell_w: CELL_W,
+                cell_h: CELL_H,
+                pad_x,
+                pad_y,
+            };
+            if let Some(term) = &mut app.terminal {
+                term.send_mouse(phase, MouseButton::Left, geom);
+            }
+        })
+        .on_secondary_press_local(move |app: &mut App, ev: rune::PointerEvent, tx: &mut Tx| {
+            tx.focus("terminal-viewport", false);
+            if let Some(term) = &mut app.terminal {
+                let frame = term.frame();
+                let geom = MouseGeometry {
+                    x: ev.x,
+                    y: ev.y,
+                    w: f32::from(frame.cols) * CELL_W + pad_x * 2.0,
+                    h: f32::from(frame.rows) * CELL_H + pad_y * 2.0,
+                    cell_w: CELL_W,
+                    cell_h: CELL_H,
+                    pad_x,
+                    pad_y,
+                };
+                term.send_mouse(MousePhase::Down, MouseButton::Right, geom);
+                term.send_mouse(MousePhase::Up, MouseButton::Right, geom);
+            }
+        })
         .on_layout_tx(move |app: &mut App, rect, tx: &mut Tx| {
             let cols = ((rect[2] - pad_x * 2.0).max(0.0) / CELL_W).floor() as u16;
             let rows = ((rect[3] - pad_y * 2.0).max(0.0) / CELL_H).floor() as u16;
@@ -298,11 +340,22 @@ fn viewport(
             }
             false
         })
-        .on_wheel(|app: &mut App, ev: rune::WheelEvent, _: &mut Tx| {
-            if let Some(term) = &mut app.terminal
-                && term.scroll_wheel(ev.dy, CELL_H)
-            {
-                return true;
+        .on_wheel(move |app: &mut App, ev: rune::WheelEvent, _: &mut Tx| {
+            if let Some(term) = &mut app.terminal {
+                let frame = term.frame();
+                let geom = MouseGeometry {
+                    x: ev.x,
+                    y: ev.y,
+                    w: f32::from(frame.cols) * CELL_W + pad_x * 2.0,
+                    h: f32::from(frame.rows) * CELL_H + pad_y * 2.0,
+                    cell_w: CELL_W,
+                    cell_h: CELL_H,
+                    pad_x,
+                    pad_y,
+                };
+                if term.scroll_wheel(ev.dy, geom) {
+                    return true;
+                }
             }
             false
         });

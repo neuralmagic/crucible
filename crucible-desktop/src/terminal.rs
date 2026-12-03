@@ -21,6 +21,35 @@ pub(crate) enum TerminalStatus {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MousePhase {
+    Down,
+    Move,
+    Up,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MouseButton {
+    Left,
+    Right,
+    WheelUp,
+    WheelDown,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MouseGeometry {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) w: f32,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) h: f32,
+    pub(crate) cell_w: f32,
+    pub(crate) cell_h: f32,
+    pub(crate) pad_x: f32,
+    pub(crate) pad_y: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VtTheme {
     pub(crate) dark: bool,
     pub(crate) fg: [u8; 3],
@@ -90,6 +119,8 @@ struct VtBackend {
     render_state: ghostty_vt::RenderState,
     row_iter: ghostty_vt::render::RowIterator,
     cell_iter: ghostty_vt::render::CellIterator,
+    mouse_encoder: ghostty_vt::mouse::Encoder,
+    mouse_event: ghostty_vt::mouse::Event,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -107,11 +138,17 @@ impl VtBackend {
             .map_err(|e| format!("initializing ghostty-vt row iterator: {e}"))?;
         let cell_iter = ghostty_vt::render::CellIterator::new()
             .map_err(|e| format!("initializing ghostty-vt cell iterator: {e}"))?;
+        let mouse_encoder = ghostty_vt::mouse::Encoder::new()
+            .map_err(|e| format!("initializing ghostty-vt mouse encoder: {e}"))?;
+        let mouse_event = ghostty_vt::mouse::Event::new()
+            .map_err(|e| format!("initializing ghostty-vt mouse event: {e}"))?;
         Ok(Self {
             vt,
             render_state,
             row_iter,
             cell_iter,
+            mouse_encoder,
+            mouse_event,
         })
     }
 
@@ -143,6 +180,59 @@ impl VtBackend {
     fn scroll_bottom(&mut self) {
         self.vt
             .scroll_viewport(ghostty_vt::terminal::ScrollViewport::Bottom);
+    }
+
+    fn is_mouse_tracking(&self) -> bool {
+        self.vt.is_mouse_tracking().unwrap_or(false)
+    }
+
+    fn encode_mouse(
+        &mut self,
+        phase: MousePhase,
+        button: MouseButton,
+        geom: MouseGeometry,
+    ) -> Option<Vec<u8>> {
+        if !self.is_mouse_tracking() {
+            return None;
+        }
+        const SCALE: f32 = 10.0;
+        let to_u32 = |v: f32| (v.max(0.0) * SCALE).round() as u32;
+        self.mouse_encoder
+            .set_options_from_terminal(&self.vt)
+            .set_size(ghostty_vt::mouse::EncoderSize {
+                screen_width: to_u32(geom.w).max(1),
+                screen_height: to_u32(geom.h).max(1),
+                cell_width: to_u32(geom.cell_w).max(1),
+                cell_height: to_u32(geom.cell_h).max(1),
+                padding_top: to_u32(geom.pad_y),
+                padding_bottom: to_u32(geom.pad_y),
+                padding_right: to_u32(geom.pad_x),
+                padding_left: to_u32(geom.pad_x),
+            })
+            .set_any_button_pressed(matches!(phase, MousePhase::Down | MousePhase::Move));
+        let action = match phase {
+            MousePhase::Down => ghostty_vt::mouse::Action::Press,
+            MousePhase::Move => ghostty_vt::mouse::Action::Motion,
+            MousePhase::Up => ghostty_vt::mouse::Action::Release,
+        };
+        let btn = match button {
+            MouseButton::Left => ghostty_vt::mouse::Button::Left,
+            MouseButton::Right => ghostty_vt::mouse::Button::Right,
+            MouseButton::WheelUp => ghostty_vt::mouse::Button::Four,
+            MouseButton::WheelDown => ghostty_vt::mouse::Button::Five,
+        };
+        self.mouse_event
+            .set_action(action)
+            .set_button(Some(btn))
+            .set_position(ghostty_vt::mouse::Position {
+                x: geom.x.max(0.0) * SCALE,
+                y: geom.y.max(0.0) * SCALE,
+            });
+        let mut encoded = Vec::with_capacity(32);
+        self.mouse_encoder
+            .encode_to_vec(&self.mouse_event, &mut encoded)
+            .ok()?;
+        (!encoded.is_empty()).then_some(encoded)
     }
 
     fn apply_theme(&mut self, theme: VtTheme) {
@@ -277,6 +367,41 @@ impl VtBackend {
     fn scroll_bottom(&mut self) {
         self.scrollback = 0;
         self.parser.set_scrollback(0);
+    }
+
+    fn is_mouse_tracking(&self) -> bool {
+        !matches!(
+            self.parser.screen().mouse_protocol_mode(),
+            vt100::MouseProtocolMode::None
+        )
+    }
+
+    fn encode_mouse(
+        &mut self,
+        phase: MousePhase,
+        button: MouseButton,
+        geom: MouseGeometry,
+    ) -> Option<Vec<u8>> {
+        if !self.is_mouse_tracking() {
+            return None;
+        }
+        let col = (((geom.x - geom.pad_x).max(0.0) / geom.cell_w.max(1.0)).floor() as u16) + 1;
+        let row = (((geom.y - geom.pad_y).max(0.0) / geom.cell_h.max(1.0)).floor() as u16) + 1;
+        let base = match button {
+            MouseButton::Left => 0u8,
+            MouseButton::Right => 2,
+            MouseButton::WheelUp => 64,
+            MouseButton::WheelDown => 65,
+        };
+        let code = match phase {
+            MousePhase::Move => base + 32,
+            MousePhase::Down | MousePhase::Up => base,
+        };
+        let suffix = match phase {
+            MousePhase::Up => 'm',
+            MousePhase::Down | MousePhase::Move => 'M',
+        };
+        Some(format!("\x1b[<{code};{col};{row}{suffix}").into_bytes())
     }
 
     fn apply_theme(&mut self, theme: VtTheme) {
@@ -534,16 +659,43 @@ impl TerminalSession {
         false
     }
 
-    pub(crate) fn scroll_wheel(&mut self, dy: f32, line_height: f32) -> bool {
-        if line_height <= 0.0 || !dy.is_finite() {
+    pub(crate) fn send_mouse(
+        &mut self,
+        phase: MousePhase,
+        button: MouseButton,
+        geom: MouseGeometry,
+    ) -> bool {
+        let Some(bytes) = self.backend.encode_mouse(phase, button, geom) else {
+            return false;
+        };
+        if let Some(tx) = &self.out_tx {
+            let _ = tx.send(Outbound::Input(bytes));
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn scroll_wheel(&mut self, dy: f32, geom: MouseGeometry) -> bool {
+        if geom.cell_h <= 0.0 || !dy.is_finite() {
             return false;
         }
         self.wheel_accum += dy;
-        let steps = (self.wheel_accum / line_height).trunc() as isize;
+        let steps = (self.wheel_accum / geom.cell_h).trunc() as isize;
         if steps == 0 {
             return true;
         }
-        self.wheel_accum -= (steps as f32) * line_height;
+        self.wheel_accum -= (steps as f32) * geom.cell_h;
+        if self.backend.is_mouse_tracking() {
+            let button = if steps > 0 {
+                MouseButton::WheelUp
+            } else {
+                MouseButton::WheelDown
+            };
+            for _ in 0..steps.unsigned_abs().min(10) {
+                let _ = self.send_mouse(MousePhase::Down, button, geom);
+            }
+            return true;
+        }
         self.backend.scroll_delta(-steps);
         self.refresh_frame();
         true
@@ -1203,7 +1355,19 @@ mod tests {
             .collect();
         assert!(bottom_first.starts_with("row-9"), "{bottom_first:?}");
 
-        assert!(session.scroll_wheel(64.0, 16.0));
+        assert!(session.scroll_wheel(
+            64.0,
+            MouseGeometry {
+                x: 0.0,
+                y: 0.0,
+                w: 320.0,
+                h: 80.0,
+                cell_w: 7.2,
+                cell_h: 16.0,
+                pad_x: 0.0,
+                pad_y: 0.0,
+            },
+        ));
         let scrolled_first: String = session.frame().lines[0]
             .spans
             .iter()
