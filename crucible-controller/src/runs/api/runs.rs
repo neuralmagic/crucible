@@ -427,6 +427,16 @@ pub(crate) async fn live_run(
     crate::runs::live::live_response(&state, &run_id, resume).await
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/rex",
+    tag = "runs",
+    responses(
+        (status = 101, description = "WebSocket tunnel to the controller host Rex server"),
+        (status = 401, description = "Unauthorized", body = ErrorBody),
+        (status = 403, description = "Forbidden", body = ErrorBody)
+    )
+)]
 pub(crate) async fn rex_host(
     State(state): State<ApiState>,
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
@@ -436,6 +446,20 @@ pub(crate) async fn rex_host(
     crate::runs::rex::rex_host_response(&state, &caller, uri.path(), ws).await
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/runs/{run_id}/rex",
+    tag = "runs",
+    params(
+        ("run_id" = String, Path, description = "Run identifier")
+    ),
+    responses(
+        (status = 101, description = "WebSocket tunnel to the runner pod Rex server"),
+        (status = 401, description = "Unauthorized", body = ErrorBody),
+        (status = 403, description = "Forbidden", body = ErrorBody),
+        (status = 404, description = "Run not found", body = ErrorBody)
+    )
+)]
 pub(crate) async fn rex_tunnel_run(
     State(state): State<ApiState>,
     Path(run_id): Path<String>,
@@ -446,6 +470,20 @@ pub(crate) async fn rex_tunnel_run(
     crate::runs::rex::rex_tunnel_response(&state, &caller, &run_id, uri.path(), ws).await
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/runs/{run_id}/attach",
+    tag = "runs",
+    params(
+        ("run_id" = String, Path, description = "Run identifier")
+    ),
+    responses(
+        (status = 101, description = "WebSocket TTY attach stream to the runner pod tmux session"),
+        (status = 401, description = "Unauthorized", body = ErrorBody),
+        (status = 403, description = "Forbidden", body = ErrorBody),
+        (status = 404, description = "Run not found", body = ErrorBody)
+    )
+)]
 pub(crate) async fn attach_run(
     State(state): State<ApiState>,
     Path(run_id): Path<String>,
