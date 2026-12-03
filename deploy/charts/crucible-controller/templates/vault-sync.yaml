@@ -1,0 +1,86 @@
+{{- include "crucible-controller.validate" . -}}
+{{- if and .Values.controller.vault.enabled .Values.controller.vault.sync.secrets }}
+{{- $vault := .Values.controller.vault }}
+{{- $sync := $vault.sync }}
+{{- $prefix := $sync.prefix | default (printf "deploy/%s" .Release.Name) }}
+apiVersion: secrets.hashicorp.com/v1beta1
+kind: VaultConnection
+metadata:
+  name: {{ include "crucible-controller.fullname" . }}-vault
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "crucible-controller.vaultSyncLabels" . | nindent 4 }}
+spec:
+  address: {{ include "crucible-controller.vaultAddr" . | quote }}
+  {{- with $vault.caSecret }}
+  caCertSecretRef: {{ . | quote }}
+  {{- end }}
+---
+apiVersion: secrets.hashicorp.com/v1beta1
+kind: VaultAuth
+metadata:
+  name: {{ include "crucible-controller.fullname" . }}-vault
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "crucible-controller.vaultSyncLabels" . | nindent 4 }}
+spec:
+  vaultConnectionRef: {{ include "crucible-controller.fullname" . }}-vault
+  {{- with $vault.namespace }}
+  namespace: {{ . | quote }}
+  {{- end }}
+  {{- if eq $vault.auth "approle" }}
+  method: appRole
+  mount: {{ $vault.approle.mount | quote }}
+  appRole:
+    roleId: {{ $vault.approle.roleId | quote }}
+    secretRef: {{ $vault.approle.existingSecret | quote }}
+  {{- else }}
+  method: jwt
+  mount: {{ $vault.jwt.mount | default "jwt" | quote }}
+  jwt:
+    role: {{ $vault.jwt.role | quote }}
+    audiences:
+      - {{ $vault.jwt.audience | quote }}
+    serviceAccount: {{ include "crucible-controller.serviceAccountName" . }}
+  {{- end }}
+{{- range $sync.secrets }}
+{{- $path := .path }}
+{{- if hasPrefix "/" $path }}{{- $path = trimPrefix "/" $path }}{{- else }}{{- $path = printf "%s/%s" $prefix $path }}{{- end }}
+---
+apiVersion: secrets.hashicorp.com/v1beta1
+kind: VaultStaticSecret
+metadata:
+  name: {{ .name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "crucible-controller.vaultSyncLabels" $ | nindent 4 }}
+spec:
+  vaultAuthRef: {{ include "crucible-controller.fullname" $ }}-vault
+  mount: {{ $vault.mount | quote }}
+  type: kv-v2
+  path: {{ $path | quote }}
+  refreshAfter: {{ $sync.refreshAfter | quote }}
+  destination:
+    name: {{ .name }}
+    create: true
+    overwrite: true
+    {{- with .type }}
+    type: {{ . | quote }}
+    {{- end }}
+    # excludeRaw drops only the raw blob; excludes: [".*"] prevents unmapped KV fields leaking into the Secret.
+    transformation:
+      excludeRaw: true
+      excludes:
+        - ".*"
+      templates:
+        {{- range $key, $field := .keys }}
+        {{ $key | quote }}:
+          text: '{{ printf "{{- get .Secrets %q -}}" $field }}'
+        {{- end }}
+  {{- if $sync.rolloutRestart }}
+  rolloutRestartTargets:
+    - kind: Deployment
+      name: {{ include "crucible-controller.fullname" $ }}
+  {{- end }}
+{{- end }}
+{{- end }}

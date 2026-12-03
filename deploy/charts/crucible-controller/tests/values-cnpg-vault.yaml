@@ -1,0 +1,28 @@
+openshift: true
+
+database:
+  cnpg:
+    enabled: true
+    instances: 2
+    storage:
+      size: 20Gi
+      storageClass: ocs-storagecluster-ceph-rbd
+    monitoring:
+      enablePodMonitor: true
+
+controller:
+  vault:
+    enabled: true
+    auth: approle
+    mount: crucible
+    approle:
+      roleId: crucible-hub
+      existingSecret: crucible-vault-approle
+
+vault:
+  enabled: true
+  global:
+    openshift: true
+  server:
+    dataStorage:
+      storageClass: ocs-storagecluster-ceph-rbd

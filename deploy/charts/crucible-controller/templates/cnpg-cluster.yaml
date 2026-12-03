@@ -1,0 +1,32 @@
+{{- if .Values.database.cnpg.enabled }}
+{{- $cnpg := .Values.database.cnpg }}
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ include "crucible-controller.cnpgClusterName" . }}
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+spec:
+  instances: {{ $cnpg.instances }}
+  imageName: {{ $cnpg.imageName | quote }}
+  bootstrap:
+    initdb:
+      database: {{ $cnpg.database | quote }}
+      owner: {{ $cnpg.owner | quote }}
+  storage:
+    size: {{ $cnpg.storage.size | quote }}
+    {{- with $cnpg.storage.storageClass }}
+    storageClass: {{ . | quote }}
+    {{- end }}
+  {{- with $cnpg.resources }}
+  resources:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- if $cnpg.monitoring.enablePodMonitor }}
+  monitoring:
+    enablePodMonitor: true
+  {{- end }}
+  {{- with $cnpg.extraSpec }}
+  {{- toYaml . | nindent 2 }}
+  {{- end }}
+{{- end }}

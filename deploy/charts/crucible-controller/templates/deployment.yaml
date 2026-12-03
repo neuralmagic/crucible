@@ -1,0 +1,627 @@
+{{- include "crucible-controller.validate" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "crucible-controller.fullname" . }}
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "crucible-controller.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "crucible-controller.selectorLabels" . | nindent 8 }}
+        {{- with .Values.commonLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        sidecar.istio.io/inject: "false"
+        {{- if .Values.controller.turnProfile }}
+        checksum/turn-profile: {{ include (print $.Template.BasePath "/turn-profile.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "crucible-controller.serviceAccountName" . }}
+      {{- if .Values.openshift }}
+      securityContext:
+        runAsNonRoot: true
+        {{- with .Values.securityContext.runAsUser }}
+        runAsUser: {{ . }}
+        {{- end }}
+        seccompProfile:
+          type: RuntimeDefault
+      {{- end }}
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.hostAliases }}
+      hostAliases:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: controller
+          image: {{ include "crucible-controller.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if .Values.openshift }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          {{- end }}
+          command: ["crucible-controller", "autopilot"]
+          ports:
+            - name: api
+              containerPort: {{ .Values.service.port }}
+            {{- if .Values.webhooks.enabled }}
+            - name: hooks
+              containerPort: {{ .Values.webhooks.port }}
+            {{- end }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: CONTROLLER_SCRATCH_DIR
+              value: /var/lib/crucible/state
+            {{- if .Values.controller.uiDir }}
+            - name: CONTROLLER_UI_DIR
+              value: {{ .Values.controller.uiDir | quote }}
+            {{- end }}
+            {{- if .Values.database.existingSecret }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecret }}
+                  key: {{ .Values.database.secretKey }}
+            {{- else if .Values.database.url }}
+            - name: DATABASE_URL
+              value: {{ .Values.database.url | quote }}
+            {{- else if .Values.database.cnpg.enabled }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "crucible-controller.cnpgClusterName" . }}-app
+                  key: uri
+            {{- end }}
+            - name: CONTROLLER_API_ADDR
+              value: "0.0.0.0:{{ .Values.service.port }}"
+            - name: CONTROLLER_POD_NAMESPACE
+              value: {{ .Values.controller.podNamespace | quote }}
+            {{- if .Values.webhooks.enabled }}
+            - name: CONTROLLER_HOOKS_ADDR
+              value: "0.0.0.0:{{ .Values.webhooks.port }}"
+            - name: CONTROLLER_HOOKS_PUBLIC_URL
+              value: {{ printf "https://%s" .Values.externalRoute.host | quote }}
+            {{- with .Values.webhooks.key.existingSecret }}
+            - name: CONTROLLER_WEBHOOK_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.webhooks.key.key }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.externalRoute.enabled }}
+            - name: CONTROLLER_EXTERNAL_URL
+              value: {{ printf "https://%s" .Values.externalRoute.host | quote }}
+            {{- end }}
+            {{- if .Values.apiRoute.enabled }}
+            - name: CONTROLLER_MCP_ALLOWED_HOSTS
+              value: {{ .Values.apiRoute.host | quote }}
+            - name: CONTROLLER_MCP_URL
+              value: {{ printf "https://%s/mcp" .Values.apiRoute.host | quote }}
+            {{- end }}
+            {{- $publicUrl := .Values.controller.publicUrl }}
+            {{- if and (not $publicUrl) .Values.route.host }}
+            {{- $publicUrl = printf "https://%s" .Values.route.host }}
+            {{- else if and (not $publicUrl) .Values.ingress.host }}
+            {{- $publicUrl = printf "https://%s" .Values.ingress.host }}
+            {{- end }}
+            {{- if $publicUrl }}
+            - name: CONTROLLER_PUBLIC_URL
+              value: {{ $publicUrl | quote }}
+            {{- end }}
+            - name: CONTROLLER_DISCOVERY_CADENCE_SECS
+              value: {{ .Values.controller.discoveryCadenceSecs | quote }}
+            - name: CONTROLLER_WATCHED_REPOS
+              value: {{ join "," .Values.controller.watchedRepos | quote }}
+            - name: CONTROLLER_ALLOWED_ORGS
+              value: {{ join "," .Values.controller.allowedOrgs | quote }}
+            - name: CONTROLLER_ALLOW_T3
+              value: {{ .Values.controller.allowT3 | quote }}
+            {{- if .Values.controller.packRepo }}
+            - name: CONTROLLER_PACK_REPO
+              value: {{ .Values.controller.packRepo | quote }}
+            {{- end }}
+            {{- if .Values.controller.prRepoMap }}
+            - name: CONTROLLER_PR_REPO_MAP
+              value: {{ .Values.controller.prRepoMap | quote }}
+            {{- end }}
+            {{- if .Values.controller.brokerContracts }}
+            - name: CONTROLLER_BROKER_CONTRACTS
+              value: {{ toJson .Values.controller.brokerContracts | quote }}
+            {{- end }}
+            {{- if .Values.controller.dispatchClusterByContract }}
+            - name: CONTROLLER_DISPATCH_CLUSTER_BY_CONTRACT
+              value: {{ .Values.controller.dispatchClusterByContract | quote }}
+            {{- end }}
+            {{- if .Values.auth.operatorGroups }}
+            - name: CONTROLLER_OPERATOR_GROUPS
+              value: {{ join "," .Values.auth.operatorGroups | quote }}
+            {{- end }}
+            {{- if .Values.secrets.pushTokens.existingSecret }}
+            - name: CONTROLLER_PUSH_TOKENS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.pushTokens.existingSecret }}
+                  key: {{ .Values.secrets.pushTokens.key }}
+            {{- end }}
+            {{- if .Values.secrets.prToken.existingSecret }}
+            - name: AUTORESEARCH_PR_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.prToken.existingSecret }}
+                  key: {{ .Values.secrets.prToken.key }}
+            {{- end }}
+            {{- if .Values.datadog.existingSecret }}
+            - name: DD_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.datadog.existingSecret }}
+                  key: {{ .Values.datadog.apiKeyKey }}
+            - name: DD_APP_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.datadog.existingSecret }}
+                  key: {{ .Values.datadog.appKeyKey }}
+            {{- if .Values.datadog.site }}
+            - name: DD_SITE
+              value: {{ .Values.datadog.site | quote }}
+            {{- end }}
+            {{- end }}
+            - name: CONTROLLER_AUTORESEARCH
+              value: {{ .Values.controller.autoresearch | quote }}
+            - name: CONTROLLER_PRESCOPE_GROUNDED
+              value: {{ .Values.controller.prescopeGrounded | quote }}
+            - name: CONTROLLER_SESSION_SECURE
+              value: {{ .Values.auth.sessionSecure | quote }}
+            - name: CONTROLLER_RANK_HORIZON_DAYS
+              value: {{ .Values.controller.rankHorizonDays | quote }}
+            - name: CONTROLLER_OVERRIDES_CONFIGMAP
+              value: {{ .Values.controller.overrides.configMapName | quote }}
+            - name: CONTROLLER_OVERRIDES_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: CONTROLLER_GROUNDED_EXECUTOR
+              value: {{ .Values.controller.grounded.executor | quote }}
+            {{- if .Values.controller.grounded.sandboxImage }}
+            - name: CONTROLLER_GROUNDED_SANDBOX_IMAGE
+              value: {{ .Values.controller.grounded.sandboxImage | quote }}
+            {{- end }}
+            - name: CONTROLLER_SCOPE_EXECUTOR
+              value: {{ .Values.controller.scope.executor | quote }}
+            {{- if .Values.controller.scope.sandboxImage }}
+            - name: CONTROLLER_SCOPE_SANDBOX_IMAGE
+              value: {{ .Values.controller.scope.sandboxImage | quote }}
+            {{- end }}
+            - name: CONTROLLER_SCOPE_GAMING_ROUNDS
+              value: {{ .Values.controller.scope.gamingRefineRounds | quote }}
+            - name: CONTROLLER_SCOPE_SKIP_GAMING_REVIEW
+              value: {{ .Values.controller.scope.skipGamingReview | quote }}
+            {{- if .Values.controller.turnProfile }}
+            - name: CONTROLLER_DEPLOY_PROFILE
+              value: /etc/crucible/turn-profile.toml
+            {{- end }}
+            {{- if .Values.controller.spokes }}
+            - name: CONTROLLER_CLUSTERS_DIR
+              value: /etc/crucible/clusters
+            {{- end }}
+            {{- with .Values.controller.dispatchCluster }}
+            - name: CONTROLLER_DISPATCH_CLUSTER
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.controller.clusterPolicy }}
+            - name: CONTROLLER_CLUSTER_POLICY
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .Values.auth.apiTokenIdentity }}
+            - name: CONTROLLER_API_TOKEN_IDENTITY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.auth.admins }}
+            - name: CONTROLLER_ADMINS
+              value: {{ join "," .Values.auth.admins | quote }}
+            {{- end }}
+            {{- if .Values.auth.operators }}
+            - name: CONTROLLER_OPERATORS
+              value: {{ join "," .Values.auth.operators | quote }}
+            {{- end }}
+            - name: CONTROLLER_PER_RECONCILE_COST_USD
+              value: {{ .Values.controller.caps.perReconcileCostUsd | quote }}
+            - name: CONTROLLER_MAX_CONCURRENT_PODS
+              value: {{ .Values.controller.caps.maxConcurrentPods | quote }}
+            - name: CONTROLLER_BUILD_POD_CAP
+              value: {{ .Values.controller.caps.buildPodCap | quote }}
+            - name: CONTROLLER_MAX_SCOPES_PER_DAY
+              value: {{ .Values.controller.caps.maxScopesPerDay | quote }}
+            - name: CONTROLLER_DAILY_COST_CEILING_USD
+              value: {{ .Values.controller.caps.dailyCostCeilingUsd | quote }}
+            - name: CONTROLLER_FAILED_POD_KEEP
+              value: {{ .Values.controller.caps.failedPodKeep | quote }}
+            - name: CONTROLLER_RUN_ITERATIONS
+              value: {{ .Values.controller.caps.runIterations | quote }}
+            - name: CONTROLLER_RUN_MAX_COST_USD
+              value: {{ .Values.controller.caps.runMaxCostUsd | quote }}
+            - name: CONTROLLER_PLAYBOOK_MAX_COST_USD
+              value: {{ .Values.controller.playbook.maxCostUsd | quote }}
+            - name: CONTROLLER_PLAYBOOK_MAX_TIME
+              value: {{ .Values.controller.playbook.maxTime | quote }}
+            - name: CONTROLLER_PLAYBOOK_EXECUTOR
+              value: {{ .Values.controller.playbook.executor | quote }}
+            {{- if .Values.controller.rankerModel }}
+            - name: CONTROLLER_RANKER_MODEL
+              value: {{ .Values.controller.rankerModel | quote }}
+            {{- end }}
+            {{- if .Values.controller.rankerMaxTokens }}
+            - name: CONTROLLER_RANKER_MAX_TOKENS
+              value: {{ .Values.controller.rankerMaxTokens | quote }}
+            {{- end }}
+            {{- if .Values.controller.rankerTemperature }}
+            - name: CONTROLLER_RANKER_TEMPERATURE
+              value: {{ .Values.controller.rankerTemperature | quote }}
+            {{- end }}
+            {{- if .Values.tracing.otlpEndpoint }}
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.tracing.otlpEndpoint | quote }}
+            {{- end }}
+            {{- if .Values.jira.baseUrl }}
+            - name: JIRA_BASE_URL
+              value: {{ .Values.jira.baseUrl | quote }}
+            - name: JIRA_EMAIL
+              value: {{ .Values.jira.email | quote }}
+            - name: JIRA_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "jira.tokenSecret.existingSecret is required when jira.baseUrl is set" .Values.jira.tokenSecret.existingSecret }}
+                  key: {{ .Values.jira.tokenSecret.key }}
+            {{- if .Values.jira.emission.project }}
+            - name: JIRA_EMISSION_PROJECT
+              value: {{ .Values.jira.emission.project | quote }}
+            - name: JIRA_EMISSION_EPIC_TYPE_ID
+              value: {{ .Values.jira.emission.epicTypeId | quote }}
+            - name: JIRA_EMISSION_TASK_TYPE_ID
+              value: {{ .Values.jira.emission.taskTypeId | quote }}
+            {{- end }}
+            {{- if .Values.jira.emission.labels }}
+            - name: EMISSION_LABELS
+              value: {{ join "," .Values.jira.emission.labels | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.vertex.projectId }}
+            - name: ANTHROPIC_VERTEX_PROJECT_ID
+              value: {{ .Values.vertex.projectId | quote }}
+            - name: VERTEX_PROJECT_ID
+              value: {{ .Values.vertex.projectId | quote }}
+            - name: CLOUD_ML_REGION
+              value: {{ .Values.vertex.region | quote }}
+            {{- end }}
+            {{- if .Values.secrets.vertex.existingSecret }}
+            {{- if eq .Values.secrets.vertex.adcType "serviceAccount" }}
+            - name: GOOGLE_APPLICATION_CREDENTIALS
+              value: {{ printf "%s/%s" .Values.secrets.vertex.mountPath .Values.secrets.vertex.key }}
+            {{- else }}
+            - name: HOME
+              value: {{ .Values.secrets.vertex.userHome | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.secrets.github.existingSecret }}
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.github.existingSecret }}
+                  key: {{ .Values.secrets.github.key }}
+            {{- end }}
+            {{- if .Values.secrets.apiToken.existingSecret }}
+            - name: CONTROLLER_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.apiToken.existingSecret }}
+                  key: {{ .Values.secrets.apiToken.key }}
+            {{- end }}
+            {{- if .Values.auth.enabled }}
+            - name: CONTROLLER_OIDC_ISSUER
+              value: {{ .Values.auth.oidc.issuerUrl | quote }}
+            - name: CONTROLLER_OIDC_REDIRECT_URL
+              value: {{ .Values.auth.oidc.redirectUrl | quote }}
+            - name: CONTROLLER_OIDC_SCOPES
+              value: {{ join "," .Values.auth.oidc.scopes | quote }}
+            - name: CONTROLLER_OIDC_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: {{ .Values.auth.clientIdKey }}
+            - name: CONTROLLER_OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: {{ .Values.auth.clientSecretKey }}
+            {{- with .Values.auth.oidc.postLogoutRedirect }}
+            - name: CONTROLLER_OIDC_POST_LOGOUT_REDIRECT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.agentAuth.issuer }}
+            - name: CONTROLLER_AGENT_ISSUER
+              value: {{ .Values.agentAuth.issuer | quote }}
+            {{- end }}
+            {{- if .Values.agentAuth.signingKey.existingSecret }}
+            - name: CONTROLLER_AGENT_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.agentAuth.signingKey.existingSecret }}
+                  key: {{ .Values.agentAuth.signingKey.key }}
+            {{- end }}
+            {{- if .Values.agentAuth.previousSigningKey.existingSecret }}
+            - name: CONTROLLER_AGENT_PREVIOUS_SIGNING_KEY_FILE
+              value: {{ printf "%s/%s" .Values.agentAuth.previousSigningKey.mountPath .Values.agentAuth.previousSigningKey.key | quote }}
+            {{- end }}
+            {{- if .Values.agentAuth.tokenEndpoint }}
+            - name: CONTROLLER_AGENT_TOKEN_ENDPOINT
+              value: {{ .Values.agentAuth.tokenEndpoint | quote }}
+            {{- end }}
+            {{- if .Values.agentAuth.tokenTtlSecs }}
+            - name: CONTROLLER_AGENT_TOKEN_TTL_SECS
+              value: {{ .Values.agentAuth.tokenTtlSecs | quote }}
+            {{- end }}
+            {{- if .Values.agentAuth.spire }}
+            - name: CONTROLLER_AGENT_SPIRE
+              value: {{ .Values.agentAuth.spire | quote }}
+            {{- end }}
+            {{- if .Values.agentAuth.people.accessTtlSecs }}
+            - name: CONTROLLER_PEOPLE_ACCESS_TTL_SECS
+              value: {{ .Values.agentAuth.people.accessTtlSecs | quote }}
+            {{- end }}
+            {{- if ne (toString .Values.agentAuth.people.dcr) "" }}
+            - name: CONTROLLER_PEOPLE_DCR
+              value: {{ .Values.agentAuth.people.dcr | quote }}
+            {{- end }}
+            {{- if .Values.agentAuth.people.trustedProxies }}
+            - name: CONTROLLER_PEOPLE_TRUSTED_PROXIES
+              value: {{ join "," .Values.agentAuth.people.trustedProxies | quote }}
+            {{- end }}
+            {{- if .Values.agentAuth.people.cimdHosts }}
+            - name: CONTROLLER_PEOPLE_CIMD_HOSTS
+              value: {{ join "," .Values.agentAuth.people.cimdHosts | quote }}
+            {{- end }}
+            {{- if .Values.calls.githubToken }}
+            - name: CONTROLLER_CALLS_GITHUB_TOKEN
+              value: {{ .Values.calls.githubToken | quote }}
+            {{- end }}
+            {{- if .Values.calls.githubClientId }}
+            - name: CONTROLLER_GITHUB_CLIENT_ID
+              value: {{ .Values.calls.githubClientId | quote }}
+            {{- end }}
+            {{- if .Values.calls.gitlabHosts }}
+            - name: CONTROLLER_GITLAB_HOSTS
+              value: {{ join "," .Values.calls.gitlabHosts | quote }}
+            {{- end }}
+            {{- if .Values.calls.gitlabClientIds }}
+            - name: CONTROLLER_GITLAB_CLIENT_IDS
+              value: {{ include "crucible-controller.kvPairs" .Values.calls.gitlabClientIds | quote }}
+            {{- end }}
+            {{- if .Values.calls.tekton.clusters }}
+            - name: CONTROLLER_CALLS_TEKTON_CLUSTERS
+              value: {{ include "crucible-controller.kvPairs" .Values.calls.tekton.clusters | quote }}
+            {{- end }}
+            {{- if .Values.calls.tekton.results }}
+            - name: CONTROLLER_CALLS_TEKTON_RESULTS
+              value: {{ include "crucible-controller.kvPairs" .Values.calls.tekton.results | quote }}
+            {{- end }}
+            {{- if .Values.calls.tekton.grants }}
+            - name: CONTROLLER_CALLS_TEKTON_GRANTS
+              value: {{ include "crucible-controller.kvPairs" .Values.calls.tekton.grants | quote }}
+            {{- end }}
+            {{- if .Values.controller.githubApp.existingSecret }}
+            - name: CONTROLLER_GITHUB_APP_ID
+              value: {{ required "controller.githubApp.appId is required when controller.githubApp.existingSecret is set" .Values.controller.githubApp.appId | quote }}
+            - name: CONTROLLER_GITHUB_APP_INSTALLATION_ID
+              value: {{ required "controller.githubApp.installationId is required when controller.githubApp.existingSecret is set" .Values.controller.githubApp.installationId | quote }}
+            - name: CONTROLLER_GITHUB_APP_KEY_PATH
+              value: {{ printf "%s/%s" .Values.controller.githubApp.mountPath .Values.controller.githubApp.key }}
+            {{- end }}
+            {{- if .Values.controller.vault.enabled }}
+            {{- include "crucible-controller.vaultEnv" . | nindent 12 }}
+            {{- end }}
+            {{- if .Values.controller.registryAuthfileSecret }}
+            - name: CONTROLLER_REGISTRY_AUTHFILE
+              value: {{ printf "%s/%s" .Values.controller.registryAuthfileMountPath .Values.controller.registryAuthfileKey }}
+            {{- end }}
+            {{- if .Values.controller.imageCatalog.repositories }}
+            - name: CONTROLLER_IMAGE_CATALOG_REPOS
+              value: {{ join "," .Values.controller.imageCatalog.repositories | quote }}
+            - name: CONTROLLER_IMAGE_CATALOG_INTERVAL_SECS
+              value: {{ .Values.controller.imageCatalog.intervalSecs | quote }}
+            {{- end }}
+            {{- if .Values.controller.build.enabled }}
+            - name: CONTROLLER_BUILD_BACKENDS
+              value: "true"
+            {{- if .Values.controller.build.contextGitUrl }}
+            - name: CONTROLLER_BUILD_CONTEXT_GIT_URL
+              value: {{ .Values.controller.build.contextGitUrl | quote }}
+            {{- end }}
+            - name: CONTROLLER_BUILD_CONTEXT_GIT_REF
+              value: {{ .Values.controller.build.contextGitRef | quote }}
+            {{- if .Values.controller.build.pushAuthfileSecret }}
+            - name: CONTROLLER_BUILD_PUSH_AUTHFILE
+              value: {{ printf "%s/%s" .Values.controller.build.pushAuthfileMountPath .Values.controller.build.pushAuthfileKey }}
+            {{- end }}
+            {{- if .Values.controller.build.githubTokenSecret }}
+            - name: CONTROLLER_BUILD_GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.controller.build.githubTokenSecret }}
+                  key: {{ .Values.controller.build.githubTokenKey }}
+            {{- end }}
+            {{- if .Values.controller.build.gitTokenSecret }}
+            - name: CONTROLLER_BUILD_GIT_TOKEN_FILE
+              value: {{ printf "%s/%s" .Values.controller.build.gitTokenMountPath .Values.controller.build.gitTokenKey }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/crucible/state
+            {{- if .Values.secrets.vertex.existingSecret }}
+            - name: vertex-adc
+              {{- if eq .Values.secrets.vertex.adcType "serviceAccount" }}
+              mountPath: {{ .Values.secrets.vertex.mountPath }}
+              {{- else }}
+              mountPath: {{ .Values.secrets.vertex.userHome }}/.config/gcloud
+              {{- end }}
+              readOnly: true
+            {{- end }}
+            {{- if .Values.controller.turnProfile }}
+            - name: turn-profile
+              mountPath: /etc/crucible
+              readOnly: true
+            {{- end }}
+            {{- if .Values.controller.githubApp.existingSecret }}
+            - name: github-app-key
+              mountPath: {{ .Values.controller.githubApp.mountPath }}
+              readOnly: true
+            {{- end }}
+            {{- if .Values.agentAuth.previousSigningKey.existingSecret }}
+            - name: agent-signing-key-previous
+              mountPath: {{ .Values.agentAuth.previousSigningKey.mountPath }}
+              readOnly: true
+            {{- end }}
+            {{- if .Values.controller.vault.enabled }}
+            {{- include "crucible-controller.vaultVolumeMounts" . | nindent 12 }}
+            {{- end }}
+            {{- if .Values.controller.registryAuthfileSecret }}
+            - name: registry-authfile
+              mountPath: {{ .Values.controller.registryAuthfileMountPath }}
+              readOnly: true
+            {{- end }}
+            {{- if and .Values.controller.build.enabled .Values.controller.build.pushAuthfileSecret }}
+            - name: build-push-authfile
+              mountPath: {{ .Values.controller.build.pushAuthfileMountPath }}
+              readOnly: true
+            {{- end }}
+            {{- if and .Values.controller.build.enabled .Values.controller.build.gitTokenSecret }}
+            - name: build-git-token
+              mountPath: {{ .Values.controller.build.gitTokenMountPath }}
+              readOnly: true
+            {{- end }}
+            {{- range .Values.controller.spokes }}
+            - name: spoke-kubeconfig-{{ .name }}
+              mountPath: /etc/crucible/clusters/{{ .name }}
+              readOnly: true
+            - name: spoke-token-{{ .name }}
+              mountPath: /var/run/secrets/crucible/{{ .name }}
+              readOnly: true
+            {{- end }}
+          # /healthz requires bearer auth, so kubelet uses TCP probes.
+          livenessProbe:
+            tcpSocket:
+              port: api
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            tcpSocket:
+              port: api
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: state
+          emptyDir: {}
+        {{- if .Values.secrets.vertex.existingSecret }}
+        - name: vertex-adc
+          secret:
+            secretName: {{ .Values.secrets.vertex.existingSecret }}
+            {{- if ne .Values.secrets.vertex.adcType "serviceAccount" }}
+            items:
+              - key: {{ .Values.secrets.vertex.key }}
+                path: application_default_credentials.json
+            {{- end }}
+        {{- end }}
+        {{- if .Values.controller.turnProfile }}
+        - name: turn-profile
+          configMap:
+            name: {{ include "crucible-controller.fullname" . }}-turn-profile
+        {{- end }}
+        {{- if .Values.controller.githubApp.existingSecret }}
+        - name: github-app-key
+          secret:
+            secretName: {{ .Values.controller.githubApp.existingSecret }}
+        {{- end }}
+        {{- if .Values.agentAuth.previousSigningKey.existingSecret }}
+        - name: agent-signing-key-previous
+          secret:
+            secretName: {{ .Values.agentAuth.previousSigningKey.existingSecret }}
+        {{- end }}
+        {{- if .Values.controller.vault.enabled }}
+        {{- include "crucible-controller.vaultVolumes" . | nindent 8 }}
+        {{- end }}
+        {{- if .Values.controller.registryAuthfileSecret }}
+        - name: registry-authfile
+          secret:
+            secretName: {{ .Values.controller.registryAuthfileSecret }}
+        {{- end }}
+        {{- if and .Values.controller.build.enabled .Values.controller.build.pushAuthfileSecret }}
+        - name: build-push-authfile
+          secret:
+            secretName: {{ .Values.controller.build.pushAuthfileSecret }}
+        {{- end }}
+        {{- if and .Values.controller.build.enabled .Values.controller.build.gitTokenSecret }}
+        - name: build-git-token
+          secret:
+            secretName: {{ .Values.controller.build.gitTokenSecret }}
+        {{- end }}
+        {{- range .Values.controller.spokes }}
+        - name: spoke-kubeconfig-{{ .name }}
+          secret:
+            secretName: {{ .kubeconfigSecret }}
+        - name: spoke-token-{{ .name }}
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: {{ .tokenAudience }}
+                  expirationSeconds: {{ .tokenExpirationSeconds | default 3600 }}
+                  path: token
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

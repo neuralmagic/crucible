@@ -35,11 +35,6 @@ pub struct DeployProfile {
     /// Reference-only, the renderer never reads the secret's contents.
     #[serde(default)]
     pub secret_env: Vec<SecretEnv>,
-    /// The outer-loop controller's environment half: image, state volume, discovery cadence, watched
-    /// repos, admission caps. Absent unless the profile is used for the deprecated
-    /// `crucible deploy render --controller` (see the `crucible-controller` Helm chart).
-    #[serde(default)]
-    pub controller: Option<ControllerCfg>,
     /// Per-cluster substrate for the codegen measure jobs (Kueue queue, PVCs, GPU ceiling). Only
     /// needed when the domain manifest declares `[measure]`. The engine projects these as the
     /// BROKER_CODEGEN_* substrate env the broker reads.
@@ -759,43 +754,6 @@ impl MeasureSubstrate {
         }
         env
     }
-}
-
-/// The `[controller]` table: the environment-side facts the outer-loop controller needs that the
-/// engine can't derive, its own image, how big to make the state volume, how often to poll for new
-/// issues, which repos to watch, and the admission caps that keep it from running away unattended.
-/// Cadence/caps/repos are projected into the rendered Deployment as `CONTROLLER_*` env (the
-/// clap-with-env-fallback contract `ControllerCfg` reads); `image`/`state_volume_size` size the
-/// Deployment/PVC directly and aren't env.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ControllerCfg {
-    /// The controller image, a tag the renderer resolves to `@sha256:…` at render time, same as
-    /// `[image].loop`.
-    pub image: String,
-    /// The state PVC's size (holds `outer.sqlite` + `controller-events.jsonl`).
-    pub state_volume_size: String,
-    /// How often the discovery timer polls watched repos, in seconds (`CONTROLLER_DISCOVERY_CADENCE_SECS`).
-    pub discovery_cadence_secs: u64,
-    /// Repos the controller triages/polls, `owner/repo` (`CONTROLLER_WATCHED_REPOS`, comma-joined).
-    pub watched_repos: Vec<String>,
-    /// The token-blowout circuit breakers, all enforced inside reconcile.
-    pub caps: ControllerCaps,
-}
-
-/// The controller's four caps, verbatim.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ControllerCaps {
-    /// Per-reconcile cost ceiling in USD (scope turns + launched runs), `CONTROLLER_PER_RECONCILE_COST_USD`.
-    pub per_reconcile_cost_usd: f64,
-    /// Max concurrent loop pods admitted, `CONTROLLER_MAX_CONCURRENT_PODS`.
-    pub max_concurrent_pods: u32,
-    /// Max new scopes started per day, `CONTROLLER_MAX_SCOPES_PER_DAY`.
-    pub max_scopes_per_day: u32,
-    /// Global daily cost ceiling in USD that parks the autopilot entirely when crossed,
-    /// `CONTROLLER_DAILY_COST_CEILING_USD`.
-    pub daily_cost_ceiling_usd: f64,
 }
 
 /// One `valueFrom: secretKeyRef` pod env entry. Generic, the name/secret/key are the domain's, not the

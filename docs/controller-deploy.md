@@ -77,6 +77,10 @@ the lane needs both.
 
 ## On Kubernetes
 
+The upstream Helm chart lives at `deploy/charts/crucible-controller` and packages the objects
+below with values for native OIDC, agent/people token issuance, Vault, and Kubernetes Ingress or
+OpenShift Routes.
+
 The controller runs as a Deployment. In a cluster, replicas compete for a Lease
 (`CONTROLLER_LEASE_NAME`), and only the holder reconciles. During a rolling update, two
 daemons do not apply the check-then-act caps at the same time.

@@ -1,0 +1,89 @@
+openshift: true
+commonLabels:
+  app.example.com/team: platform
+
+image:
+  repository: quay.io/crucible-ai/crucible-loop
+  digest: "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+  pullSecrets:
+    - name: crucible-pull
+
+database:
+  existingSecret: crucible-database
+
+secrets:
+  apiToken:
+    existingSecret: crucible-api-token
+  github:
+    existingSecret: crucible-github
+
+auth:
+  enabled: true
+  existingSecret: crucible-oauth-oidc
+  apiTokenIdentity: crucible-cd
+  admins:
+    - alice
+    - crucible-cd
+  operatorGroups:
+    - team-a
+  oidc:
+    issuerUrl: https://idp.example.com/realms/main
+    redirectUrl: https://crucible.example.com/callback
+    postLogoutRedirect: https://crucible.example.com/callback
+    scopes:
+      - openid
+      - email
+      - profile
+
+agentAuth:
+  issuer: https://crucible.example.com
+  tokenEndpoint: https://crucible-ext.example.com/oauth/token
+  signingKey:
+    existingSecret: crucible-agent-issuer
+    key: signing-key.pem
+  people:
+    dcr: true
+    trustedProxies:
+      - 10.128.0.0/14
+
+calls:
+  githubToken: app
+  githubClientId: Iv23test
+  gitlabHosts:
+    - gitlab.example.com
+  gitlabClientIds:
+    gitlab.example.com: abc123
+  tekton:
+    clusters:
+      prod: https://api.prod.example.com:6443
+    results:
+      prod: https://results.prod.example.com
+    grants:
+      prod/team-a: user:alice
+
+route:
+  enabled: true
+  host: crucible.example.com
+  shardLabel: internal
+  certificate:
+    issuerRef:
+      group: cert-manager.io
+      kind: ClusterIssuer
+      name: corp-issuer
+    emailAddresses:
+      - ops@example.com
+
+apiRoute:
+  enabled: true
+  host: crucible-api.example.com
+  shardLabel: internal
+
+externalRoute:
+  enabled: true
+  host: crucible-ext.example.com
+  shardLabel: external
+
+webhooks:
+  enabled: true
+  key:
+    existingSecret: crucible-webhook-key

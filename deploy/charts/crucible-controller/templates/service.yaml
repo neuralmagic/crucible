@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "crucible-controller.fullname" . }}
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "crucible-controller.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: api
+      port: {{ .Values.service.port }}
+      targetPort: api
+    {{- if .Values.webhooks.enabled }}
+    - name: hooks
+      port: {{ .Values.webhooks.port }}
+      targetPort: hooks
+    {{- end }}

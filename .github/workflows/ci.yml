@@ -49,6 +49,7 @@ jobs:
       ui: ${{ steps.pick.outputs.ui }}
       kueue_python: ${{ steps.pick.outputs.kueue_python }}
       audit: ${{ steps.pick.outputs.audit }}
+      helm: ${{ steps.pick.outputs.helm }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -559,7 +560,7 @@ jobs:
   # The required check: green only when `changes` picked the jobs and every job it needs
   # passed or was not picked.
   build-and-test:
-    needs: [changes, lint, gov, test-all-features, test-default-features, ui, audit, kueue-python]
+    needs: [changes, lint, gov, test-all-features, test-default-features, ui, audit, kueue-python, helm]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -573,7 +574,8 @@ jobs:
             ran "${{ needs.test-default-features.result }}" &&
             ran "${{ needs.ui.result }}" &&
             ran "${{ needs.audit.result }}" &&
-            ran "${{ needs.kueue-python.result }}"
+            ran "${{ needs.kueue-python.result }}" &&
+            ran "${{ needs.helm.result }}"
 
   # The controller SPA, independent of the Rust build. The package pre-hooks regenerate the
   # OpenAPI spec (from the controller's own bin) and the typed client before check/test/build.
@@ -628,3 +630,22 @@ jobs:
           tool: cargo-deny
       - name: cargo deny
         run: cargo deny check
+
+  helm:
+    needs: changes
+    if: needs.changes.outputs.helm == 'true'
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    env:
+      HELM_VERSION: v4.2.0
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Install helm
+        run: |
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" \
+            | tar -xz --strip-components=1 -C /usr/local/bin linux-amd64/helm
+          helm version
+      - name: Lint + template + golden diff
+        run: deploy/charts/crucible-controller/tests/render-golden.sh

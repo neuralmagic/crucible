@@ -576,19 +576,19 @@ pub(crate) struct RenderTurnArgs {
 #[derive(clap::Args)]
 pub(crate) struct DeployArgs {
     /// The domain manifest (composite or single-domain), the run: components, broker, judge, world,
-    /// `[deploy]` targets. Required unless `--controller`, `--kueue` or `--cluster-link` is set (those have no
-    /// per-run manifest; they render from the profile's `[controller]`, `[kueue]` or
+    /// `[deploy]` targets. Required unless `--kueue`, `--buildit-cache`, or `--cluster-link` is set (those have no
+    /// per-run manifest; they render from the profile's `[kueue]`, `[buildit.cache]`, or
     /// `[cluster_link]` table alone).
     #[arg(long)]
     pub manifest: Option<PathBuf>,
     /// The per-cluster deploy profile (the environment: namespaces, secrets, resources, loop image).
     #[arg(long)]
     pub profile: PathBuf,
-    /// Agent iterations the rendered loop runs per launch. Ignored with `--controller`.
+    /// Agent iterations the rendered loop runs per launch.
     #[arg(long, default_value_t = 1)]
     pub iterations: u32,
     /// Cumulative agent-cost ceiling in USD the rendered loop runs under (`--max-cost`, 0 =
-    /// unlimited). Ignored with `--controller`. The controller passes its `run_max_cost` knob here;
+    /// unlimited). The controller passes its `run_max_cost` knob here;
     /// a manual render defaults to unlimited.
     #[arg(long, default_value_t = 0.0)]
     pub max_cost: f64,
@@ -596,18 +596,13 @@ pub(crate) struct DeployArgs {
     /// where the registry isn't reachable). The pin is the footgun fix, so it's on by default.
     #[arg(long)]
     pub no_pin: bool,
-    /// DEPRECATED (use the `crucible-controller` Helm chart).
-    /// Render the outer-loop controller's Deployment/PVC/Service/RBAC instead of a domain's run,
-    /// projected from the profile's `[controller]` table, no `--manifest` needed.
-    #[arg(long)]
-    pub controller: bool,
     /// Render the crucible-kueue MCP server (Deployment, Service, ServiceAccount, RBAC, tenants
     /// namespace) from the profile's `[kueue]` table, no `--manifest` needed.
-    #[arg(long, conflicts_with = "controller", group = "issuer_user")]
+    #[arg(long, group = "issuer_user")]
     pub kueue: bool,
     /// Render the shared buildit cache (PersistentVolumeClaim, Deployment, Service, NetworkPolicy)
     /// from the profile's `[buildit.cache]` table, no `--manifest` needed.
-    #[arg(long, conflicts_with_all = ["controller", "kueue", "cluster_link"])]
+    #[arg(long, conflicts_with_all = ["kueue", "cluster_link"])]
     pub buildit_cache: bool,
     /// With `--kueue`, the `[kueue] clusters` entry to render the server for: it is started with
     /// `--cluster` and accepts only tokens for that cluster. Required when the table names several.
@@ -620,7 +615,7 @@ pub(crate) struct DeployArgs {
     pub issuer: Option<String>,
     /// The platform (`kubernetes` or `openshift`) of the cluster rendered for, over the profile's
     /// `platform` key; a render does not ask the cluster.
-    #[arg(long, value_enum, conflicts_with_all = ["controller", "cluster_link"])]
+    #[arg(long, value_enum, conflicts_with = "cluster_link")]
     pub platform: Option<KueuePlatform>,
     /// Render the controller's OpenShift `OAuthClient` for this cluster from the profile's
     /// `[cluster_link]` table, no `--manifest` needed. Render only: it is cluster-scoped on that
@@ -628,7 +623,7 @@ pub(crate) struct DeployArgs {
     #[arg(
         long,
         value_name = "CLUSTER",
-        conflicts_with_all = ["controller", "kueue"],
+        conflicts_with = "kueue",
         group = "issuer_user"
     )]
     pub cluster_link: Option<String>,
@@ -644,7 +639,7 @@ pub(crate) struct DeployArgs {
     pub pack_configmap_name: Option<String>,
     /// Playbook launch: the rendered pod runs `crucible plan run` over the manifest's `[workflow]`
     /// instead of the agent loop.
-    #[arg(long, conflicts_with_all = ["iterations", "controller", "pr_repo", "harness", "model"], requires = "max_time")]
+    #[arg(long, conflicts_with_all = ["iterations", "pr_repo", "harness", "model"], requires = "max_time")]
     pub playbook: bool,
     /// Wall-clock ceiling the launched playbook runs under (`90s`, `30m`, `2h`), emitted as the
     /// in-pod `plan run --max-time`. Required with `--playbook`.
@@ -734,11 +729,6 @@ mod tests {
     fn playbook_rejects_iterations() {
         assert!(deploy_render(&["--playbook", "--max-time", "30m"]).is_ok());
         assert!(deploy_render(&["--playbook", "--max-time", "30m", "--iterations", "3"]).is_err());
-    }
-
-    #[test]
-    fn playbook_rejects_controller() {
-        assert!(deploy_render(&["--playbook", "--max-time", "30m", "--controller"]).is_err());
     }
 
     /// `plan run` accepts none of these; silently dropping them is the class of bug this mode exists

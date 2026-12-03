@@ -1,0 +1,288 @@
+{{- if .Values.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "crucible-controller.serviceAccountName" . }}
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+  {{- with .Values.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "crucible-controller.fullname" . }}-pods
+  namespace: {{ .Values.controller.podNamespace }}
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  {{- if .Values.controller.podFinalizers }}
+  - apiGroups: [""]
+    resources: ["pods/finalizers"]
+    verbs: ["update"]
+  {{- end }}
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create", "delete"]
+  # list/patch allow the leader to refresh expiring GitHub App tokens in run Secrets.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "delete", "list", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "crucible-controller.fullname" . }}-pods
+  namespace: {{ .Values.controller.podNamespace }}
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "crucible-controller.fullname" . }}-pods
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "crucible-controller.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "crucible-controller.fullname" . }}-leader
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "crucible-controller.fullname" . }}-leader
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "crucible-controller.fullname" . }}-leader
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "crucible-controller.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "crucible-controller.fullname" . }}-overrides
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ .Values.controller.overrides.configMapName | quote }}]
+    verbs: ["get", "watch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "crucible-controller.fullname" . }}-overrides
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "crucible-controller.fullname" . }}-overrides
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "crucible-controller.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- if .Values.rbac.tokenReview.enabled }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "crucible-controller.fullname" . }}-tokenreview
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "crucible-controller.fullname" . }}-tokenreview
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "crucible-controller.fullname" . }}-tokenreview
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "crucible-controller.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- if .Values.controller.sandboxRbac.create }}
+{{- $turnSa := include "crucible-controller.turnServiceAccountName" . }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $turnSa }}-sandbox
+  namespace: {{ .Values.controller.podNamespace }}
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes", "sandboxes/status"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "delete", "get", "list", "patch", "watch"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["create", "get"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create", "get"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "delete", "get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $turnSa }}-sandbox
+  namespace: {{ .Values.controller.podNamespace }}
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $turnSa }}-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: {{ $turnSa }}
+    namespace: {{ include "crucible-controller.turnServiceAccountNamespace" . }}
+{{- if .Values.controller.sandboxRbac.nodeReader }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $turnSa }}-node-reader
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["node.k8s.io"]
+    resources: ["runtimeclasses"]
+    verbs: ["get"]
+  - apiGroups: ["scheduling.k8s.io"]
+    resources: ["priorityclasses"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $turnSa }}-node-reader
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $turnSa }}-node-reader
+subjects:
+  - kind: ServiceAccount
+    name: {{ $turnSa }}
+    namespace: {{ include "crucible-controller.turnServiceAccountNamespace" . }}
+{{- end }}
+{{- end }}
+{{- if .Values.controller.turnRbac.create }}
+{{- $turnSa := include "crucible-controller.turnServiceAccountName" . }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $turnSa }}
+  namespace: {{ .Values.controller.podNamespace }}
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+{{- range .Values.controller.turnRbac.clusterRoles }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $turnSa }}-{{ . }}
+  namespace: {{ $.Values.controller.podNamespace }}
+  labels:
+    {{- include "crucible-controller.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $turnSa }}
+    namespace: {{ $.Values.controller.podNamespace }}
+{{- end }}
+{{- with .Values.controller.turnRbac.sandbox.serviceAccount }}
+{{- $sandboxSa := . }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $sandboxSa }}
+  namespace: {{ $.Values.controller.podNamespace }}
+  labels:
+    {{- include "crucible-controller.labels" $ | nindent 4 }}
+automountServiceAccountToken: false
+{{- range $.Values.controller.turnRbac.sandbox.clusterRoles }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $sandboxSa }}-{{ . }}
+  namespace: {{ $.Values.controller.podNamespace }}
+  labels:
+    {{- include "crucible-controller.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sandboxSa }}
+    namespace: {{ $.Values.controller.podNamespace }}
+{{- end }}
+{{- end }}
+{{- end }}

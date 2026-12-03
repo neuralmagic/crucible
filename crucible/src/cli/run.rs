@@ -372,19 +372,6 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
             playbook,
             platform: args.platform.map(Into::into),
         };
-        if args.controller {
-            // Deprecated in favor of the `crucible-controller` Helm chart (the one packaging path).
-            // Warn on stderr so piped stdout (`| kubectl apply -f -`) stays clean.
-            eprintln!(
-                "[crucible deploy] WARNING: --controller is deprecated and will be removed; \
-                 package the controller with the Helm chart at deploy/charts/crucible-controller/ instead."
-            );
-            return if apply {
-                deploy::apply_controller_cmd(&args.profile, &opts)
-            } else {
-                deploy::render_controller_cmd(&args.profile, &opts)
-            };
-        }
         if let Some(cluster) = &args.cluster_link {
             if apply {
                 return Err(deploy::cluster_link::ClusterLinkError::NoApply.into());
@@ -419,8 +406,7 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
             };
         }
         let manifest = args.manifest.context(
-            "--manifest is required unless --controller, --kueue, --buildit-cache or --cluster-link \
-             is set",
+            "--manifest is required unless --kueue, --buildit-cache or --cluster-link is set",
         )?;
         return if apply {
             deploy::apply_cmd(&manifest, &args.profile, &opts)

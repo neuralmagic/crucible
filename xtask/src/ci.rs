@@ -28,6 +28,7 @@ const KIND_E2E_CRATES: &[&str] = &[ENGINE, CONTROLLER, "crux"];
 const THIS_FILE: &str = file!();
 
 const UI: &str = "crucible-controller/ui/";
+const CHART: &str = "deploy/charts/crucible-controller/";
 const SQLX_CACHE: &str = ".sqlx/";
 
 #[derive(Debug, thiserror::Error)]
@@ -525,6 +526,7 @@ struct Selection {
     ui: bool,
     kueue_python: bool,
     audit: bool,
+    helm: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -548,6 +550,7 @@ pub struct Jobs {
     ui: bool,
     kueue_python: bool,
     audit: bool,
+    helm: bool,
 }
 
 impl fmt::Display for Jobs {
@@ -565,7 +568,8 @@ impl fmt::Display for Jobs {
         writeln!(f, "kind_e2e={}", self.kind_e2e)?;
         writeln!(f, "ui={}", self.ui)?;
         writeln!(f, "kueue_python={}", self.kueue_python)?;
-        writeln!(f, "audit={}", self.audit)
+        writeln!(f, "audit={}", self.audit)?;
+        writeln!(f, "helm={}", self.helm)
     }
 }
 
@@ -653,6 +657,11 @@ impl Planner {
         if path.starts_with(UI) {
             selection.ui = true;
             reasons.push("ui".into());
+            return reasons;
+        }
+        if path.starts_with(CHART) {
+            selection.helm = true;
+            reasons.push("helm".into());
             return reasons;
         }
         if GOV.has(path) {
@@ -763,6 +772,7 @@ impl Planner {
             ui: all || selection.ui || has(CONTROLLER),
             kueue_python: all || selection.kueue_python || has(KUEUE_CLIENT),
             audit: all || selection.audit,
+            helm: all || selection.helm,
         }
     }
 
@@ -921,6 +931,7 @@ mod tests {
             ui: false,
             kueue_python: false,
             audit: false,
+            helm: false,
         }
     }
 
@@ -940,7 +951,23 @@ mod tests {
             ui: true,
             kueue_python: true,
             audit: true,
+            helm: true,
         }
+    }
+
+    #[test]
+    fn chart_changes_select_only_helm() {
+        assert_eq!(
+            plan(&["deploy/charts/crucible-controller/values.yaml"]),
+            Jobs {
+                helm: true,
+                ..nothing()
+            }
+        );
+        assert_eq!(
+            plan(&["deploy/charts/crucible-controller/README.md"]),
+            nothing()
+        );
     }
 
     #[test]

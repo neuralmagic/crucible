@@ -1,0 +1,53 @@
+{{- if .Values.apiRoute.enabled }}
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ include "crucible-controller.fullname" . }}-api
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+    {{- with .Values.apiRoute.shardLabel }}
+    shard: {{ . | quote }}
+    {{- end }}
+  {{- with .Values.apiRoute.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  host: {{ .Values.apiRoute.host | quote }}
+  path: "/api"
+  to:
+    kind: Service
+    name: {{ include "crucible-controller.fullname" . }}
+    weight: 100
+  port:
+    targetPort: api
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ include "crucible-controller.fullname" . }}-mcp
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+    {{- with .Values.apiRoute.shardLabel }}
+    shard: {{ . | quote }}
+    {{- end }}
+  {{- with .Values.apiRoute.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  host: {{ .Values.apiRoute.host | quote }}
+  path: "/mcp"
+  to:
+    kind: Service
+    name: {{ include "crucible-controller.fullname" . }}
+    weight: 100
+  port:
+    targetPort: api
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+{{- end }}

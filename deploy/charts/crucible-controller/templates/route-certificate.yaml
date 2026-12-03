@@ -1,0 +1,67 @@
+{{- if and .Values.route.enabled .Values.route.certificate.issuerRef }}
+{{- $secret := include "crucible-controller.route.tlsSecretName" . -}}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $secret }}
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  secretName: {{ $secret }}
+  {{- with .Values.commonLabels }}
+  secretTemplate:
+    labels:
+      {{- toYaml . | nindent 6 }}
+  {{- end }}
+  commonName: {{ .Values.route.host | quote }}
+  dnsNames:
+    - {{ .Values.route.host | quote }}
+  {{- with .Values.route.certificate.subject }}
+  subject:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.route.certificate.emailAddresses }}
+  emailAddresses:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  privateKey:
+    algorithm: ECDSA
+    size: 384
+    encoding: PKCS8
+    rotationPolicy: Always
+  issuerRef:
+    {{- toYaml .Values.route.certificate.issuerRef | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $secret }}-router
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: [{{ $secret | quote }}]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $secret }}-router
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $secret }}-router
+subjects:
+  - kind: ServiceAccount
+    name: router
+    namespace: openshift-ingress
+{{- end }}

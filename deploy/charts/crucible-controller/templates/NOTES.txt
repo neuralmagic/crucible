@@ -1,0 +1,27 @@
+crucible-controller {{ .Chart.AppVersion }} installed as release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
+
+Watch the rollout:
+
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "crucible-controller.fullname" . }}
+
+Cluster-internal API Service:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "crucible-controller.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
+{{- if .Values.route.enabled }}
+
+OpenShift Route:
+{{- if .Values.route.host }}
+  https://{{ .Values.route.host }}/
+{{- else }}
+  oc -n {{ .Release.Namespace }} get route {{ include "crucible-controller.fullname" . }} -o jsonpath='{.spec.host}'
+{{- end }}
+{{- end }}
+{{- if .Values.ingress.enabled }}
+
+Ingress:
+  https://{{ .Values.ingress.host }}/
+{{- end }}
+{{- if .Values.auth.enabled }}
+
+Native OIDC login is enabled against {{ .Values.auth.oidc.issuerUrl }}.
+{{- end }}

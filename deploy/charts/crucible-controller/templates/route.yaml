@@ -1,0 +1,32 @@
+{{- if .Values.route.enabled }}
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ include "crucible-controller.fullname" . }}
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+    {{- with .Values.route.shardLabel }}
+    shard: {{ . | quote }}
+    {{- end }}
+  {{- with .Values.route.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.route.host }}
+  host: {{ . | quote }}
+  {{- end }}
+  to:
+    kind: Service
+    name: {{ include "crucible-controller.fullname" . }}
+    weight: 100
+  port:
+    targetPort: api
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+    {{- if .Values.route.certificate.issuerRef }}
+    externalCertificate:
+      name: {{ include "crucible-controller.route.tlsSecretName" . }}
+    {{- end }}
+{{- end }}

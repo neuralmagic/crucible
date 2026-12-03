@@ -1,0 +1,388 @@
+nameOverride: ""
+fullnameOverride: ""
+
+# Extra labels stamped on every object's metadata and pod template (never immutable selectors).
+commonLabels: {}
+podAnnotations: {}
+
+replicas: 1
+
+image:
+  repository: ghcr.io/neuralmagic/crucible-controller
+  # Full reference (`repo:tag@sha256:...`) wins over repository/digest/tag when set.
+  ref: ""
+  digest: ""
+  tag: "latest"
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+# OpenShift restricted-v2 SCC compatibility: omit runAsUser/fsGroup unless runAsUser is set.
+openshift: false
+
+securityContext:
+  runAsUser: ""
+
+hostAliases: []
+extraEnv: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+service:
+  type: ClusterIP
+  port: 8080
+
+database:
+  existingSecret: ""
+  secretKey: DATABASE_URL
+  url: ""
+  # Optional CloudNativePG (postgresql.cnpg.io/v1) Cluster managed by this chart.
+  # Mutually exclusive with existingSecret/url; wires DATABASE_URL from `<cluster>-app` Secret (`uri`).
+  cnpg:
+    enabled: false
+    instances: 1
+    imageName: ghcr.io/cloudnative-pg/postgresql:16
+    database: crucible
+    owner: crucible
+    storage:
+      size: 20Gi
+      storageClass: ""
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        cpu: "2"
+        memory: 2Gi
+    monitoring:
+      enablePodMonitor: false
+    extraSpec: {}
+
+controller:
+  podNamespace: crucible-loops
+  podFinalizers: true
+  autoresearch: false
+  uiDir: ""
+  publicUrl: ""
+  packRepo: ""
+  prRepoMap: ""
+  watchedRepos: []
+  allowedOrgs: []
+  allowT3: false
+  prescopeGrounded: false
+  rankHorizonDays: 30
+  brokerContracts: {}
+  dispatchCluster: ""
+  dispatchClusterByContract: ""
+  clusterPolicy: []
+  turnServiceAccount: ""
+
+  # Inline deploy profile TOML mounted at /etc/crucible/turn-profile.toml.
+  # `__LOOP_IMAGE__` is substituted with the resolved controller image reference.
+  turnProfile: ""
+
+  # Spoke cluster kubeconfigs: each entry mounts `<kubeconfigSecret>` at
+  # `/etc/crucible/clusters/<name>` and a projected ServiceAccount token at
+  # `/var/run/secrets/crucible/<name>/token`.
+  spokes: []
+  # - name: spoke-a
+  #   kubeconfigSecret: crucible-spoke-a
+  #   tokenAudience: spoke-a
+  #   tokenExpirationSeconds: 3600
+
+  registryAuthfileSecret: ""
+  registryAuthfileKey: .dockerconfigjson
+  registryAuthfileMountPath: /etc/crucible/registry
+
+  imageCatalog:
+    repositories: []
+    intervalSecs: 300
+
+  overrides:
+    configMapName: crucible-controller-overrides
+
+  discoveryCadenceSecs: 300
+
+  caps:
+    perReconcileCostUsd: 10.0
+    maxConcurrentPods: 2
+    buildPodCap: 2
+    maxScopesPerDay: 20
+    dailyCostCeilingUsd: 50.0
+    failedPodKeep: 5
+    runIterations: 5
+    runMaxCostUsd: 5.0
+
+  playbook:
+    maxCostUsd: 10.0
+    maxTime: "2h"
+    executor: pod
+
+  grounded:
+    executor: disabled
+    sandboxImage: ""
+
+  scope:
+    executor: disabled
+    sandboxImage: ""
+    gamingRefineRounds: 2
+    skipGamingReview: false
+
+  rankerModel: ""
+  rankerMaxTokens: ""
+  rankerTemperature: ""
+
+  githubApp:
+    appId: ""
+    installationId: ""
+    existingSecret: ""
+    key: private-key.pem
+    mountPath: /etc/crucible/github-app
+
+  build:
+    enabled: false
+    contextGitUrl: ""
+    contextGitRef: main
+    pushAuthfileSecret: ""
+    pushAuthfileKey: .dockerconfigjson
+    pushAuthfileMountPath: /etc/crucible/build-push
+    githubTokenSecret: ""
+    githubTokenKey: token
+    gitTokenSecret: ""
+    gitTokenKey: token
+    gitTokenMountPath: /etc/crucible/build-git
+
+  # Vault registry connection and optional Vault Secrets Operator sync.
+  vault:
+    enabled: false
+    addr: ""
+    auth: approle
+    mount: crucible
+    namespace: ""
+    renewThresholdSecs: 600
+    caSecret: ""
+    caKey: ca.crt
+    caMountPath: /etc/crucible/vault-ca
+    approle:
+      roleId: ""
+      mount: approle
+      existingSecret: ""
+      secretIdKey: secret-id
+      mountPath: /etc/crucible/vault-approle
+    jwt:
+      role: ""
+      mount: jwt
+      audience: vault
+      mountPath: /var/run/secrets/vault
+    sync:
+      prefix: ""
+      refreshAfter: 5m
+      rolloutRestart: true
+      secrets: []
+
+  # Optional turn-pod ServiceAccount and RoleBindings in controller.podNamespace.
+  turnRbac:
+    create: false
+    clusterRoles: []
+    sandbox:
+      serviceAccount: ""
+      clusterRoles: []
+
+  # Optional legacy in-pod gateway sandbox RBAC in controller.podNamespace.
+  sandboxRbac:
+    create: false
+    nodeReader: false
+
+# Native OIDC authentication (the controller is the OIDC relying party).
+auth:
+  enabled: false
+  existingSecret: ""
+  clientIdKey: client-id
+  clientSecretKey: client-secret
+  sessionSecure: true
+  apiTokenIdentity: ""
+  admins: []
+  operators: []
+  operatorGroups: []
+  oidc:
+    issuerUrl: ""
+    redirectUrl: ""
+    postLogoutRedirect: ""
+    scopes:
+      - openid
+      - email
+      - profile
+
+# Agent and people OAuth token issuer (SPIRE JWT-SVID exchange at /oauth/token).
+agentAuth:
+  issuer: ""
+  tokenEndpoint: ""
+  tokenTtlSecs: ""
+  spire: ""
+  signingKey:
+    existingSecret: ""
+    key: signing-key.pem
+  previousSigningKey:
+    existingSecret: ""
+    key: signing-key.pem
+    mountPath: /etc/crucible/agent-signing-key-previous
+  people:
+    accessTtlSecs: ""
+    dcr: ""
+    trustedProxies: []
+    cimdHosts: []
+
+# External call integrations (GitHub, GitLab, Tekton).
+calls:
+  githubToken: ""
+  githubClientId: ""
+  gitlabHosts: []
+  gitlabClientIds: {}
+  tekton:
+    clusters: {}
+    results: {}
+    grants: {}
+
+secrets:
+  apiToken:
+    existingSecret: ""
+    key: token
+  github:
+    existingSecret: ""
+    key: token
+  prToken:
+    existingSecret: ""
+    key: token
+  pushTokens:
+    existingSecret: ""
+    key: tokens
+  vertex:
+    existingSecret: ""
+    key: adc.json
+    adcType: user
+    mountPath: /etc/crucible/vertex
+    userHome: /var/lib/crucible/state
+
+vertex:
+  projectId: ""
+  region: us-east5
+
+jira:
+  baseUrl: ""
+  email: ""
+  tokenSecret:
+    existingSecret: ""
+    key: token
+  emission:
+    project: ""
+    epicTypeId: ""
+    taskTypeId: ""
+    labels: []
+
+datadog:
+  existingSecret: ""
+  apiKeyKey: api-key
+  appKeyKey: app-key
+  site: ""
+
+tracing:
+  otlpEndpoint: ""
+
+rbac:
+  tokenReview:
+    enabled: false
+
+metrics:
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+  dashboards:
+    enabled: false
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+ingress:
+  enabled: false
+  className: ""
+  host: ""
+  annotations: {}
+  tls:
+    enabled: true
+    secretName: ""
+
+# OpenShift Route (mutually exclusive with ingress).
+route:
+  enabled: false
+  host: ""
+  shardLabel: ""
+  annotations: {}
+  certificate:
+    issuerRef: {}
+    subject: {}
+    emailAddresses: []
+
+# Path-scoped external machine Routes on an external router shard.
+externalRoute:
+  enabled: false
+  host: ""
+  shardLabel: "external"
+  annotations: {}
+  extraPaths: {}
+
+# Path-scoped machine API + MCP Routes (/api and /mcp).
+apiRoute:
+  enabled: false
+  host: ""
+  shardLabel: ""
+  annotations: {}
+
+# Dedicated webhook delivery listener (/hooks on externalRoute.host).
+webhooks:
+  enabled: false
+  port: 8871
+  key:
+    existingSecret: ""
+    key: key
+
+# Optional embedded HashiCorp Vault subchart (hashicorp/vault 0.34.1).
+# When enabled and controller.vault.addr is unset, the controller connects to
+# `http://<release>-vault.<namespace>.svc:8200`.
+vault:
+  enabled: false
+  global:
+    openshift: false
+  injector:
+    enabled: false
+  ui:
+    enabled: true
+  server:
+    image:
+      repository: docker.io/hashicorp/vault
+      tag: "2.0.4"
+    standalone:
+      enabled: true
+    dataStorage:
+      enabled: true
+      size: 10Gi
+      storageClass: ""
+    route:
+      enabled: false
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: "1"
+        memory: 512Mi

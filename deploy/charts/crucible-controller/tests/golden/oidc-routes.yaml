@@ -1,0 +1,848 @@
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: crucible-controller
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+---
+# Source: crucible-controller/templates/overrides-configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: crucible-controller-overrides
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+  annotations:
+    # Keep live operator overrides across helm upgrades and uninstalls.
+    helm.sh/resource-policy: keep
+data:
+  overrides.json: |
+    {}
+
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: crucible-controller-pods
+  namespace: crucible-loops
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods/finalizers"]
+    verbs: ["update"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create", "delete"]
+  # list/patch allow the leader to refresh expiring GitHub App tokens in run Secrets.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "delete", "list", "patch"]
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: crucible-controller-leader
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update", "patch"]
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: crucible-controller-overrides
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["crucible-controller-overrides"]
+    verbs: ["get", "watch", "update"]
+---
+# Source: crucible-controller/templates/route-certificate.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: crucible-controller-route-tls-router
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["crucible-controller-route-tls"]
+    verbs: ["get", "list", "watch"]
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: crucible-controller-pods
+  namespace: crucible-loops
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: crucible-controller-pods
+subjects:
+  - kind: ServiceAccount
+    name: crucible-controller
+    namespace: default
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: crucible-controller-leader
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: crucible-controller-leader
+subjects:
+  - kind: ServiceAccount
+    name: crucible-controller
+    namespace: default
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: crucible-controller-overrides
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: crucible-controller-overrides
+subjects:
+  - kind: ServiceAccount
+    name: crucible-controller
+    namespace: default
+
+---
+# Source: crucible-controller/templates/route-certificate.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: crucible-controller-route-tls-router
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: crucible-controller-route-tls-router
+subjects:
+  - kind: ServiceAccount
+    name: router
+    namespace: openshift-ingress
+
+---
+# Source: crucible-controller/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: crucible-controller
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+  ports:
+    - name: api
+      port: 8080
+      targetPort: api
+    - name: hooks
+      port: 8871
+      targetPort: hooks
+
+---
+# Source: crucible-controller/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: crucible-controller
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: crucible-controller
+      app.kubernetes.io/instance: crucible-controller
+      app.kubernetes.io/managed-by: crucible
+      crucible.dev/role: controller
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: crucible-controller
+        app.kubernetes.io/instance: crucible-controller
+        app.kubernetes.io/managed-by: crucible
+        crucible.dev/role: controller
+        app.example.com/team: platform
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      serviceAccountName: crucible-controller
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      imagePullSecrets:
+        - name: crucible-pull
+      containers:
+        - name: controller
+          image: quay.io/crucible-ai/crucible-loop@sha256:0000000000000000000000000000000000000000000000000000000000000001
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["crucible-controller", "autopilot"]
+          ports:
+            - name: api
+              containerPort: 8080
+            - name: hooks
+              containerPort: 8871
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: CONTROLLER_SCRATCH_DIR
+              value: /var/lib/crucible/state
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: crucible-database
+                  key: DATABASE_URL
+            - name: CONTROLLER_API_ADDR
+              value: "0.0.0.0:8080"
+            - name: CONTROLLER_POD_NAMESPACE
+              value: "crucible-loops"
+            - name: CONTROLLER_HOOKS_ADDR
+              value: "0.0.0.0:8871"
+            - name: CONTROLLER_HOOKS_PUBLIC_URL
+              value: "https://crucible-ext.example.com"
+            - name: CONTROLLER_WEBHOOK_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: crucible-webhook-key
+                  key: key
+            - name: CONTROLLER_EXTERNAL_URL
+              value: "https://crucible-ext.example.com"
+            - name: CONTROLLER_MCP_ALLOWED_HOSTS
+              value: "crucible-api.example.com"
+            - name: CONTROLLER_MCP_URL
+              value: "https://crucible-api.example.com/mcp"
+            - name: CONTROLLER_PUBLIC_URL
+              value: "https://crucible.example.com"
+            - name: CONTROLLER_DISCOVERY_CADENCE_SECS
+              value: "300"
+            - name: CONTROLLER_WATCHED_REPOS
+              value: ""
+            - name: CONTROLLER_ALLOWED_ORGS
+              value: ""
+            - name: CONTROLLER_ALLOW_T3
+              value: "false"
+            - name: CONTROLLER_OPERATOR_GROUPS
+              value: "team-a"
+            - name: CONTROLLER_AUTORESEARCH
+              value: "false"
+            - name: CONTROLLER_PRESCOPE_GROUNDED
+              value: "false"
+            - name: CONTROLLER_SESSION_SECURE
+              value: "true"
+            - name: CONTROLLER_RANK_HORIZON_DAYS
+              value: "30"
+            - name: CONTROLLER_OVERRIDES_CONFIGMAP
+              value: "crucible-controller-overrides"
+            - name: CONTROLLER_OVERRIDES_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: CONTROLLER_GROUNDED_EXECUTOR
+              value: "disabled"
+            - name: CONTROLLER_SCOPE_EXECUTOR
+              value: "disabled"
+            - name: CONTROLLER_SCOPE_GAMING_ROUNDS
+              value: "2"
+            - name: CONTROLLER_SCOPE_SKIP_GAMING_REVIEW
+              value: "false"
+            - name: CONTROLLER_API_TOKEN_IDENTITY
+              value: "crucible-cd"
+            - name: CONTROLLER_ADMINS
+              value: "alice,crucible-cd"
+            - name: CONTROLLER_PER_RECONCILE_COST_USD
+              value: "10"
+            - name: CONTROLLER_MAX_CONCURRENT_PODS
+              value: "2"
+            - name: CONTROLLER_BUILD_POD_CAP
+              value: "2"
+            - name: CONTROLLER_MAX_SCOPES_PER_DAY
+              value: "20"
+            - name: CONTROLLER_DAILY_COST_CEILING_USD
+              value: "50"
+            - name: CONTROLLER_FAILED_POD_KEEP
+              value: "5"
+            - name: CONTROLLER_RUN_ITERATIONS
+              value: "5"
+            - name: CONTROLLER_RUN_MAX_COST_USD
+              value: "5"
+            - name: CONTROLLER_PLAYBOOK_MAX_COST_USD
+              value: "10"
+            - name: CONTROLLER_PLAYBOOK_MAX_TIME
+              value: "2h"
+            - name: CONTROLLER_PLAYBOOK_EXECUTOR
+              value: "pod"
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: crucible-github
+                  key: token
+            - name: CONTROLLER_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: crucible-api-token
+                  key: token
+            - name: CONTROLLER_OIDC_ISSUER
+              value: "https://idp.example.com/realms/main"
+            - name: CONTROLLER_OIDC_REDIRECT_URL
+              value: "https://crucible.example.com/callback"
+            - name: CONTROLLER_OIDC_SCOPES
+              value: "openid,email,profile"
+            - name: CONTROLLER_OIDC_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: crucible-oauth-oidc
+                  key: client-id
+            - name: CONTROLLER_OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: crucible-oauth-oidc
+                  key: client-secret
+            - name: CONTROLLER_OIDC_POST_LOGOUT_REDIRECT
+              value: "https://crucible.example.com/callback"
+            - name: CONTROLLER_AGENT_ISSUER
+              value: "https://crucible.example.com"
+            - name: CONTROLLER_AGENT_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: crucible-agent-issuer
+                  key: signing-key.pem
+            - name: CONTROLLER_AGENT_TOKEN_ENDPOINT
+              value: "https://crucible-ext.example.com/oauth/token"
+            - name: CONTROLLER_PEOPLE_DCR
+              value: "true"
+            - name: CONTROLLER_PEOPLE_TRUSTED_PROXIES
+              value: "10.128.0.0/14"
+            - name: CONTROLLER_CALLS_GITHUB_TOKEN
+              value: "app"
+            - name: CONTROLLER_GITHUB_CLIENT_ID
+              value: "Iv23test"
+            - name: CONTROLLER_GITLAB_HOSTS
+              value: "gitlab.example.com"
+            - name: CONTROLLER_GITLAB_CLIENT_IDS
+              value: "gitlab.example.com=abc123"
+            - name: CONTROLLER_CALLS_TEKTON_CLUSTERS
+              value: "prod=https://api.prod.example.com:6443"
+            - name: CONTROLLER_CALLS_TEKTON_RESULTS
+              value: "prod=https://results.prod.example.com"
+            - name: CONTROLLER_CALLS_TEKTON_GRANTS
+              value: "prod/team-a=user:alice"
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/crucible/state
+          # /healthz requires bearer auth, so kubelet uses TCP probes.
+          livenessProbe:
+            tcpSocket:
+              port: api
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            tcpSocket:
+              port: api
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            limits:
+              cpu: "1"
+              memory: 1Gi
+            requests:
+              cpu: 100m
+              memory: 256Mi
+      volumes:
+        - name: state
+          emptyDir: {}
+
+---
+# Source: crucible-controller/templates/route-certificate.yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: crucible-controller-route-tls
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  secretName: crucible-controller-route-tls
+  secretTemplate:
+    labels:
+      app.example.com/team: platform
+  commonName: "crucible.example.com"
+  dnsNames:
+    - "crucible.example.com"
+  emailAddresses:
+    - ops@example.com
+  privateKey:
+    algorithm: ECDSA
+    size: 384
+    encoding: PKCS8
+    rotationPolicy: Always
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: corp-issuer
+---
+# Source: crucible-controller/templates/route-api.yaml
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: crucible-controller-api
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+    shard: "internal"
+spec:
+  host: "crucible-api.example.com"
+  path: "/api"
+  to:
+    kind: Service
+    name: crucible-controller
+    weight: 100
+  port:
+    targetPort: api
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+---
+# Source: crucible-controller/templates/route-api.yaml
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: crucible-controller-mcp
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+    shard: "internal"
+spec:
+  host: "crucible-api.example.com"
+  path: "/mcp"
+  to:
+    kind: Service
+    name: crucible-controller
+    weight: 100
+  port:
+    targetPort: api
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+
+---
+# Source: crucible-controller/templates/route-external.yaml
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: crucible-controller-external-discovery
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+    shard: "external"
+spec:
+  host: "crucible-ext.example.com"
+  path: "/.well-known/openid-configuration"
+  to:
+    kind: Service
+    name: crucible-controller
+    weight: 100
+  port:
+    targetPort: api
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+---
+# Source: crucible-controller/templates/route-external.yaml
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: crucible-controller-external-evidence
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+    shard: "external"
+spec:
+  host: "crucible-ext.example.com"
+  path: "/api/evidence"
+  to:
+    kind: Service
+    name: crucible-controller
+    weight: 100
+  port:
+    targetPort: api
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+---
+# Source: crucible-controller/templates/route-external.yaml
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: crucible-controller-external-ingest
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+    shard: "external"
+spec:
+  host: "crucible-ext.example.com"
+  path: "/api/pods"
+  to:
+    kind: Service
+    name: crucible-controller
+    weight: 100
+  port:
+    targetPort: api
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+---
+# Source: crucible-controller/templates/route-external.yaml
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: crucible-controller-external-jwks
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+    shard: "external"
+spec:
+  host: "crucible-ext.example.com"
+  path: "/openid/v1/jwks"
+  to:
+    kind: Service
+    name: crucible-controller
+    weight: 100
+  port:
+    targetPort: api
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+---
+# Source: crucible-controller/templates/route-external.yaml
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: crucible-controller-external-oauth-token
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+    shard: "external"
+spec:
+  host: "crucible-ext.example.com"
+  path: "/oauth/token"
+  to:
+    kind: Service
+    name: crucible-controller
+    weight: 100
+  port:
+    targetPort: api
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+---
+# Source: crucible-controller/templates/route-external.yaml
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: crucible-controller-external-runs
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+    shard: "external"
+spec:
+  host: "crucible-ext.example.com"
+  path: "/api/runs"
+  to:
+    kind: Service
+    name: crucible-controller
+    weight: 100
+  port:
+    targetPort: api
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+---
+# Source: crucible-controller/templates/route-external.yaml
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: crucible-controller-external-sandbox-bindings
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+    shard: "external"
+spec:
+  host: "crucible-ext.example.com"
+  path: "/api/sandbox-bindings"
+  to:
+    kind: Service
+    name: crucible-controller
+    weight: 100
+  port:
+    targetPort: api
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+---
+# Source: crucible-controller/templates/route-external.yaml
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: crucible-controller-external-well-known-jwks
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+    shard: "external"
+spec:
+  host: "crucible-ext.example.com"
+  path: "/.well-known/jwks.json"
+  to:
+    kind: Service
+    name: crucible-controller
+    weight: 100
+  port:
+    targetPort: api
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+---
+# Source: crucible-controller/templates/route-external.yaml
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: crucible-controller-external-hooks
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+    shard: "external"
+spec:
+  host: "crucible-ext.example.com"
+  path: "/hooks"
+  to:
+    kind: Service
+    name: crucible-controller
+    weight: 100
+  port:
+    targetPort: hooks
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+
+---
+# Source: crucible-controller/templates/route.yaml
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: crucible-controller
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+    app.example.com/team: platform
+    shard: "internal"
+spec:
+  host: "crucible.example.com"
+  to:
+    kind: Service
+    name: crucible-controller
+    weight: 100
+  port:
+    targetPort: api
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+    externalCertificate:
+      name: crucible-controller-route-tls

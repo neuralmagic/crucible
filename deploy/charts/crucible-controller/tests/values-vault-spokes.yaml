@@ -1,0 +1,50 @@
+database:
+  existingSecret: crucible-database
+
+controller:
+  podNamespace: crucible-work
+  podFinalizers: false
+  turnServiceAccount: crucible-turn
+  turnRbac:
+    create: true
+    clusterRoles:
+      - edit
+    sandbox:
+      serviceAccount: crucible-sandbox
+      clusterRoles:
+        - view
+  sandboxRbac:
+    create: true
+    nodeReader: true
+  dispatchCluster: spoke-a
+  spokes:
+    - name: spoke-a
+      kubeconfigSecret: crucible-spoke-a
+      tokenAudience: spoke-a
+  turnProfile: |
+    [image]
+    loop = "__LOOP_IMAGE__"
+  vault:
+    enabled: true
+    addr: https://vault.example.com
+    auth: approle
+    mount: crucible
+    caSecret: vault-ca
+    approle:
+      roleId: crucible-hub
+      existingSecret: crucible-vault-approle
+    sync:
+      prefix: deploy/crucible
+      secrets:
+        - name: crucible-database
+          path: database
+          keys:
+            DATABASE_URL: url
+        - name: crucible-api-token
+          path: api-token
+          keys:
+            token: token
+
+rbac:
+  tokenReview:
+    enabled: true

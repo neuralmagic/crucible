@@ -1,0 +1,14 @@
+{{- if .Values.metrics.dashboards.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "crucible-controller.fullname" . }}-dashboards
+  labels:
+    grafana_dashboard: "1"
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+data:
+  crucible-fleet.json: |-
+{{ .Files.Get "dashboards/fleet.json" | indent 4 }}
+  crucible-runs.json: |-
+{{ .Files.Get "dashboards/runs.json" | indent 4 }}
+{{- end }}

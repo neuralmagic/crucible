@@ -1,0 +1,330 @@
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: crucible-controller
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+---
+# Source: crucible-controller/templates/overrides-configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: crucible-controller-overrides
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+  annotations:
+    # Keep live operator overrides across helm upgrades and uninstalls.
+    helm.sh/resource-policy: keep
+data:
+  overrides.json: |
+    {}
+
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: crucible-controller-pods
+  namespace: crucible-loops
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods/finalizers"]
+    verbs: ["update"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create", "delete"]
+  # list/patch allow the leader to refresh expiring GitHub App tokens in run Secrets.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "delete", "list", "patch"]
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: crucible-controller-leader
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update", "patch"]
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: crucible-controller-overrides
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["crucible-controller-overrides"]
+    verbs: ["get", "watch", "update"]
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: crucible-controller-pods
+  namespace: crucible-loops
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: crucible-controller-pods
+subjects:
+  - kind: ServiceAccount
+    name: crucible-controller
+    namespace: default
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: crucible-controller-leader
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: crucible-controller-leader
+subjects:
+  - kind: ServiceAccount
+    name: crucible-controller
+    namespace: default
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: crucible-controller-overrides
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: crucible-controller-overrides
+subjects:
+  - kind: ServiceAccount
+    name: crucible-controller
+    namespace: default
+
+---
+# Source: crucible-controller/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: crucible-controller
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+  ports:
+    - name: api
+      port: 8080
+      targetPort: api
+
+---
+# Source: crucible-controller/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: crucible-controller
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: crucible-controller
+      app.kubernetes.io/instance: crucible-controller
+      app.kubernetes.io/managed-by: crucible
+      crucible.dev/role: controller
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: crucible-controller
+        app.kubernetes.io/instance: crucible-controller
+        app.kubernetes.io/managed-by: crucible
+        crucible.dev/role: controller
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      serviceAccountName: crucible-controller
+      containers:
+        - name: controller
+          image: ghcr.io/neuralmagic/crucible-controller:latest
+          imagePullPolicy: IfNotPresent
+          command: ["crucible-controller", "autopilot"]
+          ports:
+            - name: api
+              containerPort: 8080
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: CONTROLLER_SCRATCH_DIR
+              value: /var/lib/crucible/state
+            - name: CONTROLLER_API_ADDR
+              value: "0.0.0.0:8080"
+            - name: CONTROLLER_POD_NAMESPACE
+              value: "crucible-loops"
+            - name: CONTROLLER_DISCOVERY_CADENCE_SECS
+              value: "300"
+            - name: CONTROLLER_WATCHED_REPOS
+              value: ""
+            - name: CONTROLLER_ALLOWED_ORGS
+              value: ""
+            - name: CONTROLLER_ALLOW_T3
+              value: "false"
+            - name: CONTROLLER_AUTORESEARCH
+              value: "false"
+            - name: CONTROLLER_PRESCOPE_GROUNDED
+              value: "false"
+            - name: CONTROLLER_SESSION_SECURE
+              value: "true"
+            - name: CONTROLLER_RANK_HORIZON_DAYS
+              value: "30"
+            - name: CONTROLLER_OVERRIDES_CONFIGMAP
+              value: "crucible-controller-overrides"
+            - name: CONTROLLER_OVERRIDES_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: CONTROLLER_GROUNDED_EXECUTOR
+              value: "disabled"
+            - name: CONTROLLER_SCOPE_EXECUTOR
+              value: "disabled"
+            - name: CONTROLLER_SCOPE_GAMING_ROUNDS
+              value: "2"
+            - name: CONTROLLER_SCOPE_SKIP_GAMING_REVIEW
+              value: "false"
+            - name: CONTROLLER_PER_RECONCILE_COST_USD
+              value: "10"
+            - name: CONTROLLER_MAX_CONCURRENT_PODS
+              value: "2"
+            - name: CONTROLLER_BUILD_POD_CAP
+              value: "2"
+            - name: CONTROLLER_MAX_SCOPES_PER_DAY
+              value: "20"
+            - name: CONTROLLER_DAILY_COST_CEILING_USD
+              value: "50"
+            - name: CONTROLLER_FAILED_POD_KEEP
+              value: "5"
+            - name: CONTROLLER_RUN_ITERATIONS
+              value: "5"
+            - name: CONTROLLER_RUN_MAX_COST_USD
+              value: "5"
+            - name: CONTROLLER_PLAYBOOK_MAX_COST_USD
+              value: "10"
+            - name: CONTROLLER_PLAYBOOK_MAX_TIME
+              value: "2h"
+            - name: CONTROLLER_PLAYBOOK_EXECUTOR
+              value: "pod"
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/crucible/state
+          # /healthz requires bearer auth, so kubelet uses TCP probes.
+          livenessProbe:
+            tcpSocket:
+              port: api
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            tcpSocket:
+              port: api
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            limits:
+              cpu: "1"
+              memory: 1Gi
+            requests:
+              cpu: 100m
+              memory: 256Mi
+      volumes:
+        - name: state
+          emptyDir: {}

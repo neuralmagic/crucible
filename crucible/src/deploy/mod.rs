@@ -11,7 +11,6 @@
 
 pub mod buildit_cache;
 pub mod cluster_link;
-mod controller;
 pub mod kueue;
 pub mod profile;
 pub mod render;
@@ -98,23 +97,6 @@ pub fn apply_cmd(manifest_path: &Path, profile_path: &Path, opts: &RenderOpts) -
     forge::kube::apply_yaml(&yaml).context("applying the rendered deployment")
 }
 
-/// Render the outer-loop controller's Deployment/PVC/Service/RBAC from the profile's `[controller]`
-/// table alone, there is no per-run manifest, the controller watches many repos.
-///
-/// Deprecated: the `crucible-controller` Helm chart is the canonical packaging path now. Kept this
-/// release for existing profile-native gitops; slated for removal.
-pub fn render_controller_yaml(profile_path: &Path, opts: &RenderOpts) -> Result<String> {
-    let profile = DeployProfile::load(profile_path)?;
-    controller::render(&profile, opts)
-}
-
-/// Emit the rendered controller YAML to stdout.
-pub fn render_controller_cmd(profile_path: &Path, opts: &RenderOpts) -> Result<()> {
-    let yaml = render_controller_yaml(profile_path, opts)?;
-    print!("{yaml}");
-    Ok(())
-}
-
 /// Render one grounded-rank turn pod from a deploy profile + the per-turn issue/repo/sandbox, and
 /// emit it to stdout. The controller shells this (the `PodDispatcher` subprocess render pattern),
 /// then stamps the work-pod labels + its ownerReference before creating the pod.
@@ -172,10 +154,4 @@ pub fn render_cluster_link_cmd(
     let profile = DeployProfile::load_with_fleet(profile_path, clusters_file)?;
     print!("{}", cluster_link::render(&profile, cluster, issuer)?);
     Ok(())
-}
-
-/// Render the controller then server-side apply it (same emit-vs-apply split as the run's `deploy apply`).
-pub fn apply_controller_cmd(profile_path: &Path, opts: &RenderOpts) -> Result<()> {
-    let yaml = render_controller_yaml(profile_path, opts)?;
-    forge::kube::apply_yaml(&yaml).context("applying the rendered controller deployment")
 }

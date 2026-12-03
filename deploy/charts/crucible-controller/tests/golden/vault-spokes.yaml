@@ -1,0 +1,732 @@
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: crucible-controller
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: crucible-turn
+  namespace: crucible-work
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: crucible-sandbox
+  namespace: crucible-work
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+automountServiceAccountToken: false
+---
+# Source: crucible-controller/templates/overrides-configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: crucible-controller-overrides
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+  annotations:
+    # Keep live operator overrides across helm upgrades and uninstalls.
+    helm.sh/resource-policy: keep
+data:
+  overrides.json: |
+    {}
+
+---
+# Source: crucible-controller/templates/turn-profile.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: crucible-controller-turn-profile
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+data:
+  turn-profile.toml: |
+    [image]
+    loop = "ghcr.io/neuralmagic/crucible-controller:latest"
+    
+
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: crucible-controller-tokenreview
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: crucible-turn-node-reader
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["node.k8s.io"]
+    resources: ["runtimeclasses"]
+    verbs: ["get"]
+  - apiGroups: ["scheduling.k8s.io"]
+    resources: ["priorityclasses"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get"]
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: crucible-controller-tokenreview
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: crucible-controller-tokenreview
+subjects:
+  - kind: ServiceAccount
+    name: crucible-controller
+    namespace: default
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: crucible-turn-node-reader
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: crucible-turn-node-reader
+subjects:
+  - kind: ServiceAccount
+    name: crucible-turn
+    namespace: crucible-work
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: crucible-controller-pods
+  namespace: crucible-work
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create", "delete"]
+  # list/patch allow the leader to refresh expiring GitHub App tokens in run Secrets.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "delete", "list", "patch"]
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: crucible-controller-leader
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update", "patch"]
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: crucible-controller-overrides
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["crucible-controller-overrides"]
+    verbs: ["get", "watch", "update"]
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: crucible-turn-sandbox
+  namespace: crucible-work
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+rules:
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes", "sandboxes/status"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "delete", "get", "list", "patch", "watch"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["create", "get"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create", "get"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "delete", "get", "patch"]
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: crucible-controller-pods
+  namespace: crucible-work
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: crucible-controller-pods
+subjects:
+  - kind: ServiceAccount
+    name: crucible-controller
+    namespace: default
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: crucible-controller-leader
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: crucible-controller-leader
+subjects:
+  - kind: ServiceAccount
+    name: crucible-controller
+    namespace: default
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: crucible-controller-overrides
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: crucible-controller-overrides
+subjects:
+  - kind: ServiceAccount
+    name: crucible-controller
+    namespace: default
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: crucible-turn-sandbox
+  namespace: crucible-work
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: crucible-turn-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: crucible-turn
+    namespace: crucible-work
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: crucible-turn-edit
+  namespace: crucible-work
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: edit
+subjects:
+  - kind: ServiceAccount
+    name: crucible-turn
+    namespace: crucible-work
+---
+# Source: crucible-controller/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: crucible-sandbox-view
+  namespace: crucible-work
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
+subjects:
+  - kind: ServiceAccount
+    name: crucible-sandbox
+    namespace: crucible-work
+
+---
+# Source: crucible-controller/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: crucible-controller
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+  ports:
+    - name: api
+      port: 8080
+      targetPort: api
+
+---
+# Source: crucible-controller/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: crucible-controller
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/managed-by: crucible
+    crucible.dev/role: controller
+    app.kubernetes.io/version: "0.9.4"
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: crucible-controller
+      app.kubernetes.io/instance: crucible-controller
+      app.kubernetes.io/managed-by: crucible
+      crucible.dev/role: controller
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: crucible-controller
+        app.kubernetes.io/instance: crucible-controller
+        app.kubernetes.io/managed-by: crucible
+        crucible.dev/role: controller
+      annotations:
+        sidecar.istio.io/inject: "false"
+        checksum/turn-profile: 6af7051d8fbea35e0a76b4c69d9b4d1a8477934c40b3c729c049f0c83a46ab47
+    spec:
+      serviceAccountName: crucible-controller
+      containers:
+        - name: controller
+          image: ghcr.io/neuralmagic/crucible-controller:latest
+          imagePullPolicy: IfNotPresent
+          command: ["crucible-controller", "autopilot"]
+          ports:
+            - name: api
+              containerPort: 8080
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: CONTROLLER_SCRATCH_DIR
+              value: /var/lib/crucible/state
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: crucible-database
+                  key: DATABASE_URL
+            - name: CONTROLLER_API_ADDR
+              value: "0.0.0.0:8080"
+            - name: CONTROLLER_POD_NAMESPACE
+              value: "crucible-work"
+            - name: CONTROLLER_DISCOVERY_CADENCE_SECS
+              value: "300"
+            - name: CONTROLLER_WATCHED_REPOS
+              value: ""
+            - name: CONTROLLER_ALLOWED_ORGS
+              value: ""
+            - name: CONTROLLER_ALLOW_T3
+              value: "false"
+            - name: CONTROLLER_AUTORESEARCH
+              value: "false"
+            - name: CONTROLLER_PRESCOPE_GROUNDED
+              value: "false"
+            - name: CONTROLLER_SESSION_SECURE
+              value: "true"
+            - name: CONTROLLER_RANK_HORIZON_DAYS
+              value: "30"
+            - name: CONTROLLER_OVERRIDES_CONFIGMAP
+              value: "crucible-controller-overrides"
+            - name: CONTROLLER_OVERRIDES_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: CONTROLLER_GROUNDED_EXECUTOR
+              value: "disabled"
+            - name: CONTROLLER_SCOPE_EXECUTOR
+              value: "disabled"
+            - name: CONTROLLER_SCOPE_GAMING_ROUNDS
+              value: "2"
+            - name: CONTROLLER_SCOPE_SKIP_GAMING_REVIEW
+              value: "false"
+            - name: CONTROLLER_DEPLOY_PROFILE
+              value: /etc/crucible/turn-profile.toml
+            - name: CONTROLLER_CLUSTERS_DIR
+              value: /etc/crucible/clusters
+            - name: CONTROLLER_DISPATCH_CLUSTER
+              value: "spoke-a"
+            - name: CONTROLLER_PER_RECONCILE_COST_USD
+              value: "10"
+            - name: CONTROLLER_MAX_CONCURRENT_PODS
+              value: "2"
+            - name: CONTROLLER_BUILD_POD_CAP
+              value: "2"
+            - name: CONTROLLER_MAX_SCOPES_PER_DAY
+              value: "20"
+            - name: CONTROLLER_DAILY_COST_CEILING_USD
+              value: "50"
+            - name: CONTROLLER_FAILED_POD_KEEP
+              value: "5"
+            - name: CONTROLLER_RUN_ITERATIONS
+              value: "5"
+            - name: CONTROLLER_RUN_MAX_COST_USD
+              value: "5"
+            - name: CONTROLLER_PLAYBOOK_MAX_COST_USD
+              value: "10"
+            - name: CONTROLLER_PLAYBOOK_MAX_TIME
+              value: "2h"
+            - name: CONTROLLER_PLAYBOOK_EXECUTOR
+              value: "pod"
+            - name: VAULT_ADDR
+              value: "https://vault.example.com"
+            - name: VAULT_AUTH
+              value: "approle"
+            - name: VAULT_MOUNT
+              value: "crucible"
+            - name: VAULT_RENEW_THRESHOLD_SECS
+              value: "600"
+            - name: VAULT_CACERT
+              value: "/etc/crucible/vault-ca/ca.crt"
+            - name: VAULT_ROLE_ID
+              value: "crucible-hub"
+            - name: VAULT_APPROLE_MOUNT
+              value: "approle"
+            - name: VAULT_SECRET_ID_FILE
+              value: "/etc/crucible/vault-approle/secret-id"
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/crucible/state
+            - name: turn-profile
+              mountPath: /etc/crucible
+              readOnly: true
+            - name: vault-secret-id
+              mountPath: /etc/crucible/vault-approle
+              readOnly: true
+            - name: vault-ca
+              mountPath: /etc/crucible/vault-ca
+              readOnly: true
+            - name: spoke-kubeconfig-spoke-a
+              mountPath: /etc/crucible/clusters/spoke-a
+              readOnly: true
+            - name: spoke-token-spoke-a
+              mountPath: /var/run/secrets/crucible/spoke-a
+              readOnly: true
+          # /healthz requires bearer auth, so kubelet uses TCP probes.
+          livenessProbe:
+            tcpSocket:
+              port: api
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            tcpSocket:
+              port: api
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            limits:
+              cpu: "1"
+              memory: 1Gi
+            requests:
+              cpu: 100m
+              memory: 256Mi
+      volumes:
+        - name: state
+          emptyDir: {}
+        - name: turn-profile
+          configMap:
+            name: crucible-controller-turn-profile
+        - name: vault-secret-id
+          secret:
+            secretName: crucible-vault-approle
+        - name: vault-ca
+          secret:
+            secretName: vault-ca
+        - name: spoke-kubeconfig-spoke-a
+          secret:
+            secretName: crucible-spoke-a
+        - name: spoke-token-spoke-a
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: spoke-a
+                  expirationSeconds: 3600
+                  path: token
+
+---
+# Source: crucible-controller/templates/vault-sync.yaml
+apiVersion: secrets.hashicorp.com/v1beta1
+kind: VaultAuth
+metadata:
+  name: crucible-controller-vault
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/component: vault-sync
+    app.kubernetes.io/version: "0.9.4"
+spec:
+  vaultConnectionRef: crucible-controller-vault
+  method: appRole
+  mount: "approle"
+  appRole:
+    roleId: "crucible-hub"
+    secretRef: "crucible-vault-approle"
+---
+# Source: crucible-controller/templates/vault-sync.yaml
+apiVersion: secrets.hashicorp.com/v1beta1
+kind: VaultConnection
+metadata:
+  name: crucible-controller-vault
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/component: vault-sync
+    app.kubernetes.io/version: "0.9.4"
+spec:
+  address: "https://vault.example.com"
+  caCertSecretRef: "vault-ca"
+---
+# Source: crucible-controller/templates/vault-sync.yaml
+apiVersion: secrets.hashicorp.com/v1beta1
+kind: VaultStaticSecret
+metadata:
+  name: crucible-database
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/component: vault-sync
+    app.kubernetes.io/version: "0.9.4"
+spec:
+  vaultAuthRef: crucible-controller-vault
+  mount: "crucible"
+  type: kv-v2
+  path: "deploy/crucible/database"
+  refreshAfter: "5m"
+  destination:
+    name: crucible-database
+    create: true
+    overwrite: true
+    # excludeRaw drops only the raw blob; excludes: [".*"] prevents unmapped KV fields leaking into the Secret.
+    transformation:
+      excludeRaw: true
+      excludes:
+        - ".*"
+      templates:
+        "DATABASE_URL":
+          text: '{{- get .Secrets "url" -}}'
+  rolloutRestartTargets:
+    - kind: Deployment
+      name: crucible-controller
+---
+# Source: crucible-controller/templates/vault-sync.yaml
+apiVersion: secrets.hashicorp.com/v1beta1
+kind: VaultStaticSecret
+metadata:
+  name: crucible-api-token
+  namespace: default
+  labels:
+    helm.sh/chart: crucible-controller-0.2.0
+    app.kubernetes.io/name: crucible-controller
+    app.kubernetes.io/instance: crucible-controller
+    app.kubernetes.io/component: vault-sync
+    app.kubernetes.io/version: "0.9.4"
+spec:
+  vaultAuthRef: crucible-controller-vault
+  mount: "crucible"
+  type: kv-v2
+  path: "deploy/crucible/api-token"
+  refreshAfter: "5m"
+  destination:
+    name: crucible-api-token
+    create: true
+    overwrite: true
+    # excludeRaw drops only the raw blob; excludes: [".*"] prevents unmapped KV fields leaking into the Secret.
+    transformation:
+      excludeRaw: true
+      excludes:
+        - ".*"
+      templates:
+        "token":
+          text: '{{- get .Secrets "token" -}}'
+  rolloutRestartTargets:
+    - kind: Deployment
+      name: crucible-controller

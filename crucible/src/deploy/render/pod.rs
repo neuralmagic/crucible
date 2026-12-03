@@ -54,19 +54,6 @@ impl ProfilePod<'_> {
         }
     }
 
-    /// The pod as an owner's template.
-    pub fn template(
-        self,
-        containers: Vec<core::Container>,
-        init: Option<Vec<core::Container>>,
-        volumes: Option<Vec<core::Volume>>,
-    ) -> core::PodTemplateSpec {
-        core::PodTemplateSpec {
-            metadata: Some(self.metadata()),
-            spec: Some(self.spec(containers, init, volumes)),
-        }
-    }
-
     fn metadata(&self) -> ObjectMeta {
         ObjectMeta {
             annotations: Some(BTreeMap::from([(

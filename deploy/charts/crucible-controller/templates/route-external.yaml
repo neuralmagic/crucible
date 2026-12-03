@@ -1,0 +1,71 @@
+{{- if .Values.externalRoute.enabled }}
+{{- $paths := dict
+  "discovery" "/.well-known/openid-configuration"
+  "well-known-jwks" "/.well-known/jwks.json"
+  "jwks" "/openid/v1/jwks"
+  "oauth-token" "/oauth/token"
+  "ingest" "/api/pods"
+  "evidence" "/api/evidence"
+  "sandbox-bindings" "/api/sandbox-bindings"
+  "runs" "/api/runs" }}
+{{- range $suffix, $path := .Values.externalRoute.extraPaths }}
+{{- $_ := set $paths $suffix $path }}
+{{- end }}
+{{- range $suffix := keys $paths | sortAlpha }}
+{{- $path := index $paths $suffix }}
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ include "crucible-controller.fullname" $ }}-external-{{ $suffix }}
+  labels:
+    {{- include "crucible-controller.labels" $ | nindent 4 }}
+    {{- with $.Values.externalRoute.shardLabel }}
+    shard: {{ . | quote }}
+    {{- end }}
+  {{- with $.Values.externalRoute.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  host: {{ $.Values.externalRoute.host | quote }}
+  path: {{ $path | quote }}
+  to:
+    kind: Service
+    name: {{ include "crucible-controller.fullname" $ }}
+    weight: 100
+  port:
+    targetPort: api
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+{{- end }}
+{{- end }}
+{{- if and .Values.externalRoute.enabled .Values.webhooks.enabled }}
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ include "crucible-controller.fullname" . }}-external-hooks
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+    {{- with .Values.externalRoute.shardLabel }}
+    shard: {{ . | quote }}
+    {{- end }}
+  {{- with .Values.externalRoute.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  host: {{ .Values.externalRoute.host | quote }}
+  path: "/hooks"
+  to:
+    kind: Service
+    name: {{ include "crucible-controller.fullname" . }}
+    weight: 100
+  port:
+    targetPort: hooks
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+{{- end }}

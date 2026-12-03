@@ -1,0 +1,21 @@
+apiVersion: v2
+name: crucible-controller
+description: >-
+  The crucible controller: Postgres-backed playbook and agent control plane, HTTP API,
+  embedded UI, and hosted MCP server.
+type: application
+version: 0.2.0
+appVersion: "0.9.4"
+home: https://github.com/neuralmagic/crucible
+sources:
+  - https://github.com/neuralmagic/crucible
+keywords:
+  - crucible
+  - controller
+maintainers:
+  - name: crucible
+dependencies:
+  - name: vault
+    version: "0.34.1"
+    repository: https://helm.releases.hashicorp.com
+    condition: vault.enabled

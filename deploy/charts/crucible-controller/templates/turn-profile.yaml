@@ -1,0 +1,13 @@
+{{- if .Values.controller.turnProfile }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "crucible-controller.fullname" . }}-turn-profile
+  labels:
+    {{- include "crucible-controller.labels" . | nindent 4 }}
+data:
+  turn-profile.toml: |
+    {{- .Values.controller.turnProfile
+        | replace "__LOOP_IMAGE__" (include "crucible-controller.image" .)
+        | nindent 4 }}
+{{- end }}
