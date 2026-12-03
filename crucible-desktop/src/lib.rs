@@ -479,6 +479,7 @@ pub struct App {
     pub(crate) terminal: Option<terminal::TerminalSession>,
     pub(crate) terminal_error: Option<String>,
     pub(crate) terminal_expanded: bool,
+    pub(crate) log_pager: terminal::LogPagerState,
     /// Show library `tracing` lines below WARN.
     pub log_chatter: bool,
     pub log_mode: unfurl::LogMode,

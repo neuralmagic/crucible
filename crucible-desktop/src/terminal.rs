@@ -694,6 +694,180 @@ fn spawn_ws(
     });
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct LogPagerState {
+    pub(crate) cols: u16,
+    pub(crate) rows: u16,
+    pub(crate) scroll_offset: usize,
+    pub(crate) follow: bool,
+}
+
+impl Default for LogPagerState {
+    fn default() -> Self {
+        Self {
+            cols: DEFAULT_COLS,
+            rows: DEFAULT_ROWS,
+            scroll_offset: 0,
+            follow: true,
+        }
+    }
+}
+
+impl LogPagerState {
+    pub(crate) fn resize(&mut self, cols: u16, rows: u16) {
+        self.cols = cols.max(MIN_COLS);
+        self.rows = rows.max(MIN_ROWS);
+    }
+
+    pub(crate) fn toggle_follow(&mut self) {
+        self.follow = !self.follow;
+        if self.follow {
+            self.scroll_offset = 0;
+        }
+    }
+
+    pub(crate) fn handle_key(&mut self, ev: &KeyEvent, total_lines: usize) -> bool {
+        if ev.mods.cmd || ev.mods.alt {
+            return false;
+        }
+        let visible = usize::from(self.rows.max(1));
+        let max_offset = total_lines.saturating_sub(visible);
+        let half = (visible / 2).max(1);
+        if self.follow {
+            self.scroll_offset = 0;
+        } else {
+            self.scroll_offset = self.scroll_offset.min(max_offset);
+        }
+
+        match &ev.key {
+            Key::Up => {
+                self.follow = false;
+                self.scroll_offset = (self.scroll_offset + 1).min(max_offset);
+                true
+            }
+            Key::Down => {
+                self.scroll_offset = self.scroll_offset.saturating_sub(1);
+                if self.scroll_offset == 0 {
+                    self.follow = true;
+                }
+                true
+            }
+            Key::PageUp => {
+                self.follow = false;
+                self.scroll_offset = (self.scroll_offset + half).min(max_offset);
+                true
+            }
+            Key::PageDown => {
+                self.scroll_offset = self.scroll_offset.saturating_sub(half);
+                if self.scroll_offset == 0 {
+                    self.follow = true;
+                }
+                true
+            }
+            Key::Home => {
+                self.follow = false;
+                self.scroll_offset = max_offset;
+                true
+            }
+            Key::End => {
+                self.scroll_offset = 0;
+                self.follow = true;
+                true
+            }
+            Key::Text(t) if !ev.mods.ctrl => match t.as_str() {
+                "k" => {
+                    self.follow = false;
+                    self.scroll_offset = (self.scroll_offset + 1).min(max_offset);
+                    true
+                }
+                "j" => {
+                    self.scroll_offset = self.scroll_offset.saturating_sub(1);
+                    if self.scroll_offset == 0 {
+                        self.follow = true;
+                    }
+                    true
+                }
+                "u" => {
+                    self.follow = false;
+                    self.scroll_offset = (self.scroll_offset + half).min(max_offset);
+                    true
+                }
+                "d" | " " => {
+                    self.scroll_offset = self.scroll_offset.saturating_sub(half);
+                    if self.scroll_offset == 0 {
+                        self.follow = true;
+                    }
+                    true
+                }
+                "g" => {
+                    self.follow = false;
+                    self.scroll_offset = max_offset;
+                    true
+                }
+                "G" => {
+                    self.scroll_offset = 0;
+                    self.follow = true;
+                    true
+                }
+                "f" => {
+                    self.toggle_follow();
+                    true
+                }
+                _ => false,
+            },
+            Key::Text(t) if ev.mods.ctrl => match t.as_str() {
+                "u" => {
+                    self.follow = false;
+                    self.scroll_offset = (self.scroll_offset + half).min(max_offset);
+                    true
+                }
+                "d" => {
+                    self.scroll_offset = self.scroll_offset.saturating_sub(half);
+                    if self.scroll_offset == 0 {
+                        self.follow = true;
+                    }
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    pub(crate) fn render_lines(&self, lines: &[&str]) -> (TerminalFrame, usize, usize) {
+        let cols = self.cols.max(MIN_COLS);
+        let rows = self.rows.max(MIN_ROWS);
+        let visible = usize::from(rows);
+        let total = lines.len();
+        let max_offset = total.saturating_sub(visible);
+        let offset = if self.follow {
+            0
+        } else {
+            self.scroll_offset.min(max_offset)
+        };
+        let end = total.saturating_sub(offset);
+        let start = end.saturating_sub(visible);
+
+        let empty = || TerminalFrame {
+            cols,
+            rows,
+            lines: Vec::new(),
+            cursor: None,
+        };
+        let Ok(mut backend) = VtBackend::new(cols, rows) else {
+            return (empty(), start, end);
+        };
+        for (i, line) in lines[start..end].iter().enumerate() {
+            if i > 0 {
+                backend.feed(b"\r\n");
+            }
+            backend.feed(line.as_bytes());
+        }
+        let frame = backend.snapshot(cols, rows).unwrap_or_else(empty);
+        (frame, start, end)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::terminal::*;
@@ -766,5 +940,57 @@ mod tests {
             "wss://crucible.example.com/api/runs/run-2/attach"
         );
         assert!(attach_ws_url("ftp://bad", "r").is_err());
+    }
+
+    #[test]
+    fn log_pager_renders_ansi_window_and_scrolls_with_pager_keys() {
+        let mut pager = LogPagerState::default();
+        pager.resize(40, 5);
+        let lines = [
+            "\x1b[32mline-1\x1b[0m",
+            "line-2",
+            "line-3",
+            "line-4",
+            "line-5",
+            "line-6",
+            "line-7",
+            "\x1b[1;33mline-8\x1b[0m",
+        ];
+
+        let (frame, start, end) = pager.render_lines(&lines);
+        assert_eq!((start, end), (3, 8));
+        let row0: String = frame.lines[0]
+            .spans
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert!(row0.starts_with("line-4"), "{row0:?}");
+
+        let key_k = KeyEvent {
+            key: Key::Text("k".into()),
+            mods: Mods::default(),
+        };
+        assert!(pager.handle_key(&key_k, lines.len()));
+        assert!(!pager.follow);
+        let (_, start, end) = pager.render_lines(&lines);
+        assert_eq!((start, end), (2, 7));
+
+        let key_g = KeyEvent {
+            key: Key::Text("g".into()),
+            mods: Mods::default(),
+        };
+        assert!(pager.handle_key(&key_g, lines.len()));
+        let (frame, start, end) = pager.render_lines(&lines);
+        assert_eq!((start, end), (0, 5));
+        assert!(frame.lines[0].spans[0].fg.is_some());
+
+        let key_cap_g = KeyEvent {
+            key: Key::Text("G".into()),
+            mods: Mods::default(),
+        };
+        assert!(pager.handle_key(&key_cap_g, lines.len()));
+        assert!(pager.follow);
+        let (_, start, end) = pager.render_lines(&lines);
+        assert_eq!((start, end), (3, 8));
     }
 }

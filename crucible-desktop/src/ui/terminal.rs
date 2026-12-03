@@ -282,6 +282,87 @@ fn viewport(
     screen
 }
 
+pub(crate) fn log_pager_view(lines: &[&str], font_family: Family, app: &App, p: &Paint) -> El {
+    let base_style = p.sized(TextStyle::new(12.0, 400.0).lh(CELL_H).family(font_family));
+    let bold_style = p.sized(TextStyle::new(12.0, 650.0).lh(CELL_H).family(font_family));
+    let bg_default = srgb_u8([0x13, 0x15, 0x1a]);
+    let fg_default = srgb_u8([0xe6, 0xe9, 0xef]);
+    let total = lines.len();
+    let (frame, start, end) = app.log_pager.render_lines(lines);
+    let follow = app.log_pager.follow;
+
+    let mut screen = col()
+        .key("log-pager-viewport")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(10.0)
+        .py(8.0)
+        .clip_rounded(0.0)
+        .fill(bg_default)
+        .focusable(true)
+        .focus_ring(1.5, 0.0, p.c.border_focus)
+        .on_press(|_: &mut App| {})
+        .on_layout_tx(|app: &mut App, rect, tx: &mut Tx| {
+            let cols = ((rect[2] - 20.0).max(0.0) / CELL_W).floor() as u16;
+            let rows = ((rect[3] - 16.0).max(0.0) / CELL_H).floor() as u16;
+            if cols != app.log_pager.cols || rows != app.log_pager.rows {
+                app.log_pager.resize(cols, rows);
+                tx.live_only();
+            }
+        })
+        .on_key(move |app: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
+            if app.log_pager.handle_key(ev, total) {
+                tx.live_only();
+                return true;
+            }
+            false
+        });
+
+    for (idx, line) in frame.lines.iter().enumerate() {
+        screen = screen.child(render_row(
+            idx, line, base_style, bold_style, fg_default, bg_default,
+        ));
+    }
+
+    let range = if total == 0 {
+        "0 / 0".to_string()
+    } else {
+        format!("L {}–{} / {total}", start + 1, end)
+    };
+    let status = row()
+        .key("log-pager-status")
+        .w_full()
+        .h(26.0 * p.text)
+        .px(10.0)
+        .gap(10.0)
+        .center_y()
+        .fill(p.c.layer_01)
+        .child(
+            text(if follow { "FOLLOW" } else { "PAUSED" })
+                .font(p.mono(10.5, 600.0))
+                .color(if follow { p.pass } else { p.live }),
+        )
+        .child(text(range).font(p.mono(10.5, 400.0)).color(p.c.text_muted))
+        .child(el().grow(1.0))
+        .child(
+            text("j/k · u/d · g/G · f")
+                .font(p.mono(10.5, 400.0))
+                .color(p.c.text_faint),
+        );
+
+    col()
+        .key("log-pager")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .radius(p.k.radius.md)
+        .border(p.hair, p.c.border_muted)
+        .clip_rounded(p.k.radius.md)
+        .child(screen)
+        .child(status)
+}
+
 fn render_row(
     idx: usize,
     line: &TerminalRow,

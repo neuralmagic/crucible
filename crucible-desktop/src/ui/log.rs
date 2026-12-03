@@ -37,54 +37,69 @@ pub(crate) fn log_pane(pane: &Pane, app: &App, p: &Paint) -> El {
     } = shown(transcript, console, app);
     let query = app.log_search.text.trim();
 
-    let style = p.sized(TextStyle::new(11.5, 400.0).lh(17.0).family(font.family()));
     let mode = app.log_mode;
-    let mut lines = col()
-        .key("log-lines")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(1.0)
-        .px(10.0)
-        .py(8.0)
-        .scroll(ScrollSpec {
-            stick_bottom: app.run.log_task.is_none() && query.is_empty() && mode == LogMode::Stream,
-        })
-        .scroll_anchor()
-        .scroll_edge_fade(8.0);
-    if matched.is_empty() {
-        lines = lines.child(
-            text(if log.is_empty() {
-                "No console output for this run yet."
-            } else {
-                "No lines match."
+    let body = if app.settings.log_pager {
+        let raw_lines: Vec<&str> = matched.iter().map(|line| line.raw.as_str()).collect();
+        crate::ui::terminal::log_pager_view(&raw_lines, font.family(), app, p)
+    } else {
+        let style = p.sized(TextStyle::new(11.5, 400.0).lh(17.0).family(font.family()));
+        let mut lines = col()
+            .key("log-lines")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(1.0)
+            .px(10.0)
+            .py(8.0)
+            .scroll(ScrollSpec {
+                stick_bottom: app.run.log_task.is_none()
+                    && query.is_empty()
+                    && mode == LogMode::Stream,
             })
-            .font(p.k.ty.ui)
-            .color(p.c.text_muted)
-            .py(4.0),
-        );
-    }
-    match mode {
-        LogMode::Stream => {
-            for line in matched.iter().skip(matched.len().saturating_sub(SHOWN)) {
-                let row = line_row(line, style, app.run.log_task.is_some(), p);
-                lines = lines.child(keyed(row, log, line));
+            .scroll_anchor()
+            .scroll_edge_fade(8.0);
+        if matched.is_empty() {
+            lines = lines.child(
+                text(if log.is_empty() {
+                    "No console output for this run yet."
+                } else {
+                    "No lines match."
+                })
+                .font(p.k.ty.ui)
+                .color(p.c.text_muted)
+                .py(4.0),
+            );
+        }
+        match mode {
+            LogMode::Stream => {
+                for line in matched.iter().skip(matched.len().saturating_sub(SHOWN)) {
+                    let row = line_row(line, style, app.run.log_task.is_some(), p);
+                    lines = lines.child(keyed(row, log, line));
+                }
+            }
+            LogMode::ByTask => {
+                let blocks = Blocks {
+                    log,
+                    tasks,
+                    app,
+                    style,
+                    p,
+                };
+                let plan: Vec<&str> = tasks.iter().map(|task| task.name.as_str()).collect();
+                for block in unfurl::blocks(&matched, &plan) {
+                    lines = lines.children(blocks.rows(&block, 0));
+                }
             }
         }
-        LogMode::ByTask => {
-            let blocks = Blocks {
-                log,
-                tasks,
-                app,
-                style,
-                p,
-            };
-            let plan: Vec<&str> = tasks.iter().map(|task| task.name.as_str()).collect();
-            for block in unfurl::blocks(&matched, &plan) {
-                lines = lines.children(blocks.rows(&block, 0));
-            }
-        }
-    }
+        p.k.scroll_bar(lines)
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .radius(p.k.radius.md)
+            .fill(p.c.layer_01)
+            .border(p.hair, p.c.border_muted)
+            .clip_rounded(p.k.radius.md)
+    };
 
     col()
         .key("log")
@@ -99,21 +114,12 @@ pub(crate) fn log_pane(pane: &Pane, app: &App, p: &Paint) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(scope_row(app, p).grow(1.0).min_w(0.0))
-                .child(modes(mode, p))
+                .children((!app.settings.log_pager).then(|| modes(mode, p)))
                 .children((!transcript.is_empty()).then(|| sources(reading, p)))
                 .child(copy_button(p)),
         )
         .children((!log.is_empty()).then(|| views(&scoped, app, p)))
-        .child(
-            p.k.scroll_bar(lines)
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .radius(p.k.radius.md)
-                .fill(p.c.layer_01)
-                .border(p.hair, p.c.border_muted)
-                .clip_rounded(p.k.radius.md),
-        )
+        .child(body)
 }
 
 /// The lines the pane reads from, and the ones its task, filter and view keep.
