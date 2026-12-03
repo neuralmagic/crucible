@@ -3492,6 +3492,8 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/playbook-drafts/{id}/rename",
         "/api/playbook-drafts/{id}/clone",
         "/api/playbook-drafts/{id}/launch",
+        "/api/playbook-drafts/{id}/watchdog",
+        "/api/playbook-drafts/{id}/watchdog/stop",
         "/api/playbook-drafts/{id}/graduate",
         "/api/playbook-drafts/{id}/publish",
         "/api/playbook-runs",
@@ -3504,6 +3506,8 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/me/forge-apps",
         "/api/playbook-runs/{key}",
         "/api/playbook-runs/{key}/cancel",
+        "/api/playbook-runs/{key}/watchdog",
+        "/api/playbook-runs/{key}/watchdog/stop",
         "/api/one-shots",
         "/api/one-shots/{id}",
         "/api/schedules",
@@ -16271,6 +16275,7 @@ async fn a_superseded_template_pin_names_its_replacement_only_to_a_reader(
 
 /// The watchdog toggle is a launch argument: the loop inherits the launch's authorization, the
 /// panel reads it by draft, and stopping it is terminal.
+#[cfg(feature = "autoresearch")]
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn a_draft_launch_can_arm_a_watchdog_and_the_panel_reads_and_stops_it(
     pool: PgPool,
@@ -16410,6 +16415,7 @@ async fn a_draft_launch_can_arm_a_watchdog_and_the_panel_reads_and_stops_it(
 
 /// A watchdog outside the deployment's caps is refused before anything is minted, like every other
 /// launcher ceiling.
+#[cfg(feature = "autoresearch")]
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn a_watchdog_over_the_deployment_cap_mints_no_launch(pool: PgPool) -> Result<()> {
     let (db, _d) = db_with(pool.clone());
@@ -17153,6 +17159,7 @@ async fn a_failed_draft_run_calls_the_watchdog_with_the_failed_task_evidence(
 
 /// A playbook already running can be watched after the fact: the launch page attaches a loop to
 /// its key, reads it there, and stops it there.
+#[cfg(feature = "autoresearch")]
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn a_running_launch_can_attach_a_watchdog_from_its_page(pool: PgPool) -> Result<()> {
     let (db, _d) = db_with(pool.clone());
@@ -17259,6 +17266,7 @@ async fn a_watchdog_on_an_unknown_launch_is_a_404(pool: PgPool) -> Result<()> {
 
 /// A registry-pinned launch is watchable too: the attach copies the pack the launch froze into a
 /// draft, so the repair edits the copy and the production pack is untouched.
+#[cfg(feature = "autoresearch")]
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn a_registry_pinned_launch_attaches_by_copying_its_frozen_pack(pool: PgPool) -> Result<()> {
     let (db, dir) = db_with(pool.clone());

@@ -600,6 +600,14 @@ mod tests {
                 "0097_call_credentials.sql",
                 "e287de956f309fea10e64a2a2141fe3910f35cb308d95fe4763d6cf762b7c2bd",
             ),
+            (
+                "0098_playbook_watchdogs.sql",
+                "265fedb4f7efbded0d42149e2196100958fa3d3329b19ee38e2eca7ab42fabba",
+            ),
+            (
+                "0099_watchdog_prompt.sql",
+                "0c7639a2691620bae0361024ef9e51713b2ab38238143ab28c233d66d6574fe9",
+            ),
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
         for (name, want) in pinned {
