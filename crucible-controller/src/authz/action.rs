@@ -125,7 +125,7 @@ impl ResourceType {
             ResourceType::PackImport | ResourceType::Scope => &[Verb::Approve],
             ResourceType::Secret => &[Verb::Bind, Verb::Rotate, Verb::Use],
             ResourceType::DispatchTarget => &[Verb::Dispatch],
-            ResourceType::Run => &[Verb::Publish, Verb::Approve],
+            ResourceType::Run => &[Verb::Publish, Verb::Approve, Verb::Attach],
             ResourceType::PolicySet => &[Verb::Activate],
             ResourceType::Team => &[Verb::ManageMembers],
             ResourceType::Platform => &[Verb::Impersonate],
@@ -162,6 +162,7 @@ pub enum Verb {
     Impersonate,
     Access,
     Use,
+    Attach,
 }
 
 wire_enum!(Verb, "action verb", both, {
@@ -182,6 +183,7 @@ wire_enum!(Verb, "action verb", both, {
     Verb::Impersonate => "impersonate",
     Verb::Access => "access",
     Verb::Use => "use",
+    Verb::Attach => "attach",
 });
 
 /// One entry of the vocabulary: a verb the resource type defines.

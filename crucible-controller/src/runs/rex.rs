@@ -1,25 +1,21 @@
-//! Authenticated WebSocket-to-Rex TCP/Unix tunnels for live workflow attach.
+//! Authenticated WebSocket tunnels for live runner-pod attach (`/api/runs/{run_id}/rex` and
+//! `/api/runs/{run_id}/attach`).
 //!
-//! Authorization is fail-closed:
-//! - `/api/runs/{run_id}/rex` requires a non-anonymous caller authorized by Cedar on that specific
-//!   run (platform operator or launch owner/team via `decide_launch_update`).
-//! - `/api/rex` connects platform operators to the controller's loopback Rex server and isolates
-//!   non-operator callers onto a dedicated per-principal Unix socket so users never see another
-//!   user's sessions.
+//! Authorization is fail-closed: callers must hold `run:attach` on the run under Cedar, pass
+//! WebSocket `Origin` validation when browser-authenticated, and every attach attempt is audited.
 
 use crate::api::state::{ApiError, ApiState, ErrorBody};
 use crate::authz::Caller;
 use crate::authz::action::{Action, ResourceType, Verb};
-use crate::authz::decision::Resource;
-use crate::launches::api::playbook_runs::LaunchUpdate;
+use crate::authz::decision::{Decision, Resource};
+use crate::authz::model::Principal;
 use axum::Json;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
-use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const CHUNK_SIZE: usize = 16 * 1024;
@@ -29,139 +25,178 @@ fn refuse_anonymous() -> Response {
     (
         StatusCode::FORBIDDEN,
         Json(ErrorBody::new(
-            "anonymous callers may not attach to live Rex sessions",
+            "anonymous callers may not attach to live run sessions",
         )),
     )
         .into_response()
 }
 
-fn per_user_socket_path(scratch_dir: &Path, principal: &str) -> PathBuf {
-    let digest = Sha256::digest(principal.as_bytes());
-    let mut hex = String::with_capacity(32);
-    for b in &digest[..16] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    scratch_dir.join("rex-users").join(hex).join("server.sock")
+fn refuse_origin(reason: impl Into<String>) -> Response {
+    (StatusCode::FORBIDDEN, Json(ErrorBody::new(reason.into()))).into_response()
 }
 
-async fn ensure_per_user_rex_socket(sock: &Path) -> Result<tokio::net::UnixStream, String> {
-    if let Ok(stream) = tokio::net::UnixStream::connect(sock).await {
-        return Ok(stream);
-    }
-    let dir = sock
-        .parent()
-        .ok_or_else(|| "per-user rex socket has no parent directory".to_string())?;
-    tokio::fs::create_dir_all(dir)
-        .await
-        .map_err(|e| format!("creating per-user rex dir: {e}"))?;
-    #[cfg(unix)]
+fn parse_origin(raw: &str) -> Option<(&str, String)> {
+    let raw = raw.trim();
+    let (scheme, rest) = raw
+        .strip_prefix("https://")
+        .map(|rest| ("https", rest))
+        .or_else(|| raw.strip_prefix("http://").map(|rest| ("http", rest)))?;
+    let rest = rest.trim_end_matches('/');
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest.chars().any(char::is_whitespace)
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await;
+        return None;
     }
-    let endpoint = format!("unix://{}", sock.display());
-    let out = tokio::process::Command::new("rex")
-        .args(["-S", &endpoint, "server", "start"])
-        .output()
-        .await
-        .map_err(|e| format!("starting per-user rex server: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!("per-user rex server start failed: {stderr}"));
-    }
-    tokio::net::UnixStream::connect(sock)
-        .await
-        .map_err(|e| format!("connecting to per-user rex socket: {e}"))
+    Some((scheme, rest.to_ascii_lowercase()))
 }
 
-async fn authorize_run_rex(
-    state: &ApiState,
-    caller: &Caller,
-    issue_key: Option<&str>,
-    path: &str,
-) -> Result<Option<Response>, ApiError> {
-    if caller.subject_principal().is_none() {
-        return Ok(Some(refuse_anonymous()));
+fn parse_public_origin(public_url: &str) -> Option<(&str, String)> {
+    let trimmed = public_url.trim();
+    let (scheme, rest) = trimmed
+        .strip_prefix("https://")
+        .map(|rest| ("https", rest))
+        .or_else(|| trimmed.strip_prefix("http://").map(|rest| ("http", rest)))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
     }
-    let platform = Resource::platform(ResourceType::Issue, path);
-    if crate::authz::guard::is_operator(caller)
-        && crate::authz::owner::may(state, caller, Verb::Update, &platform)
+    Some((scheme, authority.to_ascii_lowercase()))
+}
+
+fn request_host(headers: &HeaderMap) -> Option<String> {
+    if let Some(xfh) = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
     {
-        return Ok(None);
-    }
-    if let Some(key) = issue_key {
-        match crate::launches::api::playbook_runs::decide_launch_update(state, caller, key).await? {
-            LaunchUpdate::Allowed => return Ok(None),
-            LaunchUpdate::Refused(refusal) => return Ok(Some(refusal.into_response())),
-            LaunchUpdate::NoLaunch => {}
+        let first = xfh.split(',').next().map(str::trim).unwrap_or_default();
+        if !first.is_empty() {
+            return Some(first.to_ascii_lowercase());
         }
     }
-    let action = Action {
-        resource: ResourceType::Run,
-        verb: Verb::Update,
-    };
-    match crate::authz::owner::decide(state, caller, action, &platform).await {
-        Ok(_) => Ok(None),
-        Err(denied) => Ok(Some(denied.into_response())),
-    }
+    headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_ascii_lowercase)
 }
 
-pub(crate) async fn rex_host_response(
+fn check_ws_origin(public_url: Option<&str>, headers: &HeaderMap) -> Option<Response> {
+    let origin_header = headers.get(header::ORIGIN);
+    let has_cookie = headers.contains_key(header::COOKIE);
+    let Some(origin_val) = origin_header else {
+        if has_cookie {
+            return Some(refuse_origin(
+                "cookie-authenticated WebSocket attach requires a same-origin Origin header",
+            ));
+        }
+        return None;
+    };
+    let Ok(origin_str) = origin_val.to_str() else {
+        return Some(refuse_origin("malformed WebSocket Origin header"));
+    };
+    let Some((scheme, authority)) = parse_origin(origin_str) else {
+        return Some(refuse_origin(format!(
+            "rejected WebSocket Origin {origin_str:?}"
+        )));
+    };
+    if let Some(public) = public_url
+        && let Some((pub_scheme, pub_authority)) = parse_public_origin(public)
+        && scheme == pub_scheme
+        && authority == pub_authority
+    {
+        return None;
+    }
+    if let Some(host) = request_host(headers)
+        && authority == host
+    {
+        return None;
+    }
+    Some(refuse_origin(format!(
+        "cross-origin WebSocket attach rejected for origin {origin_str:?}"
+    )))
+}
+
+async fn resolve_run_resource(
+    state: &ApiState,
+    run_id: &str,
+    issue_key: Option<&str>,
+) -> Result<Resource, ApiError> {
+    if let Some(key) = issue_key {
+        let owner: Option<Option<String>> =
+            sqlx::query_scalar("SELECT owner FROM playbook_launches WHERE key = $1")
+                .bind(key)
+                .fetch_optional(state.db.pool())
+                .await
+                .map_err(anyhow::Error::from)?;
+        if let Some(owner) = owner {
+            return Ok(Resource::new(
+                ResourceType::Run,
+                run_id,
+                Principal::stored(owner.as_deref()),
+            ));
+        }
+    }
+    Ok(Resource::platform(ResourceType::Run, run_id))
+}
+
+async fn authorize_run_attach(
     state: &ApiState,
     caller: &Caller,
-    path: &str,
-    ws: WebSocketUpgrade,
-) -> Response {
+    run_id: &str,
+    issue_key: Option<&str>,
+) -> Result<Result<(String, Decision), Response>, ApiError> {
     let Some(subject) = caller.subject_principal() else {
-        return refuse_anonymous();
+        return Ok(Err(refuse_anonymous()));
     };
     let principal = subject.to_string();
-    let platform = Resource::platform(ResourceType::Issue, path);
-    if crate::authz::guard::is_operator(caller)
-        && crate::authz::owner::may(state, caller, Verb::Update, &platform)
-    {
-        let addr = SocketAddr::from(([127, 0, 0, 1], state.rex_port));
-        let stream = match tokio::net::TcpStream::connect(addr).await {
-            Ok(s) => s,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(ErrorBody::new(format!(
-                        "connecting to controller rex server on {addr}: {e}"
-                    ))),
-                )
-                    .into_response();
-            }
-        };
-        return ws.on_upgrade(move |socket| async move {
-            tracing::info!(%addr, %principal, "controller rex host tunnel connected");
-            bridge_ws_to_stream(socket, stream).await;
-        });
+    let resource = resolve_run_resource(state, run_id, issue_key).await?;
+    match crate::authz::owner::decide_on(state, caller, &resource, Verb::Attach).await {
+        Ok(decision) => Ok(Ok((principal, decision))),
+        Err(refusal) => Ok(Err(refusal.into_response())),
     }
+}
 
-    let sock = per_user_socket_path(&state.scratch_dir, &principal);
-    let stream = match ensure_per_user_rex_socket(&sock).await {
-        Ok(s) => s,
-        Err(e) => {
-            return (StatusCode::BAD_GATEWAY, Json(ErrorBody::new(e))).into_response();
-        }
+async fn record_attach_audit(
+    state: &ApiState,
+    caller: &Caller,
+    run_id: &str,
+    decision: &Decision,
+) -> Result<(), ApiError> {
+    let action = Action {
+        resource: ResourceType::Run,
+        verb: Verb::Attach,
     };
-    ws.on_upgrade(move |socket| async move {
-        tracing::info!(%principal, "per-user rex host tunnel connected");
-        bridge_ws_to_stream(socket, stream).await;
-    })
+    let event = caller.audit_event(action, run_id.to_owned(), true, decision.reason());
+    let now = crate::clock::now_rfc3339();
+    let mut conn = state
+        .db
+        .pool()
+        .acquire()
+        .await
+        .map_err(anyhow::Error::from)?;
+    crate::authz::store::audit(&mut conn, &event, &now)
+        .await
+        .map(|_| ())
+        .map_err(ApiError::Internal)
 }
 
 pub(crate) async fn rex_tunnel_response(
     state: &ApiState,
     caller: &Caller,
+    headers: &HeaderMap,
     run_id: &str,
-    path: &str,
     ws: WebSocketUpgrade,
 ) -> Response {
     if caller.subject_principal().is_none() {
         return refuse_anonymous();
+    }
+    if let Some(refusal) = check_ws_origin(state.public_url.as_deref(), headers) {
+        return refusal;
     }
 
     let run = match crate::runs::store::get_run(state.db.pool(), run_id).await {
@@ -178,11 +213,12 @@ pub(crate) async fn rex_tunnel_response(
         }
     };
 
-    match authorize_run_rex(state, caller, run.issue.as_deref(), path).await {
-        Ok(Some(refusal)) => return refusal,
-        Ok(None) => {}
-        Err(e) => return e.into_response(),
-    }
+    let (principal, decision) =
+        match authorize_run_attach(state, caller, run_id, run.issue.as_deref()).await {
+            Ok(Ok(ok)) => ok,
+            Ok(Err(refusal)) => return refusal,
+            Err(e) => return e.into_response(),
+        };
 
     if run.status != "running" {
         return (
@@ -195,9 +231,13 @@ pub(crate) async fn rex_tunnel_response(
             .into_response();
     }
 
-    if run.pod.as_deref().is_none_or(str::is_empty)
+    if state.dispatch.is_local()
+        && run.pod.as_deref().is_none_or(str::is_empty)
         && crate::runs::local_run::live_session(&state.scratch_dir, run_id).is_some()
     {
+        if let Err(e) = record_attach_audit(state, caller, run_id, &decision).await {
+            return e.into_response();
+        }
         let addr = SocketAddr::from(([127, 0, 0, 1], state.rex_port));
         let stream = match tokio::net::TcpStream::connect(addr).await {
             Ok(s) => s,
@@ -213,8 +253,16 @@ pub(crate) async fn rex_tunnel_response(
         };
         let run_id = run_id.to_owned();
         return ws.on_upgrade(move |socket| async move {
-            tracing::info!(%run_id, %addr, "rex tunnel connected (local)");
+            let started = Instant::now();
+            tracing::info!(%principal, %run_id, %addr, mux = "rex-local", "run attach connected");
             bridge_ws_to_stream(socket, stream).await;
+            tracing::info!(
+                %principal,
+                %run_id,
+                mux = "rex-local",
+                duration_ms = started.elapsed().as_millis(),
+                "run attach disconnected"
+            );
         });
     }
 
@@ -252,6 +300,10 @@ pub(crate) async fn rex_tunnel_response(
         }
     };
 
+    if let Err(e) = record_attach_audit(state, caller, run_id, &decision).await {
+        return e.into_response();
+    }
+
     let api: kube::Api<k8s_openapi::api::core::v1::Pod> = kube::Api::namespaced(client, namespace);
     let mut pf = match api.portforward(&pod, &[state.rex_port]).await {
         Ok(pf) => pf,
@@ -282,8 +334,17 @@ pub(crate) async fn rex_tunnel_response(
     let port = state.rex_port;
     ws.on_upgrade(move |socket| async move {
         let _pf = pf;
-        tracing::info!(%run_id, %pod, port, "rex tunnel connected");
+        let started = Instant::now();
+        tracing::info!(%principal, %run_id, %pod, port, mux = "rex", "run attach connected");
         bridge_ws_to_stream(socket, stream).await;
+        tracing::info!(
+            %principal,
+            %run_id,
+            %pod,
+            mux = "rex",
+            duration_ms = started.elapsed().as_millis(),
+            "run attach disconnected"
+        );
     })
 }
 
@@ -296,12 +357,15 @@ enum TerminalControl {
 pub(crate) async fn tmux_attach_response(
     state: &ApiState,
     caller: &Caller,
+    headers: &HeaderMap,
     run_id: &str,
-    path: &str,
     ws: WebSocketUpgrade,
 ) -> Response {
     if caller.subject_principal().is_none() {
         return refuse_anonymous();
+    }
+    if let Some(refusal) = check_ws_origin(state.public_url.as_deref(), headers) {
+        return refusal;
     }
 
     let run = match crate::runs::store::get_run(state.db.pool(), run_id).await {
@@ -318,11 +382,12 @@ pub(crate) async fn tmux_attach_response(
         }
     };
 
-    match authorize_run_rex(state, caller, run.issue.as_deref(), path).await {
-        Ok(Some(refusal)) => return refusal,
-        Ok(None) => {}
-        Err(e) => return e.into_response(),
-    }
+    let (principal, decision) =
+        match authorize_run_attach(state, caller, run_id, run.issue.as_deref()).await {
+            Ok(Ok(ok)) => ok,
+            Ok(Err(refusal)) => return refusal,
+            Err(e) => return e.into_response(),
+        };
 
     if run.status != "running" {
         return (
@@ -369,6 +434,10 @@ pub(crate) async fn tmux_attach_response(
         }
     };
 
+    if let Err(e) = record_attach_audit(state, caller, run_id, &decision).await {
+        return e.into_response();
+    }
+
     let api: kube::Api<k8s_openapi::api::core::v1::Pod> = kube::Api::namespaced(client, namespace);
     let session = format!("crucible-{run_id}");
     let params = kube::api::AttachParams::interactive_tty().container("loop");
@@ -404,8 +473,17 @@ pub(crate) async fn tmux_attach_response(
 
     let run_id = run_id.to_owned();
     ws.on_upgrade(move |socket| async move {
-        tracing::info!(%run_id, %pod, "tmux attach tty connected");
+        let started = Instant::now();
+        tracing::info!(%principal, %run_id, %pod, mux = "tmux", "run attach connected");
         bridge_ws_to_attached_tty(socket, attached).await;
+        tracing::info!(
+            %principal,
+            %run_id,
+            %pod,
+            mux = "tmux",
+            duration_ms = started.elapsed().as_millis(),
+            "run attach disconnected"
+        );
     })
 }
 
@@ -547,19 +625,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn per_user_socket_path_isolates_principals_and_prevents_path_traversal() {
-        let base = Path::new("/tmp/scratch");
-        let a = per_user_socket_path(base, "user:alice");
-        let b = per_user_socket_path(base, "user:bob");
-        let hostile = per_user_socket_path(base, "../../etc/passwd");
-
-        assert_ne!(a, b);
-        assert!(a.starts_with(base.join("rex-users")));
-        assert!(hostile.starts_with(base.join("rex-users")));
-        assert!(!hostile.to_string_lossy().contains(".."));
-    }
+    use axum::http::HeaderValue;
 
     #[test]
     fn anonymous_refusal_returns_forbidden() {
@@ -577,6 +643,92 @@ mod tests {
                 cols: 120,
                 rows: 40
             }
+        );
+    }
+
+    #[test]
+    fn ws_origin_allows_cli_without_origin_or_cookie() {
+        let headers = HeaderMap::new();
+        assert!(check_ws_origin(None, &headers).is_none());
+    }
+
+    #[test]
+    fn ws_origin_rejects_cookie_without_origin() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("crucible_session=abc"),
+        );
+        let err = check_ws_origin(None, &headers).expect("must reject");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn ws_origin_rejects_cross_origin_and_null_origin() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::HOST,
+            HeaderValue::from_static("crucible.example.com"),
+        );
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
+        assert_eq!(
+            check_ws_origin(Some("https://crucible.example.com"), &headers)
+                .expect("cross-origin")
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        headers.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert_eq!(
+            check_ws_origin(Some("https://crucible.example.com"), &headers)
+                .expect("null origin")
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn ws_origin_allows_same_host_forwarded_host_and_public_url() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8870"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8870"),
+        );
+        assert!(check_ws_origin(None, &headers).is_none());
+
+        let mut forwarded = HeaderMap::new();
+        forwarded.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8870"));
+        forwarded.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("crucible.internal, proxy.internal"),
+        );
+        forwarded.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://crucible.internal"),
+        );
+        assert!(check_ws_origin(None, &forwarded).is_none());
+
+        let mut pub_headers = HeaderMap::new();
+        pub_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8870"));
+        pub_headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://crucible.example.com"),
+        );
+        assert!(check_ws_origin(Some("https://crucible.example.com/app"), &pub_headers).is_none());
+
+        pub_headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://crucible.example.com"),
+        );
+        assert_eq!(
+            check_ws_origin(Some("https://crucible.example.com"), &pub_headers)
+                .expect("scheme mismatch")
+                .status(),
+            StatusCode::FORBIDDEN
         );
     }
 }

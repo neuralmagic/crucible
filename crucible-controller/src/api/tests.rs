@@ -16317,6 +16317,7 @@ async fn rex_endpoints_enforce_cedar_ownership_and_refuse_anonymous(pool: PgPool
         addr: std::net::SocketAddr,
         path: &str,
         user: Option<&str>,
+        extra_headers: &[(&str, &str)],
     ) -> Result<(u16, String)> {
         let mut stream = tokio::net::TcpStream::connect(addr).await?;
         let mut req = format!(
@@ -16324,6 +16325,9 @@ async fn rex_endpoints_enforce_cedar_ownership_and_refuse_anonymous(pool: PgPool
         );
         if let Some(u) = user {
             req.push_str(&format!("X-Auth-Request-User: {u}\r\n"));
+        }
+        for (name, val) in extra_headers {
+            req.push_str(&format!("{name}: {val}\r\n"));
         }
         req.push_str("\r\n");
         stream.write_all(req.as_bytes()).await?;
@@ -16339,31 +16343,51 @@ async fn rex_endpoints_enforce_cedar_ownership_and_refuse_anonymous(pool: PgPool
         Ok((code, head))
     }
 
-    let (code, body) = ws_upgrade_status(addr, "/api/rex", None).await?;
-    assert_eq!(code, 403, "{body}");
-    let (code, body) = ws_upgrade_status(addr, "/api/runs/run-rex-owned/rex", None).await?;
-    assert_eq!(code, 403, "{body}");
-    let (code, body) =
-        ws_upgrade_status(addr, "/api/runs/run-rex-owned/rex", Some("mallory")).await?;
-    assert_eq!(code, 404, "{body}");
-    let (code, body) =
-        ws_upgrade_status(addr, "/api/runs/run-rex-owned/rex", Some("alice")).await?;
-    assert_eq!(code, 409, "{body}");
-    let (code, body) =
-        ws_upgrade_status(addr, "/api/runs/run-rex-owned/rex", Some("olive")).await?;
-    assert_eq!(code, 409, "{body}");
-    let (code, body) = ws_upgrade_status(addr, "/api/runs/run-rex-owned/rex", Some("wren")).await?;
-    assert_eq!(code, 409, "{body}");
+    let (code, body) = ws_upgrade_status(addr, "/api/rex", Some("wren"), &[]).await?;
+    assert_eq!(code, 404, "/api/rex must not be exposed: {body}");
 
-    for (user, expected) in [
-        (None, 403),
-        (Some("mallory"), 404),
-        (Some("alice"), 409),
-        (Some("olive"), 409),
-        (Some("wren"), 409),
+    for path in [
+        "/api/runs/run-rex-owned/rex",
+        "/api/runs/run-rex-owned/attach",
     ] {
-        let (code, body) = ws_upgrade_status(addr, "/api/runs/run-rex-owned/attach", user).await?;
-        assert_eq!(code, expected, "user={user:?}: {body}");
+        for (user, expected) in [
+            (None, 403),
+            (Some("mallory"), 404),
+            (Some("olive"), 404),
+            (Some("wren"), 403),
+            (Some("alice"), 409),
+        ] {
+            let (code, body) = ws_upgrade_status(addr, path, user, &[]).await?;
+            assert_eq!(code, expected, "path={path} user={user:?}: {body}");
+        }
+
+        let (code, body) = ws_upgrade_status(
+            addr,
+            path,
+            Some("alice"),
+            &[("Origin", "https://evil.example")],
+        )
+        .await?;
+        assert_eq!(code, 403, "cross-origin must be refused: {body}");
+
+        let (code, body) = ws_upgrade_status(
+            addr,
+            path,
+            Some("alice"),
+            &[("Cookie", "crucible_session=abc")],
+        )
+        .await?;
+        assert_eq!(code, 403, "cookie without Origin must be refused: {body}");
+
+        let same_origin = format!("http://{addr}");
+        let (code, body) = ws_upgrade_status(
+            addr,
+            path,
+            Some("alice"),
+            &[("Origin", same_origin.as_str())],
+        )
+        .await?;
+        assert_eq!(code, 409, "same-origin must pass Origin check: {body}");
     }
 
     server.abort();

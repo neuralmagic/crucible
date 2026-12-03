@@ -4695,13 +4695,11 @@ Options:
 ==== crux rex-attach --help ====
 Tunnel a running runner pod's loopback Rex server to localhost through the controller.
 
-Usage: crux rex-attach [OPTIONS] [RUN_ID]
+Usage: crux rex-attach [OPTIONS] <RUN_ID>
 
 Arguments:
-  [RUN_ID]
-          Optional running run identifier to tunnel directly to (`/api/runs/{id}/rex`). Omit to
-          connect to the controller's persistent Rex host (`/api/rex`) where every live workflow
-          appears dynamically as a session.
+  <RUN_ID>
+          Running run identifier to tunnel to (`/api/runs/{id}/rex`).
 
 Options:
       --config <CONFIG>
@@ -4737,12 +4735,10 @@ Options:
 ==== crux rex-attach -h ====
 Tunnel a running runner pod's loopback Rex server to localhost through the controller.
 
-Usage: crux rex-attach [OPTIONS] [RUN_ID]
+Usage: crux rex-attach [OPTIONS] <RUN_ID>
 
 Arguments:
-  [RUN_ID]  Optional running run identifier to tunnel directly to (`/api/runs/{id}/rex`). Omit to
-            connect to the controller's persistent Rex host (`/api/rex`) where every live workflow
-            appears dynamically as a session.
+  <RUN_ID>  Running run identifier to tunnel to (`/api/runs/{id}/rex`).
 
 Options:
       --config <CONFIG>        Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux`

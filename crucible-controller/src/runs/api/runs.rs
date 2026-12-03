@@ -429,25 +429,6 @@ pub(crate) async fn live_run(
 
 #[utoipa::path(
     get,
-    path = "/api/rex",
-    tag = "runs",
-    responses(
-        (status = 101, description = "WebSocket tunnel to the controller host Rex server"),
-        (status = 401, description = "Unauthorized", body = ErrorBody),
-        (status = 403, description = "Forbidden", body = ErrorBody)
-    )
-)]
-pub(crate) async fn rex_host(
-    State(state): State<ApiState>,
-    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
-    caller: crate::authz::Caller,
-    ws: axum::extract::ws::WebSocketUpgrade,
-) -> Response {
-    crate::runs::rex::rex_host_response(&state, &caller, uri.path(), ws).await
-}
-
-#[utoipa::path(
-    get,
     path = "/api/runs/{run_id}/rex",
     tag = "runs",
     params(
@@ -463,11 +444,11 @@ pub(crate) async fn rex_host(
 pub(crate) async fn rex_tunnel_run(
     State(state): State<ApiState>,
     Path(run_id): Path<String>,
-    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    headers: axum::http::HeaderMap,
     caller: crate::authz::Caller,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Response {
-    crate::runs::rex::rex_tunnel_response(&state, &caller, &run_id, uri.path(), ws).await
+    crate::runs::rex::rex_tunnel_response(&state, &caller, &headers, &run_id, ws).await
 }
 
 #[utoipa::path(
@@ -487,11 +468,11 @@ pub(crate) async fn rex_tunnel_run(
 pub(crate) async fn attach_run(
     State(state): State<ApiState>,
     Path(run_id): Path<String>,
-    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    headers: axum::http::HeaderMap,
     caller: crate::authz::Caller,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Response {
-    crate::runs::rex::tmux_attach_response(&state, &caller, &run_id, uri.path(), ws).await
+    crate::runs::rex::tmux_attach_response(&state, &caller, &headers, &run_id, ws).await
 }
 
 /// `GET /api/turns/{pod_name}/live` — a read-only SSE relay of a *running* turn pod's lifecycle +

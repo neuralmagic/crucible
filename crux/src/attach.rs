@@ -169,7 +169,7 @@ pub async fn run(cfg: &Config, args: &AttachArgs) -> Result<()> {
         return crate::rex_attach::run(
             cfg,
             &crate::rex_attach::RexAttachArgs {
-                run_id: Some(args.run_id.clone()),
+                run_id: args.run_id.clone(),
                 local: args.local.clone(),
                 json: args.json,
             },

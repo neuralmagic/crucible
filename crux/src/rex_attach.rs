@@ -1,5 +1,5 @@
 //! Local loopback TCP or Unix-socket bridge for `crux rex-attach`: lets a local Rex client
-//! connect to a remote Rex server through the controller's authenticated `/api/rex` or
+//! connect to a runner pod's Rex server through the controller's authenticated
 //! `/api/runs/{id}/rex` WebSocket tunnel without cluster kubeconfig access.
 //!
 //! Local hop hardening:
@@ -46,10 +46,8 @@ pub enum RexAttachError {
 
 #[derive(Debug, clap::Args)]
 pub struct RexAttachArgs {
-    #[arg(
-        help = "Optional running run identifier to tunnel directly to (`/api/runs/{id}/rex`). Omit to connect to the controller's persistent Rex host (`/api/rex`) where every live workflow appears dynamically as a session."
-    )]
-    pub run_id: Option<String>,
+    #[arg(help = "Running run identifier to tunnel to (`/api/runs/{id}/rex`).")]
+    pub run_id: String,
     #[arg(
         long,
         default_value = "127.0.0.1:17297",
@@ -96,7 +94,7 @@ fn parse_local_bind(raw: &str) -> Result<LocalBind, RexAttachError> {
     Ok(LocalBind::Tcp(addr))
 }
 
-pub fn ws_url(base_url: &str, run_id: Option<&str>) -> Result<String, RexAttachError> {
+pub fn ws_url(base_url: &str, run_id: &str) -> Result<String, RexAttachError> {
     let trimmed = base_url.trim_end_matches('/');
     let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
         format!("wss://{rest}")
@@ -107,14 +105,11 @@ pub fn ws_url(base_url: &str, run_id: Option<&str>) -> Result<String, RexAttachE
             url: base_url.to_owned(),
         });
     };
-    match run_id {
-        Some(id) => Ok(format!("{ws_base}/api/runs/{id}/rex")),
-        None => Ok(format!("{ws_base}/api/rex")),
-    }
+    Ok(format!("{ws_base}/api/runs/{run_id}/rex"))
 }
 
 pub async fn run(cfg: &Config, args: &RexAttachArgs) -> Result<()> {
-    let url = ws_url(&cfg.url, args.run_id.as_deref())?;
+    let url = ws_url(&cfg.url, &args.run_id)?;
     let bind = parse_local_bind(&args.local)?;
     let headers = cfg.auth.headers();
 
@@ -172,7 +167,7 @@ pub async fn run(cfg: &Config, args: &RexAttachArgs) -> Result<()> {
     Ok(())
 }
 
-fn announce(run_id: &Option<String>, endpoint: &str, url: &str, json: bool) {
+fn announce(run_id: &str, endpoint: &str, url: &str, json: bool) {
     if json {
         let payload = serde_json::json!({
             "run_id": run_id,
@@ -394,22 +389,14 @@ mod tests {
     #[test]
     fn ws_url_maps_http_and_https_and_rejects_unknown_schemes() {
         assert_eq!(
-            ws_url("http://127.0.0.1:8870/", None).expect("http host"),
-            "ws://127.0.0.1:8870/api/rex"
-        );
-        assert_eq!(
-            ws_url("https://crucible.example.com", None).expect("https host"),
-            "wss://crucible.example.com/api/rex"
-        );
-        assert_eq!(
-            ws_url("http://127.0.0.1:8870/", Some("run-42")).expect("http run"),
+            ws_url("http://127.0.0.1:8870/", "run-42").expect("http run"),
             "ws://127.0.0.1:8870/api/runs/run-42/rex"
         );
         assert_eq!(
-            ws_url("https://crucible.example.com", Some("run-42")).expect("https run"),
+            ws_url("https://crucible.example.com", "run-42").expect("https run"),
             "wss://crucible.example.com/api/runs/run-42/rex"
         );
-        assert!(ws_url("ftp://example.com", None).is_err());
+        assert!(ws_url("ftp://example.com", "run-42").is_err());
     }
 
     #[test]
@@ -476,7 +463,7 @@ mod tests {
 
         let local_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind local");
         let local_addr = local_listener.local_addr().expect("local addr");
-        let ws_endpoint = format!("ws://{ws_addr}/api/rex");
+        let ws_endpoint = format!("ws://{ws_addr}/api/runs/run-42/rex");
 
         let proxy = tokio::spawn(async move {
             let (tcp, _) = local_listener.accept().await.expect("accept local");
@@ -509,7 +496,9 @@ mod tests {
 
         let proxy = tokio::spawn(async move {
             let (tcp, _) = local_listener.accept().await.expect("accept local");
-            let res = proxy_tcp_connection(tcp, local_addr, "ws://127.0.0.1:1/api/rex", &[]).await;
+            let res =
+                proxy_tcp_connection(tcp, local_addr, "ws://127.0.0.1:1/api/runs/run-42/rex", &[])
+                    .await;
             assert!(res.is_err());
         });
 

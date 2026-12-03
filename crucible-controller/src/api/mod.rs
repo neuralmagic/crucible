@@ -78,7 +78,6 @@ pub(crate) mod tests;
         crate::runs::api::runs::export_runs,
         crate::runs::api::runs::export_iterations,
         crate::runs::api::runs::live_run,
-        crate::runs::api::runs::rex_host,
         crate::runs::api::runs::rex_tunnel_run,
         crate::runs::api::runs::attach_run,
         system::ledger_summary,
@@ -506,7 +505,6 @@ pub fn router(state: ApiState) -> Router {
         .routes(routes!(crate::runs::api::runs::export_runs))
         .routes(routes!(crate::runs::api::runs::export_iterations))
         .routes(routes!(crate::runs::api::runs::live_run))
-        .routes(routes!(crate::runs::api::runs::rex_host))
         .routes(routes!(crate::runs::api::runs::rex_tunnel_run))
         .routes(routes!(crate::runs::api::runs::attach_run))
         .routes(routes!(system::ledger_summary))
