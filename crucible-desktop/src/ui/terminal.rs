@@ -255,33 +255,37 @@ fn viewport(
         .fill(bg_default)
         .focusable(true)
         .focus_ring(1.5, 0.0, p.c.border_focus)
-        .on_press(|_: &mut App| {})
+        .on_press_tx(|_: &mut App, tx: &mut Tx| tx.focus("terminal-viewport", false))
         .on_layout_tx(move |app: &mut App, rect, tx: &mut Tx| {
             let cols = ((rect[2] - pad_x * 2.0).max(0.0) / CELL_W).floor() as u16;
             let rows = ((rect[3] - pad_y * 2.0).max(0.0) / CELL_H).floor() as u16;
-            if let Some(term) = &mut app.terminal {
-                term.resize(cols, rows);
+            let changed = app
+                .terminal
+                .as_mut()
+                .is_some_and(|term| term.resize(cols, rows));
+            if !changed {
                 tx.live_only();
             }
         })
-        .on_key(|app: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
+        .on_key(|app: &mut App, ev: &rune::KeyEvent, _: &mut Tx| {
             if let Some(term) = &mut app.terminal
                 && term.send_key(ev)
             {
-                tx.live_only();
                 return true;
             }
             false
         })
-        .on_wheel(|app: &mut App, ev: rune::WheelEvent, tx: &mut Tx| {
+        .on_wheel(|app: &mut App, ev: rune::WheelEvent, _: &mut Tx| {
             if let Some(term) = &mut app.terminal
                 && term.scroll_wheel(ev.dy, CELL_H)
             {
-                tx.live_only();
                 return true;
             }
             false
         });
+    if !rounded {
+        screen = screen.autofocus();
+    }
 
     for (idx, line) in frame.lines.iter().enumerate() {
         screen = screen.child(render_row(
@@ -311,28 +315,21 @@ pub(crate) fn log_pager_view(lines: &[&str], font_family: Family, app: &App, p: 
         .fill(bg_default)
         .focusable(true)
         .focus_ring(1.5, 0.0, p.c.border_focus)
-        .on_press(|_: &mut App| {})
+        .on_press_tx(|_: &mut App, tx: &mut Tx| tx.focus("log-pager-viewport", false))
         .on_layout_tx(|app: &mut App, rect, tx: &mut Tx| {
             let cols = ((rect[2] - 20.0).max(0.0) / CELL_W).floor() as u16;
             let rows = ((rect[3] - 16.0).max(0.0) / CELL_H).floor() as u16;
             if cols != app.log_pager.cols || rows != app.log_pager.rows {
                 app.log_pager.resize(cols, rows);
+            } else {
                 tx.live_only();
             }
         })
-        .on_key(move |app: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
-            if app.log_pager.handle_key(ev, total) {
-                tx.live_only();
-                return true;
-            }
-            false
+        .on_key(move |app: &mut App, ev: &rune::KeyEvent, _: &mut Tx| {
+            app.log_pager.handle_key(ev, total)
         })
-        .on_wheel(move |app: &mut App, ev: rune::WheelEvent, tx: &mut Tx| {
-            if app.log_pager.scroll_wheel(ev.dy, CELL_H, total) {
-                tx.live_only();
-                return true;
-            }
-            false
+        .on_wheel(move |app: &mut App, ev: rune::WheelEvent, _: &mut Tx| {
+            app.log_pager.scroll_wheel(ev.dy, CELL_H, total)
         });
 
     for (idx, line) in frame.lines.iter().enumerate() {

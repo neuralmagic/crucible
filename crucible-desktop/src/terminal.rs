@@ -455,11 +455,11 @@ impl TerminalSession {
         dirty
     }
 
-    pub(crate) fn resize(&mut self, cols: u16, rows: u16) {
+    pub(crate) fn resize(&mut self, cols: u16, rows: u16) -> bool {
         let cols = cols.max(MIN_COLS);
         let rows = rows.max(MIN_ROWS);
         if cols == self.cols && rows == self.rows {
-            return;
+            return false;
         }
         if self.backend.resize(cols, rows) {
             self.cols = cols;
@@ -468,7 +468,9 @@ impl TerminalSession {
                 let _ = tx.send(Outbound::Resize { cols, rows });
             }
             self.refresh_frame();
+            return true;
         }
+        false
     }
 
     pub(crate) fn scroll_wheel(&mut self, dy: f32, line_height: f32) -> bool {
