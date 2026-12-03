@@ -2,7 +2,7 @@
 //! controller run's `/api/runs/{run_id}/attach` WebSocket.
 
 use rune::{Color, El, Family, TextStyle, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant};
 use rune_theme_opencode::icons as oc;
 
 use crate::App;
@@ -50,18 +50,19 @@ pub(crate) fn terminal_fullscreen(pane: &Pane, app: &App, p: &Paint) -> El {
 
     bar = bar
         .child(
-            Button::new("Shrink to panes")
-                .icon(&oc::DOT_GRID)
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
+            IconButton::new(&oc::COLLAPSE)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Shrink to panes")
+                .help("Shrink to panes")
                 .on_press(|app: &mut App| app.set_terminal_expanded(false))
                 .build(p.k)
                 .key("terminal-shrink"),
         )
         .child(
-            Button::new("Detach")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
+            IconButton::new(&rune_kit::glyphs::CLOSE)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Detach")
+                .help("Detach")
                 .on_press(|app: &mut App| app.detach_terminal())
                 .build(p.k)
                 .key("terminal-detach"),
@@ -131,17 +132,19 @@ pub(crate) fn terminal_pane(pane: &Pane, app: &App, p: &Paint) -> El {
     if attached.is_some() {
         bar = bar
             .child(
-                Button::new("Expand")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
+                IconButton::new(&oc::EXPAND)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .label("Expand")
+                    .help("Expand")
                     .on_press(|app: &mut App| app.set_terminal_expanded(true))
                     .build(p.k)
                     .key("terminal-expand"),
             )
             .child(
-                Button::new("Detach")
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
+                IconButton::new(&rune_kit::glyphs::CLOSE)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .label("Detach")
+                    .help("Detach")
                     .on_press(|app: &mut App| app.detach_terminal())
                     .build(p.k)
                     .key("terminal-detach"),
