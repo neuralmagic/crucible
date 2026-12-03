@@ -16667,6 +16667,7 @@ async fn a_repair_turn_saves_a_compiling_version_from_the_model_reply(pool: PgPo
             output_lines: "boom".to_string(),
         }],
         graph: Vec::new(),
+        ..Default::default()
     };
     let cfg = crate::testing::cfg_with(dir.path());
     let repair = crate::playbooks::watchdog::author::repair(&db, &cfg, &watchdog, &brief)
