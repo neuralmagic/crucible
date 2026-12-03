@@ -1033,6 +1033,8 @@ fn wide_template(cfg: &WideConfig, prep: &Prepared, direction: Direction) -> Res
                 model: None,
                 effort: None,
                 sandbox: None,
+                interactive: false,
+                keep_open: false,
             },
             depends_on: vec![],
             session: None,

@@ -75,7 +75,6 @@ pub struct ApiState {
     pub(crate) cluster_stats: Arc<crate::runs::cluster_stats::ClusterStats>,
     /// The TCP port a loop pod's control bridge listens on, dialed by the live relay.
     pub(crate) control_port: u16,
-    /// The loopback TCP port a runner pod's Rex server listens on, tunneled via kube port-forward.
     pub(crate) rex_port: u16,
     /// The runtime config-override store (Lane O2): `GET /api/config` reads its resolved knobs +
     /// source tags, `PUT /api/config/overrides` writes the ConfigMap. `None` in tests / when no

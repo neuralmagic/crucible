@@ -567,7 +567,6 @@ impl WorkflowCfg {
         Ok(())
     }
 
-    /// Whether any agent task in the workflow opts into interactive or keep-open execution.
     pub fn has_interactive_tasks(&self) -> bool {
         self.tasks.iter().any(|t| {
             matches!(

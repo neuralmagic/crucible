@@ -16335,7 +16335,7 @@ async fn rex_endpoints_enforce_cedar_ownership_and_refuse_anonymous(pool: PgPool
             .next()
             .and_then(|l| l.split_whitespace().nth(1))
             .and_then(|s| s.parse().ok())
-            .ok_or_else(|| anyhow::anyhow!("unexpected response: {head}"))?;
+            .expect("http status line");
         Ok((code, head))
     }
 

@@ -126,10 +126,10 @@ Commands:
                         no review
   draft-graduate        Graduate a draft: push its newest compiling version and open the export PR
   rex-attach            Tunnel a running runner pod's loopback Rex server to localhost through the
-                        controller
+                        controller.
   rex-setup             Install Crucible's Rex command-palette actions into `~/.config/rex` and
-                        reload Rex
-  attach                Attach the current terminal directly to a running runner pod's tmux session
+                        reload Rex.
+  attach                Attach the current terminal directly to a running runner pod's tmux session.
   help                  Print this message or the help of the given subcommand(s)
 
 Options:
@@ -285,10 +285,10 @@ Commands:
                         no review
   draft-graduate        Graduate a draft: push its newest compiling version and open the export PR
   rex-attach            Tunnel a running runner pod's loopback Rex server to localhost through the
-                        controller
+                        controller.
   rex-setup             Install Crucible's Rex command-palette actions into `~/.config/rex` and
-                        reload Rex
-  attach                Attach the current terminal directly to a running runner pod's tmux session
+                        reload Rex.
+  attach                Attach the current terminal directly to a running runner pod's tmux session.
   help                  Print this message or the help of the given subcommand(s)
 
 Options:
@@ -4693,7 +4693,7 @@ Options:
       --json                   
   -h, --help                   Print help
 ==== crux rex-attach --help ====
-Tunnel a running runner pod's loopback Rex server to localhost through the controller
+Tunnel a running runner pod's loopback Rex server to localhost through the controller.
 
 Usage: crux rex-attach [OPTIONS] [RUN_ID]
 
@@ -4701,7 +4701,7 @@ Arguments:
   [RUN_ID]
           Optional running run identifier to tunnel directly to (`/api/runs/{id}/rex`). Omit to
           connect to the controller's persistent Rex host (`/api/rex`) where every live workflow
-          appears dynamically as a session
+          appears dynamically as a session.
 
 Options:
       --config <CONFIG>
@@ -4713,12 +4713,12 @@ Options:
 
       --local <LOCAL>
           Local loopback TCP bind (`127.0.0.1:17297`, `127.0.0.1:0`) or Unix socket
-          (`unix:///path/to/rex.sock`, created `0600` in a `0700` dir)
+          (`unix:///path/to/rex.sock`, created `0600` in a `0700` dir).
           
           [default: 127.0.0.1:17297]
 
       --json
-          Print the bound local endpoint as JSON on startup
+          Print the bound local endpoint as JSON on startup.
 
       --url <URL>
           Controller base URL: the API route. Defaults to a controller on this machine,
@@ -4735,23 +4735,23 @@ Options:
   -h, --help
           Print help
 ==== crux rex-attach -h ====
-Tunnel a running runner pod's loopback Rex server to localhost through the controller
+Tunnel a running runner pod's loopback Rex server to localhost through the controller.
 
 Usage: crux rex-attach [OPTIONS] [RUN_ID]
 
 Arguments:
   [RUN_ID]  Optional running run identifier to tunnel directly to (`/api/runs/{id}/rex`). Omit to
             connect to the controller's persistent Rex host (`/api/rex`) where every live workflow
-            appears dynamically as a session
+            appears dynamically as a session.
 
 Options:
       --config <CONFIG>        Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux`
                                (else `~/.config/crux`), which may be absent; a path given here must
                                exist. A flag or env var wins over the file [env: CONTROLLER_CONFIG=]
       --local <LOCAL>          Local loopback TCP bind (`127.0.0.1:17297`, `127.0.0.1:0`) or Unix
-                               socket (`unix:///path/to/rex.sock`, created `0600` in a `0700` dir)
+                               socket (`unix:///path/to/rex.sock`, created `0600` in a `0700` dir).
                                [default: 127.0.0.1:17297]
-      --json                   Print the bound local endpoint as JSON on startup
+      --json                   Print the bound local endpoint as JSON on startup.
       --url <URL>              Controller base URL: the API route. Defaults to a controller on this
                                machine, `http://127.0.0.1:8870` [env: CONTROLLER_URL=]
       --api-token <API_TOKEN>  The bearer: a minted `crk_` key, which authenticates as the person
@@ -4759,7 +4759,7 @@ Options:
                                as nobody [env: CONTROLLER_API_TOKEN]
   -h, --help                   Print help
 ==== crux rex-setup --help ====
-Install Crucible's Rex command-palette actions into `~/.config/rex` and reload Rex
+Install Crucible's Rex command-palette actions into `~/.config/rex` and reload Rex.
 
 Usage: crux rex-setup [OPTIONS]
 
@@ -4773,10 +4773,10 @@ Options:
 
       --dir <DIR>
           Override the Rex configuration directory (defaults to `$XDG_CONFIG_HOME/rex` or
-          `~/.config/rex`)
+          `~/.config/rex`).
 
       --no-reload
-          Write the Lua files without running `rex config check` / `rex config reload`
+          Write the Lua files without running `rex config check` / `rex config reload`.
 
       --url <URL>
           Controller base URL: the API route. Defaults to a controller on this machine,
@@ -4793,7 +4793,7 @@ Options:
   -h, --help
           Print help
 ==== crux rex-setup -h ====
-Install Crucible's Rex command-palette actions into `~/.config/rex` and reload Rex
+Install Crucible's Rex command-palette actions into `~/.config/rex` and reload Rex.
 
 Usage: crux rex-setup [OPTIONS]
 
@@ -4802,9 +4802,9 @@ Options:
                                (else `~/.config/crux`), which may be absent; a path given here must
                                exist. A flag or env var wins over the file [env: CONTROLLER_CONFIG=]
       --dir <DIR>              Override the Rex configuration directory (defaults to
-                               `$XDG_CONFIG_HOME/rex` or `~/.config/rex`)
+                               `$XDG_CONFIG_HOME/rex` or `~/.config/rex`).
       --no-reload              Write the Lua files without running `rex config check` / `rex config
-                               reload`
+                               reload`.
       --url <URL>              Controller base URL: the API route. Defaults to a controller on this
                                machine, `http://127.0.0.1:8870` [env: CONTROLLER_URL=]
       --api-token <API_TOKEN>  The bearer: a minted `crk_` key, which authenticates as the person
@@ -4812,13 +4812,13 @@ Options:
                                as nobody [env: CONTROLLER_API_TOKEN]
   -h, --help                   Print help
 ==== crux attach --help ====
-Attach the current terminal directly to a running runner pod's tmux session
+Attach the current terminal directly to a running runner pod's tmux session.
 
 Usage: crux attach [OPTIONS] <RUN_ID>
 
 Arguments:
   <RUN_ID>
-          Running run identifier to attach to
+          Running run identifier to attach to.
 
 Options:
       --config <CONFIG>
@@ -4829,19 +4829,14 @@ Options:
           [env: CONTROLLER_CONFIG=]
 
       --mux <MUX>
-          Multiplexer protocol to use (`auto` detects Rex via `REX_BLOCK`/`REX_SERVER`, else `tmux`)
-
-          Possible values:
-          - auto: Detect Rex (`REX_BLOCK` / `REX_SERVER`) and use `rex-attach`; otherwise attach via
-            `tmux`
-          - tmux: Attach the current terminal directly to the pod's `tmux` session
-            (`/api/runs/{id}/attach`)
-          - rex:  Tunnel the pod's loopback Rex server to `--local` (`/api/runs/{id}/rex`)
+          Multiplexer protocol to use (`auto` detects Rex via `REX_BLOCK`/`REX_SERVER`, else
+          `tmux`).
           
           [default: auto]
+          [possible values: auto, tmux, rex]
 
       --local <LOCAL>
-          Local loopback TCP bind or `unix://` socket path used when `--mux` resolves to `rex`
+          Local loopback TCP bind or `unix://` socket path used when `--mux` resolves to `rex`.
           
           [default: 127.0.0.1:17297]
 
@@ -4858,34 +4853,35 @@ Options:
           [env: CONTROLLER_API_TOKEN]
 
       --json
-          Print the bound local endpoint as JSON when `--mux` resolves to `rex`
+          Print the bound local endpoint as JSON when `--mux` resolves to `rex`.
 
   -h, --help
-          Print help (see a summary with '-h')
+          Print help
 ==== crux attach -h ====
-Attach the current terminal directly to a running runner pod's tmux session
+Attach the current terminal directly to a running runner pod's tmux session.
 
 Usage: crux attach [OPTIONS] <RUN_ID>
 
 Arguments:
-  <RUN_ID>  Running run identifier to attach to
+  <RUN_ID>  Running run identifier to attach to.
 
 Options:
       --config <CONFIG>        Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux`
                                (else `~/.config/crux`), which may be absent; a path given here must
                                exist. A flag or env var wins over the file [env: CONTROLLER_CONFIG=]
       --mux <MUX>              Multiplexer protocol to use (`auto` detects Rex via
-                               `REX_BLOCK`/`REX_SERVER`, else `tmux`) [default: auto] [possible
+                               `REX_BLOCK`/`REX_SERVER`, else `tmux`). [default: auto] [possible
                                values: auto, tmux, rex]
       --local <LOCAL>          Local loopback TCP bind or `unix://` socket path used when `--mux`
-                               resolves to `rex` [default: 127.0.0.1:17297]
+                               resolves to `rex`. [default: 127.0.0.1:17297]
       --url <URL>              Controller base URL: the API route. Defaults to a controller on this
                                machine, `http://127.0.0.1:8870` [env: CONTROLLER_URL=]
       --api-token <API_TOKEN>  The bearer: a minted `crk_` key, which authenticates as the person
                                who minted it, or the controller's static token, which authenticates
                                as nobody [env: CONTROLLER_API_TOKEN]
-      --json                   Print the bound local endpoint as JSON when `--mux` resolves to `rex`
-  -h, --help                   Print help (see more with '--help')
+      --json                   Print the bound local endpoint as JSON when `--mux` resolves to
+                               `rex`.
+  -h, --help                   Print help
 ==== crux help --help ====
 Print this message or the help of the given subcommand(s)
 
@@ -5014,10 +5010,10 @@ Commands:
                         no review
   draft-graduate        Graduate a draft: push its newest compiling version and open the export PR
   rex-attach            Tunnel a running runner pod's loopback Rex server to localhost through the
-                        controller
+                        controller.
   rex-setup             Install Crucible's Rex command-palette actions into `~/.config/rex` and
-                        reload Rex
-  attach                Attach the current terminal directly to a running runner pod's tmux session
+                        reload Rex.
+  attach                Attach the current terminal directly to a running runner pod's tmux session.
   help                  Print this message or the help of the given subcommand(s)
 ==== crux help -h ====
 Print this message or the help of the given subcommand(s)
@@ -5147,8 +5143,8 @@ Commands:
                         no review
   draft-graduate        Graduate a draft: push its newest compiling version and open the export PR
   rex-attach            Tunnel a running runner pod's loopback Rex server to localhost through the
-                        controller
+                        controller.
   rex-setup             Install Crucible's Rex command-palette actions into `~/.config/rex` and
-                        reload Rex
-  attach                Attach the current terminal directly to a running runner pod's tmux session
+                        reload Rex.
+  attach                Attach the current terminal directly to a running runner pod's tmux session.
   help                  Print this message or the help of the given subcommand(s)

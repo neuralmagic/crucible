@@ -427,8 +427,6 @@ pub(crate) async fn live_run(
     crate::runs::live::live_response(&state, &run_id, resume).await
 }
 
-/// `GET /api/rex` — authenticated WebSocket-to-loopback TCP/Unix tunnel to the controller's
-/// Rex server (operators share the controller Rex server; non-operators are isolated per principal).
 pub(crate) async fn rex_host(
     State(state): State<ApiState>,
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
@@ -438,8 +436,6 @@ pub(crate) async fn rex_host(
     crate::runs::rex::rex_host_response(&state, &caller, uri.path(), ws).await
 }
 
-/// `GET /api/runs/{run_id}/rex` — authenticated WebSocket-to-loopback TCP tunnel to the runner
-/// pod's Rex server (`crate::runs::rex`), enforced per run by Cedar.
 pub(crate) async fn rex_tunnel_run(
     State(state): State<ApiState>,
     Path(run_id): Path<String>,
@@ -450,8 +446,6 @@ pub(crate) async fn rex_tunnel_run(
     crate::runs::rex::rex_tunnel_response(&state, &caller, &run_id, uri.path(), ws).await
 }
 
-/// `GET /api/runs/{run_id}/attach` — authenticated WebSocket TTY attached to the runner pod's
-/// `tmux` session (`crate::runs::rex`), enforced per run by Cedar.
 pub(crate) async fn attach_run(
     State(state): State<ApiState>,
     Path(run_id): Path<String>,

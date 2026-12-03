@@ -27,12 +27,9 @@ pub enum AttachError {
 /// Multiplexer backend selection for `crux attach`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum AttachMux {
-    /// Detect Rex (`REX_BLOCK` / `REX_SERVER`) and use `rex-attach`; otherwise attach via `tmux`.
     #[default]
     Auto,
-    /// Attach the current terminal directly to the pod's `tmux` session (`/api/runs/{id}/attach`).
     Tmux,
-    /// Tunnel the pod's loopback Rex server to `--local` (`/api/runs/{id}/rex`).
     Rex,
 }
 
@@ -65,16 +62,25 @@ enum ResolvedAttachMux {
 
 #[derive(Debug, clap::Args)]
 pub struct AttachArgs {
-    /// Running run identifier to attach to.
+    #[arg(help = "Running run identifier to attach to.")]
     pub run_id: String,
-    /// Multiplexer protocol to use (`auto` detects Rex via `REX_BLOCK`/`REX_SERVER`, else `tmux`).
-    #[arg(long, value_enum, default_value_t = AttachMux::Auto)]
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = AttachMux::Auto,
+        help = "Multiplexer protocol to use (`auto` detects Rex via `REX_BLOCK`/`REX_SERVER`, else `tmux`)."
+    )]
     pub mux: AttachMux,
-    /// Local loopback TCP bind or `unix://` socket path used when `--mux` resolves to `rex`.
-    #[arg(long, default_value = "127.0.0.1:17297")]
+    #[arg(
+        long,
+        default_value = "127.0.0.1:17297",
+        help = "Local loopback TCP bind or `unix://` socket path used when `--mux` resolves to `rex`."
+    )]
     pub local: String,
-    /// Print the bound local endpoint as JSON when `--mux` resolves to `rex`.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Print the bound local endpoint as JSON when `--mux` resolves to `rex`."
+    )]
     pub json: bool,
 }
 
@@ -111,8 +117,6 @@ struct RawModeGuard {
 impl RawModeGuard {
     fn enter() -> Option<Self> {
         let fd = libc::STDIN_FILENO;
-        // SAFETY: `isatty` and `tcgetattr`/`cfmakeraw`/`tcsetattr` operate on the process's
-        // standard input descriptor with a properly initialized `termios` struct.
         unsafe {
             if libc::isatty(fd) != 1 {
                 return None;
@@ -134,7 +138,6 @@ impl RawModeGuard {
 #[cfg(unix)]
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
-        // SAFETY: restores the exact `termios` snapshot saved in `RawModeGuard::enter`.
         unsafe {
             let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
         }
@@ -143,7 +146,6 @@ impl Drop for RawModeGuard {
 
 #[cfg(unix)]
 fn current_terminal_size() -> Option<(u16, u16)> {
-    // SAFETY: `TIOCGWINSZ` writes a `winsize` struct for `STDOUT_FILENO`.
     unsafe {
         let mut ws: libc::winsize = std::mem::zeroed();
         if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0

@@ -209,7 +209,6 @@ pub(crate) fn port_open(addr: &str) -> bool {
         .is_some()
 }
 
-/// Returns false if an existing HTTP server on `addr` answers 401 Unauthorized to our token.
 fn probe_auth_matches(addr: &str, token: Option<&str>) -> bool {
     use std::io::{Read, Write};
 

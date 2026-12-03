@@ -46,16 +46,17 @@ pub enum RexAttachError {
 
 #[derive(Debug, clap::Args)]
 pub struct RexAttachArgs {
-    /// Optional running run identifier to tunnel directly to (`/api/runs/{id}/rex`). Omit to
-    /// connect to the controller's persistent Rex host (`/api/rex`) where every live workflow
-    /// appears dynamically as a session.
+    #[arg(
+        help = "Optional running run identifier to tunnel directly to (`/api/runs/{id}/rex`). Omit to connect to the controller's persistent Rex host (`/api/rex`) where every live workflow appears dynamically as a session."
+    )]
     pub run_id: Option<String>,
-    /// Local loopback TCP bind (`127.0.0.1:17297`, `127.0.0.1:0`) or Unix socket
-    /// (`unix:///path/to/rex.sock`, created `0600` in a `0700` dir).
-    #[arg(long, default_value = "127.0.0.1:17297")]
+    #[arg(
+        long,
+        default_value = "127.0.0.1:17297",
+        help = "Local loopback TCP bind (`127.0.0.1:17297`, `127.0.0.1:0`) or Unix socket (`unix:///path/to/rex.sock`, created `0600` in a `0700` dir)."
+    )]
     pub local: String,
-    /// Print the bound local endpoint as JSON on startup.
-    #[arg(long)]
+    #[arg(long, help = "Print the bound local endpoint as JSON on startup.")]
     pub json: bool,
 }
 

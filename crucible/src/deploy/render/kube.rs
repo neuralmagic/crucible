@@ -188,9 +188,7 @@ pub struct PackDelivery {
 /// Terminal multiplexer wired into a playbook runner pod for live attach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InteractiveMux {
-    /// Open-source `tmux` session attached through `crux attach <run_id>`.
     Tmux,
-    /// Native Rex server listening on loopback `port`, tunneled through `crux rex-attach`.
     Rex { port: u16 },
 }
 
@@ -204,9 +202,6 @@ pub struct PlaybookLaunch {
     pub variant: Option<crate::manifest::variant::VariantName>,
     /// The finished run this launch reruns, fetched from the controller.
     pub rerun: Option<RerunLaunch>,
-    /// Explicit interactive multiplexer for the runner pod.
-    /// When `None`, enabled automatically on Rex ([`DEFAULT_RUNNER_REX_PORT`]) if the playbook
-    /// declares any interactive or keep-open agent task.
     pub interactive_mux: Option<InteractiveMux>,
 }
 
@@ -274,7 +269,6 @@ pub struct RenderInput<'a> {
     pub workspace_dir: &'a str,
     /// The `[mcp]` servers the loop pod starts, one ingress port apiece.
     pub mcp: &'a BTreeMap<String, crate::manifest::McpCfg>,
-    /// True when the manifest's workflow declares at least one interactive or keep-open agent task.
     pub interactive_playbook: bool,
 }
 

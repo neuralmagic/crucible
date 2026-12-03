@@ -146,8 +146,6 @@ pub enum RunRenderOpts {
         rerun: Option<crate::launches::model::RerunOf>,
         /// The manifest variant the run reads.
         variant: Option<crucible::manifest::variant::VariantName>,
-        /// Interactive multiplexer override for the runner pod (`None` lets interactive playbooks
-        /// default to `tmux`).
         interactive_mux: Option<crucible::deploy::InteractiveMux>,
     },
 }

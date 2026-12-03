@@ -220,13 +220,9 @@ fn default_rex_port() -> u16 {
 /// Interactive multiplexer policy for playbook runner pods.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum InteractiveMuxMode {
-    /// Detect Rex (`REX_BLOCK`/`REX_SERVER`) on local dev; otherwise default to open-source `tmux`
-    /// for playbooks that declare interactive tasks.
     #[default]
     Auto,
-    /// Open-source `tmux` session attached through `GET /api/runs/{id}/attach` (`crux attach`).
     Tmux,
-    /// Runner-pod loopback Rex server tunneled through `GET /api/runs/{id}/rex` (`crux rex-attach`).
     Rex,
 }
 
@@ -386,19 +382,19 @@ pub struct ControllerCfg {
         default_value_t = default_control_port()
     )]
     pub control_port: u16,
-    /// Runner-pod loopback Rex server port tunneled by `GET /api/runs/{id}/rex`.
     #[arg(
         long = "rex-port",
         env = "CONTROLLER_REX_PORT",
-        default_value_t = default_rex_port()
+        default_value_t = default_rex_port(),
+        help = "Runner-pod loopback Rex server port tunneled by `GET /api/runs/{id}/rex`."
     )]
     pub rex_port: u16,
-    /// Interactive multiplexer for playbook runner pods (`auto`, `tmux`, or `rex`).
     #[arg(
         long = "interactive-mux",
         env = "CONTROLLER_INTERACTIVE_MUX",
         value_enum,
-        default_value_t = InteractiveMuxMode::Auto
+        default_value_t = InteractiveMuxMode::Auto,
+        help = "Interactive multiplexer for playbook runner pods (`auto`, `tmux`, or `rex`)."
     )]
     pub interactive_mux: InteractiveMuxMode,
     /// DEPRECATED alias for `allowed_tiers`: `true` behaves exactly like adding `t3` to

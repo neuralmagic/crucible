@@ -273,11 +273,17 @@ enum Command {
 
     /// Graduate a draft: push its newest compiling version and open the export PR.
     DraftGraduate(ops::drafts::DraftGraduate),
-    /// Tunnel a running runner pod's loopback Rex server to localhost through the controller.
+    #[command(
+        about = "Tunnel a running runner pod's loopback Rex server to localhost through the controller."
+    )]
     RexAttach(crate::rex_attach::RexAttachArgs),
-    /// Install Crucible's Rex command-palette actions into `~/.config/rex` and reload Rex.
+    #[command(
+        about = "Install Crucible's Rex command-palette actions into `~/.config/rex` and reload Rex."
+    )]
     RexSetup(crate::rex_setup::RexSetupArgs),
-    /// Attach the current terminal directly to a running runner pod's tmux session.
+    #[command(
+        about = "Attach the current terminal directly to a running runner pod's tmux session."
+    )]
     Attach(crate::attach::AttachArgs),
 }
 

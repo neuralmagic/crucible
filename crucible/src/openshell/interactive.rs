@@ -339,8 +339,6 @@ impl GraphPane {
                 let rex = rex_bin();
                 if let Some(port) = rex_port {
                     let listen = format!("http://127.0.0.1:{port}");
-                    // Loopback only: Rex HTTP listeners have no auth, so remote callers must
-                    // arrive via an authenticated tunnel (e.g. kubectl/oc port-forward).
                     let srv = std::process::Command::new(&rex)
                         .args([
                             "server",

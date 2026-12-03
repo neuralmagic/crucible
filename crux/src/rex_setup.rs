@@ -21,11 +21,15 @@ pub enum RexSetupError {
 
 #[derive(Debug, clap::Args)]
 pub struct RexSetupArgs {
-    /// Override the Rex configuration directory (defaults to `$XDG_CONFIG_HOME/rex` or `~/.config/rex`).
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Override the Rex configuration directory (defaults to `$XDG_CONFIG_HOME/rex` or `~/.config/rex`)."
+    )]
     pub dir: Option<PathBuf>,
-    /// Write the Lua files without running `rex config check` / `rex config reload`.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Write the Lua files without running `rex config check` / `rex config reload`."
+    )]
     pub no_reload: bool,
 }
 
