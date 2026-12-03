@@ -16763,7 +16763,10 @@ async fn a_failed_draft_run_calls_the_watchdog_with_the_failed_task_evidence(
             "max_time": "30m",
             "provider": "test-author",
             "model": "test-ranker-model",
-            "watchdog": {"max_attempts": 2},
+            "watchdog": {
+                "max_attempts": 2,
+                "prompt": "keep the single task; fix its command",
+            },
         }),
     )
     .await;
@@ -16817,6 +16820,10 @@ async fn a_failed_draft_run_calls_the_watchdog_with_the_failed_task_evidence(
         crate::playbooks::watchdog::WatchdogState::Watching
     );
     assert_eq!(watchdog.attempts, 1, "{watchdog:?}");
+    assert_eq!(
+        watchdog.prompt.as_deref(),
+        Some("keep the single task; fix its command")
+    );
     let relaunched = watchdog.current_launch_key.clone().expect("the relaunch");
     assert_ne!(relaunched, origin, "the loop minted a new launch");
     let turns = crate::playbooks::watchdog::attempts(db.pool(), &watchdog.id).await?;
@@ -16835,6 +16842,11 @@ async fn a_failed_draft_run_calls_the_watchdog_with_the_failed_task_evidence(
     assert!(
         body.contains("task hello failed"),
         "the shutdown reason reaches the repair turn: {body}"
+    );
+    assert!(
+        body.contains("Operator guidance")
+            && body.contains("keep the single task; fix its command"),
+        "the launcher's repair prompt reaches the failed run's repair turn: {body}"
     );
     assert!(
         body.contains("You are repairing a Crucible playbook pack"),
