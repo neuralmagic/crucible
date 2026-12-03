@@ -42,8 +42,8 @@ env:
 jobs:
   build-push:
     # Pinned like docker.yml: binaries spliced onto UBI10 (glibc 2.39) must not be built on a
-    # newer glibc; ubuntu-24.04 matches. The supervisor runs on distroless Debian 13 (glibc
-    # 2.41), and the sandbox runtime is musl-static, unaffected.
+    # newer glibc; ubuntu-24.04 matches. The supervisor runs on UBI10 minimal (glibc 2.39),
+    # and the sandbox runtime is musl-static, unaffected.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
