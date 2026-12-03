@@ -85,6 +85,8 @@ pub(crate) struct Watchdog {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub dispatch_target: Option<String>,
+    /// The launcher's repair guidance, shown to every repair turn.
+    pub prompt: Option<String>,
     pub last_outcome: Option<String>,
     pub last_failure: Option<serde_json::Value>,
     pub next_check_at: String,
@@ -148,6 +150,8 @@ pub(crate) struct NewWatchdog {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub dispatch_target: Option<String>,
+    /// The launcher's repair guidance, shown to every repair turn.
+    pub prompt: Option<String>,
 }
 
 /// One attempt row, as the timeline shows it.
@@ -184,7 +188,8 @@ pub(crate) struct Event {
 const COLS: &str = "id, draft_id, origin_key, owner, created_by, launcher_groups, state, \
      max_attempts, attempts, max_cost, spent_usd, max_time, deadline_at, current_launch_key, \
      current_run_id, base_version, produced_version, stop_requested, stop_reason, provider, model, \
-     dispatch_target, last_outcome, last_failure, next_check_at, lease_until, created_at, updated_at";
+     dispatch_target, prompt, last_outcome, last_failure, next_check_at, lease_until, created_at, \
+     updated_at";
 
 fn row_to_watchdog(row: &sqlx::postgres::PgRow) -> Result<Watchdog> {
     let groups: serde_json::Value = row.try_get("launcher_groups")?;
@@ -213,6 +218,7 @@ fn row_to_watchdog(row: &sqlx::postgres::PgRow) -> Result<Watchdog> {
         provider: row.try_get("provider")?,
         model: row.try_get("model")?,
         dispatch_target: row.try_get("dispatch_target")?,
+        prompt: row.try_get("prompt")?,
         last_outcome: row.try_get("last_outcome")?,
         last_failure: row.try_get("last_failure")?,
         next_check_at: row.try_get("next_check_at")?,
@@ -231,9 +237,9 @@ pub(crate) async fn arm(pool: &PgPool, new: &NewWatchdog) -> Result<()> {
         "INSERT INTO playbook_watchdogs \
          (id, draft_id, origin_key, owner, created_by, launcher_groups, state, max_attempts, \
           attempts, max_cost, spent_usd, max_time, deadline_at, current_launch_key, base_version, \
-          provider, model, dispatch_target, next_check_at, created_at, updated_at) \
+          provider, model, dispatch_target, next_check_at, created_at, updated_at, prompt) \
          VALUES ($1, $2, $3, $4, $5, $6, 'watching', $7, 0, $8, 0, $9, $10, $3, $11, $12, $13, \
-                 $14, $15, $15, $15)",
+                 $14, $15, $15, $15, $16)",
     )
     .bind(&new.id)
     .bind(&new.draft_id)
@@ -250,6 +256,7 @@ pub(crate) async fn arm(pool: &PgPool, new: &NewWatchdog) -> Result<()> {
     .bind(&new.model)
     .bind(&new.dispatch_target)
     .bind(&now)
+    .bind(&new.prompt)
     .execute(pool)
     .await;
     match result {
@@ -738,6 +745,7 @@ mod tests {
             provider: None,
             model: None,
             dispatch_target: None,
+            prompt: None,
             last_outcome: None,
             last_failure: None,
             next_check_at: "2026-01-01T00:00:00Z".to_string(),

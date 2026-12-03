@@ -413,6 +413,7 @@ test('a running draft launch can attach a watchdog and stop it', async ({ page }
     produced_version: null,
     stop_requested: false,
     stop_reason: null,
+    prompt: 'keep the params and fix the command',
     last_outcome: null,
     active: true,
     turns: [],
@@ -428,8 +429,11 @@ test('a running draft launch can attach a watchdog and stop it', async ({ page }
   };
   const stopped = { ...active, state: 'stopped', active: false, stop_reason: 'stopped by wren' };
   let current: unknown = null;
+  let sent: Record<string, unknown> | null = null;
   await page.route(/\/api\/playbook-runs\/playbook(%3A|:)survey(%3A|:)0199\/watchdog$/, (route: Route) => {
     if (route.request().method() === 'POST') {
+      const body = route.request().postDataJSON();
+      sent = typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : null;
       current = active;
       return route.fulfill({ status: 201, json: active });
     }
@@ -442,13 +446,19 @@ test('a running draft launch can attach a watchdog and stop it', async ({ page }
   await ready(page, LAUNCH);
 
   await expect(page.getByTestId('watchdog-attach')).toBeVisible();
+  const prompt = page.getByLabel('Watchdog repair prompt (optional)');
+  await expect(prompt).toBeVisible();
+  await prompt.fill('keep the params and fix the command');
   await page.getByRole('button', { name: 'Attach watchdog' }).click();
+  await expect.poll(() => sent).not.toBeNull();
+  expect(sent?.['prompt']).toBe('keep the params and fix the command');
   const panel = page.getByTestId('watchdog-panel');
   await expect(panel).toBeVisible();
   await expect(panel.getByText('watching the run')).toBeVisible();
   await expect(page.getByTestId('watchdog-activity')).toContainText(
     'watching the armed launch',
   );
+  await expect(panel.getByText('repair guidance')).toBeVisible();
   await page.getByRole('button', { name: 'Stop watchdog' }).click();
   await expect(page.getByText('stopped by wren')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Stop watchdog' })).toHaveCount(0);

@@ -24,6 +24,9 @@ pub(crate) struct WatchdogRequestDto {
     /// The loop's wall-clock budget, in the engine's duration grammar (`90m`, `2h`).
     /// Defaults to the smaller of 2h and the deployment's cap.
     pub max_time: Option<String>,
+    /// Repair guidance shown to every repair turn: what to preserve, what the failure is known to
+    /// be, or what not to try. Optional, at most 4096 characters.
+    pub prompt: Option<String>,
 }
 
 /// A validated watchdog request: what the launch handler arms.
@@ -33,6 +36,8 @@ pub(crate) struct WatchdogPlan {
     pub max_cost: f64,
     pub max_time: crate::model::MaxTime,
     pub deadline_at: String,
+    /// The launcher's repair guidance, trimmed; empty is absent.
+    pub prompt: Option<String>,
 }
 
 fn field(name: &str, message: impl Into<String>) -> crate::playbooks::registry::FieldError {
@@ -86,6 +91,23 @@ pub(crate) fn plan(
             ),
         )]);
     }
+    let prompt = request
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty())
+        .map(str::to_string);
+    if let Some(prompt) = &prompt
+        && prompt.chars().count() > 4096
+    {
+        return Err(vec![field(
+            "watchdog.prompt",
+            format!(
+                "the repair guidance is {} characters; the limit is 4096",
+                prompt.chars().count()
+            ),
+        )]);
+    }
     let deadline_at = crate::clock::stamp(
         jiff::Timestamp::now() + jiff::SignedDuration::from_secs(max_time.secs() as i64),
     );
@@ -94,6 +116,7 @@ pub(crate) fn plan(
         max_cost,
         max_time,
         deadline_at,
+        prompt,
     })
 }
 
@@ -190,6 +213,8 @@ pub(crate) struct WatchdogDto {
     pub produced_version: Option<i64>,
     pub stop_requested: bool,
     pub stop_reason: Option<String>,
+    /// The launcher's repair guidance, if one was given.
+    pub prompt: Option<String>,
     /// False once the loop reached a terminal state; the panel hides the stop button on it.
     pub active: bool,
     pub last_outcome: Option<String>,
@@ -223,6 +248,7 @@ pub(crate) async fn dto(db: &crate::client::Db, watchdog: Watchdog) -> Result<Wa
         produced_version: watchdog.produced_version,
         stop_requested: watchdog.stop_requested,
         stop_reason: watchdog.stop_reason,
+        prompt: watchdog.prompt,
         active: !watchdog.state.is_terminal(),
         last_outcome: watchdog.last_outcome,
         turns: turns.into_iter().map(WatchdogAttemptDto::from).collect(),
@@ -358,6 +384,7 @@ mod tests {
             max_attempts: None,
             max_cost: None,
             max_time: None,
+            prompt: None,
         }
     }
 
@@ -375,6 +402,7 @@ mod tests {
             max_attempts: Some(9),
             max_cost: None,
             max_time: None,
+            prompt: None,
         };
         let errors = plan(&caps(), &over).expect_err("capped");
         assert_eq!(errors[0].field, "watchdog.max_attempts");
@@ -388,9 +416,39 @@ mod tests {
                 max_attempts: None,
                 max_cost: Some(cost),
                 max_time: None,
+                prompt: None,
             };
             assert!(plan(&caps(), &over).is_err(), "{cost} must be refused");
         }
+    }
+
+    #[test]
+    fn the_repair_guidance_is_trimmed_and_capped() {
+        let with = WatchdogRequestDto {
+            max_attempts: None,
+            max_cost: None,
+            max_time: None,
+            prompt: Some("  keep the graph  ".to_string()),
+        };
+        assert_eq!(
+            plan(&caps(), &with).expect("plan").prompt.as_deref(),
+            Some("keep the graph")
+        );
+        let long = WatchdogRequestDto {
+            max_attempts: None,
+            max_cost: None,
+            max_time: None,
+            prompt: Some("x".repeat(4097)),
+        };
+        let errors = plan(&caps(), &long).expect_err("capped");
+        assert_eq!(errors[0].field, "watchdog.prompt");
+        let empty = WatchdogRequestDto {
+            max_attempts: None,
+            max_cost: None,
+            max_time: None,
+            prompt: Some("   ".to_string()),
+        };
+        assert_eq!(plan(&caps(), &empty).expect("plan").prompt, None);
     }
 
     #[test]
@@ -399,6 +457,7 @@ mod tests {
             max_attempts: None,
             max_cost: None,
             max_time: Some("48h".to_string()),
+            prompt: None,
         };
         let errors = plan(&caps(), &over).expect_err("capped");
         assert_eq!(errors[0].field, "watchdog.max_time");

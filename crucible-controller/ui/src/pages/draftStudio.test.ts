@@ -374,5 +374,13 @@ describe('draftLaunchBody', () => {
       max_time: '1h',
     });
     expect(watched.watchdog).toEqual({ max_attempts: 2, max_cost: 4, max_time: '1h' });
+
+    const guided = draftLaunchBody(specs, {}, ceilings, NO_AGENT_PICK, {
+      max_attempts: 2,
+      max_cost: 4,
+      max_time: '1h',
+      prompt: ' keep the graph ',
+    });
+    expect(guided.watchdog).toMatchObject({ prompt: ' keep the graph ' });
   });
 });

@@ -51,6 +51,7 @@ UI="$ROOT/crucible-controller/ui/dist"
 PROVIDER_ID="watchdog-mock"
 PROVIDER_MODEL="mock-repair"
 PROVIDER_URL="http://127.0.0.1:$MOCK_PORT/v1"
+WATCHDOG_PROMPT="${WATCHDOG_PROMPT:-Keep the single command task; make it print a JSON object.}"
 if [ -n "${WATCHDOG_PROVIDER_URL:-}" ]; then
     PROVIDER_ID="watchdog-local"
     PROVIDER_MODEL="${WATCHDOG_MODEL:?set WATCHDOG_MODEL with WATCHDOG_PROVIDER_URL}"
@@ -147,14 +148,14 @@ print(json.load(open(sys.argv[1]))["key"])
 PY
 )
     echo "attaching a watchdog to the running launch $KEY"
-    python3 - "$BASE" "$KEY" <<'PY'
+    python3 - "$BASE" "$KEY" "$WATCHDOG_PROMPT" <<'PY'
 import json
 import sys
 import urllib.parse
 import urllib.request
 
-base, key = sys.argv[1], sys.argv[2]
-body = json.dumps({"max_attempts": 2, "max_cost": 1, "max_time": "10m"}).encode()
+base, key, prompt = sys.argv[1], sys.argv[2], sys.argv[3]
+body = json.dumps({"max_attempts": 2, "max_cost": 1, "max_time": "10m", "prompt": prompt}).encode()
 url = f"{base}/api/playbook-runs/{urllib.parse.quote(key, safe='')}/watchdog"
 request = urllib.request.Request(
     url, data=body, method="POST", headers={"content-type": "application/json"}
@@ -170,6 +171,7 @@ else
         --max-cost 1 --max-time 2m \
         --provider "$PROVIDER_ID" --model "$PROVIDER_MODEL" \
         --watchdog-cost 1 --watchdog-attempts 2 --watchdog-time 10m \
+        --watchdog-prompt "$WATCHDOG_PROMPT" \
         >"$STATE/launch.txt"
 fi
 echo "studio: $BASE/playbooks/drafts/$DRAFT"

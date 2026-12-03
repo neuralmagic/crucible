@@ -174,6 +174,20 @@ fn render_prompt(
         "Draft: {}  version: {base_version}  run: {}\n\n",
         watchdog.draft_id, brief.run_id
     ));
+    if let Some(guidance) = watchdog
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|guidance| !guidance.is_empty())
+    {
+        out.push_str("## Operator guidance\n\n");
+        out.push_str(
+            "The launcher gave this guidance for every repair turn. Follow it unless it \
+             conflicts with the rules below or with the launch's authorization.\n\n",
+        );
+        out.push_str(guidance);
+        out.push_str("\n\n");
+    }
     out.push_str("## Current pack files\n\n");
     out.push_str(&render_pack(files));
     out.push_str("## Failed run evidence\n\n");
@@ -554,6 +568,58 @@ mod tests {
         )
         .expect("fenced");
         assert_eq!(raw.files["workflow.star"], "x");
+    }
+
+    fn watchdog(prompt: Option<&str>) -> Watchdog {
+        Watchdog {
+            id: "wd_1".to_string(),
+            draft_id: "studio".to_string(),
+            origin_key: "playbook:studio:1".to_string(),
+            owner: None,
+            created_by: None,
+            launcher_groups: Vec::new(),
+            state: crate::playbooks::watchdog::WatchdogState::Authoring,
+            max_attempts: 3,
+            attempts: 0,
+            max_cost: 10.0,
+            spent_usd: 0.0,
+            max_time: "2h".to_string(),
+            deadline_at: "2999-01-01T00:00:00Z".to_string(),
+            current_launch_key: None,
+            current_run_id: None,
+            base_version: Some(1),
+            produced_version: None,
+            stop_requested: false,
+            stop_reason: None,
+            provider: None,
+            model: None,
+            dispatch_target: None,
+            prompt: prompt.map(str::to_string),
+            last_outcome: None,
+            last_failure: None,
+            next_check_at: "2026-01-01T00:00:00Z".to_string(),
+            lease_until: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_launchers_guidance_reaches_the_repair_prompt() {
+        let files = BTreeMap::from([("workflow.star".to_string(), "x".to_string())]);
+        let prompt = render_prompt(
+            &watchdog(Some("keep the graph and fix the command")),
+            1,
+            &files,
+            &FailureBrief::default(),
+            &[],
+            &[],
+        );
+        assert!(prompt.contains("Operator guidance"), "{prompt}");
+        assert!(
+            prompt.contains("keep the graph and fix the command"),
+            "{prompt}"
+        );
     }
 
     #[test]

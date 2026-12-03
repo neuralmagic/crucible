@@ -10,6 +10,7 @@ import {
   FormGrid,
   Note,
   NumberInputField,
+  TextAreaField,
   TextField,
 } from './formControls';
 import { clampCeiling } from './playbookLaunchForm';
@@ -195,6 +196,14 @@ export function WatchdogPanelView({
       {watchdog.stop_reason !== null && watchdog.stop_reason !== undefined ? (
         <Note>{watchdog.stop_reason}</Note>
       ) : null}
+      {watchdog.prompt !== null && watchdog.prompt !== undefined && watchdog.prompt.trim() !== '' ? (
+        <div className="flex flex-col gap-1">
+          <Mono size="data" tone="ink-3">
+            repair guidance
+          </Mono>
+          <div className="whitespace-pre-wrap text-data text-ink-2">{watchdog.prompt}</div>
+        </div>
+      ) : null}
       {latestFailed.length > 0 ? (
         <div className="flex flex-col gap-1">
           <Mono size="data" tone="ink-3">
@@ -337,6 +346,7 @@ export function LaunchWatchdogPanel({
   const [attempts, setAttempts] = useState(3);
   const [cost, setCost] = useState(10);
   const [time, setTime] = useState('2h');
+  const [prompt, setPrompt] = useState('');
 
   const fetchWatchdog = useCallback(async () => {
     try {
@@ -369,7 +379,12 @@ export function LaunchWatchdogPanel({
     try {
       const { data } = await apiClient.POST('/api/playbook-runs/{key}/watchdog', {
         params: { path: { key: launchKey } },
-        body: { max_attempts: attempts, max_cost: cost, max_time: time.trim() },
+        body: {
+          max_attempts: attempts,
+          max_cost: cost,
+          max_time: time.trim(),
+          ...(prompt.trim() === '' ? {} : { prompt: prompt.trim() }),
+        },
       });
       if (data !== undefined) setWatchdog(data);
     } catch (err: unknown) {
@@ -462,6 +477,15 @@ export function LaunchWatchdogPanel({
                 }
               />
             </FormGrid>
+            <TextAreaField
+              id="launch-watchdog-prompt"
+              label="Watchdog repair prompt (optional)"
+              value={prompt}
+              onChange={setPrompt}
+              rows={3}
+              placeholder="What should the repair preserve or fix? e.g. keep the params; the command is the failing part."
+              hint="Shown to every repair turn. It guides the fix; the caps, the launch's authorization, and the pack format still apply."
+            />
           <FormActions>
             <Button variant="filled" className="uppercase" disabled={attaching} onClick={() => void handleAttach()}>
               {attaching ? 'Attaching…' : 'Attach watchdog'}

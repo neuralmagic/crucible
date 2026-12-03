@@ -28,6 +28,7 @@ import {
   Notice,
   NumberInputField,
   SelectField,
+  TextAreaField,
   TextField,
 } from './formControls';
 import { useMediaQuery } from '../useMediaQuery';
@@ -166,6 +167,7 @@ function DraftStudio({ id }: { id: string }) {
   const [watchdogAttempts, setWatchdogAttempts] = useState(3);
   const [watchdogCost, setWatchdogCost] = useState(10);
   const [watchdogTime, setWatchdogTime] = useState('2h');
+  const [watchdogPrompt, setWatchdogPrompt] = useState('');
   const [watchdogRefresh, setWatchdogRefresh] = useState(0);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<ReadonlyMap<string, string>>(NO_ERRORS);
@@ -313,6 +315,7 @@ function DraftStudio({ id }: { id: string }) {
                 max_attempts: watchdogAttempts,
                 max_cost: watchdogCost,
                 max_time: watchdogTime.trim(),
+                ...(watchdogPrompt.trim() === '' ? {} : { prompt: watchdogPrompt.trim() }),
               }
             : undefined
         ),
@@ -816,6 +819,17 @@ function DraftStudio({ id }: { id: string }) {
                     }
                   />
                 </FormGrid>
+              ) : null}
+              {watchdogOn ? (
+                <TextAreaField
+                  id="studio-watchdog-prompt"
+                  label="Watchdog repair prompt (optional)"
+                  value={watchdogPrompt}
+                  onChange={setWatchdogPrompt}
+                  rows={3}
+                  placeholder="What should the repair preserve or fix? e.g. keep the graph and params; the command is the failing part."
+                  hint="Shown to every repair turn. It guides the fix; the caps, the launch's authorization, and the pack format still apply."
+                />
               ) : null}
             </SectionBody>
             {launchError === null ? null : (

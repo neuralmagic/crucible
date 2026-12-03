@@ -619,6 +619,7 @@ pub(crate) async fn attach_launch_watchdog(
         provider,
         model,
         dispatch_target,
+        prompt: plan.prompt.clone(),
     };
     if let Err(e) = crate::playbooks::watchdog::arm(state.db.pool(), &new).await {
         return ApiError::from(e).into_response();

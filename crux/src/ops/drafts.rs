@@ -591,6 +591,13 @@ pub struct DraftLaunch {
         description = "Watchdog wall-clock budget, e.g. `1h`, `6h`. Needs `watchdog_cost`; the controller's\ndefault is 2h within its own cap."
     )]
     pub watchdog_time: Option<String>,
+    /// Repair guidance shown to every repair turn. At most 4096 characters.
+    #[arg(long, requires = "watchdog_cost")]
+    #[serde(default)]
+    #[schemars(
+        description = "Repair guidance shown to every repair turn, such as what to preserve or what the\nfailure is known to be. Needs `watchdog_cost`; at most 4096 characters."
+    )]
+    pub watchdog_prompt: Option<String>,
     #[arg(long)]
     #[serde(default)]
     pub json: bool,
@@ -619,6 +626,7 @@ impl Operation for DraftLaunch {
                 "max_attempts": self.watchdog_attempts,
                 "max_cost": self.watchdog_cost,
                 "max_time": self.watchdog_time,
+                "prompt": self.watchdog_prompt,
             });
         }
         Ok(crate::ops::playbooks::with_tracker_url(
@@ -1298,6 +1306,7 @@ mod tests {
             watchdog_attempts: None,
             watchdog_cost: None,
             watchdog_time: None,
+            watchdog_prompt: None,
             json: false,
         };
         let fired = launch("sha256:bb").run(&client).await.expect("launch");

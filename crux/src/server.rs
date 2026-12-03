@@ -291,8 +291,9 @@ impl CrucibleMcp {
         inference provider instead of the crucible.toml [agent] harness and model. Pass \
         watchdog_cost (with optional watchdog_attempts and watchdog_time) to keep the controller \
         watching the run: on a failed run it repairs the draft and relaunches, until the playbook \
-        passes or the caps stop it. The studio's watchdog panel shows the repair turn's activity \
-        and can stop it."
+        passes or the caps stop it. Pass watchdog_prompt to give every repair turn guidance, such \
+        as what to preserve. The studio's watchdog panel shows the repair turn's activity and can \
+        stop it."
     )]
     async fn crucible_draft_launch(&self, Parameters(a): Parameters<DraftLaunch>) -> String {
         self.run(&a).await

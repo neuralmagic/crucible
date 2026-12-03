@@ -925,3 +925,29 @@ test('a watchdog panel shows the live loop and stops it', async ({ page }) => {
   await expect(panel.getByText('stopped by wren')).toBeVisible();
   await expect(panel.getByRole('button', { name: 'Stop watchdog' })).toHaveCount(0);
 });
+
+/// The watchdog toggle opens the loop's knobs and its repair prompt, and the prompt rides the
+/// launch body.
+test('the launch form turns on a watchdog with a repair prompt', async ({ page }) => {
+  await stubApi(page);
+  await ready(page, STUDIO);
+
+  await expect(page.getByLabel('Watchdog repair prompt (optional)')).toHaveCount(0);
+  await page.getByText('Watchdog this draft', { exact: true }).click();
+  await expect(page.getByLabel('Relaunches')).toBeVisible();
+  const prompt = page.getByLabel('Watchdog repair prompt (optional)');
+  await expect(prompt).toBeVisible();
+  await prompt.fill('keep the graph and params; the command is the failing part');
+
+  let sent: Record<string, unknown> | null = null;
+  await page.route('**/api/playbook-drafts/studio/launch', (route: Route) => {
+    const body = route.request().postDataJSON();
+    sent = typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : null;
+    return route.fulfill({ status: 201, json: { key: 'playbook:studio:1' } });
+  });
+  await page.getByRole('button', { name: 'Launch draft' }).click();
+  await expect.poll(() => sent !== null).toBe(true);
+  expect(sent?.['watchdog']).toMatchObject({
+    prompt: 'keep the graph and params; the command is the failing part',
+  });
+});

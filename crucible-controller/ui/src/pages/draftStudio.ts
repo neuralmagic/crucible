@@ -190,6 +190,8 @@ export interface WatchdogLaunch {
   max_attempts: number;
   max_cost: number;
   max_time: string;
+  /// Optional repair guidance shown to every repair turn.
+  prompt?: string;
 }
 
 export function draftLaunchBody(

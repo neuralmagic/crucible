@@ -21,7 +21,7 @@ only when the playbook passed. `--attach` launches the draft **without** a watch
 attaches one to the running launch through `POST /api/playbook-runs/{key}/watchdog`; the demo
 task sleeps for ten seconds so the launch is still running when the attach lands. The launch
 page itself has the same control: open the launch, press "Attach watchdog", watch the panel,
-and stop it there. `--no-build` reuses the binaries and UI bundle built by an earlier run;
+and stop it there. `WATCHDOG_PROMPT` sets the repair guidance shown in the panel and given to every repair turn; the demo defaults to keeping the command task and fixing its output. `--no-build` reuses the binaries and UI bundle built by an earlier run;
 `--port` and `--mock-port` move the listeners; `--state` moves the state directory (it is
 reset on every start).
 

@@ -1446,6 +1446,7 @@ pub(crate) async fn launch_playbook_draft(
             provider: saver.provider.clone(),
             model: saver.model.clone(),
             dispatch_target: Some(saver.dispatch_target.clone()),
+            prompt: plan.prompt.clone(),
         };
         if let Err(e) = crate::playbooks::watchdog::arm(state.db.pool(), &new).await {
             return ApiError::from(e).into_response();

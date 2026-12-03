@@ -16311,7 +16311,12 @@ async fn a_draft_launch_can_arm_a_watchdog_and_the_panel_reads_and_stops_it(
             "params": {},
             "max_cost": 2.0,
             "max_time": "30m",
-            "watchdog": {"max_attempts": 2, "max_cost": 4.0, "max_time": "1h"},
+            "watchdog": {
+                "max_attempts": 2,
+                "max_cost": 4.0,
+                "max_time": "1h",
+                "prompt": "keep the graph and fix the command",
+            },
         }),
     )
     .await;
@@ -16331,6 +16336,7 @@ async fn a_draft_launch_can_arm_a_watchdog_and_the_panel_reads_and_stops_it(
     assert_eq!(panel["attempts"], 0);
     assert_eq!(panel["current_launch_key"], key);
     assert_eq!(panel["draft_id"], "studio");
+    assert_eq!(panel["prompt"], "keep the graph and fix the command");
     assert!(
         panel["activity"]
             .as_array()
@@ -16733,12 +16739,18 @@ async fn a_running_launch_can_attach_a_watchdog_from_its_page(pool: PgPool) -> R
     let (status, dto) = post_admin(
         &app,
         &uri,
-        serde_json::json!({"max_attempts": 2, "max_cost": 4.0, "max_time": "1h"}),
+        serde_json::json!({
+            "max_attempts": 2,
+            "max_cost": 4.0,
+            "max_time": "1h",
+            "prompt": "keep the params",
+        }),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{dto}");
     assert_eq!(dto["state"], "watching");
     assert_eq!(dto["draft_id"], "studio");
+    assert_eq!(dto["prompt"], "keep the params");
     assert_eq!(dto["max_attempts"], 2);
     assert_eq!(dto["current_launch_key"], key);
     assert!(dto["activity"].as_array().is_some_and(|a| !a.is_empty()));
