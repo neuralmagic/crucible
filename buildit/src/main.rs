@@ -449,11 +449,6 @@ async fn remote(socket: &std::path::Path, call: Result<Call>) -> ExitCode {
 
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
-    // kube wants ring, oci-client's deps drag in aws-lc-rs; with both in the
-    // tree rustls refuses to guess, so pick ring explicitly
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .map_err(|_| anyhow::anyhow!("installing rustls crypto provider"))?;
     // stderr for logs, stdout stays clean for the digest-pinned ref
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

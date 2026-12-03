@@ -3,12 +3,17 @@
 //! agent found itself, scrubbed by Kingfisher's built-in rules.
 
 use crucible_contract::event::{AgentEvent, ModelUsage};
+#[cfg(feature = "kingfisher")]
 use kingfisher_rules::RuleCacheConfig;
+#[cfg(feature = "kingfisher")]
 use kingfisher_scanner::{RulesDatabase, Scanner, get_builtin_rules};
 use serde_json::Value;
 use std::borrow::Cow;
+#[cfg(feature = "kingfisher")]
 use std::ops::Range;
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+#[cfg(feature = "kingfisher")]
+use std::sync::OnceLock;
+use std::sync::{Arc, PoisonError, RwLock};
 
 /// What a scrubbed secret reads as.
 pub const MASK: &str = "[REDACTED]";
@@ -18,9 +23,15 @@ pub const MIN_SECRET_CHARS: usize = 8;
 
 /// Kingfisher's built-in secret rules, compiled on first use. Clones share the compile; a failed
 /// compile masks every string.
+#[cfg(feature = "kingfisher")]
 #[derive(Clone, Default)]
 pub struct SecretRules(Arc<OnceLock<Option<Scanner>>>);
 
+#[cfg(not(feature = "kingfisher"))]
+#[derive(Clone, Default, Debug)]
+pub struct SecretRules(());
+
+#[cfg(feature = "kingfisher")]
 impl std::fmt::Debug for SecretRules {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SecretRules")
@@ -32,6 +43,7 @@ impl std::fmt::Debug for SecretRules {
 /// The builtin-rule vectorscan build costs seconds once per process; the keyed on-disk cache
 /// (`KF_RULE_CACHE_DIR` or the per-user OS cache dir) makes every process after the first a
 /// load. A cold or unusable directory compiles as before.
+#[cfg(feature = "kingfisher")]
 fn compile() -> Option<Scanner> {
     let rules = get_builtin_rules(None).ok()?;
     let cache = RuleCacheConfig::from_dir_or_env(None);
@@ -39,6 +51,7 @@ fn compile() -> Option<Scanner> {
     Some(Scanner::new(Arc::new(db)))
 }
 
+#[cfg(feature = "kingfisher")]
 impl SecretRules {
     /// Compile the rules now if they have not been; whether they compiled.
     pub fn ready(&self) -> bool {
@@ -87,6 +100,17 @@ impl SecretRules {
         }
         out.push_str(&s[at..]);
         Cow::Owned(out)
+    }
+}
+
+#[cfg(not(feature = "kingfisher"))]
+impl SecretRules {
+    pub fn ready(&self) -> bool {
+        true
+    }
+
+    fn mask<'a>(&self, s: Cow<'a, str>) -> Cow<'a, str> {
+        s
     }
 }
 
@@ -610,6 +634,7 @@ mod tests {
     }
 
     /// Credentials the agent could find on its own. The PEM key is a throwaway ed25519 key.
+    #[cfg(feature = "kingfisher")]
     fn found_secrets() -> [(&'static str, String); 5] {
         let label = ["PRIVATE", "KEY"].join(" ");
         [
@@ -642,10 +667,12 @@ mod tests {
         ]
     }
 
+    #[cfg(feature = "kingfisher")]
     fn patterns() -> Redactor {
         Redactor::with_rules(SecretRules::default())
     }
 
+    #[cfg(feature = "kingfisher")]
     #[test]
     fn found_secrets_are_masked_in_a_tool_input_and_result() {
         let r = patterns();
@@ -687,6 +714,7 @@ mod tests {
         assert!(result.as_ref().unwrap().contains(MASK));
     }
 
+    #[cfg(feature = "kingfisher")]
     #[test]
     fn found_secrets_are_masked_in_their_json_escaped_and_base64_spellings() {
         let r = patterns();
@@ -703,6 +731,7 @@ mod tests {
         assert_eq!(r.text(&kubeconfig), format!("    client-key-data: {MASK}"));
     }
 
+    #[cfg(feature = "kingfisher")]
     fn base64_encode(bytes: &[u8]) -> String {
         const ALPHABET: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -723,6 +752,7 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "kingfisher")]
     #[test]
     fn ordinary_text_and_hashes_pass_through_pattern_scrubbing_unchanged() {
         let r = patterns();
@@ -750,6 +780,7 @@ mod tests {
         assert!(matches!(r.event(&ev), Cow::Borrowed(_)));
     }
 
+    #[cfg(feature = "kingfisher")]
     #[test]
     fn registered_values_are_still_masked_alongside_pattern_findings() {
         let r = patterns();

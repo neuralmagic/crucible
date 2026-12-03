@@ -12,7 +12,7 @@ crucible-contract = { path = "../crucible-contract" }
 serde.workspace = true
 serde_json.workspace = true
 # Same major + TLS backend as the controller's own client, so the dependency tree stays one tree.
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "zstd"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "zstd"] }
 # The `Transport` trait is behind `dyn`, which native async-fn-in-trait cannot do; async-trait
 # boxes the futures. Same version the controller already uses.
 async-trait = "0.1"

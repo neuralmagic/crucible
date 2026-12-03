@@ -55,9 +55,8 @@ pub struct EcKey(Vec<u8>);
 
 impl EcKey {
     pub fn generate() -> Self {
-        use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
-        let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
-        Self(pair.to_pkcs8v1().unwrap().as_ref().to_vec())
+        let pair = crucible_crypto::x509::OpenSslP256KeyPair::generate().unwrap();
+        Self(pair.serialize_der().unwrap())
     }
 
     pub fn pem(&self) -> String {
@@ -78,7 +77,7 @@ impl EcKey {
     }
 
     pub fn jwk(&self, kid: &str) -> Jwk {
-        let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+        crucible_crypto::jwt::install_default();
         let mut jwk = Jwk::from_encoding_key(&self.encoding(), Algorithm::ES256).unwrap();
         jwk.common.key_id = Some(kid.to_string());
         jwk

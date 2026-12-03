@@ -3,6 +3,7 @@ members = [
     "crucible",
     "crucible-runner",
     "crucible-contract",
+    "crucible-crypto",
     "crucible-view",
     "crucible-vcs",
     "crucible-harness",
@@ -54,7 +55,7 @@ openshell-core = { git = "https://github.com/wseaton/OpenShell.git", rev = "9ec9
 # Same rev as openshell-core: the sandbox filesystem defaults (/dev/null, /usr, /etc ...) live here,
 # and crucible extends them rather than restating them.
 openshell-policy = { git = "https://github.com/wseaton/OpenShell.git", rev = "9ec9317eaf99e6d27bb2330bd3b9b8f71bcb81ff", default-features = false }
-tonic = { version = "0.14", features = ["channel", "tls-native-roots", "tls-ring"] }
+tonic = { version = "0.14", features = ["channel"] }
 thiserror = "2"
 # One rmcp pin for every MCP server and client in the tree; members add features.
 rmcp = "3.9"

@@ -3,11 +3,9 @@
 use crate::identity::api_key::constant_time_eq;
 use crate::launches::webhooks::keys::WebhookKeys;
 use crate::wire_enum::wire_enum;
-use aws_lc_rs::hmac;
 use axum::http::HeaderMap;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use sha2::{Digest, Sha256};
 
 /// Random bytes in every minted secret.
 const SECRET_BYTES: usize = 32;
@@ -97,7 +95,7 @@ pub(crate) fn mint(
     keys: Option<&WebhookKeys>,
 ) -> Result<Minted, MintError> {
     let mut bytes = [0u8; SECRET_BYTES];
-    aws_lc_rs::rand::fill(&mut bytes).map_err(|_| MintError::Random)?;
+    crucible_crypto::fill_random(&mut bytes).map_err(|_| MintError::Random)?;
     let shown = URL_SAFE_NO_PAD.encode(bytes);
     let stored = if kind.signs() {
         let keys = keys.ok_or(MintError::NoWebhookKey(kind.as_str()))?;
@@ -132,7 +130,7 @@ pub(crate) fn material(
 }
 
 pub(crate) fn token_digest(token: &str) -> String {
-    crucible_contract::artifact::lower_hex(&Sha256::digest(token.as_bytes()))
+    crucible_contract::artifact::lower_hex(&crucible_crypto::sha256(token.as_bytes()))
 }
 
 /// What a delivery presented.
@@ -153,9 +151,10 @@ pub(crate) fn verify(verifier: &Verifier, material: &Material, p: &Presented<'_>
             })
         }
         (VerifierKind::HmacSha256, Material::Secret(secret)) if p.path_token.is_none() => {
-            let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
-            let expected =
-                crucible_contract::artifact::lower_hex(hmac::sign(&key, p.body).as_ref());
+            let Ok(tag) = crucible_crypto::hmac::hmac_sha256(secret.as_bytes(), p.body) else {
+                return false;
+            };
+            let expected = crucible_contract::artifact::lower_hex(&tag);
             verifier
                 .header
                 .as_deref()
@@ -208,7 +207,6 @@ mod tests {
         Material, Presented, Stored, Verifier, VerifierKind, material, mint, recorded_headers,
         verify,
     };
-    use aws_lc_rs::hmac;
     use axum::http::{HeaderMap, HeaderValue};
 
     const BODY: &[u8] = br#"{"repository":"org/img","updated_tags":["latest"]}"#;
@@ -236,14 +234,10 @@ mod tests {
     }
 
     fn github_signature(secret: &str, body: &[u8]) -> String {
-        let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
-        let tag = hmac::sign(&key, body);
+        let tag = crucible_crypto::hmac::hmac_sha256(secret.as_bytes(), body).expect("hmac");
         format!(
             "sha256={}",
-            tag.as_ref()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
+            tag.iter().map(|b| format!("{b:02x}")).collect::<String>()
         )
     }
 

@@ -606,3 +606,5 @@ jobs:
           tool: cargo-deny
       - name: cargo deny
         run: cargo deny check
+      - name: FIPS crypto dependency gate
+        run: scripts/check-fips-deps.sh

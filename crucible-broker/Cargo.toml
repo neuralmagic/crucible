@@ -19,6 +19,7 @@ serde_json.workspace = true
 # Generic engine-side workspace build+deploy (brokered to the agent over MCP): the broker pulls the
 # agent's mid-turn edits out of the sandbox and runs forge's buildah-build + kubectl-deploy on the loop pod.
 forge = { path = "../forge" }
+crucible-crypto = { path = "../crucible-crypto", features = ["tonic-mtls"] }
 # MCP wire: the official Rust SDK (rmcp) over the streamable-http transport (network-reachable from the
 # sandbox, egress-allowlisted at `host.containers.internal:8849`).
 # The tool/handler code is transport-independent; only the domain binary's `main` binds the listener.
@@ -39,14 +40,14 @@ thiserror.workspace = true
 # JIRA Cloud client + token-frugal renderers, shared with the standalone `ujira` server so there
 # is ONE curation/field map instead of a fork of it here. We keep our OWN three-tool surface: that
 # crate's sixteen tools include create/transition/link, which the sandboxed agent must never reach.
-ujira = { git = "https://github.com/wseaton/ujira", tag = "v0.7.0" }
+ujira = { git = "https://github.com/wseaton/ujira", tag = "v0.11.1", default-features = false, features = ["native-tls"] }
 # The distress tool's one outbound call: a Slack incoming-webhook POST. Blocking client (the tool
 # body already runs on `telemetry::spawn_blocking`), and the same default-features-off + rustls
 # feature set the engine and forge already build, so this adds no second HTTP/TLS stack.
 reqwest = { version = "0.13", default-features = false, features = [
   "blocking",
   "json",
-  "rustls",
+  "native-tls",
 ] }
 # A profile trace is a binary (gzip) artifact; it leaves the GPU pod base64'd on the job log and is
 # handed back to the agent base64'd by `fetch_trace` (the text `fetch_log` would corrupt it).
@@ -66,7 +67,6 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["t
 opentelemetry-otlp = { version = "0.33", default-features = false, features = [
   "trace",
   "grpc-tonic",
-  "tls-ring",
 ] }
 
 [dev-dependencies]
