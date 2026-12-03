@@ -3671,7 +3671,6 @@ mod tests {
     }
 
     fn offline_client() -> kube::Client {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         kube::Client::try_from(kube::Config::new("http://127.0.0.1:9".parse().unwrap())).unwrap()
     }
 
@@ -5788,7 +5787,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a cluster: BUILDIT_E2E_KUBECONTEXT=kind-x cargo test -- --ignored"]
     async fn e2e_build_poll_restart_run_fetch_logs_and_clean() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -5962,7 +5960,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a cluster: BUILDIT_E2E_KUBECONTEXT=kind-x cargo test -- --ignored"]
     async fn e2e_a_layer_build_runs_its_script_in_the_base_and_appends_its_path() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -6077,7 +6074,6 @@ mod tests {
     async fn e2e_a_plain_dockerfile_reads_the_ccache_objects_the_runs_own_build_seeded() {
         use crate::client::{Call, run as on_socket};
         use crate::mcp::CleanParams;
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -6302,7 +6298,6 @@ mod tests {
                 BUILDIT_E2E_HOST_ADDR=<this host's address from a pod> for a cache on this host, or \
                 BUILDIT_E2E_CACHE_URL and BUILDIT_E2E_CACHE_TOKEN_FILE for a deployed one"]
     async fn e2e_buildkit_builds_what_docker_build_does_and_keeps_buildits_mounts() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -6514,7 +6509,6 @@ mod tests {
                 BUILDIT_E2E_HOST_ADDR=<this host's address from a pod> for a cache on this host, or \
                 BUILDIT_E2E_CACHE_URL and BUILDIT_E2E_CACHE_TOKEN_FILE for a deployed one"]
     async fn e2e_a_buildkit_rebuild_takes_its_stages_from_the_layer_cache_its_writers_may_share() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -6701,7 +6695,6 @@ mod tests {
     async fn e2e_a_cluster_cache_the_run_saves_starts_a_sandbox_s_new_pod() {
         use crate::client::{Call, run as on_socket};
         use crate::mcp::{CleanParams, RunParams};
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -6924,7 +6917,6 @@ mod tests {
                 BUILDIT_E2E_HOST_ADDR=<this host's address from a pod> for a cache on this host, or \
                 BUILDIT_E2E_CACHE_URL and BUILDIT_E2E_CACHE_TOKEN_FILE for a deployed one"]
     async fn e2e_builds_of_different_sandboxes_share_ccache_objects_through_the_cache() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -7062,7 +7054,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a cluster: BUILDIT_E2E_KUBECONTEXT=kind-x cargo test -- --ignored"]
     async fn e2e_pod_deadline_reports_failed_timed_out() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -7222,7 +7213,6 @@ mod tests {
 
         use rmcp::model::TaskStatus;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -7430,7 +7420,6 @@ mod tests {
         use crate::mcp::{CleanParams, RunParams};
         use std::os::unix::fs::PermissionsExt;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap().join("ws");

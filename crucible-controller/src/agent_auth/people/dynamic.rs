@@ -282,7 +282,7 @@ fn at(secs: u64) -> Result<i64, RegistrationError> {
 
 fn new_id() -> Result<DynamicId, RegistrationError> {
     let mut bytes = [0u8; ID_BYTES];
-    aws_lc_rs::rand::fill(&mut bytes)
+    crucible_crypto::fill_random(&mut bytes)
         .map_err(|_| RegistrationError::Store("drawing random bytes failed".into()))?;
     DynamicId::parse(&format!(
         "{}{}",

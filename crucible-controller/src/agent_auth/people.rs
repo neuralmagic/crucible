@@ -578,7 +578,7 @@ async fn authorize(
         return to_login();
     };
     let mut id = [0u8; 16];
-    if aws_lc_rs::rand::fill(&mut id).is_err() {
+    if crucible_crypto::fill_random(&mut id).is_err() {
         return session_failure("drawing random bytes failed");
     }
     let pending = Pending {

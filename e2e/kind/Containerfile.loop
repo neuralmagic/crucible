@@ -4,9 +4,15 @@
 # client-TLS Secret. python/ holds the Python packages a shard's packs import, empty for most.
 ARG BASE=ubuntu:24.04
 FROM ${BASE}
-RUN apt-get update -qq \
-    && apt-get install -y -qq --no-install-recommends git ca-certificates python3 \
-    && rm -rf /var/lib/apt/lists/*
+RUN if command -v apt-get >/dev/null 2>&1; then \
+        apt-get update -qq \
+        && apt-get install -y -qq --no-install-recommends git ca-certificates python3 libssl3t64 \
+        && rm -rf /var/lib/apt/lists/*; \
+    else \
+        dnf install -y -q git-core ca-certificates python3 openssl-libs \
+        && dnf clean all; \
+    fi
+ENV PYTHONPATH=/usr/lib/python3/dist-packages
 ARG CONTRACT_VERSION=unset--pass-build-arg-CONTRACT_VERSION-from-crucible-binary
 ARG CONTRACT_LABEL=${CONTRACT_VERSION}
 COPY crucible /usr/local/bin/crucible

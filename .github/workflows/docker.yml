@@ -44,6 +44,7 @@ env:
   # Harden cargo against flaky crates.io fetches (see ci.yml).
   CARGO_HTTP_MULTIPLEXING: "false"
   CARGO_NET_RETRY: "10"
+  OPENSSL_NO_VENDOR: "1"
 
 jobs:
   build-push:
@@ -96,6 +97,9 @@ jobs:
       - name: sccache stats
         if: always()
         run: sccache --show-stats
+
+      - name: Verify FIPS OpenSSL linkage and symbol hygiene
+        run: scripts/check-fips-binary.sh prebuilt/bin/*
 
       - name: Smoke binaries on the runtime base
         run: |
@@ -370,6 +374,24 @@ jobs:
       - name: sccache stats
         if: always()
         run: sccache --show-stats
+
+      - name: Verify FIPS OpenSSL linkage and symbol hygiene
+        run: scripts/check-fips-binary.sh prebuilt/bin/*
+
+      - name: Smoke controller binaries on the runtime base
+        run: |
+          docker run --rm -v "$PWD/prebuilt/bin:/art/bin:ro" \
+            registry.access.redhat.com/ubi10/ubi:10.2 \
+            sh -euc '
+              for b in /art/bin/*; do
+                if ldd "$b" | grep "not found"; then
+                  echo "$b: unresolved shared libs" >&2; exit 1
+                fi
+              done
+              /art/bin/crucible-controller --help >/dev/null
+              /art/bin/crux --help >/dev/null
+              echo "smoke ok"
+            '
 
       - name: Log in to GHCR
         uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0

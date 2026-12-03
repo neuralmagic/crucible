@@ -12,7 +12,6 @@ use crate::agent_auth::people::{Approved, CodeGrant};
 use anyhow::Context;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
 /// A refresh token's family dies when no token was issued in this long.
@@ -88,13 +87,13 @@ pub struct Summary {
 
 fn new_secret() -> Result<(String, [u8; 32]), GrantError> {
     let mut bytes = [0u8; SECRET_BYTES];
-    aws_lc_rs::rand::fill(&mut bytes).map_err(|_| GrantError::Random)?;
+    crucible_crypto::fill_random(&mut bytes).map_err(|_| GrantError::Random)?;
     let secret = URL_SAFE_NO_PAD.encode(bytes);
     Ok((secret.clone(), key_of(&secret)))
 }
 
 fn key_of(secret: &str) -> [u8; 32] {
-    Sha256::digest(secret.as_bytes()).into()
+    crucible_crypto::sha256(secret.as_bytes())
 }
 
 fn at(secs: u64) -> Result<i64, GrantError> {

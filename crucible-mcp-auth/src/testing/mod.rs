@@ -20,6 +20,7 @@ pub fn jwk(name: &str) -> Value {
 }
 
 pub fn signing_key(name: &str) -> EncodingKey {
+    crucible_crypto::jwt::install_default();
     let pem = match name {
         "a" => include_str!("../../testdata/rsa-a.pem"),
         "b" => include_str!("../../testdata/rsa-b.pem"),
@@ -57,6 +58,7 @@ pub fn sign(key: &str, claims: &Value) -> String {
 
 /// `claims` signed with `typ` in the header, or none.
 pub fn sign_typed(key: &str, claims: &Value, typ: Option<&str>) -> String {
+    crucible_crypto::jwt::install_default();
     let mut header = Header::new(Algorithm::RS256);
     header.kid = Some(format!("key-{key}"));
     header.typ = typ.map(str::to_string);

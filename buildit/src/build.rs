@@ -287,7 +287,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a cluster: BUILDIT_E2E_KUBECONTEXT=kind-x cargo test -- --ignored"]
     async fn e2e_cli_builds_a_target_stage_without_pushing() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(

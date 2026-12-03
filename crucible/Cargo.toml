@@ -18,7 +18,7 @@ default = ["publish"]
 # S3 run publishing, and with it the AWS SDK. The library surface a controller links (renders,
 # manifests, plans, flow) needs none of it, and the SDK carries its own hyper/rustls generation,
 # so a linked consumer turns this off.
-publish = ["dep:aws-config", "dep:aws-sdk-s3"]
+publish = ["dep:aws-config", "dep:aws-sdk-s3", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types", "dep:http-body-util"]
 # The scored optimization loop (keep/discard over a judge), scoping, grounded ranking and PR
 # watching. Off by default: without it the binary is the playbook workflow engine.
 autoresearch = ["publish"]
@@ -59,8 +59,11 @@ nix = { version = "0.31.3", features = ["fs", "signal"] }
 # Publish-on-keep: S3 run records via IRSA web-identity (creds auto-discovered from
 # AWS_ROLE_ARN + the projected token). The loop is sync, so `publish` owns a small
 # block_on runtime; the rest of the loop never touches tokio.
-aws-config = { version = "1", optional = true }
-aws-sdk-s3 = { version = "1", optional = true, default-features = false, features = ["http-1x", "default-https-client", "rt-tokio"] }
+aws-config = { version = "1", optional = true, default-features = false, features = ["rt-tokio", "credentials-process", "sso"] }
+aws-sdk-s3 = { version = "1", optional = true, default-features = false, features = ["http-1x", "rt-tokio"] }
+aws-smithy-runtime-api = { version = "1", optional = true, features = ["client", "http-1x"] }
+aws-smithy-types = { version = "1", optional = true, features = ["http-body-1-x"] }
+http-body-util = { version = "0.1", optional = true }
 # `sync` (Notify) backs the autopilot daemon's graceful-shutdown signal. `process` runs the
 # surviving openshell CLI upload/download as cancellable async children inside the turn.
 tokio = { version = "1", features = [
@@ -105,6 +108,7 @@ crucible-broker = { path = "../crucible-broker" }
 # The shared turn-result wire contract: the AgentEvent NDJSON types, the marker literals, the
 # managed-by label, and the kubelet-captured envelope, one source, no cross-crate drift.
 crucible-contract = { path = "../crucible-contract" }
+crucible-crypto = { path = "../crucible-crypto", features = ["tonic-mtls", "gcp"] }
 # Git-as-memory for the loop workspace (stage/commit/reset/clean via libgit2). git2 stays a direct
 # dep here too, selftest.rs/publish.rs/identity.rs/manifest.rs use it directly for other work.
 crucible-vcs = { path = "../crucible-vcs" }
@@ -112,11 +116,6 @@ crucible-vcs = { path = "../crucible-vcs" }
 # otel_summary rollup + OTEL env injection). The controller must NOT depend on this; it is
 # engine-local.
 crucible-harness = { path = "../crucible-harness" }
-# OpenShell backend (in-Rust driver): gcp_auth mints Vertex
-# access tokens from ADC (user refresh-token or SA-JWT), minted fresh per turn and served via
-# a static openshell provider credential. The gateway/podman daemons are spawned detached and
-# reaped by the pod runtime when crucible (the entrypoint) exits.
-gcp_auth = "0.12"
 # The gateway's native gRPC API: crucible links the generated `openshell.v1` tonic clients and
 # drives Health/sandbox/provider/policy/exec/logs RPCs directly instead of scraping the
 # `openshell` CLI's human output. `sandbox exec` streams over gRPC (no local child, so no
@@ -138,7 +137,7 @@ spiffe = { version = "0.19", features = ["workload-api-jwt"] }
 semver = "1"
 # `crucible scope --issue`: fetch the goal straight from the GitHub REST API, no PATH tool, so
 # the standalone binary works outside this repo. Blocking client: scope is a sync pipeline.
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "native-tls"] }
 # Engine self-telemetry: openshell turn spans exported over OTLP, only when an endpoint is set.
 # Same opentelemetry 0.32 stack the controller already runs against tonic 0.14, here over the
 # grpc-tonic transport (opentelemetry-otlp 0.32.0 depends on tonic 0.14, so no conflict), aimed
@@ -158,7 +157,6 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = [
     "trace",
     "logs",
     "grpc-tonic",
-    "tls-ring",
     # Content logs go to Loki, whose native OTLP ingest is HTTP-only; traces stay grpc-tonic → Tempo.
     "http-proto",
     "reqwest-blocking-client",

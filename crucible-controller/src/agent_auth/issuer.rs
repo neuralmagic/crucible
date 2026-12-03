@@ -131,7 +131,7 @@ impl SigningKey {
     /// A PKCS#8 P-256 private key. Its `kid` is the RFC 7638 thumbprint of the public key, so a
     /// rotated key gets a new `kid` without configuration.
     pub fn from_pem(pem: &[u8]) -> Result<Self, jsonwebtoken::errors::Error> {
-        let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+        crucible_crypto::jwt::install_default();
         let key = EncodingKey::from_ec_pem(pem)?;
         let mut public = Jwk::from_encoding_key(&key, Algorithm::ES256)?;
         let kid = public.thumbprint(ThumbprintHash::SHA256)?;
@@ -646,7 +646,7 @@ pub struct PeopleMetadata {
 /// A fresh random `jti`.
 pub fn token_id() -> Result<String, MintError> {
     let mut jti = [0u8; JTI_BYTES];
-    aws_lc_rs::rand::fill(&mut jti).map_err(|_| MintError::Random)?;
+    crucible_crypto::fill_random(&mut jti).map_err(|_| MintError::Random)?;
     Ok(crucible_contract::artifact::lower_hex(&jti))
 }
 

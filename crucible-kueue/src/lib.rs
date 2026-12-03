@@ -30,10 +30,8 @@ use std::sync::Arc;
 
 pub const MCP_PATH: &str = "/mcp";
 
-/// Selects aws-lc-rs as the process TLS provider. Several rustls backends are linked in, so rustls
-/// refuses to pick one; call this before building the first kube client.
 pub fn install_tls_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    crucible_crypto::jwt::install_default();
 }
 
 /// Everything a crucible-kueue app is built from. The binary fills it from flags; a host that

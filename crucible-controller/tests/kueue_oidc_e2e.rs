@@ -104,19 +104,10 @@ async fn kube_client(env: &Env) -> kube::Client {
 
 /// A fresh P-256 signing key, as the Secret the controller mounts would hold it.
 fn signing_key_pem() -> String {
-    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
-    let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
-    let der = pair.to_pkcs8v1().unwrap();
-    let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
-    let lines: Vec<&str> = b64
-        .as_bytes()
-        .chunks(64)
-        .map(|c| std::str::from_utf8(c).unwrap())
-        .collect();
-    format!(
-        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
-        lines.join("\n")
-    )
+    crucible_crypto::x509::OpenSslP256KeyPair::generate()
+        .unwrap()
+        .serialize_pem()
+        .unwrap()
 }
 
 /// The run the spike's sandbox belongs to: a running run pod on the `dev` cluster, launched by

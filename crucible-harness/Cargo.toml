@@ -14,11 +14,17 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 # The collector owns a current-thread runtime on its own thread; async never leaks into the loop.
 tokio = { version = "1", features = ["rt", "net", "time", "io-util", "sync", "macros"] }
 # Same version/features crucible and forge already pull, so forwarding adds no new tree entry.
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
 crucible-contract = { path = "../crucible-contract" }
-kingfisher-scanner = { version = "3.0.2", default-features = false }
+regex = "1"
+kingfisher-scanner = { version = "3.0.2", default-features = false, optional = true }
 # RuleCacheConfig only; the same pin kingfisher-scanner uses, so no new tree entry.
-kingfisher-rules = "3.1"
+kingfisher-rules = { version = "3.1", optional = true }
+
+[features]
+default = []
+# Kingfisher pattern-based secret scanning (pulls aws-lc-rs via kingfisher-rules).
+kingfisher = ["dep:kingfisher-scanner", "dep:kingfisher-rules"]
 
 [[bench]]
 name = "stream_json"
