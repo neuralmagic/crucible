@@ -1561,32 +1561,6 @@ fn internal(e: sqlx::Error) -> DraftError {
     DraftError::Internal(e.into())
 }
 
-/// Copy a draft version's tarball into `slug`'s `pack_tarballs` row, so a draft launch dispatches
-/// through the same materialization a registered launch does. `false` when the version is unknown.
-pub(crate) async fn copy_draft_pack_to<'e>(
-    ex: impl sqlx::PgExecutor<'e>,
-    id: &str,
-    version: i64,
-    slug: &str,
-) -> Result<bool> {
-    let res = sqlx::query(
-        r#"INSERT INTO pack_tarballs (issue_slug, tar_gz, digest, bytes, created_at, tree_digest)
-           SELECT $3, tar_gz, tar_digest, tar_bytes, $4, tree_digest FROM playbook_draft_versions
-           WHERE draft_id = $1 AND version = $2
-           ON CONFLICT (issue_slug) DO UPDATE SET
-               tar_gz = excluded.tar_gz, digest = excluded.digest, bytes = excluded.bytes,
-               created_at = excluded.created_at, tree_digest = excluded.tree_digest"#,
-    )
-    .bind(id)
-    .bind(version)
-    .bind(slug)
-    .bind(crate::clock::now_rfc3339())
-    .execute(ex)
-    .await
-    .context("copying a draft pack to a launch")?;
-    Ok(res.rows_affected() > 0)
-}
-
 /// The newest version of draft `id` that compiled, with its pack.
 pub async fn newest_compiling(pool: &PgPool, id: &str) -> Result<(i64, PackTree), DraftError> {
     let row = sqlx::query(const_format::formatcp!(

@@ -7,6 +7,8 @@ use crate::daemon::queue::IssueKey;
 
 use crate::playbooks::api::admission::{Admissible, DraftHead, LaunchRequest};
 
+use crate::playbooks::api::readable_draft;
+
 use crate::playbooks::api::registry::{PackDispatchDto, PlaybookLaunchAck};
 
 use crate::playbooks::blueprints::{Placeholder, PlaceholderReason};
@@ -409,31 +411,6 @@ pub(crate) async fn create_playbook_draft(
         Json(DraftCompileDto::from_saved(saved, &state, &catalog)),
     )
         .into_response()
-}
-
-/// The draft `id` names, decided for `verb` against its owner; a caller who may not read it is
-/// told it does not exist.
-#[allow(clippy::result_large_err)]
-pub(crate) async fn readable_draft(
-    state: &ApiState,
-    caller: &crate::authz::Caller,
-    id: &str,
-    verb: crate::authz::action::Verb,
-) -> Result<crate::playbooks::drafts::DraftRow, Response> {
-    let row = crate::playbooks::drafts::get(state.db.pool(), id)
-        .await
-        .map_err(|e| ApiError::from(e).into_response())?;
-    crate::authz::owner::decide_row(
-        state,
-        caller,
-        crate::authz::action::ResourceType::PlaybookDraft,
-        id,
-        verb,
-        row,
-        |r| r.owner.clone(),
-    )
-    .await
-    .map_err(IntoResponse::into_response)
 }
 
 /// `GET /api/playbook-drafts` — the drafts rail: what is being authored, and whether it compiles.

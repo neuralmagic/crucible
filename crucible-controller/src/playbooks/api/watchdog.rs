@@ -272,7 +272,7 @@ pub(crate) async fn get_draft_watchdog(
     caller: crate::authz::Caller,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(refused) = crate::playbooks::api::drafts::readable_draft(
+    if let Err(refused) = crate::playbooks::api::readable_draft(
         &state,
         &caller,
         &id,
@@ -310,7 +310,7 @@ pub(crate) async fn stop_draft_watchdog(
     caller: crate::authz::Caller,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(refused) = crate::playbooks::api::drafts::readable_draft(
+    if let Err(refused) = crate::playbooks::api::readable_draft(
         &state,
         &caller,
         &id,
