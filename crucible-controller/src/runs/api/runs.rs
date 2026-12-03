@@ -233,12 +233,33 @@ pub(crate) async fn get_run_graph(
         crate::runs::task_results::list_task_results(state.db.pool(), &run_id),
         crate::runs::store::run_issue_repo(state.db.pool(), &run_id),
     )?;
-    let Some(plan) = plan else {
-        return Ok(not_found(format!("no task graph for run: {run_id}")));
+    let mut cached_session: Option<String> = None;
+    let (plan_version, graph_json, results) = match plan {
+        Some(plan) => (plan.plan_version, plan.graph_json, results),
+        None => {
+            let live = crate::runs::task_evidence::run_session(
+                state.db.pool(),
+                &state.scratch_dir,
+                &run_id,
+            )
+            .await?;
+            let Some(content) = live else {
+                return Ok(not_found(format!("no task graph for run: {run_id}")));
+            };
+            let mut parsed = crate::runs::ingest::parse_session(&content);
+            let Some(live_plan) = parsed.plans.pop() else {
+                return Ok(not_found(format!("no task graph for run: {run_id}")));
+            };
+            cached_session = Some(content);
+            (
+                live_plan.plan_version,
+                live_plan.graph_json,
+                parsed.task_results,
+            )
+        }
     };
-    let tasks: Vec<crucible_contract::session::PlanTaskWire> =
-        serde_json::from_str(&plan.graph_json)
-            .with_context(|| format!("decoding the stored task graph for run {run_id}"))?;
+    let tasks: Vec<crucible_contract::session::PlanTaskWire> = serde_json::from_str(&graph_json)
+        .with_context(|| format!("decoding the stored task graph for run {run_id}"))?;
     let tasks: Vec<PlanTaskDto> = tasks.into_iter().map(PlanTaskDto::from).collect();
     // `None` here is a revision that stored no exposure, which the wire has to keep distinct from
     // a pack that declares no outputs.
@@ -266,6 +287,7 @@ pub(crate) async fn get_run_graph(
     });
     let read = tasks.iter().any(|t| !t.over.is_empty() || t.kind == ROUTE);
     let session = match read {
+        true if cached_session.is_some() => cached_session,
         true => {
             crate::runs::task_evidence::run_session(state.db.pool(), &state.scratch_dir, &run_id)
                 .await?
@@ -275,7 +297,7 @@ pub(crate) async fn get_run_graph(
     let fanout = mapped_widths(session.as_deref(), &tasks);
     let decisions = route_decisions(session.as_deref(), &tasks);
     Ok(Json(RunGraphDto {
-        plan_version: plan.plan_version,
+        plan_version,
         tasks,
         results: results.into_iter().map(TaskResultDto::from).collect(),
         outputs,

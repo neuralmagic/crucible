@@ -433,28 +433,29 @@ fn hub_create_session(
     unix_endpoint: &str,
     crux_bin: &Path,
     ctrl_url: &str,
+    has_token: bool,
     run_id: &str,
     label: &str,
 ) -> Result<String> {
     let crux_str = crux_bin.to_string_lossy();
+    let mut new_args: Vec<&str> = vec![
+        "-S",
+        unix_endpoint,
+        "session",
+        "new",
+        label,
+        "--shell=none",
+        "--keep-open",
+        "--json",
+        "--",
+        &crux_str,
+    ];
+    if !has_token {
+        new_args.extend(["--config", "/dev/null"]);
+    }
+    new_args.extend(["--url", ctrl_url, "attach", run_id, "--mux", "tmux"]);
     let out = std::process::Command::new(rex_bin)
-        .args([
-            "-S",
-            unix_endpoint,
-            "session",
-            "new",
-            label,
-            "--shell=none",
-            "--json",
-            "--",
-            &crux_str,
-            "--url",
-            ctrl_url,
-            "attach",
-            run_id,
-            "--mux",
-            "tmux",
-        ])
+        .args(&new_args)
         .output()
         .with_context(|| format!("creating hub session for run {run_id}"))?;
     if !out.status.success() {
@@ -475,6 +476,11 @@ fn hub_create_session(
         hub_rename_block(rex_bin, unix_endpoint, &session_id, &agent_block, "agent");
     }
 
+    let graph_script = if has_token {
+        "while true; do printf '\\033[H\\033[2J'; \"$1\" --url \"$2\" graph \"$3\" 2>&1 || true; sleep 2; done"
+    } else {
+        "while true; do printf '\\033[H\\033[2J'; \"$1\" --config /dev/null --url \"$2\" graph \"$3\" 2>&1 || true; sleep 2; done"
+    };
     let graph_out = std::process::Command::new(rex_bin)
         .args([
             "-S",
@@ -482,15 +488,16 @@ fn hub_create_session(
             "split",
             "-s",
             &session_id,
-            "--split=right",
+            "--split=left",
             "--ratio=42",
             "--focus=false",
             "--shell=none",
+            "--keep-open",
             "--json",
             "--",
             "sh",
             "-c",
-            "while true; do printf '\\033[H\\033[2J'; \"$1\" --url \"$2\" graph \"$3\" 2>&1 || true; sleep 2; done",
+            graph_script,
             "_",
             &crux_str,
             ctrl_url,
@@ -506,31 +513,36 @@ fn hub_create_session(
     if let Some(ref gid) = graph_block {
         hub_rename_block(rex_bin, unix_endpoint, &session_id, gid, "task-graph");
 
-        let log_out = std::process::Command::new(rex_bin)
-            .args([
-                "-S",
-                unix_endpoint,
-                "split",
-                "-s",
-                &session_id,
-                "-b",
-                gid,
-                "--split=below",
-                "--ratio=50",
-                "--focus=false",
-                "--shell=none",
-                "--json",
-                "--",
-                &crux_str,
-                "--url",
-                ctrl_url,
-                "run-log",
-                run_id,
-                "--follow",
-                "--interval",
-                "2",
-            ])
-            .output();
+        let mut log_args: Vec<&str> = vec![
+            "-S",
+            unix_endpoint,
+            "split",
+            "-s",
+            &session_id,
+            "-b",
+            gid,
+            "--split=below",
+            "--ratio=50",
+            "--focus=false",
+            "--shell=none",
+            "--keep-open",
+            "--json",
+            "--",
+            &crux_str,
+        ];
+        if !has_token {
+            log_args.extend(["--config", "/dev/null"]);
+        }
+        log_args.extend([
+            "--url",
+            ctrl_url,
+            "run-log",
+            run_id,
+            "--follow",
+            "--interval",
+            "2",
+        ]);
+        let log_out = std::process::Command::new(rex_bin).args(&log_args).output();
 
         if let Some(log_block) = log_out
             .ok()
@@ -557,6 +569,7 @@ fn reconcile_hub_once(
     hub_http: &str,
     crux_bin: &Path,
     ctrl_url: &str,
+    has_token: bool,
     rows: &[RunRow],
     active: &mut BTreeMap<String, HubSession>,
     json: bool,
@@ -584,6 +597,7 @@ fn reconcile_hub_once(
             unix_endpoint,
             crux_bin,
             ctrl_url,
+            has_token,
             &row.run_id,
             &label,
         )?;
@@ -639,6 +653,7 @@ async fn run_hub(
                             &hub_http,
                             &crux_bin,
                             &cfg.url,
+                            auth_token(&cfg.auth).is_some(),
                             &rows,
                             &mut active,
                             args.json,
