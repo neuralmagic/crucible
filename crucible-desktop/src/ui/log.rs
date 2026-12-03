@@ -8,7 +8,7 @@ use crate::logline::{self, Body, Level, LogLine, LogView};
 use crate::session::{TaskState, TaskView, split_name};
 use crate::ui::{Paint, Pane};
 
-mod ink;
+pub(crate) mod ink;
 mod node;
 use crate::ui::tasks::{count, state_mark, status_color};
 use crate::unfurl::{self, Block, LogMode};

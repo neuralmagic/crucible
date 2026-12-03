@@ -20,6 +20,33 @@ pub(crate) enum TerminalStatus {
     Closed(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VtTheme {
+    pub(crate) dark: bool,
+    pub(crate) fg: [u8; 3],
+    pub(crate) bg: [u8; 3],
+}
+
+impl Default for VtTheme {
+    fn default() -> Self {
+        Self {
+            dark: true,
+            fg: [0xe6, 0xe9, 0xef],
+            bg: [0x13, 0x15, 0x1a],
+        }
+    }
+}
+
+fn theme_ansi16(dark: bool) -> [[u8; 3]; 16] {
+    crate::ui::ansi_palette(dark).map(|hex| {
+        [
+            ((hex >> 16) & 0xff) as u8,
+            ((hex >> 8) & 0xff) as u8,
+            (hex & 0xff) as u8,
+        ]
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TerminalSpan {
     pub(crate) text: String,
@@ -118,6 +145,39 @@ impl VtBackend {
             .scroll_viewport(ghostty_vt::terminal::ScrollViewport::Bottom);
     }
 
+    fn apply_theme(&mut self, theme: VtTheme) {
+        if let Ok(mut pal) = self.vt.default_color_palette() {
+            let ansi = theme_ansi16(theme.dark);
+            for (slot, rgb) in pal.0.iter_mut().take(16).zip(ansi) {
+                *slot = ghostty_vt::style::RgbColor {
+                    r: rgb[0],
+                    g: rgb[1],
+                    b: rgb[2],
+                };
+            }
+            let _ = self.vt.set_default_color_palette(Some(pal));
+        }
+        let _ = self
+            .vt
+            .set_default_fg_color(Some(ghostty_vt::style::RgbColor {
+                r: theme.fg[0],
+                g: theme.fg[1],
+                b: theme.fg[2],
+            }));
+        let _ = self
+            .vt
+            .set_default_bg_color(Some(ghostty_vt::style::RgbColor {
+                r: theme.bg[0],
+                g: theme.bg[1],
+                b: theme.bg[2],
+            }));
+        self.vt.set_color_scheme(Some(if theme.dark {
+            ghostty_vt::terminal::ColorScheme::Dark
+        } else {
+            ghostty_vt::terminal::ColorScheme::Light
+        }));
+    }
+
     fn snapshot(&mut self, fallback_cols: u16, fallback_rows: u16) -> Option<TerminalFrame> {
         let snapshot = self.render_state.update(&self.vt).ok()?;
         let cols = snapshot.cols().unwrap_or(fallback_cols);
@@ -176,6 +236,7 @@ impl VtBackend {
 struct VtBackend {
     parser: vt100::Parser,
     scrollback: usize,
+    dark: bool,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -184,6 +245,7 @@ impl VtBackend {
         Ok(Self {
             parser: vt100::Parser::new(rows, cols, 1000),
             scrollback: 0,
+            dark: true,
         })
     }
 
@@ -217,6 +279,10 @@ impl VtBackend {
         self.parser.set_scrollback(0);
     }
 
+    fn apply_theme(&mut self, theme: VtTheme) {
+        self.dark = theme.dark;
+    }
+
     fn snapshot(&mut self, _fallback_cols: u16, _fallback_rows: u16) -> Option<TerminalFrame> {
         let screen = self.parser.screen();
         let (rows, cols) = screen.size();
@@ -233,8 +299,8 @@ impl VtBackend {
                 if let Some(cell) = screen.cell(r, c) {
                     let text = cell.contents();
                     let ch = if text.is_empty() { " " } else { text.as_str() };
-                    let fg = vt100_color(cell.fgcolor());
-                    let bg = vt100_color(cell.bgcolor());
+                    let fg = vt100_color(cell.fgcolor(), self.dark);
+                    let bg = vt100_color(cell.bgcolor(), self.dark);
                     push_cell(
                         &mut spans,
                         ch,
@@ -259,36 +325,19 @@ impl VtBackend {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn vt100_color(color: vt100::Color) -> Option<[u8; 3]> {
+fn vt100_color(color: vt100::Color, dark: bool) -> Option<[u8; 3]> {
     match color {
         vt100::Color::Default => None,
         vt100::Color::Rgb(r, g, b) => Some([r, g, b]),
-        vt100::Color::Idx(idx) => Some(ansi_256_rgb(idx)),
+        vt100::Color::Idx(idx) => Some(ansi_256_rgb(idx, dark)),
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-fn ansi_256_rgb(idx: u8) -> [u8; 3] {
-    const ANSI16: [[u8; 3]; 16] = [
-        [0x1d, 0x1f, 0x21],
-        [0xcc, 0x66, 0x66],
-        [0xb5, 0xbd, 0x68],
-        [0xf0, 0xc6, 0x74],
-        [0x81, 0xa2, 0xbe],
-        [0xb2, 0x94, 0xbb],
-        [0x8a, 0xbe, 0xb7],
-        [0xc5, 0xc8, 0xc6],
-        [0x66, 0x66, 0x66],
-        [0xd5, 0x4e, 0x53],
-        [0xb9, 0xca, 0x4a],
-        [0xe7, 0xc5, 0x47],
-        [0x7a, 0xa6, 0xda],
-        [0xc3, 0x97, 0xd8],
-        [0x70, 0xc0, 0xb1],
-        [0xea, 0xea, 0xea],
-    ];
+fn ansi_256_rgb(idx: u8, dark: bool) -> [u8; 3] {
+    let ansi16 = theme_ansi16(dark);
     if idx < 16 {
-        return ANSI16[usize::from(idx)];
+        return ansi16[usize::from(idx)];
     }
     if idx < 232 {
         let n = idx - 16;
@@ -343,6 +392,7 @@ pub(crate) struct TerminalSession {
     cols: u16,
     rows: u16,
     wheel_accum: f32,
+    theme: Option<VtTheme>,
     out_tx: Option<mpsc::UnboundedSender<Outbound>>,
     in_rx: Option<mpsc::UnboundedReceiver<Inbound>>,
 }
@@ -365,6 +415,7 @@ impl TerminalSession {
             cols,
             rows,
             wheel_accum: 0.0,
+            theme: None,
             out_tx: None,
             in_rx: None,
         };
@@ -453,6 +504,16 @@ impl TerminalSession {
             self.refresh_frame();
         }
         dirty
+    }
+
+    pub(crate) fn set_theme(&mut self, theme: VtTheme) -> bool {
+        if self.theme == Some(theme) {
+            return false;
+        }
+        self.theme = Some(theme);
+        self.backend.apply_theme(theme);
+        self.refresh_frame();
+        true
     }
 
     pub(crate) fn resize(&mut self, cols: u16, rows: u16) -> bool {
@@ -953,7 +1014,11 @@ impl LogPagerState {
         }
     }
 
-    pub(crate) fn render_lines(&self, lines: &[&str]) -> (TerminalFrame, usize, usize) {
+    pub(crate) fn render_lines(
+        &self,
+        lines: &[&str],
+        theme: VtTheme,
+    ) -> (TerminalFrame, usize, usize) {
         let cols = self.cols.max(MIN_COLS);
         let rows = self.rows.max(MIN_ROWS);
         let visible = usize::from(rows);
@@ -976,6 +1041,7 @@ impl LogPagerState {
         let Ok(mut backend) = VtBackend::new(cols, rows) else {
             return (empty(), start, end);
         };
+        backend.apply_theme(theme);
         for (i, line) in lines[start..end].iter().enumerate() {
             if i > 0 {
                 backend.feed(b"\r\n");
@@ -1076,7 +1142,8 @@ mod tests {
             "\x1b[1;33mline-8\x1b[0m",
         ];
 
-        let (frame, start, end) = pager.render_lines(&lines);
+        let theme = VtTheme::default();
+        let (frame, start, end) = pager.render_lines(&lines, theme);
         assert_eq!((start, end), (3, 8));
         let row0: String = frame.lines[0]
             .spans
@@ -1091,7 +1158,7 @@ mod tests {
         };
         assert!(pager.handle_key(&key_k, lines.len()));
         assert!(!pager.follow);
-        let (_, start, end) = pager.render_lines(&lines);
+        let (_, start, end) = pager.render_lines(&lines, theme);
         assert_eq!((start, end), (2, 7));
 
         let key_g = KeyEvent {
@@ -1099,7 +1166,7 @@ mod tests {
             mods: Mods::default(),
         };
         assert!(pager.handle_key(&key_g, lines.len()));
-        let (frame, start, end) = pager.render_lines(&lines);
+        let (frame, start, end) = pager.render_lines(&lines, theme);
         assert_eq!((start, end), (0, 5));
         assert!(frame.lines[0].spans[0].fg.is_some());
 
@@ -1109,17 +1176,17 @@ mod tests {
         };
         assert!(pager.handle_key(&key_cap_g, lines.len()));
         assert!(pager.follow);
-        let (_, start, end) = pager.render_lines(&lines);
+        let (_, start, end) = pager.render_lines(&lines, theme);
         assert_eq!((start, end), (3, 8));
 
         assert!(pager.scroll_wheel(32.0, 16.0, lines.len()));
         assert!(!pager.follow);
-        let (_, start, end) = pager.render_lines(&lines);
+        let (_, start, end) = pager.render_lines(&lines, theme);
         assert_eq!((start, end), (1, 6));
 
         assert!(pager.scroll_wheel(-32.0, 16.0, lines.len()));
         assert!(pager.follow);
-        let (_, start, end) = pager.render_lines(&lines);
+        let (_, start, end) = pager.render_lines(&lines, theme);
         assert_eq!((start, end), (3, 8));
     }
 

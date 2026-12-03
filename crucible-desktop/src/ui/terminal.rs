@@ -6,7 +6,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant
 use rune_theme_opencode::icons as oc;
 
 use crate::App;
-use crate::terminal::{TerminalRow, TerminalStatus};
+use crate::terminal::{TerminalRow, TerminalStatus, VtTheme};
 use crate::ui::{Paint, Pane, SECTION, TITLE_BAND};
 
 const CELL_W: f32 = 7.2;
@@ -228,6 +228,27 @@ fn srgb_u8(rgb: [u8; 3]) -> Color {
     }
 }
 
+fn color_to_srgb_u8(c: Color) -> [u8; 3] {
+    let to_srgb = |v: f32| {
+        let clamped = v.clamp(0.0, 1.0);
+        let s = if clamped <= 0.003_130_8 {
+            clamped * 12.92
+        } else {
+            1.055 * clamped.powf(1.0 / 2.4) - 0.055
+        };
+        (s.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    [to_srgb(c.r), to_srgb(c.g), to_srgb(c.b)]
+}
+
+fn vt_theme(p: &Paint, bg: Color) -> VtTheme {
+    VtTheme {
+        dark: p.dark,
+        fg: color_to_srgb_u8(p.c.text_base),
+        bg: color_to_srgb_u8(bg),
+    }
+}
+
 fn viewport(
     frame: &crate::terminal::TerminalFrame,
     font_family: Family,
@@ -236,8 +257,9 @@ fn viewport(
 ) -> El {
     let base_style = p.sized(TextStyle::new(12.0, 400.0).lh(CELL_H).family(font_family));
     let bold_style = p.sized(TextStyle::new(12.0, 650.0).lh(CELL_H).family(font_family));
-    let bg_default = srgb_u8([0x13, 0x15, 0x1a]);
-    let fg_default = srgb_u8([0xe6, 0xe9, 0xef]);
+    let bg_default = if rounded { p.c.layer_01 } else { p.c.bg_base };
+    let fg_default = p.c.text_base;
+    let theme = vt_theme(p, bg_default);
     let (pad_x, pad_y, radius) = if rounded {
         (8.0, 6.0, p.k.radius.md)
     } else {
@@ -259,10 +281,11 @@ fn viewport(
         .on_layout_tx(move |app: &mut App, rect, tx: &mut Tx| {
             let cols = ((rect[2] - pad_x * 2.0).max(0.0) / CELL_W).floor() as u16;
             let rows = ((rect[3] - pad_y * 2.0).max(0.0) / CELL_H).floor() as u16;
-            let changed = app
-                .terminal
-                .as_mut()
-                .is_some_and(|term| term.resize(cols, rows));
+            let changed = app.terminal.as_mut().is_some_and(|term| {
+                let themed = term.set_theme(theme);
+                let resized = term.resize(cols, rows);
+                themed || resized
+            });
             if !changed {
                 tx.live_only();
             }
@@ -298,10 +321,11 @@ fn viewport(
 pub(crate) fn log_pager_view(lines: &[&str], font_family: Family, app: &App, p: &Paint) -> El {
     let base_style = p.sized(TextStyle::new(12.0, 400.0).lh(CELL_H).family(font_family));
     let bold_style = p.sized(TextStyle::new(12.0, 650.0).lh(CELL_H).family(font_family));
-    let bg_default = srgb_u8([0x13, 0x15, 0x1a]);
-    let fg_default = srgb_u8([0xe6, 0xe9, 0xef]);
+    let bg_default = p.c.layer_01;
+    let fg_default = p.c.text_base;
+    let theme = vt_theme(p, bg_default);
     let total = lines.len();
-    let (frame, start, end) = app.log_pager.render_lines(lines);
+    let (frame, start, end) = app.log_pager.render_lines(lines, theme);
     let follow = app.log_pager.follow;
 
     let mut screen = col()

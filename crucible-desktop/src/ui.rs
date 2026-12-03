@@ -359,6 +359,14 @@ impl<'a> Pane<'a> {
     }
 }
 
+pub(crate) fn ansi_palette(dark: bool) -> [u32; 16] {
+    if dark {
+        log::ink::DARK
+    } else {
+        log::ink::LIGHT
+    }
+}
+
 fn note(label: &str, p: &Paint) -> El {
     text(label.to_string())
         .font(p.k.ty.ui)
