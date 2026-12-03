@@ -84,7 +84,7 @@ secret:update: team-maintainer team-owner team-firing group-member user-owner sh
 secret:delete: team-owner group-member user-owner
 secret:transfer: team-owner group-member user-owner
 secret:share: team-owner group-member user-owner
-secret:bind: team-maintainer team-owner team-firing team-member-carried group-member user-owner share-editor
+secret:bind: team-member team-maintainer team-owner team-firing group-member user-owner share-launcher
 secret:rotate: team-maintainer team-owner team-firing group-member user-owner
 secret:use: team-member team-maintainer team-owner team-firing group-member user-owner share-launcher
 model_provider:read: team-member team-maintainer team-owner team-firing group-member user-owner share-viewer platform-user run-own-tree

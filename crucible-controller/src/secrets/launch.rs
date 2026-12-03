@@ -1562,7 +1562,7 @@ mod tests {
         );
 
         let narrowed = crate::authz::policy::DEFAULT_POLICY.replace(
-            "@id(\"team-member-use-secrets\")\npermit(principal, action == Action::\"secret:use\", resource)\nwhen { resource.owner_kind == \"team\" && resource has owner_role };\n",
+            "@id(\"team-member-use-secrets\")\npermit(principal, action in [Action::\"secret:use\", Action::\"secret:bind\"], resource)\nwhen { resource.owner_kind == \"team\" && resource has owner_role };\n",
             "",
         );
         assert_ne!(narrowed, crate::authz::policy::DEFAULT_POLICY);

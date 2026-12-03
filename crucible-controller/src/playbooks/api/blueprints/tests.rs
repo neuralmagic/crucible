@@ -604,7 +604,7 @@ async fn a_policy_set_without_the_carry_rule_carries_nothing(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    let rule = "@id(\"team-member-bind-carried\")";
+    let rule = "@id(\"team-member-use-secrets\")";
     let start = crate::authz::policy::DEFAULT_POLICY
         .find(rule)
         .expect("the shipped carry rule");
