@@ -35,10 +35,11 @@ pub enum PaneKind {
     Agent,
     History,
     Report,
+    Terminal,
 }
 
 impl PaneKind {
-    pub const ALL: [PaneKind; 13] = [
+    pub const ALL: [PaneKind; 14] = [
         PaneKind::Tasks,
         PaneKind::Timeline,
         PaneKind::Graph,
@@ -52,6 +53,7 @@ impl PaneKind {
         PaneKind::Agent,
         PaneKind::History,
         PaneKind::Report,
+        PaneKind::Terminal,
     ];
 
     pub fn label(self) -> &'static str {
@@ -69,6 +71,7 @@ impl PaneKind {
             PaneKind::Agent => "Agent",
             PaneKind::History => "History",
             PaneKind::Report => "Report",
+            PaneKind::Terminal => "Terminal",
         }
     }
 }
@@ -650,7 +653,10 @@ mod tests {
             ]
         );
         sums_to_one(&w);
-        assert_eq!(w.closed().collect::<Vec<_>>(), vec![Agent, Report]);
+        assert_eq!(
+            w.closed().collect::<Vec<_>>(),
+            vec![Agent, Report, PaneKind::Terminal]
+        );
     }
 
     #[test]
@@ -804,7 +810,7 @@ mod tests {
         w.close(History);
         w.close(Tasks);
         assert_eq!(tabs(&w), vec![vec![vec![Tasks]]]);
-        assert_eq!(w.closed().count(), 12);
+        assert_eq!(w.closed().count(), 13);
         w.activate(Log);
         assert_eq!(tabs(&w), vec![vec![vec![Tasks, Log]]]);
         assert_eq!(w.columns[0].groups[0].active, Log);

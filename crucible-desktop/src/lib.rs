@@ -69,6 +69,7 @@ mod signin;
 mod studio;
 mod syntax;
 mod teams;
+mod terminal;
 #[cfg(test)]
 mod testserver;
 mod timeline;
@@ -475,6 +476,8 @@ pub struct App {
     pub log_search: TextEdit,
     pub log_view: LogView,
     pub log_source: LogSource,
+    pub(crate) terminal: Option<terminal::TerminalSession>,
+    pub(crate) terminal_error: Option<String>,
     /// Show library `tracing` lines below WARN.
     pub log_chatter: bool,
     pub log_mode: unfurl::LogMode,
@@ -736,6 +739,61 @@ pub fn run() {
         })
         .compositor(gfx::Gfx::default())
         .run();
+}
+
+impl App {
+    pub fn active_run_id(&self) -> Option<String> {
+        self.remote
+            .live_detail
+            .as_deref()
+            .and_then(|detail| detail.run_id.clone())
+    }
+
+    pub fn attach_active_run(&mut self) {
+        let Some(run_id) = self.active_run_id() else {
+            self.terminal_error = Some("No active controller run selected.".to_string());
+            return;
+        };
+        let handle = match self.net.handle() {
+            Ok(h) => h,
+            Err(e) => {
+                self.terminal_error = Some(e);
+                return;
+            }
+        };
+        let cfg = match self.remote.target.config() {
+            Ok(c) => c,
+            Err(e) => {
+                self.terminal_error = Some(e);
+                return;
+            }
+        };
+        let (cols, rows) = terminal::default_dims();
+        match terminal::TerminalSession::attach(
+            &handle,
+            &cfg.url,
+            cfg.auth.headers(),
+            run_id,
+            cols,
+            rows,
+        ) {
+            Ok(session) => {
+                self.terminal = Some(session);
+                self.terminal_error = None;
+            }
+            Err(e) => {
+                self.terminal_error = Some(e);
+            }
+        }
+    }
+
+    pub fn detach_terminal(&mut self) {
+        if let Some(term) = &mut self.terminal {
+            term.detach();
+        }
+        self.terminal = None;
+        self.terminal_error = None;
+    }
 }
 
 #[cfg(test)]

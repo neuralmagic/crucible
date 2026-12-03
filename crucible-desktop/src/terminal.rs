@@ -1,0 +1,770 @@
+//! Live embedded terminal attached to a running controller run's `/api/runs/{run_id}/attach`
+//! WebSocket: backed by `libghostty-vt` (`ghostty-vt`) on native desktop and pure-Rust `vt100`
+//! on `wasm32`.
+
+use crate::net::Handle;
+use rune::{Key, KeyEvent};
+use tokio::sync::mpsc;
+
+const DEFAULT_COLS: u16 = 100;
+const DEFAULT_ROWS: u16 = 30;
+const MIN_COLS: u16 = 20;
+const MIN_ROWS: u16 = 5;
+#[cfg(not(target_arch = "wasm32"))]
+const WS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TerminalStatus {
+    Connecting,
+    Connected,
+    Closed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TerminalSpan {
+    pub(crate) text: String,
+    pub(crate) fg: Option<[u8; 3]>,
+    pub(crate) bg: Option<[u8; 3]>,
+    pub(crate) bold: bool,
+    pub(crate) italic: bool,
+    pub(crate) underline: bool,
+    pub(crate) inverse: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TerminalRow {
+    pub(crate) spans: Vec<TerminalSpan>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TerminalFrame {
+    pub(crate) cols: u16,
+    pub(crate) rows: u16,
+    pub(crate) lines: Vec<TerminalRow>,
+    pub(crate) cursor: Option<(u16, u16)>,
+}
+
+#[derive(Debug)]
+enum Outbound {
+    Input(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+}
+
+#[derive(Debug)]
+enum Inbound {
+    Connected,
+    Output(Vec<u8>),
+    Closed(String),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct VtBackend {
+    vt: ghostty_vt::Terminal,
+    render_state: ghostty_vt::RenderState,
+    row_iter: ghostty_vt::render::RowIterator,
+    cell_iter: ghostty_vt::render::CellIterator,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl VtBackend {
+    fn new(cols: u16, rows: u16) -> Result<Self, String> {
+        let vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+            cols,
+            rows,
+            max_scrollback: 100_000,
+        })
+        .map_err(|e| format!("initializing ghostty-vt terminal: {e}"))?;
+        let render_state = ghostty_vt::RenderState::new()
+            .map_err(|e| format!("initializing ghostty-vt render state: {e}"))?;
+        let row_iter = ghostty_vt::render::RowIterator::new()
+            .map_err(|e| format!("initializing ghostty-vt row iterator: {e}"))?;
+        let cell_iter = ghostty_vt::render::CellIterator::new()
+            .map_err(|e| format!("initializing ghostty-vt cell iterator: {e}"))?;
+        Ok(Self {
+            vt,
+            render_state,
+            row_iter,
+            cell_iter,
+        })
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        self.vt.vt_write(bytes);
+        let mut replies = Vec::new();
+        for ev in self.vt.events() {
+            if let ghostty_vt::Event::PtyWrite(reply) = ev {
+                replies.push(reply);
+            }
+        }
+        replies
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) -> bool {
+        self.vt.resize(cols, rows, 8, 16).is_ok()
+    }
+
+    fn snapshot(&mut self, fallback_cols: u16, fallback_rows: u16) -> Option<TerminalFrame> {
+        let snapshot = self.render_state.update(&self.vt).ok()?;
+        let cols = snapshot.cols().unwrap_or(fallback_cols);
+        let rows = snapshot.rows().unwrap_or(fallback_rows);
+        let cursor = if snapshot.cursor_visible().unwrap_or(false) {
+            snapshot
+                .cursor_viewport()
+                .ok()
+                .flatten()
+                .map(|c| (c.x, c.y))
+        } else {
+            None
+        };
+
+        let mut lines = Vec::with_capacity(usize::from(rows));
+        if let Ok(mut row_iter) = self.row_iter.update(&snapshot) {
+            let mut grapheme_buf = String::with_capacity(16);
+            while let Some(row) = row_iter.next() {
+                let mut spans: Vec<TerminalSpan> = Vec::new();
+                if let Ok(mut cell_iter) = self.cell_iter.update(row) {
+                    while let Some(cell) = cell_iter.next() {
+                        grapheme_buf.clear();
+                        let _ = cell.graphemes_utf8(&mut grapheme_buf);
+                        let ch = if grapheme_buf.is_empty() {
+                            " "
+                        } else {
+                            grapheme_buf.as_str()
+                        };
+                        let fg = cell.fg_color().ok().flatten().map(|c| [c.r, c.g, c.b]);
+                        let bg = cell.bg_color().ok().flatten().map(|c| [c.r, c.g, c.b]);
+                        let style = cell.style().ok();
+                        let bold = style.as_ref().is_some_and(|s| s.bold);
+                        let italic = style.as_ref().is_some_and(|s| s.italic);
+                        let underline = style
+                            .as_ref()
+                            .is_some_and(|s| s.underline != ghostty_vt::style::Underline::None);
+                        let inverse = style.as_ref().is_some_and(|s| s.inverse);
+
+                        push_cell(&mut spans, ch, fg, bg, bold, italic, underline, inverse);
+                    }
+                }
+                lines.push(TerminalRow { spans });
+            }
+        }
+        let _ = snapshot.clean();
+        Some(TerminalFrame {
+            cols,
+            rows,
+            lines,
+            cursor,
+        })
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct VtBackend {
+    parser: vt100::Parser,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl VtBackend {
+    fn new(cols: u16, rows: u16) -> Result<Self, String> {
+        Ok(Self {
+            parser: vt100::Parser::new(rows, cols, 1000),
+        })
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        self.parser.process(bytes);
+        Vec::new()
+    }
+
+    fn resize(&mut self, cols: u16, rows: u16) -> bool {
+        self.parser.set_size(rows, cols);
+        true
+    }
+
+    fn snapshot(&mut self, _fallback_cols: u16, _fallback_rows: u16) -> Option<TerminalFrame> {
+        let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        let cursor = if screen.hide_cursor() {
+            None
+        } else {
+            let (y, x) = screen.cursor_position();
+            Some((x, y))
+        };
+        let mut lines = Vec::with_capacity(usize::from(rows));
+        for r in 0..rows {
+            let mut spans = Vec::new();
+            for c in 0..cols {
+                if let Some(cell) = screen.cell(r, c) {
+                    let text = cell.contents();
+                    let ch = if text.is_empty() { " " } else { text.as_str() };
+                    let fg = vt100_color(cell.fgcolor());
+                    let bg = vt100_color(cell.bgcolor());
+                    push_cell(
+                        &mut spans,
+                        ch,
+                        fg,
+                        bg,
+                        cell.bold(),
+                        cell.italic(),
+                        cell.underline(),
+                        cell.inverse(),
+                    );
+                }
+            }
+            lines.push(TerminalRow { spans });
+        }
+        Some(TerminalFrame {
+            cols,
+            rows,
+            lines,
+            cursor,
+        })
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn vt100_color(color: vt100::Color) -> Option<[u8; 3]> {
+    match color {
+        vt100::Color::Default => None,
+        vt100::Color::Rgb(r, g, b) => Some([r, g, b]),
+        vt100::Color::Idx(idx) => Some(ansi_256_rgb(idx)),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn ansi_256_rgb(idx: u8) -> [u8; 3] {
+    const ANSI16: [[u8; 3]; 16] = [
+        [0x1d, 0x1f, 0x21],
+        [0xcc, 0x66, 0x66],
+        [0xb5, 0xbd, 0x68],
+        [0xf0, 0xc6, 0x74],
+        [0x81, 0xa2, 0xbe],
+        [0xb2, 0x94, 0xbb],
+        [0x8a, 0xbe, 0xb7],
+        [0xc5, 0xc8, 0xc6],
+        [0x66, 0x66, 0x66],
+        [0xd5, 0x4e, 0x53],
+        [0xb9, 0xca, 0x4a],
+        [0xe7, 0xc5, 0x47],
+        [0x7a, 0xa6, 0xda],
+        [0xc3, 0x97, 0xd8],
+        [0x70, 0xc0, 0xb1],
+        [0xea, 0xea, 0xea],
+    ];
+    if idx < 16 {
+        return ANSI16[usize::from(idx)];
+    }
+    if idx < 232 {
+        let n = idx - 16;
+        let r = n / 36;
+        let g = (n % 36) / 6;
+        let b = n % 6;
+        let ch = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+        return [ch(r), ch(g), ch(b)];
+    }
+    let gray = 8 + (idx - 232) * 10;
+    [gray, gray, gray]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_cell(
+    spans: &mut Vec<TerminalSpan>,
+    ch: &str,
+    fg: Option<[u8; 3]>,
+    bg: Option<[u8; 3]>,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    inverse: bool,
+) {
+    if let Some(last) = spans.last_mut()
+        && last.fg == fg
+        && last.bg == bg
+        && last.bold == bold
+        && last.italic == italic
+        && last.underline == underline
+        && last.inverse == inverse
+    {
+        last.text.push_str(ch);
+    } else {
+        spans.push(TerminalSpan {
+            text: ch.to_string(),
+            fg,
+            bg,
+            bold,
+            italic,
+            underline,
+            inverse,
+        });
+    }
+}
+
+pub(crate) struct TerminalSession {
+    run_id: String,
+    status: TerminalStatus,
+    backend: VtBackend,
+    frame: TerminalFrame,
+    cols: u16,
+    rows: u16,
+    out_tx: Option<mpsc::UnboundedSender<Outbound>>,
+    in_rx: Option<mpsc::UnboundedReceiver<Inbound>>,
+}
+
+impl TerminalSession {
+    pub(crate) fn new_offline(run_id: String, cols: u16, rows: u16) -> Result<Self, String> {
+        let cols = cols.max(MIN_COLS);
+        let rows = rows.max(MIN_ROWS);
+        let backend = VtBackend::new(cols, rows)?;
+        let mut session = Self {
+            run_id,
+            status: TerminalStatus::Connecting,
+            backend,
+            frame: TerminalFrame {
+                cols,
+                rows,
+                lines: Vec::new(),
+                cursor: Some((0, 0)),
+            },
+            cols,
+            rows,
+            out_tx: None,
+            in_rx: None,
+        };
+        session.refresh_frame();
+        Ok(session)
+    }
+
+    pub(crate) fn attach(
+        handle: &Handle,
+        base_url: &str,
+        headers: Vec<(&'static str, String)>,
+        run_id: String,
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self, String> {
+        let ws_url = attach_ws_url(base_url, &run_id)?;
+        let mut session = Self::new_offline(run_id, cols, rows)?;
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let _ = out_tx.send(Outbound::Resize {
+            cols: session.cols,
+            rows: session.rows,
+        });
+        spawn_ws(handle, ws_url, headers, out_rx, in_tx);
+        session.out_tx = Some(out_tx);
+        session.in_rx = Some(in_rx);
+        Ok(session)
+    }
+
+    pub(crate) fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    pub(crate) fn status(&self) -> &TerminalStatus {
+        &self.status
+    }
+
+    pub(crate) fn frame(&self) -> &TerminalFrame {
+        &self.frame
+    }
+
+    fn feed_raw(&mut self, bytes: &[u8]) {
+        let replies = self.backend.feed(bytes);
+        if let Some(tx) = &self.out_tx {
+            for reply in replies {
+                let _ = tx.send(Outbound::Input(reply));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        self.feed_raw(bytes);
+        self.refresh_frame();
+    }
+
+    pub(crate) fn poll(&mut self) -> bool {
+        let mut drained = Vec::new();
+        if let Some(rx) = &mut self.in_rx {
+            while let Ok(msg) = rx.try_recv() {
+                drained.push(msg);
+            }
+        }
+        if drained.is_empty() {
+            return false;
+        }
+        let mut dirty = false;
+        for msg in drained {
+            match msg {
+                Inbound::Connected => {
+                    self.status = TerminalStatus::Connected;
+                    dirty = true;
+                }
+                Inbound::Output(bytes) => {
+                    self.feed_raw(&bytes);
+                    dirty = true;
+                }
+                Inbound::Closed(reason) => {
+                    self.status = TerminalStatus::Closed(reason);
+                    self.out_tx = None;
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            self.refresh_frame();
+        }
+        dirty
+    }
+
+    pub(crate) fn resize(&mut self, cols: u16, rows: u16) {
+        let cols = cols.max(MIN_COLS);
+        let rows = rows.max(MIN_ROWS);
+        if cols == self.cols && rows == self.rows {
+            return;
+        }
+        if self.backend.resize(cols, rows) {
+            self.cols = cols;
+            self.rows = rows;
+            if let Some(tx) = &self.out_tx {
+                let _ = tx.send(Outbound::Resize { cols, rows });
+            }
+            self.refresh_frame();
+        }
+    }
+
+    pub(crate) fn send_key(&mut self, ev: &KeyEvent) -> bool {
+        let Some(bytes) = encode_key_event(ev) else {
+            return false;
+        };
+        if let Some(tx) = &self.out_tx {
+            let _ = tx.send(Outbound::Input(bytes));
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn detach(&mut self) {
+        self.out_tx = None;
+        self.in_rx = None;
+        self.status = TerminalStatus::Closed("detached".to_string());
+    }
+
+    fn refresh_frame(&mut self) {
+        if let Some(frame) = self.backend.snapshot(self.cols, self.rows) {
+            self.frame = frame;
+        }
+    }
+}
+
+pub(crate) fn attach_ws_url(base_url: &str, run_id: &str) -> Result<String, String> {
+    let trimmed = base_url.trim_end_matches('/');
+    let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        return Err(format!(
+            "controller url {base_url:?} must start with http:// or https://"
+        ));
+    };
+    Ok(format!("{ws_base}/api/runs/{run_id}/attach"))
+}
+
+fn resize_json(cols: u16, rows: u16) -> String {
+    serde_json::json!({
+        "type": "resize",
+        "cols": cols,
+        "rows": rows,
+    })
+    .to_string()
+}
+
+pub(crate) fn encode_key_event(ev: &KeyEvent) -> Option<Vec<u8>> {
+    if ev.mods.cmd {
+        return None;
+    }
+    if ev.mods.ctrl {
+        let ch = match &ev.key {
+            Key::Command(c) => Some(*c),
+            Key::Text(t) if t.len() == 1 => t.chars().next(),
+            _ => None,
+        };
+        if let Some(c) = ch {
+            let lower = c.to_ascii_lowercase();
+            if lower.is_ascii_lowercase() {
+                return Some(vec![(lower as u8) - b'a' + 1]);
+            }
+            if lower == '[' {
+                return Some(vec![0x1b]);
+            }
+            if lower == ']' {
+                return Some(vec![0x1d]);
+            }
+        }
+    }
+    let bytes = match &ev.key {
+        Key::Text(t) => {
+            if ev.mods.alt {
+                let mut out = Vec::with_capacity(t.len() + 1);
+                out.push(0x1b);
+                out.extend_from_slice(t.as_bytes());
+                out
+            } else {
+                t.as_bytes().to_vec()
+            }
+        }
+        Key::Enter => b"\r".to_vec(),
+        Key::Backspace => vec![0x7f],
+        Key::Delete => b"\x1b[3~".to_vec(),
+        Key::Tab => b"\t".to_vec(),
+        Key::Escape => vec![0x1b],
+        Key::Up => b"\x1b[A".to_vec(),
+        Key::Down => b"\x1b[B".to_vec(),
+        Key::Right => b"\x1b[C".to_vec(),
+        Key::Left => b"\x1b[D".to_vec(),
+        Key::Home => b"\x1b[H".to_vec(),
+        Key::End => b"\x1b[F".to_vec(),
+        Key::PageUp => b"\x1b[5~".to_vec(),
+        Key::PageDown => b"\x1b[6~".to_vec(),
+        _ => return None,
+    };
+    Some(bytes)
+}
+
+pub(crate) fn default_dims() -> (u16, u16) {
+    (DEFAULT_COLS, DEFAULT_ROWS)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_ws(
+    handle: &Handle,
+    ws_url: String,
+    headers: Vec<(&'static str, String)>,
+    mut out_rx: mpsc::UnboundedReceiver<Outbound>,
+    in_tx: mpsc::UnboundedSender<Inbound>,
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
+
+    handle.spawn(async move {
+        let mut req = match ws_url.as_str().into_client_request() {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = in_tx.send(Inbound::Closed(format!("invalid websocket url: {e}")));
+                return;
+            }
+        };
+        for (name, value) in &headers {
+            if let Ok(val) = HeaderValue::from_str(value) {
+                req.headers_mut().insert(HeaderName::from_static(name), val);
+            }
+        }
+        let (ws, _) = match tokio_tungstenite::connect_async(req).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = in_tx.send(Inbound::Closed(format!("connect failed: {e}")));
+                return;
+            }
+        };
+        let _ = in_tx.send(Inbound::Connected);
+        let (mut ws_tx, mut ws_rx) = ws.split();
+
+        let to_ws = async {
+            let mut ping = tokio::time::interval(WS_PING_INTERVAL);
+            ping.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ping.tick() => {
+                        if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    msg = out_rx.recv() => match msg {
+                        None => {
+                            let _ = ws_tx.send(Message::Close(None)).await;
+                            break;
+                        }
+                        Some(Outbound::Input(data)) => {
+                            if ws_tx.send(Message::Binary(data.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Outbound::Resize { cols, rows }) => {
+                            if ws_tx.send(Message::Text(resize_json(cols, rows).into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let from_ws = async {
+            while let Some(frame) = ws_rx.next().await {
+                match frame {
+                    Ok(Message::Binary(data)) => {
+                        if in_tx.send(Inbound::Output(data.to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Message::Close(_)) => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = in_tx.send(Inbound::Closed(format!("stream error: {e}")));
+                        return;
+                    }
+                }
+            }
+            let _ = in_tx.send(Inbound::Closed("session ended".to_string()));
+        };
+
+        tokio::select! {
+            () = to_ws => {}
+            () = from_ws => {}
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn_ws(
+    handle: &Handle,
+    ws_url: String,
+    _headers: Vec<(&'static str, String)>,
+    mut out_rx: mpsc::UnboundedReceiver<Outbound>,
+    in_tx: mpsc::UnboundedSender<Inbound>,
+) {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::closure::Closure;
+
+    let ws = match web_sys::WebSocket::new(&ws_url) {
+        Ok(ws) => ws,
+        Err(e) => {
+            let _ = in_tx.send(Inbound::Closed(format!("websocket error: {e:?}")));
+            return;
+        }
+    };
+    ws.set_binary_type(web_sys::BinaryType::Arraybuffer);
+
+    let tx_open = in_tx.clone();
+    let on_open = Closure::<dyn FnMut()>::new(move || {
+        let _ = tx_open.send(Inbound::Connected);
+    });
+    ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+    on_open.forget();
+
+    let tx_msg = in_tx.clone();
+    let on_msg =
+        Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
+            if let Ok(buf) = e.data().dyn_into::<js_sys::ArrayBuffer>() {
+                let array = js_sys::Uint8Array::new(&buf);
+                let _ = tx_msg.send(Inbound::Output(array.to_vec()));
+            }
+        });
+    ws.set_onmessage(Some(on_msg.as_ref().unchecked_ref()));
+    on_msg.forget();
+
+    let tx_close = in_tx.clone();
+    let on_close = Closure::<dyn FnMut(web_sys::CloseEvent)>::new(move |_| {
+        let _ = tx_close.send(Inbound::Closed("session ended".to_string()));
+    });
+    ws.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+    on_close.forget();
+
+    let tx_err = in_tx;
+    let on_err = Closure::<dyn FnMut(web_sys::ErrorEvent)>::new(move |_| {
+        let _ = tx_err.send(Inbound::Closed("websocket error".to_string()));
+    });
+    ws.set_onerror(Some(on_err.as_ref().unchecked_ref()));
+    on_err.forget();
+
+    handle.spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            match msg {
+                Outbound::Input(data) => {
+                    let _ = ws.send_with_u8_array(&data);
+                }
+                Outbound::Resize { cols, rows } => {
+                    let _ = ws.send_with_str(&resize_json(cols, rows));
+                }
+            }
+        }
+        let _ = ws.close();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::terminal::*;
+    use rune::Mods;
+
+    #[test]
+    fn ghostty_vt_renders_ansi_colors_and_unicode_box_drawing() {
+        let mut session = TerminalSession::new_offline("r1".into(), 40, 6).expect("vt init");
+        session.feed(b"\x1b[1;32m[done]\x1b[0m gather \xe2\x94\x82 live\r\n");
+
+        let frame = session.frame();
+        assert_eq!(frame.cols, 40);
+        assert_eq!(frame.rows, 6);
+        let first_line: String = frame.lines[0]
+            .spans
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert!(
+            first_line.starts_with("[done] gather │ live"),
+            "{first_line:?}"
+        );
+        assert!(frame.lines[0].spans[0].bold);
+        assert!(frame.lines[0].spans[0].fg.is_some());
+    }
+
+    #[test]
+    fn ghostty_vt_resize_updates_dimensions() {
+        let mut session = TerminalSession::new_offline("r1".into(), 80, 24).expect("vt init");
+        session.resize(120, 36);
+        assert_eq!(session.frame().cols, 120);
+        assert_eq!(session.frame().rows, 36);
+    }
+
+    #[test]
+    fn encode_key_event_maps_ctrl_arrows_and_text() {
+        let ctrl_b = KeyEvent {
+            key: Key::Text("b".into()),
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        };
+        assert_eq!(encode_key_event(&ctrl_b), Some(vec![0x02]));
+
+        let up = KeyEvent {
+            key: Key::Up,
+            mods: Mods::default(),
+        };
+        assert_eq!(encode_key_event(&up), Some(b"\x1b[A".to_vec()));
+
+        let cmd_k = KeyEvent {
+            key: Key::Command('k'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        assert_eq!(encode_key_event(&cmd_k), None);
+    }
+
+    #[test]
+    fn attach_ws_url_maps_http_and_https() {
+        assert_eq!(
+            attach_ws_url("http://127.0.0.1:8870/", "run-1").expect("http"),
+            "ws://127.0.0.1:8870/api/runs/run-1/attach"
+        );
+        assert_eq!(
+            attach_ws_url("https://crucible.example.com", "run-2").expect("https"),
+            "wss://crucible.example.com/api/runs/run-2/attach"
+        );
+        assert!(attach_ws_url("ftp://bad", "r").is_err());
+    }
+}

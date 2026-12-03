@@ -2,7 +2,7 @@
 # What building, testing and packaging the app on Fedora needs, for the builder image and CI.
 set -eu
 dnf -y install \
-    gcc gcc-c++ make cmake git perl pkgconf-pkg-config \
+    gcc gcc-c++ make cmake git perl pkgconf-pkg-config zig \
     libxkbcommon-devel libxkbcommon-x11-devel wayland-devel libxcb-devel \
     dbus-devel dbus-daemon fontconfig-devel openssl-devel \
     vulkan-loader mesa-vulkan-drivers \

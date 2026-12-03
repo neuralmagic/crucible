@@ -1,0 +1,212 @@
+//! Live terminal pane powered by `libghostty-vt` (`crate::terminal`), attached to the active
+//! controller run's `/api/runs/{run_id}/attach` WebSocket.
+
+use rune::{Color, El, Family, TextStyle, Tx, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize};
+use rune_theme_opencode::icons as oc;
+
+use crate::App;
+use crate::terminal::{TerminalRow, TerminalStatus};
+use crate::ui::{Paint, Pane};
+
+const CELL_W: f32 = 7.2;
+const CELL_H: f32 = 16.0;
+
+pub(crate) fn terminal_pane(pane: &Pane, app: &App, p: &Paint) -> El {
+    let active_run = app.active_run_id();
+    let attached = app.terminal.as_ref();
+    let attached_same = attached
+        .zip(active_run.as_deref())
+        .is_some_and(|(term, run_id)| term.run_id() == run_id);
+
+    let (status_label, status_color) = match attached.map(|t| t.status()) {
+        Some(TerminalStatus::Connected) => ("Connected", p.pass),
+        Some(TerminalStatus::Connecting) => ("Connecting…", p.live),
+        Some(TerminalStatus::Closed(_)) => ("Detached", p.c.text_muted),
+        None => ("Not attached", p.c.text_muted),
+    };
+
+    let mut bar = row()
+        .key("terminal-bar")
+        .w_full()
+        .h(34.0 * p.text)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .fill(p.c.layer_01)
+        .child(icon(&oc::CONSOLE, 13.0).color(status_color))
+        .child(text(status_label).font(p.k.ty.ui).color(status_color));
+
+    if let Some(run_id) = attached
+        .map(|t| t.run_id().to_string())
+        .or_else(|| active_run.clone())
+    {
+        bar = bar.child(
+            text(run_id)
+                .font(p.mono(11.0, 400.0))
+                .color(p.c.text_muted)
+                .grow(1.0),
+        );
+    } else {
+        bar = bar.child(el().grow(1.0));
+    }
+
+    if attached.is_some() {
+        bar = bar.child(
+            Button::new("Detach")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(|app: &mut App| app.detach_terminal())
+                .build(p.k)
+                .key("terminal-detach"),
+        );
+    }
+    if active_run.is_some() && !attached_same {
+        bar = bar.child(
+            Button::new("Attach")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press(|app: &mut App| app.attach_active_run())
+                .build(p.k)
+                .key("terminal-attach"),
+        );
+    }
+
+    let body = match attached {
+        Some(session) => viewport(session.frame(), pane.log_font.family(), p),
+        None => empty_state(active_run.as_deref(), app.terminal_error.as_deref(), p),
+    };
+
+    col()
+        .key("terminal-pane")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(bar)
+        .child(body)
+}
+
+fn empty_state(active_run: Option<&str>, error: Option<&str>, p: &Paint) -> El {
+    let mut box_el = col()
+        .key("terminal-empty")
+        .w_full()
+        .grow(1.0)
+        .center()
+        .gap(8.0)
+        .child(icon(&oc::CONSOLE, 24.0).color(p.c.icon_faint));
+
+    if let Some(err) = error {
+        box_el = box_el.child(text(err).font(p.k.ty.ui).color(p.fail));
+    } else if let Some(run_id) = active_run {
+        box_el = box_el
+            .child(
+                text(format!("Ready to attach to {run_id}"))
+                    .font(p.k.ty.ui)
+                    .color(p.c.text_muted),
+            )
+            .child(
+                Button::new("Attach live terminal")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press(|app: &mut App| app.attach_active_run())
+                    .build(p.k)
+                    .key("terminal-attach-empty"),
+            );
+    } else {
+        box_el = box_el.child(
+            text("Select a running controller run to attach via libghostty-vt.")
+                .font(p.k.ty.ui)
+                .color(p.c.text_muted),
+        );
+    }
+    box_el
+}
+
+fn srgb_u8(rgb: [u8; 3]) -> Color {
+    let to_linear = |v: u8| {
+        let s = f32::from(v) / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    Color {
+        r: to_linear(rgb[0]),
+        g: to_linear(rgb[1]),
+        b: to_linear(rgb[2]),
+        a: 1.0,
+    }
+}
+
+fn viewport(frame: &crate::terminal::TerminalFrame, font_family: Family, p: &Paint) -> El {
+    let base_style = p.sized(TextStyle::new(12.0, 400.0).lh(CELL_H).family(font_family));
+    let bold_style = p.sized(TextStyle::new(12.0, 650.0).lh(CELL_H).family(font_family));
+    let bg_default = srgb_u8([0x13, 0x15, 0x1a]);
+    let fg_default = srgb_u8([0xe6, 0xe9, 0xef]);
+
+    let mut screen = col()
+        .key("terminal-viewport")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(8.0)
+        .py(6.0)
+        .fill(bg_default)
+        .focusable(true)
+        .focus_ring(1.5, 0.0, p.c.border_focus)
+        .on_layout_tx(|app: &mut App, rect, tx: &mut Tx| {
+            let cols = ((rect[2] - 16.0).max(0.0) / CELL_W).floor() as u16;
+            let rows = ((rect[3] - 12.0).max(0.0) / CELL_H).floor() as u16;
+            if let Some(term) = &mut app.terminal {
+                term.resize(cols, rows);
+                tx.live_only();
+            }
+        })
+        .on_key(|app: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
+            if let Some(term) = &mut app.terminal
+                && term.send_key(ev)
+            {
+                tx.live_only();
+                return true;
+            }
+            false
+        });
+
+    for (idx, line) in frame.lines.iter().enumerate() {
+        screen = screen.child(render_row(
+            idx, line, base_style, bold_style, fg_default, bg_default,
+        ));
+    }
+    screen
+}
+
+fn render_row(
+    idx: usize,
+    line: &TerminalRow,
+    base_style: TextStyle,
+    bold_style: TextStyle,
+    fg_default: Color,
+    bg_default: Color,
+) -> El {
+    let mut r = row().key(format!("trow-{idx}")).w_full().h(CELL_H);
+    for (sidx, span) in line.spans.iter().enumerate() {
+        let mut fg = span.fg.map(srgb_u8).unwrap_or(fg_default);
+        let mut bg = span.bg.map(srgb_u8);
+        if span.inverse {
+            let prev_fg = fg;
+            fg = bg.unwrap_or(bg_default);
+            bg = Some(prev_fg);
+        }
+        let style = if span.bold { bold_style } else { base_style };
+        let mut chunk = text(span.text.clone())
+            .key(format!("tcell-{idx}-{sidx}"))
+            .font(style)
+            .color(fg);
+        if let Some(bg_col) = bg {
+            chunk = chunk.fill(bg_col);
+        }
+        r = r.child(chunk);
+    }
+    r
+}

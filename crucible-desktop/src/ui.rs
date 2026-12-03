@@ -42,6 +42,7 @@ mod sidebar;
 mod slider;
 mod tasks;
 mod teams;
+mod terminal;
 mod theme;
 mod timeline;
 mod transcript;

@@ -78,6 +78,8 @@ pub(crate) fn init() -> App {
         log_search: TextEdit::new(""),
         log_view: LogView::All,
         log_source: LogSource::Console,
+        terminal: None,
+        terminal_error: None,
         log_chatter: false,
         log_mode: LogMode::Stream,
         keymap,
@@ -204,6 +206,12 @@ pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if app.heed_act_as_refusal() {
+        changed = true;
+    }
+    if let Some(term) = &mut app.terminal
+        && term.poll()
+    {
+        tx.live_only();
         changed = true;
     }
     if let Some((version, snapshot)) = app.remote.live_client.take(app.remote.live_seen) {
