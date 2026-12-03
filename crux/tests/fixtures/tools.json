@@ -365,7 +365,7 @@
     "name": "crucible_draft_graduate"
   },
   {
-    "description": "Test-fire a draft pack. Runs the newest save, validated against its stored schema and held to the same admin cost ceiling a registered launch is. Costs money against max_cost. Returns the issue key to watch it by with crucible_playbook_run, and a crucible-playbooks:// link that opens it in the user's desktop tracker. Pass schema_digest to be refused rather than launched if a save landed since you read it. Pass provider (and optionally model) to run the pack's agent tasks on a registered inference provider instead of the crucible.toml [agent] harness and model.",
+    "description": "Test-fire a draft pack. Runs the newest save, validated against its stored schema and held to the same admin cost ceiling a registered launch is. Costs money against max_cost. Returns the issue key to watch it by with crucible_playbook_run, and a crucible-playbooks:// link that opens it in the user's desktop tracker. Pass schema_digest to be refused rather than launched if a save landed since you read it. Pass provider (and optionally model) to run the pack's agent tasks on a registered inference provider instead of the crucible.toml [agent] harness and model. Pass watchdog_cost (with optional watchdog_attempts and watchdog_time) to keep the controller watching the run: on a failed run it repairs the draft and relaunches, until the playbook passes or the caps stop it. Pass watchdog_prompt to give every repair turn guidance, such as what to preserve. The studio's watchdog panel shows the repair turn's activity and can stop it.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -436,6 +436,41 @@
         "schema_digest": {
           "default": null,
           "description": "The schema digest these values were filled against, from crucible_draft_preview. A save\nthat landed since is refused rather than launched against a schema that moved.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "watchdog_attempts": {
+          "default": null,
+          "description": "Arm a development watchdog: the controller repairs the draft and relaunches a failed\nrun, up to this many attempts. Needs `watchdog_cost`. Omit for no watchdog.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "watchdog_cost": {
+          "default": null,
+          "description": "Total the watchdog loop may spend, repair turns plus relaunch runs, in USD.\nNeeds `watchdog_attempts` or `watchdog_time`.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "watchdog_prompt": {
+          "default": null,
+          "description": "Repair guidance shown to every repair turn, such as what to preserve or what the\nfailure is known to be. Needs `watchdog_cost`; at most 4096 characters.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "watchdog_time": {
+          "default": null,
+          "description": "Watchdog wall-clock budget, e.g. `1h`, `6h`. Needs `watchdog_cost`; the controller's\ndefault is 2h within its own cap.",
           "type": [
             "string",
             "null"

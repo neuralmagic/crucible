@@ -4019,6 +4019,19 @@ Options:
       --from <TASK>
           A task the rerun dispatches again, with everything downstream of it. Repeatable
 
+      --watchdog-attempts <WATCHDOG_ATTEMPTS>
+          Keep the controller watching this launch: on a failed run it repairs the draft and
+          relaunches, up to this many attempts. Omit for no watchdog
+
+      --watchdog-cost <WATCHDOG_COST>
+          Total the watchdog loop may spend, repair turns plus relaunch runs, in USD
+
+      --watchdog-time <WATCHDOG_TIME>
+          Watchdog wall-clock budget, e.g. 1h, 6h. Defaults to 2h inside the controller
+
+      --watchdog-prompt <WATCHDOG_PROMPT>
+          Repair guidance shown to every repair turn. At most 4096 characters
+
       --json
           
 
@@ -4064,6 +4077,15 @@ Options:
           is reused, and the tasks --from names run again with everything after them
       --from <TASK>
           A task the rerun dispatches again, with everything downstream of it. Repeatable
+      --watchdog-attempts <WATCHDOG_ATTEMPTS>
+          Keep the controller watching this launch: on a failed run it repairs the draft and
+          relaunches, up to this many attempts. Omit for no watchdog
+      --watchdog-cost <WATCHDOG_COST>
+          Total the watchdog loop may spend, repair turns plus relaunch runs, in USD
+      --watchdog-time <WATCHDOG_TIME>
+          Watchdog wall-clock budget, e.g. 1h, 6h. Defaults to 2h inside the controller
+      --watchdog-prompt <WATCHDOG_PROMPT>
+          Repair guidance shown to every repair turn. At most 4096 characters
       --json
           
   -h, --help
