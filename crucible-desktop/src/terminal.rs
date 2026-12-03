@@ -1246,6 +1246,8 @@ pub(crate) fn open_in_rex(controller_url: String, run_id: String) -> Result<(), 
                 "--url",
                 controller_url.as_str(),
                 "attach",
+                "--mux",
+                "tmux",
                 run_id.as_str(),
             ])
             .status();

@@ -111,6 +111,7 @@ pub(crate) fn init() -> App {
         keys_error: None,
         source_menu: false,
         panes_menu: false,
+        follow_menu: false,
         tray: None,
         fleet: Vec::new(),
         fleet_client: fleet::Client::spawn(net.handle()),

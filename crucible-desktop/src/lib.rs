@@ -547,6 +547,7 @@ pub struct App {
     /// The account row's menu of profiles and local packs, while open.
     pub source_menu: bool,
     pub panes_menu: bool,
+    pub follow_menu: bool,
     /// What the Dock and the menu bar were last told to show.
     tray: Option<tray::Shown>,
     /// The profiles not in use, as the background worker last read them, and which it reads.
