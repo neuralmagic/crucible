@@ -16344,6 +16344,26 @@ async fn a_draft_launch_can_arm_a_watchdog_and_the_panel_reads_and_stops_it(
         "the armed loop says what it is doing: {panel}"
     );
 
+    // One loop per draft: a second launch with a watchdog is a conflict, not a second loop.
+    let (status, conflict) = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/launch",
+        serde_json::json!({
+            "params": {},
+            "max_cost": 2.0,
+            "max_time": "30m",
+            "watchdog": {"max_attempts": 2, "max_cost": 4.0, "max_time": "1h"},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert!(
+        conflict["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("already has an active watchdog")),
+        "{conflict}"
+    );
+
     #[cfg(feature = "autoresearch")]
     {
         // The panel switches to the repair phase while the turn runs, so a reader can see what the

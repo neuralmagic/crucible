@@ -1430,6 +1430,16 @@ pub(crate) async fn launch_playbook_draft(
         .as_ref()
         .map(|_| format!("wd_{}", uuid::Uuid::now_v7()));
     if let (Some(plan), Some(watchdog_id)) = (watchdog_plan.as_ref(), watchdog_id.as_deref()) {
+        if let Ok(Some(existing)) =
+            crate::playbooks::watchdog::latest_for_draft(state.db.pool(), &id).await
+            && !existing.state.is_terminal()
+        {
+            return ApiError::Conflict(format!(
+                "draft {id} already has an active watchdog ({}); stop it before arming another",
+                existing.state.as_str()
+            ))
+            .into_response();
+        }
         let groups: Vec<String> = serde_json::from_value(saver.groups.clone()).unwrap_or_default();
         let new = crate::playbooks::watchdog::NewWatchdog {
             id: watchdog_id.to_string(),
