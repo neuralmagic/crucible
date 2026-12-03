@@ -23,10 +23,11 @@ pub mod ops;
 #[cfg(feature = "cli")]
 pub mod render;
 #[cfg(feature = "cli")]
-#[cfg(feature = "cli")]
 pub mod rex_attach;
 #[cfg(feature = "cli")]
 pub mod rex_setup;
+#[cfg(feature = "cli")]
+pub mod rex_watch;
 #[cfg(feature = "cli")]
 pub mod server;
 pub mod sse;

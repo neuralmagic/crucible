@@ -129,6 +129,7 @@ Commands:
                         controller.
   rex-setup             Install Crucible's Rex command-palette actions into `~/.config/rex` and
                         reload Rex.
+  rex-watch             Watch running runs and dynamically register per-run Rex host tunnels in Rex.
   attach                Attach the current terminal directly to a running runner pod's tmux session.
   help                  Print this message or the help of the given subcommand(s)
 
@@ -288,6 +289,7 @@ Commands:
                         controller.
   rex-setup             Install Crucible's Rex command-palette actions into `~/.config/rex` and
                         reload Rex.
+  rex-watch             Watch running runs and dynamically register per-run Rex host tunnels in Rex.
   attach                Attach the current terminal directly to a running runner pod's tmux session.
   help                  Print this message or the help of the given subcommand(s)
 
@@ -4807,6 +4809,69 @@ Options:
                                who minted it, or the controller's static token, which authenticates
                                as nobody [env: CONTROLLER_API_TOKEN]
   -h, --help                   Print help
+==== crux rex-watch --help ====
+Watch running runs and dynamically register per-run Rex host tunnels in Rex.
+
+Usage: crux rex-watch [OPTIONS]
+
+Options:
+      --config <CONFIG>
+          Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux` (else
+          `~/.config/crux`), which may be absent; a path given here must exist. A flag or env var
+          wins over the file
+          
+          [env: CONTROLLER_CONFIG=]
+
+      --state-dir <STATE_DIR>
+          Override the Crucible state directory for `hosts.{json,lua}` (defaults to
+          `$HOME/.local/state/crucible`).
+
+      --interval <INTERVAL>
+          Polling interval in seconds for reconciling running runs.
+          
+          [default: 3]
+
+      --url <URL>
+          Controller base URL: the API route. Defaults to a controller on this machine,
+          `http://127.0.0.1:8870`
+          
+          [env: CONTROLLER_URL=]
+
+      --api-token <API_TOKEN>
+          The bearer: a minted `crk_` key, which authenticates as the person who minted it, or the
+          controller's static token, which authenticates as nobody
+          
+          [env: CONTROLLER_API_TOKEN]
+
+      --no-reload
+          Update `hosts.{json,lua}` without invoking `rex config reload`.
+
+      --json
+          Emit JSON events on stdout as run tunnels come and go.
+
+  -h, --help
+          Print help
+==== crux rex-watch -h ====
+Watch running runs and dynamically register per-run Rex host tunnels in Rex.
+
+Usage: crux rex-watch [OPTIONS]
+
+Options:
+      --config <CONFIG>        Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux`
+                               (else `~/.config/crux`), which may be absent; a path given here must
+                               exist. A flag or env var wins over the file [env: CONTROLLER_CONFIG=]
+      --state-dir <STATE_DIR>  Override the Crucible state directory for `hosts.{json,lua}`
+                               (defaults to `$HOME/.local/state/crucible`).
+      --interval <INTERVAL>    Polling interval in seconds for reconciling running runs. [default:
+                               3]
+      --url <URL>              Controller base URL: the API route. Defaults to a controller on this
+                               machine, `http://127.0.0.1:8870` [env: CONTROLLER_URL=]
+      --api-token <API_TOKEN>  The bearer: a minted `crk_` key, which authenticates as the person
+                               who minted it, or the controller's static token, which authenticates
+                               as nobody [env: CONTROLLER_API_TOKEN]
+      --no-reload              Update `hosts.{json,lua}` without invoking `rex config reload`.
+      --json                   Emit JSON events on stdout as run tunnels come and go.
+  -h, --help                   Print help
 ==== crux attach --help ====
 Attach the current terminal directly to a running runner pod's tmux session.
 
@@ -5009,6 +5074,7 @@ Commands:
                         controller.
   rex-setup             Install Crucible's Rex command-palette actions into `~/.config/rex` and
                         reload Rex.
+  rex-watch             Watch running runs and dynamically register per-run Rex host tunnels in Rex.
   attach                Attach the current terminal directly to a running runner pod's tmux session.
   help                  Print this message or the help of the given subcommand(s)
 ==== crux help -h ====
@@ -5142,5 +5208,6 @@ Commands:
                         controller.
   rex-setup             Install Crucible's Rex command-palette actions into `~/.config/rex` and
                         reload Rex.
+  rex-watch             Watch running runs and dynamically register per-run Rex host tunnels in Rex.
   attach                Attach the current terminal directly to a running runner pod's tmux session.
   help                  Print this message or the help of the given subcommand(s)

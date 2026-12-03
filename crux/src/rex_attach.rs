@@ -275,7 +275,7 @@ async fn read_initial_http_head(tcp: &mut TcpStream) -> Result<Vec<u8>, &'static
     }
 }
 
-async fn proxy_tcp_connection(
+pub(crate) async fn proxy_tcp_connection(
     mut tcp: TcpStream,
     bound: SocketAddr,
     ws_url: &str,

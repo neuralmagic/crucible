@@ -282,6 +282,10 @@ enum Command {
     )]
     RexSetup(crate::rex_setup::RexSetupArgs),
     #[command(
+        about = "Watch running runs and dynamically register per-run Rex host tunnels in Rex."
+    )]
+    RexWatch(crate::rex_watch::RexWatchArgs),
+    #[command(
         about = "Attach the current terminal directly to a running runner pod's tmux session."
     )]
     Attach(crate::attach::AttachArgs),
@@ -581,6 +585,10 @@ pub async fn run() -> Result<()> {
         }
         Command::RexSetup(args) => {
             crate::rex_setup::run(&args)?;
+            return Ok(());
+        }
+        Command::RexWatch(args) => {
+            crate::rex_watch::run(&cfg, &c, &args).await?;
             return Ok(());
         }
         Command::Attach(args) => {
