@@ -1,0 +1,52 @@
+[
+  {
+    "name": "llm-d-router",
+    "directory": "llm-d-router",
+    "upstream_repo": "llm-d/llm-d-router",
+    "target_repo": "opendatahub-io/llm-d-router",
+    "nightly": true
+  },
+  {
+    "name": "llm-d-batch-gateway",
+    "directory": "llm-d-batch-gateway",
+    "upstream_repo": "llm-d/llm-d-batch-gateway",
+    "target_repo": "opendatahub-io/batch-gateway",
+    "nightly": true
+  },
+  {
+    "name": "llm-d-async",
+    "directory": "llm-d-async",
+    "upstream_repo": "llm-d/llm-d-async",
+    "target_repo": "opendatahub-io/llm-d-async",
+    "nightly": true
+  },
+  {
+    "name": "llm-d-kv-cache",
+    "directory": "llm-d-kv-cache",
+    "upstream_repo": "llm-d/llm-d-kv-cache",
+    "target_repo": "opendatahub-io/llm-d-kv-cache",
+    "nightly": true
+  },
+  {
+    "name": "kv-cache-evictor",
+    "directory": "kv-cache-evictor",
+    "upstream_repo": "llm-d-incubation/kv-cache-evictor",
+    "target_repo": "opendatahub-io/kv-cache-evictor",
+    "nightly": true
+  },
+  {
+    "name": "modelexpress",
+    "directory": "modelexpress",
+    "upstream_repo": "ai-dynamo/modelexpress",
+    "target_repo": "opendatahub-io/modelexpress",
+    "pr_title": "chore: sync upstream ai-dynamo/modelexpress",
+    "nightly": true
+  },
+  {
+    "name": "praxis-ai-grid-operator",
+    "directory": "praxis-ai-grid-operator",
+    "upstream_repo": "praxis-proxy/grid",
+    "target_repo": "opendatahub-io/praxis-ai-grid-operator",
+    "nightly": true
+  }
+]

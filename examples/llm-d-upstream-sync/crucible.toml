@@ -1,0 +1,56 @@
+edition = 2
+
+[workspace]
+dir = "workspace"
+setup_cmd = "mkdir -p workspace"
+inject = ["repos.json", "prepare.py", "capture-merges.py", "post-merges.py"]
+
+[agent]
+backend = "openshell"
+harness = "claude"
+model = "rits/zai-org/glm-5-3"
+reasoning_effort = "low"
+sandbox_image = "quay.io/crucible-ai/sandbox-omnibus@sha256:7730654cc32e6d0f79a07fcb4b9fb0a4dc4d71c4546a83e3ab292af37a921071"
+goal = "Merge upstream llm-d repositories into opendatahub-io target branches without publishing."
+
+[agent.openshell]
+binaries = ["/usr/bin/git", "/usr/local/bin/go", "/usr/local/cargo/bin/cargo", "/usr/bin/python3"]
+endpoints = [
+    "github.com:443:read-only",
+    "proxy.golang.org:443:read-only",
+    "sum.golang.org:443:read-only",
+    "storage.googleapis.com:443:read-only",
+    "crates.io:443:read-only",
+    "index.crates.io:443:read-only",
+    "static.crates.io:443:read-only",
+]
+
+[[secret]]
+name = "github-app"
+kind = "opaque"
+path = "/var/run/crucible-git/token"
+
+[[secret]]
+name = "sync-commit-signing-key"
+kind = "file"
+path = "/run/secrets/sync-commit-signing-key"
+
+[[capabilities.secret]]
+name = "/var/run/crucible-git/token"
+context = "broker"
+system = "github.com"
+scope = "read the selected repositories, push sync/upstream-* branches, and open pull requests on opendatahub-io repositories"
+
+[[capabilities.secret]]
+name = "/run/secrets/sync-commit-signing-key"
+context = "broker"
+system = "git"
+scope = "sign opendatahub-io upstream sync merge commits"
+
+[outputs.draft-pr]
+count = 7
+target = { fixed = "opendatahub-io/*" }
+
+[workflow]
+type = "playbook"
+file = "workflow.star"

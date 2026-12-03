@@ -1,0 +1,5 @@
+*@llm-d-ic — llm-d upstream daily sync*
+{% if verdict == "fail" %}Action required: one or more sync tasks failed. Open the Crucible run for the repository, affected paths, and reason.
+{% else %}The daily upstream sync completed successfully.
+{% endif %}{% for task in tasks %}• `{{ task.name }}` — {{ task.status }}
+{% endfor %}
