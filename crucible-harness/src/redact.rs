@@ -9,9 +9,7 @@ use kingfisher_rules::RuleCacheConfig;
 use kingfisher_scanner::{RulesDatabase, Scanner, get_builtin_rules};
 use serde_json::Value;
 use std::borrow::Cow;
-#[cfg(feature = "kingfisher")]
 use std::ops::Range;
-#[cfg(feature = "kingfisher")]
 use std::sync::OnceLock;
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -28,8 +26,17 @@ pub const MIN_SECRET_CHARS: usize = 8;
 pub struct SecretRules(Arc<OnceLock<Option<Scanner>>>);
 
 #[cfg(not(feature = "kingfisher"))]
-#[derive(Clone, Default, Debug)]
-pub struct SecretRules(());
+#[derive(Clone, Default)]
+pub struct SecretRules(Arc<OnceLock<Option<Vec<regex::Regex>>>>);
+
+#[cfg(not(feature = "kingfisher"))]
+impl std::fmt::Debug for SecretRules {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretRules")
+            .field("compiled", &self.0.get().is_some())
+            .finish()
+    }
+}
 
 #[cfg(feature = "kingfisher")]
 impl std::fmt::Debug for SecretRules {
@@ -104,13 +111,68 @@ impl SecretRules {
 }
 
 #[cfg(not(feature = "kingfisher"))]
+fn compile_builtin() -> Option<Vec<regex::Regex>> {
+    const PATTERNS: &[&str] = &[
+        r"gh[pousr]_[A-Za-z0-9_]{36,}",
+        r"github_pat_[A-Za-z0-9_]{22,}",
+        r"(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}",
+        r#"(?i)aws_secret_access_key\s*[=:]\s*['"]?([A-Za-z0-9/+=]{40})['"]?"#,
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        r#"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----\\n(?:[^"\\]|\\.)*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#,
+        r"LS0tLS1CRUdJTi[A-Za-z0-9+/=]{20,}",
+        r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+        r#"(?i)(?:password|pwd)=([^;\s'"&]{8,})"#,
+        r"xox[baprs]-[A-Za-z0-9-]{10,}",
+        r"sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}",
+    ];
+    PATTERNS.iter().map(|p| regex::Regex::new(p).ok()).collect()
+}
+
+#[cfg(not(feature = "kingfisher"))]
 impl SecretRules {
     pub fn ready(&self) -> bool {
-        true
+        self.0.get_or_init(compile_builtin).is_some()
+    }
+
+    fn spans(&self, s: &str) -> Option<Vec<Range<usize>>> {
+        let rules = self.0.get_or_init(compile_builtin).as_ref()?;
+        let mut spans: Vec<Range<usize>> = Vec::new();
+        for re in rules {
+            for caps in re.captures_iter(s) {
+                let m = caps.get(1).or_else(|| caps.get(0))?;
+                let start = s.floor_char_boundary(m.start());
+                let end = s.ceil_char_boundary(m.end());
+                if start < end {
+                    spans.push(start..end);
+                }
+            }
+        }
+        spans.sort_by_key(|span| span.start);
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(spans.len());
+        for span in spans {
+            match merged.last_mut() {
+                Some(last) if span.start <= last.end => last.end = last.end.max(span.end),
+                _ => merged.push(span),
+            }
+        }
+        Some(merged)
     }
 
     fn mask<'a>(&self, s: Cow<'a, str>) -> Cow<'a, str> {
-        s
+        let spans = match self.spans(&s) {
+            Some(spans) if spans.is_empty() => return s,
+            Some(spans) => spans,
+            None => return Cow::Owned(MASK.to_string()),
+        };
+        let mut out = String::with_capacity(s.len());
+        let mut at = 0;
+        for span in spans {
+            out.push_str(&s[at..span.start]);
+            out.push_str(MASK);
+            at = span.end;
+        }
+        out.push_str(&s[at..]);
+        Cow::Owned(out)
     }
 }
 
@@ -634,7 +696,6 @@ mod tests {
     }
 
     /// Credentials the agent could find on its own. The PEM key is a throwaway ed25519 key.
-    #[cfg(feature = "kingfisher")]
     fn found_secrets() -> [(&'static str, String); 5] {
         let label = ["PRIVATE", "KEY"].join(" ");
         [
@@ -667,12 +728,10 @@ mod tests {
         ]
     }
 
-    #[cfg(feature = "kingfisher")]
     fn patterns() -> Redactor {
         Redactor::with_rules(SecretRules::default())
     }
 
-    #[cfg(feature = "kingfisher")]
     #[test]
     fn found_secrets_are_masked_in_a_tool_input_and_result() {
         let r = patterns();
@@ -714,7 +773,6 @@ mod tests {
         assert!(result.as_ref().unwrap().contains(MASK));
     }
 
-    #[cfg(feature = "kingfisher")]
     #[test]
     fn found_secrets_are_masked_in_their_json_escaped_and_base64_spellings() {
         let r = patterns();
@@ -731,7 +789,6 @@ mod tests {
         assert_eq!(r.text(&kubeconfig), format!("    client-key-data: {MASK}"));
     }
 
-    #[cfg(feature = "kingfisher")]
     fn base64_encode(bytes: &[u8]) -> String {
         const ALPHABET: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -752,7 +809,6 @@ mod tests {
         out
     }
 
-    #[cfg(feature = "kingfisher")]
     #[test]
     fn ordinary_text_and_hashes_pass_through_pattern_scrubbing_unchanged() {
         let r = patterns();
@@ -780,7 +836,6 @@ mod tests {
         assert!(matches!(r.event(&ev), Cow::Borrowed(_)));
     }
 
-    #[cfg(feature = "kingfisher")]
     #[test]
     fn registered_values_are_still_masked_alongside_pattern_findings() {
         let r = patterns();

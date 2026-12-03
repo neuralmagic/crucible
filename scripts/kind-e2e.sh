@@ -924,6 +924,13 @@ if [ -n "${CRUCIBLE_LINUX_BIN:-}" ]; then
     LOOP_BASE="${LOOP_BASE:-ubuntu:24.04}"
 elif [ "$(uname -s)" = Linux ] && [ "$HOST_ARCH" = "$NODE_ARCH" ]; then
     strip -o "$TOP/image/crucible" "$AUTORESEARCH_ENGINE"
+    if [ -z "${LOOP_BASE:-}" ] && [ -r /etc/os-release ]; then
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        case "${ID:-}" in
+            fedora) LOOP_BASE="fedora:${VERSION_ID:-43}" ;;
+        esac
+    fi
     LOOP_BASE="${LOOP_BASE:-ubuntu:24.04}"
 else
     log "building crucible for linux/$NODE_ARCH in rust:1-bookworm"

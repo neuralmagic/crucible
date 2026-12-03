@@ -11,7 +11,7 @@
 use crate::relay::{Caller, Relay};
 use anyhow::{Context, Result};
 use axum::body::Body;
-use crucible_crypto::x509::{OpenSslP384KeyPair, random_serial_number};
+use crucible_crypto::x509::{MlDsaCa, OpenSslP384KeyPair, random_serial_number};
 use hyper_util::rt::TokioIo;
 use openssl::ssl::{NameType, SniError, Ssl, SslAcceptor, SslContext, SslMethod};
 use openssl::x509::X509;
@@ -41,6 +41,7 @@ struct CachePoisoned;
 pub struct Mitm {
     ca: CertifiedIssuer<'static, OpenSslP384KeyPair>,
     ca_x509: X509,
+    ml_dsa_ca: Option<MlDsaCa>,
     contexts: Mutex<HashMap<String, SslContext>>,
     relay: Arc<Relay>,
 }
@@ -57,9 +58,12 @@ impl Mitm {
         let ca = CertifiedIssuer::self_signed(params, OpenSslP384KeyPair::generate()?)
             .context("minting the run CA")?;
         let ca_x509 = X509::from_der(ca.der()).context("parsing the run CA certificate")?;
+        let ml_dsa_ca = MlDsaCa::generate("crucible-git run CA (ML-DSA-65)")
+            .context("minting ML-DSA run CA")?;
         Ok(Self {
             ca,
             ca_x509,
+            ml_dsa_ca,
             contexts: Mutex::new(HashMap::new()),
             relay,
         })
@@ -67,7 +71,13 @@ impl Mitm {
 
     /// Write the CA certificate, and a bundle of the system's roots plus it, into `dir`.
     pub fn write(&self, dir: &Path) -> Result<()> {
-        let ca = self.ca.pem();
+        let mut ca = self.ca.pem();
+        if let Some(ml_ca) = &self.ml_dsa_ca {
+            if !ca.ends_with('\n') {
+                ca.push('\n');
+            }
+            ca.push_str(&ml_ca.pem().context("encoding ML-DSA run CA")?);
+        }
         std::fs::write(dir.join(crucible_contract::git::CA_FILE_NAME), &ca)
             .with_context(|| format!("writing the run CA into {}", dir.display()))?;
         let mut bundle = SYSTEM_ROOTS
@@ -115,6 +125,17 @@ impl Mitm {
         builder
             .set_private_key(key.as_pkey())
             .context("setting leaf private key")?;
+        if let Some(ml_ca) = &self.ml_dsa_ca {
+            let (ml_leaf, ml_key) = ml_ca
+                .mint_server_leaf(host)
+                .context("minting ML-DSA leaf certificate")?;
+            builder
+                .set_certificate(&ml_leaf)
+                .context("setting ML-DSA leaf certificate")?;
+            builder
+                .set_private_key(&ml_key)
+                .context("setting ML-DSA leaf private key")?;
+        }
         builder.set_alpn_select_callback(|_, client| {
             openssl::ssl::select_next_proto(b"\x08http/1.1", client)
                 .ok_or(openssl::ssl::AlpnError::NOACK)

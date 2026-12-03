@@ -16,6 +16,7 @@ tokio = { version = "1", features = ["rt", "net", "time", "io-util", "sync", "ma
 # Same version/features crucible and forge already pull, so forwarding adds no new tree entry.
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
 crucible-contract = { path = "../crucible-contract" }
+regex = "1"
 kingfisher-scanner = { version = "3.0.2", default-features = false, optional = true }
 # RuleCacheConfig only; the same pin kingfisher-scanner uses, so no new tree entry.
 kingfisher-rules = { version = "3.1", optional = true }

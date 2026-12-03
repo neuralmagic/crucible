@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+foreign-types = "0.3"
 openssl = "0.10"
 openssl-sys = "0.9"
 thiserror.workspace = true
