@@ -221,6 +221,40 @@ fn kind(call: &str, rule: &str, value: Option<&Value>) -> Result<WorkloadKind, R
         })
 }
 
+/// The `kind` of a call's manifest, refusing a manifest that is not a JSON object.
+fn manifest_kind<'a>(
+    call: &str,
+    args: &'a Map<String, Value>,
+) -> Result<Option<&'a Value>, Refusal> {
+    match args.get("manifest") {
+        Some(Value::Object(manifest)) => Ok(manifest.get("kind")),
+        None => Ok(None),
+        Some(other) => Err(Refusal::ReviewError {
+            tool: call.to_string(),
+            rule: "workload-create".to_string(),
+            error: format!(
+                "manifest must be a JSON object, got {}{}",
+                json_type(other),
+                match other {
+                    Value::String(_) => " (pass the object itself, not JSON encoded in a string)",
+                    _ => "",
+                }
+            ),
+        }),
+    }
+}
+
+fn json_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
 /// The Secrets and PersistentVolumeClaims a manifest names, wherever they appear: the server
 /// creates its pods with its own identity, so the caller must be able to read them itself.
 fn referenced(manifest: &Value) -> (Vec<String>, Vec<String>) {
@@ -325,11 +359,7 @@ fn tool_checks(
             "",
         )],
         "workload_plan" | "workload_submit" => {
-            let kind = kind(
-                tool,
-                "workload-create",
-                args.get("manifest").and_then(|m| m.get("kind")),
-            )?;
+            let kind = kind(tool, "workload-create", manifest_kind(tool, args)?)?;
             let mut checks = vec![
                 c.check(
                     "queue-use",
@@ -562,6 +592,48 @@ mod tests {
             shown(checks)[0],
             "queue-use kueue.x-k8s.io/localqueues/ get ns=team-b name=gpu"
         );
+    }
+
+    #[test]
+    fn a_manifest_that_is_not_an_object_is_refused_by_name_not_as_an_empty_kind() {
+        let job = json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "j"}});
+        for tool in ["workload_plan", "workload_submit"] {
+            let refusal = tool_checks_for(
+                &person(),
+                tool,
+                json!({"namespace": "team-b", "queue": "gpu", "manifest": job.to_string()}),
+            )
+            .unwrap_err();
+            assert_eq!(
+                refusal.to_string(),
+                format!(
+                    "{tool} refused: access check workload-create could not be made: manifest \
+                     must be a JSON object, got a string (pass the object itself, not JSON \
+                     encoded in a string)"
+                )
+            );
+            let refusal = tool_checks_for(
+                &person(),
+                tool,
+                json!({"namespace": "team-b", "queue": "gpu", "manifest": [job]}),
+            )
+            .unwrap_err();
+            assert!(
+                refusal
+                    .to_string()
+                    .ends_with("manifest must be a JSON object, got an array"),
+                "{refusal}"
+            );
+            assert!(
+                tool_checks_for(
+                    &person(),
+                    tool,
+                    json!({"namespace": "team-b", "queue": "gpu", "manifest": job}),
+                )
+                .is_ok(),
+                "{tool}"
+            );
+        }
     }
 
     /// Anyone who may submit to a queue may describe it and its hardware: the one check is `get`
