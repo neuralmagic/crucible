@@ -103,6 +103,21 @@ impl VtBackend {
         self.vt.resize(cols, rows, 8, 16).is_ok()
     }
 
+    fn scroll_delta(&mut self, delta: isize) {
+        self.vt
+            .scroll_viewport(ghostty_vt::terminal::ScrollViewport::Delta(delta));
+    }
+
+    fn scroll_top(&mut self) {
+        self.vt
+            .scroll_viewport(ghostty_vt::terminal::ScrollViewport::Top);
+    }
+
+    fn scroll_bottom(&mut self) {
+        self.vt
+            .scroll_viewport(ghostty_vt::terminal::ScrollViewport::Bottom);
+    }
+
     fn snapshot(&mut self, fallback_cols: u16, fallback_rows: u16) -> Option<TerminalFrame> {
         let snapshot = self.render_state.update(&self.vt).ok()?;
         let cols = snapshot.cols().unwrap_or(fallback_cols);
@@ -160,6 +175,7 @@ impl VtBackend {
 #[cfg(target_arch = "wasm32")]
 struct VtBackend {
     parser: vt100::Parser,
+    scrollback: usize,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -167,6 +183,7 @@ impl VtBackend {
     fn new(cols: u16, rows: u16) -> Result<Self, String> {
         Ok(Self {
             parser: vt100::Parser::new(rows, cols, 1000),
+            scrollback: 0,
         })
     }
 
@@ -178,6 +195,26 @@ impl VtBackend {
     fn resize(&mut self, cols: u16, rows: u16) -> bool {
         self.parser.set_size(rows, cols);
         true
+    }
+
+    fn scroll_delta(&mut self, delta: isize) {
+        if delta < 0 {
+            self.scrollback = self.scrollback.saturating_add(delta.unsigned_abs());
+        } else {
+            self.scrollback = self.scrollback.saturating_sub(delta as usize);
+        }
+        self.parser.set_scrollback(self.scrollback);
+        self.scrollback = self.parser.screen().scrollback();
+    }
+
+    fn scroll_top(&mut self) {
+        self.parser.set_scrollback(usize::MAX);
+        self.scrollback = self.parser.screen().scrollback();
+    }
+
+    fn scroll_bottom(&mut self) {
+        self.scrollback = 0;
+        self.parser.set_scrollback(0);
     }
 
     fn snapshot(&mut self, _fallback_cols: u16, _fallback_rows: u16) -> Option<TerminalFrame> {
@@ -305,6 +342,7 @@ pub(crate) struct TerminalSession {
     frame: TerminalFrame,
     cols: u16,
     rows: u16,
+    wheel_accum: f32,
     out_tx: Option<mpsc::UnboundedSender<Outbound>>,
     in_rx: Option<mpsc::UnboundedReceiver<Inbound>>,
 }
@@ -326,6 +364,7 @@ impl TerminalSession {
             },
             cols,
             rows,
+            wheel_accum: 0.0,
             out_tx: None,
             in_rx: None,
         };
@@ -432,11 +471,53 @@ impl TerminalSession {
         }
     }
 
+    pub(crate) fn scroll_wheel(&mut self, dy: f32, line_height: f32) -> bool {
+        if line_height <= 0.0 || !dy.is_finite() {
+            return false;
+        }
+        self.wheel_accum += dy;
+        let steps = (self.wheel_accum / line_height).trunc() as isize;
+        if steps == 0 {
+            return true;
+        }
+        self.wheel_accum -= (steps as f32) * line_height;
+        self.backend.scroll_delta(-steps);
+        self.refresh_frame();
+        true
+    }
+
     pub(crate) fn send_key(&mut self, ev: &KeyEvent) -> bool {
+        if ev.mods.shift && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd {
+            let half = isize::try_from((self.rows / 2).max(1)).unwrap_or(1);
+            match ev.key {
+                Key::PageUp => {
+                    self.backend.scroll_delta(-half);
+                    self.refresh_frame();
+                    return true;
+                }
+                Key::PageDown => {
+                    self.backend.scroll_delta(half);
+                    self.refresh_frame();
+                    return true;
+                }
+                Key::Home => {
+                    self.backend.scroll_top();
+                    self.refresh_frame();
+                    return true;
+                }
+                Key::End => {
+                    self.backend.scroll_bottom();
+                    self.refresh_frame();
+                    return true;
+                }
+                _ => {}
+            }
+        }
         let Some(bytes) = encode_key_event(ev) else {
             return false;
         };
         if let Some(tx) = &self.out_tx {
+            self.backend.scroll_bottom();
             let _ = tx.send(Outbound::Input(bytes));
             return true;
         }
@@ -700,6 +781,7 @@ pub(crate) struct LogPagerState {
     pub(crate) rows: u16,
     pub(crate) scroll_offset: usize,
     pub(crate) follow: bool,
+    wheel_accum: f32,
 }
 
 impl Default for LogPagerState {
@@ -709,6 +791,7 @@ impl Default for LogPagerState {
             rows: DEFAULT_ROWS,
             scroll_offset: 0,
             follow: true,
+            wheel_accum: 0.0,
         }
     }
 }
@@ -717,6 +800,40 @@ impl LogPagerState {
     pub(crate) fn resize(&mut self, cols: u16, rows: u16) {
         self.cols = cols.max(MIN_COLS);
         self.rows = rows.max(MIN_ROWS);
+    }
+
+    pub(crate) fn scroll_wheel(&mut self, dy: f32, line_height: f32, total_lines: usize) -> bool {
+        if line_height <= 0.0 || !dy.is_finite() {
+            return false;
+        }
+        self.wheel_accum += dy;
+        let steps = (self.wheel_accum / line_height).trunc() as isize;
+        if steps == 0 {
+            return true;
+        }
+        self.wheel_accum -= (steps as f32) * line_height;
+        let visible = usize::from(self.rows.max(1));
+        let max_offset = total_lines.saturating_sub(visible);
+        if self.follow {
+            self.scroll_offset = 0;
+        } else {
+            self.scroll_offset = self.scroll_offset.min(max_offset);
+        }
+        if steps > 0 {
+            self.scroll_offset = self
+                .scroll_offset
+                .saturating_add(steps as usize)
+                .min(max_offset);
+            if self.scroll_offset > 0 {
+                self.follow = false;
+            }
+        } else {
+            self.scroll_offset = self.scroll_offset.saturating_sub(steps.unsigned_abs());
+            if self.scroll_offset == 0 {
+                self.follow = true;
+            }
+        }
+        true
     }
 
     pub(crate) fn toggle_follow(&mut self) {
@@ -992,5 +1109,37 @@ mod tests {
         assert!(pager.follow);
         let (_, start, end) = pager.render_lines(&lines);
         assert_eq!((start, end), (3, 8));
+
+        assert!(pager.scroll_wheel(32.0, 16.0, lines.len()));
+        assert!(!pager.follow);
+        let (_, start, end) = pager.render_lines(&lines);
+        assert_eq!((start, end), (1, 6));
+
+        assert!(pager.scroll_wheel(-32.0, 16.0, lines.len()));
+        assert!(pager.follow);
+        let (_, start, end) = pager.render_lines(&lines);
+        assert_eq!((start, end), (3, 8));
+    }
+
+    #[test]
+    fn ghostty_vt_scroll_wheel_navigates_scrollback() {
+        let mut session = TerminalSession::new_offline("r1".into(), 40, 5).expect("vt init");
+        for i in 1..=12 {
+            session.feed(format!("row-{i}\r\n").as_bytes());
+        }
+        let bottom_first: String = session.frame().lines[0]
+            .spans
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert!(bottom_first.starts_with("row-9"), "{bottom_first:?}");
+
+        assert!(session.scroll_wheel(64.0, 16.0));
+        let scrolled_first: String = session.frame().lines[0]
+            .spans
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert!(scrolled_first.starts_with("row-5"), "{scrolled_first:?}");
     }
 }

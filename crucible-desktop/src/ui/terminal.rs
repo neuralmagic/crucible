@@ -272,6 +272,15 @@ fn viewport(
                 return true;
             }
             false
+        })
+        .on_wheel(|app: &mut App, ev: rune::WheelEvent, tx: &mut Tx| {
+            if let Some(term) = &mut app.terminal
+                && term.scroll_wheel(ev.dy, CELL_H)
+            {
+                tx.live_only();
+                return true;
+            }
+            false
         });
 
     for (idx, line) in frame.lines.iter().enumerate() {
@@ -313,6 +322,13 @@ pub(crate) fn log_pager_view(lines: &[&str], font_family: Family, app: &App, p: 
         })
         .on_key(move |app: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
             if app.log_pager.handle_key(ev, total) {
+                tx.live_only();
+                return true;
+            }
+            false
+        })
+        .on_wheel(move |app: &mut App, ev: rune::WheelEvent, tx: &mut Tx| {
+            if app.log_pager.scroll_wheel(ev.dy, CELL_H, total) {
                 tx.live_only();
                 return true;
             }
