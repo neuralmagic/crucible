@@ -20,6 +20,7 @@ import {
   SplitPane,
 } from '../ui';
 import {
+  CheckField,
   FormActions,
   FormError,
   FormGrid,
@@ -38,6 +39,7 @@ import { DeleteDraftDialog } from './DeleteDraftDialog';
 import { RenameDraftDialog } from './RenameDraftDialog';
 import { PlaybookParamFields } from './PlaybookParamFields';
 import { SharesSection } from './SharesSection';
+import { DraftWatchdogPanel } from './DraftWatchdogPanel';
 import { PackDispatchNotice } from './PackDispatchNotice';
 import { ImagePickerField } from './ImagePickerField';
 import { readSandboxImage, setSandboxImage } from './imagePicker';
@@ -160,6 +162,11 @@ function DraftStudio({ id }: { id: string }) {
   const [maxCost, setMaxCost] = useState(DEFAULT_MAX_COST);
   const [maxTime, setMaxTime] = useState(DEFAULT_MAX_TIME);
   const [agent, setAgent] = useState<AgentPick>(NO_AGENT_PICK);
+  const [watchdogOn, setWatchdogOn] = useState(false);
+  const [watchdogAttempts, setWatchdogAttempts] = useState(3);
+  const [watchdogCost, setWatchdogCost] = useState(10);
+  const [watchdogTime, setWatchdogTime] = useState('2h');
+  const [watchdogRefresh, setWatchdogRefresh] = useState(0);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<ReadonlyMap<string, string>>(NO_ERRORS);
 
@@ -296,9 +303,26 @@ function DraftStudio({ id }: { id: string }) {
     try {
       const ack = await launch.mutateAsync({
         params: { path: { id } },
-        body: draftLaunchBody(specs, values, { maxCost, maxTime, schemaDigest }, agent),
+        body: draftLaunchBody(
+          specs,
+          values,
+          { maxCost, maxTime, schemaDigest },
+          agent,
+          watchdogOn
+            ? {
+                max_attempts: watchdogAttempts,
+                max_cost: watchdogCost,
+                max_time: watchdogTime.trim(),
+              }
+            : undefined
+        ),
       });
-      void navigate(`/playbook-runs/${encodeURIComponent(ack.key)}`);
+      if (watchdogOn) {
+        // The panel polls the draft's watchdog; stay here so the loop is visible from the start.
+        setWatchdogRefresh((previous) => previous + 1);
+      } else {
+        void navigate(`/playbook-runs/${encodeURIComponent(ack.key)}`);
+      }
     } catch (err: unknown) {
       const rejection = mapServerRejection(
         err,
@@ -746,6 +770,53 @@ function DraftStudio({ id }: { id: string }) {
                   }}
                 />
               </FormGrid>
+              <CheckField
+                id="studio-watchdog"
+                label="Watchdog this draft"
+                checked={watchdogOn}
+                onChange={setWatchdogOn}
+                description="If a run fails, the controller repairs the draft and relaunches it until the playbook passes or the caps below stop the loop."
+              />
+              {watchdogOn ? (
+                <FormGrid>
+                  <NumberInputField
+                    id="studio-watchdog-attempts"
+                    label="Relaunches"
+                    value={watchdogAttempts}
+                    onChange={setWatchdogAttempts}
+                    hint={
+                      caps.data === undefined
+                        ? undefined
+                        : `This controller caps a watchdog at ${caps.data.watchdog_max_attempts}.`
+                    }
+                  />
+                  <NumberInputField
+                    id="studio-watchdog-cost"
+                    label="Watchdog budget (USD)"
+                    value={watchdogCost}
+                    onChange={(next) => {
+                      setWatchdogCost(clampCeiling(next, caps.data?.watchdog_max_cost ?? null));
+                    }}
+                    hint={
+                      caps.data === undefined
+                        ? undefined
+                        : `This controller caps it at ${caps.data.watchdog_max_cost}.`
+                    }
+                  />
+                  <TextField
+                    id="studio-watchdog-time"
+                    label="Watchdog wall clock"
+                    mono
+                    value={watchdogTime}
+                    onChange={setWatchdogTime}
+                    hint={
+                      caps.data === undefined
+                        ? undefined
+                        : `This controller caps it at ${caps.data.watchdog_max_time}.`
+                    }
+                  />
+                </FormGrid>
+              ) : null}
             </SectionBody>
             {launchError === null ? null : (
               <SectionBody>
@@ -774,6 +845,8 @@ function DraftStudio({ id }: { id: string }) {
           </>
         )}
       </Section>
+
+      <DraftWatchdogPanel draftId={id} refreshKey={watchdogRefresh} />
 
       <Section>
         <SectionHeader title="Graduate" />

@@ -186,11 +186,18 @@ export function isDirty(state: StudioState): boolean {
 /// The body of a draft test-fire: the trimmed form values (a blank optional stays out, a blank
 /// required goes so the endpoint answers for it), the ceilings, the digest the form was rendered
 /// against, and the provider pin when one was picked.
+export interface WatchdogLaunch {
+  max_attempts: number;
+  max_cost: number;
+  max_time: string;
+}
+
 export function draftLaunchBody(
   specs: readonly ParamFieldSpec[],
   values: Readonly<Record<string, string>>,
   ceilings: { maxCost: number; maxTime: string; schemaDigest: string | null },
-  agent: AgentPick
+  agent: AgentPick,
+  watchdog?: WatchdogLaunch
 ): LaunchDraftBody {
   const params = trimmedParams(specs, values);
   return {
@@ -199,6 +206,7 @@ export function draftLaunchBody(
     max_time: ceilings.maxTime.trim(),
     schema_digest: ceilings.schemaDigest ?? undefined,
     ...agentPickFields(agent),
+    ...(watchdog === undefined ? {} : { watchdog }),
   };
 }
 

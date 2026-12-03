@@ -153,7 +153,12 @@ impl CoDraft {
              `crucible-playbooks://` link that opens the run in the human's desktop tracker. Give \
              them that link on a line of its own. When they ask you to watch the run, open it for \
              them with `open '<link>'`; the tracker follows it live. `crucible_playbook_run` \
-             reads the launch back, with the same link.\n\n",
+             reads the launch back, with the same link.\n\n\
+             A long development loop can run without anyone at the keyboard: pass \
+             `watchdog_cost` (and optionally `watchdog_attempts` / `watchdog_time`) to \
+             `crucible_draft_launch`, and on a failed run the controller repairs the draft, saves \
+             a new version and relaunches, until the pack passes or the caps stop it. The draft's \
+             studio shows what each repair turn did and has the stop button.\n\n",
         );
         out.push_str(
             "## If a call 403s\n\n\

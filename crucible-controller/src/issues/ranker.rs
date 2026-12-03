@@ -70,14 +70,11 @@
 use crate::client::Db;
 use crate::config::ControllerCfg;
 use crate::issues::model::Issue;
-use crate::playbooks::providers::{InferenceProtocol, ProviderKind, ResolvedDispatch};
+use crate::model_call::{self, Candidate, Target};
 use crate::wire_enum::wire_enum;
 use anyhow::{Context, Result, bail};
 use crucible_contract::Tier;
-use genai::adapter::AdapterKind;
-use genai::chat::{ChatOptions, ChatRequest, ReasoningEffort};
-use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
-use genai::{Client, ModelIden, ServiceTarget};
+use genai::chat::{ChatOptions, ReasoningEffort};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -86,10 +83,6 @@ const RANK_PROMPT: &str = include_str!("prompts/rank-prompt.md");
 /// Total attempts for one ranking call: the initial try plus one bounded retry on a malformed
 /// verdict. Never more — a wedged ranker must not stall reconcile.
 const MAX_ATTEMPTS: u32 = 2;
-
-/// Vertex needs a `cloud-platform`-scoped OAuth2 access token (matches
-/// `crucible::openshell::provider::mint_vertex_token`'s scope).
-const VERTEX_SCOPES: &[&str] = &["https://www.googleapis.com/auth/cloud-platform"];
 
 /// The default response cap (`CONTROLLER_RANKER_MAX_TOKENS`). A thinking-plus-text budget on
 /// Claude: room for adaptive thinking *and* the one-line JSON verdict. Raised from an earlier 300
@@ -189,14 +182,6 @@ fn render_prompt(title: &str, body: &str, labels: &[String]) -> String {
         .replace("{{BODY}}", body)
 }
 
-fn vertex_project() -> String {
-    std::env::var("ANTHROPIC_VERTEX_PROJECT_ID").unwrap_or_default()
-}
-
-fn vertex_region() -> String {
-    std::env::var("CLOUD_ML_REGION").unwrap_or_else(|_| "global".to_string())
-}
-
 /// The ambient ranker's genai model string, used when no provider is registered. The `vertex::` namespace selects genai's Vertex adapter;
 /// the bare remainder is the Vertex model ID (current-generation Claude models use the bare
 /// first-party ID on Vertex). Sonnet, not Opus, by design: the ranking call is a bounded
@@ -248,139 +233,6 @@ fn ranker_temperature() -> Option<f64> {
     }
 }
 
-/// The Vertex AI base URL for a project/region. `global` uses the un-prefixed host (Google's
-/// convention, and genai's); any other region uses the region-prefixed one. Trailing slash
-/// because genai's adapters `Url::join` their path suffix onto the base.
-fn vertex_base(project: &str, region: &str) -> String {
-    if region == "global" {
-        format!("https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/")
-    } else {
-        format!(
-            "https://{region}-aiplatform.googleapis.com/v1/projects/{project}/locations/{region}/"
-        )
-    }
-}
-
-/// Normalize a registered endpoint into a genai endpoint base. genai's adapters append their path
-/// (`chat/completions`, `messages`) with `Url::join`, whose RFC 3986 semantics *replace* the last
-/// path segment unless the base ends in `/` — so `http://vllm:8000/v1` would silently become
-/// `http://vllm:8000/chat/completions` without this.
-fn custom_base(url: &str) -> String {
-    format!("{}/", url.trim_end_matches('/'))
-}
-
-/// Where one ranking call goes.
-#[derive(Clone, PartialEq, Eq)]
-enum Target {
-    /// Vertex on the deployment's ADC. `model` is handed to genai as-is, so the ambient
-    /// `vertex::`-namespaced string and a registered bare model ID both work.
-    Vertex { model: String },
-    /// Any adapter reached with a static key at a known base.
-    Keyed {
-        adapter: AdapterKind,
-        base: String,
-        key: String,
-        model: String,
-    },
-}
-
-/// Never prints the key.
-impl std::fmt::Debug for Target {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Target::Vertex { model } => f.debug_struct("Vertex").field("model", model).finish(),
-            Target::Keyed {
-                adapter,
-                base,
-                model,
-                ..
-            } => f
-                .debug_struct("Keyed")
-                .field("adapter", adapter)
-                .field("base", base)
-                .field("model", model)
-                .finish(),
-        }
-    }
-}
-
-/// One entry of the ranking chain: what to call, and the name failures are reported under.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Candidate {
-    label: String,
-    target: Target,
-}
-
-/// The adapter and base URL a provider is reached at, or `None` for Vertex, which is reached
-/// through ADC rather than a base and a key.
-fn keyed_route(dispatch: &ResolvedDispatch) -> Result<Option<(AdapterKind, String)>> {
-    let provider = &dispatch.provider;
-    Ok(Some(match provider.kind {
-        ProviderKind::Vertex => return Ok(None),
-        ProviderKind::Anthropic => (
-            AdapterKind::Anthropic,
-            "https://api.anthropic.com/v1/".to_string(),
-        ),
-        ProviderKind::OpenAi => (
-            AdapterKind::OpenAI,
-            "https://api.openai.com/v1/".to_string(),
-        ),
-        ProviderKind::Custom => {
-            let endpoint = provider
-                .endpoint
-                .as_ref()
-                .with_context(|| format!("custom provider {} has no endpoint", provider.id))?;
-            match endpoint.protocol {
-                InferenceProtocol::Messages => (
-                    AdapterKind::Anthropic,
-                    format!("{}v1/", custom_base(&endpoint.url)),
-                ),
-                InferenceProtocol::ChatCompletions => {
-                    (AdapterKind::OpenAI, custom_base(&endpoint.url))
-                }
-                InferenceProtocol::Responses => {
-                    (AdapterKind::OpenAIResp, custom_base(&endpoint.url))
-                }
-                InferenceProtocol::SystemOne | InferenceProtocol::Decisions => bail!(
-                    "custom provider {} speaks {}, which ranks nothing",
-                    provider.id,
-                    endpoint.protocol.as_str()
-                ),
-            }
-        }
-    }))
-}
-
-/// The key a provider's registered secret holds, read through the same path a pod's delivery
-/// takes. Empty for a provider that names no secret (an unauthenticated in-cluster endpoint ignores
-/// the header).
-async fn provider_key(db: &Db, cfg: &ControllerCfg, dispatch: &ResolvedDispatch) -> Result<String> {
-    let key = crate::secrets::deliver::model_key(
-        db.pool(),
-        cfg.secret_provider.as_ref(),
-        &dispatch.inference(),
-    )
-    .await?
-    .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
-    Ok(key.unwrap_or_default())
-}
-
-async fn candidate(db: &Db, cfg: &ControllerCfg, dispatch: &ResolvedDispatch) -> Result<Candidate> {
-    let label = format!("{}/{}", dispatch.provider.id, dispatch.model);
-    let target = match keyed_route(dispatch)? {
-        None => Target::Vertex {
-            model: dispatch.model.clone(),
-        },
-        Some((adapter, base)) => Target::Keyed {
-            adapter,
-            base,
-            key: provider_key(db, cfg, dispatch).await?,
-            model: dispatch.model.clone(),
-        },
-    };
-    Ok(Candidate { label, target })
-}
-
 /// The ranking chain for an issue, and the reasons any entry was dropped on the way. An empty
 /// registry answers the ambient Vertex model.
 async fn candidates(
@@ -407,55 +259,12 @@ async fn candidates(
     let mut out = Vec::with_capacity(chain.len());
     let mut dropped = Vec::new();
     for dispatch in &chain {
-        match candidate(db, cfg, dispatch).await {
+        match model_call::candidate(db, cfg, dispatch).await {
             Ok(c) => out.push(c),
             Err(e) => dropped.push(format!("{}: {e:#}", dispatch.provider.id)),
         }
     }
     Ok((out, dropped))
-}
-
-/// Map a target onto genai's [`ServiceTarget`], minting a Vertex token only for a Vertex target.
-async fn resolve_target(
-    target: Target,
-    requested: ServiceTarget,
-) -> genai::resolver::Result<ServiceTarget> {
-    match target {
-        Target::Keyed {
-            adapter,
-            base,
-            key,
-            model,
-        } => Ok(ServiceTarget {
-            endpoint: Endpoint::from_owned(base),
-            auth: AuthData::from_single(key),
-            model: ModelIden::new(adapter, model),
-        }),
-        Target::Vertex { .. } => {
-            let token = mint_vertex_token()
-                .await
-                .map_err(|e| genai::resolver::Error::Custom(format!("{e:#}")))?;
-            Ok(ServiceTarget {
-                endpoint: Endpoint::from_owned(vertex_base(&vertex_project(), &vertex_region())),
-                auth: AuthData::from_single(token),
-                model: ModelIden::new(AdapterKind::Vertex, requested.model.model_name),
-            })
-        }
-    }
-}
-
-/// Mint a `cloud-platform`-scoped Vertex access token from ADC (genai's vertex adapter expects
-/// a pre-minted bearer; it does not resolve ADC itself).
-async fn mint_vertex_token() -> Result<String> {
-    let provider = gcp_auth::provider().await.context(
-        "resolve GCP ADC for the ranker (run `gcloud auth application-default login`, or set \
-         GOOGLE_APPLICATION_CREDENTIALS to a service-account key)",
-    )?;
-    let token = provider
-        .token(VERTEX_SCOPES)
-        .await
-        .context("mint a cloud-platform-scoped Vertex access token for the ranker")?;
-    Ok(token.as_str().to_string())
 }
 
 /// Run one bounded ranking call for an issue down its provider chain. Never an error: a ranker that
@@ -523,43 +332,8 @@ fn build_chat_options() -> ChatOptions {
 /// counts only — the `usage.cost`/`cost_usd` some OpenAI-compatible servers report never
 /// survives normalization.
 async fn call_ranker(target: &Target, prompt: &str) -> Result<(String, Option<f64>)> {
-    let model = match target {
-        Target::Vertex { model } | Target::Keyed { model, .. } => model.clone(),
-    };
-    type TargetFuture = std::pin::Pin<
-        Box<dyn std::future::Future<Output = genai::resolver::Result<ServiceTarget>> + Send>,
-    >;
-    let resolved = target.clone();
-    let client = Client::builder()
-        .with_service_target_resolver(ServiceTargetResolver::from_resolver_async_fn(
-            move |requested: ServiceTarget| -> TargetFuture {
-                Box::pin(resolve_target(resolved.clone(), requested))
-            },
-        ))
-        .build()
-        .context("building the genai client")?;
     let options = build_chat_options();
-    let res = client
-        .exec_chat(&*model, ChatRequest::from_user(prompt), Some(&options))
-        .await
-        .with_context(|| format!("ranking call via genai (model `{model}`)"))?;
-    let envelope_cost = res.captured_raw_body.as_ref().and_then(extract_usage_cost);
-    let text = res
-        .first_text()
-        .with_context(|| format!("no text content in the ranking response: {res:?}"))?
-        .to_string();
-    Ok((text, envelope_cost))
-}
-
-/// A USD cost from the response's `usage` object, if the server reports one (`usage.cost` or
-/// `usage.cost_usd` — some OpenAI-compatible servers do; Vertex and vLLM report token counts
-/// only, in which case the caller falls back to the configured estimate).
-fn extract_usage_cost(payload: &serde_json::Value) -> Option<f64> {
-    let usage = payload.get("usage")?;
-    usage
-        .get("cost_usd")
-        .and_then(|c| c.as_f64())
-        .or_else(|| usage.get("cost").and_then(|c| c.as_f64()))
+    model_call::chat_once(target, prompt, &options).await
 }
 
 /// Strip a markdown code fence, if the model wrapped its JSON in one (`analyze/rank.nu`'s
@@ -606,6 +380,9 @@ fn parse_verdict(raw: &str, envelope_cost: Option<f64>) -> Result<Verdict> {
 // `CONTROLLER_RANKER_*` knobs — see the note on `crate::ENV_LOCK`.
 mod tests {
     use crate::issues::ranker::*;
+    use crate::model_call::keyed_route;
+    use crate::playbooks::providers::{InferenceProtocol, ProviderKind, ResolvedDispatch};
+    use genai::adapter::AdapterKind;
 
     #[test]
     fn content_hash_is_stable_and_order_independent_over_labels() {
@@ -764,46 +541,6 @@ mod tests {
     #[test]
     fn parse_verdict_rejects_non_json() {
         assert!(parse_verdict("not json at all", None).is_err());
-    }
-
-    #[test]
-    fn extract_usage_cost_reads_cost_usd_or_cost() {
-        let with_cost = serde_json::json!({"usage": {"prompt_tokens": 10, "cost": 0.02}});
-        assert_eq!(extract_usage_cost(&with_cost), Some(0.02));
-        let tokens_only =
-            serde_json::json!({"usage": {"prompt_tokens": 10, "completion_tokens": 5}});
-        assert_eq!(extract_usage_cost(&tokens_only), None);
-        assert_eq!(extract_usage_cost(&serde_json::json!({})), None);
-    }
-
-    #[test]
-    fn vertex_base_prefixes_the_region_except_global() {
-        assert_eq!(
-            vertex_base("proj-x", "us-east5"),
-            "https://us-east5-aiplatform.googleapis.com/v1/projects/proj-x/locations/us-east5/"
-        );
-        assert_eq!(
-            vertex_base("proj-x", "global"),
-            "https://aiplatform.googleapis.com/v1/projects/proj-x/locations/global/"
-        );
-    }
-
-    #[test]
-    fn custom_base_always_ends_with_one_slash() {
-        // genai `Url::join`s `chat/completions` onto the base; without the trailing slash the
-        // `/v1` segment would be silently replaced.
-        assert_eq!(
-            custom_base("http://vllm.local:8000/v1"),
-            "http://vllm.local:8000/v1/"
-        );
-        assert_eq!(
-            custom_base("http://vllm.local:8000/v1/"),
-            "http://vllm.local:8000/v1/"
-        );
-        assert_eq!(
-            custom_base("http://127.0.0.1:9999"),
-            "http://127.0.0.1:9999/"
-        );
     }
 
     #[test]
@@ -1259,16 +996,5 @@ mod tests {
             route(InferenceProtocol::Responses, "http://vllm:8000/v1"),
             (AdapterKind::OpenAIResp, "http://vllm:8000/v1/".to_string())
         );
-    }
-
-    #[test]
-    fn target_debug_never_prints_the_key() {
-        let t = Target::Keyed {
-            adapter: AdapterKind::Anthropic,
-            base: "https://gw/v1/".to_string(),
-            key: "sk-secret".to_string(),
-            model: "m".to_string(),
-        };
-        assert!(!format!("{t:?}").contains("sk-secret"));
     }
 }

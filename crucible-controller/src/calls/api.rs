@@ -797,6 +797,7 @@ mod tests {
             playbook_caps: crate::config::PlaybookCaps {
                 max_cost: 10.0,
                 max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+                watchdog: Default::default(),
             },
             scratch_dir: std::env::temp_dir().join(format!("calls-{}", uuid::Uuid::now_v7())),
             ..ApiState::test(Db::new(pool))

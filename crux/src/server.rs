@@ -288,7 +288,11 @@ impl CrucibleMcp {
         crucible-playbooks:// link that opens it in the user's desktop tracker. Pass \
         schema_digest to be refused rather than launched if a save landed since you read it. \
         Pass provider (and optionally model) to run the pack's agent tasks on a registered \
-        inference provider instead of the crucible.toml [agent] harness and model."
+        inference provider instead of the crucible.toml [agent] harness and model. Pass \
+        watchdog_cost (with optional watchdog_attempts and watchdog_time) to keep the controller \
+        watching the run: on a failed run it repairs the draft and relaunches, until the playbook \
+        passes or the caps stop it. The studio's watchdog panel shows the repair turn's activity \
+        and can stop it."
     )]
     async fn crucible_draft_launch(&self, Parameters(a): Parameters<DraftLaunch>) -> String {
         self.run(&a).await

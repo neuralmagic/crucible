@@ -198,6 +198,7 @@ const DEFAULT_LOOP_RUN_MAX_AGE_HOURS: u64 = 24;
 pub struct PlaybookCaps {
     pub max_cost: f64,
     pub max_time: crate::model::MaxTime,
+    pub watchdog: WatchdogCaps,
 }
 
 impl Default for PlaybookCaps {
@@ -205,9 +206,39 @@ impl Default for PlaybookCaps {
         PlaybookCaps {
             max_cost: default_playbook_max_cost_cap(),
             max_time: crate::model::MaxTime::hours(DEFAULT_PLAYBOOK_MAX_TIME_HOURS),
+            watchdog: WatchdogCaps::default(),
         }
     }
 }
+
+/// The admin bounds on a development watchdog: how many relaunches it may make, what the loop
+/// may spend in total, and how long it may run. The launcher asks within these; the caps are the
+/// only bound, exactly as a launch's own ceilings are.
+#[derive(Debug, Clone)]
+pub struct WatchdogCaps {
+    pub max_attempts: u32,
+    pub max_cost: f64,
+    pub max_time: crate::model::MaxTime,
+}
+
+impl Default for WatchdogCaps {
+    fn default() -> Self {
+        WatchdogCaps {
+            max_attempts: DEFAULT_WATCHDOG_MAX_ATTEMPTS,
+            max_cost: DEFAULT_WATCHDOG_MAX_COST_USD,
+            max_time: crate::model::MaxTime::hours(DEFAULT_WATCHDOG_MAX_TIME_HOURS),
+        }
+    }
+}
+
+/// The watchdog's admin defaults/ceilings: a development loop, not an unattended production
+/// program, so the bounds are deliberately small.
+const DEFAULT_WATCHDOG_MAX_ATTEMPTS: u32 = 5;
+const DEFAULT_WATCHDOG_MAX_COST_USD: f64 = 25.0;
+const DEFAULT_WATCHDOG_MAX_TIME_HOURS: u64 = 12;
+/// The repair turn's response cap, in tokens. A changed-file map for a small pack fits; a model
+/// that would need more is a pack too large to repair in-process, and the loop stops instead.
+const DEFAULT_WATCHDOG_MAX_TOKENS: u32 = 16_384;
 /// The loop-pod control-bridge port, matching `crucible::deploy::render`'s `CONTROL_PORT`.
 fn default_control_port() -> u16 {
     7777
@@ -691,6 +722,41 @@ pub struct ControllerCfg {
         default_value_t = crate::model::MaxTime::hours(DEFAULT_PLAYBOOK_MAX_TIME_HOURS)
     )]
     pub playbook_max_time_cap: crate::model::MaxTime,
+    /// The most relaunches one development watchdog may make. A launcher asks within this; the
+    /// watchdog stops itself at the bound.
+    #[arg(
+        long = "playbook-watchdog-max-attempts",
+        env = "CONTROLLER_PLAYBOOK_WATCHDOG_MAX_ATTEMPTS",
+        default_value_t = DEFAULT_WATCHDOG_MAX_ATTEMPTS
+    )]
+    pub playbook_watchdog_max_attempts: u32,
+    /// The total the watchdog loop may spend, in USD: relaunch runs plus repair turns. A
+    /// launcher's watchdog budget is bounded by this.
+    #[arg(
+        long = "playbook-watchdog-max-cost",
+        env = "CONTROLLER_PLAYBOOK_WATCHDOG_MAX_COST_USD",
+        default_value_t = DEFAULT_WATCHDOG_MAX_COST_USD
+    )]
+    pub playbook_watchdog_max_cost: f64,
+    /// The wall-clock budget of one watchdog loop, in the engine's duration grammar.
+    #[arg(
+        long = "playbook-watchdog-max-time",
+        env = "CONTROLLER_PLAYBOOK_WATCHDOG_MAX_TIME",
+        value_parser = crate::model::MaxTime::parse,
+        default_value_t = crate::model::MaxTime::hours(DEFAULT_WATCHDOG_MAX_TIME_HOURS)
+    )]
+    pub playbook_watchdog_max_time: crate::model::MaxTime,
+    /// The model a repair turn runs on, as a genai model string. Unset keeps the ambient Vertex
+    /// default (`vertex::claude-sonnet-5`), the same fallback the tier ranker has.
+    #[arg(long = "watchdog-model", env = "CONTROLLER_WATCHDOG_MODEL")]
+    pub watchdog_model: Option<String>,
+    /// The repair turn's response cap, in tokens.
+    #[arg(
+        long = "watchdog-max-tokens",
+        env = "CONTROLLER_WATCHDOG_MAX_TOKENS",
+        default_value_t = DEFAULT_WATCHDOG_MAX_TOKENS
+    )]
+    pub watchdog_max_tokens: u32,
     /// How long a loop run's pod may stay non-terminal before the controller deletes it and fails
     /// the run. A playbook run's bound is its own `max_time` plus a fixed startup margin.
     #[arg(

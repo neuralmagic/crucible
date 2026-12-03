@@ -258,6 +258,11 @@ impl ApiState {
             playbook_caps: crate::config::PlaybookCaps {
                 max_cost: cfg.playbook_max_cost_cap,
                 max_time: cfg.playbook_max_time_cap.clone(),
+                watchdog: crate::config::WatchdogCaps {
+                    max_attempts: cfg.playbook_watchdog_max_attempts,
+                    max_cost: cfg.playbook_watchdog_max_cost,
+                    max_time: cfg.playbook_watchdog_max_time.clone(),
+                },
             },
             dispatch: crate::playbooks::dispatch::DispatchCapability::from_cfg(cfg),
             default_cluster: cfg.dispatch_cluster.clone(),

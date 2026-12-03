@@ -569,6 +569,28 @@ pub struct DraftLaunch {
         description = "Tasks the rerun dispatches again, with everything downstream of them. Needs `rerun_of`;\nempty reruns only what did not pass."
     )]
     pub from: Vec<String>,
+    /// Keep the controller watching this launch: on a failed run it repairs the draft and
+    /// relaunches, up to this many attempts. Omit for no watchdog.
+    #[arg(long, requires = "watchdog_cost")]
+    #[serde(default)]
+    #[schemars(
+        description = "Arm a development watchdog: the controller repairs the draft and relaunches a failed\nrun, up to this many attempts. Needs `watchdog_cost`. Omit for no watchdog."
+    )]
+    pub watchdog_attempts: Option<u32>,
+    /// Total the watchdog loop may spend, repair turns plus relaunch runs, in USD.
+    #[arg(long)]
+    #[serde(default)]
+    #[schemars(
+        description = "Total the watchdog loop may spend, repair turns plus relaunch runs, in USD.\nNeeds `watchdog_attempts` or `watchdog_time`."
+    )]
+    pub watchdog_cost: Option<f64>,
+    /// Watchdog wall-clock budget, e.g. 1h, 6h. Defaults to 2h inside the controller.
+    #[arg(long, requires = "watchdog_cost")]
+    #[serde(default)]
+    #[schemars(
+        description = "Watchdog wall-clock budget, e.g. `1h`, `6h`. Needs `watchdog_cost`; the controller's\ndefault is 2h within its own cap."
+    )]
+    pub watchdog_time: Option<String>,
     #[arg(long)]
     #[serde(default)]
     pub json: bool,
@@ -592,6 +614,13 @@ impl Operation for DraftLaunch {
         put_trimmed(&mut body, "provider", self.provider.as_deref());
         put_trimmed(&mut body, "model", self.model.as_deref());
         put_rerun(&mut body, self.rerun_of.as_deref(), &self.from)?;
+        if self.watchdog_cost.is_some() {
+            body["watchdog"] = serde_json::json!({
+                "max_attempts": self.watchdog_attempts,
+                "max_cost": self.watchdog_cost,
+                "max_time": self.watchdog_time,
+            });
+        }
         Ok(crate::ops::playbooks::with_tracker_url(
             c.launch_draft(&self.draft_id, &body).await?,
         ))
@@ -1266,6 +1295,9 @@ mod tests {
             model: Some(" gpt-5.6-luna ".into()),
             rerun_of: None,
             from: Vec::new(),
+            watchdog_attempts: None,
+            watchdog_cost: None,
+            watchdog_time: None,
             json: false,
         };
         let fired = launch("sha256:bb").run(&client).await.expect("launch");

@@ -41,6 +41,8 @@ pub mod ledger;
 pub mod mcp;
 pub mod metrics;
 pub mod model;
+#[cfg(feature = "autoresearch")]
+mod model_call;
 mod oidc_mirror;
 pub mod playbooks;
 pub mod runs;

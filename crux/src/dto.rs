@@ -2079,6 +2079,9 @@ pub struct LaunchAck {
     /// on a registered launch, whose disclosure is the registry revision's.
     #[serde(default)]
     pub exposure: Option<Exposure>,
+    /// The watchdog a draft launch armed, when it asked for one.
+    #[serde(default)]
+    pub watchdog_id: Option<String>,
 }
 
 /// The issue statuses the controller accepts, spelled as they go on the wire.

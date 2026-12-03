@@ -216,7 +216,7 @@ pub(crate) fn stored_value(value: &serde_json::Value) -> String {
 
 /// The stored `{name: value}` object as ordered pairs. Sorted by name so a launch always renders
 /// the same argv; a non-string value (nothing the launch endpoint writes) renders as its JSON.
-fn decode_params(params: &serde_json::Value) -> Vec<(String, String)> {
+pub(crate) fn decode_params(params: &serde_json::Value) -> Vec<(String, String)> {
     stored_params(params).into_iter().collect()
 }
 

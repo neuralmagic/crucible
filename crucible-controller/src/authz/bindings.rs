@@ -583,6 +583,20 @@ pub static BINDINGS: &[Binding] = &[
         Route,
     ),
     bind(
+        "GET",
+        "/api/playbook-drafts/{id}/watchdog",
+        R::PlaybookDraft,
+        V::Read,
+        Route,
+    ),
+    bind(
+        "POST",
+        "/api/playbook-drafts/{id}/watchdog/stop",
+        R::PlaybookDraft,
+        V::Launch,
+        Route,
+    ),
+    bind(
         "POST",
         "/api/playbooks/import/candidates",
         R::PackImport,

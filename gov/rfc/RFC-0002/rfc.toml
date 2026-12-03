@@ -3,12 +3,12 @@
 [govctl]
 id = "RFC-0002"
 title = "Playbook workflows"
-version = "0.1.0"
+version = "0.2.0"
 status = "normative"
 phase = "spec"
 owners = ["@Will Eaton"]
 created = "2026-08-21"
-updated = "2026-08-22"
+updated = "2026-12-03"
 
 [[sections]]
 title = "Summary"
@@ -28,6 +28,7 @@ clauses = [
     "clauses/C-PLAYBOOK-BUDGET.toml",
     "clauses/C-PLAYBOOK-RESUME.toml",
     "clauses/C-PLAYBOOK-RERUN.toml",
+    "clauses/C-PLAYBOOK-WATCHDOG.toml",
     "clauses/C-REPORTS.toml",
     "clauses/C-SETTLED-JOIN.toml",
     "clauses/C-REVISE-LOOP.toml",
@@ -73,3 +74,9 @@ changed = [
     "C-PLAYBOOK-RERUN: a run on a partial clone keeps the identities of the file contents it fetched, and a rerun fetches those its clone lacks before restoring its workspace",
 ]
 fixed = ["C-PLAYBOOK-LANE no longer claims git memory survives a resume; C-PLAYBOOK-RESUME governs the rebuilt workspace"]
+
+[[changelog]]
+version = "0.2.0"
+date = "2026-12-03"
+notes = "A draft launch can arm a watchdog that repairs and relaunches until the playbook passes"
+added = ["C-PLAYBOOK-WATCHDOG: a draft-launch watchdog inherits the launch's authorization, repairs only on task failures, saves a compiling version, relaunches an ordinary launch, and stops at the launcher's attempt, spend and wall-clock caps"]

@@ -1,0 +1,24 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-PLAYBOOK-WATCHDOG"
+title = "A development watchdog repairs a draft and relaunches"
+kind = "normative"
+status = "active"
+since = "0.2.0"
+
+[content]
+text = """
+A draft launch MAY arm a development watchdog: a controller-owned loop that watches the launch's runs and, on a run that did not pass, repairs the draft and relaunches it. A registered pack's launch MUST NOT arm one; editing a registered pack is not the controller's to do.
+
+The watchdog MUST inherit the armed launch's authorization exactly: its params, its per-run ceilings, its owner and group snapshot, its provider and model pin, and its dispatch target. A relaunch is an ordinary draft launch under those terms; the watchdog MUST NOT widen any of them. Each attempt mints its own launch row, so a relaunched run is a run downstream of the one launch path.
+
+The launcher supplies an attempt count, a total spend ceiling, and a wall-clock budget; an omitted value takes the deployment's default. Each MUST be bounded by the deployment's caps, and the controller MUST stop the loop at the first of them, and MUST also stop when a launcher stops it. A stop is terminal and MUST be observed before any further save or launch; it MUST NOT cancel the run already in flight.
+
+The controller MUST watch every terminal run of the loop. A run whose plan passed ends the loop. When a run ends with a failing required task, an errored plan, or an exceeded ceiling, the controller MAY run one repair turn: it MUST read the draft's newest save as the base, give the turn the failed run's recorded task evidence (statuses, notes, outputs, and the failed tasks' recorded transcripts), and store the turn's changed-file map through the ordinary draft save, which compiles it. The controller MUST NOT relaunch a save that did not compile. A repair turn is not a run: it takes no sandbox, executes nothing from the pack, and its text is untrusted input that no enforcement path reads.
+
+A run that failed without a session, with no recorded task result, or as a lost or overrun pod is an infrastructure failure, not evidence about the pack. The controller MUST NOT repair the pack for one; it MAY relaunch the same version unchanged within the caps, and MUST record the reason.
+
+A draft save that lands while a repair turn is in flight MUST NOT be overwritten: the turn's save MUST be refused and the loop MUST stop, naming the save that overtook it. A repair that would leave the armed launch's params invalid against the draft's new schema MUST stop the loop rather than launch. The controller MUST refuse to arm a second active watchdog on the same draft.
+
+Each attempt MUST be recorded with the run it observed, the run's status and cost, the version it extended, the version it saved, the repair turn's diagnosis, the files it changed, its model and cost, and any compile diagnostics. The loop's activity MUST be readable while it runs, and a launcher MUST be able to stop it. Its spend MUST be booked on the ledger under its own kind and MUST count against the loop's ceiling."""

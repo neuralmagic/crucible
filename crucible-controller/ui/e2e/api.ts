@@ -1556,6 +1556,13 @@ export async function stubApi(page: Page): Promise<void> {
         const rows = schedule ? PLAYBOOK_RUNS.filter((row) => row.schedule === schedule) : PLAYBOOK_RUNS;
         return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(rows) });
       }
+      if (
+        path === '/api/playbook-drafts/studio/watchdog' &&
+        route.request().method() === 'GET'
+      ) {
+        // A draft that has never been watched has no panel.
+        return route.fulfill({ status: 200, contentType: 'application/json', body: 'null' });
+      }
       const body = ROUTES[path] ?? fallback(path);
       return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
     },

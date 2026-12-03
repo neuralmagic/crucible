@@ -8,3 +8,4 @@ pub(crate) mod import;
 pub(crate) mod providers;
 pub(crate) mod registry;
 pub(crate) mod saver;
+pub(crate) mod watchdog;
