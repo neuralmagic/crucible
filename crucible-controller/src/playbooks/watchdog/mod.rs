@@ -322,11 +322,11 @@ pub(crate) async fn latest_for_draft(pool: &PgPool, draft_id: &str) -> Result<Op
     row.as_ref().map(row_to_watchdog).transpose()
 }
 
-/// The newest watchdog armed for a launch, live or terminal. A launch's watchdog is identified by
-/// the launch it was armed against; a relaunch mints a new launch row inside the same loop.
+/// The launch's watchdog: the one armed against it, or the loop that has since relaunched it, so
+/// a relaunched run's page shows the loop that is watching it.
 pub(crate) async fn latest_for_launch(pool: &PgPool, launch_key: &str) -> Result<Option<Watchdog>> {
     let sql = const_format::formatcp!(
-        "SELECT {COLS} FROM playbook_watchdogs WHERE origin_key = $1 \
+        "SELECT {COLS} FROM playbook_watchdogs WHERE origin_key = $1 OR current_launch_key = $1 \
          ORDER BY created_at DESC, id DESC LIMIT 1"
     );
     let row = sqlx::query(sql)

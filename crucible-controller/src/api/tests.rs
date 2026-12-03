@@ -16827,6 +16827,10 @@ async fn a_failed_draft_run_calls_the_watchdog_with_the_failed_task_evidence(
     );
     let relaunched = watchdog.current_launch_key.clone().expect("the relaunch");
     assert_ne!(relaunched, origin, "the loop minted a new launch");
+    let on_launch = crate::playbooks::watchdog::latest_for_launch(db.pool(), &relaunched)
+        .await?
+        .expect("the relaunch reads as watched");
+    assert_eq!(on_launch.id, watchdog.id);
     let turns = crate::playbooks::watchdog::attempts(db.pool(), &watchdog.id).await?;
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0].outcome, "relaunched", "{turns:?}");
@@ -16853,6 +16857,83 @@ async fn a_failed_draft_run_calls_the_watchdog_with_the_failed_task_evidence(
         body.contains("You are repairing a Crucible playbook pack"),
         "the turn is instructed to resolve the failure: {body}"
     );
+
+    // A second failure keeps the launcher's prompt on the watchdog and hands it to the next
+    // repair turn; each repair relaunches a fresh run rather than rerunning the failed one.
+    sqlx::query(
+        "INSERT INTO runs (run_id, issue, status, cost_usd, created_at) \
+         VALUES ('run-2', $1, 'error', 0.1, $2)",
+    )
+    .bind(&relaunched)
+    .bind(crate::clock::now_rfc3339())
+    .execute(&pool)
+    .await?;
+    let failed_again = crate::runs::model::TaskResult {
+        task: "hello".to_string(),
+        ..failed
+    };
+    crate::runs::task_results::upsert_task_result(&pool, "run-2", &failed_again).await?;
+    let session_again = [
+        serde_json::json!({
+            "kind": "task_output", "task": "hello", "attempt": 1,
+            "stream": "stdout", "lines": ["boom again: the command exited 1"]
+        }),
+        serde_json::json!({
+            "kind": "shutdown", "outcome": "error", "reason": "task hello failed"
+        }),
+    ]
+    .map(|event| event.to_string())
+    .join("\n");
+    crate::runs::blob_store::put_run_session(&pool, "run-2", session_again.as_bytes()).await?;
+    sqlx::query("UPDATE playbook_watchdogs SET next_check_at = $2 WHERE id = $1")
+        .bind(&watchdog.id)
+        .bind(crate::clock::now_rfc3339())
+        .execute(&pool)
+        .await?;
+
+    crate::playbooks::watchdog::sweep::sweep_once(&db, &cfg, &queue).await?;
+
+    let watchdog = crate::playbooks::watchdog::latest_for_draft(db.pool(), "studio")
+        .await?
+        .expect("watchdog");
+    assert_eq!(watchdog.attempts, 2, "{watchdog:?}");
+    assert_eq!(
+        watchdog.prompt.as_deref(),
+        Some("keep the single task; fix its command")
+    );
+    let second_relaunch = watchdog
+        .current_launch_key
+        .clone()
+        .expect("the second relaunch");
+    assert_ne!(second_relaunch, relaunched, "a second fresh launch");
+    let on_second = crate::playbooks::watchdog::latest_for_launch(db.pool(), &second_relaunch)
+        .await?
+        .expect("the second relaunch reads as watched");
+    assert_eq!(on_second.id, watchdog.id);
+    let turns = crate::playbooks::watchdog::attempts(db.pool(), &watchdog.id).await?;
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].outcome, "relaunched", "{turns:?}");
+    assert_eq!(turns[1].run_id.as_deref(), Some("run-2"));
+
+    let requests = server.received_requests().await.expect("requests");
+    assert_eq!(requests.len(), 2, "one repair turn per failure");
+    let second = String::from_utf8_lossy(&requests[1].body);
+    assert!(
+        second.contains("boom again: the command exited 1")
+            && second.contains("keep the single task; fix its command"),
+        "the failure and the launcher's prompt reach the subsequent repair turn: {second}"
+    );
+    let reruns: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM playbook_launches WHERE playbook = 'studio' AND rerun_of IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(reruns, 0, "each repair starts a clean run, not a rerun");
+    let launches: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM playbook_launches WHERE playbook = 'studio'")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(launches, 3, "the armed launch and two relaunches");
     Ok(())
 }
 
