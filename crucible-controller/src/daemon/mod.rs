@@ -237,23 +237,35 @@ pub(crate) async fn agent_sources(
     db: &crate::client::Db,
     cfg: &crate::config::ControllerCfg,
 ) -> Vec<Arc<dyn DiscoverySource>> {
-    let isolated = match cfg.profile().await {
-        Ok(profile) => profile.is_some_and(|p| crucible::deploy::render::gateway::isolated(&p)),
+    let (isolated, has_buildit) = match cfg.profile().await {
+        Ok(profile) => (
+            profile
+                .as_ref()
+                .is_some_and(|p| crucible::deploy::render::gateway::isolated(p)),
+            profile.as_ref().is_some_and(|p| p.buildit.is_some()),
+        ),
         Err(e) => {
             tracing::warn!(
                 error = format!("{e:#}"),
-                "reading the deploy profile failed; the gateway sweep runs and rereads it"
+                "reading the deploy profile failed; the gateway and buildit sweeps run and reread it"
             );
-            true
+            (true, true)
         }
     };
-    match isolated {
-        true => vec![Arc::new(crate::runs::workpod::GatewaySweep::new(
+    let mut sources: Vec<Arc<dyn DiscoverySource>> = Vec::new();
+    if isolated {
+        sources.push(Arc::new(crate::runs::workpod::GatewaySweep::new(
             db.clone(),
             cfg.clone(),
-        ))],
-        false => Vec::new(),
+        )));
     }
+    if has_buildit {
+        sources.push(Arc::new(crate::runs::workpod::BuilditSweep::new(
+            db.clone(),
+            cfg.clone(),
+        )));
+    }
+    sources
 }
 
 /// Poll several sources in sequence on each timer tick (the upstream watermark, the approval gate,

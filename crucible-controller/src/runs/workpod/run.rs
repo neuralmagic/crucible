@@ -1221,6 +1221,7 @@ pub async fn collect_run_pod(
     if let Some(ns) = ns.as_deref() {
         teardown_run_gateway(dispatcher, &row.cluster, profile, pod_name, ns).await;
     }
+    teardown_run_buildit(dispatcher, &row.cluster, profile, pod_name).await;
     crate::runs::workpod::registries::remove_logged(db.pool(), dispatcher, pod_name).await;
     Ok(())
 }
@@ -1248,6 +1249,25 @@ pub(crate) async fn teardown_run_gateway(
             error = format!("{e:#}"),
             pod_name,
             "deleting the run's gateway failed; the gateway sweep removes it"
+        );
+    }
+}
+
+pub(crate) async fn teardown_run_buildit(
+    dispatcher: &dyn PodDispatcher,
+    cluster: &str,
+    profile: Option<&crucible::deploy::DeployProfile>,
+    pod_name: &str,
+) {
+    if let Some(profile) = profile
+        && let Err(e) =
+            crate::runs::workpod::buildit::teardown(dispatcher, cluster, profile, pod_name).await
+    {
+        tracing::warn!(
+            error = format!("{e:#}"),
+            cluster,
+            pod_name,
+            "deleting the run's active buildit Jobs failed; the buildit sweep removes them"
         );
     }
 }

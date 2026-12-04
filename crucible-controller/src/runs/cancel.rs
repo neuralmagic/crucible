@@ -77,6 +77,13 @@ pub async fn cancel_runs(
             &ns,
         )
         .await;
+        crate::runs::workpod::teardown_run_buildit(
+            dispatcher.as_ref(),
+            &cluster,
+            profile.as_deref(),
+            &pod,
+        )
+        .await;
         if row.is_some() {
             crate::runs::work_pods::set_work_pod_state(
                 db.pool(),
