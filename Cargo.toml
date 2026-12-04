@@ -17,6 +17,7 @@ members = [
     "crucible-mcp-auth",
     "buildit",
     "crucible-git",
+    "crucible-jira",
     "crucible-ci",
     "capability",
     "crucible-task",
