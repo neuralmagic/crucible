@@ -40,7 +40,6 @@
 - [The opencode and pi harnesses](./opencode-pi-harnesses.md)
 - [Agent tool plugins](./tool-plugins.md)
 - [The OpenShell fork](./openshell-fork.md)
-- [JIRA tools (mediated)](./jira-proxy.md)
 
 # Specifications
 

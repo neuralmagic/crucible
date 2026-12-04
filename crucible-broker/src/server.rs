@@ -18,7 +18,6 @@ use rmcp::model::{ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use std::sync::Arc;
-use ujira::{JiraClient, render};
 
 /// MCP tool arguments (a JSON-schema'd struct on the wire), mapped to the core [`TraceParams`].
 /// Kept separate so the core type stays free of the `schemars` dependency.
@@ -119,44 +118,6 @@ fn default_profile_seconds() -> u32 {
     10
 }
 
-/// Args for `jira_search`: a JQL query over the mediated JIRA instance.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct JiraSearchArgs {
-    /// JQL, e.g. `project = PROJ AND labels = my-team ORDER BY created DESC`.
-    jql: String,
-    /// Max issues to return (clamped to [1,100]). Defaults to 25.
-    #[serde(default = "default_jira_limit")]
-    limit: u32,
-}
-
-fn default_jira_limit() -> u32 {
-    25
-}
-
-/// Args for `jira_get_issue`: fetch one issue by key.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct JiraGetIssueArgs {
-    /// The issue key, e.g. `PROJ-1234`.
-    issue_key: String,
-    /// Return the FULL raw issue (every field) instead of the curated record. Default false: you get a
-    /// tight record (summary/status/type/labels/description + the curated custom fields, nulls omitted).
-    /// Set true only when you need a field the curated view drops.
-    #[serde(default)]
-    raw: bool,
-}
-
-/// Args for `jira_add_comment`: post a comment to an issue.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct JiraAddCommentArgs {
-    /// The issue key, e.g. `PROJ-1234`. Omit it to comment on the item that parameterized this
-    /// run; a different item is accepted only where the pack declared an open target whose scope
-    /// admits it.
-    #[serde(default)]
-    issue_key: Option<String>,
-    /// The comment body (Markdown / JIRA wiki markup).
-    comment: String,
-}
-
 /// Args for `profile_query`: run a read-only analysis query over a captured profile.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ProfileQueryArgs {
@@ -255,13 +216,9 @@ impl From<RequestTraceArgs> for TraceParams {
     }
 }
 
-/// The MCP server: the broker's tools plus, when enabled, the proxied JIRA read+comment tools.
 #[derive(Clone)]
 pub struct McpServer {
     broker: Arc<Broker>,
-    /// Native JIRA Cloud client (server-side mediation), shared across sessions. `None` when JIRA isn't
-    /// configured; the `jira_*` tools then report `disabled` instead of vanishing.
-    jira: Option<Arc<JiraClient>>,
     /// In-flight + finished composite deploys (async `deploy_composite` + `deploy_status` polling).
     /// INJECTED rather than built here: in stateless mode the http service makes a fresh `McpServer` per
     /// request, so a per-instance registry would lose the deploy between the `deploy_composite` call
@@ -287,7 +244,6 @@ impl McpServer {
         resolver: Box<dyn TraceResolver + Send + Sync>,
         frozen: TraceParams,
         degraded_headless: bool,
-        jira: Option<Arc<JiraClient>>,
         deploys: Arc<DeployRegistry>,
         codegen: Arc<CodegenState>,
         bounds: Arc<Bounds>,
@@ -322,7 +278,6 @@ impl McpServer {
                 degraded_headless,
                 bounds: bounds.clone(),
             }),
-            jira,
             deploys,
             codegen,
             bounds,
@@ -758,92 +713,6 @@ impl McpServer {
             format!(r#"{{"status":"error","error":"fetch_trace task failed: {e}"}}"#)
         })
     }
-
-    #[tool(
-        description = "Search JIRA by JQL (read-only, mediated — the broker holds the credentials, you \
-        never see a token). Pass `jql` (e.g. `project = PROJ AND labels = my-team`) and an optional \
-        `limit`. Returns COMPACT rows {key, summary, type, status, labels} — call jira_get_issue for \
-        detail. Returns {\"status\":\"disabled\"} when JIRA isn't configured. \
-        Issues here may be AUTHORITATIVE for feature requirements but INTERNAL: reason about them freely in \
-        your thinking and notes, but NEVER reference the internal SOURCE in anything public — not the \
-        project key, epic name, ticket key, title, or a quote — in code comments, commit messages, \
-        PR/issue bodies, or summaries. Don't even write 'the internal epic requires X'; state X as an \
-        engineering requirement on its own merits. Public artifacts attribute only public sources \
-        (upstream RFCs/PRs, the code)."
-    )]
-    async fn jira_search(&self, Parameters(args): Parameters<JiraSearchArgs>) -> String {
-        let Some(jira) = &self.jira else {
-            return jira_disabled();
-        };
-        match jira.search(&args.jql, args.limit).await {
-            Ok(rows) => render::search_rows(&rows),
-            Err(e) => json_err(&format!("{e:#}")),
-        }
-    }
-
-    #[tool(
-        description = "Fetch one JIRA issue by key (read-only, mediated). Pass `issue_key` (e.g. \
-        `PROJ-1234`). Returns a CURATED record by default — summary/status/type/priority/labels/ \
-        components/description plus the custom fields that matter (intelligence_requested, target_version, \
-        team, epic_link, product_manager, RICE/reach/confidence/effort, release_type, sfdc_cases_links, \
-        blocked), with null fields omitted. Set `raw=true` for the full untouched issue when you need a \
-        field the curated view drops. {\"status\":\"disabled\"} when JIRA isn't configured. The issue is \
-        AUTHORITATIVE for requirements but INTERNAL — reason about it freely, but never name the internal \
-        source (project/epic/ticket key, title, quote) in public artifacts (code comments, commit \
-        messages, PR/issue bodies, summaries); state requirements on their own merits, attributing only \
-        public sources."
-    )]
-    async fn jira_get_issue(&self, Parameters(args): Parameters<JiraGetIssueArgs>) -> String {
-        let Some(jira) = &self.jira else {
-            return jira_disabled();
-        };
-        // `raw` keeps the untouched issue reachable; the default is the compact rendering, which
-        // carries the same facts for roughly a fifth of the tokens.
-        match jira.get_issue(&args.issue_key, false).await {
-            Ok(v) if args.raw => v.to_string(),
-            Ok(v) => render::issue(&v, jira.config(), MAX_ISSUE_CHARS),
-            Err(e) => json_err(&format!("{e:#}")),
-        }
-    }
-
-    #[tool(
-        description = "Post a comment to a JIRA issue (read+comment is the ONLY write — no create/ \
-        transition/edit exist). Pass the `comment` body (plain text / JIRA wiki); OMIT `issue_key` \
-        to comment on the item that parameterized this run, which is the usual call. A different \
-        `issue_key` lands only where the pack declared an open target whose scope admits it, and \
-        comments are budgeted per run. Returns {id, url} on success, \
-        {\"status\":\"refused\",\"error\":...} naming the bound when the write is out of bounds, or \
-        {\"status\":\"disabled\"} when JIRA isn't configured."
-    )]
-    async fn jira_add_comment(&self, Parameters(args): Parameters<JiraAddCommentArgs>) -> String {
-        let Some(jira) = &self.jira else {
-            return jira_disabled();
-        };
-        let issue_key = match self.bounds.admit(
-            "jira_add_comment",
-            OutputKind::TrackerComment,
-            args.issue_key.as_deref().filter(|k| !k.trim().is_empty()),
-        ) {
-            Ok(Some(target)) => target,
-            // TrackerComment addresses a target, so admission never yields None.
-            Ok(None) => return json_err("no tracker item resolved for this comment"),
-            Err(detail) => return refused(&detail),
-        };
-        match jira.add_comment(&issue_key, &args.comment).await {
-            Ok(id) => format!(r#"{{"id":"{id}","url":"{}"}}"#, jira.browse_url(&issue_key)),
-            Err(e) => json_err(&format!("{e:#}")),
-        }
-    }
-}
-
-/// Prose cap for one rendered issue. Generous (an RFE's requirements are the point of reading it)
-/// but bounded, so a pathological description can't eat the turn's context.
-const MAX_ISSUE_CHARS: usize = 12_000;
-
-/// The `disabled` reply when JIRA env (`JIRA_URL`/`JIRA_USERNAME`/`JIRA_API_TOKEN`) isn't set.
-fn jira_disabled() -> String {
-    r#"{"status":"disabled","reason":"JIRA is not configured (set JIRA_URL + JIRA_USERNAME + JIRA_API_TOKEN on the loop pod)"}"#
-        .to_string()
 }
 
 /// A bounds refusal, tagged distinctly from a transport error.
@@ -1240,7 +1109,6 @@ mod tests {
             Box::new(NullResolver),
             frozen(),
             false,
-            None,
             Arc::new(DeployRegistry::new()),
             Arc::new(CodegenState::new()),
             Arc::new(Bounds::from_env()),
@@ -1263,7 +1131,6 @@ mod tests {
             Box::new(NullResolver),
             frozen(),
             false,
-            None,
             Arc::new(DeployRegistry::new()),
             Arc::new(CodegenState::new()),
             Arc::new(Bounds::from_env()),
@@ -1296,7 +1163,6 @@ mod tests {
             Box::new(NullResolver),
             frozen(),
             false,
-            None,
             Arc::new(DeployRegistry::new()),
             Arc::new(CodegenState::new()),
             Arc::new(Bounds::from_env()),
@@ -1328,7 +1194,6 @@ mod tests {
                 Box::new(NullResolver),
                 frozen(),
                 false,
-                None,
                 deploys.clone(),
                 Arc::new(CodegenState::new()),
                 Arc::new(Bounds::from_env()),
