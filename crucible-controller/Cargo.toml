@@ -131,7 +131,7 @@ percent-encoding = "2"
 cel = { git = "https://github.com/cel-rust/cel-rust", rev = "92f4376e200124e8dbafe5323a69cbe6bc3765c6" }
 # The ranker's multi-provider LLM client (lane J2): Claude-on-Vertex and the OpenAI-compatible
 # custom-endpoint arm (vLLM/llm-d, wiremock in tests) behind one `exec_chat` interface.
-genai = { version = "0.7.0", optional = true }
+genai = { version = "0.7.0", optional = true, default-features = false, features = ["native-tls", "system-proxy"] }
 # The Prometheus client (the de-facto tikv crate, not the `metrics` facade): the controller
 # re-exports what it already ingests at `/metrics`. `default-features = false` drops the protobuf
 # exposition path — we serve only the text format the shared kube-prometheus-stack scrapes.
