@@ -14,6 +14,7 @@ mod oci;
 mod pod;
 mod sandbox;
 mod schedule;
+mod skill;
 mod step;
 mod task;
 

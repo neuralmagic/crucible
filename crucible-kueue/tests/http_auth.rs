@@ -572,3 +572,42 @@ queue = "smoke-cap-2"
         "perf team passes pool gate and attempts dynamic ClusterQueue SSA: {perf_res}"
     );
 }
+
+#[tokio::test]
+async fn an_authenticated_caller_discovers_and_reads_the_deployment_skill() {
+    let jwks = JwksServer::start(vec![testing::jwk("a")]).await;
+    let url = serve(&jwks, shipped_policy(), Some(TEAM_E2E)).await;
+    let client = connect(&url, &run_token(|_| {})).await;
+
+    let listed = client.list_skills(None).await.unwrap();
+    assert_eq!(listed.skills.len(), 1);
+    let skill = &listed.skills[0];
+    skill.validate().unwrap();
+    assert_eq!(skill.uri, crucible_kueue::skill::SKILL_URI);
+
+    let got = client
+        .get_skill(rmcp::model::GetSkillRequestParams::new(
+            crucible_kueue::skill::SKILL_URI,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(got.skill, *skill);
+
+    let rmcp::model::SkillResources::Files(entries) = &got.skill.resources else {
+        panic!("expected file manifest");
+    };
+    for entry in entries {
+        let read = client
+            .read_resource(rmcp::model::ReadResourceRequestParams::new(
+                entry.uri.clone(),
+            ))
+            .await
+            .unwrap();
+        let Some(rmcp::model::ResourceContents::TextResourceContents { text, .. }) =
+            read.contents.first()
+        else {
+            panic!("expected text resource for {}", entry.uri);
+        };
+        entry.verify(text.as_bytes()).unwrap();
+    }
+}

@@ -16,6 +16,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 base64 = "0.22.1"
 clap.workspace = true
 crucible-mcp-auth = { path = "../crucible-mcp-auth" }
+crucible-mcp-skills = { path = "../crucible-mcp-skills" }
 flate2 = "1.1.9"
 futures-util = "0.3.32"
 ignore = "0.4.27"

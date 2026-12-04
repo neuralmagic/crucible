@@ -15,6 +15,7 @@ members = [
     "crucible-kueue",
     "crucible-kueue-client",
     "crucible-mcp-auth",
+    "crucible-mcp-skills",
     "buildit",
     "crucible-git",
     "crucible-ci",

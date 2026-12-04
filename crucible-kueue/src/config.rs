@@ -50,6 +50,8 @@ pub struct Config {
     pub cluster_domain: String,
     /// The collector added to a Job planned with `results`. `None`: `results` is refused.
     pub results: Option<Collector>,
+    pub cluster_hardware: Vec<crate::hardware::ClusterAccelerator>,
+    pub storage_class_details: Vec<crate::hardware::StorageClassInfo>,
 }
 
 /// The DNS domain of a cluster that names none.
@@ -170,6 +172,8 @@ impl Default for Config {
             storage_classes: BTreeSet::new(),
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_string(),
             results: None,
+            cluster_hardware: Vec::new(),
+            storage_class_details: Vec::new(),
         }
     }
 }
