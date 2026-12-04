@@ -17,6 +17,7 @@ pub mod buildit;
 pub mod endpoint;
 pub mod gateway;
 pub mod grpc;
+pub mod kueue_tunnel;
 pub mod placement;
 pub mod policy;
 

@@ -1991,6 +1991,7 @@ dependencies = [
  "jsonwebtoken",
  "openssl",
  "openssl-sys",
+ "prost",
  "rcgen",
  "reqwest",
  "serde",
@@ -2000,7 +2001,9 @@ dependencies = [
  "tokio",
  "tokio-openssl",
  "tonic",
+ "tonic-prost",
  "tower",
+ "tracing",
 ]
 
 [[package]]

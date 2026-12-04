@@ -20,6 +20,7 @@ pub mod results;
 pub mod server;
 pub mod status;
 pub mod task;
+pub mod tunnel;
 
 use crucible_mcp_auth::access::{AccessReview, CallHook};
 use crucible_mcp_auth::guard::PolicyGuard;

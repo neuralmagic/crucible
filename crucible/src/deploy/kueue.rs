@@ -302,6 +302,18 @@ fn args(
     }
     args.extend(["--cluster-domain".to_string(), cfg.cluster_domain.clone()]);
     args.extend(["--results-image".to_string(), image.to_string()]);
+    if let Some(mode) = &cfg.expose_mode {
+        args.extend(["--expose-mode".to_string(), mode.clone()]);
+    }
+    if let Some(td) = &cfg.tunnel_trust_domain {
+        args.extend(["--tunnel-trust-domain".to_string(), td.clone()]);
+        if let Some(tunnel_image) = &cfg.tunnel_image {
+            args.extend(["--tunnel-image".to_string(), tunnel_image.clone()]);
+        }
+        if let Some(port) = cfg.tunnel_port {
+            args.extend(["--tunnel-port".to_string(), port.to_string()]);
+        }
+    }
     if cfg.allowlist_profile != crate::deploy::profile::KueueAllowlist::Strict {
         args.extend([
             "--allowlist-profile".to_string(),

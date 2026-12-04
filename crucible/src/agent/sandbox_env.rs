@@ -15,11 +15,14 @@ pub(crate) enum EnvSource {
     /// The git author and committer identity the controller named for the run.
     IdentityRelay,
     /// A `[[secret]]` with an env projection the registry lets this agent hold.
-    DeclaredSecret { name: String },
+    DeclaredSecret {
+        name: String,
+    },
     /// The model endpoint and key the turn resolved.
     Inference,
     /// The in-process OTLP collector's exporter matrix.
     Otel,
+    KueueTunnel,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
