@@ -1,0 +1,20 @@
+# produces: ghcr.io/neuralmagic/crucible-jira
+# Packages the binary docker.yml compiled on the runner (prebuilt/bin/crucible-jira); glibc as in
+# Containerfile.runtime.
+
+ARG VERSION=dev
+ARG REVISION=unknown
+
+FROM registry.access.redhat.com/ubi10/ubi-minimal:10.2
+ARG VERSION
+ARG REVISION
+LABEL org.opencontainers.image.title="crucible-jira" \
+      org.opencontainers.image.description="crucible-jira: OAuth-guarded Jira MCP server wrapping ujira" \
+      org.opencontainers.image.source="https://github.com/neuralmagic/crucible" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}"
+COPY prebuilt/bin/crucible-jira /usr/local/bin/crucible-jira
+RUN crucible-jira --help >/dev/null
+USER 65532
+ENTRYPOINT ["crucible-jira"]

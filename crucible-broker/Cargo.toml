@@ -40,7 +40,7 @@ thiserror.workspace = true
 # JIRA Cloud client + token-frugal renderers, shared with the standalone `ujira` server so there
 # is ONE curation/field map instead of a fork of it here. We keep our OWN three-tool surface: that
 # crate's sixteen tools include create/transition/link, which the sandboxed agent must never reach.
-ujira = { git = "https://github.com/wseaton/ujira", tag = "v0.11.1", default-features = false, features = ["native-tls"] }
+ujira = { git = "https://github.com/wseaton/ujira", tag = "v0.12.0", default-features = false, features = ["native-tls"] }
 # The distress tool's one outbound call: a Slack incoming-webhook POST. Blocking client (the tool
 # body already runs on `telemetry::spawn_blocking`), and the same default-features-off + rustls
 # feature set the engine and forge already build, so this adds no second HTTP/TLS stack.
