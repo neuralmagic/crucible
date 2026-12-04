@@ -113,6 +113,39 @@ The image labels contain the contract version of the engine
 (`io.crucible.contract-version`). Before the controller launches a pod, it reads the same
 label from the dispatch image. If the versions are different, it does not launch the pod.
 
+## Namespace layout
+
+Every trust boundary gets its own namespace. Profile load and controller startup refuse to share
+namespaces across these roles when agent token issuance or `buildit` is enabled:
+
+```text
+cluster
+├── crucible-system                     # control plane (Helm release: deploy/charts/crucible-controller)
+│   ├── crucible-controller             # Deployment (API, UI, /mcp, /oauth/token, reconciler)
+│   ├── postgres                        # external or optional CNPG Cluster (`database.cnpg`)
+│   ├── vault                           # external or optional embedded subchart (`vault`)
+│   ├── secrets / overrides ConfigMap   # signing keys, OIDC client, VSO VaultStaticSecrets
+│   └── ingress / routes                # UI, machine /api + /mcp, external spoke + /hooks surface
+├── crucible-work                       # loop & turn pods (`CONTROLLER_POD_NAMESPACE`, `[cluster] loop_namespace`)
+│   ├── run & turn pods                 # per-run engine pods, pack ConfigMaps, run Secrets
+│   └── buildit-cache                   # optional shared build cache Deployment + PVC (`[buildit.cache]`)
+├── crucible-sandboxes                  # isolated gateways & sandboxes (`[cluster] sandbox_namespace`)
+│   ├── gateway pods + mTLS Secrets     # one OpenShell gateway per run (`SA: crucible-openshell-gateway`)
+│   └── Sandbox CRs + supervisor pods   # agent sandboxes, mounted SPIFFE Workload API socket
+├── crucible-builds                     # unsandboxed image builds (`[buildit] namespace`)
+│   ├── builder pods                    # buildah / buildkit pods (loop SA holds pods/exec here only)
+│   └── builder admission + NetPol      # egress-only NetworkPolicy + ValidatingAdmissionPolicy
+├── crucible-kueue                      # optional Kueue MCP servers (`[kueue] namespace`)
+│   ├── crucible-kueue                  # runs server (agent tokens)
+│   └── crucible-kueue-people           # people server (OIDC / people tokens)
+├── <workload-namespaces>               # Kueue workload targets (`[kueue] workload_namespaces`)
+└── spire / ztwim                       # SPIRE server & OIDC discovery provider (unreachable by pack SAs)
+```
+
+In a hub-and-spoke topology, `crucible-system` runs on the hub cluster and the execution
+namespaces (`crucible-work`, `crucible-sandboxes`, `crucible-builds`, `crucible-kueue`,
+workload namespaces, and SPIRE) live on each spoke cluster.
+
 ## Where loops run
 
 By default, loop pods run in the cluster of the controller, in `CONTROLLER_POD_NAMESPACE`.
