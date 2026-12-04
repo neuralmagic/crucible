@@ -59,6 +59,7 @@ mod openshell {
     pub mod agent_servers;
     pub mod git;
     pub mod interactive;
+    pub mod jira;
     pub mod provider;
     pub mod run;
     pub mod sandbox;

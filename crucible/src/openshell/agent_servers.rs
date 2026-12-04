@@ -6,7 +6,7 @@
 //! servers, nothing: no provider, no egress entry, no `.mcp.json` entry.
 
 use crate::openshell::grpc::ProviderName;
-use crate::openshell::{buildit, git, provider};
+use crate::openshell::{buildit, git, jira, provider};
 use anyhow::{Context, Result};
 use crucible::openshell::endpoint::{Access, Endpoint, Protocol};
 use crucible_contract::agent_servers::{AgentServer, ENV_AGENT_SERVERS, LocalServer, Transport};
@@ -94,6 +94,7 @@ impl Granted {
             }
             .ensure_running(),
             Transport::Local(LocalServer::Git(_)) => git::Git { port: self.port }.wait_ready(),
+            Transport::Local(LocalServer::Jira(_)) => jira::Jira { port: self.port }.wait_ready(),
         }
     }
 }

@@ -1845,7 +1845,6 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
- "ujira",
 ]
 
 [[package]]

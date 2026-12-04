@@ -94,6 +94,14 @@ pub enum LocalServer {
     Buildit(Box<BuilditSite>),
     /// `crucible-git serve`: the run's git and GitHub calls, made with the run's GitHub credential.
     Git(Box<GitSite>),
+    Jira(Box<JiraSite>),
+}
+
+/// What `crucible-jira` runs with for a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JiraSite {
+    pub run_issuer: String,
 }
 
 /// What `crucible-git serve` runs with for a run.

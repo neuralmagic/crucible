@@ -1349,7 +1349,6 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
- "ujira",
 ]
 
 [[package]]
@@ -4030,16 +4029,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
-name = "mime_guess"
-version = "2.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
-dependencies = [
- "mime",
- "unicase",
-]
-
-[[package]]
 name = "minijinja"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6034,7 +6023,6 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
- "mime_guess",
  "native-tls",
  "percent-encoding",
  "pin-project-lite",
@@ -8449,19 +8437,6 @@ dependencies = [
  "memoffset",
  "tempfile",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "ujira"
-version = "0.12.0"
-source = "git+https://github.com/wseaton/ujira?tag=v0.12.0#6633e0ff6e01b77d2a98b961256b43445f61b38c"
-dependencies = [
- "anyhow",
- "reqwest",
- "serde",
- "serde_json",
- "toml 1.2.1+spec-1.1.0",
- "tracing",
 ]
 
 [[package]]
