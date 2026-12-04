@@ -166,7 +166,9 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = [
 # The task SDK names the same environment variables and paths the engine sets.
 crucible-task = { path = "../crucible-task" }
 crucible-kueue = { path = "../crucible-kueue" }
-crucible-mcp-auth = { path = "../crucible-mcp-auth" }
+crucible-mcp-auth = { path = "../crucible-mcp-auth", features = ["e2e"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+kube = { workspace = true, features = ["client", "openssl-tls"] }
 
 # The in-memory log exporter (behind `testing`) drives the gen_ai log mapping through the real SDK
 # export path in unit tests, no mock logger.

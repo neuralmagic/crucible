@@ -1107,6 +1107,7 @@ dependencies = [
  "cel",
  "clap",
  "crucible-mcp-auth",
+ "crucible-mcp-skills",
  "flate2",
  "futures-util",
  "ignore",
@@ -1763,6 +1764,7 @@ dependencies = [
  "aws-sdk-s3",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
+ "axum",
  "base64 0.23.1",
  "clap",
  "crucible-broker",
@@ -1782,6 +1784,7 @@ dependencies = [
  "http-body-util",
  "jiff",
  "k8s-openapi",
+ "kube",
  "minijinja",
  "nix 0.31.3",
  "openshell-core",
@@ -2063,6 +2066,7 @@ dependencies = [
  "crucible-crypto",
  "crucible-kueue-client",
  "crucible-mcp-auth",
+ "crucible-mcp-skills",
  "flate2",
  "futures-util",
  "hex",
@@ -2148,6 +2152,17 @@ dependencies = [
  "tower",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "crucible-mcp-skills"
+version = "0.9.4"
+dependencies = [
+ "minijinja",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
