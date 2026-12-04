@@ -7690,7 +7690,6 @@ mod tests {
 
     #[tokio::test]
     async fn broker_stamps_run_pod_label_and_run_id_annotation_when_run_id_is_set() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::tempdir().unwrap();
         let tokens = dir.path().join("tokens");
         std::fs::write(&tokens, "").unwrap();
@@ -7744,7 +7743,6 @@ mod tests {
         use axum::extract::{Path as AxumPath, State};
         use axum::http::Uri;
         use axum::routing::{delete, get};
-        let _ = rustls::crypto::ring::default_provider().install_default();
 
         #[derive(Clone)]
         struct FakeK8s {
@@ -7929,5 +7927,131 @@ mod tests {
             *deleted.lock().unwrap(),
             vec![("job-active".to_string(), Some("Background".to_string()))]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a cluster: BUILDIT_E2E_KUBECONTEXT=kind-x cargo test -- --ignored"]
+    async fn e2e_sigterm_deletes_active_jobs_and_preserves_completed() {
+        use k8s_openapi::api::batch::v1::{Job, JobSpec};
+        use k8s_openapi::api::core::v1::{Container, PodSpec, PodTemplateSpec};
+        use kube::api::{DeleteParams, ObjectMeta, PostParams};
+
+        let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
+        let client = crate::client_for(Some(&context)).await.unwrap();
+        let ns = client.default_namespace().to_string();
+        let jobs_api: kube::Api<Job> = kube::Api::namespaced(client.clone(), &ns);
+
+        let suffix = &BuildId::fresh().0[8..16];
+        let run_id = format!("crucible-run-e2e-{suffix}");
+        let active_name = format!("buildit-e2e-active-{suffix}");
+        let done_name = format!("buildit-e2e-done-{suffix}");
+        let labels = BTreeMap::from([
+            (
+                crate::mcp::LABEL_MANAGED_BY.to_string(),
+                crate::mcp::MANAGED_BY.to_string(),
+            ),
+            (
+                crate::mcp::LABEL_RUN_POD.to_string(),
+                crate::mcp::run_pod_label(&run_id),
+            ),
+        ]);
+        let annotations =
+            BTreeMap::from([(crate::mcp::ANNOTATION_RUN_ID.to_string(), run_id.clone())]);
+
+        let make_job = |name: &str, cmd: &str| Job {
+            metadata: ObjectMeta {
+                name: Some(name.to_string()),
+                namespace: Some(ns.clone()),
+                labels: Some(labels.clone()),
+                annotations: Some(annotations.clone()),
+                ..Default::default()
+            },
+            spec: Some(JobSpec {
+                backoff_limit: Some(0),
+                template: PodTemplateSpec {
+                    spec: Some(PodSpec {
+                        restart_policy: Some("Never".to_string()),
+                        containers: vec![Container {
+                            name: "worker".to_string(),
+                            image: Some(library("docker.io/library/busybox:latest")),
+                            command: Some(vec![
+                                "sh".to_string(),
+                                "-c".to_string(),
+                                cmd.to_string(),
+                            ]),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        jobs_api
+            .create(&PostParams::default(), &make_job(&active_name, "sleep 300"))
+            .await
+            .unwrap();
+        jobs_api
+            .create(&PostParams::default(), &make_job(&done_name, "true"))
+            .await
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        loop {
+            let job = jobs_api.get(&done_name).await.unwrap();
+            if crate::mcp::job_ended(&job) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {done_name} to complete"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("tokens");
+        std::fs::write(&tokens, "tok sb-e2e\n").unwrap();
+        let mut b = broker_value(client, &tokens, None);
+        b.run_id = Some(run_id);
+        let broker = Arc::new(b);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_router = router(broker.clone(), &[], ToolPolicy::default());
+        let (tx, rx) = tokio::sync::oneshot::channel::<&'static str>();
+        let server = tokio::spawn(crate::mcp::serve_until_shutdown(
+            listener,
+            http_router,
+            None,
+            broker,
+            async move { rx.await.unwrap_or("SIGTERM") },
+        ));
+        let _ = tx.send("SIGTERM");
+        server.await.unwrap().unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match jobs_api.get(&active_name).await {
+                Err(kube::Error::Api(s)) if s.code == 404 => break,
+                Ok(j) if j.metadata.deletion_timestamp.is_some() => break,
+                Ok(_) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "active Job {active_name} was not deleted on SIGTERM"
+                    );
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(e) => panic!("unexpected error checking {active_name}: {e}"),
+            }
+        }
+        assert!(
+            jobs_api.get(&done_name).await.is_ok(),
+            "completed Job {done_name} must be preserved on SIGTERM"
+        );
+        let _ = jobs_api
+            .delete(&done_name, &DeleteParams::background())
+            .await;
     }
 }
