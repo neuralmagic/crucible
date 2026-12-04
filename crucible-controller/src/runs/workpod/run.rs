@@ -106,6 +106,7 @@ impl RunPodRender {
         }
         crate::secrets::deliver::stamp(&mut pod, &self.secret_name, &self.delivery);
         crate::runs::workpod::git_sidecar::add(&mut pod, &self.secret_name, &self.delivery)?;
+        crate::runs::workpod::jira_sidecar::add(&mut pod, &self.secret_name, &self.delivery)?;
         Ok(RunDocs {
             pod,
             pack,
@@ -724,6 +725,15 @@ pub(crate) async fn dispatch_run(
     };
 
     let cluster = crate::runs::workpod::issue_dispatch_cluster(db, cfg, issue_key).await?;
+    let jira_scopes = crate::runs::workpod::jira_sidecar::of_pack(pack.path(), variant.as_ref())?;
+    let agent_servers = match crucible::deploy::servers::narrow_jira_scopes(
+        agent_servers,
+        &cluster,
+        jira_scopes.as_deref(),
+    ) {
+        Ok(servers) => servers,
+        Err(refusal) => return Ok(secrets_refused(db, refusal.to_string())),
+    };
     let tokens = crate::runs::workpod::agent_servers::AgentTokens::from_cfg(cfg)?;
     let granted = match &tokens {
         Some(tokens) => {
@@ -928,6 +938,15 @@ pub(crate) async fn dispatch_run(
                     %issue_key,
                     variable = %var,
                     "an agent-visible GitHub token reaches the sandbox as bound, outside crucible-git"
+                );
+            }
+        }
+        if crate::runs::workpod::jira_sidecar::granted(&delivery)?.is_some() {
+            for var in delivery.absorb_jira()? {
+                tracing::warn!(
+                    %issue_key,
+                    variable = %var,
+                    "an agent-visible Jira credential reaches the sandbox as bound, outside crucible-jira"
                 );
             }
         }
