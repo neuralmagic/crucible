@@ -1,0 +1,12 @@
+[workspace]
+inject = ["tunnel_probe.py"]
+
+[agent]
+backend   = "command"
+agent_cmd = "true"
+goal      = "Reach an exposed Kueue Deployment through the SPIRE mTLS tunnel."
+
+[workflow]
+type    = "playbook"
+file    = "workflow.star"
+servers = ["kueue"]

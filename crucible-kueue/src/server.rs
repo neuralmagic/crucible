@@ -1078,7 +1078,8 @@ impl KueueMcp {
         let results = results.map(ResultsDir::parse).transpose()?;
         let normalized = manifest::normalize(manifest, caller, &queue, &self.config)?
             .collecting(results.as_ref(), &self.config)?
-            .exposing(expose)?;
+            .exposing(expose)?
+            .tunneling(caller, &self.config)?;
         let cq = self.cluster_queue(&lq).await?;
         Ok((normalized, cq))
     }
@@ -1215,11 +1216,21 @@ impl KueueMcp {
 
     /// Where the Service exposing `n` is reached: its name, its host in the cluster and its ports.
     fn endpoint(&self, namespace: &str, name: &str, ports: &[u16]) -> Value {
-        json!({
+        let mut body = json!({
             "name": name,
             "host": format!("{name}.{namespace}.svc.{}", self.config.cluster_domain),
             "ports": ports,
-        })
+        });
+        if let Some(tunnel) = &self.config.tunnel
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("tunnel_port".to_string(), json!(tunnel.port));
+            obj.insert(
+                "connect_via".to_string(),
+                json!("CRUCIBLE_KUEUE_TUNNEL_PROXY"),
+            );
+        }
+        body
     }
 
     /// Create the Service exposing `n`'s ports, owned by `owner` so it is deleted with it, and
@@ -3037,6 +3048,12 @@ pub fn instructions(cfg: &Config, kinds: &[WorkloadKind]) -> String {
         ),
         None => "This server collects no files from a workload; what it prints to its log is what comes back.".to_string(),
     };
+    let tunnel_note = match cfg.expose_mode {
+        crate::tunnel::ExposeMode::Plaintext => String::new(),
+        crate::tunnel::ExposeMode::Tunnel | crate::tunnel::ExposeMode::Ghostunnel => {
+            " Exposed workloads are served exclusively over a SPIRE mTLS tunnel (no plaintext ClusterIP): reach http://<service.host>:<port> via the HTTP CONNECT proxy in $CRUCIBLE_KUEUE_TUNNEL_PROXY (e.g. `curl --proxy \"$CRUCIBLE_KUEUE_TUNNEL_PROXY\" http://<host>:<port>/...`).".to_string()
+        }
+    };
     let mut domains: Vec<&str> = vec![cfg.labels.domain.as_str()];
     domains.extend(lists.reserved_domains.iter().map(String::as_str));
     format!(
@@ -3044,7 +3061,7 @@ pub fn instructions(cfg: &Config, kinds: &[WorkloadKind]) -> String {
 Flow: whoami (the namespaces you can use and their queues) -> queues_list -> hardware_describe/queue_describe -> workload_plan -> workload_submit -> workload_status with until=admitted|running|ready|finished, which waits on the server up to 50s per call (or, for a batch workload, tasks/get when the client speaks the tasks extension) -> workload_logs. \
 Every tool answers JSON text with a status: ok; refused (the request is not allowed or not valid: fix it, do not retry it as is); rejected (the API server or an admission webhook refused it); not_found; error (the server could not complete it); failed (a finished task whose workload failed). Anything but ok comes back with isError and a retryable flag: retry a retryable call a few times with a pause, change a non-retryable one. \
 workload_status answers a summary by default with next_action, the pods with problems and their exit messages; detail=full adds every Workload's conditions and every pod. Logs come within a 16 KiB budget, failed pods first; narrow them with grep and since_seconds. \
-{results} \
+{results}{tunnel_note} \
 {lifetime} {control} \
 Manifests are allowlisted (profile {}): {}, and labels or annotations reserved for {} are refused. {storage} \
 Kueue chooses the node; pin hardware with a nodeSelector only when hardware_describe shows the flavor spans several GPU products.",

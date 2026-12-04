@@ -7,6 +7,7 @@ use crate::caller::Manager;
 use crate::caller::{Launcher, NameError, RunId};
 use crate::collector::Collector;
 use crate::profile::Profile;
+use crate::tunnel::{ExposeMode, TunnelConfig};
 use crucible_mcp_auth::kube::{GROUPS_CLAIM, USER_CLAIM};
 use crucible_mcp_auth::principal::Principal;
 use serde_json::Value;
@@ -50,6 +51,8 @@ pub struct Config {
     pub cluster_domain: String,
     /// The collector added to a Job planned with `results`. `None`: `results` is refused.
     pub results: Option<Collector>,
+    pub expose_mode: ExposeMode,
+    pub tunnel: Option<TunnelConfig>,
 }
 
 /// The DNS domain of a cluster that names none.
@@ -170,6 +173,8 @@ impl Default for Config {
             storage_classes: BTreeSet::new(),
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_string(),
             results: None,
+            expose_mode: ExposeMode::Tunnel,
+            tunnel: None,
         }
     }
 }

@@ -940,7 +940,7 @@ else
         -v "kind-e2e-target-$NODE_ARCH-$(printf %s "$ROOT" | shasum -a 256 | cut -c1-12)":/ctarget \
         -v "$TOP/image":/out \
         -e CARGO_TARGET_DIR=/ctarget -e SQLX_OFFLINE=true -e CARGO_PROFILE_DEV_DEBUG=0 \
-        rust:1-bookworm sh -c 'cargo build --locked -q -p crucible --features autoresearch --bin crucible && cp /ctarget/debug/crucible /out/ && strip /out/crucible'
+        rust:1-bookworm sh -c 'export RUSTUP_TOOLCHAIN=$(ls /usr/local/rustup/toolchains | head -n1) && cargo build --locked -q -p crucible --features autoresearch --bin crucible && cp /ctarget/debug/crucible /out/ && strip /out/crucible'
     LOOP_BASE="${LOOP_BASE:-debian:bookworm-slim}"
 fi
 CONTRACT_VERSION=$("$AUTORESEARCH_ENGINE" --contract-version)
@@ -953,7 +953,7 @@ KUEUE_BUILD='set -e
 cargo build --locked -q -p crucible-kueue --bin crucible-kueue
 cp "$CARGO_TARGET_DIR/debug/crucible-kueue" "$OUT/crucible-kueue"
 PROFILE=dev CRUCIBLE_KUEUE_PY_TARGET="$CARGO_TARGET_DIR/py" scripts/crucible-kueue-py-stage.sh "$OUT/python"'
-if has_shard kueue; then
+if has_shard kueue || has_shard kueuetunnel; then
     mkdir -p "$TOP/kueue-image"
     if [ "$(uname -s)" = Linux ] && [ "$HOST_ARCH" = "$NODE_ARCH" ]; then
         log "building crucible-kueue and crucible_kueue for the host"
@@ -966,7 +966,7 @@ if has_shard kueue; then
             -v "kind-e2e-target-$NODE_ARCH-$(printf %s "$ROOT" | shasum -a 256 | cut -c1-12)":/ctarget \
             -v "$TOP/kueue-image":/out \
             -e CARGO_TARGET_DIR=/ctarget -e OUT=/out -e SQLX_OFFLINE=true -e CARGO_PROFILE_DEV_DEBUG=0 \
-            rust:1-bookworm sh -c "$KUEUE_BUILD"
+            rust:1-bookworm sh -c "export RUSTUP_TOOLCHAIN=\$(ls /usr/local/rustup/toolchains | head -n1); $KUEUE_BUILD"
     fi
     cp -R "$TOP/image" "$TOP/image-kueue"
     mv "$TOP/kueue-image/python/crucible_kueue" "$TOP/image-kueue/python/crucible_kueue"
@@ -1011,7 +1011,7 @@ MISMATCH_IMAGE="localhost:$REGPORT/crucible-e2e-loop:$ID-mismatch"
 log "building loop images on $LOOP_BASE (contract $CONTRACT_VERSION)"
 push_loop_image "$ID" "$CONTRACT_VERSION"
 push_loop_image "$ID-mismatch" 0.0.0
-if has_shard kueue; then
+if has_shard kueue || has_shard kueuetunnel; then
     log "building the crucible-kueue image and the loop image with crucible_kueue"
     KUEUE_LOOP_IMAGE="localhost:$REGPORT/crucible-e2e-loop:$ID-kueue"
     KUEUE_IMAGE="localhost:$REGPORT/crucible-e2e-kueue:$ID"

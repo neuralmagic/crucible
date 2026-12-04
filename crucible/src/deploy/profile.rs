@@ -261,6 +261,14 @@ pub struct KueueCfg {
     /// distinct one for each.
     #[serde(default)]
     pub people_urls: BTreeMap<String, url::Url>,
+    #[serde(default)]
+    pub expose_mode: Option<String>,
+    #[serde(default)]
+    pub tunnel_trust_domain: Option<String>,
+    #[serde(default)]
+    pub tunnel_image: Option<String>,
+    #[serde(default)]
+    pub tunnel_port: Option<u16>,
 }
 
 /// The dispatch name of the controller's own cluster.

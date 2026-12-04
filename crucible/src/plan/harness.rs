@@ -270,6 +270,17 @@ fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
                 }
                 _ => false,
             };
+            let kueue_tunnel_proxy = match task.task {
+                TaskKind::Command { .. } | TaskKind::Evaluate { .. } => {
+                    match crucible::openshell::kueue_tunnel::ensure_running() {
+                        Ok(tunnel) => tunnel.map(|t| t.local_proxy_url),
+                        Err(e) => {
+                            return Attempt::transport(TransportCause::Other, format!("{e:#}"));
+                        }
+                    }
+                }
+                _ => None,
+            };
             let tokens = match task.task {
                 TaskKind::Command { .. } | TaskKind::Evaluate { .. } => {
                     match task_tokens(&args.workflow_servers, &task.name.0) {
@@ -286,6 +297,7 @@ fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
                 agent_cmd: None,
                 env: args.workflow_env.clone(),
                 buildit_socket,
+                kueue_tunnel_proxy,
                 github,
                 task_servers: tokens
                     .as_ref()

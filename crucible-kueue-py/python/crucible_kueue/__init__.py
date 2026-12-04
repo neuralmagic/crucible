@@ -9,9 +9,13 @@ is checked by the server against the run's own Kubernetes RBAC.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import os
+import socket
+import threading
+import urllib.parse
 from typing import (
     Any,
     AsyncIterator,
@@ -37,6 +41,110 @@ __all__ = [
     "Kind",
     "Until",
 ]
+
+ENV_TUNNEL_PROXY = "CRUCIBLE_KUEUE_TUNNEL_PROXY"
+
+
+def _connect_request(target_host: str, target_port: int, parsed: urllib.parse.ParseResult) -> bytes:
+    lines = [
+        f"CONNECT {target_host}:{target_port} HTTP/1.1",
+        f"Host: {target_host}:{target_port}",
+    ]
+    if parsed.username is not None or parsed.password is not None:
+        user = urllib.parse.unquote(parsed.username or "")
+        password = urllib.parse.unquote(parsed.password or "")
+        creds = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+        lines.append(f"Proxy-Authorization: Basic {creds}")
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
+
+
+def _sync_copy(src: socket.socket, dst: socket.socket) -> None:
+    try:
+        while chunk := src.recv(65536):
+            dst.sendall(chunk)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+@contextlib.contextmanager
+def _tunnel_forwarder(
+    target_host: str, target_port: int, proxy_url: str
+) -> Iterator[str]:
+    parsed = urllib.parse.urlparse(proxy_url)
+    proxy_host = parsed.hostname
+    proxy_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if not proxy_host:
+        raise ValueError(f"invalid {ENV_TUNNEL_PROXY} URL: {proxy_url!r}")
+    req_bytes = _connect_request(target_host, target_port, parsed)
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(64)
+    srv.settimeout(0.5)
+    local_port = srv.getsockname()[1]
+    stop = threading.Event()
+
+    def handle_conn(cli: socket.socket) -> None:
+        up: Optional[socket.socket] = None
+        try:
+            up = socket.create_connection((proxy_host, proxy_port), timeout=15)
+            up.settimeout(None)
+            up.sendall(req_bytes)
+            buf = b""
+            while b"\r\n\r\n" not in buf and len(buf) < 8192:
+                chunk = up.recv(4096)
+                if not chunk:
+                    return
+                buf += chunk
+            head, _, rest = buf.partition(b"\r\n\r\n")
+            first = head.split(b"\r\n", 1)[0].split()
+            if len(first) < 2 or first[1] != b"200":
+                return
+            if rest:
+                cli.sendall(rest)
+            t1 = threading.Thread(target=_sync_copy, args=(cli, up), daemon=True)
+            t2 = threading.Thread(target=_sync_copy, args=(up, cli), daemon=True)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+        except OSError:
+            pass
+        finally:
+            for s in (cli, up):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+
+    def accept_loop() -> None:
+        while not stop.is_set():
+            try:
+                cli, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=handle_conn, args=(cli,), daemon=True).start()
+
+    thread = threading.Thread(target=accept_loop, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{local_port}"
+    finally:
+        stop.set()
+        try:
+            srv.close()
+        except OSError:
+            pass
+        thread.join(timeout=2)
+
 
 Kind = Literal[
     "Job",
@@ -451,6 +559,23 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         return "\n".join(entry.get("log", "") for entry in logs["logs"])
 
     @contextlib.asynccontextmanager
+    async def tunnel(
+        self,
+        host: str,
+        port: int,
+        *,
+        proxy_url: Optional[str] = None,
+    ) -> AsyncIterator[str]:
+        """Open a local loopback forwarder to a SPIRE-tunneled Kueue Service."""
+        proxy = proxy_url or os.environ.get(ENV_TUNNEL_PROXY)
+        if not proxy:
+            raise RuntimeError(
+                f"{ENV_TUNNEL_PROXY} is not set; pass proxy_url or run on a SPIRE-tunneled cluster"
+            )
+        with _tunnel_forwarder(host, port, proxy) as url:
+            yield url
+
+    @contextlib.asynccontextmanager
     async def serving(
         self,
         queue: str,
@@ -463,15 +588,22 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         """Serve a Job, Deployment, StatefulSet or LeaderWorkerSet and yield its URL.
 
         ``async with kueue.serving(queue, manifest, 8000) as url:`` waits until
-        the workload is ready, yields ``http://<host>:<port>`` reachable from
-        tasks and from other workloads, and deletes the workload and its
-        Service on the way out, whatever happened inside.
+        the workload is ready, yields a reachable ``http://...`` URL (opening a
+        local loopback forwarder automatically when SPIRE tunneling is active),
+        and deletes the workload and its Service on the way out.
         """
         served = await self.submit(queue, manifest, namespace, expose=[port])
         kind, name = manifest["kind"], served["name"]
+        service = served["service"]
+        host = service["host"]
+        proxy = os.environ.get(ENV_TUNNEL_PROXY) if service.get("tunnel_port") else None
         try:
             await self.wait(kind, name, "ready", namespace=namespace, timeout=timeout)
-            yield f"http://{served['service']['host']}:{port}"
+            if proxy:
+                with _tunnel_forwarder(host, port, proxy) as url:
+                    yield url
+            else:
+                yield f"http://{host}:{port}"
         finally:
             await self.workload_delete(kind, name, namespace)
 
@@ -642,6 +774,23 @@ class Client(_Tools[Json]):
         return "\n".join(entry.get("log", "") for entry in logs["logs"])
 
     @contextlib.contextmanager
+    def tunnel(
+        self,
+        host: str,
+        port: int,
+        *,
+        proxy_url: Optional[str] = None,
+    ) -> Iterator[str]:
+        """Open a local loopback forwarder to a SPIRE-tunneled Kueue Service."""
+        proxy = proxy_url or os.environ.get(ENV_TUNNEL_PROXY)
+        if not proxy:
+            raise RuntimeError(
+                f"{ENV_TUNNEL_PROXY} is not set; pass proxy_url or run on a SPIRE-tunneled cluster"
+            )
+        with _tunnel_forwarder(host, port, proxy) as url:
+            yield url
+
+    @contextlib.contextmanager
     def serving(
         self,
         queue: str,
@@ -654,14 +803,21 @@ class Client(_Tools[Json]):
         """Serve a Job, Deployment, StatefulSet or LeaderWorkerSet and yield its URL.
 
         ``with kueue.serving(queue, manifest, 8000) as url:`` waits until the
-        workload is ready, yields ``http://<host>:<port>`` reachable from tasks
-        and from other workloads, and deletes the workload and its Service on
-        the way out, whatever happened inside.
+        workload is ready, yields a reachable ``http://...`` URL (opening a
+        local loopback forwarder automatically when SPIRE tunneling is active),
+        and deletes the workload and its Service on the way out.
         """
         served = self.submit(queue, manifest, namespace, expose=[port])
         kind, name = manifest["kind"], served["name"]
+        service = served["service"]
+        host = service["host"]
+        proxy = os.environ.get(ENV_TUNNEL_PROXY) if service.get("tunnel_port") else None
         try:
             self.wait(kind, name, "ready", namespace=namespace, timeout=timeout)
-            yield f"http://{served['service']['host']}:{port}"
+            if proxy:
+                with _tunnel_forwarder(host, port, proxy) as url:
+                    yield url
+            else:
+                yield f"http://{host}:{port}"
         finally:
             self.workload_delete(kind, name, namespace)

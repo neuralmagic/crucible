@@ -702,6 +702,17 @@ async fn try_turn(
         if let Some(c) = &collector {
             endpoints.push(c.sandbox_egress(driver.broker_host()));
         }
+        let kueue_tunnel = crucible::openshell::kueue_tunnel::ensure_running()
+            .context("starting the loop-pod Kueue SPIRE tunnel proxy")?;
+        if let Some(tunnel) = &kueue_tunnel {
+            if let Some(tok) = &tunnel.sandbox_token {
+                redactor.add(tok);
+            }
+            let ep = tunnel.sandbox_egress(driver.broker_host());
+            if !endpoints.contains(&ep) {
+                endpoints.push(ep);
+            }
+        }
         // A custom base URL is a host the harness's built-in allowlist never named.
         if let Some(ep) = inference
             .egress_endpoint_for(harness)?
@@ -800,6 +811,13 @@ async fn try_turn(
             {
                 turn_env.set(EnvSource::Otel, &k, &v);
             }
+        }
+        if let Some(tunnel) = &kueue_tunnel {
+            turn_env.set(
+                EnvSource::KueueTunnel,
+                crucible::openshell::kueue_tunnel::ENV_TUNNEL_PROXY,
+                &tunnel.sandbox_proxy_url(driver.broker_host()),
+            );
         }
         inference_env(
             &mut turn_env,
