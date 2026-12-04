@@ -121,6 +121,7 @@ impl AccessRules for KueueRules {
             Call::Method { name, .. } => match *name {
                 "tasks/get" => Ok(READ),
                 "tasks/cancel" => Ok(SUBMIT),
+                m if crucible_mcp_skills::is_skill_method(m) => Ok(READ),
                 _ => Err(call.unserved()),
             },
         }
@@ -455,6 +456,9 @@ fn method_checks(
     params: &Value,
     default_namespace: &str,
 ) -> Result<Vec<AccessCheck>, Refusal> {
+    if crucible_mcp_skills::is_skill_method(method) {
+        return Ok(Vec::new());
+    }
     let (rule, message, verb) = match method {
         "tasks/get" => ("task-get", "you may not read this workload", "get"),
         "tasks/cancel" => ("task-cancel", "you may not cancel this workload", "update"),

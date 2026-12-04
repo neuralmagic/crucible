@@ -1107,6 +1107,7 @@ dependencies = [
  "cel",
  "clap",
  "crucible-mcp-auth",
+ "crucible-mcp-skills",
  "flate2",
  "futures-util",
  "ignore",
@@ -2081,6 +2082,7 @@ dependencies = [
  "crucible-crypto",
  "crucible-kueue-client",
  "crucible-mcp-auth",
+ "crucible-mcp-skills",
  "flate2",
  "futures-util",
  "hex",
@@ -2166,6 +2168,17 @@ dependencies = [
  "tower",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "crucible-mcp-skills"
+version = "0.9.4"
+dependencies = [
+ "minijinja",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

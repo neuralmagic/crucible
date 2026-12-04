@@ -30,8 +30,9 @@ use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock, CreateTaskResult,
-    DetailedTask, GetTaskParams, GetTaskResult, ServerCapabilities, ServerConfig, Task,
-    TaskPayload, TaskStatus,
+    DetailedTask, GetSkillRequestParams, GetSkillResult, GetTaskParams, GetTaskResult,
+    ListResourcesResult, ListSkillsResult, PaginatedRequestParams, ReadResourceRequestParams,
+    ReadResourceResponse, ServerCapabilities, ServerConfig, Task, TaskPayload, TaskStatus,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer};
@@ -721,6 +722,7 @@ pub struct KueueMcp {
     /// The served kinds the cluster has installed.
     kinds: Arc<Vec<WorkloadKind>>,
     namespaces: Arc<Namespaces>,
+    skill: Arc<crucible_mcp_skills::SkillBundle>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -800,12 +802,14 @@ impl KueueMcp {
         kinds: Arc<Vec<WorkloadKind>>,
         namespaces: Arc<Namespaces>,
     ) -> Self {
+        let skill = Arc::new(crate::skill::render(&config, &kinds));
         Self {
             client,
             kueue,
             config,
             kinds,
             namespaces,
+            skill,
             tool_router: Self::tool_router(),
         }
     }
@@ -3062,9 +3066,43 @@ impl ServerHandler for KueueMcp {
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_tasks()
+                .enable_resources()
+                .enable_skills()
                 .build(),
         )
         .with_instructions(instructions(&self.config, &self.kinds))
+    }
+
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, McpError> {
+        Ok(self.skill.list_skills())
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, McpError> {
+        self.skill.get_skill(&request)
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(self.skill.list_resources())
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        self.skill.read_resource(&request)
     }
 
     async fn get_task(
