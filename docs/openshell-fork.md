@@ -108,7 +108,7 @@ Dropped at the `crucible/v0.1.2` pin, relative to the previous `crucible/grpc-ba
   over the supervisor session instead of waiting for the supervisor's poll. A supervisor
   without push support keeps polling.
 
-## Changes in v0.1.6 to v0.1.10 that Crucible adapted to
+## Changes in v0.1.6 to v0.1.11 that Crucible adapted to
 
 - `KubernetesComputeConfig` gained `supervisor_topology`, `shared_supervisor`,
   `runtime_bootstrap_grace_seconds`, `sandbox_attach_request_timeout_seconds`, and
@@ -124,6 +124,10 @@ Dropped at the `crucible/v0.1.2` pin, relative to the previous `crucible/grpc-ba
 - Nothing else in v0.1.10 needs a change. The `KubernetesComputeConfig` field list is unchanged, the
   gateway config keys it adds are optional, and the opt-in for gateway service routing
   (#5672) is a helm chart default that Crucible does not use.
+- v0.1.11 launches the Docker and Podman compute drivers as separate subprocess binaries from
+  `/usr/libexec/openshell/` (#5914). `openshell-gateway.yml` builds `openshell-driver-docker` and
+  `openshell-driver-podman` into `openshell-gateway:sha-<rev>`, and the runtime Containerfiles copy
+  `/usr/libexec/openshell/` alongside `openshell-gateway` and `openshell`.
 
 `MIN_GATEWAY_VERSION` in `grpc.rs` is `0.1.5`. Older gateways reject the
 `config_delivery_mode` key in `gateway.toml`. The protos from v0.1.2 to v0.1.5 only add.

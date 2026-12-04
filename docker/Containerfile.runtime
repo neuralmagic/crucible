@@ -18,7 +18,8 @@
 ARG OPENSHELL_REV=unset--pass-build-arg-OPENSHELL_REV-from-Cargo.lock
 
 # The sha-tagged OpenShell distribution image (built from the same rev): carries
-# /usr/local/bin/{openshell-gateway,openshell}, both from ONE rev.
+# /usr/local/bin/{openshell-gateway,openshell} and /usr/libexec/openshell/openshell-driver-*,
+# all from ONE rev.
 FROM ghcr.io/neuralmagic/openshell-gateway:sha-${OPENSHELL_REV} AS openshell-dist
 
 # --- final: self-contained OpenShell runtime (UBI10 + Copr openshell + podman) + crucible ---
@@ -120,6 +121,7 @@ RUN test "$(crucible --contract-version)" = "${CONTRACT_VERSION}" \
 # bundled z3, so it is self-contained on this UBI10 base (no libz3; glibc 2.39 matches).
 COPY --from=openshell-dist /usr/local/bin/openshell-gateway /usr/local/bin/openshell-gateway
 COPY --from=openshell-dist /usr/local/bin/openshell /usr/local/bin/openshell
+COPY --from=openshell-dist /usr/libexec/openshell/ /usr/libexec/openshell/
 
 # The generic control-plane nu tools, exposed as bare names so an operator (or the engine) can
 # call steer/stop/session/escalate/goal-from-issue without a path. A content-bearing wrapper

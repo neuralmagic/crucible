@@ -141,20 +141,29 @@ jobs:
           # Cache keyed on the fork's lockfile, not this repo's.
           cache-workspaces: openshell-src
 
-      - name: Build gateway + CLI (glibc, vendored z3)
+      - name: Build gateway, CLI, and compute drivers (glibc, vendored z3)
         if: steps.exists.outputs.skip != 'true'
         working-directory: openshell-src
         run: |
           # vendored-z3 statically compiles z3 into the gateway binary, so the loop image needs
           # no libz3 at runtime (UBI10 does not ship one). The gateway binary is its own crate
           # (openshell-gateway) since v0.1.2; openshell-server is now only its library.
+          # Since v0.1.11, the gateway launches the Docker and Podman compute drivers as
+          # subprocesses from /usr/libexec/openshell/.
           cargo build --release --locked \
             -p openshell-cli --bin openshell \
             -p openshell-gateway --bin openshell-gateway \
+            -p openshell-driver-docker --bin openshell-driver-docker \
+            -p openshell-driver-podman --bin openshell-driver-podman \
             --features openshell-gateway/vendored-z3
-          tasks/scripts/verify-glibc-symbols.sh 2.39 target/release/openshell target/release/openshell-gateway
-          mkdir -p ../dist/bin
-          cp target/release/openshell target/release/openshell-gateway ../dist/bin/
+          tasks/scripts/verify-glibc-symbols.sh 2.39 \
+            target/release/openshell \
+            target/release/openshell-gateway \
+            target/release/openshell-driver-docker \
+            target/release/openshell-driver-podman
+          mkdir -p ../dist/gateway/bin ../dist/gateway/libexec
+          cp target/release/openshell target/release/openshell-gateway ../dist/gateway/bin/
+          cp target/release/openshell-driver-docker target/release/openshell-driver-podman ../dist/gateway/libexec/
 
       - name: Build supervisor (glibc)
         if: steps.exists.outputs.skip != 'true'
@@ -190,10 +199,10 @@ jobs:
       - name: Smoke binaries on the runtime base
         if: steps.exists.outputs.skip != 'true'
         run: |
-          docker run --rm -v "$PWD/dist/bin:/art/bin:ro" \
+          docker run --rm -v "$PWD/dist/gateway:/art:ro" \
             registry.access.redhat.com/ubi10/ubi:10.2 \
             sh -euc '
-              for b in /art/bin/*; do
+              for b in /art/bin/* /art/libexec/*; do
                 if ldd "$b" | grep "not found"; then
                   echo "$b: unresolved shared libs" >&2; exit 1
                 fi
@@ -207,6 +216,8 @@ jobs:
               case "${ver##* }" in
                 0.0.0*) echo "gateway version fell back to 0.0.0 — check the upstream tag fetch step" >&2; exit 1 ;;
               esac
+              /art/libexec/openshell-driver-docker --version >/dev/null
+              /art/libexec/openshell-driver-podman --version >/dev/null
               echo "smoke ok"
             '
 
@@ -217,7 +228,7 @@ jobs:
         if: steps.exists.outputs.skip != 'true'
         uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
         with:
-          context: dist/bin
+          context: dist/gateway
           file: docker/Containerfile.openshell-dist
           platforms: linux/amd64
           push: true
