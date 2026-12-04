@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use ujira::{Access, Config, JiraClient};
 
-async fn serve(jwks: &JwksServer, policy: ToolPolicy) -> String {
+async fn serve(jwks: &JwksServer, policy: ToolPolicy, run_id: Option<String>) -> String {
     crucible_jira::install_tls_provider();
     let mut rs_cfg = testing::config(jwks.url.clone());
     rs_cfg.required_scopes = vec![SCOPE_READ.into()];
@@ -39,6 +39,7 @@ async fn serve(jwks: &JwksServer, policy: ToolPolicy) -> String {
             policy,
             allowed_hosts: Vec::new(),
             tools: None,
+            run_id,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -85,7 +86,7 @@ message = "comments are restricted to AIPCC issues"
 "#,
     )
     .unwrap();
-    let url = serve(&jwks, policy).await;
+    let url = serve(&jwks, policy, None).await;
 
     let reader = connect(&url, SCOPE_READ).await;
     let listed = reader.list_skills(None).await.unwrap();
@@ -147,4 +148,45 @@ message = "comments are restricted to AIPCC issues"
         body.contains("comments are restricted to AIPCC issues"),
         "{body}"
     );
+}
+
+#[tokio::test]
+async fn run_id_binding_refuses_tokens_for_other_runs() {
+    let jwks = JwksServer::start(vec![testing::jwk("a")]).await;
+    let url = serve(&jwks, ToolPolicy::default(), Some("run-expected".into())).await;
+
+    let mut wrong_claims = testing::run_claims();
+    wrong_claims["scope"] = json!(SCOPE_READ);
+    wrong_claims["run_id"] = json!("run-other");
+    let wrong_token = testing::sign("a", &wrong_claims);
+    let resp = reqwest::Client::new()
+        .post(&url)
+        .bearer_auth(&wrong_token)
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let mut right_claims = testing::run_claims();
+    right_claims["scope"] = json!(SCOPE_READ);
+    right_claims["run_id"] = json!("run-expected");
+    let right_token = testing::sign("a", &right_claims);
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(right_token),
+    );
+    let client = ClientConfig::new(
+        ClientCapabilities::builder().build(),
+        Implementation::from_build_env(),
+    )
+    .serve_with_lifecycle(
+        transport,
+        ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(client.list_skills(None).await.unwrap().skills.len(), 1);
 }

@@ -56,6 +56,9 @@ struct Cli {
     #[arg(long)]
     cluster: Option<String>,
 
+    #[arg(long, env = "CRUCIBLE_JIRA_RUN_ID")]
+    run_id: Option<String>,
+
     #[arg(long, env = "CRUCIBLE_JIRA_POLICY")]
     policy: Option<PathBuf>,
 
@@ -134,6 +137,7 @@ async fn main() -> Result<()> {
             policy,
             allowed_hosts: cli.allowed_hosts,
             tools: cli.tools,
+            run_id: cli.run_id,
         },
     );
     let listener = tokio::net::TcpListener::bind(&cli.bind)
