@@ -426,7 +426,7 @@ pub fn tail(text: &str, keep: usize) -> (&str, usize) {
         start += 1;
     }
     if let Some(i) = text[start..].find('\n')
-        && i < keep / 4
+        && start + i + 1 < text.len()
     {
         start += i + 1;
     }
@@ -798,6 +798,10 @@ mod tests {
         let (kept, omitted) = tail("ééé", 3);
         assert_eq!(kept, "é");
         assert_eq!(omitted, 4);
+        let long = format!("{}\nok\n", "a".repeat(200));
+        let (kept, omitted) = tail(&long, 50);
+        assert_eq!(kept, "ok\n");
+        assert_eq!(omitted, long.len() - kept.len());
     }
 
     #[test]

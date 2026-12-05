@@ -2520,6 +2520,8 @@ impl KueueMcp {
                         tokio::time::Instant::now()
                             + Duration::from_secs(s.clamp(1, MAX_WAIT_SECONDS))
                     });
+                    let follow_cap = (budget / pods.len().max(1)).max(1);
+                    let (full_tx, full_rx) = tokio::sync::watch::channel(false);
                     let reads = pods.iter().map(|p| {
                         let name = report::pod_name(p).to_string();
                         let container = args
@@ -2538,10 +2540,15 @@ impl KueueMcp {
                             ..LogParams::default()
                         };
                         let api = &api;
+                        let full_tx = &full_tx;
+                        let full_rx = full_rx.clone();
                         async move {
                             let read = match follow_until {
                                 None => api.logs(&name, &lp).await,
-                                Some(until) => follow_log(api, &name, &lp, until).await,
+                                Some(until) => {
+                                    follow_log(api, &name, &lp, until, follow_cap, full_tx, full_rx)
+                                        .await
+                                }
                             };
                             (name, container, read)
                         }
@@ -2931,41 +2938,59 @@ async fn read_log_page(
     })
 }
 
-/// What `pod` writes to its log until `until` or until its log ends, keeping at most the last
-/// [`MAX_LOG_BYTES`].
 async fn follow_log(
     api: &Api<Pod>,
     pod: &str,
     lp: &LogParams,
     until: tokio::time::Instant,
+    cap: usize,
+    full_tx: &tokio::sync::watch::Sender<bool>,
+    mut full_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<String, kube::Error> {
-    use futures_util::AsyncReadExt;
-    use std::collections::VecDeque;
-    let cap = usize::try_from(MAX_LOG_BYTES).unwrap_or(usize::MAX);
-    let Ok(stream) = tokio::time::timeout_at(until, api.log_stream(pod, lp)).await else {
-        return Ok(String::new());
+    let stream = tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(until) => return Ok(String::new()),
+        _ = full_rx.wait_for(|&hit| hit) => return Ok(String::new()),
+        res = api.log_stream(pod, lp) => res?,
     };
-    let stream = stream?;
-    let mut stream = std::pin::pin!(stream);
-    let mut kept: VecDeque<u8> = VecDeque::new();
+    let stream = std::pin::pin!(stream);
+    Ok(read_log_bounded(stream, pod, until, cap, full_tx, &mut full_rx).await)
+}
+
+async fn read_log_bounded<R: futures_util::AsyncRead + Unpin>(
+    mut stream: R,
+    pod: &str,
+    until: tokio::time::Instant,
+    cap: usize,
+    full_tx: &tokio::sync::watch::Sender<bool>,
+    full_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> String {
+    use futures_util::AsyncReadExt;
+    let mut kept = Vec::new();
     let mut chunk = vec![0u8; 16 * 1024];
-    loop {
-        match tokio::time::timeout_at(until, stream.read(&mut chunk)).await {
-            Err(_) | Ok(Ok(0)) => break,
-            Ok(Ok(n)) => {
-                kept.extend(&chunk[..n]);
-                if kept.len() > cap {
-                    kept.drain(..kept.len() - cap);
+    while kept.len() < cap {
+        let want = chunk.len().min(cap - kept.len());
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(until) => break,
+            _ = full_rx.wait_for(|&hit| hit) => break,
+            res = stream.read(&mut chunk[..want]) => match res {
+                Ok(0) => break,
+                Ok(n) => kept.extend_from_slice(&chunk[..n]),
+                Err(e) => {
+                    tracing::debug!(pod, error = %e, "log stream ended early");
+                    break;
                 }
-            }
-            Ok(Err(e)) => {
-                tracing::debug!(pod, error = %e, "log stream ended early");
-                break;
-            }
+            },
         }
     }
-    let slice = kept.make_contiguous();
-    Ok(String::from_utf8_lossy(slice).into_owned())
+    if kept.len() >= cap {
+        let _ = full_tx.send(true);
+        if let Some(end) = kept.iter().rposition(|&b| b == b'\n') {
+            kept.truncate(end + 1);
+        }
+    }
+    String::from_utf8_lossy(&kept).into_owned()
 }
 
 fn duration(seconds: i64) -> String {
@@ -4181,5 +4206,26 @@ mod tests {
             log_page_request(&args(json!({"offset": null}))).unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn follow_log_returns_early_on_a_line_boundary_at_the_cap() {
+        let data = b"line one\nline two\nline three\n".as_slice();
+        let (full_tx, mut full_rx) = tokio::sync::watch::channel(false);
+        let until = tokio::time::Instant::now() + Duration::from_secs(30);
+        let got = read_log_bounded(data, "pod-a", until, 22, &full_tx, &mut full_rx).await;
+        assert_eq!(got, "line one\nline two\n");
+        assert!(*full_rx.borrow());
+
+        let sibling = read_log_bounded(
+            futures_util::io::Cursor::new(b"late\n"),
+            "pod-b",
+            until,
+            22,
+            &full_tx,
+            &mut full_rx,
+        )
+        .await;
+        assert_eq!(sibling, "");
     }
 }
