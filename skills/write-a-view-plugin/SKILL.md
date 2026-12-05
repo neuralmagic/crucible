@@ -329,7 +329,7 @@ A live view's request after a click on its `add` rectangle, and its reply:
 
 ## Checking
 
-Views are off until `Draw pack views` is switched on in the app's Settings (`view_plugins = true`
+Views are off until `Allow external reports` is switched on in the app's Settings (`view_plugins = true`
 in its config). Run the pack so its tasks capture files, then open it in the desktop app and show
 the Report pane from `Panes`. A local pack keeps captured files in `state/files/<task>/<path>`, and the
 view redraws when the plugin or those files change.
