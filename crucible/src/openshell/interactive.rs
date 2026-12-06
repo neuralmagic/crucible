@@ -51,6 +51,42 @@ pub(crate) enum MultiplexerKind {
     Rex,
 }
 
+/// User-facing `--mux` choice; `Auto` picks `Rex` when running inside Rex (or when `--rex-port`
+/// is set) and falls back to open-source `Tmux`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum MuxSelection {
+    #[default]
+    Auto,
+    Tmux,
+    Rex,
+}
+
+impl MuxSelection {
+    pub(crate) fn in_rex_env() -> bool {
+        std::env::var_os("REX_BLOCK").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("REX_SERVER").is_some_and(|v| !v.is_empty())
+    }
+
+    pub(crate) fn resolve_with(
+        self,
+        in_rex: bool,
+        rex_port: Option<u16>,
+    ) -> Option<MultiplexerKind> {
+        match self {
+            Self::Auto => {
+                if rex_port.is_some() || in_rex {
+                    Some(MultiplexerKind::Rex)
+                } else {
+                    Some(MultiplexerKind::Tmux)
+                }
+            }
+            Self::Rex => Some(MultiplexerKind::Rex),
+            Self::Tmux if rex_port.is_some() => None,
+            Self::Tmux => Some(MultiplexerKind::Tmux),
+        }
+    }
+}
+
 impl MultiplexerKind {
     pub(crate) fn adapter(self) -> &'static dyn Multiplexer {
         match self {
@@ -69,6 +105,7 @@ pub(crate) struct InteractiveState {
     has_graph_pane: Arc<AtomicBool>,
     graph_pane_id: Arc<std::sync::Mutex<Option<String>>>,
     log_pane_id: Arc<std::sync::Mutex<Option<String>>>,
+    rex_session_id: Arc<std::sync::Mutex<Option<String>>>,
     graph_refresh_channel: Arc<std::sync::Mutex<Option<String>>>,
     agent_panes: Arc<Mutex<Vec<String>>>,
 }
@@ -146,6 +183,7 @@ impl GraphPane {
         state_dir: &Path,
         state: InteractiveState,
         initial_frame: &str,
+        rex_port: Option<u16>,
     ) -> Result<Self> {
         std::fs::create_dir_all(state_dir)
             .with_context(|| format!("creating state dir {}", state_dir.display()))?;
@@ -299,18 +337,47 @@ impl GraphPane {
             }
             MultiplexerKind::Rex => {
                 let rex = rex_bin();
+                if let Some(port) = rex_port {
+                    let listen = format!("http://127.0.0.1:{port}");
+                    let srv = std::process::Command::new(&rex)
+                        .args([
+                            "server",
+                            "start",
+                            "--extra-listen",
+                            &listen,
+                            "--allow-anonymous",
+                        ])
+                        .output()
+                        .context("starting loopback rex server")?;
+                    if !srv.status.success() {
+                        let _ = std::fs::remove_file(&alive_path);
+                        return Err(InteractiveError::MuxFailed {
+                            mux: "rex",
+                            detail: String::from_utf8_lossy(&srv.stderr).trim().to_string(),
+                        }
+                        .into());
+                    }
+                    tracing::info!(port, session = %session, "loopback rex server ready");
+                }
                 let script = rex_graph_pane_script(&alive_path, &frame_path, &seq_path);
                 let log_path = state_dir.join("interactive.log");
                 let _ = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(&log_path);
-                let out = std::process::Command::new(&rex)
-                    .args([
+                let create_new_session =
+                    rex_port.is_some() || std::env::var_os("REX_BLOCK").is_none();
+                let mut cmd = std::process::Command::new(&rex);
+                if create_new_session {
+                    cmd.args([
+                        "new", &session, "--window", &session, "--json", "--", "sh", "-c", &script,
+                    ]);
+                } else {
+                    cmd.args([
                         "window", "new", &session, "--json", "--", "sh", "-c", &script,
-                    ])
-                    .output()
-                    .context("starting rex task-graph window")?;
+                    ]);
+                }
+                let out = cmd.output().context("starting rex task-graph window")?;
                 if !out.status.success() {
                     let _ = std::fs::remove_file(&alive_path);
                     return Err(InteractiveError::MuxFailed {
@@ -319,10 +386,16 @@ impl GraphPane {
                     }
                     .into());
                 }
-                let block_id = parse_rex_block_id(&String::from_utf8_lossy(&out.stdout))
-                    .ok_or_else(|| InteractiveError::MuxFailed {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if let Some(sid) = parse_rex_session_id(&stdout)
+                    && let Ok(mut s) = state.rex_session_id.lock()
+                {
+                    *s = Some(sid);
+                }
+                let block_id =
+                    parse_rex_block_id(&stdout).ok_or_else(|| InteractiveError::MuxFailed {
                         mux: "rex",
-                        detail: "rex window new --json returned no block_ids[0]".to_string(),
+                        detail: "rex command returned no initial block id".to_string(),
                     })?;
                 let _ = std::process::Command::new(&rex)
                     .args(["block", "rename", &block_id, "task-graph"])
@@ -445,6 +518,19 @@ impl GraphPane {
                         .stderr(Stdio::null())
                         .status();
                 }
+                if let Some(sid) = self
+                    .state
+                    .rex_session_id
+                    .lock()
+                    .ok()
+                    .and_then(|mut s| s.take())
+                {
+                    let _ = std::process::Command::new(&rex)
+                        .args(["kill", &sid])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
             }
         }
         self.state.has_graph_pane.store(false, Ordering::SeqCst);
@@ -545,8 +631,29 @@ fn parse_rex_block_id(json: &str) -> Option<String> {
     {
         return Some(id.to_string());
     }
+    if let Some(id) = value
+        .get("initial_windows")
+        .and_then(|ws| ws.as_array())
+        .and_then(|ws| ws.first())
+        .and_then(|w| w.get("block_ids"))
+        .and_then(|ids| ids.as_array())
+        .and_then(|ids| ids.first())
+        .and_then(|id| id.as_str())
+        .filter(|id| !id.is_empty())
+    {
+        return Some(id.to_string());
+    }
     value
         .get("block_id")
+        .and_then(|id| id.as_str())
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_rex_session_id(json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    value
+        .get("session_id")
         .and_then(|id| id.as_str())
         .filter(|id| !id.is_empty())
         .map(str::to_string)
@@ -697,7 +804,9 @@ pub(crate) struct InteractiveCfg {
     pub session: String,
     pub task_name: String,
     pub keep_open: bool,
+    pub keep_open_tasks: Vec<String>,
     pub tasks: Vec<String>,
+    pub rex_port: Option<u16>,
     pub state: InteractiveState,
 }
 
@@ -708,6 +817,16 @@ impl InteractiveCfg {
         }
         let base = task_name.split_once('[').map_or(task_name, |(p, _)| p);
         self.tasks.iter().any(|t| t == task_name || t == base)
+    }
+
+    pub(crate) fn should_keep_open(&self, task_name: &str) -> bool {
+        if self.keep_open {
+            return true;
+        }
+        let base = task_name.split_once('[').map_or(task_name, |(p, _)| p);
+        self.keep_open_tasks
+            .iter()
+            .any(|t| t == task_name || t == base)
     }
 }
 
@@ -1434,15 +1553,11 @@ impl Rex {
                 ]);
             }
             RexPlacement::OverflowWindow { label } => {
-                cmd.args([
-                    "window",
-                    "new",
-                    label,
-                    "--focus=false",
-                    "--shell=none",
-                    "--json",
-                    "--",
-                ]);
+                cmd.args(["window", "new"]);
+                if let Some(sid) = state.rex_session_id.lock().ok().and_then(|s| s.clone()) {
+                    cmd.args(["-s", &sid]);
+                }
+                cmd.args([label, "--focus=false", "--shell=none", "--json", "--"]);
             }
         }
         cmd.args(command);
@@ -1711,8 +1826,57 @@ Host openshell-ci-1234
             parse_rex_block_id(r#"{"block_id":"b9"}"#).as_deref(),
             Some("b9")
         );
+        assert_eq!(
+            parse_rex_block_id(
+                r#"{"session_id":"session:s1","initial_windows":[{"window_id":"w1","block_ids":["b3"]}]}"#
+            )
+            .as_deref(),
+            Some("b3")
+        );
+        assert_eq!(
+            parse_rex_session_id(r#"{"session_id":"session:s1","initial_windows":[]}"#).as_deref(),
+            Some("session:s1")
+        );
         assert_eq!(parse_rex_block_id(r#"{"block_ids":[]}"#), None);
         assert_eq!(parse_rex_block_id("not json"), None);
+    }
+
+    #[test]
+    fn mux_selection_auto_detects_rex_env_and_rejects_tmux_with_rex_port() {
+        assert_eq!(
+            MuxSelection::Auto.resolve_with(false, None),
+            Some(MultiplexerKind::Tmux)
+        );
+        assert_eq!(
+            MuxSelection::Auto.resolve_with(true, None),
+            Some(MultiplexerKind::Rex)
+        );
+        assert_eq!(
+            MuxSelection::Auto.resolve_with(false, Some(7297)),
+            Some(MultiplexerKind::Rex)
+        );
+        assert_eq!(MuxSelection::Tmux.resolve_with(false, Some(7297)), None);
+        assert_eq!(
+            MuxSelection::Rex.resolve_with(false, Some(7297)),
+            Some(MultiplexerKind::Rex)
+        );
+    }
+
+    #[test]
+    fn should_keep_open_matches_global_flag_or_named_tasks_and_fan_out_parents() {
+        let cfg = InteractiveCfg {
+            mux: MultiplexerKind::Rex,
+            session: "s".into(),
+            task_name: String::new(),
+            keep_open: false,
+            keep_open_tasks: vec!["refine".into()],
+            tasks: vec![],
+            rex_port: None,
+            state: InteractiveState::default(),
+        };
+        assert!(cfg.should_keep_open("refine"));
+        assert!(cfg.should_keep_open("refine[0]"));
+        assert!(!cfg.should_keep_open("scorer"));
     }
 
     #[test]

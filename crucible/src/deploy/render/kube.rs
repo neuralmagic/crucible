@@ -185,6 +185,13 @@ pub struct PackDelivery {
     pub inputs: BTreeMap<PackFilePath, Vec<u8>>,
 }
 
+/// Terminal multiplexer wired into a playbook runner pod for live attach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteractiveMux {
+    Tmux,
+    Rex { port: u16 },
+}
+
 /// The knobs a playbook launch supplies (see [`RenderOpts::playbook`]).
 #[derive(Debug, Clone)]
 pub struct PlaybookLaunch {
@@ -195,6 +202,7 @@ pub struct PlaybookLaunch {
     pub variant: Option<crate::manifest::variant::VariantName>,
     /// The finished run this launch reruns, fetched from the controller.
     pub rerun: Option<RerunLaunch>,
+    pub interactive_mux: Option<InteractiveMux>,
 }
 
 /// A rerun launch: the parent run's controller id, and the tasks dispatched again.
@@ -261,6 +269,7 @@ pub struct RenderInput<'a> {
     pub workspace_dir: &'a str,
     /// The `[mcp]` servers the loop pod starts, one ingress port apiece.
     pub mcp: &'a BTreeMap<String, crate::manifest::McpCfg>,
+    pub interactive_playbook: bool,
 }
 
 impl<'a> RenderInput<'a> {
@@ -281,6 +290,7 @@ impl<'a> RenderInput<'a> {
             measure: composite.measure.as_ref(),
             workspace_dir: &composite.workspace.dir,
             mcp: &composite.mcp,
+            interactive_playbook: false,
         })
     }
 
@@ -317,6 +327,10 @@ impl<'a> RenderInput<'a> {
             measure: manifest.measure.as_ref(),
             workspace_dir: &manifest.workspace.dir,
             mcp: &manifest.mcp,
+            interactive_playbook: manifest
+                .workflow
+                .as_ref()
+                .is_some_and(crate::plan::workflow::WorkflowCfg::has_interactive_tasks),
         }
     }
 }
@@ -1117,6 +1131,20 @@ impl Renderer<'_> {
                 .map(|v| format!(" --variant {v}"))
                 .unwrap_or_default();
             let (rerun_setup, resume_flag) = self.playbook_resume(pb)?;
+            let interactive_flag = pb
+                .interactive_mux
+                .or_else(|| {
+                    self.input
+                        .interactive_playbook
+                        .then_some(InteractiveMux::Tmux)
+                })
+                .map(|mux| match mux {
+                    InteractiveMux::Tmux => " --interactive --mux tmux".to_string(),
+                    InteractiveMux::Rex { port } => {
+                        format!(" --interactive --mux rex --rex-port {port}")
+                    }
+                })
+                .unwrap_or_default();
             let (echo_setup, echo_stop) = self.session_echo();
             let invalid_verdict = crate::plan::INVALID_VERDICT_EXIT;
             return Ok(format!(
@@ -1125,7 +1153,7 @@ mkdir -p "$D/state"
 n=$(( $(cat "$D/state/starts" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$D/state/starts"
 if [ "$n" -le {MAX_PLAYBOOK_STARTS} ]; then{rerun_setup}{echo_setup}
-  crucible plan run --manifest "$D/{manifest_file}" --max-cost {max_cost} --max-time {max_time}{driver_flag}{harness_flag}{model_flag}{variant_flag}{param_flags}{resume_flag}
+  crucible plan run --manifest "$D/{manifest_file}" --max-cost {max_cost} --max-time {max_time}{driver_flag}{harness_flag}{model_flag}{variant_flag}{param_flags}{interactive_flag}{resume_flag}
   rc=$?{echo_stop}
 else
   echo "[crucible] this run has started $n times; leaving it unfinished" >&2
@@ -6043,7 +6071,55 @@ mod tests {
             ]),
             rerun: None,
             variant: None,
+            interactive_mux: None,
         }
+    }
+
+    #[test]
+    fn interactive_playbook_emits_mux_flags_and_non_interactive_omits_them() {
+        let plain = render_playbook(&k8s_profile(""), playbook_launch());
+        assert!(!plain.contains("--interactive"), "{plain}");
+
+        let forced_rex = render_playbook(
+            &k8s_profile(""),
+            PlaybookLaunch {
+                interactive_mux: Some(InteractiveMux::Rex { port: 7297 }),
+                ..playbook_launch()
+            },
+        );
+        assert!(
+            forced_rex.contains("--interactive --mux rex --rex-port 7297"),
+            "{forced_rex}"
+        );
+
+        let forced_tmux = render_playbook(
+            &k8s_profile(""),
+            PlaybookLaunch {
+                interactive_mux: Some(InteractiveMux::Tmux),
+                ..playbook_launch()
+            },
+        );
+        assert!(
+            forced_tmux.contains("--interactive --mux tmux"),
+            "{forced_tmux}"
+        );
+        assert!(!forced_tmux.contains("--rex-port"), "{forced_tmux}");
+
+        let manifest = playbook_manifest();
+        let mut input = RenderInput::from_playbook_manifest(&manifest, "alpha");
+        input.interactive_playbook = true;
+        let auto = render(
+            input,
+            Path::new("/tmp/alpha"),
+            "crucible.toml",
+            &k8s_profile(""),
+            &RenderOpts {
+                playbook: Some(playbook_launch()),
+                ..RenderOpts::default()
+            },
+        )
+        .expect("interactive playbook renders");
+        assert!(auto.contains("--interactive --mux tmux"), "{auto}");
     }
 
     fn render_playbook(profile: &DeployProfile, playbook: PlaybookLaunch) -> String {

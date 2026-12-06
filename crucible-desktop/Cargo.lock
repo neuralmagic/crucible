@@ -1485,9 +1485,11 @@ dependencies = [
  "crucible-contract",
  "futures-util",
  "gloo-timers",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
  "tokio",
  "toml 1.2.1+spec-1.1.0",
 ]

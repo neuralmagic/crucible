@@ -1046,7 +1046,7 @@ async fn try_turn(
                 &name,
                 harness.as_str(),
                 &interactive_argv,
-                !interactive.keep_open,
+                !interactive.should_keep_open(&interactive.task_name),
             );
             let script_tmp = write_temp("interactive", &remote_script).await?;
             run_os(

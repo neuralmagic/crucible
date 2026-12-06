@@ -242,6 +242,7 @@ fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
             model,
             effort,
             sandbox,
+            ..
         } => (prompt, harness, model, effort, sandbox),
         TaskKind::Command { .. }
         | TaskKind::Evaluate { .. }
@@ -961,6 +962,8 @@ mod tests {
                 model: None,
                 effort: None,
                 sandbox: Some("rust".into()),
+                interactive: false,
+                keep_open: false,
             },
             depends_on: vec![],
             session: None,
@@ -1016,6 +1019,8 @@ mod tests {
                         model: model.map(str::to_string),
                         effort,
                         sandbox: None,
+                        interactive: false,
+                        keep_open: false,
                     },
                     ..emitting("a", &[])
                 }
@@ -5061,6 +5066,8 @@ pathlib.Path('PLAN_TASK_RESULT.json').write_text(
                 model: None,
                 effort: None,
                 sandbox: None,
+                interactive: false,
+                keep_open: false,
             },
             depends_on: Vec::new(),
             session: None,

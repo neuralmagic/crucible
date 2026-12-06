@@ -147,6 +147,7 @@ pub enum RunRenderOpts {
         rerun: Option<crate::launches::model::RerunOf>,
         /// The manifest variant the run reads.
         variant: Option<crucible::manifest::variant::VariantName>,
+        interactive_mux: Option<crucible::deploy::InteractiveMux>,
     },
 }
 
@@ -229,6 +230,7 @@ impl RunRenderOpts {
                 max_time,
                 rerun,
                 variant,
+                interactive_mux,
                 ..
             } => RenderOpts {
                 max_cost: *max_cost,
@@ -243,6 +245,7 @@ impl RunRenderOpts {
                         from: r.from.clone(),
                     }),
                     variant: variant.clone(),
+                    interactive_mux: *interactive_mux,
                 }),
                 harness: agent.harness,
                 model: agent.model.clone(),

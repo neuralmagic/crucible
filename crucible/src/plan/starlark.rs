@@ -1238,6 +1238,8 @@ fn constructor(
                     .sandbox = true;
             }
             let sandbox = take_optional_string(&mut named, "sandbox")?;
+            let keep_open = take_bool_default(&mut named, "keep_open", false)?;
+            let interactive = take_bool_default(&mut named, "interactive", false)? || keep_open;
             let session = take_session(&mut named, state, at)?;
             if let Some(decl) = &session {
                 // A session is one serial conversation under one agent config, so
@@ -1278,6 +1280,8 @@ fn constructor(
                 model,
                 effort,
                 sandbox,
+                interactive,
+                keep_open,
             };
             dsl_task(&mut named, state, name, kind, session.map(|decl| decl.name))?
         }
@@ -10380,5 +10384,51 @@ workflow(
             let error = refused("reserved-files-emit", source);
             assert!(error.contains("files"), "{error}");
         }
+    }
+
+    #[test]
+    fn agent_interactive_and_keep_open_compile_to_ir_and_keep_open_implies_interactive() {
+        let source = r#"
+plain = agent("plain", prompt = "run headless")
+live = agent("live", prompt = "watch me", interactive = True)
+collab = agent("collab", prompt = "stay open", keep_open = True)
+workflow(type = "playbook", tasks = [plain, live, collab])
+"#;
+        let compiled = compiled("interactive-flags", source);
+        assert!(compiled.workflow.has_interactive_tasks());
+
+        let TaskKind::Agent {
+            interactive: p_int,
+            keep_open: p_keep,
+            ..
+        } = &named(&compiled, "plain").task
+        else {
+            panic!("plain is agent");
+        };
+        assert!(!p_int && !p_keep);
+
+        let TaskKind::Agent {
+            interactive: l_int,
+            keep_open: l_keep,
+            ..
+        } = &named(&compiled, "live").task
+        else {
+            panic!("live is agent");
+        };
+        assert!(*l_int && !l_keep);
+
+        let TaskKind::Agent {
+            interactive: c_int,
+            keep_open: c_keep,
+            ..
+        } = &named(&compiled, "collab").task
+        else {
+            panic!("collab is agent");
+        };
+        assert!(*c_int && *c_keep);
+
+        let plan = compiled.workflow.playbook_plan().expect("plan");
+        assert_eq!(plan.plan().interactive_task_names(), vec!["live", "collab"]);
+        assert_eq!(plan.plan().keep_open_task_names(), vec!["collab"]);
     }
 }

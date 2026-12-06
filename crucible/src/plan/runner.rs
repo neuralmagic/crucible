@@ -175,6 +175,7 @@ impl ShellRunner {
                 model,
                 effort,
                 sandbox,
+                ..
             } => {
                 if let Some(name) = sandbox {
                     return Attempt::failed(
@@ -1366,6 +1367,8 @@ mod tests {
                 model: None,
                 effort: None,
                 sandbox: Some("bare".into()),
+                interactive: false,
+                keep_open: false,
             },
             depends_on: vec![],
             session: None,
@@ -1414,6 +1417,8 @@ mod tests {
                 model: None,
                 effort: None,
                 sandbox: None,
+                interactive: false,
+                keep_open: false,
             },
             depends_on: vec![],
             session: None,
@@ -1449,6 +1454,8 @@ mod tests {
             model: None,
             effort: None,
             sandbox: None,
+            interactive: false,
+            keep_open: false,
         };
         let mut r = ShellRunner {
             agent_cmd: Some(show.into()),
@@ -1487,6 +1494,8 @@ mod tests {
             model: None,
             effort: None,
             sandbox: None,
+            interactive: false,
+            keep_open: false,
         };
         let mut r = ShellRunner {
             agent_cmd: Some(show.into()),
@@ -1519,6 +1528,8 @@ mod tests {
                 model: Some("codex".into()),
                 effort: None,
                 sandbox: None,
+                interactive: false,
+                keep_open: false,
             },
             depends_on: vec![],
             session: None,
@@ -1564,6 +1575,8 @@ mod tests {
                 model: None,
                 effort: None,
                 sandbox: None,
+                interactive: false,
+                keep_open: false,
             },
             depends_on: vec![],
             session: None,
@@ -1644,6 +1657,8 @@ mod tests {
                 model: None,
                 effort: None,
                 sandbox: None,
+                interactive: false,
+                keep_open: false,
             },
             depends_on: vec![],
             session: None,
