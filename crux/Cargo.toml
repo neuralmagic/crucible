@@ -19,7 +19,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "nat
 async-trait = "0.1"
 # The MCP tool surface the controller hosts. Version tracks the controller's.
 rmcp = { workspace = true, features = ["server", "macros"], optional = true }
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"], optional = true }
+tokio-tungstenite = { version = "0.30", features = ["native-tls"], optional = true }
 futures-util = { version = "0.3", optional = true }
 # The config file. Same version the controller reads manifests with.
 toml = "1.1"
