@@ -9,7 +9,7 @@ use openshell_core::proto::open_shell_client::OpenShellClient;
 use openshell_core::proto::{ExecSandboxRequest, exec_sandbox_event::Payload as ExecPayload};
 use std::path::PathBuf;
 use std::time::Duration;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
+use tonic::transport::Channel;
 
 /// Every way a gateway exec can fail, as matchable variants rather than anyhow strings: callers can
 /// tell "no sandbox answered" (the gate's normal post-turn case) from a transport/cert problem.
@@ -22,7 +22,7 @@ pub(crate) enum GatewayError {
         source: std::io::Error,
     },
     #[error("configuring the gateway endpoint: {0}")]
-    Endpoint(#[from] tonic::transport::Error),
+    Endpoint(#[from] crucible_crypto::tonic_mtls::TonicTlsError),
     #[error("{rpc}({sandbox}): {status}")]
     Rpc {
         rpc: &'static str,
@@ -70,15 +70,14 @@ fn build_channel() -> Result<Channel, GatewayError> {
         let path = dir.join(name);
         std::fs::read(&path).map_err(|source| GatewayError::Certs { path, source })
     };
-    let tls = ClientTlsConfig::new()
-        .ca_certificate(Certificate::from_pem(read("ca.crt")?))
-        .identity(Identity::from_pem(read("tls.crt")?, read("tls.key")?));
-    let endpoint = Endpoint::from_shared(format!("https://localhost:{GATEWAY_PORT}"))
-        .map_err(GatewayError::Endpoint)?
-        .connect_timeout(Duration::from_secs(10))
-        .tls_config(tls)
-        .map_err(GatewayError::Endpoint)?;
-    Ok(endpoint.connect_lazy())
+    crucible_crypto::tonic_mtls::connect_mtls_lazy(
+        format!("https://localhost:{GATEWAY_PORT}"),
+        &read("ca.crt")?,
+        &read("tls.crt")?,
+        &read("tls.key")?,
+        Duration::from_secs(10),
+    )
+    .map_err(GatewayError::Endpoint)
 }
 
 /// A completed sandbox exec, streams fully drained.

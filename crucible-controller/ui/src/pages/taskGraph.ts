@@ -121,6 +121,9 @@ export interface RunGraphSource {
   fanout: FanOutCount[];
   decisions: RouteDecision[];
   running: boolean;
+  /// The tasks the live stream has seen start; absent for a stored graph, where every result is
+  /// already terminal.
+  started?: ReadonlySet<string>;
 }
 
 /// The node name one declared bound gets. A task name can be anything, so the prefix and the index
@@ -272,10 +275,10 @@ function runtimeOf(attempts: TaskResult[], latest: TaskResult): TaskRuntime {
 
 /// The state of a declared task nothing reported on. A run still going may yet get to it; a run
 /// that is over never will, and the card has to say which.
-function unreportedRuntime(running: boolean): TaskRuntime {
+function unreportedRuntime(running: boolean, started: boolean): TaskRuntime {
   return {
     tone: 'none',
-    status: running ? 'pending' : 'never ran',
+    status: running ? (started ? 'running' : 'queued') : 'never ran',
     reported: false,
     latestIter: 0,
     attempts: 0,
@@ -513,7 +516,7 @@ export function runGraphView(source: RunGraphSource): RunGraphView {
   for (const task of tasks) {
     if (runtime.has(task.name)) continue;
     if (task.over !== '') continue;
-    runtime.set(task.name, unreportedRuntime(source.running));
+    runtime.set(task.name, unreportedRuntime(source.running, source.started?.has(task.name) ?? false));
   }
   const fanout = fanoutStates(tasks, latest, source.fanout, source.running);
 

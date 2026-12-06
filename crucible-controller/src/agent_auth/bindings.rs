@@ -227,6 +227,16 @@ pub struct BoundRun {
     /// `None` for a sandbox bound before names were recorded.
     pub sandbox_name: Option<String>,
     pub workdir: Option<String>,
+    pub workflow: Option<String>,
+}
+
+fn workflow_from_issue(issue: Option<&str>) -> Option<String> {
+    let rest = issue?.strip_prefix("playbook:")?;
+    let (workflow, launch) = rest.split_once(':')?;
+    if workflow.is_empty() || launch.is_empty() {
+        return None;
+    }
+    Some(workflow.to_string())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -252,10 +262,11 @@ pub async fn resolve(pool: &PgPool, sandbox: &SandboxId) -> Result<BoundRun, Res
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<String>,
     );
     let row: Option<Row> = sqlx::query_as(
         "SELECT s.run_id, s.pod_name, w.state, w.cluster, r.dispatched_by, r.attributed_to, \
-         s.sandbox_name, s.workdir \
+         s.sandbox_name, s.workdir, r.issue \
          FROM run_sandboxes s \
          JOIN work_pods w ON w.pod_name = s.pod_name \
          JOIN runs r ON r.run_id = s.run_id \
@@ -264,7 +275,7 @@ pub async fn resolve(pool: &PgPool, sandbox: &SandboxId) -> Result<BoundRun, Res
     .bind(sandbox.as_str())
     .fetch_optional(pool)
     .await?;
-    let (run_id, pod_name, state, cluster, dispatched_by, owner, sandbox_name, workdir) =
+    let (run_id, pod_name, state, cluster, dispatched_by, owner, sandbox_name, workdir, issue) =
         row.ok_or_else(|| ResolveError::Unbound(sandbox.clone()))?;
     if state != WorkPodState::Running {
         return Err(ResolveError::Ended { run_id, state });
@@ -277,15 +288,23 @@ pub async fn resolve(pool: &PgPool, sandbox: &SandboxId) -> Result<BoundRun, Res
         owner,
         sandbox_name,
         workdir,
+        workflow: workflow_from_issue(issue.as_deref()),
     })
 }
 
 /// The live run `run_id`, as a token for one of its own tasks needs it: no sandbox, no workdir. A
 /// run whose pod is anything but running is refused.
 pub async fn running(pool: &PgPool, run_id: &str) -> Result<BoundRun, ResolveError> {
-    type Row = (String, WorkPodState, String, Option<String>, Option<String>);
+    type Row = (
+        String,
+        WorkPodState,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
     let row: Option<Row> = sqlx::query_as(
-        "SELECT w.pod_name, w.state, w.cluster, r.dispatched_by, r.attributed_to \
+        "SELECT w.pod_name, w.state, w.cluster, r.dispatched_by, r.attributed_to, r.issue \
          FROM runs r \
          JOIN work_pods w ON w.pod_name = r.pod \
          WHERE r.run_id = $1",
@@ -293,7 +312,7 @@ pub async fn running(pool: &PgPool, run_id: &str) -> Result<BoundRun, ResolveErr
     .bind(run_id)
     .fetch_optional(pool)
     .await?;
-    let (pod_name, state, cluster, dispatched_by, owner) =
+    let (pod_name, state, cluster, dispatched_by, owner, issue) =
         row.ok_or_else(|| ResolveError::NoPod(run_id.to_string()))?;
     if state != WorkPodState::Running {
         return Err(ResolveError::Ended {
@@ -309,6 +328,7 @@ pub async fn running(pool: &PgPool, run_id: &str) -> Result<BoundRun, ResolveErr
         owner,
         sandbox_name: None,
         workdir: None,
+        workflow: workflow_from_issue(issue.as_deref()),
     })
 }
 

@@ -5,8 +5,8 @@
 
 use crate::deploy::profile::{BuilditCacheCfg, DeployProfile};
 use crucible_contract::agent_servers::{
-    BuilderPods, BuilditSite, GitSite, LocalServer, NotServerName, ServerName, SharedCache,
-    Transport,
+    BuilderPods, BuilditSite, GitSite, JiraSite, LocalServer, NotServerName, ServerName,
+    SharedCache, Transport,
 };
 use crucible_contract::oauth::Scope;
 use std::collections::BTreeMap;
@@ -88,6 +88,9 @@ pub enum Hosting {
         /// Where it fetches the agent issuer's keys, when not from the issuer itself.
         run_jwks_uri: Option<url::Url>,
     },
+    Jira {
+        run_jwks_uri: Option<url::Url>,
+    },
 }
 
 /// buildit on one cluster: its builder pods, and the shared cache there if there is one.
@@ -134,6 +137,12 @@ impl ServerSpec {
                     run_issuer: format!("{issuer}={jwks}"),
                 })))
             }
+            Hosting::Jira { run_jwks_uri } => {
+                let jwks = crate::deploy::profile::jwks_uri(issuer, run_jwks_uri.as_ref())?;
+                Transport::Local(LocalServer::Jira(Box::new(JiraSite {
+                    run_issuer: format!("{issuer}={jwks}"),
+                })))
+            }
         })
     }
 
@@ -168,6 +177,56 @@ impl ServerSpec {
         }
         spec
     }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum JiraScopeError {
+    #[error("pack declares [jira], but cluster {cluster:?} has no [jira] server configured")]
+    NotConfigured { cluster: String },
+    #[error(
+        "pack requests Jira scope {requested:?}, which is outside the cluster's allowed scopes ({allowed})"
+    )]
+    Disallowed { requested: String, allowed: String },
+}
+
+pub fn narrow_jira_scopes(
+    servers: Vec<ServerSpec>,
+    cluster: &str,
+    requested: Option<&[String]>,
+) -> Result<Vec<ServerSpec>, JiraScopeError> {
+    let Some(req) = requested else {
+        return Ok(servers
+            .into_iter()
+            .filter(|s| !matches!(s.hosting, Hosting::Jira { .. }))
+            .collect());
+    };
+    let mut found = false;
+    let mut out = Vec::with_capacity(servers.len());
+    for mut spec in servers {
+        if matches!(spec.hosting, Hosting::Jira { .. }) && spec.serves(cluster) {
+            found = true;
+            let mut narrowed = Vec::new();
+            for scope in req {
+                if !spec.scopes.iter().any(|allowed| allowed == scope) {
+                    return Err(JiraScopeError::Disallowed {
+                        requested: scope.clone(),
+                        allowed: spec.scopes.join(", "),
+                    });
+                }
+                if !narrowed.iter().any(|s| s == scope) {
+                    narrowed.push(scope.clone());
+                }
+            }
+            spec.scopes = narrowed;
+        }
+        out.push(spec);
+    }
+    if !found {
+        return Err(JiraScopeError::NotConfigured {
+            cluster: cluster.to_string(),
+        });
+    }
+    Ok(out)
 }
 
 /// An MCP resource people's clients may get tokens for, on one cluster.
@@ -309,6 +368,20 @@ impl DeployProfile {
                 namespaces: Vec::new(),
                 hosting: Hosting::Git {
                     run_jwks_uri: g.run_jwks_uri.clone(),
+                },
+                pull_secret_namespace: None,
+                limits: BTreeMap::new(),
+            });
+        }
+        if let Some(j) = &self.jira {
+            servers.push(ServerSpec {
+                name: ServerName::parse("jira")?,
+                url: j.url(),
+                scopes: j.scopes.clone(),
+                clusters: j.clusters.clone(),
+                namespaces: Vec::new(),
+                hosting: Hosting::Jira {
+                    run_jwks_uri: j.run_jwks_uri.clone(),
                 },
                 pull_secret_namespace: None,
                 limits: BTreeMap::new(),
@@ -937,5 +1010,40 @@ mod tests {
                 scopes: vec!["docs.read".into()],
             }]
         );
+    }
+
+    #[test]
+    fn narrow_jira_scopes_omits_narrows_and_refuses_above_ceiling() {
+        let servers = profile("[jira]\nscopes = [\"jira.read\", \"jira.comment\"]\n")
+            .agent_servers()
+            .unwrap();
+        assert!(
+            narrow_jira_scopes(servers.clone(), "hub", None)
+                .unwrap()
+                .is_empty()
+        );
+
+        let narrowed =
+            narrow_jira_scopes(servers.clone(), "hub", Some(&["jira.read".to_string()])).unwrap();
+        assert_eq!(narrowed.len(), 1);
+        assert_eq!(narrowed[0].scopes, vec!["jira.read"]);
+
+        let disallowed = narrow_jira_scopes(
+            servers.clone(),
+            "hub",
+            Some(&["jira.read".to_string(), "jira.write".to_string()]),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            disallowed,
+            JiraScopeError::Disallowed { requested, .. } if requested == "jira.write"
+        ));
+
+        let unconfigured =
+            narrow_jira_scopes(Vec::new(), "hub", Some(&["jira.read".to_string()])).unwrap_err();
+        assert!(matches!(
+            unconfigured,
+            JiraScopeError::NotConfigured { cluster } if cluster == "hub"
+        ));
     }
 }

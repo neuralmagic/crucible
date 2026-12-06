@@ -201,13 +201,7 @@ fn probe_addr(bind: &str) -> String {
     }
 }
 
-/// True if a TCP connection to `addr` succeeds within a short timeout.
-pub(crate) fn port_open(addr: &str) -> bool {
-    addr.parse::<SocketAddr>()
-        .ok()
-        .and_then(|sa| TcpStream::connect_timeout(&sa, Duration::from_millis(300)).ok())
-        .is_some()
-}
+pub(crate) use crucible::openshell::port_open;
 
 fn probe_auth_matches(addr: &str, token: Option<&str>) -> bool {
     use std::io::{Read, Write};

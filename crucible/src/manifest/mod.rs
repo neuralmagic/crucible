@@ -382,6 +382,39 @@ pub struct Manifest {
     /// The declared secrets this pack's workloads pull images with.
     #[serde(default)]
     pub kueue: KueuePullCfg,
+    #[serde(default)]
+    pub jira: Option<JiraPackCfg>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+pub enum JiraScope {
+    #[serde(rename = "jira.read")]
+    Read,
+    #[serde(rename = "jira.comment")]
+    Comment,
+    #[serde(rename = "jira.write")]
+    Write,
+}
+
+impl JiraScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "jira.read",
+            Self::Comment => "jira.comment",
+            Self::Write => "jira.write",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JiraPackCfg {
+    #[serde(default = "default_jira_scopes")]
+    pub scopes: Vec<JiraScope>,
+}
+
+fn default_jira_scopes() -> Vec<JiraScope> {
+    vec![JiraScope::Read]
 }
 
 /// A single-repo run's publish-on-keep config: the fork the kept commits are pushed to as a draft PR.

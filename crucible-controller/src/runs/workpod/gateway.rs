@@ -23,10 +23,11 @@ use crucible::deploy::DeployProfile;
 use crucible::deploy::render::gateway::{
     self as render, GatewayAddresses, GatewayNames, RUN_LABEL, TlsMaterial,
 };
+use crucible_crypto::x509::{OpenSslP384KeyPair, random_serial_number};
 use k8s_openapi::api::core::v1::{Pod, Service};
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType,
-    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
+    ExtendedKeyUsagePurpose, IsCa, KeyUsagePurpose, SanType,
 };
 use std::net::IpAddr;
 
@@ -112,31 +113,33 @@ impl GatewayTls {
                 d.day().unsigned_abs(),
             )
         };
-        let stamp = |params: &mut CertificateParams, cn: &str| {
+        let stamp = |params: &mut CertificateParams, cn: &str| -> Result<(), rcgen::Error> {
             let mut dn = DistinguishedName::new();
             dn.push(DnType::CommonName, cn);
             params.distinguished_name = dn;
             params.not_before = midnight(not_before);
             params.not_after = midnight(not_after);
+            params.serial_number = Some(random_serial_number()?);
+            Ok(())
         };
 
         let mut ca = CertificateParams::default();
-        stamp(&mut ca, "crucible run gateway CA");
+        stamp(&mut ca, "crucible run gateway CA")?;
         ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        let ca = CertifiedIssuer::self_signed(ca, KeyPair::generate()?)?;
+        let ca = CertifiedIssuer::self_signed(ca, OpenSslP384KeyPair::generate()?)?;
 
         let leaf = |cn: &str, sans: Vec<SanType>, usage: ExtendedKeyUsagePurpose| {
             let mut params = CertificateParams::default();
-            stamp(&mut params, cn);
+            stamp(&mut params, cn)?;
             params.subject_alt_names = sans;
             params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
             params.extended_key_usages = vec![usage];
-            let key = KeyPair::generate()?;
+            let key = OpenSslP384KeyPair::generate()?;
             let cert = params.signed_by(&key, &ca)?;
             Ok::<_, rcgen::Error>(Leaf {
                 cert: cert.pem(),
-                key: key.serialize_pem(),
+                key: key.serialize_pem()?,
             })
         };
         let server = leaf(
@@ -370,15 +373,9 @@ pub async fn teardown(
 ) -> Result<()> {
     let names = GatewayNames::for_run_pod(run_pod);
     let sandbox_ns = profile.cluster.sandbox_namespace();
-    let created = render::gateway_created_selector(&names);
     let own = render::run_gateway_selector(run_pod);
     let context = || format!("deleting the gateway of {run_pod}");
-    dispatcher
-        .delete_sandboxes(cluster, sandbox_ns, &created)
-        .await
-        .with_context(context)?;
-    dispatcher
-        .delete_selected(cluster, sandbox_ns, &created)
+    delete_created(dispatcher, cluster, sandbox_ns, &names.gateway_id)
         .await
         .with_context(context)?;
     dispatcher
@@ -391,17 +388,37 @@ pub async fn teardown(
         .with_context(context)
 }
 
+async fn delete_created(
+    dispatcher: &dyn PodDispatcher,
+    cluster: &str,
+    namespace: &str,
+    gateway_id: &str,
+) -> Result<()> {
+    let created = format!("{}={gateway_id}", render::GATEWAY_ID_LABEL);
+    dispatcher
+        .delete_sandboxes(cluster, namespace, &created)
+        .await?;
+    dispatcher
+        .delete_selected(cluster, namespace, &created)
+        .await
+}
+
 /// A [`crate::daemon::queue::DiscoverySource`] that runs [`sweep_orphan_gateways`] on the daemon's
 /// discovery tick, so a run that failed without being collected, or a dispatch the controller died
 /// in the middle of, does not leave its gateway running.
 pub(crate) struct GatewaySweep {
     db: crate::client::Db,
     cfg: crate::config::ControllerCfg,
+    failing: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl GatewaySweep {
     pub(crate) fn new(db: crate::client::Db, cfg: crate::config::ControllerCfg) -> Self {
-        Self { db, cfg }
+        Self {
+            db,
+            cfg,
+            failing: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        }
     }
 }
 
@@ -412,20 +429,34 @@ impl crate::daemon::queue::DiscoverySource for GatewaySweep {
     ) -> crate::daemon::queue::BoxFuture<Result<()>> {
         let db = self.db.clone();
         let cfg = self.cfg.clone();
+        let failing = self.failing.clone();
         Box::pin(async move {
-            sweep_orphan_gateways(&db, cfg.runtime.dispatcher.as_ref(), &cfg).await;
+            sweep_orphan_gateways_tracked(
+                &db,
+                cfg.runtime.dispatcher.as_ref(),
+                &cfg,
+                Some(&failing),
+            )
+            .await;
             Ok(())
         })
     }
 }
 
-/// Delete the gateway objects in each cluster's sandbox namespace whose run pod's `work_pods` row is
-/// missing or no longer `running`. A no-op unless the deploy profile isolates gateways.
-/// Best-effort: a cluster or run that fails is logged and the sweep moves on.
+#[cfg(test)]
 pub(crate) async fn sweep_orphan_gateways(
     db: &crate::client::Db,
     dispatcher: &dyn PodDispatcher,
     cfg: &crate::config::ControllerCfg,
+) {
+    sweep_orphan_gateways_tracked(db, dispatcher, cfg, None).await;
+}
+
+async fn sweep_orphan_gateways_tracked(
+    db: &crate::client::Db,
+    dispatcher: &dyn PodDispatcher,
+    cfg: &crate::config::ControllerCfg,
+    failing: Option<&std::sync::Mutex<std::collections::HashSet<String>>>,
 ) {
     let hub_namespace = cfg.pod_namespace.as_str();
     let profile = match cfg.profile().await {
@@ -449,8 +480,27 @@ pub(crate) async fn sweep_orphan_gateways(
             return;
         }
     };
+    let running: std::collections::BTreeSet<String> =
+        match crate::runs::work_pods::work_pods_in_states(db.pool(), &[WorkPodState::Running]).await
+        {
+            Ok(rows) => rows.into_iter().map(|r| r.pod_name).collect(),
+            Err(e) => {
+                tracing::warn!(
+                    error = format!("{e:#}"),
+                    "gateway sweep: reading running run pods failed"
+                );
+                return;
+            }
+        };
+    let running_ids: std::collections::BTreeSet<String> = running
+        .iter()
+        .map(|pod| GatewayNames::for_run_pod(pod).gateway_id)
+        .collect();
     let ns = profile.cluster.sandbox_namespace().to_string();
     for cluster in clusters {
+        if !dispatcher.reaches(&cluster) {
+            continue;
+        }
         let Some(loop_namespace) =
             crate::runs::workpod::row_namespace(dispatcher, &cluster, hub_namespace).await
         else {
@@ -465,32 +515,39 @@ pub(crate) async fn sweep_orphan_gateways(
             )
             .await
         {
-            Ok(runs) => runs,
+            Ok(runs) => {
+                let recovered = failing
+                    .and_then(|m| m.lock().ok())
+                    .map(|mut s| s.remove(&cluster))
+                    .unwrap_or(false);
+                if recovered {
+                    tracing::info!(cluster, "gateway sweep: cluster recovered");
+                }
+                runs
+            }
             Err(e) => {
-                tracing::warn!(
-                    cluster,
-                    error = format!("{e:#}"),
-                    "gateway sweep: listing gateways failed"
-                );
+                let first = failing
+                    .and_then(|m| m.lock().ok())
+                    .map(|mut s| s.insert(cluster.clone()))
+                    .unwrap_or(true);
+                if first {
+                    tracing::warn!(
+                        cluster,
+                        error = format!("{e:#}"),
+                        "gateway sweep: listing gateways failed"
+                    );
+                } else {
+                    tracing::debug!(
+                        cluster,
+                        error = format!("{e:#}"),
+                        "gateway sweep: listing gateways still failing"
+                    );
+                }
                 continue;
             }
         };
-        for run_pod in runs {
-            let live = match crate::runs::work_pods::get_work_pod(db.pool(), &run_pod).await {
-                Ok(row) => row.is_some_and(|r| r.state == WorkPodState::Running),
-                Err(e) => {
-                    tracing::warn!(
-                        run_pod,
-                        error = format!("{e:#}"),
-                        "gateway sweep: reading the run pod row failed"
-                    );
-                    continue;
-                }
-            };
-            if live {
-                continue;
-            }
-            match teardown(dispatcher, &cluster, &profile, &run_pod, &loop_namespace).await {
+        for run_pod in runs.difference(&running) {
+            match teardown(dispatcher, &cluster, &profile, run_pod, &loop_namespace).await {
                 Ok(()) => tracing::info!(
                     cluster,
                     run_pod,
@@ -501,6 +558,40 @@ pub(crate) async fn sweep_orphan_gateways(
                     run_pod,
                     error = format!("{e:#}"),
                     "gateway sweep: teardown failed"
+                ),
+            }
+        }
+        let ids = match dispatcher
+            .selected_label_values(
+                &cluster,
+                &ns,
+                render::GATEWAY_ID_LABEL,
+                render::GATEWAY_ID_LABEL,
+            )
+            .await
+        {
+            Ok(ids) => ids,
+            Err(e) => {
+                tracing::warn!(
+                    cluster,
+                    error = format!("{e:#}"),
+                    "gateway sweep: listing sandbox gateway ids failed"
+                );
+                continue;
+            }
+        };
+        for id in ids.difference(&running_ids) {
+            match delete_created(dispatcher, &cluster, &ns, id).await {
+                Ok(()) => tracing::info!(
+                    cluster,
+                    gateway_id = id,
+                    "gateway sweep: removed sandboxes left by an ended run"
+                ),
+                Err(e) => tracing::warn!(
+                    cluster,
+                    gateway_id = id,
+                    error = format!("{e:#}"),
+                    "gateway sweep: deleting sandboxes failed"
                 ),
             }
         }
@@ -557,62 +648,75 @@ mod tests {
         assert_eq!(validity_days(None), UNBOUNDED_VALIDITY_DAYS);
     }
 
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-    use std::sync::Arc;
+    use openssl::pkey::PKey;
+    use openssl::ssl::{Ssl, SslAcceptor, SslConnector, SslMethod, SslVerifyMode};
+    use openssl::x509::X509;
+    use openssl::x509::store::X509StoreBuilder;
+    use std::pin::Pin;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    fn roots(ca: &str) -> rustls::RootCertStore {
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(CertificateDer::from_pem_slice(ca.as_bytes()).expect("ca pem"))
-            .expect("add root");
-        roots
-    }
-
-    fn chain(leaf: &Leaf) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
-        (
-            vec![CertificateDer::from_pem_slice(leaf.cert.as_bytes()).expect("cert pem")],
-            PrivateKeyDer::from_pem_slice(leaf.key.as_bytes()).expect("key pem"),
-        )
-    }
 
     /// Serve one handshake as `server` and dial it as `client` at `dial`; whether both ends agree.
     async fn handshake(server: &GatewayTls, client: (&GatewayTls, &Leaf), dial: IpAddr) -> bool {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots(&server.ca)))
-            .build()
-            .expect("client verifier");
-        let (certs, key) = chain(&server.server);
-        let server_cfg = rustls::ServerConfig::builder()
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(certs, key)
-            .expect("server config");
-        let (certs, key) = chain(client.1);
-        let client_cfg = rustls::ClientConfig::builder()
-            .with_root_certificates(roots(&client.0.ca))
-            .with_client_auth_cert(certs, key)
-            .expect("client config");
+        let mut s_builder =
+            SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).expect("server builder");
+        s_builder
+            .set_certificate(&X509::from_pem(server.server.cert.as_bytes()).expect("server cert"))
+            .expect("set server cert");
+        s_builder
+            .set_private_key(
+                &PKey::private_key_from_pem(server.server.key.as_bytes()).expect("server key"),
+            )
+            .expect("set server key");
+        let mut s_store = X509StoreBuilder::new().expect("server store");
+        s_store
+            .add_cert(X509::from_pem(server.ca.as_bytes()).expect("server ca"))
+            .expect("add server ca");
+        s_builder
+            .set_verify_cert_store(s_store.build())
+            .expect("set server verify store");
+        s_builder.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+        let acceptor = s_builder.build();
+
+        let mut c_builder = SslConnector::builder(SslMethod::tls_client()).expect("client builder");
+        c_builder
+            .set_certificate(&X509::from_pem(client.1.cert.as_bytes()).expect("client cert"))
+            .expect("set client cert");
+        c_builder
+            .set_private_key(
+                &PKey::private_key_from_pem(client.1.key.as_bytes()).expect("client key"),
+            )
+            .expect("set client key");
+        let mut c_store = X509StoreBuilder::new().expect("client store");
+        c_store
+            .add_cert(X509::from_pem(client.0.ca.as_bytes()).expect("client ca"))
+            .expect("add client ca");
+        c_builder
+            .set_verify_cert_store(c_store.build())
+            .expect("set client verify store");
+        c_builder.set_verify(SslVerifyMode::PEER);
+        let connector = c_builder.build();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
         let served = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.expect("accept");
-            let Ok(mut stream) = acceptor.accept(tcp).await else {
+            let ssl = Ssl::new(acceptor.context()).expect("server ssl");
+            let mut stream = tokio_openssl::SslStream::new(ssl, tcp).expect("server stream");
+            if Pin::new(&mut stream).accept().await.is_err() {
                 return false;
-            };
+            }
             let mut buf = [0u8; 1];
             stream.read_exact(&mut buf).await.is_ok() && stream.write_all(&buf).await.is_ok()
         });
         let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
-        let dialed = match tokio_rustls::TlsConnector::from(Arc::new(client_cfg))
-            .connect(ServerName::IpAddress(dial.into()), tcp)
-            .await
-        {
-            Ok(mut stream) => {
+        let mut cfg = connector.configure().expect("client configure");
+        cfg.param_mut().set_ip(dial).expect("set verify ip");
+        let ssl = cfg.into_ssl(&dial.to_string()).expect("client ssl");
+        let mut stream = tokio_openssl::SslStream::new(ssl, tcp).expect("client stream");
+        let dialed = match Pin::new(&mut stream).connect().await {
+            Ok(()) => {
                 let mut buf = [0u8; 1];
                 stream.write_all(b"x").await.is_ok()
                     && stream.read_exact(&mut buf).await.is_ok()

@@ -23,7 +23,8 @@ ARG REVISION
 ARG CONTRACT_VERSION=unset--pass-build-arg-CONTRACT_VERSION-from-crucible-binary
 
 # The sha-tagged OpenShell distribution image (built from the same rev): carries
-# /usr/local/bin/{openshell-gateway,openshell}, both from ONE rev.
+# /usr/local/bin/{openshell-gateway,openshell} and /usr/libexec/openshell/openshell-driver-*,
+# all from ONE rev.
 # SELF-CONTAINED variant of Containerfile.runtime for the CLUSTER build backend: a plain cluster
 # build with no CI pre-steps. Containerfile.runtime `COPY prebuilt/bin/`, and prebuilt/ is staged
 # only by docker.yml's runner compile, so a raw cluster build of it dies at that COPY. This file
@@ -171,6 +172,7 @@ RUN test "$(crucible --contract-version)" = "${CONTRACT_VERSION}" \
 # bundled z3, so it is self-contained on this UBI10 base (no libz3; glibc 2.39 matches).
 COPY --from=openshell-dist /usr/local/bin/openshell-gateway /usr/local/bin/openshell-gateway
 COPY --from=openshell-dist /usr/local/bin/openshell /usr/local/bin/openshell
+COPY --from=openshell-dist /usr/libexec/openshell/ /usr/libexec/openshell/
 
 # The generic control-plane nu tools, exposed as bare names so an operator (or the engine) can
 # call steer/stop/session/escalate/goal-from-issue without a path. A content-bearing wrapper

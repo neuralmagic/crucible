@@ -150,6 +150,9 @@ pub struct LogsArgs {
     /// Output cap in bytes (default 16384, max 65536)
     #[arg(long)]
     pub max_bytes: Option<u64>,
+    /// Print the log verbatim from this byte offset instead of lines; continue from next_offset until eof
+    #[arg(long, conflicts_with_all = ["grep", "from_line", "to_line", "tail"])]
+    pub offset: Option<u64>,
     #[command(flatten)]
     pub server: ServerArg,
 }
@@ -446,11 +449,6 @@ async fn remote(socket: &std::path::Path, call: Result<Call>) -> ExitCode {
 
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
-    // kube wants ring, oci-client's deps drag in aws-lc-rs; with both in the
-    // tree rustls refuses to guess, so pick ring explicitly
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .map_err(|_| anyhow::anyhow!("installing rustls crypto provider"))?;
     // stderr for logs, stdout stays clean for the digest-pinned ref
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -548,6 +546,7 @@ async fn main() -> Result<ExitCode> {
                 to_line,
                 tail,
                 max_bytes,
+                offset,
                 server,
             } = *args;
             let call = Call::Logs(LogsParams {
@@ -559,6 +558,7 @@ async fn main() -> Result<ExitCode> {
                 to_line,
                 tail_lines: tail,
                 max_bytes,
+                offset,
             });
             return Ok(remote(&server.server, Ok(call)).await);
         }

@@ -44,6 +44,7 @@ env:
   # Harden cargo against flaky crates.io fetches (see ci.yml).
   CARGO_HTTP_MULTIPLEXING: "false"
   CARGO_NET_RETRY: "10"
+  OPENSSL_NO_VENDOR: "1"
 
 jobs:
   build-push:
@@ -80,7 +81,7 @@ jobs:
       # the loop pod runs) + forge (engine-side build/deploy bins).
       - name: Build release binaries
         run: |
-          cargo build --release --locked -p crucible -p crucible-broker -p forge -p buildit -p crucible-git --bins \
+          cargo build --release --locked -p crucible -p crucible-broker -p forge -p buildit -p crucible-git -p crucible-jira --bins \
             --features crucible/autoresearch
           mkdir -p prebuilt/bin
           find target/release -maxdepth 1 -type f -executable -exec cp {} prebuilt/bin/ \;
@@ -96,6 +97,10 @@ jobs:
       - name: sccache stats
         if: always()
         run: sccache --show-stats
+
+      - name: Verify FIPS OpenSSL linkage and symbol hygiene
+        continue-on-error: true
+        run: scripts/check-fips-binary.sh prebuilt/bin/*
 
       - name: Smoke binaries on the runtime base
         run: |
@@ -218,6 +223,39 @@ jobs:
           DIGEST: ${{ steps.buildit.outputs.digest }}
         run: |
           echo "buildit image: ghcr.io/${{ github.repository }}-buildit@$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: jira image metadata
+        id: jira-meta
+        uses: docker/metadata-action@80c7e94dd9b9319bd5eb7a0e0fe9291e23a2a2e9 # v6.1.0
+        with:
+          images: |
+            ghcr.io/${{ github.repository }}-jira
+            ${{ env.QUAY }}/${{ github.event.repository.name }}-jira
+          tags: |
+            type=sha,format=short
+            type=ref,event=tag
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+
+      - name: Build and push crucible-jira
+        id: jira
+        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+        with:
+          context: .
+          file: docker/Containerfile.jira
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            VERSION=${{ steps.jira-meta.outputs.version }}
+            REVISION=${{ github.sha }}
+          tags: ${{ steps.jira-meta.outputs.tags }}
+          labels: ${{ steps.jira-meta.outputs.labels }}
+
+      - name: jira image reference
+        env:
+          DIGEST: ${{ steps.jira.outputs.digest }}
+        run: |
+          echo "jira image: ghcr.io/${{ github.repository }}-jira@$DIGEST" >> "$GITHUB_STEP_SUMMARY"
 
   # The crucible-kueue server. Its Containerfile compiles the crate itself, so this job needs no
   # staged binaries; the layer cache keeps the toolchain and dependency layers.
@@ -370,6 +408,25 @@ jobs:
       - name: sccache stats
         if: always()
         run: sccache --show-stats
+
+      - name: Verify FIPS OpenSSL linkage and symbol hygiene
+        continue-on-error: true
+        run: scripts/check-fips-binary.sh prebuilt/bin/*
+
+      - name: Smoke controller binaries on the runtime base
+        run: |
+          docker run --rm -v "$PWD/prebuilt/bin:/art/bin:ro" \
+            registry.access.redhat.com/ubi10/ubi:10.2 \
+            sh -euc '
+              for b in /art/bin/*; do
+                if ldd "$b" | grep "not found"; then
+                  echo "$b: unresolved shared libs" >&2; exit 1
+                fi
+              done
+              /art/bin/crucible-controller --help >/dev/null
+              /art/bin/crux --help >/dev/null
+              echo "smoke ok"
+            '
 
       - name: Log in to GHCR
         uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0

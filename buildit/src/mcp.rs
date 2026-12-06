@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::backend::{Resources, StorageDriver};
 use crate::context::ContextDigest;
 use crate::jobs;
-use crate::logs::{Log, LogName, MAX_READ, Page, Query};
+use crate::logs::{self, Chunk, Log, LogName, MAX_READ, Page, Query};
 use crate::sandbox::{RESULTS_DIR, RelPath, SandboxDir, SandboxName, Workspace, is_label_value};
 use crate::step::{self, Fetch, Published, Snapshot, Status};
 use crate::task::{self, Progress, TaskRef};
@@ -1157,6 +1157,26 @@ pub struct LogsParams {
     pub tail_lines: Option<u64>,
     /// Output cap in bytes (default 16384, max 65536)
     pub max_bytes: Option<u64>,
+    /// Instead of lines: the log verbatim from this byte offset; page with next_offset until eof
+    pub offset: Option<u64>,
+}
+
+enum LogRead {
+    Lines(Query),
+    Bytes(u64),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum LogsReply {
+    Lines(Page),
+    Bytes(Chunk),
+}
+
+enum LogSource {
+    Kept(PathBuf),
+    Pod { pod: Box<Pod>, container: String },
+    Nothing,
 }
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1410,11 +1430,33 @@ fn summary(log: &Log) -> String {
     log.query(&tail, SUMMARY_BYTES).lines
 }
 
+fn failure_summary(log: &Log) -> String {
+    match log.failed_step() {
+        Some(step) => log.query(&step, SUMMARY_BYTES).lines,
+        None => summary(log),
+    }
+}
+
 fn usize_of(n: u64) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
 }
 
 impl LogsParams {
+    fn read(&self) -> Result<LogRead> {
+        let Some(offset) = self.offset else {
+            return self.query().map(LogRead::Lines);
+        };
+        if self.grep.is_some()
+            || self.context.is_some()
+            || self.from_line.is_some()
+            || self.to_line.is_some()
+            || self.tail_lines.is_some()
+        {
+            bail!("offset reads bytes and takes no grep, context, from_line/to_line or tail_lines");
+        }
+        Ok(LogRead::Bytes(offset))
+    }
+
     fn query(&self) -> Result<Query> {
         match (&self.grep, self.from_line, self.to_line, self.tail_lines) {
             (Some(p), None, None, None) => Query::grep(p, usize_of(self.context.unwrap_or(0))),
@@ -1822,7 +1864,40 @@ impl Broker {
             .with_context(|| format!("reading pod {name}'s log"))
     }
 
-    /// A step's log: from this server's disk once kept, else from its pod.
+    /// Where a step's log is: this server's disk once kept, else its pod.
+    async fn log_source(
+        &self,
+        sandbox: &SandboxName,
+        id: &BuildId,
+        log: LogName,
+    ) -> Result<LogSource> {
+        let file = self.log_file(sandbox, id, log);
+        if tokio::fs::try_exists(&file).await.unwrap_or(false) {
+            return Ok(LogSource::Kept(file));
+        }
+        let Some(job) = self.step_job(sandbox, id, log).await? else {
+            bail!("build {} has no {log} log", id.0);
+        };
+        let name = job.metadata.name.clone().unwrap_or_default();
+        let Some(pod) = self.pod_of(&name).await? else {
+            return Ok(LogSource::Nothing);
+        };
+        if job_ended(&job) {
+            match self.keep_log(&job).await {
+                Ok(()) if tokio::fs::try_exists(&file).await.unwrap_or(false) => {
+                    return Ok(LogSource::Kept(file));
+                }
+                Ok(()) => {}
+                Err(e) => tracing::warn!("keeping {name}'s log: {e:#}"),
+            }
+        }
+        Ok(LogSource::Pod {
+            pod: Box::new(pod),
+            container: main_container(&job, log).to_string(),
+        })
+    }
+
+    /// The newest `window` bytes of a step's log.
     async fn read_log(
         &self,
         sandbox: &SandboxName,
@@ -1830,29 +1905,64 @@ impl Broker {
         log: LogName,
         window: u64,
     ) -> Result<Log> {
-        let file = self.log_file(sandbox, id, log);
-        if let Ok(bytes) = tokio::fs::read(&file).await {
-            return Ok(Log::last(bytes, window));
-        }
-        let Some(job) = self.step_job(sandbox, id, log).await? else {
-            bail!("build {} has no {log} log", id.0);
+        let bytes = match self.log_source(sandbox, id, log).await? {
+            LogSource::Kept(file) => tokio::fs::read(&file)
+                .await
+                .with_context(|| format!("reading {}", file.display()))?,
+            LogSource::Pod { pod, container } => match self.pod_log(&pod, &container).await {
+                Ok(text) => text.into_bytes(),
+                Err(e) => {
+                    tracing::debug!("{e:#}");
+                    Vec::new()
+                }
+            },
+            LogSource::Nothing => Vec::new(),
         };
-        let name = job.metadata.name.clone().unwrap_or_default();
-        let Some(pod) = self.pod_of(&name).await? else {
-            return Ok(Log::last(Vec::new(), window));
-        };
-        if job_ended(&job)
-            && let Err(e) = self.keep_log(&job).await
-        {
-            tracing::warn!("keeping {name}'s log: {e:#}");
-        }
-        match self.pod_log(&pod, main_container(&job, log)).await {
-            Ok(text) => Ok(Log::last(text.into_bytes(), window)),
-            Err(e) => {
-                tracing::debug!("{e:#}");
-                Ok(Log::last(Vec::new(), window))
+        Ok(Log::last(bytes, window))
+    }
+
+    /// Up to `max` bytes of a step's log from `offset`, verbatim.
+    async fn read_chunk(
+        &self,
+        sandbox: &SandboxName,
+        id: &BuildId,
+        log: LogName,
+        offset: u64,
+        max: usize,
+    ) -> Result<Chunk> {
+        let len = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+        let read = match self.log_source(sandbox, id, log).await? {
+            LogSource::Kept(file) => logs::read_at(&file, offset, len).await?,
+            LogSource::Pod { pod, container } => {
+                self.pod_log_at(&pod, &container, offset, len).await?
             }
-        }
+            LogSource::Nothing => Vec::new(),
+        };
+        Ok(Chunk::new(offset, &read, max))
+    }
+
+    async fn pod_log_at(
+        &self,
+        pod: &Pod,
+        container: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>> {
+        let name = pod.metadata.name.as_deref().unwrap_or_default();
+        let limit = i64::try_from(offset.saturating_add(len)).unwrap_or(i64::MAX);
+        let params = LogParams {
+            container: Some(container.to_string()),
+            limit_bytes: Some(limit),
+            ..Default::default()
+        };
+        let stream = self
+            .pods_api()
+            .log_stream(name, &params)
+            .await
+            .with_context(|| format!("reading pod {name}'s log"))?;
+        logs::read_from(stream, offset, len)
+            .await
+            .with_context(|| format!("reading pod {name}'s log"))
     }
 
     /// Keeps the logs of Jobs as they end, so `logs` outlives the Jobs.
@@ -2437,11 +2547,15 @@ impl Broker {
                 self.site.queue.as_deref().unwrap_or("the build namespace")
             ),
             (Some(Working::Running) | None, Some(stuck)) => stuck.clone(),
-            _ => summary(
-                &self
+            _ => {
+                let log = self
                     .read_log(sandbox, id, LogName::Build, SUMMARY_WINDOW)
-                    .await?,
-            ),
+                    .await?;
+                match seen.snap.state.status() {
+                    Status::Failed => failure_summary(&log),
+                    _ => summary(&log),
+                }
+            }
         };
         let archived = match seen.snap.state {
             step::State::Running => None,
@@ -2762,16 +2876,24 @@ impl Broker {
         Ok(Some(()))
     }
 
-    pub async fn logs(&self, sandbox: &SandboxName, p: LogsParams) -> Result<Page> {
+    pub async fn logs(&self, sandbox: &SandboxName, p: LogsParams) -> Result<LogsReply> {
         let id = BuildId::parse(&p.build_id)?;
         let name = LogName::parse(p.which.as_deref().unwrap_or("build"))?;
-        let query = p.query()?;
-        let max = p
-            .max_bytes
-            .unwrap_or(DEFAULT_LOG_BYTES)
-            .clamp(1024, MAX_LOG_BYTES);
-        let log = self.read_log(sandbox, &id, name, MAX_READ).await?;
-        Ok(log.query(&query, usize_of(max)))
+        let read = p.read()?;
+        let max = usize_of(
+            p.max_bytes
+                .unwrap_or(DEFAULT_LOG_BYTES)
+                .clamp(1024, MAX_LOG_BYTES),
+        );
+        match read {
+            LogRead::Lines(query) => {
+                let log = self.read_log(sandbox, &id, name, MAX_READ).await?;
+                Ok(LogsReply::Lines(log.query(&query, max)))
+            }
+            LogRead::Bytes(offset) => Ok(LogsReply::Bytes(
+                self.read_chunk(sandbox, &id, name, offset, max).await?,
+            )),
+        }
     }
 
     // one build's Jobs, or every Job of the sandbox; logs this server kept stay readable
@@ -3338,12 +3460,15 @@ impl BuilditMcp {
 
     #[tool(
         description = "Read part of a build or run log (params: build_id, which, grep, context, \
-        from_line, to_line, tail_lines, max_bytes), as numbered lines: grep with optional context, a from_line/to_line range, or the last tail_lines (default 100). Reports \
+        from_line, to_line, tail_lines, max_bytes, offset), as numbered lines: grep with optional context, a from_line/to_line range, or the last tail_lines (default 100). Reports \
         total_lines and matched; output is capped at max_bytes and long lines are clipped. \
         When output overflows max_bytes, tail and grep keep the newest lines (the end of the \
         log) and range keeps the first; truncated is set. \
         Only the newest 4 MiB is read; when truncated_head is set, line 1 is the first whole \
-        line of that window."
+        line of that window. \
+        With offset alone, returns the whole log's bytes verbatim from that byte offset, up to \
+        max_bytes: text, next_offset and eof; call again with next_offset until eof to read \
+        the complete log, unclipped."
     )]
     async fn logs(
         &self,
@@ -3429,13 +3554,15 @@ mod tests {
     use std::time::Duration;
 
     use crate::jobs;
+    use crate::logs::Log;
     use crate::mcp::{
         Broker, BuildId, BuildParams, BuilditMcp, BuilditRules, CACHE_ROOT, CacheScope, CacheSpec,
-        CacheWriters, Caller, Launcher, LogsParams, MCP_PATH, PushParams, PushTarget,
-        ResourceServer, ResourceServerConfig, Response, SCOPE_BUILD, SCOPE_READ, SharedCache,
-        Snapshots, Starter, StatusCode, TokenLine, ToolPolicy, TrustedIssuer, bind_socket,
-        bud_argv, buildctl_argv, cache_mounts, ccache_conf, ccache_summary, layer_cache_scope,
-        parse_tokens, router, run_mounts, run_sandbox, socket_router, unpack,
+        CacheWriters, Caller, Launcher, LogRead, LogsParams, MCP_PATH, PushParams, PushTarget,
+        ResourceServer, ResourceServerConfig, Response, SCOPE_BUILD, SCOPE_READ, SUMMARY_LINES,
+        SUMMARY_WINDOW, SharedCache, Snapshots, Starter, StatusCode, TokenLine, ToolPolicy,
+        TrustedIssuer, bind_socket, bud_argv, buildctl_argv, cache_mounts, ccache_conf,
+        ccache_summary, failure_summary, layer_cache_scope, parse_tokens, router, run_mounts,
+        run_sandbox, socket_router, summary, unpack,
     };
     use crate::sandbox::{RelPath, SandboxDir, SandboxName, Workspace};
     use crucible_mcp_auth::access::{AccessRules, Call};
@@ -3544,7 +3671,6 @@ mod tests {
     }
 
     fn offline_client() -> kube::Client {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         kube::Client::try_from(kube::Config::new("http://127.0.0.1:9".parse().unwrap())).unwrap()
     }
 
@@ -4245,6 +4371,53 @@ mod tests {
         for v in bad {
             assert!(params(v.clone()).query().is_err(), "{v}");
         }
+    }
+
+    #[test]
+    fn a_log_offset_reads_bytes_and_excludes_line_queries() {
+        let params = |v: serde_json::Value| -> LogsParams {
+            let mut v = v;
+            v["build_id"] = "b".into();
+            serde_json::from_value(v).unwrap()
+        };
+        let read = params(serde_json::json!({ "offset": 7, "max_bytes": 2048 }))
+            .read()
+            .unwrap();
+        assert!(matches!(read, LogRead::Bytes(7)));
+        assert!(matches!(
+            params(serde_json::json!({ "tail_lines": 5 }))
+                .read()
+                .unwrap(),
+            LogRead::Lines(_)
+        ));
+        for v in [
+            serde_json::json!({ "offset": 0, "grep": "x" }),
+            serde_json::json!({ "offset": 0, "context": 1 }),
+            serde_json::json!({ "offset": 0, "from_line": 1 }),
+            serde_json::json!({ "offset": 0, "to_line": 1 }),
+            serde_json::json!({ "offset": 0, "tail_lines": 5 }),
+        ] {
+            assert!(params(v.clone()).read().is_err(), "{v}");
+        }
+    }
+
+    #[test]
+    fn a_failed_build_summary_keeps_the_failed_steps_output_past_the_error_report() {
+        let mut text = "#7 [base 2/2] RUN make\n#7 0.31 a.c:3: error: expected ';'\n\
+                        #7 ERROR: process \"/bin/sh -c make\" did not complete successfully\n\
+                        ------\nDockerfile:2\n"
+            .to_string();
+        for i in 0..SUMMARY_LINES {
+            text.push_str(&format!("   {i} |     && step-{i} \\\n"));
+        }
+        text.push_str("error: failed to solve\n");
+        let log = Log::last(text.into_bytes(), SUMMARY_WINDOW);
+        assert!(!summary(&log).contains("error: expected ';'"));
+        assert_eq!(
+            failure_summary(&log),
+            "1:#7 [base 2/2] RUN make\n2:#7 0.31 a.c:3: error: expected ';'\n\
+             3:#7 ERROR: process \"/bin/sh -c make\" did not complete successfully\n"
+        );
     }
 
     #[test]
@@ -5614,7 +5787,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a cluster: BUILDIT_E2E_KUBECONTEXT=kind-x cargo test -- --ignored"]
     async fn e2e_build_poll_restart_run_fetch_logs_and_clean() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -5722,6 +5894,24 @@ mod tests {
         let args = serde_json::json!({ "build_id": id, "which": "run:1", "to_line": 1 });
         let line = a("logs", args).await.unwrap();
         assert_eq!(line["lines"], "1:out-1\n", "{line}");
+        let args = serde_json::json!({ "build_id": id, "which": "run:1", "offset": 0 });
+        let page = a("logs", args).await.unwrap();
+        assert_eq!(
+            page,
+            serde_json::json!({ "text": "out-1\n", "offset": 0, "next_offset": 6, "eof": true })
+        );
+        let mut whole = String::new();
+        let mut offset = 0;
+        loop {
+            let args = serde_json::json!({ "build_id": id, "offset": offset, "max_bytes": 1024 });
+            let page = a("logs", args).await.unwrap();
+            whole.push_str(page["text"].as_str().unwrap());
+            offset = page["next_offset"].as_u64().unwrap();
+            if page["eof"] == true {
+                break;
+            }
+        }
+        assert!(whole.lines().any(|l| l == "hello-from-build"), "{whole}");
         let args = serde_json::json!({ "build_id": id, "which": "run:2" });
         assert!(a("logs", args.clone()).await.is_err());
         let again = serde_json::json!({ "build_id": id, "cmd": ["sh", "-c", "echo out-2"] });
@@ -5770,7 +5960,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a cluster: BUILDIT_E2E_KUBECONTEXT=kind-x cargo test -- --ignored"]
     async fn e2e_a_layer_build_runs_its_script_in_the_base_and_appends_its_path() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -5885,7 +6074,6 @@ mod tests {
     async fn e2e_a_plain_dockerfile_reads_the_ccache_objects_the_runs_own_build_seeded() {
         use crate::client::{Call, run as on_socket};
         use crate::mcp::CleanParams;
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -6018,6 +6206,7 @@ mod tests {
                 to_line: None,
                 tail_lines: None,
                 max_bytes: None,
+                offset: None,
             }),
         )
         .await;
@@ -6109,7 +6298,6 @@ mod tests {
                 BUILDIT_E2E_HOST_ADDR=<this host's address from a pod> for a cache on this host, or \
                 BUILDIT_E2E_CACHE_URL and BUILDIT_E2E_CACHE_TOKEN_FILE for a deployed one"]
     async fn e2e_buildkit_builds_what_docker_build_does_and_keeps_buildits_mounts() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -6321,7 +6509,6 @@ mod tests {
                 BUILDIT_E2E_HOST_ADDR=<this host's address from a pod> for a cache on this host, or \
                 BUILDIT_E2E_CACHE_URL and BUILDIT_E2E_CACHE_TOKEN_FILE for a deployed one"]
     async fn e2e_a_buildkit_rebuild_takes_its_stages_from_the_layer_cache_its_writers_may_share() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -6508,7 +6695,6 @@ mod tests {
     async fn e2e_a_cluster_cache_the_run_saves_starts_a_sandbox_s_new_pod() {
         use crate::client::{Call, run as on_socket};
         use crate::mcp::{CleanParams, RunParams};
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -6606,6 +6792,7 @@ mod tests {
                         to_line: None,
                         tail_lines: None,
                         max_bytes: None,
+                        offset: None,
                     }),
                 )
                 .await;
@@ -6730,7 +6917,6 @@ mod tests {
                 BUILDIT_E2E_HOST_ADDR=<this host's address from a pod> for a cache on this host, or \
                 BUILDIT_E2E_CACHE_URL and BUILDIT_E2E_CACHE_TOKEN_FILE for a deployed one"]
     async fn e2e_builds_of_different_sandboxes_share_ccache_objects_through_the_cache() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -6868,7 +7054,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a cluster: BUILDIT_E2E_KUBECONTEXT=kind-x cargo test -- --ignored"]
     async fn e2e_pod_deadline_reports_failed_timed_out() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -7028,7 +7213,6 @@ mod tests {
 
         use rmcp::model::TaskStatus;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -7236,7 +7420,6 @@ mod tests {
         use crate::mcp::{CleanParams, RunParams};
         use std::os::unix::fs::PermissionsExt;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap().join("ws");

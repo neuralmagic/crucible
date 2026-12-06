@@ -1,7 +1,9 @@
 [workspace]
 members = [
     "crucible",
+    "crucible-runner",
     "crucible-contract",
+    "crucible-crypto",
     "crucible-view",
     "crucible-vcs",
     "crucible-harness",
@@ -15,6 +17,7 @@ members = [
     "crucible-mcp-auth",
     "buildit",
     "crucible-git",
+    "crucible-jira",
     "crucible-ci",
     "capability",
     "crucible-task",
@@ -27,7 +30,7 @@ exclude = ["crucible-kueue-py", "third_party/dagre_rust", "third_party/graphlib_
 resolver = "3"
 
 [workspace.package]
-version = "0.9.3"
+version = "0.9.4"
 # Dual-licensed like the repo (LICENSE-MIT / LICENSE-APACHE); the public export's cargo-deny
 # licenses check requires every workspace crate to declare it.
 license = "MIT OR Apache-2.0"
@@ -49,11 +52,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time",
 uuid = { version = "1", features = ["v7"] }
 # The OpenShell gateway's native gRPC clients + auth interceptor — one pin for every crate that
 # talks to the gateway (engine + broker), so the two can never link different protos.
-openshell-core = { git = "https://github.com/wseaton/OpenShell.git", rev = "a18f1bba75e997f83321213311d8c55a5df81781", default-features = false }
+openshell-core = { git = "https://github.com/wseaton/OpenShell.git", rev = "9ec9317eaf99e6d27bb2330bd3b9b8f71bcb81ff", default-features = false }
 # Same rev as openshell-core: the sandbox filesystem defaults (/dev/null, /usr, /etc ...) live here,
 # and crucible extends them rather than restating them.
-openshell-policy = { git = "https://github.com/wseaton/OpenShell.git", rev = "a18f1bba75e997f83321213311d8c55a5df81781", default-features = false }
-tonic = { version = "0.14", features = ["channel", "tls-native-roots", "tls-ring"] }
+openshell-policy = { git = "https://github.com/wseaton/OpenShell.git", rev = "9ec9317eaf99e6d27bb2330bd3b9b8f71bcb81ff", default-features = false }
+tonic = { version = "0.14", features = ["channel"] }
 thiserror = "2"
 # One rmcp pin for every MCP server and client in the tree; members add features.
 rmcp = "3.9"

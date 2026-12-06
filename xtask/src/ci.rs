@@ -112,6 +112,40 @@ const LINT: Paths = Paths {
     prefixes: &[],
 };
 
+const PLAN_MODEL_TESTS: Paths = Paths {
+    files: &["crucible/Cargo.toml", "crucible/src/duration.rs"],
+    prefixes: &["crucible/src/plan/", "crucible-contract/"],
+};
+
+const KEYCLOAK: Paths = Paths {
+    files: &[
+        "crucible-controller/Cargo.toml",
+        "crucible-controller/src/lib.rs",
+    ],
+    prefixes: &[
+        "crucible-controller/src/identity/",
+        "crucible-controller/tests/keycloak/",
+        "crucible-controller/src/api/",
+        "crucible-controller/src/bin/",
+        "crucible-mcp-auth/",
+        "crucible-crypto/",
+    ],
+};
+
+const VAULT: Paths = Paths {
+    files: &[
+        "crucible-controller/Cargo.toml",
+        "crucible-controller/src/lib.rs",
+        "crucible-controller/tests/vault_e2e.rs",
+    ],
+    prefixes: &[
+        "crucible-controller/src/secrets/",
+        "crucible-controller/src/api/",
+        "crucible-controller/src/bin/",
+        "crucible-crypto/",
+    ],
+};
+
 const ELSEWHERE: Paths = Paths {
     files: &["book.toml", "mermaid-init.js", "justfile"],
     prefixes: &[
@@ -482,6 +516,9 @@ impl Reads {
 struct Selection {
     everything: bool,
     crates: BTreeSet<String>,
+    plan_model_tests: bool,
+    keycloak: bool,
+    vault: bool,
     lint: bool,
     gov: bool,
     kind_e2e: bool,
@@ -500,6 +537,9 @@ pub struct Jobs {
     default_packages: String,
     /// The controller is built: its tests need Postgres, Keycloak and Vault, and the sqlx check.
     controller: bool,
+    keycloak: bool,
+    vault: bool,
+    plan_model_tests: bool,
     /// The engine is built: the pages generated from it are checked.
     generated_docs: bool,
     lint: bool,
@@ -516,6 +556,9 @@ impl fmt::Display for Jobs {
         writeln!(f, "doc_packages={}", self.doc_packages)?;
         writeln!(f, "default_packages={}", self.default_packages)?;
         writeln!(f, "controller={}", self.controller)?;
+        writeln!(f, "keycloak={}", self.keycloak)?;
+        writeln!(f, "vault={}", self.vault)?;
+        writeln!(f, "plan_model_tests={}", self.plan_model_tests)?;
         writeln!(f, "generated_docs={}", self.generated_docs)?;
         writeln!(f, "lint={}", self.lint)?;
         writeln!(f, "gov={}", self.gov)?;
@@ -642,6 +685,15 @@ impl Planner {
             selection.lint = true;
             reasons.push("lint".into());
         }
+        if PLAN_MODEL_TESTS.has(path) {
+            selection.plan_model_tests = true;
+        }
+        if KEYCLOAK.has(path) {
+            selection.keycloak = true;
+        }
+        if VAULT.has(path) {
+            selection.vault = true;
+        }
         if let Some(krate) = self.workspace.crate_at(path) {
             selection.crates.insert(krate.name.clone());
             reasons.push(format!("in {}", krate.name));
@@ -701,6 +753,9 @@ impl Planner {
                     .filter(|name| has(name)),
             ),
             controller: has(CONTROLLER),
+            keycloak: has(CONTROLLER) && (all || selection.keycloak),
+            vault: has(CONTROLLER) && (all || selection.vault),
+            plan_model_tests: has(ENGINE) && (all || selection.plan_model_tests),
             generated_docs: has(ENGINE),
             lint: all || selection.lint || !affected.is_empty(),
             gov: all || selection.gov,
@@ -856,6 +911,9 @@ mod tests {
             doc_packages: String::new(),
             default_packages: String::new(),
             controller: false,
+            keycloak: false,
+            vault: false,
+            plan_model_tests: false,
             generated_docs: false,
             lint: false,
             gov: false,
@@ -872,6 +930,9 @@ mod tests {
             doc_packages: "--workspace".into(),
             default_packages: "-p crucible -p crucible-controller -p crux".into(),
             controller: true,
+            keycloak: true,
+            vault: true,
+            plan_model_tests: true,
             generated_docs: true,
             lint: true,
             gov: true,
@@ -880,6 +941,36 @@ mod tests {
             kueue_python: true,
             audit: true,
         }
+    }
+
+    #[test]
+    fn plan_model_tests_only_run_for_plan_or_contract_changes() {
+        let non_plan = plan(&["crucible/src/agent/mod.rs"]);
+        assert!(!non_plan.plan_model_tests);
+
+        let plan_change = plan(&["crucible/src/plan/exec.rs"]);
+        assert!(plan_change.plan_model_tests);
+
+        let contract_change = plan(&["crucible-contract/src/lib.rs"]);
+        assert!(contract_change.plan_model_tests);
+    }
+
+    #[test]
+    fn keycloak_and_vault_containers_are_scoped_to_identity_and_secrets() {
+        let runs_change = plan(&["crucible-controller/src/runs/mod.rs"]);
+        assert!(runs_change.controller);
+        assert!(!runs_change.keycloak);
+        assert!(!runs_change.vault);
+
+        let oidc_change = plan(&["crucible-controller/src/identity/oidc/mod.rs"]);
+        assert!(oidc_change.controller);
+        assert!(oidc_change.keycloak);
+        assert!(!oidc_change.vault);
+
+        let vault_change = plan(&["crucible-controller/src/secrets/vault.rs"]);
+        assert!(vault_change.controller);
+        assert!(!vault_change.keycloak);
+        assert!(vault_change.vault);
     }
 
     fn engine_and_dependents() -> Jobs {
@@ -1241,6 +1332,7 @@ mod tests {
                 doc_packages: packages.into(),
                 default_packages: "-p crucible -p crucible-controller -p crux".into(),
                 controller: true,
+                plan_model_tests: true,
                 generated_docs: true,
                 lint: true,
                 kind_e2e: true,
@@ -1488,6 +1580,9 @@ mod tests {
              doc_packages=-p crucible-controller -p crux\n\
              default_packages=-p crucible-controller -p crux\n\
              controller=true\n\
+             keycloak=false\n\
+             vault=false\n\
+             plan_model_tests=false\n\
              generated_docs=false\n\
              lint=true\n\
              gov=false\n\
@@ -1546,26 +1641,34 @@ mod tests {
         let engine_jobs = "default_packages=-p crucible -p crucible-controller \
                            controller generated_docs lint kind_e2e ui";
         let engine_and_dependents =
-            format!("packages={engine} doc_packages={engine} {engine_jobs}");
-        let engine_sources =
-            format!("packages={engine} -p xtask doc_packages={engine} {engine_jobs}");
+            format!("packages={engine} -p crucible-runner doc_packages={engine} {engine_jobs}");
+        let engine_sources = format!(
+            "packages={engine} -p crucible-runner -p xtask doc_packages={engine} {engine_jobs}"
+        );
+        let engine_plan = format!(
+            "packages={engine} -p crucible-runner -p xtask doc_packages={engine} \
+             default_packages=-p crucible -p crucible-controller \
+             controller plan_model_tests generated_docs lint kind_e2e ui"
+        );
         let controller = "packages=-p crucible-controller doc_packages=-p crucible-controller \
                           default_packages=-p crucible-controller controller lint kind_e2e ui";
         let forge =
             "-p crucible -p crucible-broker -p crucible-controller -p crucible-lsp -p forge";
-        let forge_and_dependents = format!("packages={forge} doc_packages={forge} {engine_jobs}");
+        let forge_packages = "-p crucible -p crucible-broker -p crucible-controller -p crucible-lsp -p crucible-runner -p forge";
+        let forge_and_dependents =
+            format!("packages={forge_packages} doc_packages={forge} {engine_jobs}");
         let contract = "packages=-p buildit -p crucible -p crucible-broker -p crucible-ci \
                         -p crucible-contract -p crucible-controller -p crucible-git -p crucible-harness \
-                        -p crucible-kueue -p crucible-kueue-client -p crucible-lsp -p crucible-mcp-auth \
-                        -p crux doc_packages=-p crucible -p crucible-broker -p crucible-ci -p crucible-contract \
-                        -p crucible-controller -p crucible-harness -p crucible-kueue \
+                        -p crucible-jira -p crucible-kueue -p crucible-kueue-client -p crucible-lsp -p crucible-mcp-auth \
+                        -p crucible-runner -p crux doc_packages=-p crucible -p crucible-broker -p crucible-ci -p crucible-contract \
+                        -p crucible-controller -p crucible-harness -p crucible-jira -p crucible-kueue \
                         -p crucible-kueue-client -p crucible-lsp -p crucible-mcp-auth -p crux \
                         default_packages=-p crucible -p crucible-controller -p crux \
-                        controller generated_docs lint kind_e2e ui kueue_python";
+                        controller plan_model_tests generated_docs lint kind_e2e ui kueue_python";
         let lsp = "packages=-p crucible-lsp doc_packages=-p crucible-lsp lint";
         let everything = "packages=--workspace doc_packages=--workspace \
                           default_packages=-p crucible -p crucible-controller -p crux \
-                          controller generated_docs lint gov kind_e2e ui kueue_python audit";
+                          controller keycloak vault plan_model_tests generated_docs lint gov kind_e2e ui kueue_python audit";
         let cases: &[(&str, &[&str])] = &[
             ("", &["README.md"]),
             ("", &["buildit/README.md"]),
@@ -1586,7 +1689,7 @@ mod tests {
             (&engine_and_dependents, &["examples/counter/crucible.toml"]),
             (&engine_and_dependents, &["third_party/NOTICE"]),
             (&engine_sources, &["crucible/src/prompts/scope-refine.md"]),
-            (&engine_sources, &["crucible/src/plan/exec.rs"]),
+            (&engine_plan, &["crucible/src/plan/exec.rs"]),
             ("packages=-p buildit lint", &["buildit/src/main.rs"]),
             (
                 "packages=-p buildit lint",

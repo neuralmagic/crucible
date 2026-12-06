@@ -131,7 +131,7 @@ impl SigningKey {
     /// A PKCS#8 P-256 private key. Its `kid` is the RFC 7638 thumbprint of the public key, so a
     /// rotated key gets a new `kid` without configuration.
     pub fn from_pem(pem: &[u8]) -> Result<Self, jsonwebtoken::errors::Error> {
-        let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+        crucible_crypto::jwt::install_default();
         let key = EncodingKey::from_ec_pem(pem)?;
         let mut public = Jwk::from_encoding_key(&key, Algorithm::ES256)?;
         let kid = public.thumbprint(ThumbprintHash::SHA256)?;
@@ -646,7 +646,7 @@ pub struct PeopleMetadata {
 /// A fresh random `jti`.
 pub fn token_id() -> Result<String, MintError> {
     let mut jti = [0u8; JTI_BYTES];
-    aws_lc_rs::rand::fill(&mut jti).map_err(|_| MintError::Random)?;
+    crucible_crypto::fill_random(&mut jti).map_err(|_| MintError::Random)?;
     Ok(crucible_contract::artifact::lower_hex(&jti))
 }
 
@@ -897,6 +897,12 @@ impl AgentIssuer {
             map.insert("kube_groups".into(), json!(grant.kube.groups));
             if let Some(workdir) = &grant.run.workdir {
                 map.insert("workdir".into(), json!(workdir));
+            }
+            if let Some(workflow) = &grant.run.workflow {
+                map.insert("workflow".into(), json!(workflow));
+            }
+            if let Some(owner) = &grant.run.owner {
+                map.insert("owner".into(), json!(owner));
             }
             if let Some(default) = grant.namespaces.first() {
                 map.insert("namespace".into(), json!(default));
@@ -1445,6 +1451,7 @@ mod tests {
             owner: owner.map(str::to_string),
             sandbox_name: Some("ci-0123abcd".into()),
             workdir: Some("/sandbox/repo".into()),
+            workflow: Some("kueue-e2e".into()),
         }
     }
 
@@ -1563,6 +1570,8 @@ mod tests {
                 "kube_cluster": "dev",
                 "sandbox": "ci-0123abcd",
                 "workdir": "/sandbox/repo",
+                "workflow": "kueue-e2e",
+                "owner": "team:ml",
                 "scope": "kueue.read kueue.submit",
                 "namespace": "crucible-kueue-e2e",
                 "namespaces": ["crucible-kueue-e2e", "team-b"],
@@ -1946,5 +1955,46 @@ mod tests {
             AgentIssuerConfig::from_lookup(lookup(&bad)),
             Err(ConfigError::Key { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn minted_run_tokens_carry_workflow_and_owner_claims() {
+        let key = EcKey::generate();
+        let issuer = AgentIssuer::new(
+            AgentIssuerConfig::from_lookup(lookup(&HashMap::from([
+                ("CONTROLLER_AGENT_ISSUER", ISSUER.to_string()),
+                ("CONTROLLER_AGENT_SIGNING_KEY", key.pem()),
+            ])))
+            .unwrap()
+            .unwrap(),
+            |_: &ClusterSpire| -> crucible_mcp_auth::jwks::Jwks { unreachable!() },
+        );
+        let team_grant = AgentGrant {
+            launcher: "mbonanni".into(),
+            actor: Actor::Task("repro".into()),
+            run: run(Some("user:mbonanni"), Some("team:perf")),
+            audience: KUEUE.into(),
+            scopes: vec!["kueue.submit".into()],
+            kube: RunIdentity {
+                user: "crucible:run:crucible-run-brave-otter".into(),
+                groups: vec!["crucible:runs".into()],
+            },
+            namespaces: vec!["team-e2e".into()],
+            pull_secrets: Vec::new(),
+        };
+        let minted = issuer.mint(&team_grant, now()).unwrap();
+        let claims = verified(&issuer, &minted.access_token).await;
+        assert_eq!(claims["sub"], "mbonanni");
+        assert_eq!(claims["workflow"], "kueue-e2e");
+        assert_eq!(claims["owner"], "team:perf");
+        assert!(!claims.contains_key("team"));
+
+        let user_grant = AgentGrant {
+            run: run(Some("user:mbonanni"), Some("user:mbonanni")),
+            ..team_grant
+        };
+        let minted = issuer.mint(&user_grant, now()).unwrap();
+        let claims = verified(&issuer, &minted.access_token).await;
+        assert_eq!(claims["owner"], "user:mbonanni");
     }
 }

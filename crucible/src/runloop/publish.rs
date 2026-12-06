@@ -519,7 +519,7 @@ fn s3_record(rec: &Record<'_>, prs: &[PrLink]) -> Result<String> {
         .context("serialize index entry")?;
 
     rec.args.engine_handle()?.block_on(async {
-        let conf = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+        let conf = crate::object_store::load_aws_config().await;
         let client = aws_sdk_s3::Client::new(&conf);
 
         // session.jsonl + RESULTS.md are best-effort reads: a crashed-early run may
@@ -647,7 +647,7 @@ pub fn fetch_prior_results(
     // `latest.json` is run-id-independent; it names the most recent prior run for this goal.
     let latest_key = keys(&base, &goal_slug, "").latest_key;
     let md = engine?.block_on(async {
-        let conf = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+        let conf = crate::object_store::load_aws_config().await;
         let client = aws_sdk_s3::Client::new(&conf);
         let latest = get_string(&client, &bucket, &latest_key).await?;
         let run_id = serde_json::from_str::<serde_json::Value>(&latest)

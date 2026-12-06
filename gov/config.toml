@@ -13,7 +13,7 @@ docs_output = "docs"
 # agent_dir = ".claude"
 
 [schema]
-version = 5
+version = 6
 
 # [source_scan]
 # Scan source files for [[artifact-id]] references during `govctl check`

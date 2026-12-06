@@ -624,7 +624,7 @@ async fn jwt_login_is_selected_by_config() {
 
 /// One RS/ES256 JWT for the projected-token stand-in.
 fn sign_jwt(subject: &str, audience: &str) -> String {
-    let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+    crucible_crypto::jwt::install_default();
     let now = jiff::Timestamp::now().as_second();
     let claims = json!({
         "sub": subject,
