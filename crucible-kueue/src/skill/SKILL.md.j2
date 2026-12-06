@@ -1,0 +1,68 @@
+---
+name: {{ name }}
+description: {{ description }}
+---
+
+# crucible-kueue
+
+## Deployment configuration
+
+- **Profile:** `{{ profile }}` (reserved label/annotation domains: {{ reserved_domains | join(", ") }})
+- **Installed kinds:** {{ kinds | join(", ") }}
+- **Ownership:** {{ ownership }}
+- **Cluster DNS domain:** `{{ cluster_domain }}`
+{%- if namespaces %}
+- **Served namespaces:** {{ namespaces | join(", ") }}
+{%- else %}
+- **Served namespaces:** discovered dynamically from LocalQueues
+{%- endif %}
+{%- if active_deadline_seconds is not none or ttl_seconds_after_finished is not none %}
+- **Default batch lifetimes:**{% if active_deadline_seconds is not none %} `activeDeadlineSeconds={{ active_deadline_seconds }}`{% endif %}{% if ttl_seconds_after_finished is not none %} `ttlSecondsAfterFinished={{ ttl_seconds_after_finished }}`{% endif %} (manifest overrides allowed; read outcome, logs, and results before TTL expiry)
+{%- endif %}
+{%- if results_max_bytes is not none %}
+- **Results collection:** enabled (up to {{ results_max_bytes }} bytes per pod; pass `results` directory on `workload_plan`/`workload_submit`, then fetch via `workload_results` after completion)
+{%- else %}
+- **Results collection:** disabled (output comes from logs only)
+{%- endif %}
+{%- if pull_secrets %}
+- **Image pull secrets:** {{ pull_secrets | join(", ") }}
+{%- endif %}
+- **Allowed volume sources:** {{ volume_sources | join(", ") }}
+- **Allowed env sources:** {{ env_sources | join(", ") }}
+- **Pod fields:** tolerations={{ "allowed" if tolerations_allowed else "refused" }}, priorityClassName={{ "allowed" if priority_class_allowed else "refused" }}
+{%- if storage_classes %}
+
+## Storage classes
+
+{% for sc in storage_classes -%}
+- **`{{ sc.name }}`**{% if sc.is_default %} (default){% endif %}{% if sc.provisioner or sc.binding_mode %} — {% if sc.provisioner %}`{{ sc.provisioner }}`{% endif %}{% if sc.provisioner and sc.binding_mode %}, {% endif %}{% if sc.binding_mode %}`{{ sc.binding_mode }}`{% endif %}{% endif %}{% if sc.description %}: {{ sc.description }}{% endif %}
+{% endfor %}
+{%- else %}
+
+## Storage classes
+
+- Cluster default only (`storageClassName` is refused).
+{%- endif %}
+{%- if hardware %}
+
+## Cluster hardware
+
+{% for hw in hardware -%}
+- **{{ hw.product }}**{% if hw.resources %} (`{{ hw.resources | join("`, `") }}`){% endif %}: {{ hw.schedulable_gpus }} schedulable across {{ hw.schedulable_nodes }}/{{ hw.total_nodes }} nodes (max {{ hw.max_per_node }}/node{% if hw.architectures %}, arch {{ hw.architectures | join(", ") }}{% endif %}{% if hw.driver_versions %}, driver {{ hw.driver_versions | join(", ") }}{% endif %})
+{% endfor %}
+{%- endif %}
+
+## MCP workflow
+
+Every tool reply carries `status` (`ok`, `refused`, `not_found`, `error`) and `retryable`; retry only when `retryable` is `true`.
+
+1. **Discover:** `whoami` → `queues_list` → `hardware_describe` / `queue_describe`.
+2. **Plan & submit:** `workload_plan` → `workload_submit` with the returned `plan_hash`.
+3. **Expose services (`expose`):** pass `expose: [port, ...]` to `workload_plan` and `workload_submit` (for `Job`, `Deployment`, `StatefulSet`, or `LeaderWorkerSet`) to create a ClusterIP `Service` owned by the workload. The reply includes `service.host` (`<service>.<namespace>.svc.{{ cluster_domain }}`) and `service.ports`, reachable from loop-pod tasks and other workloads, and deleted automatically with the workload.
+4. **Wait:** `workload_status(until="admitted"|"running"|"ready"|"finished")` (waits up to 50s per call; batch workloads also support MCP `tasks/get`).
+5. **Logs{% if results_max_bytes is not none %} & results{% endif %}:** `workload_logs` (`follow_seconds`, `since_time`, `timestamps=true`, or single-pod `offset` paging){% if results_max_bytes is not none %}; `workload_results` for Job output files{% endif %}.
+
+## Python SDK (`crucible_kueue`)
+
+Declare `servers = ["kueue"]` under `[workflow]` in the pack manifest to receive `CRUCIBLE_TASK_SERVERS` in command and evaluate tasks.
+See [references/python-sdk.md](references/python-sdk.md) (`{{ python_sdk_uri }}`) for the full generated API reference (`AsyncClient`, `Client`, `run`, `serving`, `follow_logs`, `capture_logs`, exceptions, and recipes).

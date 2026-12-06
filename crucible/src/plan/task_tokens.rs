@@ -184,6 +184,10 @@ impl TokenEndpoint {
         })
     }
 
+    pub fn exchange_one(&self, server: &RunServer, task: &str) -> Result<String, TaskTokenError> {
+        self.fetch(server, task).map(|issued| issued.access_token)
+    }
+
     fn fetch(&self, server: &RunServer, task: &str) -> Result<Issued, TaskTokenError> {
         let http = |source| TaskTokenError::Http {
             server: server.name.to_string(),

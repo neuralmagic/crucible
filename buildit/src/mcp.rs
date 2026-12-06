@@ -20,8 +20,10 @@ use kube::api::{DeleteParams, ListParams, LogParams, ObjectMeta, Patch, PatchPar
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock, CreateTaskResult,
-    DetailedTask, GetTaskParams, GetTaskResult, Implementation, ServerCapabilities, ServerConfig,
-    Task, TaskPayload, TaskStatus,
+    DetailedTask, GetSkillRequestParams, GetSkillResult, GetTaskParams, GetTaskResult,
+    Implementation, ListResourcesResult, ListSkillsResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig, Task,
+    TaskPayload, TaskStatus,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer};
@@ -542,9 +544,11 @@ async fn as_caller(State(caller): State<Arc<Caller>>, mut req: Request, next: Ne
 
 fn tools(broker: &Arc<Broker>) -> impl Fn() -> std::io::Result<BuilditMcp> + Send + Sync + 'static {
     let broker = broker.clone();
+    let skill = Arc::new(crate::skill::render(&broker.skill_summary()));
     move || {
         Ok(BuilditMcp {
             broker: broker.clone(),
+            skill: skill.clone(),
         })
     }
 }
@@ -843,6 +847,38 @@ pub struct Broker {
     shared_cache: Option<SharedCache>,
     /// The sandbox name the run builds under on its socket, which no token may name.
     run_caller: Option<SandboxName>,
+}
+
+impl Broker {
+    fn skill_summary(&self) -> crate::skill::SkillSummary {
+        crate::skill::SkillSummary {
+            queue: self.site.queue.clone(),
+            node_arch: self.site.node_arch.clone(),
+            builder: format!("{:?}", self.site.builder),
+            storage: format!("{:?}", self.site.storage),
+            layer_cache: format!("{:?}", self.site.layer_cache),
+            compression: format!("{:?}", self.site.compression),
+            requests: self
+                .site
+                .resources
+                .requests
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect(),
+            limits: self
+                .site
+                .resources
+                .limits
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect(),
+            deadline_secs: self.site.deadline_secs,
+            ttl_secs: self.site.ttl_secs,
+            push_repo: self.push.as_ref().map(|p| p.repo.clone()),
+            shared_cache: self.shared_cache.is_some(),
+            max_builds: self.max_builds,
+        }
+    }
 }
 
 /// What a build does with a cluster cache's snapshot.
@@ -3378,6 +3414,7 @@ enum View {
 #[derive(Clone)]
 pub struct BuilditMcp {
     broker: Arc<Broker>,
+    skill: Arc<crucible_mcp_skills::SkillBundle>,
 }
 
 fn caller(ctx: &RequestContext<RoleServer>) -> Result<Caller> {
@@ -3404,6 +3441,7 @@ impl AccessRules for BuilditRules {
             Call::Method { name, .. } => match *name {
                 "tasks/get" => Ok(&[SCOPE_READ]),
                 "tasks/cancel" => Ok(&[SCOPE_BUILD]),
+                m if crucible_mcp_skills::is_skill_method(m) => Ok(&[SCOPE_READ]),
                 _ => Err(call.unserved()),
             },
         }
@@ -3639,9 +3677,43 @@ impl ServerHandler for BuilditMcp {
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_tasks()
+                .enable_resources()
+                .enable_skills()
                 .build(),
         )
         .with_server_info(Implementation::new("buildit", env!("CARGO_PKG_VERSION")))
+    }
+
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, McpError> {
+        Ok(self.skill.list_skills())
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, McpError> {
+        self.skill.get_skill(&request)
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(self.skill.list_resources())
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        self.skill.read_resource(&request)
     }
 
     async fn get_task(

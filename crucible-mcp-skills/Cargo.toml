@@ -1,0 +1,14 @@
+[package]
+name = "crucible-mcp-skills"
+description = "Shared SEP-2640 (io.modelcontextprotocol/skills) template rendering and ServerHandler helpers for MCP servers."
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+minijinja = "3"
+rmcp = { workspace = true, features = ["server"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

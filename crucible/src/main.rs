@@ -60,6 +60,7 @@ mod openshell {
     pub mod git;
     pub mod interactive;
     pub mod jira;
+    pub mod mcp_skills;
     pub mod provider;
     pub mod run;
     pub mod sandbox;

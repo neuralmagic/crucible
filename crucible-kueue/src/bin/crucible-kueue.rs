@@ -319,6 +319,8 @@ impl Cli {
                 image,
                 max_bytes: self.results_max_bytes,
             }),
+            cluster_hardware: Vec::new(),
+            storage_class_details: Vec::new(),
         })
     }
 }
@@ -380,6 +382,9 @@ async fn main() -> anyhow::Result<()> {
     let kinds = crucible_kueue::kinds::installed(&client)
         .await
         .context("discovering the served kinds the cluster installs")?;
+    config.cluster_hardware = crucible_kueue::hardware::discover(&client, &config.hardware).await;
+    config.storage_class_details =
+        crucible_kueue::hardware::discover_storage_classes(&client, &config.storage_classes).await;
     tracing::info!(
         kinds = ?kinds.iter().map(|k| k.kind()).collect::<Vec<_>>(),
         ownership = ?config.ownership,
