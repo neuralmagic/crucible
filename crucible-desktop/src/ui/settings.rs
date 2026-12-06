@@ -8,7 +8,22 @@ use rune::{El, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, SegmentedControl, Switch, TextInput};
 
 pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
-    let mut rows = Vec::new();
+    let mut rows = vec![
+        setting_row(
+            "VT log pager (libghostty-vt)",
+            Switch::new(app.settings.log_pager)
+                .label("VT log pager (libghostty-vt)")
+                .hide_label()
+                .on_toggle(|app: &mut App| {
+                    let on = !app.settings.log_pager;
+                    app.settings.set_log_pager(on);
+                })
+                .build(p.k)
+                .key("log-pager-switch"),
+            p,
+        ),
+        rule("log-pager-sep", false, p),
+    ];
     for (i, font) in LogFont::ALL.into_iter().enumerate() {
         if i > 0 {
             rows.push(rule(&format!("font-sep-{i}"), false, p));
@@ -223,7 +238,7 @@ pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
             drop_rows(app, p),
             p,
         ))
-        .child(settings_section("log-viewer", "Log font", rows, p))
+        .child(settings_section("log-viewer", "Log viewer", rows, p))
         .child(settings_section("keys", "Keys", key_rows(app, p), p))
         .child(settings_section("about", "About", about::rows(app, p), p));
 

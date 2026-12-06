@@ -69,6 +69,7 @@ mod signin;
 mod studio;
 mod syntax;
 mod teams;
+mod terminal;
 #[cfg(test)]
 mod testserver;
 mod timeline;
@@ -475,6 +476,11 @@ pub struct App {
     pub log_search: TextEdit,
     pub log_view: LogView,
     pub log_source: LogSource,
+    pub(crate) terminal: Option<terminal::TerminalSession>,
+    pub(crate) terminal_error: Option<String>,
+    pub(crate) terminal_expanded: bool,
+    pub(crate) rex_available: bool,
+    pub(crate) log_pager: terminal::LogPagerState,
     /// Show library `tracing` lines below WARN.
     pub log_chatter: bool,
     pub log_mode: unfurl::LogMode,
@@ -541,6 +547,7 @@ pub struct App {
     /// The account row's menu of profiles and local packs, while open.
     pub source_menu: bool,
     pub panes_menu: bool,
+    pub follow_menu: bool,
     /// What the Dock and the menu bar were last told to show.
     tray: Option<tray::Shown>,
     /// The profiles not in use, as the background worker last read them, and which it reads.
@@ -736,6 +743,106 @@ pub fn run() {
         })
         .compositor(gfx::Gfx::default())
         .run();
+}
+
+impl App {
+    pub fn active_run_id(&self) -> Option<String> {
+        self.remote
+            .live_detail
+            .as_deref()
+            .and_then(|detail| detail.run_id.clone())
+    }
+
+    pub fn attach_active_run(&mut self) {
+        let Some(run_id) = self.active_run_id() else {
+            self.terminal_error = Some("No active controller run selected.".to_string());
+            return;
+        };
+        let handle = match self.net.handle() {
+            Ok(h) => h,
+            Err(e) => {
+                self.terminal_error = Some(e);
+                return;
+            }
+        };
+        let cfg = match self.remote.target.config() {
+            Ok(c) => c,
+            Err(e) => {
+                self.terminal_error = Some(e);
+                return;
+            }
+        };
+        let (cols, rows) = terminal::default_dims();
+        match terminal::TerminalSession::attach(
+            &handle,
+            &cfg.url,
+            cfg.auth.headers(),
+            run_id,
+            cols,
+            rows,
+        ) {
+            Ok(session) => {
+                self.terminal = Some(session);
+                self.terminal_error = None;
+                self.terminal_expanded = true;
+            }
+            Err(e) => {
+                self.terminal_error = Some(e);
+            }
+        }
+    }
+
+    pub fn follow_active_run(&mut self) {
+        let same = self
+            .terminal
+            .as_ref()
+            .zip(self.active_run_id().as_deref())
+            .is_some_and(|(term, run_id)| term.run_id() == run_id);
+        if same {
+            self.terminal_expanded = true;
+        } else {
+            self.attach_active_run();
+        }
+    }
+
+    pub fn set_terminal_expanded(&mut self, expanded: bool) {
+        self.terminal_expanded = expanded;
+        if !expanded {
+            self.show_pane(PaneKind::Terminal);
+        }
+    }
+
+    pub fn detach_terminal(&mut self) {
+        if let Some(term) = &mut self.terminal {
+            term.detach();
+        }
+        self.terminal = None;
+        self.terminal_error = None;
+        self.terminal_expanded = false;
+    }
+
+    pub fn open_active_run_in_rex(&mut self) {
+        let Some(run_id) = self
+            .terminal
+            .as_ref()
+            .map(|t| t.run_id().to_string())
+            .or_else(|| self.active_run_id())
+        else {
+            self.terminal_error = Some("No running controller run selected".to_string());
+            return;
+        };
+        let cfg = match self.remote.target.config() {
+            Ok(c) => c,
+            Err(e) => {
+                self.terminal_error = Some(e);
+                return;
+            }
+        };
+        match terminal::open_in_rex(cfg.url, run_id) {
+            Ok(()) => self.detach_terminal(),
+            Err(e) => self.terminal_error = Some(e),
+        }
+    }
 }
 
 #[cfg(test)]
