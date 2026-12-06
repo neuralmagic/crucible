@@ -6340,6 +6340,10 @@ enum GatewayEvent {
         namespace: String,
         selector: String,
     },
+    DeleteJobs {
+        namespace: String,
+        selector: String,
+    },
 }
 
 /// A cluster boundary that records every create, hands out ClusterIPs from `172.30.0.10` up, and
@@ -6350,6 +6354,7 @@ struct GatewayDispatcher {
     fail_network_policy: bool,
     gateways: std::collections::BTreeSet<String>,
     created: std::collections::BTreeSet<String>,
+    active_jobs: std::collections::BTreeSet<String>,
     absent_secrets: std::collections::BTreeSet<String>,
 }
 
@@ -6457,6 +6462,25 @@ impl PodDispatcher for GatewayDispatcher {
             selector: selector.to_string(),
         });
         Ok(())
+    }
+    async fn delete_jobs(&self, _cluster: &str, ns: &str, selector: &str) -> Result<()> {
+        self.push(GatewayEvent::DeleteJobs {
+            namespace: ns.to_string(),
+            selector: selector.to_string(),
+        });
+        Ok(())
+    }
+    async fn active_job_label_values(
+        &self,
+        _cluster: &str,
+        ns: &str,
+        selector: &str,
+        label: &str,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        assert_eq!(ns, "crucible-builds");
+        assert_eq!(selector, crucible_contract::buildit::jobs_selector());
+        assert_eq!(label, crucible_contract::buildit::LABEL_RUN_POD);
+        Ok(self.active_jobs.clone())
     }
     async fn selected_label_values(
         &self,
@@ -6572,7 +6596,8 @@ async fn an_isolated_dispatch_starts_the_runs_gateway_beside_its_sandboxes(
             GatewayEvent::NetworkPolicy { namespace, .. } => ("networkpolicy", namespace.as_str()),
             GatewayEvent::DeleteSelected { namespace, .. }
             | GatewayEvent::DeleteServices { namespace, .. }
-            | GatewayEvent::DeleteSandboxes { namespace, .. } => ("delete", namespace.as_str()),
+            | GatewayEvent::DeleteSandboxes { namespace, .. }
+            | GatewayEvent::DeleteJobs { namespace, .. } => ("delete", namespace.as_str()),
         })
         .collect();
     assert_eq!(
@@ -7304,7 +7329,8 @@ async fn an_isolated_turn_gets_its_own_gateway(pool: sqlx::PgPool) -> Result<()>
             GatewayEvent::NetworkPolicy { namespace, .. } => ("networkpolicy", namespace.as_str()),
             GatewayEvent::DeleteSelected { namespace, .. }
             | GatewayEvent::DeleteServices { namespace, .. }
-            | GatewayEvent::DeleteSandboxes { namespace, .. } => ("delete", namespace.as_str()),
+            | GatewayEvent::DeleteSandboxes { namespace, .. }
+            | GatewayEvent::DeleteJobs { namespace, .. } => ("delete", namespace.as_str()),
         })
         .collect();
     assert_eq!(
@@ -7377,4 +7403,160 @@ fn only_a_cluster_the_hub_has_no_client_for_is_push_only() {
     );
     assert!(!push_only(false, false));
     assert!(!push_only(false, true));
+}
+
+fn buildit_profile(dir: &Path) -> std::path::PathBuf {
+    let dir = dir.join("buildit");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let path = crate::testing::fixtures::write_deploy_profile(&dir);
+    let body = std::fs::read_to_string(&path).expect("read");
+    std::fs::write(
+        &path,
+        format!("{body}\n[buildit]\nnamespace = \"crucible-builds\"\n"),
+    )
+    .expect("write");
+    path
+}
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn cancelling_a_run_deletes_its_active_buildit_jobs(pool: sqlx::PgPool) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Db::new(pool);
+    seed_running_issue(&db, "owner/repo#8").await?;
+    insert_run_pod(&db, "crucible-run-bld", WorkPodState::Running).await?;
+    crate::runs::store::insert_run(
+        db.pool(),
+        &crate::NewRun {
+            run_id: "run-bld".into(),
+            scope: None,
+            issue: Some("owner/repo#8".into()),
+            identity_digest: None,
+            status: "running".into(),
+            pod: Some("crucible-run-bld".into()),
+            session_uri: None,
+            best_score: None,
+            cost_usd: None,
+        },
+    )
+    .await?;
+    let dispatcher = Arc::new(GatewayDispatcher::default());
+    let mut cfg = crate::testing::cfg_from_args(["ctl", "--pod-namespace", "autoresearch"]);
+    cfg.deploy_profile = Some(buildit_profile(tmp.path()));
+    cfg.runtime.dispatcher = dispatcher.clone();
+
+    let cancelled =
+        crate::runs::cancel::cancel_runs(&db, &cfg, "owner/repo#8", Some("wren")).await?;
+    assert_eq!(cancelled, 1);
+
+    let deleted: Vec<(String, String)> = dispatcher
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            GatewayEvent::DeleteJobs {
+                namespace,
+                selector,
+            } => Some((namespace, selector)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deleted,
+        [(
+            "crucible-builds".to_string(),
+            crucible_contract::buildit::run_jobs_selector("crucible-run-bld"),
+        )]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn collecting_a_run_pod_deletes_its_active_buildit_jobs(pool: sqlx::PgPool) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Db::new(pool);
+    insert_run_pod(&db, "crucible-run-done", WorkPodState::Running).await?;
+    let dispatcher = Arc::new(GatewayDispatcher::default());
+    let profile_path = buildit_profile(tmp.path());
+    let profile: crucible::deploy::DeployProfile =
+        toml::from_str(&std::fs::read_to_string(&profile_path)?)?;
+
+    collect_run_pod(
+        &db,
+        dispatcher.as_ref(),
+        "autoresearch",
+        Some(&profile),
+        "crucible-run-done",
+        RunDisposition::Finished,
+    )
+    .await?;
+
+    let deleted: Vec<(String, String)> = dispatcher
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            GatewayEvent::DeleteJobs {
+                namespace,
+                selector,
+            } => Some((namespace, selector)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deleted,
+        [(
+            "crucible-builds".to_string(),
+            crucible_contract::buildit::run_jobs_selector("crucible-run-done"),
+        )]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn the_buildit_sweep_removes_active_jobs_whose_run_pod_is_not_running(
+    pool: sqlx::PgPool,
+) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Db::new(pool);
+    insert_run_pod(&db, "crucible-run-live", WorkPodState::Running).await?;
+    insert_run_pod(&db, "crucible-run-ended", WorkPodState::Collected).await?;
+    let dispatcher = Arc::new(GatewayDispatcher {
+        active_jobs: [
+            "crucible-run-live",
+            "crucible-run-ended",
+            "crucible-run-missing",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        ..Default::default()
+    });
+    let mut cfg = crate::testing::cfg_from_args(["ctl", "--pod-namespace", "autoresearch"]);
+    cfg.deploy_profile = Some(buildit_profile(tmp.path()));
+
+    crate::runs::workpod::buildit::sweep_orphan_buildit_jobs(&db, dispatcher.as_ref(), &cfg).await;
+
+    let deleted: Vec<(String, String)> = dispatcher
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            GatewayEvent::DeleteJobs {
+                namespace,
+                selector,
+            } => Some((namespace, selector)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deleted,
+        [
+            (
+                "crucible-builds".to_string(),
+                crucible_contract::buildit::run_jobs_selector("crucible-run-ended"),
+            ),
+            (
+                "crucible-builds".to_string(),
+                crucible_contract::buildit::run_jobs_selector("crucible-run-missing"),
+            ),
+        ]
+    );
+    Ok(())
 }
