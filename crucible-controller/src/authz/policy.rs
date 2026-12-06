@@ -570,8 +570,8 @@ mod tests {
         assert!(ids.contains(&"team-maintainer-approve-run".to_string()));
         assert!(ids.contains(&"runs-never-approve".to_string()));
         assert!(ids.contains(&"everyone-read-public-blueprints".to_string()));
-        assert!(ids.contains(&"team-member-bind-carried".to_string()));
-        assert_eq!(ids.len(), 29);
+        assert!(ids.contains(&"team-member-use-secrets".to_string()));
+        assert_eq!(ids.len(), 28);
     }
 
     #[test]
@@ -957,7 +957,7 @@ mod tests {
     }
 
     #[test]
-    fn a_member_binds_a_secret_from_its_own_teams_blueprint_only() {
+    fn a_member_binds_and_uses_their_own_teams_secrets_only() {
         let engine = Engine::load(DEFAULT_POLICY).expect("default");
         let llm_d = Principal::Team(slug("llm-d"));
         let member = Subject::user(
@@ -966,30 +966,24 @@ mod tests {
             true,
             BTreeMap::from([("team:llm-d".to_string(), "member".to_string())]),
         );
-        let bind = |subject: &Subject, resource: &Resource| {
+        let may = |subject: &Subject, verb: Verb, resource: &Resource| {
             engine
-                .authorize(subject, act(ResourceType::Secret, Verb::Bind), resource, 0)
+                .authorize(subject, act(ResourceType::Secret, verb), resource, 0)
                 .allowed
         };
-        let mut secret = Resource::new(ResourceType::Secret, "s", llm_d.clone());
-        assert!(!bind(&member, &secret), "a member does not bind outright");
-        secret.origin_owner = Some(Principal::Team(slug("other")));
+        let secret = Resource::new(ResourceType::Secret, "s", llm_d.clone());
+        assert!(may(&member, Verb::Bind, &secret));
+        assert!(may(&member, Verb::Use, &secret));
+        assert!(!may(&user("zed"), Verb::Bind, &secret), "outside the team");
+        assert!(!may(&user("zed"), Verb::Use, &secret), "outside the team");
         assert!(
-            !bind(&member, &secret),
-            "carried from another team's blueprint"
+            !may(&member, Verb::Rotate, &secret),
+            "membership does not confer rotate"
         );
-        secret.origin_owner = Some(llm_d.clone());
-        assert!(bind(&member, &secret));
-        assert!(!bind(&user("zed"), &secret), "outside the team");
-        assert!(
-            !engine
-                .authorize(&member, act(ResourceType::Secret, Verb::Rotate), &secret, 0)
-                .allowed,
-            "carrying confers bind alone"
-        );
-        let mut personal = Resource::new(ResourceType::Secret, "p", Principal::User("reed".into()));
-        personal.origin_owner = Some(Principal::User("reed".into()));
-        assert!(!bind(&user("kim"), &personal));
+        let other = Resource::new(ResourceType::Secret, "o", Principal::Team(slug("other")));
+        assert!(!may(&member, Verb::Bind, &other));
+        let personal = Resource::new(ResourceType::Secret, "p", Principal::User("reed".into()));
+        assert!(!may(&member, Verb::Bind, &personal));
     }
 
     #[test]
@@ -1395,47 +1389,57 @@ mod tests {
         );
     }
 
-    /// Administration reaches every action but spending someone else's secret: an administrator
-    /// uses a secret only as its owner, a member of its owning team, or a share grantee.
+    /// Administration reaches every action but binding or spending someone else's secret: an
+    /// administrator binds or uses a secret only as its owner, a member of its owning team, or a
+    /// share grantee.
     #[test]
-    fn a_platform_admin_holds_every_action_but_using_others_secrets() {
+    fn a_platform_admin_holds_every_action_but_binding_or_using_others_secrets() {
         let engine = Engine::load(DEFAULT_POLICY).expect("default");
         let admin = Subject::probe_platform_admin();
-        let secret_use = act(ResourceType::Secret, Verb::Use);
-        for action in Action::all().into_iter().filter(|a| *a != secret_use) {
+        let withheld = [
+            act(ResourceType::Secret, Verb::Use),
+            act(ResourceType::Secret, Verb::Bind),
+        ];
+        for action in Action::all().into_iter().filter(|a| !withheld.contains(a)) {
             for build in [acme, alices, platforms] {
                 let d = engine.authorize(&admin, action, &build(action.resource), 0);
                 assert!(d.allowed, "{action}: {}", d.reason());
             }
         }
-        for build in [acme, alices] {
-            let d = engine.authorize(&admin, secret_use, &build(ResourceType::Secret), 0);
-            assert!(!d.allowed, "{}", d.reason());
+        for action in withheld {
+            for build in [acme, alices] {
+                let d = engine.authorize(&admin, action, &build(ResourceType::Secret), 0);
+                assert!(!d.allowed, "{action}: {}", d.reason());
+            }
+            let d = engine.authorize(&admin, action, &platforms(ResourceType::Secret), 0);
+            assert!(
+                d.allowed,
+                "{action} on the administrators team's own: {}",
+                d.reason()
+            );
+            assert!(
+                !d.rules.contains(&"platform-admin-all".to_string()),
+                "{action}: {}",
+                d.reason()
+            );
+            let own = Resource::new(ResourceType::Secret, "s", Principal::User("probe".into()));
+            let d = engine.authorize(&admin, action, &own, 0);
+            assert!(
+                d.allowed,
+                "an administrator {action} their own: {}",
+                d.reason()
+            );
+            assert_eq!(d.rules, vec!["user-owner-all"]);
+            let member = Subject::user(
+                "root",
+                true,
+                true,
+                BTreeMap::from([("team:acme".to_string(), "member".to_string())]),
+            );
+            let d = engine.authorize(&member, action, &acme(ResourceType::Secret), 0);
+            assert!(d.allowed, "and their team's {action}: {}", d.reason());
+            assert_eq!(d.rules, vec!["team-member-use-secrets"]);
         }
-        let d = engine.authorize(&admin, secret_use, &platforms(ResourceType::Secret), 0);
-        assert!(d.allowed, "the administrators team's own: {}", d.reason());
-        assert!(
-            !d.rules.contains(&"platform-admin-all".to_string()),
-            "{}",
-            d.reason()
-        );
-        let own = Resource::new(ResourceType::Secret, "s", Principal::User("probe".into()));
-        let d = engine.authorize(&admin, secret_use, &own, 0);
-        assert!(
-            d.allowed,
-            "an administrator spends their own: {}",
-            d.reason()
-        );
-        assert_eq!(d.rules, vec!["user-owner-all"]);
-        let member = Subject::user(
-            "root",
-            true,
-            true,
-            BTreeMap::from([("team:acme".to_string(), "member".to_string())]),
-        );
-        let d = engine.authorize(&member, secret_use, &acme(ResourceType::Secret), 0);
-        assert!(d.allowed, "and their team's: {}", d.reason());
-        assert_eq!(d.rules, vec!["team-member-use-secrets"]);
     }
 
     /// The collaboration a team needs from its members, named so the intent survives a
@@ -1469,7 +1473,10 @@ mod tests {
             may("member", Secret, Verb::Use),
             "a member spends the team's secrets"
         );
-        assert!(!may("member", Secret, Verb::Bind));
+        assert!(
+            may("member", Secret, Verb::Bind),
+            "a member binds the team's secrets"
+        );
 
         for resource in [PlaybookDraft, StandingLaunch, OneShot, PackImport] {
             assert!(may("maintainer", resource, Verb::Delete), "{resource:?}");

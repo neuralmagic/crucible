@@ -57,4 +57,5 @@ changed = [
     "C-POLICY default grants members create and update on playbook drafts and create on one-shots, and maintainers delete on drafts, standing launches, one-shots, and imports and approve on drafts and imports",
     "Add secret:use, decided for the launcher at dispatch in place of the owner-coverage check; members of an owning team and launcher shares hold it",
     "The default policy withholds secret:use from platform administrators on secrets they neither own, share a team with, nor hold a share on",
+    "The default policy grants secret:bind identically to secret:use (team members and launcher shares hold both; platform administrators hold neither on others' secrets)",
 ]

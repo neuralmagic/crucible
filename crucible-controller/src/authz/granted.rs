@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 pub fn confers(role: ShareRole) -> &'static [Verb] {
     match role {
         ShareRole::Viewer => &[Verb::Read],
-        ShareRole::Launcher => &[Verb::Read, Verb::Launch, Verb::Use],
+        ShareRole::Launcher => &[Verb::Read, Verb::Launch, Verb::Use, Verb::Bind],
         ShareRole::Editor => &[
             Verb::Read,
             Verb::Update,
@@ -74,7 +74,7 @@ mod tests {
         assert_eq!(confers(ShareRole::Viewer), &[Verb::Read]);
         assert_eq!(
             confers(ShareRole::Launcher),
-            &[Verb::Read, Verb::Launch, Verb::Use]
+            &[Verb::Read, Verb::Launch, Verb::Use, Verb::Bind]
         );
         assert_eq!(
             confers(ShareRole::Editor),
