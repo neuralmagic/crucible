@@ -58,6 +58,8 @@ pub struct DeployProfile {
     /// `crucible-git`, started in each run's loop pod on the clusters it names.
     #[serde(default)]
     pub git: Option<GitCfg>,
+    #[serde(default)]
+    pub jira: Option<JiraCfg>,
     /// Other MCP servers that take agent tokens, each `[[agent_servers]]`.
     #[serde(default)]
     pub agent_servers: Vec<AgentServerCfg>,
@@ -405,6 +407,48 @@ impl GitCfg {
         match &self.url {
             Some(url) => url.to_string(),
             None => crucible_contract::git::URL.to_string(),
+        }
+    }
+}
+
+pub const DEFAULT_JIRA_PORT: u16 = 8854;
+pub const DEFAULT_JIRA_URL: &str = "http://host.openshell.internal:8854/mcp";
+
+fn default_jira_profile_scopes() -> Vec<String> {
+    ["jira.read", "jira.comment", "jira.write"]
+        .map(String::from)
+        .to_vec()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JiraCfg {
+    #[serde(
+        default = "hub_clusters",
+        alias = "cluster",
+        deserialize_with = "one_or_many"
+    )]
+    pub clusters: Vec<String>,
+    #[serde(default)]
+    pub run_jwks_uri: Option<url::Url>,
+    #[serde(default)]
+    pub url: Option<url::Url>,
+    #[serde(default = "default_jira_profile_scopes")]
+    pub scopes: Vec<String>,
+}
+
+impl JiraCfg {
+    pub fn port(&self) -> u16 {
+        self.url
+            .as_ref()
+            .and_then(url::Url::port_or_known_default)
+            .unwrap_or(DEFAULT_JIRA_PORT)
+    }
+
+    pub fn url(&self) -> String {
+        match &self.url {
+            Some(url) => url.to_string(),
+            None => DEFAULT_JIRA_URL.to_string(),
         }
     }
 }

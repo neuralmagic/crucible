@@ -21,11 +21,8 @@ hex = "0.4.3"
 # and for reading overlayfs whiteout xattrs / setting extracted-file ownership (`lgetxattr`, `lchown`).
 # std exposes none of these, and shelling out to `mount`/`chroot` would add a runtime PATH dependency.
 libc = "0.2"
-oci-client = "0.18.0"
-# GitHub Actions REST client (builds and playbook calls): dispatch, run and job reads, artifact and
-# log downloads, and the contents-API workflow fetch. Async + rustls, matching
-# crucible-broker/-controller's feature set (already in the workspace tree).
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+oci-client = { version = "0.18.0", default-features = false, features = ["native-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_norway = "0.9"
@@ -43,7 +40,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # Typed Kubernetes client (Rendered deployments): the engine talks to the API server directly — no `kubectl`
 # shell-out. `ws` enables pod exec (the rig-invariant metric check); rustls avoids an OpenSSL build dep.
-kube = { workspace = true, features = ["client", "rustls-tls", "ws", "jsonpatch", "http-proxy"] }
+kube = { workspace = true, features = ["client", "openssl-tls", "ws", "jsonpatch", "http-proxy"] }
 # `kube::Config::proxy_url` is typed `http::Uri`; the proxy-reachable spoke tier parses its
 # fleet-file `proxy_url` into it. Already transitive via kube/hyper.
 http = "1"
@@ -53,8 +50,5 @@ k8s-openapi.workspace = true
 json-patch = "4.2"
 # Human duration parsing for kubectl-style rollout timeouts (`300s`, `10m`).
 jiff = "0.2"
-# rustls 0.23 needs a process-level CryptoProvider chosen explicitly when several are in the dep tree
-# (aws-lc-rs is, via aws-sdk); we install the aws-lc-rs provider before the first kube client connect.
-rustls = "0.23"
 # The fleet file (`clusters.toml`) and the `[build.<name>]` spec fixtures are TOML.
 toml = "1.1"

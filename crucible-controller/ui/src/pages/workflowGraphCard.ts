@@ -42,7 +42,7 @@ export function statusMark(runtime: TaskRuntime): StatusMark {
   if (runtime.tone === 'pass') return 'pass';
   if (runtime.tone === 'fail') return 'fail';
   if (runtime.status === 'blocked') return 'blocked';
-  return runtime.status === 'pending' ? 'active' : 'idle';
+  return runtime.status === 'pending' || runtime.status === 'running' ? 'active' : 'idle';
 }
 
 /// One line of secondary text, or none. A mapped task says what it maps over, since that is what

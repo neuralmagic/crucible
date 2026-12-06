@@ -144,6 +144,29 @@ If the controller runs loops in other clusters (spokes):
   `crucible-controller cluster-snapshot` runs on the spoke as a CronJob and posts to the push
   endpoint of the hub with a bearer token that the hub lists in `CONTROLLER_PUSH_TOKENS`.
 
+### Untrusted clusters: `crucible-runner`
+
+`crucible-runner` is a lightweight engine binary for command-only playbooks. It runs `command`,
+`evaluate`, and `report` tasks plus output-decided routes, and does not link any agent harness or
+model client (ADR-0079).
+
+- `crucible-runner plan run` accepts the same flags as `crucible plan run` so pod wrappers and the
+  desktop app can invoke it directly (`--harness` and `--model` are refused).
+- Before setting up a workspace, it refuses packs that use agent tasks, model-decided routes,
+  `call` tasks, required human-decided routes, or `[workflow].servers`. `crucible check --engine
+  runner` reports the same findings.
+- It only reads `CRUCIBLE_POD_TOKEN` to upload run evidence and fetch rerun parents. If a
+  controller URL is set without a token, it skips upload and marks the session undelivered so the
+  pod wrapper prints it for scraping.
+- It starts the run's `buildit` server when granted, and does not serve the git sidecar.
+
+Build the binary with `just runner`, or build the minimal amd64/arm64 container image with
+`just runner-image` (`docker/Containerfile.runner`). A controller running playbooks locally
+(`CONTROLLER_PLAYBOOK_EXECUTOR=local`) uses whatever binary `CRUCIBLE_BIN` points to.
+
+Note: the controller still injects the inference config and run servers into pods regardless of
+which binary runs. Stripping those for untrusted clusters is a separate controller change.
+
 ## Agent tokens
 
 The controller can act as the OAuth authorization server for sandboxed agents. An OpenShell

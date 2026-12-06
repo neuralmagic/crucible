@@ -13,13 +13,13 @@ crucible-contract = { path = "../crucible-contract" }
 serde.workspace = true
 serde_json.workspace = true
 # Same major + TLS backend as the controller's own client, so the dependency tree stays one tree.
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "zstd"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "zstd"] }
 # The `Transport` trait is behind `dyn`, which native async-fn-in-trait cannot do; async-trait
 # boxes the futures. Same version the controller already uses.
 async-trait = "0.1"
 # The MCP tool surface the controller hosts. Version tracks the controller's.
 rmcp = { workspace = true, features = ["server", "macros"], optional = true }
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"], optional = true }
+tokio-tungstenite = { version = "0.30", features = ["native-tls"], optional = true }
 futures-util = { version = "0.3", optional = true }
 # The config file. Same version the controller reads manifests with.
 toml = "1.1"

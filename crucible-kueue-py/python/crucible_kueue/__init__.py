@@ -9,9 +9,11 @@ is checked by the server against the run's own Kubernetes RBAC.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import os
+import threading
 from typing import (
     Any,
     AsyncIterator,
@@ -147,6 +149,39 @@ R = TypeVar("R")
 
 _EPOCH = "1970-01-01T00:00:00Z"
 _MAX_LOG_BYTES = 1024 * 1024
+
+
+class _LogCursor:
+    def __init__(self) -> None:
+        self._seen: dict[str, tuple[str, set[str]]] = {}
+        self.since: str = _EPOCH
+
+    def consume(self, reply: Json) -> Iterator[tuple[str, str]]:
+        for entry in reply["logs"]:
+            pod = entry["pod"]
+            last, at_last = self._seen.get(pod, ("", set()))
+            for line in entry.get("log", "").split("\n"):
+                line = line.removesuffix("\r")
+                if not line:
+                    continue
+                stamp = line.split(" ", 1)[0]
+                if stamp < last or (stamp == last and line in at_last):
+                    continue
+                if stamp != last:
+                    last, at_last = stamp, set()
+                at_last.add(line)
+                yield pod, line
+            self._seen[pod] = (last, at_last)
+        stamps = [last for last, _ in self._seen.values() if last]
+        self.since = max(stamps) if stamps else _EPOCH
+
+
+def _open_log_file(dest: os.PathLike[str] | str) -> Any:
+    path = os.fspath(dest)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    return open(path, "w", encoding="utf-8", buffering=1)
 
 
 def _native(
@@ -459,19 +494,32 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         *,
         namespace: Optional[str] = None,
         timeout: float = 3600.0,
+        log_file: Optional[os.PathLike[str] | str] = None,
     ) -> AsyncIterator[str]:
         """Serve a Job, Deployment, StatefulSet or LeaderWorkerSet and yield its URL.
 
         ``async with kueue.serving(queue, manifest, 8000) as url:`` waits until
         the workload is ready, yields ``http://<host>:<port>`` reachable from
         tasks and from other workloads, and deletes the workload and its
-        Service on the way out, whatever happened inside.
+        Service on the way out, whatever happened inside. With ``log_file``,
+        captures the workload's logs to that path from submission until exit.
         """
         served = await self.submit(queue, manifest, namespace, expose=[port])
         kind, name = manifest["kind"], served["name"]
         try:
-            await self.wait(kind, name, "ready", namespace=namespace, timeout=timeout)
-            yield f"http://{served['service']['host']}:{port}"
+            if log_file is not None:
+                async with self.capture_logs(
+                    kind, name, log_file, namespace=namespace
+                ):
+                    await self.wait(
+                        kind, name, "ready", namespace=namespace, timeout=timeout
+                    )
+                    yield f"http://{served['service']['host']}:{port}"
+            else:
+                await self.wait(
+                    kind, name, "ready", namespace=namespace, timeout=timeout
+                )
+                yield f"http://{served['service']['host']}:{port}"
         finally:
             await self.workload_delete(kind, name, namespace)
 
@@ -490,8 +538,7 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         crashes and is replaced included, until the workload is gone or the
         caller stops iterating. Each line starts with the time it was written.
         """
-        seen: dict[str, tuple[str, set[str]]] = {}
-        since = _EPOCH
+        cursor = _LogCursor()
         while True:
             try:
                 reply = await self.workload_logs(
@@ -500,7 +547,7 @@ class AsyncClient(_Tools[Awaitable[Json]]):
                     namespace=namespace,
                     container=container,
                     follow_seconds=window_seconds,
-                    since_time=since,
+                    since_time=cursor.since,
                     timestamps=True,
                     max_bytes=_MAX_LOG_BYTES,
                 )
@@ -508,20 +555,60 @@ class AsyncClient(_Tools[Awaitable[Json]]):
                 if error.status == "not_found":
                     return
                 raise
-            for entry in reply["logs"]:
-                pod = entry["pod"]
-                last, at_last = seen.get(pod, ("", set()))
-                for line in entry.get("log", "").splitlines():
-                    stamp = line.split(" ", 1)[0]
-                    if stamp < last or (stamp == last and line in at_last):
-                        continue
-                    if stamp != last:
-                        last, at_last = stamp, set()
-                    at_last.add(line)
-                    yield pod, line
-                seen[pod] = (last, at_last)
-            stamps = [last for last, _ in seen.values() if last]
-            since = min(stamps) if stamps else _EPOCH
+            for item in cursor.consume(reply):
+                yield item
+
+    @contextlib.asynccontextmanager
+    async def capture_logs(
+        self,
+        kind: Kind,
+        name: str,
+        dest: Optional[os.PathLike[str] | str] = None,
+        *,
+        namespace: Optional[str] = None,
+        container: Optional[str] = None,
+        window_seconds: int = 30,
+    ) -> AsyncIterator[list[tuple[str, str]]]:
+        """Follow the workload's logs in the background for the life of the block.
+
+        When ``dest`` is given, writes ``<pod> <line>`` lines to that file as
+        they arrive. Otherwise appends ``(pod, line)`` pairs to the yielded list.
+        """
+        captured: list[tuple[str, str]] = []
+        handle = _open_log_file(dest) if dest is not None else None
+
+        async def pump() -> None:
+            async for pod, line in self.follow_logs(
+                kind,
+                name,
+                namespace=namespace,
+                container=container,
+                window_seconds=window_seconds,
+            ):
+                if handle is not None:
+                    handle.write(f"{pod} {line}\n")
+                else:
+                    captured.append((pod, line))
+
+        task = asyncio.create_task(pump())
+        body_failed = False
+        try:
+            yield captured
+        except BaseException:
+            body_failed = True
+            raise
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                if not body_failed:
+                    raise
+            finally:
+                if handle is not None:
+                    handle.close()
 
 
 class Client(_Tools[Json]):
@@ -650,18 +737,133 @@ class Client(_Tools[Json]):
         *,
         namespace: Optional[str] = None,
         timeout: float = 3600.0,
+        log_file: Optional[os.PathLike[str] | str] = None,
     ) -> Iterator[str]:
         """Serve a Job, Deployment, StatefulSet or LeaderWorkerSet and yield its URL.
 
         ``with kueue.serving(queue, manifest, 8000) as url:`` waits until the
         workload is ready, yields ``http://<host>:<port>`` reachable from tasks
         and from other workloads, and deletes the workload and its Service on
-        the way out, whatever happened inside.
+        the way out, whatever happened inside. With ``log_file``, captures the
+        workload's logs to that path from submission until exit.
         """
         served = self.submit(queue, manifest, namespace, expose=[port])
         kind, name = manifest["kind"], served["name"]
         try:
-            self.wait(kind, name, "ready", namespace=namespace, timeout=timeout)
-            yield f"http://{served['service']['host']}:{port}"
+            if log_file is not None:
+                with self.capture_logs(kind, name, log_file, namespace=namespace):
+                    self.wait(
+                        kind, name, "ready", namespace=namespace, timeout=timeout
+                    )
+                    yield f"http://{served['service']['host']}:{port}"
+            else:
+                self.wait(kind, name, "ready", namespace=namespace, timeout=timeout)
+                yield f"http://{served['service']['host']}:{port}"
         finally:
             self.workload_delete(kind, name, namespace)
+
+    def follow_logs(
+        self,
+        kind: Kind,
+        name: str,
+        *,
+        namespace: Optional[str] = None,
+        container: Optional[str] = None,
+        window_seconds: int = 30,
+    ) -> Iterator[tuple[str, str]]:
+        """Yield ``(pod, line)`` for each line the workload's pods write, once each.
+
+        It reads from the start of each pod's log and keeps going, a pod that
+        crashes and is replaced included, until the workload is gone or the
+        caller stops iterating. Each line starts with the time it was written.
+        """
+        cursor = _LogCursor()
+        while True:
+            try:
+                reply = self.workload_logs(
+                    kind,
+                    name,
+                    namespace=namespace,
+                    container=container,
+                    follow_seconds=window_seconds,
+                    since_time=cursor.since,
+                    timestamps=True,
+                    max_bytes=_MAX_LOG_BYTES,
+                )
+            except ToolError as error:
+                if error.status == "not_found":
+                    return
+                raise
+            yield from cursor.consume(reply)
+
+    @contextlib.contextmanager
+    def capture_logs(
+        self,
+        kind: Kind,
+        name: str,
+        dest: Optional[os.PathLike[str] | str] = None,
+        *,
+        namespace: Optional[str] = None,
+        container: Optional[str] = None,
+        window_seconds: int = 30,
+    ) -> Iterator[list[tuple[str, str]]]:
+        """Follow the workload's logs in the background for the life of the block.
+
+        When ``dest`` is given, writes ``<pod> <line>`` lines to that file as
+        they arrive. Otherwise appends ``(pod, line)`` pairs to the yielded list.
+        """
+        captured: list[tuple[str, str]] = []
+        handle = _open_log_file(dest) if dest is not None else None
+        stop = threading.Event()
+        lock = threading.Lock()
+        closed = False
+        failure: list[BaseException] = []
+
+        def pump() -> None:
+            cursor = _LogCursor()
+            try:
+                while not stop.is_set():
+                    try:
+                        reply = self.workload_logs(
+                            kind,
+                            name,
+                            namespace=namespace,
+                            container=container,
+                            follow_seconds=window_seconds,
+                            since_time=cursor.since,
+                            timestamps=True,
+                            max_bytes=_MAX_LOG_BYTES,
+                        )
+                    except ToolError as error:
+                        if error.status == "not_found":
+                            return
+                        raise
+                    for pod, line in cursor.consume(reply):
+                        with lock:
+                            if closed:
+                                return
+                            if handle is not None:
+                                handle.write(f"{pod} {line}\n")
+                            else:
+                                captured.append((pod, line))
+            except BaseException as error:
+                if not stop.is_set():
+                    failure.append(error)
+
+        thread = threading.Thread(target=pump, daemon=True)
+        thread.start()
+        body_failed = False
+        try:
+            yield captured
+        except BaseException:
+            body_failed = True
+            raise
+        finally:
+            stop.set()
+            thread.join(timeout=1.0)
+            with lock:
+                closed = True
+                if handle is not None:
+                    handle.close()
+            if not body_failed and failure:
+                raise failure[0]

@@ -183,9 +183,9 @@ pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
             "views",
             "Views",
             vec![setting_row(
-                "Draw pack views",
+                "Allow external reports",
                 Switch::new(app.settings.view_plugins)
-                    .label("Draw pack views")
+                    .label("Allow external reports")
                     .hide_label()
                     .on_toggle(|app: &mut App| {
                         let on = !app.settings.view_plugins;

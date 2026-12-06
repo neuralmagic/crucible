@@ -997,7 +997,6 @@ mod tests {
     /// same call would fail again, so the refusal is not retryable.
     #[tokio::test]
     async fn a_caller_the_reviewer_cannot_check_is_refused_without_a_retry() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let sar = || {
             let config = kube::Config::new("http://127.0.0.1:9".parse().unwrap());
             let client = kube::Client::try_from(config).unwrap();

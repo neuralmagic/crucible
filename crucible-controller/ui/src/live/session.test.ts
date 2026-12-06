@@ -28,6 +28,30 @@ describe('parseSessionLine', () => {
       expect(parsed.kind).toBe('unknown');
     }
   });
+
+  it('parses a playbook plan, its task starts and its task results', () => {
+    const plan = parseSessionLine(
+      '{"kind":"plan_admitted","plan_version":1,"tasks":[{"name":"build","kind":"command","depends_on":[],"needs":"any","required":true,"over":"","max_fanout":0,"when":"","keyed":[]}]}',
+    );
+    expect(plan).toMatchObject({
+      kind: 'plan_admitted',
+      plan_version: 1,
+      tasks: [{ name: 'build', kind: 'command', required: true, depends_on: [] }],
+    });
+
+    const started = parseSessionLine('{"kind":"task_started","task":"build","attempt":1}');
+    expect(started).toEqual({ kind: 'task_started', task: 'build', attempt: 1 });
+
+    const result = parseSessionLine(
+      '{"kind":"task_result","task":"build","status":"pass","iter":0,"note":"","cost_usd":0,"secs":1.5,"output":{"ok":true}}',
+    );
+    expect(result).toMatchObject({
+      kind: 'task_result',
+      result: { task: 'build', status: 'pass', output: { ok: true } },
+    });
+
+    expect(parseSessionLine('{"kind":"task_result","status":"pass"}').kind).toBe('unknown');
+  });
 });
 
 describe('parseStatus', () => {

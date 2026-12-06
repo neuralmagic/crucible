@@ -143,11 +143,11 @@ flowchart TD
 | Tool | Does | Notes |
 | --- | --- | --- |
 | `build` | Starts a build of a workspace subdirectory. | Returns `build_id` at once; the build may wait in the queue. Optional `target` stage (or `build_target`). |
-| `status` | Reports `running`, `succeeded`, `failed` or `cancelled`. | With the exit code, `timed_out`, and the end of the log. |
+| `status` | Reports `running`, `succeeded`, `failed` or `cancelled`. | With the exit code, `timed_out`, and in `log_tail` the end of the log; for a failed build, the failed step's own lines instead: the BuildKit vertex that reported `ERROR:`, or everything from buildah's last `STEP`. |
 | `wait` | Reports `status` for up to 16 builds in one call. | With `wait_seconds`, answers once every build has ended or the wait passes. |
 | `run` | Runs a command in a fresh pod of a succeeded build's image. | Copies `fetch_paths` to `.buildit/<build_id>/` in the sandbox. |
 | `push` | Copies a succeeded build's image to the one repository the server publishes to. | |
-| `logs` | Queries a build or run log by `grep` (a Rust regex, up to 20 lines of `context`), `from_line`/`to_line`, or `tail_lines` (default 100). | Numbered lines, capped at `max_bytes` (default 16 KiB, max 64 KiB). On overflow, grep and tail keep the end; a range keeps its start. |
+| `logs` | Queries a build or run log by `grep` (a Rust regex, up to 20 lines of `context`), `from_line`/`to_line`, or `tail_lines` (default 100); or, with `offset` alone, reads it verbatim from that byte offset. | Numbered lines from the newest 4 MiB, lines clipped at 1 KiB, capped at `max_bytes` (default 16 KiB, max 64 KiB). On overflow, grep and tail keep the end; a range keeps its start. `offset` returns up to `max_bytes` of the whole log as `text`, `next_offset` and `eof`, ending on a character boundary; calling again with `next_offset` until `eof` reads every byte, unclipped. `eof` marks the end written so far while a step runs. |
 | `clean` | Deletes a build's Jobs, or all of a sandbox's. | |
 
 ```mermaid
@@ -396,6 +396,8 @@ export CRUCIBLE_BUILDIT_SOCKET=/run/state/buildit.sock
 buildit build -c svc --target base     # blocks until the build ends; --no-wait returns at once
 buildit run buildit-1a2b --fetch /out -- sh -c 'make test'
 buildit push buildit-1a2b              # {"image": "repo@sha256:...", "context_digest": ...}
+buildit logs buildit-1a2b --grep 'error' -C 3
+buildit logs buildit-1a2b --offset 0   # {"text": ..., "next_offset": 16384, "eof": false}
 buildit clean                          # every build of this caller
 ```
 

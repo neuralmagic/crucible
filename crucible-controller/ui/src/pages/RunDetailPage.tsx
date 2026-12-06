@@ -20,6 +20,7 @@ import { useLiveEvents } from '../api/useLiveEvents';
 import { formatError } from '../api/errors';
 import { useAgentTools } from '../api/lanes';
 import { LiveSession } from '../live/LiveSession';
+import { useLiveSession } from '../live/useLiveSession';
 import { useAppBrand, useAppTheme } from '../appTheme';
 import {
   Breadcrumb,
@@ -157,6 +158,7 @@ export function RunDetailPage() {
             typeof key[1] === 'string' &&
             (key[1] === '/api/runs' ||
               key[1] === '/api/runs/{run_id}' ||
+              key[1] === '/api/runs/{run_id}/graph' ||
               key[1] === '/api/runs/{run_id}/iterations')
           );
         },
@@ -164,6 +166,7 @@ export function RunDetailPage() {
     },
     [queryClient],
   );
+  const live = useLiveSession(runId, handleLiveEnded);
 
   if (!runId) {
     return <Empty title="No run ID" />;
@@ -285,12 +288,12 @@ export function RunDetailPage() {
         <Section>
           <SectionHeader title="Live session" />
           <SectionBody>
-            <LiveSession runId={runId} onEnded={handleLiveEnded} />
+            <LiveSession runId={runId} state={live} onEnded={handleLiveEnded} />
           </SectionBody>
         </Section>
       )}
 
-      <RunTaskGraph runId={runId} />
+      <RunTaskGraph runId={runId} live={live.playbook} running={isLiveRun} />
 
       <RunTaskGrid runId={runId} />
 

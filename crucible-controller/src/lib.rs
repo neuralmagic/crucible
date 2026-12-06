@@ -69,13 +69,8 @@ pub use runs::workpod::{
     render_run_docs, run_pod_name, stamp_run_pod,
 };
 
-/// Choose the process-level rustls `CryptoProvider`, once. Both backends are in the dependency
-/// tree, so rustls refuses to pick one on its own and panics inside the first TLS client build.
-/// Idempotent: a provider already installed stays installed.
 pub fn install_crypto_provider() {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    }
+    crucible_crypto::jwt::install_default();
 }
 
 /// Generate the OpenAPI spec for all `/api/*` routes as JSON. Can be called without a running server

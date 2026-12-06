@@ -35,6 +35,7 @@ pub(crate) mod dispatcher;
 mod drain;
 pub mod gateway;
 mod git_sidecar;
+mod jira_sidecar;
 pub(crate) mod kube_dispatcher;
 mod markers;
 pub mod registries;

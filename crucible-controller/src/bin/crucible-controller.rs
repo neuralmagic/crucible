@@ -60,6 +60,10 @@ pub(crate) enum Cmd {
     /// Print the controller API's OpenAPI spec as JSON (the input to the SPA's TypeScript
     /// codegen; no running server needed).
     Openapi,
+    #[command(
+        about = "Verify the linked OpenSSL 3 runtime has FIPS mode active and primitives pass"
+    )]
+    CheckFips,
     /// The spoke-side push agent: gather this cluster's GPU/Kueue snapshot with the ambient
     /// in-cluster identity and POST it to the hub's push endpoint. One shot — a CronJob is the
     /// scheduler. For spokes the hub cannot reach (corp-internal clusters push outbound).
@@ -159,6 +163,12 @@ fn main() -> Result<()> {
         Cmd::Db { action } => dispatch_db(action),
         Cmd::Openapi => {
             println!("{}", crucible_controller::openapi_spec()?);
+            Ok(())
+        }
+        Cmd::CheckFips => {
+            crucible_crypto::fips::verify_fips_enabled()
+                .context("verifying OpenSSL 3 FIPS runtime")?;
+            println!("fips ok");
             Ok(())
         }
         Cmd::ClusterSnapshot {

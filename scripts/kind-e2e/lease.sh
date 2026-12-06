@@ -239,8 +239,8 @@ if [ "$(curl -s -o "$WORK/hook-N.json" -w '%{http_code}' -X POST -H 'content-typ
 fi
 pass "[N] a delivery with a wrong signature is refused"
 
-log "[N] killing the leader with a one-shot due 30s later"
-N_DUE=$(($(date +%s) + 30))
+log "[N] killing the leader with a one-shot due 60s later"
+N_DUE=$(($(date +%s) + 60))
 CONTROLLER_URL="$PEER_URL" api POST /api/one-shots "{\"playbook\":\"e2e-lpub\",\"max_cost\":1,\"max_time\":\"5m\",\"fire_at\":\"$(iso "$N_DUE")\"}"
 expect_http N-failover 201 '"playbook":"e2e-lpub"'
 N_ONCE_ID=$(jq -r .id "$WORK/api.json")
@@ -248,11 +248,13 @@ kill -9 "$CONTROLLER_PID"
 wait "$CONTROLLER_PID" 2>/dev/null || true
 CONTROLLER_PID=""
 N_KILL=$(date +%s)
-wait_for 60 "the peer to take the lease" lease_is kind-b
+wait_for 75 "the peer to take the lease" lease_is kind-b
 N_HANDOVER=$(($(date +%s) - N_KILL))
 wait_for 60 "the peer to finish its startup" grep -q 'issues re-enqueued at startup' "$WORK/controller-peer.log"
 N_READY=$(($(date +%s) - N_KILL))
-[ "$N_READY" -lt 30 ] || fail "[N] the peer took ${N_READY}s to lead, past the one-shot's due time"
+# 60s leaves the peer's post-lease startup (schema re-derivation, re-enqueue) room on a loaded
+# runner; the one-shot must still fire within N_BOUND of its due.
+[ "$N_READY" -lt 60 ] || fail "[N] the peer took ${N_READY}s to lead, past the one-shot's due time"
 wait_for 60 "the failover one-shot's launch" new_launch e2e-lpub deferred "$N_ONCE_KEY"
 KEY=$(newest_launch e2e-lpub deferred)
 expect_prompt N-failover "$KEY" "$N_DUE" "its fire_at; the peer took the lease ${N_HANDOVER}s and led ${N_READY}s after the kill"

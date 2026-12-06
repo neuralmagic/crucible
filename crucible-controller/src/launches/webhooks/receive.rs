@@ -153,7 +153,6 @@ mod tests {
     use crate::launches::webhooks::verify::{Verifier, VerifierKind};
     use crate::launches::webhooks::{self as store, NewWebhook};
     use crate::model::MaxTime;
-    use aws_lc_rs::hmac;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use sqlx::{PgPool, Row};
@@ -277,8 +276,8 @@ mod tests {
     }
 
     fn signature(secret: &str, body: &str) -> String {
-        let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
-        let tag = hmac::sign(&key, body.as_bytes());
+        let tag =
+            crucible_crypto::hmac::hmac_sha256(secret.as_bytes(), body.as_bytes()).expect("hmac");
         format!(
             "sha256={}",
             tag.as_ref()

@@ -87,6 +87,7 @@ impl Verifier {
         token: &str,
         audiences: &[&str],
     ) -> Result<Map<String, Value>, TokenError> {
+        crucible_crypto::jwt::install_default();
         let header = jsonwebtoken::decode_header(token).map_err(TokenError::Malformed)?;
         if !ACCEPTED_ALGORITHMS.contains(&header.alg) {
             return Err(TokenError::Algorithm(header.alg));

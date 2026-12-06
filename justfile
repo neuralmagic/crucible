@@ -64,6 +64,16 @@ formal:
 formal-mutants:
     python3 formal/mutate.py
 
+# Build crucible-runner: the engine binary that runs a playbook's commands and calls no model
+# (ADR-0079).
+runner:
+    cargo build --release --locked -p crucible-runner
+
+# Package crucible-runner as a container image. The platform defaults to the arm64 cluster;
+# `just runner-image linux/amd64` builds the x86_64 image.
+runner-image platform="linux/arm64" tag="crucible-runner:local":
+    podman build --platform {{platform}} -f docker/Containerfile.runner -t {{tag}} .
+
 # Lint + test the Rust workspace.
 lint:
     cargo fmt --check && cargo clippy --workspace --all-targets --all-features && cargo clippy -p crucible --all-targets && cargo test --workspace --all-features && cargo test -p crucible

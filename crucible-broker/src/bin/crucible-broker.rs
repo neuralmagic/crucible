@@ -156,10 +156,6 @@ async fn main() -> anyhow::Result<()> {
     config.allowed_hosts = crucible_broker::auth::allowed_hosts(config.allowed_hosts);
     let degraded = std::env::var("BROKER_DEGRADED").is_ok_and(|v| v == "1" || v == "true");
 
-    // One JIRA client shared across sessions. `None` (off / misconfigured) just means the
-    // `jira_*` tools report `disabled`.
-    let jira = crucible_broker::jira::from_env();
-
     // ONE deploy registry, shared across every per-request `McpServer` the http service builds: in
     // stateless mode the factory runs per request, so `deploy_composite` and the `deploy_status` that
     // polls it land on different server instances; they must share this state or the deploy vanishes.
@@ -175,7 +171,6 @@ async fn main() -> anyhow::Result<()> {
                 Box::new(NullResolver),
                 frozen.clone(),
                 degraded,
-                jira.clone(),
                 deploys.clone(),
                 codegen.clone(),
                 bounds.clone(),

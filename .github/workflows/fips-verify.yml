@@ -1,0 +1,41 @@
+name: FIPS Runtime Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Image tag to verify (e.g. latest or sha-abcdef0)
+        required: false
+        default: latest
+  schedule:
+    - cron: "0 7 * * *"
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  verify-rhel-fips:
+    runs-on: [self-hosted, linux, x64, fips]
+    timeout-minutes: 20
+    env:
+      TAG: ${{ inputs.tag || 'latest' }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Log in to GHCR
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify RHEL FIPS + OpenSSL 3.5 PQC on published UBI 10.2 images
+        run: |
+          scripts/verify-fips-runtime.sh \
+            "ghcr.io/${{ github.repository }}:${TAG}" \
+            "ghcr.io/${{ github.repository }}-controller:${TAG}" \
+            "ghcr.io/${{ github.repository }}-buildit:${TAG}" \
+            "quay.io/crucible-ai/${{ github.event.repository.name }}-kueue:${TAG}"

@@ -1,0 +1,2 @@
+# Default ToolPolicy for crucible-jira. Add [[tools.<name>.validate]] CEL rules per deployment,
+# e.g. to confine jira_add_comment or jira_create_issue to specific project key prefixes.

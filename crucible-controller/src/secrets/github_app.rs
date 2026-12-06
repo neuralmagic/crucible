@@ -703,11 +703,7 @@ fn encode_segment(raw: &str) -> String {
 /// The signed app JWT (RS256, iss = app id) — the credential GitHub exchanges for an
 /// installation token. Pure so the claim/alg construction is testable against a fixed key.
 fn app_jwt(app_id: &str, key_pem: &[u8], now: Timestamp) -> Result<String> {
-    // jsonwebtoken can't auto-pick its crypto backend when the dep tree enables both of its
-    // provider features (ours does: oci-client turns on rust_crypto, we ask for aws_lc_rs to
-    // match the rustls provider the daemon installs) — install one explicitly before the first
-    // sign. Err = already installed, which is fine.
-    let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+    crucible_crypto::jwt::install_default();
     let claims = AppJwtClaims {
         iat: now.as_second() - JWT_IAT_BACKDATE_SECS,
         exp: now.as_second() + JWT_TTL_SECS,

@@ -1,0 +1,38 @@
+[package]
+name = "crucible-crypto"
+description = "System OpenSSL 3 cryptographic primitives, JWT CryptoProvider, and rcgen SigningKey for RHEL FIPS builds."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+foreign-types = "0.3"
+openssl = "0.10"
+openssl-sys = "0.9"
+thiserror.workspace = true
+jsonwebtoken = { version = "11", default-features = false, optional = true }
+signature = { version = "2", optional = true }
+rcgen = { version = "0.14", default-features = false, features = ["pem"], optional = true }
+tonic = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-openssl = { version = "0.6", optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+tower = { version = "0.5", optional = true }
+http = { version = "1", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "native-tls"], optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+base64 = { version = "0.23", optional = true }
+
+[features]
+default = []
+jwt = ["dep:jsonwebtoken", "dep:signature"]
+rcgen = ["dep:rcgen"]
+tonic-mtls = ["dep:tonic", "dep:tokio", "dep:tokio-openssl", "dep:hyper-util", "dep:tower", "dep:http"]
+gcp = ["dep:reqwest", "dep:serde", "dep:serde_json", "dep:base64"]
+
+[dev-dependencies]
+jsonwebtoken = { version = "11", default-features = false, features = ["use_pem"] }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -15,7 +15,7 @@ use kube::api::ListParams;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,6 +59,8 @@ pub struct PoolConfig {
     pub cpu_flavor: Option<String>,
     #[serde(default = "default_gpu_resource")]
     pub gpu_resource: String,
+    #[serde(default)]
+    pub extra_resources: Option<Vec<String>>,
     #[serde(default)]
     pub queues: Vec<String>,
     #[serde(default)]
@@ -151,11 +153,13 @@ pub struct Rule {
 pub struct ManagedCohort {
     pub name: String,
     pub parent_name: String,
+    pub pool_parent_cohort: String,
     pub pool: String,
     pub tier: &'static str,
     pub flavor: String,
     pub cpu_flavor: Option<String>,
     pub gpu_resource: String,
+    pub extra_resources: Option<Vec<String>>,
     pub borrowing_limit: u64,
 }
 
@@ -163,9 +167,11 @@ pub struct ManagedCohort {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DynamicPlan {
     pub pool: String,
+    pub pool_parent_cohort: String,
     pub flavor: String,
     pub cpu_flavor: Option<String>,
     pub gpu_resource: String,
+    pub extra_resources: Option<Vec<String>>,
     pub base_cohort: String,
     pub managed_cohorts: Vec<ManagedCohort>,
     pub run_queue_name: String,
@@ -325,6 +331,26 @@ impl ConcurrencyPolicy {
                 return Err(ConcurrencyPolicyError::Invalid(format!(
                     "pools.{name}.gpu_resource must not be empty"
                 )));
+            }
+            if let Some(extra) = &pool.extra_resources {
+                let mut seen_extra = HashSet::new();
+                for res in extra {
+                    if res.trim().is_empty() {
+                        return Err(ConcurrencyPolicyError::Invalid(format!(
+                            "pools.{name}.extra_resources entries must not be empty"
+                        )));
+                    }
+                    if res == &pool.gpu_resource || res == "cpu" || res == "memory" {
+                        return Err(ConcurrencyPolicyError::Invalid(format!(
+                            "pools.{name}.extra_resources entry {res:?} duplicates a built-in resource"
+                        )));
+                    }
+                    if !seen_extra.insert(res.as_str()) {
+                        return Err(ConcurrencyPolicyError::Invalid(format!(
+                            "pools.{name}.extra_resources entry {res:?} is duplicated"
+                        )));
+                    }
+                }
             }
             defaults += usize::from(pool.default);
             for q in &pool.queues {
@@ -540,11 +566,13 @@ impl ConcurrencyPolicy {
             managed_cohorts.push(ManagedCohort {
                 name: name.clone(),
                 parent_name: pool_cfg.parent_cohort.clone(),
+                pool_parent_cohort: pool_cfg.parent_cohort.clone(),
                 pool: pool_name.into(),
                 tier: "team",
                 flavor: pool_cfg.flavor.clone(),
                 cpu_flavor: pool_cfg.cpu_flavor.clone(),
                 gpu_resource: pool_cfg.gpu_resource.clone(),
+                extra_resources: pool_cfg.extra_resources.clone(),
                 borrowing_limit: cap,
             });
             current_parent = name;
@@ -562,11 +590,13 @@ impl ConcurrencyPolicy {
             managed_cohorts.push(ManagedCohort {
                 name: name.clone(),
                 parent_name: current_parent,
+                pool_parent_cohort: pool_cfg.parent_cohort.clone(),
                 pool: pool_name.into(),
                 tier: "workflow",
                 flavor: pool_cfg.flavor.clone(),
                 cpu_flavor: pool_cfg.cpu_flavor.clone(),
                 gpu_resource: pool_cfg.gpu_resource.clone(),
+                extra_resources: pool_cfg.extra_resources.clone(),
                 borrowing_limit: cap,
             });
             current_parent = name;
@@ -581,9 +611,11 @@ impl ConcurrencyPolicy {
 
         Ok(Decision::Dynamic(Box::new(DynamicPlan {
             pool: pool_name.into(),
+            pool_parent_cohort: pool_cfg.parent_cohort.clone(),
             flavor: pool_cfg.flavor.clone(),
             cpu_flavor: pool_cfg.cpu_flavor.clone(),
             gpu_resource: pool_cfg.gpu_resource.clone(),
+            extra_resources: pool_cfg.extra_resources.clone(),
             base_cohort: current_parent,
             managed_cohorts,
             run_queue_name: managed_name("ck-run", &format!("{pool_name}-{run_key}")),
@@ -604,11 +636,13 @@ impl ConcurrencyPolicy {
                     out.push(ManagedCohort {
                         name: managed_name("ck-team", &format!("{}-{pool_name}", rule.name)),
                         parent_name: p.parent_cohort.clone(),
+                        pool_parent_cohort: p.parent_cohort.clone(),
                         pool: pool_name.clone(),
                         tier: "team",
                         flavor: p.flavor.clone(),
                         cpu_flavor: p.cpu_flavor.clone(),
                         gpu_resource: p.gpu_resource.clone(),
+                        extra_resources: p.extra_resources.clone(),
                         borrowing_limit: cap,
                     });
                 }
@@ -666,7 +700,13 @@ fn labels(domain: &str, manager: &Manager, pool: &str, tier: &str) -> Value {
     })
 }
 
-fn resource_groups(cpu_flavor: Option<&str>, flavor: &str, gpu: &str, limit: u64) -> Value {
+fn resource_groups(
+    cpu_flavor: Option<&str>,
+    flavor: &str,
+    gpu: &str,
+    extra_resources: &[String],
+    limit: u64,
+) -> Value {
     let mut groups = Vec::new();
     if let Some(cf) = cpu_flavor {
         groups.push(json!({
@@ -677,31 +717,126 @@ fn resource_groups(cpu_flavor: Option<&str>, flavor: &str, gpu: &str, limit: u64
             ]}]
         }));
     }
-    groups.push(json!({
-        "coveredResources": [gpu],
-        "flavors": [{"name": flavor, "resources": [{
-            "name": gpu,
+    let mut covered = vec![gpu];
+    let mut flavor_resources = vec![json!({
+        "name": gpu,
+        "nominalQuota": "0",
+        "borrowingLimit": limit.to_string(),
+        "lendingLimit": "0"
+    })];
+    for res in extra_resources {
+        covered.push(res.as_str());
+        flavor_resources.push(json!({
+            "name": res,
             "nominalQuota": "0",
-            "borrowingLimit": limit.to_string(),
             "lendingLimit": "0"
-        }]}]
+        }));
+    }
+    groups.push(json!({
+        "coveredResources": covered,
+        "flavors": [{"name": flavor, "resources": flavor_resources}]
     }));
     Value::Array(groups)
 }
 
-fn cohort_manifest(v: KueueVersion, domain: &str, mgr: &Manager, c: &ManagedCohort) -> Value {
+fn inherited_extra_resources(
+    cqs: &[ClusterQueue],
+    domain: &str,
+    pool_parent_cohort: &str,
+    flavor: &str,
+    gpu_resource: &str,
+) -> Vec<String> {
+    let managed_label = format!("{domain}/concurrency-managed");
+    let mut extras = BTreeSet::new();
+    for cq in cqs {
+        if cq.spec.cohort_name.as_deref() != Some(pool_parent_cohort) {
+            continue;
+        }
+        if cq.metadata.labels.get(&managed_label).map(String::as_str) == Some("true") {
+            continue;
+        }
+        for group in &cq.spec.resource_groups {
+            if !group.covered_resources.iter().any(|r| r == gpu_resource)
+                || !group.flavors.iter().any(|f| f.name == flavor)
+            {
+                continue;
+            }
+            for res in &group.covered_resources {
+                if res != gpu_resource && res != "cpu" && res != "memory" {
+                    extras.insert(res.clone());
+                }
+            }
+        }
+    }
+    extras.into_iter().collect()
+}
+
+async fn resolve_extra_resources(
+    client: &kube::Client,
+    kueue: KueueVersion,
+    domain: &str,
+    pool_parent_cohort: &str,
+    flavor: &str,
+    gpu_resource: &str,
+    configured: Option<&[String]>,
+) -> Vec<String> {
+    if let Some(list) = configured {
+        return list.to_vec();
+    }
+    match kueue::list::<ClusterQueue>(
+        client,
+        &kueue.cluster_queues(),
+        None,
+        &ListParams::default(),
+    )
+    .await
+    {
+        Ok(cqs) => {
+            inherited_extra_resources(&cqs, domain, pool_parent_cohort, flavor, gpu_resource)
+        }
+        Err(error) => {
+            tracing::warn!(
+                pool_cohort = pool_parent_cohort,
+                flavor,
+                reason = %error,
+                "failed to list ClusterQueues for inherited extra resources"
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn cohort_manifest(
+    v: KueueVersion,
+    domain: &str,
+    mgr: &Manager,
+    c: &ManagedCohort,
+    extra_resources: &[String],
+) -> Value {
     json!({
         "apiVersion": format!("{}/{}", kueue::GROUP, v.as_str()),
         "kind": "Cohort",
         "metadata": {"name": c.name, "labels": labels(domain, mgr, &c.pool, c.tier)},
         "spec": {
             "parentName": c.parent_name,
-            "resourceGroups": resource_groups(c.cpu_flavor.as_deref(), &c.flavor, &c.gpu_resource, c.borrowing_limit),
+            "resourceGroups": resource_groups(
+                c.cpu_flavor.as_deref(),
+                &c.flavor,
+                &c.gpu_resource,
+                extra_resources,
+                c.borrowing_limit,
+            ),
         }
     })
 }
 
-fn cluster_queue_manifest(v: KueueVersion, domain: &str, mgr: &Manager, p: &DynamicPlan) -> Value {
+fn cluster_queue_manifest(
+    v: KueueVersion,
+    domain: &str,
+    mgr: &Manager,
+    p: &DynamicPlan,
+    extra_resources: &[String],
+) -> Value {
     json!({
         "apiVersion": format!("{}/{}", kueue::GROUP, v.as_str()),
         "kind": "ClusterQueue",
@@ -715,7 +850,13 @@ fn cluster_queue_manifest(v: KueueVersion, domain: &str, mgr: &Manager, p: &Dyna
                 "withinClusterQueue": "Never",
             },
             "queueingStrategy": "BestEffortFIFO",
-            "resourceGroups": resource_groups(p.cpu_flavor.as_deref(), &p.flavor, &p.gpu_resource, p.run_borrowing_limit),
+            "resourceGroups": resource_groups(
+                p.cpu_flavor.as_deref(),
+                &p.flavor,
+                &p.gpu_resource,
+                extra_resources,
+                p.run_borrowing_limit,
+            ),
         }
     })
 }
@@ -795,7 +936,17 @@ impl ConcurrencyHook {
                 if let Some(updated) = reload_file(&path, &mut last_hash, &tx).await {
                     let ar = kueue.cohorts();
                     for c in updated.declared_team_cohorts() {
-                        let body = cohort_manifest(kueue, &r_domain, &r_mgr, &c);
+                        let extra = resolve_extra_resources(
+                            &r_client,
+                            kueue,
+                            &r_domain,
+                            &c.pool_parent_cohort,
+                            &c.flavor,
+                            &c.gpu_resource,
+                            c.extra_resources.as_deref(),
+                        )
+                        .await;
+                        let body = cohort_manifest(kueue, &r_domain, &r_mgr, &c, &extra);
                         if let Err(error) =
                             kueue::apply(&r_client, &ar, None, &c.name, r_mgr.as_str(), body).await
                         {
@@ -846,9 +997,19 @@ impl ConcurrencyHook {
                 retryable: e.retryable(),
             }
         };
+        let extra = resolve_extra_resources(
+            &self.client,
+            self.kueue,
+            &self.domain,
+            &plan.pool_parent_cohort,
+            &plan.flavor,
+            &plan.gpu_resource,
+            plan.extra_resources.as_deref(),
+        )
+        .await;
         let cohorts = self.kueue.cohorts();
         for c in &plan.managed_cohorts {
-            let body = cohort_manifest(self.kueue, &self.domain, &self.manager, c);
+            let body = cohort_manifest(self.kueue, &self.domain, &self.manager, c, &extra);
             kueue::apply(
                 &self.client,
                 &cohorts,
@@ -860,7 +1021,7 @@ impl ConcurrencyHook {
             .await
             .map_err(map_err("concurrency-cohort"))?;
         }
-        let cq_body = cluster_queue_manifest(self.kueue, &self.domain, &self.manager, plan);
+        let cq_body = cluster_queue_manifest(self.kueue, &self.domain, &self.manager, plan, &extra);
         kueue::apply(
             &self.client,
             &self.kueue.cluster_queues(),
@@ -1016,9 +1177,10 @@ async fn gc_once(client: &kube::Client, version: KueueVersion, domain: &str, gra
 mod tests {
     use crate::caller::{Manager, Namespace};
     use crate::concurrency::{
-        ConcurrencyPolicy, Decision, cluster_queue_manifest, cohort_manifest, local_queue_manifest,
-        managed_name, reload_file, sha256_bytes,
+        ConcurrencyPolicy, Decision, cluster_queue_manifest, cohort_manifest,
+        inherited_extra_resources, local_queue_manifest, managed_name, reload_file, sha256_bytes,
     };
+    use crate::kueue::ClusterQueue;
     use crate::kueue::KueueVersion;
     use crucible_mcp_auth::principal::{Callers, Principal};
     use serde_json::{Value, json};
@@ -1200,9 +1362,9 @@ queue = "smoke-cap-2"
         };
         let mgr = Manager::default();
         let wf = &plan.managed_cohorts[0];
-        let c = cohort_manifest(KueueVersion::V1beta2, "crucible.dev", &mgr, wf);
+        let c = cohort_manifest(KueueVersion::V1beta2, "crucible.dev", &mgr, wf, &[]);
         assert_eq!(c["spec"]["parentName"], "crucible-default");
-        let cq = cluster_queue_manifest(KueueVersion::V1beta2, "crucible.dev", &mgr, &plan);
+        let cq = cluster_queue_manifest(KueueVersion::V1beta2, "crucible.dev", &mgr, &plan, &[]);
         assert_eq!(cq["spec"]["cohortName"], wf.name);
         let lq = local_queue_manifest(KueueVersion::V1beta2, "crucible.dev", &mgr, &plan, "team-a");
         assert_eq!(lq["spec"]["clusterQueue"], plan.run_queue_name);
@@ -1218,6 +1380,110 @@ queue = "smoke-cap-2"
             ConcurrencyPolicy::from_toml(
                 &SAMPLE_POLICY.replace("pools = [\"a100\"]", "pools = [\"h200\"]")
             )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pool_extra_resources_are_inherited_or_overridden_in_managed_manifests() {
+        let cqs: Vec<ClusterQueue> = serde_json::from_value(json!([
+            {
+                "metadata": {"name": "crucible-b200"},
+                "spec": {
+                    "cohortName": "cluster-gpus",
+                    "resourceGroups": [
+                        {"coveredResources": ["cpu", "memory"], "flavors": [{"name": "default-flavor"}]},
+                        {
+                            "coveredResources": ["nvidia.com/gpu", "rdma/rdma_shared_device_ib"],
+                            "flavors": [{"name": "b200"}]
+                        }
+                    ]
+                }
+            },
+            {
+                "metadata": {
+                    "name": "ck-run-ignored",
+                    "labels": {"crucible.dev/concurrency-managed": "true"}
+                },
+                "spec": {
+                    "cohortName": "cluster-gpus",
+                    "resourceGroups": [{
+                        "coveredResources": ["nvidia.com/gpu", "example.com/ignored"],
+                        "flavors": [{"name": "b200"}]
+                    }]
+                }
+            },
+            {
+                "metadata": {"name": "other-cohort"},
+                "spec": {
+                    "cohortName": "other",
+                    "resourceGroups": [{
+                        "coveredResources": ["nvidia.com/gpu", "example.com/other"],
+                        "flavors": [{"name": "b200"}]
+                    }]
+                }
+            }
+        ]))
+        .unwrap();
+        let inherited = inherited_extra_resources(
+            &cqs,
+            "crucible.dev",
+            "cluster-gpus",
+            "b200",
+            "nvidia.com/gpu",
+        );
+        assert_eq!(inherited, vec!["rdma/rdma_shared_device_ib"]);
+
+        let p = ConcurrencyPolicy::from_toml(SAMPLE_POLICY).unwrap();
+        let run = principal(
+            Callers::Runs,
+            json!({"sub": "a", "run_id": "r1", "workflow": "b200-bench"}),
+        );
+        let Decision::Dynamic(plan) = p
+            .resolve(&run, "workload_plan", Some("team-a"), Some("gpu-b200"))
+            .unwrap()
+        else {
+            panic!("expected dynamic");
+        };
+        assert_eq!(plan.extra_resources, None);
+        let mgr = Manager::default();
+        let wf = &plan.managed_cohorts[0];
+        let c = cohort_manifest(KueueVersion::V1beta2, "crucible.dev", &mgr, wf, &inherited);
+        let cq = cluster_queue_manifest(
+            KueueVersion::V1beta2,
+            "crucible.dev",
+            &mgr,
+            &plan,
+            &inherited,
+        );
+        for manifest in [&c, &cq] {
+            let gpu_group = &manifest["spec"]["resourceGroups"][1];
+            assert_eq!(
+                gpu_group["coveredResources"],
+                json!(["nvidia.com/gpu", "rdma/rdma_shared_device_ib"])
+            );
+            assert_eq!(
+                gpu_group["flavors"][0]["resources"][1],
+                json!({
+                    "name": "rdma/rdma_shared_device_ib",
+                    "nominalQuota": "0",
+                    "lendingLimit": "0"
+                })
+            );
+        }
+
+        let opted_out = ConcurrencyPolicy::from_toml(&SAMPLE_POLICY.replace(
+            "flavor = \"b200\"",
+            "flavor = \"b200\"\nextra_resources = []",
+        ))
+        .unwrap();
+        assert_eq!(opted_out.pools["b200"].extra_resources, Some(vec![]));
+
+        assert!(
+            ConcurrencyPolicy::from_toml(&SAMPLE_POLICY.replace(
+                "flavor = \"b200\"",
+                "flavor = \"b200\"\nextra_resources = [\"cpu\"]",
+            ))
             .is_err()
         );
     }

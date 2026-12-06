@@ -7,9 +7,8 @@
 //!               -> ID token validated against the issuer's cached JWKS -> a native session
 //! ```
 //!
-//! Discovery, the code exchange, and ID token validation run on [`openidconnect`]; the groups on the
-//! access token the exchange returns are read with `jsonwebtoken` over the issuer's JWKS, because
-//! that check turns on two claims (`typ`, `azp`) that no ID token verifier checks.
+//! Discovery, the code exchange, and ID/access token validation run on `reqwest` and
+//! `jsonwebtoken` (backed by system OpenSSL via `crucible-crypto`) over the issuer's cached JWKS.
 //!
 //! Everything in here is lazy. The issuer is a separate deployment that may be down when the
 //! controller boots, so discovery happens on first use behind a single-flight TTL cache and a
@@ -25,19 +24,9 @@ mod keycloak_e2e;
 pub(crate) mod tests;
 
 use anyhow::Context;
-use openidconnect::core::{
-    CoreAuthDisplay, CoreAuthPrompt, CoreClaimName, CoreClaimType, CoreClientAuthMethod,
-    CoreErrorResponseType, CoreGenderClaim, CoreGrantType, CoreJsonWebKey,
-    CoreJweContentEncryptionAlgorithm, CoreJweKeyManagementAlgorithm, CoreJwsSigningAlgorithm,
-    CoreResponseMode, CoreResponseType, CoreRevocableToken, CoreRevocationErrorResponse,
-    CoreSubjectIdentifierType, CoreTokenIntrospectionResponse, CoreTokenType,
-};
-use openidconnect::{
-    AdditionalClaims, AdditionalProviderMetadata, Client, ClientId, ClientSecret,
-    EmptyExtraTokenFields, EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest,
-    HttpResponse, IdTokenFields, IssuerUrl, ProviderMetadata, RedirectUrl, StandardErrorResponse,
-    StandardTokenResponse,
-};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use oauth2::{HttpRequest, HttpResponse};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
@@ -53,9 +42,21 @@ const DISCOVERY_TTL: Duration = Duration::from_secs(600);
 /// every request into a request against the issuer.
 const JWKS_MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How far past its `exp` an access token is still accepted, for clock skew between the issuer and
+/// How far past its `exp` a token is still accepted, for clock skew between the issuer and
 /// this process.
 const EXPIRY_LEEWAY: Duration = Duration::from_secs(5);
+
+const ACCEPTED_ALGORITHMS: &[jsonwebtoken::Algorithm] = &[
+    jsonwebtoken::Algorithm::RS256,
+    jsonwebtoken::Algorithm::RS384,
+    jsonwebtoken::Algorithm::RS512,
+    jsonwebtoken::Algorithm::PS256,
+    jsonwebtoken::Algorithm::PS384,
+    jsonwebtoken::Algorithm::PS512,
+    jsonwebtoken::Algorithm::ES256,
+    jsonwebtoken::Algorithm::ES384,
+    jsonwebtoken::Algorithm::EdDSA,
+];
 
 /// The claim the controller reads group membership from, and the Keycloak-shaped fallback. A realm
 /// that emits neither leaves every caller group-less, which is the difference between
@@ -73,8 +74,6 @@ struct RealmAccess {
     #[serde(default)]
     roles: Vec<String>,
 }
-
-impl AdditionalClaims for GroupClaims {}
 
 impl GroupClaims {
     /// The asserted groups, normalized exactly like [`crate::identity::auth::Groups`]: trimmed, lowercased,
@@ -96,62 +95,33 @@ impl GroupClaims {
     }
 }
 
-/// The provider metadata outside what the core type models: RP-initiated logout's endpoint, so
-/// `/auth/logout` ends the session at the issuer and not only here.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ExtraMetadata {
+/// OIDC discovery document (`/.well-known/openid-configuration`).
+#[derive(Clone, Debug, Deserialize)]
+struct DiscoveryDoc {
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: Option<String>,
+    jwks_uri: String,
+    #[serde(default)]
+    userinfo_endpoint: Option<String>,
     #[serde(default)]
     end_session_endpoint: Option<String>,
 }
 
-impl AdditionalProviderMetadata for ExtraMetadata {}
+/// OAuth2 token endpoint response.
+#[derive(Debug, Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    #[serde(default)]
+    id_token: Option<String>,
+}
 
-type Metadata = ProviderMetadata<
-    ExtraMetadata,
-    CoreAuthDisplay,
-    CoreClientAuthMethod,
-    CoreClaimName,
-    CoreClaimType,
-    CoreGrantType,
-    CoreJweContentEncryptionAlgorithm,
-    CoreJweKeyManagementAlgorithm,
-    CoreJsonWebKey,
-    CoreResponseMode,
-    CoreResponseType,
-    CoreSubjectIdentifierType,
->;
-
-type Fields = IdTokenFields<
-    GroupClaims,
-    EmptyExtraTokenFields,
-    CoreGenderClaim,
-    CoreJweContentEncryptionAlgorithm,
-    CoreJwsSigningAlgorithm,
->;
-
-type TokenResponse = StandardTokenResponse<Fields, CoreTokenType>;
-
-/// The relying-party client, at the endpoint typestate [`Client::from_provider_metadata`] returns:
-/// authorization set, token and userinfo maybe-set, everything else unset.
-type RelyingParty = Client<
-    GroupClaims,
-    CoreAuthDisplay,
-    CoreGenderClaim,
-    CoreJweContentEncryptionAlgorithm,
-    CoreJsonWebKey,
-    CoreAuthPrompt,
-    StandardErrorResponse<CoreErrorResponseType>,
-    TokenResponse,
-    CoreTokenIntrospectionResponse,
-    CoreRevocableToken,
-    CoreRevocationErrorResponse,
-    EndpointSet,
-    EndpointNotSet,
-    EndpointNotSet,
-    EndpointNotSet,
-    EndpointMaybeSet,
-    EndpointMaybeSet,
->;
+#[derive(Debug, Deserialize)]
+struct TokenErrorResponse {
+    error: String,
+    #[serde(default)]
+    error_description: Option<String>,
+}
 
 /// The relying party's registration, read off the environment.
 #[derive(Debug, Clone)]
@@ -239,10 +209,10 @@ impl OidcError {
     }
 }
 
-/// A discovered issuer: the client the flow runs on, plus the endpoints and key set the two
-/// validation paths read.
+/// A discovered issuer's endpoints and identifier.
 struct Discovered {
-    client: RelyingParty,
+    authorization_endpoint: String,
+    token_endpoint: Option<String>,
     end_session_endpoint: Option<String>,
     userinfo_endpoint: Option<String>,
     jwks_uri: String,
@@ -258,8 +228,7 @@ pub struct OidcProvider {
     forced_jwks_refresh: tokio::sync::watch::Sender<Option<Instant>>,
 }
 
-/// The HTTP bridge's error. Distinct from [`OidcError`] because `openidconnect` needs a
-/// `std::error::Error` of its own choosing on the client type.
+/// The HTTP bridge's error for `oauth2` callers.
 #[derive(Debug, thiserror::Error)]
 pub enum BridgeError {
     #[error("oidc http request failed: {0}")]
@@ -271,7 +240,7 @@ pub enum BridgeError {
 pub(crate) type BridgeFuture =
     Pin<Box<dyn Future<Output = Result<HttpResponse, BridgeError>> + Send>>;
 
-/// `openidconnect` over this crate's own reqwest client. Redirects are never followed: an
+/// `oauth2` over this crate's own reqwest client. Redirects are never followed: an
 /// authorization server that 302s a token request is not one whose answer may be trusted.
 pub(crate) fn bridge(client: reqwest::Client) -> impl Fn(HttpRequest) -> BridgeFuture {
     move |req: HttpRequest| {
@@ -293,6 +262,13 @@ pub(crate) fn bridge(client: reqwest::Client) -> impl Fn(HttpRequest) -> BridgeF
             Ok(out.body(bytes.to_vec())?)
         })
     }
+}
+
+fn random_token(len: usize) -> Result<String, OidcError> {
+    let mut bytes = vec![0u8; len];
+    crucible_crypto::fill_random(&mut bytes)
+        .map_err(|e| OidcError::Unavailable(format!("csprng failed: {e}")))?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 impl OidcProvider {
@@ -342,31 +318,44 @@ impl OidcProvider {
     async fn discovered(&self) -> Result<Arc<Discovered>, OidcError> {
         self.discovery
             .try_get_with((), async {
-                let issuer = IssuerUrl::new(self.cfg.issuer.clone())
+                let parsed = reqwest::Url::parse(&self.cfg.issuer)
                     .map_err(|e| OidcError::Rejected(format!("CONTROLLER_OIDC_ISSUER: {e}")))?;
-                let metadata = Metadata::discover_async(issuer, &bridge(self.http.clone()))
-                    .await
-                    .map_err(|e| OidcError::Unavailable(format!("discovery: {e}")))?;
-                let end_session_endpoint =
-                    metadata.additional_metadata().end_session_endpoint.clone();
-                let jwks_uri = metadata.jwks_uri().to_string();
-                let issuer = metadata.issuer().to_string();
-                let userinfo_endpoint = metadata.userinfo_endpoint().map(|u| u.to_string());
-                let redirect = RedirectUrl::new(self.cfg.redirect_url.clone()).map_err(|e| {
+                reqwest::Url::parse(&self.cfg.redirect_url).map_err(|e| {
                     OidcError::Rejected(format!("CONTROLLER_OIDC_REDIRECT_URL: {e}"))
                 })?;
-                let client = RelyingParty::from_provider_metadata(
-                    metadata,
-                    ClientId::new(self.cfg.client_id.clone()),
-                    self.cfg.client_secret.clone().map(ClientSecret::new),
-                )
-                .set_redirect_uri(redirect);
+                let discovery_url = format!(
+                    "{}/.well-known/openid-configuration",
+                    parsed.as_str().trim_end_matches('/')
+                );
+                let res = self
+                    .http
+                    .get(&discovery_url)
+                    .send()
+                    .await
+                    .map_err(|e| OidcError::Unavailable(format!("discovery: {e}")))?;
+                if !res.status().is_success() {
+                    return Err(OidcError::Unavailable(format!(
+                        "discovery: HTTP {}",
+                        res.status()
+                    )));
+                }
+                let doc: DiscoveryDoc = res
+                    .json()
+                    .await
+                    .map_err(|e| OidcError::Unavailable(format!("discovery: {e}")))?;
+                if doc.issuer.trim_end_matches('/') != self.cfg.issuer.trim_end_matches('/') {
+                    return Err(OidcError::Unavailable(format!(
+                        "discovery: issuer mismatch (expected {}, got {})",
+                        self.cfg.issuer, doc.issuer
+                    )));
+                }
                 Ok::<_, OidcError>(Arc::new(Discovered {
-                    client,
-                    end_session_endpoint,
-                    userinfo_endpoint,
-                    jwks_uri,
-                    issuer,
+                    authorization_endpoint: doc.authorization_endpoint,
+                    token_endpoint: doc.token_endpoint,
+                    end_session_endpoint: doc.end_session_endpoint,
+                    userinfo_endpoint: doc.userinfo_endpoint,
+                    jwks_uri: doc.jwks_uri,
+                    issuer: doc.issuer,
                 }))
             })
             .await
@@ -422,6 +411,28 @@ impl OidcProvider {
     pub async fn end_session_endpoint(&self) -> Result<Option<String>, OidcError> {
         Ok(self.discovered().await?.end_session_endpoint.clone())
     }
+
+    async fn resolve_key(&self, kid: Option<&str>) -> Result<jsonwebtoken::DecodingKey, OidcError> {
+        let mut set = self.jwks(false).await?;
+        let jwk = match kid {
+            Some(kid) => {
+                if set.find(kid).is_none() && self.claim_forced_jwks_refresh(Instant::now()) {
+                    set = self.jwks(true).await?;
+                }
+                set.find(kid).ok_or_else(|| {
+                    OidcError::rejected("the JWT is signed by a key the issuer does not publish")
+                })?
+            }
+            None => match set.keys.as_slice() {
+                [only] => only,
+                _ => {
+                    return Err(OidcError::rejected("the JWT names no signing key (kid)"));
+                }
+            },
+        };
+        jsonwebtoken::DecodingKey::from_jwk(jwk)
+            .map_err(|e| OidcError::rejected(format!("the issuer's key is unusable: {e}")))
+    }
 }
 
 /// The claims read off the access token the code exchange returns. Everything the spec-shaped
@@ -436,6 +447,49 @@ struct AccessTokenClaims {
     azp: Option<String>,
     #[serde(flatten)]
     groups: GroupClaims,
+}
+
+/// The claims verified on an OIDC ID token.
+#[derive(Debug, Deserialize)]
+struct IdTokenClaims {
+    sub: String,
+    #[serde(default)]
+    aud: AudienceClaim,
+    #[serde(default)]
+    azp: Option<String>,
+    #[serde(default)]
+    nonce: Option<String>,
+    #[serde(default)]
+    preferred_username: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    email_verified: Option<bool>,
+    #[serde(flatten)]
+    groups: GroupClaims,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(untagged)]
+enum AudienceClaim {
+    #[default]
+    None,
+    One(String),
+    Many(Vec<String>),
+}
+
+impl AudienceClaim {
+    fn contains(&self, client_id: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(a) => a == client_id,
+            Self::Many(list) => list.iter().any(|a| a == client_id),
+        }
+    }
+
+    fn is_multiple(&self) -> bool {
+        matches!(self, Self::Many(list) if list.len() > 1)
+    }
 }
 
 impl OidcProvider {
@@ -456,34 +510,25 @@ impl OidcProvider {
     /// Signature, issuer, and expiry against the issuer's JWKS, then the one claim that makes it
     /// an access token at all: `typ=Bearer`.
     async fn decode_access_token(&self, token: &str) -> Result<AccessTokenClaims, OidcError> {
+        crucible_crypto::jwt::install_default();
         let header = jsonwebtoken::decode_header(token)
             .map_err(|e| OidcError::rejected(format!("not a JWT: {e}")))?;
+        if !ACCEPTED_ALGORITHMS.contains(&header.alg) {
+            return Err(OidcError::rejected(format!(
+                "unsupported JWT algorithm {:?}",
+                header.alg
+            )));
+        }
         let kid = header
             .kid
-            .clone()
+            .as_deref()
             .ok_or_else(|| OidcError::rejected("the JWT names no signing key (kid)"))?;
         let issuer = self.discovered().await?.issuer.clone();
-
-        // An unknown kid is usually the rotation case, not a forgery: re-fetch before refusing,
-        // but no more often than the rate limit, since anyone can name a kid.
-        let mut set = self.jwks(false).await?;
-        if set.find(&kid).is_none() && self.claim_forced_jwks_refresh(Instant::now()) {
-            set = self.jwks(true).await?;
-        }
-        let jwk = set.find(&kid).ok_or_else(|| {
-            OidcError::rejected("the JWT is signed by a key the issuer does not publish")
-        })?;
-        let key = jsonwebtoken::DecodingKey::from_jwk(jwk)
-            .map_err(|e| OidcError::rejected(format!("the issuer's key is unusable: {e}")))?;
+        let key = self.resolve_key(Some(kid)).await?;
 
         let mut validation = jsonwebtoken::Validation::new(header.alg);
         validation.set_issuer(&[issuer.as_str()]);
-        // Explicit, and far below the library's 60-second default: the issuer and the controller
-        // are NTP-synced, and a minute of accepting expired tokens is a minute the short access
-        // token lifespan is not buying anything.
         validation.leeway = EXPIRY_LEEWAY.as_secs();
-        // `aud` on a Keycloak access token is whatever the client's audience mapper puts there and
-        // is not a trust boundary on its own; `azp` is.
         validation.validate_aud = false;
         let claims = jsonwebtoken::decode::<AccessTokenClaims>(token, &key, &validation)
             .map_err(|e| OidcError::rejected(format!("the JWT did not validate: {e}")))?
@@ -495,11 +540,64 @@ impl OidcProvider {
         }
         Ok(claims)
     }
+
+    async fn verify_id_token(
+        &self,
+        discovered: &Discovered,
+        raw_id_token: &str,
+        expected_nonce: &str,
+    ) -> Result<VerifiedClaims, OidcError> {
+        crucible_crypto::jwt::install_default();
+        let header = jsonwebtoken::decode_header(raw_id_token)
+            .map_err(|e| OidcError::rejected(format!("the ID token did not validate: {e}")))?;
+        if !ACCEPTED_ALGORITHMS.contains(&header.alg) {
+            return Err(OidcError::rejected(format!(
+                "the ID token did not validate: unsupported signing algorithm {:?}",
+                header.alg
+            )));
+        }
+        let key = self.resolve_key(header.kid.as_deref()).await?;
+        let mut validation = jsonwebtoken::Validation::new(header.alg);
+        validation.set_issuer(&[discovered.issuer.as_str()]);
+        validation.leeway = EXPIRY_LEEWAY.as_secs();
+        validation.validate_aud = false;
+        validation.set_required_spec_claims(&["exp", "iss", "sub"]);
+        let claims = jsonwebtoken::decode::<IdTokenClaims>(raw_id_token, &key, &validation)
+            .map_err(|e| OidcError::rejected(format!("the ID token did not validate: {e}")))?
+            .claims;
+
+        if !claims.aud.contains(&self.cfg.client_id) {
+            return Err(OidcError::rejected(
+                "the ID token did not validate: audience does not include this client",
+            ));
+        }
+        if claims.aud.is_multiple() && claims.azp.as_deref() != Some(self.cfg.client_id.as_str()) {
+            return Err(OidcError::rejected(
+                "the ID token did not validate: multiple audiences without matching azp",
+            ));
+        }
+        let Some(nonce) = claims.nonce.as_deref() else {
+            return Err(OidcError::rejected(
+                "the ID token did not validate: missing nonce",
+            ));
+        };
+        if !crucible_crypto::constant_time_eq(nonce.as_bytes(), expected_nonce.as_bytes()) {
+            return Err(OidcError::rejected(
+                "the ID token did not validate: nonce does not match",
+            ));
+        }
+
+        let email = verified_email(claims.email, claims.email_verified);
+        let login = login_from(&claims.preferred_username, &email, &claims.sub);
+        Ok(VerifiedClaims {
+            sub: claims.sub,
+            login,
+            email,
+            groups: claims.groups.normalized(),
+        })
+    }
 }
 
-/// The name every role list, ownership check, and `user:` principal is spelled in:
-/// `preferred_username`, falling back to `email`, falling back to the opaque subject. Normalized
-/// like the role lists so a login is comparable however the issuer cased it.
 /// The email a login may be known by: none when the issuer says it is unverified, which an
 /// email-claim cluster rule would otherwise hand to Kubernetes as the person's username. An absent
 /// `email_verified` counts as verified, as the Kubernetes OIDC authenticator treats it.
@@ -528,23 +626,36 @@ impl OidcProvider {
         redirect_to: String,
     ) -> Result<(String, crate::identity::session::LoginFlow), OidcError> {
         let discovered = self.discovered().await?;
-        let (challenge, verifier) = openidconnect::PkceCodeChallenge::new_random_sha256();
-        let mut request = discovered.client.authorize_url(
-            openidconnect::AuthenticationFlow::<CoreResponseType>::AuthorizationCode,
-            openidconnect::CsrfToken::new_random,
-            openidconnect::Nonce::new_random,
-        );
-        // `openid` is added by the request itself; asking for it twice would send it twice.
+        let state = random_token(32)?;
+        let nonce = random_token(32)?;
+        let pkce_verifier = random_token(32)?;
+        let challenge = URL_SAFE_NO_PAD.encode(crucible_crypto::sha256(pkce_verifier.as_bytes()));
+
+        let mut scopes = vec!["openid".to_string()];
         for scope in self.cfg.scopes.iter().filter(|s| s.as_str() != "openid") {
-            request = request.add_scope(openidconnect::Scope::new(scope.clone()));
+            scopes.push(scope.clone());
         }
-        let (url, state, nonce) = request.set_pkce_challenge(challenge).url();
+        let scope_param = scopes.join(" ");
+
+        let mut url = reqwest::Url::parse(&discovered.authorization_endpoint).map_err(|e| {
+            OidcError::Unavailable(format!("invalid authorization_endpoint URL: {e}"))
+        })?;
+        url.query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair("client_id", &self.cfg.client_id)
+            .append_pair("redirect_uri", &self.cfg.redirect_url)
+            .append_pair("scope", &scope_param)
+            .append_pair("state", &state)
+            .append_pair("nonce", &nonce)
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256");
+
         Ok((
             url.to_string(),
             crate::identity::session::LoginFlow {
-                state: state.secret().clone(),
-                nonce: nonce.secret().clone(),
-                pkce_verifier: verifier.secret().clone(),
+                state,
+                nonce,
+                pkce_verifier,
                 redirect_to,
             },
         ))
@@ -559,27 +670,51 @@ impl OidcProvider {
         flow: &crate::identity::session::LoginFlow,
     ) -> Result<Exchanged, OidcError> {
         let discovered = self.discovered().await?;
-        let response = discovered
-            .client
-            .exchange_code(openidconnect::AuthorizationCode::new(code))
-            .map_err(|e| {
-                OidcError::rejected(format!("the issuer publishes no token endpoint: {e}"))
-            })?
-            .set_pkce_verifier(openidconnect::PkceCodeVerifier::new(
-                flow.pkce_verifier.clone(),
-            ))
-            .request_async(&bridge(self.http.clone()))
+        let token_endpoint = discovered
+            .token_endpoint
+            .as_deref()
+            .ok_or_else(|| OidcError::rejected("the issuer publishes no token endpoint"))?;
+
+        let mut form: Vec<(&str, &str)> = vec![
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", &self.cfg.redirect_url),
+            ("code_verifier", &flow.pkce_verifier),
+        ];
+        let mut req = self.http.post(token_endpoint);
+        if let Some(secret) = self.cfg.client_secret.as_deref() {
+            req = req.basic_auth(&self.cfg.client_id, Some(secret));
+        } else {
+            form.push(("client_id", &self.cfg.client_id));
+        }
+
+        let res = req
+            .form(&form)
+            .send()
             .await
-            .map_err(|e| token_endpoint_failure("the code exchange", e))?;
-        let claims = claims_from(
-            &discovered,
-            &response,
-            &openidconnect::Nonce::new(flow.nonce.clone()),
-        )?;
+            .map_err(|e| OidcError::Unavailable(format!("the code exchange failed: {e}")))?;
+        let status = res.status();
+        let body = res
+            .bytes()
+            .await
+            .map_err(|e| OidcError::Unavailable(format!("the code exchange failed: {e}")))?;
+        if !status.is_success() {
+            return Err(classify_token_error("the code exchange", status, &body));
+        }
+        let response: TokenResponse = serde_json::from_slice(&body)
+            .map_err(|e| OidcError::Unavailable(format!("the code exchange failed: {e}")))?;
+
+        let raw_id_token = response
+            .id_token
+            .clone()
+            .ok_or_else(|| OidcError::rejected("the token response carried no ID token"))?;
+        let claims = self
+            .verify_id_token(&discovered, &raw_id_token, &flow.nonce)
+            .await?;
         let claims = self.supplement_groups(&discovered, &response, claims).await;
         Ok(Exchanged {
             claims,
-            id_token: id_token_of(&response),
+            id_token: raw_id_token,
         })
     }
 
@@ -593,8 +728,7 @@ impl OidcProvider {
         response: &TokenResponse,
         mut claims: VerifiedClaims,
     ) -> VerifiedClaims {
-        use openidconnect::OAuth2TokenResponse;
-        let access = response.access_token().secret();
+        let access = response.access_token.as_str();
         let mut source = "id_token";
         if claims.groups.is_empty() {
             match self.own_access_token_groups(access).await {
@@ -654,33 +788,6 @@ pub struct Exchanged {
     pub id_token: String,
 }
 
-/// Validate a token response's ID token and read the identity out of it.
-fn claims_from(
-    discovered: &Discovered,
-    response: &TokenResponse,
-    nonce: impl openidconnect::NonceVerifier,
-) -> Result<VerifiedClaims, OidcError> {
-    let id_token = response
-        .extra_fields()
-        .id_token()
-        .ok_or_else(|| OidcError::rejected("the token response carried no ID token"))?;
-    let claims = id_token
-        .claims(&discovered.client.id_token_verifier(), nonce)
-        .map_err(|e| OidcError::rejected(format!("the ID token did not validate: {e}")))?;
-    let email = verified_email(
-        claims.email().map(|e| e.as_str().to_string()),
-        claims.email_verified(),
-    );
-    let preferred = claims.preferred_username().map(|u| u.as_str().to_string());
-    let sub = claims.subject().as_str().to_string();
-    Ok(VerifiedClaims {
-        login: login_from(&preferred, &email, &sub),
-        sub,
-        email,
-        groups: claims.additional_claims().normalized(),
-    })
-}
-
 /// The userinfo document, of which only the group claims matter here.
 #[derive(Debug, Deserialize)]
 struct UserInfo {
@@ -692,13 +799,12 @@ struct UserInfo {
 /// carried, never a value: enough to tell "the realm sends no groups" from "we read the wrong
 /// claim" off the pod log.
 fn log_claim_inventory(claims: &VerifiedClaims, response: &TokenResponse, source: &str) {
-    use openidconnect::OAuth2TokenResponse;
     let id_token = response
-        .extra_fields()
-        .id_token()
-        .map(|t| claim_names(&t.to_string()))
+        .id_token
+        .as_deref()
+        .map(claim_names)
         .unwrap_or_default();
-    let access_token = claim_names(response.access_token().secret());
+    let access_token = claim_names(&response.access_token);
     tracing::info!(
         login = %claims.login,
         groups = claims.groups.len(),
@@ -719,57 +825,15 @@ fn claim_names(jwt: &str) -> Vec<String> {
     names
 }
 
-/// The serialized ID token. `claims_from` has already refused a response without one.
-fn id_token_of(response: &TokenResponse) -> String {
-    response
-        .extra_fields()
-        .id_token()
-        .map(|t| t.to_string())
-        .unwrap_or_default()
-}
-
-/// Which side a token-endpoint failure belongs to.
-///
-/// Definitive means the grant is dead, so the bar is an OAuth error document the ISSUER authored,
-/// naming a code about the grant or the registration.
-/// Everything else is the issuer being unreachable and retries: a transport failure, a non-200 with
-/// an empty or non-JSON body (a router answering for a restarting issuer), a body that does not
-/// parse, and any error code that may heal (`server_error`, `temporarily_unavailable`).
-fn token_endpoint_failure(
-    what: &str,
-    e: openidconnect::RequestTokenError<BridgeError, StandardErrorResponse<CoreErrorResponseType>>,
-) -> OidcError {
-    let why = error_chain(&e);
-    match &e {
-        openidconnect::RequestTokenError::ServerResponse(response)
-            if is_definitive(response.error()) =>
-        {
-            OidcError::rejected(format!("{what} was refused: {why}"))
-        }
-        _ => OidcError::Unavailable(format!("{what} failed: {why}")),
+fn classify_token_error(what: &str, status: reqwest::StatusCode, body: &[u8]) -> OidcError {
+    if let Ok(err) = serde_json::from_slice::<TokenErrorResponse>(body)
+        && matches!(
+            err.error.as_str(),
+            "invalid_grant" | "invalid_client" | "unauthorized_client"
+        )
+    {
+        let detail = err.error_description.as_deref().unwrap_or(&err.error);
+        return OidcError::rejected(format!("{what} was refused: {} ({detail})", err.error));
     }
-}
-
-/// The error codes that mean the grant will never be spendable again: revoked, expired, or issued
-/// to a client this deployment no longer is. Nothing else is worth a user's re-login.
-fn is_definitive(code: &CoreErrorResponseType) -> bool {
-    matches!(
-        code,
-        CoreErrorResponseType::InvalidGrant
-            | CoreErrorResponseType::InvalidClient
-            | CoreErrorResponseType::UnauthorizedClient
-    )
-}
-
-/// `RequestTokenError`'s own `Display` drops the cause for `Request` ("Request failed") and `Parse`
-/// ("Failed to parse server response"), which is the whole diagnosis.
-fn error_chain(e: &dyn std::error::Error) -> String {
-    let mut out = e.to_string();
-    let mut source = e.source();
-    while let Some(next) = source {
-        out.push_str(": ");
-        out.push_str(&next.to_string());
-        source = next.source();
-    }
-    out
+    OidcError::Unavailable(format!("{what} failed: HTTP {status}"))
 }

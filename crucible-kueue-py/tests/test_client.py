@@ -9,11 +9,15 @@ lets through fails only when it reaches Kubernetes.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import subprocess
+import threading
+import time
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Callable, Iterator
 
 import pytest
 
@@ -252,3 +256,272 @@ def test_results_from_a_server_that_collects_none_are_refused(
 
     assert asyncio.run(task()).status == "refused"
     assert not dest.exists()
+
+
+@contextlib.contextmanager
+def mcp_stub(respond: Callable[[str, dict[str, Any]], dict[str, Any]]) -> Iterator[str]:
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length))
+            params = req["params"]
+            reply = respond(params["name"], params["arguments"])
+            body = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {"content": [{"type": "text", "text": json.dumps(reply)}]},
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address
+        yield f"http://{host}:{port}/mcp"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_follow_logs_handles_carriage_returns_and_advances_to_max() -> None:
+    def make_replies() -> list[dict[str, Any]]:
+        return [
+            {
+                "status": "ok",
+                "logs": [
+                    {
+                        "pod": "vllm-a",
+                        "log": (
+                            "2026-12-04T12:00:01.000000000Z starting\n"
+                            "2026-12-04T12:00:02.000000000Z Fetching 9 files: 0%"
+                            "\rLoading safetensors...\rFetching 9 files: 100%\n"
+                            "2026-12-04T12:00:03.000000000Z ready\r\n"
+                        ),
+                    },
+                    {
+                        "pod": "vllm-b",
+                        "log": "2026-12-04T12:00:05.000000000Z worker ready\n",
+                    },
+                ],
+            },
+            {
+                "status": "ok",
+                "logs": [
+                    {
+                        "pod": "vllm-b",
+                        "log": (
+                            "2026-12-04T12:00:05.000000000Z worker ready\n"
+                            "2026-12-04T12:00:06.000000000Z serving\n"
+                        ),
+                    },
+                ],
+            },
+            {"status": "not_found", "retryable": False, "error": "workload gone"},
+        ]
+
+    expected_lines = [
+        ("vllm-a", "2026-12-04T12:00:01.000000000Z starting"),
+        (
+            "vllm-a",
+            "2026-12-04T12:00:02.000000000Z Fetching 9 files: 0%"
+            "\rLoading safetensors...\rFetching 9 files: 100%",
+        ),
+        ("vllm-a", "2026-12-04T12:00:03.000000000Z ready"),
+        ("vllm-b", "2026-12-04T12:00:05.000000000Z worker ready"),
+        ("vllm-b", "2026-12-04T12:00:06.000000000Z serving"),
+    ]
+    expected_since = [
+        "1970-01-01T00:00:00Z",
+        "2026-12-04T12:00:05.000000000Z",
+        "2026-12-04T12:00:06.000000000Z",
+    ]
+
+    async_replies = make_replies()
+    async_since: list[str] = []
+
+    def respond_async(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        assert tool == "workload_logs"
+        async_since.append(args["since_time"])
+        return async_replies.pop(0)
+
+    with mcp_stub(respond_async) as url:
+        async def collect() -> list[tuple[str, str]]:
+            kueue = AsyncClient(url=url, token="t")
+            return [item async for item in kueue.follow_logs("Deployment", "vllm")]
+
+        assert asyncio.run(collect()) == expected_lines
+        assert async_since == expected_since
+
+    sync_replies = make_replies()
+    sync_since: list[str] = []
+
+    def respond_sync(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        assert tool == "workload_logs"
+        sync_since.append(args["since_time"])
+        return sync_replies.pop(0)
+
+    with mcp_stub(respond_sync) as url:
+        client = Client(url=url, token="t")
+        assert list(client.follow_logs("Deployment", "vllm")) == expected_lines
+        assert sync_since == expected_since
+
+
+def test_capture_logs_collects_into_a_list_or_writes_a_file(tmp_path: Path) -> None:
+    def make_responder() -> Callable[[str, dict[str, Any]], dict[str, Any]]:
+        replies: list[dict[str, Any]] = [
+            {
+                "status": "ok",
+                "logs": [
+                    {
+                        "pod": "vllm-0",
+                        "log": (
+                            "2026-12-04T12:00:01.000000000Z line one\n"
+                            "2026-12-04T12:00:02.000000000Z line two\n"
+                        ),
+                    }
+                ],
+            },
+            {"status": "not_found", "retryable": False, "error": "gone"},
+        ]
+
+        def respond(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+            assert tool == "workload_logs"
+            return replies.pop(0) if replies else {
+                "status": "not_found",
+                "retryable": False,
+                "error": "gone",
+            }
+
+        return respond
+
+    expected = [
+        ("vllm-0", "2026-12-04T12:00:01.000000000Z line one"),
+        ("vllm-0", "2026-12-04T12:00:02.000000000Z line two"),
+    ]
+    expected_text = (
+        "vllm-0 2026-12-04T12:00:01.000000000Z line one\n"
+        "vllm-0 2026-12-04T12:00:02.000000000Z line two\n"
+    )
+
+    with mcp_stub(make_responder()) as url:
+        async def run_async_list() -> list[tuple[str, str]]:
+            kueue = AsyncClient(url=url, token="t")
+            async with kueue.capture_logs("Deployment", "vllm") as captured:
+                while len(captured) < 2:
+                    await asyncio.sleep(0.01)
+            return captured
+
+        assert asyncio.run(run_async_list()) == expected
+
+    async_file = tmp_path / "async" / "vllm.log"
+    with mcp_stub(make_responder()) as url:
+        async def run_async_file() -> None:
+            kueue = AsyncClient(url=url, token="t")
+            async with kueue.capture_logs("Deployment", "vllm", async_file):
+                while not async_file.exists() or len(async_file.read_text().splitlines()) < 2:
+                    await asyncio.sleep(0.01)
+
+        asyncio.run(run_async_file())
+        assert async_file.read_text() == expected_text
+
+    with mcp_stub(make_responder()) as url:
+        client = Client(url=url, token="t")
+        with client.capture_logs("Deployment", "vllm") as captured:
+            deadline = time.monotonic() + 5.0
+            while len(captured) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        assert captured == expected
+
+    sync_file = tmp_path / "sync" / "vllm.log"
+    with mcp_stub(make_responder()) as url:
+        client = Client(url=url, token="t")
+        with client.capture_logs("Deployment", "vllm", sync_file):
+            deadline = time.monotonic() + 5.0
+            while (
+                not sync_file.exists()
+                or len(sync_file.read_text().splitlines()) < 2
+            ) and time.monotonic() < deadline:
+                time.sleep(0.01)
+        assert sync_file.read_text() == expected_text
+
+
+def test_serving_with_log_file_captures_logs_and_deletes_on_exit(tmp_path: Path) -> None:
+    manifest = {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": "vllm"},
+    }
+
+    def make_responder() -> tuple[list[str], Callable[[str, dict[str, Any]], dict[str, Any]]]:
+        calls: list[str] = []
+        sent_logs = False
+
+        def respond(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal sent_logs
+            calls.append(tool)
+            if tool == "workload_plan":
+                return {"status": "ok", "plan_hash": "abc"}
+            if tool == "workload_submit":
+                return {
+                    "status": "ok",
+                    "name": "vllm-1",
+                    "service": {"host": "vllm-1.team.svc.cluster.local", "ports": [8000]},
+                }
+            if tool == "workload_status":
+                return {"status": "ok", "wait": {"ended": "reached"}}
+            if tool == "workload_logs":
+                if not sent_logs:
+                    sent_logs = True
+                    return {
+                        "status": "ok",
+                        "logs": [
+                            {
+                                "pod": "vllm-1-abc",
+                                "log": "2026-12-04T12:00:01.000000000Z model loaded\n",
+                            }
+                        ],
+                    }
+                return {"status": "not_found", "retryable": False, "error": "gone"}
+            if tool == "workload_delete":
+                return {"status": "ok"}
+            raise AssertionError(f"unexpected tool {tool}")
+
+        return calls, respond
+
+    async_log = tmp_path / "serving-async.log"
+    calls, respond = make_responder()
+    with mcp_stub(respond) as url:
+        async def run_async() -> str:
+            kueue = AsyncClient(url=url, token="t")
+            async with kueue.serving("gpu", manifest, 8000, log_file=async_log) as endpoint:
+                while not async_log.exists() or not async_log.read_text():
+                    await asyncio.sleep(0.01)
+                return endpoint
+
+        assert asyncio.run(run_async()) == "http://vllm-1.team.svc.cluster.local:8000"
+    assert async_log.read_text() == "vllm-1-abc 2026-12-04T12:00:01.000000000Z model loaded\n"
+    assert "workload_delete" in calls
+
+    sync_log = tmp_path / "serving-sync.log"
+    calls, respond = make_responder()
+    with mcp_stub(respond) as url:
+        client = Client(url=url, token="t")
+        with client.serving("gpu", manifest, 8000, log_file=sync_log) as endpoint:
+            deadline = time.monotonic() + 5.0
+            while (
+                not sync_log.exists() or not sync_log.read_text()
+            ) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert endpoint == "http://vllm-1.team.svc.cluster.local:8000"
+    assert sync_log.read_text() == "vllm-1-abc 2026-12-04T12:00:01.000000000Z model loaded\n"
+    assert "workload_delete" in calls
