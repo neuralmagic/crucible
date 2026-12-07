@@ -241,6 +241,80 @@ impl PodDispatcher for KubePodDispatcher {
             .collect())
     }
 
+    async fn delete_kueue_environments(
+        &self,
+        cluster: &str,
+        namespace: &str,
+        selector: &str,
+    ) -> Result<()> {
+        let client = self.clusters.client(cluster).await?;
+        let api: kube::Api<kube::api::DynamicObject> =
+            kube::Api::namespaced_with(client, namespace, &lwe_api_resource());
+        let found = match api
+            .list(&kube::api::ListParams::default().labels(selector))
+            .await
+        {
+            Ok(list) => list,
+            Err(kube::Error::Api(s)) if s.code == 404 => return Ok(()),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("listing LLMWorkloadEnvironments in {namespace} matching {selector}")
+                });
+            }
+        };
+        for env in found.items {
+            if env.metadata.deletion_timestamp.is_some() {
+                continue;
+            }
+            let Some(name) = env.metadata.name else {
+                continue;
+            };
+            match api
+                .delete(&name, &kube::api::DeleteParams::background())
+                .await
+            {
+                Ok(_) => {}
+                Err(kube::Error::Api(s)) if s.code == 404 => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("deleting LLMWorkloadEnvironment {namespace}/{name}")
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn kueue_environment_label_values(
+        &self,
+        cluster: &str,
+        namespace: &str,
+        selector: &str,
+        label: &str,
+    ) -> Result<BTreeSet<String>> {
+        let client = self.clusters.client(cluster).await?;
+        let api: kube::Api<kube::api::DynamicObject> =
+            kube::Api::namespaced_with(client, namespace, &lwe_api_resource());
+        let found = match api
+            .list(&kube::api::ListParams::default().labels(selector))
+            .await
+        {
+            Ok(list) => list,
+            Err(kube::Error::Api(s)) if s.code == 404 => return Ok(BTreeSet::new()),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("listing LLMWorkloadEnvironments in {namespace} matching {selector}")
+                });
+            }
+        };
+        Ok(found
+            .items
+            .into_iter()
+            .filter(|env| env.metadata.deletion_timestamp.is_none())
+            .filter_map(|env| env.metadata.labels?.remove(label))
+            .collect())
+    }
+
     async fn selected_label_values(
         &self,
         cluster: &str,
@@ -336,6 +410,16 @@ impl PodDispatcher for KubePodDispatcher {
 
     fn reaches(&self, cluster: &str) -> bool {
         self.clusters.reaches(cluster)
+    }
+}
+
+fn lwe_api_resource() -> kube::discovery::ApiResource {
+    kube::discovery::ApiResource {
+        group: "llm.redhat.com".into(),
+        version: "v1alpha1".into(),
+        api_version: "llm.redhat.com/v1alpha1".into(),
+        kind: "LLMWorkloadEnvironment".into(),
+        plural: "llmworkloadenvironments".into(),
     }
 }
 
