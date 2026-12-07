@@ -48,6 +48,7 @@ struct RunPodRender {
     pack_digest: TreeDigest,
     inputs: RunInputs,
     profile: std::path::PathBuf,
+    cluster: String,
     pod_name: String,
     issue_key: String,
     run_id: String,
@@ -68,9 +69,10 @@ impl RunPodRender {
             mut pod,
             pack,
             sandbox_ports,
-        } = render_run_docs(
+        } = render_run_docs_for_cluster(
             &self.pack,
             &self.profile,
+            Some(&self.cluster),
             &self.pod_name,
             &self.opts,
             self.inputs,
@@ -199,6 +201,7 @@ impl RunRenderOpts {
     fn render_opts(
         &self,
         pod_name: &str,
+        cluster: Option<&str>,
         inputs: RunInputs,
         digests: Option<Arc<dyn DigestResolver>>,
     ) -> Result<RenderOpts> {
@@ -208,6 +211,7 @@ impl RunRenderOpts {
             inputs,
         });
         let agent = self.agent();
+        let cluster = cluster.map(str::to_string);
         Ok(match self {
             RunRenderOpts::Loop {
                 iterations,
@@ -222,6 +226,7 @@ impl RunRenderOpts {
                 pack,
                 harness: agent.harness,
                 model: agent.model.clone(),
+                cluster,
                 ..RenderOpts::default()
             },
             RunRenderOpts::Playbook {
@@ -249,6 +254,7 @@ impl RunRenderOpts {
                 }),
                 harness: agent.harness,
                 model: agent.model.clone(),
+                cluster,
                 ..RenderOpts::default()
             },
         })
@@ -273,11 +279,34 @@ pub fn render_run_docs(
     digests: Option<Arc<dyn DigestResolver>>,
     isolated: bool,
 ) -> Result<RunDocs> {
+    render_run_docs_for_cluster(
+        pack_out,
+        profile_path,
+        None,
+        pod_name,
+        opts,
+        inputs,
+        digests,
+        isolated,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_run_docs_for_cluster(
+    pack_out: &Path,
+    profile_path: &Path,
+    cluster: Option<&str>,
+    pod_name: &str,
+    opts: &RunRenderOpts,
+    inputs: RunInputs,
+    digests: Option<Arc<dyn DigestResolver>>,
+    isolated: bool,
+) -> Result<RunDocs> {
     let manifest = pack_out.join("crucible.toml");
     let yaml = render_yaml(
         &manifest,
         profile_path,
-        &opts.render_opts(pod_name, inputs, digests)?,
+        &opts.render_opts(pod_name, cluster, inputs, digests)?,
     )?;
     extract_run_docs(&yaml, isolated)
 }
@@ -1017,6 +1046,7 @@ pub(crate) async fn dispatch_run(
             pack_digest: pack.digest().clone(),
             inputs,
             profile,
+            cluster: cluster.clone(),
             pod_name: pod_name.clone(),
             issue_key: issue_key.to_string(),
             run_id: run_id.to_string(),

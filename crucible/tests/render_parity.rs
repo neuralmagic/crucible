@@ -84,6 +84,7 @@ fn deploy_render_matches_render_yaml() {
             model: Some("qwen-3-8-27b".to_string()),
             playbook: None,
             platform: None,
+            cluster: None,
         },
     )
     .expect("library render");
@@ -181,6 +182,7 @@ fn deploy_render_pack_playbook_matches_render_yaml() {
                 interactive_mux: None,
             }),
             platform: None,
+            cluster: None,
         },
     )
     .expect("library render");

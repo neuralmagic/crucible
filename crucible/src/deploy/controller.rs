@@ -331,6 +331,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -416,6 +417,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -460,6 +462,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         ) {
             Ok(_) => panic!("expected an error: no [controller] table"),

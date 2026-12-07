@@ -305,8 +305,8 @@ fn args(
     if let Some(mode) = &cfg.expose_mode {
         args.extend(["--expose-mode".to_string(), mode.clone()]);
     }
-    if let Some(td) = &cfg.tunnel_trust_domain {
-        args.extend(["--tunnel-trust-domain".to_string(), td.clone()]);
+    if let Some(td) = cfg.tunnel_trust_domain_for(Some(cluster)) {
+        args.extend(["--tunnel-trust-domain".to_string(), td.to_string()]);
         if let Some(tunnel_image) = &cfg.tunnel_image {
             args.extend(["--tunnel-image".to_string(), tunnel_image.clone()]);
         }

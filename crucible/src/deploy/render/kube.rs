@@ -148,6 +148,7 @@ pub struct RenderOpts {
     /// The platform of the cluster rendered for, over `[cluster] platform`: a render does not ask
     /// the cluster.
     pub platform: Option<forge::fleet::Platform>,
+    pub cluster: Option<String>,
 }
 
 impl Default for RenderOpts {
@@ -163,6 +164,7 @@ impl Default for RenderOpts {
             model: None,
             playbook: None,
             platform: None,
+            cluster: None,
         }
     }
 }
@@ -914,7 +916,11 @@ impl Renderer<'_> {
     /// The directory the loop pod mounts the SPIFFE Workload API at, when the profile says the
     /// cluster gives loop pods an SVID.
     fn loop_spiffe_dir(&self) -> Option<String> {
-        if !self.profile.cluster.loop_svid {
+        if !self
+            .profile
+            .cluster
+            .loop_svid_for(self.opts.cluster.as_deref())
+        {
             return None;
         }
         Path::new(self.profile.cluster.spiffe_socket())
@@ -924,18 +930,22 @@ impl Renderer<'_> {
 
     fn env(&self) -> Result<Vec<core::EnvVar>> {
         let mut env = Vec::new();
-        if self.profile.cluster.loop_svid {
+        if self
+            .profile
+            .cluster
+            .loop_svid_for(self.opts.cluster.as_deref())
+        {
             env.push(core::EnvVar {
                 name: crucible_contract::task_servers::ENV_LOOP_SPIFFE_SOCKET.to_string(),
                 value: Some(self.profile.cluster.spiffe_socket().to_string()),
                 ..Default::default()
             });
             if let Some(kueue) = &self.profile.kueue
-                && let Some(td) = &kueue.tunnel_trust_domain
+                && let Some(td) = kueue.tunnel_trust_domain_for(self.opts.cluster.as_deref())
             {
                 env.push(core::EnvVar {
                     name: crate::openshell::kueue_tunnel::ENV_TUNNEL_TRUST_DOMAIN.to_string(),
-                    value: Some(td.clone()),
+                    value: Some(td.to_string()),
                     ..Default::default()
                 });
                 env.push(core::EnvVar {
@@ -1651,12 +1661,17 @@ exit $rc
                                 }
                             }))
                             .chain(
-                                (self.profile.cluster.loop_svid
+                                (self
+                                    .profile
+                                    .cluster
+                                    .loop_svid_for(self.opts.cluster.as_deref())
                                     && self
                                         .profile
                                         .kueue
                                         .as_ref()
-                                        .and_then(|k| k.tunnel_trust_domain.as_ref())
+                                        .and_then(|k| {
+                                            k.tunnel_trust_domain_for(self.opts.cluster.as_deref())
+                                        })
                                         .is_some())
                                 .then_some(networking::NetworkPolicyPort {
                                     port: Some(IntOrString::Int(
@@ -2560,6 +2575,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -2720,6 +2736,7 @@ mod tests {
                     model: None,
                     playbook: None,
                     platform: None,
+                    cluster: None,
                 },
             )
             .expect("render")
@@ -2766,6 +2783,7 @@ mod tests {
                     model: model.map(str::to_string),
                     playbook: None,
                     platform: None,
+                    cluster: None,
                 },
             )
             .expect("render")
@@ -2808,6 +2826,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -2924,6 +2943,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -3047,6 +3067,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -3105,6 +3126,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render")
@@ -3298,6 +3320,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -3755,6 +3778,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -3851,6 +3875,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -3962,6 +3987,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -4078,6 +4104,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -4130,6 +4157,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         ) {
             Err(e) => e,
@@ -4239,6 +4267,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render")
@@ -4426,6 +4455,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -5622,6 +5652,52 @@ mod tests {
     }
 
     #[test]
+    fn loop_svid_clusters_and_tunnel_trust_domains_apply_only_to_matching_clusters() {
+        let manifest = k8s_manifest();
+        let profile = k8s_profile(
+            "[kueue]\nclusters = [\"pirate\", \"pirate2\"]\nworkload_namespaces = [\"crucible-kueue-e2e\"]\ntunnel_trust_domains = { pirate = \"pirate.crucible\" }\n",
+        );
+        let mut profile = profile;
+        profile.cluster.loop_svid_clusters = vec!["pirate".into()];
+
+        let render_for = |cluster: &str| -> serde_json::Value {
+            let dir = std::path::Path::new("/opt/crucible/domains/alpha");
+            let input = RenderInput::from_manifest(&manifest, "alpha").expect("render input");
+            let opts = RenderOpts {
+                cluster: Some(cluster.into()),
+                ..RenderOpts::default()
+            };
+            let yaml = render(input, dir, "crucible.toml", &profile, &opts).expect("render");
+            let docs: Vec<serde_json::Value> = serde_norway::Deserializer::from_str(&yaml)
+                .map(|d| <serde_json::Value as serde::Deserialize>::deserialize(d).unwrap())
+                .collect();
+            docs.into_iter().find(|d| d["kind"] == "Pod").unwrap()
+        };
+        let named = |arr: &serde_json::Value, name: &str| -> Option<serde_json::Value> {
+            arr.as_array()
+                .and_then(|items| items.iter().find(|i| i["name"] == name).cloned())
+        };
+        let socket_env = crucible_contract::task_servers::ENV_LOOP_SPIFFE_SOCKET;
+        let td_env = crate::openshell::kueue_tunnel::ENV_TUNNEL_TRUST_DOMAIN;
+
+        let pirate = render_for("pirate");
+        assert!(named(&pirate["spec"]["volumes"], "spiffe-workload-api").is_some());
+        assert_eq!(
+            named(&pirate["spec"]["containers"][0]["env"], socket_env).unwrap()["value"],
+            "/spiffe-workload-api/spire-agent.sock"
+        );
+        assert_eq!(
+            named(&pirate["spec"]["containers"][0]["env"], td_env).unwrap()["value"],
+            "pirate.crucible"
+        );
+
+        let pirate2 = render_for("pirate2");
+        assert!(named(&pirate2["spec"]["volumes"], "spiffe-workload-api").is_none());
+        assert!(named(&pirate2["spec"]["containers"][0]["env"], socket_env).is_none());
+        assert!(named(&pirate2["spec"]["containers"][0]["env"], td_env).is_none());
+    }
+
+    #[test]
     fn the_shared_buildit_cache_s_token_and_port_reach_the_loop_and_builder_pods() {
         let manifest = k8s_manifest();
         let docs = |extra: &str| -> Vec<serde_json::Value> {
@@ -6205,6 +6281,7 @@ mod tests {
                 model: None,
                 playbook: Some(playbook),
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render")
@@ -6246,6 +6323,7 @@ mod tests {
                     model: model.map(str::to_string),
                     playbook: Some(playbook_launch()),
                     platform: None,
+                    cluster: None,
                 },
             )
             .expect("render")
@@ -6537,6 +6615,7 @@ mod tests {
                 model: None,
                 playbook: Some(playbook_launch()),
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");

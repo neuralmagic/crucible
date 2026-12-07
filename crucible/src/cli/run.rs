@@ -383,6 +383,7 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
             model: args.model.clone(),
             playbook,
             platform: args.platform.map(Into::into),
+            cluster: None,
         };
         if args.controller {
             // Deprecated in favor of the `crucible-controller` Helm chart (the one packaging path).
