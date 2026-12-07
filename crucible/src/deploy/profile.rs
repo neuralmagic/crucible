@@ -268,9 +268,19 @@ pub struct KueueCfg {
     #[serde(default)]
     pub tunnel_trust_domain: Option<String>,
     #[serde(default)]
+    pub tunnel_trust_domains: BTreeMap<String, String>,
+    #[serde(default)]
     pub tunnel_image: Option<String>,
     #[serde(default)]
     pub tunnel_port: Option<u16>,
+}
+
+impl KueueCfg {
+    pub fn tunnel_trust_domain_for(&self, cluster: Option<&str>) -> Option<&str> {
+        cluster
+            .and_then(|c| self.tunnel_trust_domains.get(c).map(String::as_str))
+            .or(self.tunnel_trust_domain.as_deref())
+    }
 }
 
 /// The dispatch name of the controller's own cluster.
@@ -899,6 +909,8 @@ pub struct Cluster {
     /// run's task tokens only with that SVID beside its pod token.
     #[serde(default)]
     pub loop_svid: bool,
+    #[serde(default)]
+    pub loop_svid_clusters: Vec<String>,
     /// The in-cluster kubeconfig configmap mounted at `/etc/kube` (points kubectl at the API server +
     /// the projected token).
     #[serde(default = "default_kubeconfig_configmap")]
@@ -1149,6 +1161,11 @@ impl Cluster {
         self.sandbox_spiffe_socket
             .as_deref()
             .unwrap_or(DEFAULT_SPIFFE_SOCKET)
+    }
+
+    pub fn loop_svid_for(&self, cluster: Option<&str>) -> bool {
+        self.loop_svid
+            || cluster.is_some_and(|c| self.loop_svid_clusters.iter().any(|allowed| allowed == c))
     }
 
     /// The service account sandbox pods run as: `sandbox_service_account`, else
