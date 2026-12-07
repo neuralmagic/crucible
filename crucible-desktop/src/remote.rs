@@ -68,6 +68,9 @@ pub struct Remote {
     pub file_sent: Option<(String, String, u64)>,
     /// The captured file the live worker last fetched.
     pub opened_file: Option<captured::Opened>,
+    /// The newest download reply taken, and where it saved the file or why it did not.
+    pub downloaded_seen: u64,
+    pub downloaded: Option<Result<std::path::PathBuf, String>>,
     /// The fetched file read as a patch, when it is one.
     pub file_diff: rune_kit::diff::DiffState,
 
@@ -147,6 +150,8 @@ impl Remote {
             runs_ask: crate::report::RunsAsk::default(),
             file_sent: None,
             opened_file: None,
+            downloaded_seen: 0,
+            downloaded: None,
             file_diff: rune_kit::diff::DiffState::default(),
             revisions_sent: None,
             revisions: None,

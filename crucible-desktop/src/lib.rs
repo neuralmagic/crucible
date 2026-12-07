@@ -504,6 +504,8 @@ pub struct App {
     pub provider_scratch: rune_kit::ComboboxState,
     /// The captured file the Files tab shows, by key; the first listed when none is picked.
     pub run_file: Option<String>,
+    /// The Files tab's context menu, while open: the file it is for and where it opened.
+    pub files_menu: Option<(String, rune::PointerPress)>,
     pub files_md_source: bool,
     /// The Report pane's report, controls, picked tabs and its table's sort, kept for the
     /// selection.

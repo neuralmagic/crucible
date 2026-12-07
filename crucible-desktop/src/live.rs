@@ -446,6 +446,13 @@ pub enum DropOutcome {
     Saved,
 }
 
+/// Where a captured file was saved, or why it was not.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Downloaded {
+    pub seq: u64,
+    pub result: Result<std::path::PathBuf, String>,
+}
+
 /// What a rerun would do, for the form asking for one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reran {
@@ -512,6 +519,7 @@ pub struct Snapshot {
     pub dropped: Option<Dropped>,
     /// The captured file last fetched for the Files pane.
     pub file: Option<Opened>,
+    pub downloaded: Option<Downloaded>,
     pub revisions: Option<Arc<Revisions>>,
     /// The report last built for the Report pane.
     pub report: Option<Arc<Built<crate::report::Wanted>>>,
@@ -1479,6 +1487,34 @@ mod tests {
         client.file("r1", "report/out.md", 5, true);
         shows("third");
         assert_eq!(count(), 3, "a copy of another size is stale");
+    }
+
+    #[test]
+    fn a_downloaded_file_lands_in_the_folder_under_a_free_name() {
+        let (url, _) = crate::testserver::serve(|request| {
+            if request.contains("/files/") {
+                return "fetched".into();
+            }
+            "[]".into()
+        });
+        let (keys, downloads) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(downloads.path().join("out.md"), "mine").unwrap();
+        let net = crate::net::Net::uncached_for_tests();
+        let client = Client::spawn_with(
+            net.connector(crate::testserver::target("t", &url, keys.path())),
+            Dirs {
+                drafts: None,
+                files: None,
+            },
+        );
+
+        client.download("r1", "report/out.md", downloads.path().to_path_buf());
+        let snapshot = snapshot_when(&client, Duration::from_secs(5), |s| s.downloaded.is_some());
+        let saved = snapshot.downloaded.unwrap().result.unwrap();
+        assert_eq!(saved, downloads.path().join("out (1).md"));
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "fetched");
+        let kept = std::fs::read_to_string(downloads.path().join("out.md")).unwrap();
+        assert_eq!(kept, "mine");
     }
 
     #[test]

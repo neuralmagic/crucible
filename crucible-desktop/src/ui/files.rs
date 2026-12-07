@@ -1,9 +1,11 @@
 //! The Files tab: the files a run's tasks captured, listed by task, one shown at a time.
 
-use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, text};
+use rune::{Color, El, PointerPress, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit::diff::DiffView;
 use rune_kit::syntax::SyntaxTheme;
-use rune_kit::{IconButton, IconButtonVariant, Markdown, SegmentedControl, Spinner};
+use rune_kit::{
+    IconButton, IconButtonVariant, Markdown, MenuItem, SegmentedControl, Spinner, context_menu,
+};
 use rune_theme_opencode::icons as oc;
 
 use crate::App;
@@ -15,7 +17,7 @@ use crate::workspace::PaneKind;
 /// Lines drawn per file; a longer file says how much it left out.
 const LINES: usize = 4000;
 
-pub(crate) fn files_view(pane: &Pane, app: &App, p: &Paint) -> El {
+pub(crate) fn files_view(pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
     let files = match &pane.files {
         None => return desk::note("files-note", "Listing the captured files\u{2026}", "", p),
         Some(Err(error)) => {
@@ -54,7 +56,8 @@ pub(crate) fn files_view(pane: &Pane, app: &App, p: &Paint) -> El {
         );
         for file in owned {
             let selected = open.is_some_and(|open| open.key == file.key);
-            list = list.child(file_row(file, selected, p));
+            let row = file_row(file, selected, p);
+            list = list.child(file_menu(row, file, pane.run_id.as_deref(), app, p, layer));
         }
     }
     row()
@@ -107,6 +110,38 @@ fn file_row(file: &Captured, selected: bool, p: &Paint) -> El {
                 .font(p.mono(10.0, 400.0))
                 .color(p.c.text_faint),
         )
+}
+
+/// `row` with a context menu that downloads its file.
+fn file_menu(
+    row: El,
+    file: &Captured,
+    run: Option<&str>,
+    app: &App,
+    p: &Paint,
+    layer: &mut Vec<El>,
+) -> El {
+    let Some(run) = run.map(ToString::to_string) else {
+        return row;
+    };
+    let key = file.key.clone();
+    let point = app
+        .files_menu
+        .as_ref()
+        .filter(|(open, _)| *open == file.key)
+        .map(|(_, point)| *point);
+    let opened = key.clone();
+    let row = row.on_secondary_press(move |app: &mut App, press: PointerPress, _: &mut Tx| {
+        app.files_menu = Some((opened.clone(), press));
+    });
+    context_menu(format!("files-menu-{key}"), row, point)
+        .item(
+            MenuItem::new("Download")
+                .icon(&oc::DOWNLOAD)
+                .on_select(move |app: &mut App| app.download_file(&run, &key)),
+        )
+        .on_close(|app: &mut App| app.files_menu = None)
+        .build(p.k, layer)
 }
 
 fn viewer(file: &Captured, run: Option<&str>, app: &App, p: &Paint) -> El {
@@ -216,7 +251,27 @@ fn viewer(file: &Captured, run: Option<&str>, app: &App, p: &Paint) -> El {
                 .as_ref()
                 .map(|error| text(error.clone()).font(p.k.ty.small).color(p.fail).wrap()),
         )
+        .children(
+            app.remote
+                .downloaded
+                .as_ref()
+                .map(|saved| downloaded(saved, p)),
+        )
         .child(body)
+}
+
+fn downloaded(saved: &Result<std::path::PathBuf, String>, p: &Paint) -> El {
+    let (line, color) = match saved {
+        Ok(path) => (format!("Downloaded to {}", path.display()), p.c.text_muted),
+        Err(error) => (format!("Could not download: {error}"), p.fail),
+    };
+    text(line)
+        .font(p.k.ty.small)
+        .color(color)
+        .selectable(true)
+        .selection_color(p.k.selection())
+        .wrap()
+        .key("files-downloaded")
 }
 
 fn content(kind: Kind, key: &str, body: &str, app: &App, p: &Paint) -> El {
