@@ -1038,6 +1038,12 @@ pub struct DraftHistoryEntry {
     /// Absent when the controller has no stored tree to compare.
     #[serde(default)]
     pub changes: Option<Vec<DraftChangedFile>>,
+    /// Git commit SHA backing this save, when initialized in the git store.
+    #[serde(default)]
+    pub commit_oid: Option<String>,
+    /// Git commit message, when present.
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

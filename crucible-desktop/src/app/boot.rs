@@ -35,6 +35,7 @@ pub(crate) fn init() -> App {
     let settings = SETTINGS.get().cloned().unwrap_or_else(Settings::load);
     let (keymap, keys_refused) = keymap::Keymap::new(&settings.keys);
     let editor_command = TextEdit::new(&settings.editor_command);
+    let commit_editor_command = TextEdit::new(&settings.commit_editor_command);
     let drop_cost = TextEdit::new(format!("{}", settings.drop_max_cost));
     let drop_time = TextEdit::new(&settings.drop_max_time);
     let drafts_dir = TextEdit::new(
@@ -138,6 +139,8 @@ pub(crate) fn init() -> App {
         gitlab_client_id: TextEdit::new(""),
         settings,
         editor_command,
+        commit_editor_command,
+        commit_msg_pending: std::sync::Arc::new(std::sync::Mutex::new(None)),
         drop_cost,
         drop_time,
         drop_error: None,

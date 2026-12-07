@@ -32,12 +32,20 @@ pub struct Working {
     pub base: i64,
     /// The tree digest at `base`, so an edit shows without asking the controller.
     synced: String,
+    /// Git Smart HTTP clone URL when pulled from a git-backed controller.
+    pub git_url: Option<String>,
+    /// Active local git branch when `dir` is a git working copy.
+    pub branch: Option<String>,
+    /// Active local git HEAD commit SHA when `dir` is a git working copy.
+    pub commit_oid: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Sidecar {
     base_version: i64,
     tree_digest: String,
+    #[serde(default)]
+    git_url: Option<String>,
 }
 
 /// Where working copies live: `$CRUCIBLE_DRAFTS_DIR`, else `configured`, else [`default_root`].
@@ -87,6 +95,39 @@ pub fn dir(root: &Path, draft: &str) -> PathBuf {
     root.join(file_name(draft))
 }
 
+/// Read the current branch name and HEAD commit SHA directly from `<dir>/.git/` so the 1s
+/// working-copy watcher spawns no subprocesses.
+fn read_git_head(dir: &Path) -> (Option<String>, Option<String>) {
+    let git_dir = dir.join(".git");
+    let Ok(head) = fs::read_to_string(git_dir.join("HEAD")) else {
+        return (None, None);
+    };
+    let head = head.trim();
+    if let Some(ref_path) = head.strip_prefix("ref: ") {
+        let branch = ref_path
+            .strip_prefix("refs/heads/")
+            .unwrap_or(ref_path)
+            .to_string();
+        let oid = fs::read_to_string(git_dir.join(ref_path))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .or_else(|| {
+                fs::read_to_string(git_dir.join("packed-refs"))
+                    .ok()?
+                    .lines()
+                    .find_map(|line| {
+                        let (sha, name) = line.split_once(' ')?;
+                        (name.trim() == ref_path).then(|| sha.trim().to_string())
+                    })
+            });
+        (Some(branch), oid)
+    } else if head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        (Some("detached".to_string()), Some(head.to_string()))
+    } else {
+        (None, None)
+    }
+}
+
 /// The pack's files and its tree digest, read the way a save reads them.
 pub fn read(dir: &Path) -> Result<(BTreeMap<String, String>, String), String> {
     let pack = walk_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))?;
@@ -112,12 +153,79 @@ impl Working {
         let dir = dir(root, draft);
         let sidecar: Sidecar =
             serde_json::from_slice(&fs::read(root.join(format!("{name}.json"))).ok()?).ok()?;
+        let (branch, commit_oid) = read_git_head(&dir);
         dir.is_dir().then(|| Working {
             draft: draft.to_string(),
             dir,
             base: sidecar.base_version,
             synced: sidecar.tree_digest,
+            git_url: sidecar.git_url,
+            branch,
+            commit_oid,
         })
+    }
+
+    /// Clone or pull `draft` as a real git working copy from `git_url` into `<root>/<draft>/`.
+    pub fn clone_or_pull_git(
+        root: &Path,
+        draft: &str,
+        version: i64,
+        git_url: &str,
+        token: Option<&str>,
+    ) -> Result<Working, String> {
+        let name = file_name(draft);
+        let dir = root.join(&name);
+        fs::create_dir_all(root).map_err(|e| format!("creating {}: {e}", root.display()))?;
+        let run = |cwd: &Path, args: &[&str]| -> Result<(), String> {
+            let mut cmd = std::process::Command::new("git");
+            cmd.current_dir(cwd).env("GIT_TERMINAL_PROMPT", "0");
+            if let Some(tok) = token.filter(|t| !t.is_empty()) {
+                cmd.arg("-c")
+                    .arg(format!("http.extraHeader=Authorization: Bearer {tok}"));
+            }
+            let out = cmd
+                .args(args)
+                .output()
+                .map_err(|e| format!("running git {:?}: {e}", args))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git {:?} failed: {}",
+                    args,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Ok(())
+        };
+
+        if dir.join(".git").exists() {
+            run(&dir, &["remote", "set-url", "origin", git_url])?;
+            run(&dir, &["fetch", "origin"])?;
+            let target_branch = read_git_head(&dir)
+                .0
+                .unwrap_or_else(|| "main".to_string());
+            let remote_ref = format!("origin/{target_branch}");
+            run(&dir, &["reset", "--hard", &remote_ref])?;
+        } else {
+            if dir.exists() {
+                fs::remove_dir_all(&dir)
+                    .map_err(|e| format!("clearing {}: {e}", dir.display()))?;
+            }
+            run(root, &["clone", git_url, &name])?;
+        }
+
+        let (_, digest) = read(&dir)?;
+        let (branch, commit_oid) = read_git_head(&dir);
+        let mut working = Working {
+            draft: draft.to_string(),
+            dir,
+            base: version,
+            synced: String::new(),
+            git_url: Some(git_url.to_string()),
+            branch,
+            commit_oid,
+        };
+        working.saved(root, version, digest)?;
+        Ok(working)
     }
 
     /// Replace the working copy of `draft` with `files` at `version`.
@@ -155,6 +263,9 @@ impl Working {
             dir,
             base: version,
             synced: String::new(),
+            git_url: None,
+            branch: None,
+            commit_oid: None,
         };
         working.saved(root, version, digest)?;
         Ok(working)
@@ -166,11 +277,15 @@ impl Working {
         let body = serde_json::to_vec(&Sidecar {
             base_version: version,
             tree_digest: digest.clone(),
+            git_url: self.git_url.clone(),
         })
         .map_err(|e| e.to_string())?;
         fs::write(&sidecar, body).map_err(|e| format!("writing {}: {e}", sidecar.display()))?;
         self.base = version;
         self.synced = digest;
+        let (branch, commit_oid) = read_git_head(&self.dir);
+        self.branch = branch;
+        self.commit_oid = commit_oid;
         Ok(())
     }
 
@@ -201,13 +316,25 @@ impl WorkingCopy {
     ) -> Option<Arc<WorkingCopy>> {
         let working = Working::open(root, draft)?;
         let edited = working.edited();
-        let pack = PackFiles {
-            origin: format!(
-                "working copy of draft {} at version {}{}",
+        let edited_suffix = if edited { ", edited" } else { "" };
+        let origin = match (&working.branch, &working.commit_oid) {
+            (Some(branch), Some(oid)) => format!(
+                "git \u{00b7} {branch} @ {} \u{00b7} draft {} at version {}{edited_suffix}",
+                &oid[..oid.len().min(7)],
                 working.draft,
                 working.base,
-                if edited { ", edited" } else { "" }
             ),
+            (Some(branch), None) => format!(
+                "git \u{00b7} {branch} \u{00b7} draft {} at version {}{edited_suffix}",
+                working.draft, working.base,
+            ),
+            _ => format!(
+                "working copy of draft {} at version {}{edited_suffix}",
+                working.draft, working.base,
+            ),
+        };
+        let pack = PackFiles {
+            origin,
             ..PackFiles::read_dir(&working.dir)
         };
         let preview = match &before {

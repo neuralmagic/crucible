@@ -551,6 +551,27 @@ pub static BINDINGS: &[Binding] = &[
     ),
     bind(
         "GET",
+        "/api/playbook-drafts/{id}/branches",
+        R::PlaybookDraft,
+        V::Read,
+        Route,
+    ),
+    bind(
+        "POST",
+        "/api/playbook-drafts/{id}/branches",
+        R::PlaybookDraft,
+        V::Update,
+        Route,
+    ),
+    bind(
+        "DELETE",
+        "/api/playbook-drafts/{id}/branches/{branch}",
+        R::PlaybookDraft,
+        V::Update,
+        Route,
+    ),
+    bind(
+        "GET",
         "/api/playbook-drafts/{id}/tarball",
         R::PlaybookDraft,
         V::Read,

@@ -197,6 +197,9 @@ pub struct Settings {
     pub editor_custom: bool,
     /// A shell command with `{file}` and `{line}`, for editors that are not apps.
     pub editor_command: String,
+    /// Optional command for editing draft commit messages; empty uses `$VISUAL`/`$EDITOR` or the
+    /// configured editor above with `--wait`.
+    pub commit_editor_command: String,
     pub github_client_id: String,
     pub gitlab_apps: BTreeMap<String, String>,
     pub forge_links: BTreeMap<String, BTreeSet<String>>,
@@ -253,6 +256,7 @@ struct Config {
     editor_custom: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     editor_command: Option<String>,
+    commit_editor_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     github_client_id: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -336,6 +340,7 @@ impl Settings {
             editor: config.editor,
             editor_custom: config.editor_custom.unwrap_or(false),
             editor_command: config.editor_command.unwrap_or_default(),
+            commit_editor_command: config.commit_editor_command.unwrap_or_default(),
             github_client_id: config.github_client_id.unwrap_or_default(),
             gitlab_apps: config.gitlab_apps,
             forge_links: config.forge_links,
@@ -563,6 +568,11 @@ impl Settings {
         self.save();
     }
 
+    pub fn set_commit_editor_command(&mut self, command: &str) {
+        self.commit_editor_command = command.to_string();
+        self.save();
+    }
+
     pub fn set_github_client_id(&mut self, id: &str) {
         self.github_client_id = id.trim().to_string();
         self.save();
@@ -698,6 +708,8 @@ impl Settings {
             editor: self.editor,
             editor_custom: Some(self.editor_custom),
             editor_command: (!self.editor_command.is_empty()).then(|| self.editor_command.clone()),
+            commit_editor_command: (!self.commit_editor_command.is_empty())
+                .then(|| self.commit_editor_command.clone()),
             github_client_id: (!self.github_client_id.is_empty())
                 .then(|| self.github_client_id.clone()),
             gitlab_apps: self.gitlab_apps.clone(),

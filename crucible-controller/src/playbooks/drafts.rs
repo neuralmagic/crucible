@@ -164,7 +164,8 @@ pub struct Diagnostic {
 /// was handed, which is the scratch tree's absolute path, so `pack_root` is stripped back off, and
 /// it spans a column range (`2:1-6`) where a stub prints one column — both anchor to the line.
 fn parse_diagnostic(raw: &str, pack_root: &Path) -> Diagnostic {
-    let message = raw.trim().to_string();
+    let prefix = format!("{}/", pack_root.display());
+    let message = raw.trim().replace(&prefix, "");
     let mut anchor = Diagnostic {
         file: None,
         line: None,
@@ -495,16 +496,16 @@ fn write_tree(files: &BTreeMap<String, String>, root: &Path) -> Result<(), Draft
 }
 
 /// What the pinned engine made of one draft tree.
-struct CompiledTree {
-    params_schema: Option<serde_json::Value>,
-    schema_digest: Option<String>,
-    graph: Option<WorkflowGraphDto>,
-    diagnostics: Vec<Diagnostic>,
-    agent: Option<crate::playbooks::dispatch::PackAgent>,
+pub(crate) struct CompiledTree {
+    pub(crate) params_schema: Option<serde_json::Value>,
+    pub(crate) schema_digest: Option<String>,
+    pub(crate) graph: Option<WorkflowGraphDto>,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) agent: Option<crate::playbooks::dispatch::PackAgent>,
 }
 
 /// Compile a draft tree with the pinned engine. Blocking.
-fn compile_tree(root: &Path) -> CompiledTree {
+pub(crate) fn compile_tree(root: &Path) -> CompiledTree {
     match crate::playbooks::preview::preview_pack(
         root,
         &BTreeMap::new(),
@@ -759,6 +760,18 @@ pub async fn save_version(
     actor: Option<&str>,
     base_version: Option<i64>,
 ) -> Result<SavedVersion, DraftError> {
+    save_version_with_message(pool, id, files, actor, base_version, None).await
+}
+
+/// Like [`save_version`], recording an optional git commit message on the new commit.
+pub async fn save_version_with_message(
+    pool: &PgPool,
+    id: &str,
+    files: BTreeMap<String, String>,
+    actor: Option<&str>,
+    base_version: Option<i64>,
+    message: Option<&str>,
+) -> Result<SavedVersion, DraftError> {
     let draft = get(pool, id)
         .await
         .map_err(DraftError::Internal)?
@@ -788,16 +801,14 @@ pub async fn save_version(
     .await
     .context("joining the draft compile worker")
     .map_err(DraftError::Internal)?;
-    let (
-        pack,
-        CompiledTree {
-            params_schema,
-            schema_digest,
-            graph,
-            diagnostics,
-            agent,
-        },
-    ) = compiled?;
+    let (pack, compiled) = compiled?;
+    let CompiledTree {
+        params_schema,
+        schema_digest,
+        graph,
+        diagnostics,
+        agent,
+    } = &compiled;
 
     let core_rev = crate::playbooks::registry::core_rev().map_err(DraftError::Internal)?;
     let now = crate::clock::now_rfc3339();
@@ -807,7 +818,7 @@ pub async fn save_version(
         .transpose()
         .context("serializing the draft graph")
         .map_err(DraftError::Internal)?;
-    let diagnostics_json = serde_json::to_value(&diagnostics)
+    let diagnostics_json = serde_json::to_value(diagnostics)
         .context("serializing the draft diagnostics")
         .map_err(DraftError::Internal)?;
 
@@ -875,13 +886,33 @@ pub async fn save_version(
     let tree_digest = crate::playbooks::pack_trees::put_tree(&mut tx, pack.pack())
         .await
         .map_err(DraftError::Internal)?;
+    let next_version = current + 1;
+    let commit_msg = message
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("version {next_version}"));
+    let commit_oid = crate::playbooks::draft_git::record_save_commit(
+        &mut tx,
+        id,
+        crate::playbooks::draft_git::DEFAULT_BRANCH,
+        &pack,
+        &tree_digest,
+        &compiled,
+        &core_rev,
+        actor,
+        &commit_msg,
+        &now,
+    )
+    .await
+    .map_err(DraftError::Internal)?;
     let version: i64 = sqlx::query_scalar(
         r#"INSERT INTO playbook_draft_versions (draft_id, version, tar_gz, tar_digest, tar_bytes,
                                                 params_schema, schema_digest, graph, diagnostics,
                                                 agent_backend, agent_sandbox_image, core_rev,
                                                 created_by, created_at, agent_requirements,
-                                                tree_digest)
-           VALUES ($1, $14, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $15, $16)
+                                                tree_digest, commit_oid)
+           VALUES ($1, $14, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $15, $16, $17)
            RETURNING version"#,
     )
     .bind(id)
@@ -892,8 +923,8 @@ pub async fn save_version(
             .context("pack size")
             .map_err(DraftError::Internal)?,
     )
-    .bind(&params_schema)
-    .bind(&schema_digest)
+    .bind(params_schema)
+    .bind(schema_digest)
     .bind(&graph_json)
     .bind(&diagnostics_json)
     .bind(agent.as_ref().map(|a| a.backend.clone()))
@@ -901,9 +932,10 @@ pub async fn save_version(
     .bind(&core_rev)
     .bind(actor)
     .bind(&now)
-    .bind(current + 1)
+    .bind(next_version)
     .bind(agent.as_ref().map(|a| a.requirements_json()))
     .bind(tree_digest.as_str())
+    .bind(&commit_oid)
     .fetch_one(&mut *tx)
     .await
     .context("storing a draft version")
@@ -942,11 +974,11 @@ pub async fn save_version(
         version,
         saved_by: actor.map(str::to_string),
         saved_at: now,
-        params_schema,
-        schema_digest,
-        graph,
-        diagnostics,
-        agent,
+        params_schema: compiled.params_schema,
+        schema_digest: compiled.schema_digest,
+        graph: compiled.graph,
+        diagnostics: compiled.diagnostics,
+        agent: compiled.agent,
     })
 }
 
@@ -1108,6 +1140,26 @@ pub async fn exposure_of(
     let Some((_, tree)) = version_pack(pool, id, Some(version)).await? else {
         return Ok(None);
     };
+    extract_tree_exposure(tree).await.map(Some)
+}
+
+/// Recompute the exposure of a stored `tree1:` pack tree with the linked engine.
+pub async fn exposure_of_tree(
+    pool: &PgPool,
+    digest: &TreeDigest,
+) -> Result<Option<crate::playbooks::exposure::Extraction>, DraftError> {
+    let Some(tree) = crate::playbooks::pack_trees::get_tree(pool, digest)
+        .await
+        .map_err(DraftError::Internal)?
+    else {
+        return Ok(None);
+    };
+    extract_tree_exposure(tree).await.map(Some)
+}
+
+async fn extract_tree_exposure(
+    tree: PackTree,
+) -> Result<crate::playbooks::exposure::Extraction, DraftError> {
     let extraction = tokio::task::spawn_blocking(move || {
         let pack = crate::playbooks::packs::materialize_tree(&tree)
             .map_err(crate::playbooks::exposure::ExtractError::Internal)?;
@@ -1117,9 +1169,7 @@ pub async fn exposure_of(
     .context("joining the draft exposure worker")
     .map_err(DraftError::Internal)?;
     match extraction {
-        Ok(exposure) => Ok(Some(crate::playbooks::exposure::Extraction::Declared(
-            exposure,
-        ))),
+        Ok(exposure) => Ok(crate::playbooks::exposure::Extraction::Declared(exposure)),
         Err(crate::playbooks::exposure::ExtractError::Refused(message)) => {
             Err(DraftError::Invalid(format!(
                 "the draft's exposure could not be extracted, so there is nothing to record what a \

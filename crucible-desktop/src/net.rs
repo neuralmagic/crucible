@@ -179,10 +179,19 @@ impl Connector {
             let _ = cached;
             Arc::new(wire)
         };
+        let git_base = config.url.trim_end_matches('/').to_string();
+        let token = match &config.auth {
+            crux::config::Auth::ApiKey { token } | crux::config::Auth::Bearer { token } => {
+                Some(token.clone())
+            }
+            crux::config::Auth::None => None,
+        };
         let connection = Connection {
             client: crux::Client::new(Arc::clone(&transport)),
             wire: transport,
             runtime,
+            git_base,
+            token,
         };
         *open = Some(connection.clone());
         Ok(connection)
@@ -214,9 +223,22 @@ pub struct Connection {
     pub client: crux::Client,
     wire: Arc<dyn crux::client::Transport>,
     runtime: Handle,
+    git_base: String,
+    token: Option<String>,
 }
 
 impl Connection {
+    pub fn git_draft_url(&self, draft: &str) -> String {
+        format!(
+            "{}/git/drafts/{}.git",
+            self.git_base,
+            crux::client::encode(draft)
+        )
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
     pub async fn text(&self, path: &str) -> Result<String, String> {
         let (status, bytes) = self
             .wire

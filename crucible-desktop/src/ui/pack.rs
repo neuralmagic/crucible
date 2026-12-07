@@ -6,6 +6,7 @@ use rune::{Color, El, ScrollSpec, Span, TextStyle, Tx, col, el, icon, row, text}
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Markdown, SegmentedControl, Spinner,
+    TextInput,
 };
 use rune_theme_opencode::icons as oc;
 
@@ -155,6 +156,23 @@ fn toolbar(app: &App, pack: &PackFiles, p: &Paint) -> El {
         return bar;
     }
     let edited = app.remote.working_edited;
+    if let Some(git_url) = app
+        .remote
+        .working
+        .as_ref()
+        .and_then(|w| w.git_url.as_ref())
+        .cloned()
+    {
+        let cmd = format!("git clone {git_url}");
+        bar = bar.child(
+            Button::new("Copy git")
+                .variant(ButtonVariant::Neutral)
+                .on_press_tx(move |_: &mut App, tx: &mut Tx| tx.copy(cmd.clone()))
+                .build(p.k)
+                .help(format!("Copy `git clone {git_url}`"))
+                .key("pack-copy-git"),
+        );
+    }
     if app.agent_available() {
         bar = bar.child(
             Button::new("Agent")
@@ -167,6 +185,26 @@ fn toolbar(app: &App, pack: &PackFiles, p: &Paint) -> El {
                 .build(p.k)
                 .key("pack-agent"),
         );
+    }
+    if edited {
+        bar = bar
+            .child(
+                TextInput::new(&app.run.draft_commit_msg)
+                    .placeholder("Commit message (optional)")
+                    .width(Some(210.0))
+                    .on_edit(|app: &mut App| &mut app.run.draft_commit_msg)
+                    .on_submit(|app: &mut App, _: &mut Tx| app.save_draft())
+                    .build(p.k)
+                    .key("pack-commit-msg"),
+            )
+            .child(
+                Button::new("$EDITOR")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(|app: &mut App| app.edit_commit_msg_in_editor())
+                    .build(p.k)
+                    .help("Edit commit message in configured editor or $EDITOR")
+                    .key("pack-commit-editor"),
+            );
     }
     bar.child(
         Button::new("Pull")

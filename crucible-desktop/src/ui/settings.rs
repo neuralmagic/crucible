@@ -668,6 +668,21 @@ fn editor_rows(app: &App, p: &Paint) -> Vec<El> {
             p,
         ));
     }
+    rows.push(rule("commit-editor-sep", false, p));
+    rows.push(setting_row(
+        "Commit editor",
+        TextInput::new(&app.commit_editor_command)
+            .placeholder("$EDITOR (e.g. code --wait {file})")
+            .width(Some(400.0))
+            .on_edit(|app: &mut App| &mut app.commit_editor_command)
+            .on_change(|app: &mut App, _: &mut Tx| {
+                let command = app.commit_editor_command.text.clone();
+                app.settings.set_commit_editor_command(&command);
+            })
+            .build(p.k)
+            .key("commit-editor-command"),
+        p,
+    ));
     rows
 }
 

@@ -460,6 +460,164 @@ pub(crate) async fn adopt_draft_launch(
     Ok(outcome)
 }
 
+/// Branch, commit, and `tree1:` digest pinned by a branch-targeted draft launch.
+pub(crate) struct DraftBranchPin<'a> {
+    pub(crate) branch: &'a str,
+    pub(crate) commit_oid: &'a str,
+    pub(crate) tree_digest: &'a crucible_contract::pack_tree::TreeDigest,
+}
+
+/// Adopt a launch targeting a specific git branch and commit on a draft. Re-reads `draft_refs` and
+/// `draft_commits` `FOR SHARE` to ensure the branch tip and schema match what was authorized.
+#[allow(clippy::disallowed_macros)]
+pub(crate) async fn adopt_draft_branch_launch(
+    pool: &PgPool,
+    key: &str,
+    launch: &NewPlaybookLaunch<'_>,
+    pin: &DraftBranchPin<'_>,
+    exposure: &crate::playbooks::exposure::Extraction,
+    attached: &Attached<'_>,
+) -> Result<AdoptDraftOutcome> {
+    let branch = pin.branch;
+    let commit_oid = pin.commit_oid;
+    let tree_digest = pin.tree_digest;
+    let ref_name = format!("refs/heads/{branch}");
+    let mut tx = pool
+        .begin()
+        .await
+        .context("adopt_draft_branch_launch: begin")?;
+    let current: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT r.commit_oid, c.schema_digest
+         FROM draft_refs r
+         JOIN draft_commits c
+           ON c.draft_id = r.draft_id AND c.commit_oid = r.commit_oid
+         WHERE r.draft_id = $1 AND r.ref_name = $2
+         FOR SHARE",
+    )
+    .bind(launch.playbook)
+    .bind(&ref_name)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("adopt_draft_branch_launch: re-read branch head")?;
+    match current {
+        None => {
+            tx.rollback().await.ok();
+            return Ok(AdoptDraftOutcome::UnknownDraft);
+        }
+        Some((stored_oid, stored_schema))
+            if stored_oid != commit_oid
+                || stored_schema.as_deref() != Some(launch.schema_digest) =>
+        {
+            tx.rollback().await.ok();
+            return Ok(AdoptDraftOutcome::Saved {
+                current: format!(
+                    "branch {branch} @ {}",
+                    &stored_oid[..stored_oid.len().min(7)]
+                ),
+            });
+        }
+        Some(_) => {}
+    }
+
+    let Some(tree) = crate::playbooks::pack_trees::get_tree(&mut *tx, tree_digest).await? else {
+        tx.rollback().await.ok();
+        return Ok(AdoptDraftOutcome::UnknownDraft);
+    };
+    let encoded = crate::playbooks::pack_trees::EncodedPack::new(tree)
+        .context("adopt_draft_branch_launch: encoding pack tarball")?;
+
+    let (exposure_json, exposure_digest) = exposure.stored()?;
+    let now = crate::clock::now_rfc3339();
+    let tier = Tier::T1.as_str();
+    let max_time = launch.max_time.as_str();
+    let origin = launch.origin.as_str();
+    let rerun_of = launch.rerun.map(|r| r.run.as_str());
+    let rerun_from = serde_json::json!(launch.rerun.map(|r| r.from.as_slice()).unwrap_or_default());
+    let choice_snapshots = launch
+        .choice_snapshots
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    sqlx::query(
+        "INSERT INTO issues (key, repo, tier, status, priority, input_kind, title, updated_at)
+         VALUES ($1, $2, $3, 'new', 0, 'playbook', $4, $5)",
+    )
+    .bind(key)
+    .bind(launch.repo)
+    .bind(tier)
+    .bind(launch.title)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await
+    .context("adopt_draft_branch_launch: insert issue")?;
+    crate::issues::store::set_dispatch_target(&mut *tx, key, launch.dispatch.target).await?;
+    crate::issues::store::set_agent_dispatch(
+        &mut *tx,
+        key,
+        launch.dispatch.provider,
+        launch.dispatch.model,
+    )
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO playbook_launches
+             (key, playbook, params, schema_digest, max_cost, max_time,
+              advance_dedupe, dedupe_schedule, origin, draft_version, created_by, launcher_groups,
+              owner, created_at, exposure, exposure_digest, rerun_of, rerun_from, choice_snapshots,
+              draft_ref, commit_oid)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
+                 $19, $20, $21)",
+    )
+    .bind(key)
+    .bind(launch.playbook)
+    .bind(launch.params)
+    .bind(launch.schema_digest)
+    .bind(launch.max_cost)
+    .bind(max_time)
+    .bind(launch.advance_dedupe)
+    .bind(launch.dedupe_schedule)
+    .bind(origin)
+    .bind(launch.draft_version)
+    .bind(launch.created_by)
+    .bind(launch.launcher_groups)
+    .bind(launch.owner)
+    .bind(&now)
+    .bind(&exposure_json)
+    .bind(&exposure_digest)
+    .bind(rerun_of)
+    .bind(&rerun_from)
+    .bind(&choice_snapshots)
+    .bind(branch)
+    .bind(commit_oid)
+    .execute(&mut *tx)
+    .await
+    .context("adopt_draft_branch_launch: insert launch")?;
+
+    let slug = crate::model::sanitize_key(key);
+    sqlx::query(
+        "INSERT INTO pack_tarballs (issue_slug, tar_gz, digest, bytes, created_at, tree_digest)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (issue_slug) DO UPDATE SET
+             tar_gz = excluded.tar_gz, digest = excluded.digest, bytes = excluded.bytes,
+             created_at = excluded.created_at, tree_digest = excluded.tree_digest",
+    )
+    .bind(&slug)
+    .bind(encoded.tarball())
+    .bind(encoded.tarball_digest())
+    .bind(i64::try_from(encoded.tarball().len()).context("branch pack size")?)
+    .bind(&now)
+    .bind(tree_digest.as_str())
+    .execute(&mut *tx)
+    .await
+    .context("adopt_draft_branch_launch: copy branch pack")?;
+
+    attach(&mut tx, key, attached).await?;
+    tx.commit()
+        .await
+        .context("adopt_draft_branch_launch: commit")?;
+    Ok(AdoptDraftOutcome::Adopted)
+}
+
 /// Mint one registered launch. The registry row is re-read `FOR SHARE`, and the launch is refused
 /// unless it still serves the schema and holds the revision the endpoint authorized, so the pack
 /// copied to the launch is the one its values were validated against.

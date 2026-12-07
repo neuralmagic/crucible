@@ -446,6 +446,8 @@ pub struct RunView {
     pub pack_source: Option<PackSource>,
     /// What the last pull or save said.
     pub draft_note: Option<Result<String, String>>,
+    /// Optional git commit message attached to the next draft save.
+    pub draft_commit_msg: TextEdit,
     /// Where the last brief for an agent was written, or why it was not.
     pub handoff_note: Option<Result<PathBuf, String>>,
 }
@@ -576,6 +578,8 @@ pub struct App {
     opening: Option<Open>,
     /// The editor command field in Settings.
     pub editor_command: TextEdit,
+    pub commit_editor_command: TextEdit,
+    pub commit_msg_pending: std::sync::Arc<std::sync::Mutex<Option<Result<String, String>>>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub forge: std::collections::BTreeMap<forge::Account, forge::session::Session>,
     #[cfg(not(target_arch = "wasm32"))]

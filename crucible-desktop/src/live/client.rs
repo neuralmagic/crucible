@@ -241,9 +241,9 @@ impl Client {
         });
     }
 
-    /// Save `working` as its draft's next version.
-    pub fn save(&self, working: Working) {
-        self.start(Action::Save(working));
+    /// Save `working` as its draft's next version, with an optional git commit message.
+    pub fn save(&self, working: Working, message: Option<String>) {
+        self.start(Action::Save { working, message });
     }
 
     /// Connect again with whatever crux's config now holds.
