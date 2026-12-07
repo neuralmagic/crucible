@@ -18,7 +18,7 @@ anyhow.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.23"
 clap.workspace = true
-crucible-crypto = { path = "../crucible-crypto", features = ["jwt"] }
+crucible-crypto = { path = "../crucible-crypto", features = ["jwt", "spiffe-mtls"] }
 crucible-mcp-auth = { path = "../crucible-mcp-auth", features = ["kube"] }
 crucible-mcp-skills = { path = "../crucible-mcp-skills" }
 flate2 = "1"

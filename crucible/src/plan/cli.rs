@@ -947,6 +947,7 @@ pub fn run(
                 agent_cmd,
                 env: crucible::host_env::HostEnv::inherited(),
                 buildit_socket: None,
+                kueue_tunnel_proxy: None,
                 task_servers: Vec::new(),
                 github: false,
                 model_route: Some(crate::plan::route::model_attempt_from_env),

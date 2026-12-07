@@ -10,6 +10,8 @@ pub mod gcp;
 pub mod hmac;
 #[cfg(feature = "jwt")]
 pub mod jwt;
+#[cfg(feature = "spiffe-mtls")]
+pub mod spiffe_mtls;
 #[cfg(feature = "tonic-mtls")]
 pub mod tonic_mtls;
 #[cfg(feature = "rcgen")]

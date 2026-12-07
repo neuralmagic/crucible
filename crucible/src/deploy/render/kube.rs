@@ -930,6 +930,47 @@ impl Renderer<'_> {
                 value: Some(self.profile.cluster.spiffe_socket().to_string()),
                 ..Default::default()
             });
+            if let Some(kueue) = &self.profile.kueue
+                && let Some(td) = &kueue.tunnel_trust_domain
+            {
+                env.push(core::EnvVar {
+                    name: crate::openshell::kueue_tunnel::ENV_TUNNEL_TRUST_DOMAIN.to_string(),
+                    value: Some(td.clone()),
+                    ..Default::default()
+                });
+                env.push(core::EnvVar {
+                    name: crate::openshell::kueue_tunnel::ENV_TUNNEL_CLUSTER_DOMAIN.to_string(),
+                    value: Some(kueue.cluster_domain.clone()),
+                    ..Default::default()
+                });
+                let ns_csv = kueue
+                    .workload_namespaces
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                env.push(core::EnvVar {
+                    name: crate::openshell::kueue_tunnel::ENV_TUNNEL_NAMESPACES.to_string(),
+                    value: Some(ns_csv),
+                    ..Default::default()
+                });
+                if let Some(mode) = &kueue.expose_mode
+                    && mode == "ghostunnel"
+                {
+                    env.push(core::EnvVar {
+                        name: crate::openshell::kueue_tunnel::ENV_TUNNEL_BACKEND.to_string(),
+                        value: Some("ghostunnel".to_string()),
+                        ..Default::default()
+                    });
+                }
+                if let Some(port) = kueue.tunnel_port {
+                    env.push(core::EnvVar {
+                        name: crate::openshell::kueue_tunnel::ENV_TUNNEL_PORT.to_string(),
+                        value: Some(port.to_string()),
+                        ..Default::default()
+                    });
+                }
+            }
         }
 
         // Generic pod env from secrets (e.g. the backend's Vertex ADC), names are the profile's.
@@ -1609,6 +1650,22 @@ exit $rc
                                     ..Default::default()
                                 }
                             }))
+                            .chain(
+                                (self.profile.cluster.loop_svid
+                                    && self
+                                        .profile
+                                        .kueue
+                                        .as_ref()
+                                        .and_then(|k| k.tunnel_trust_domain.as_ref())
+                                        .is_some())
+                                .then_some(networking::NetworkPolicyPort {
+                                    port: Some(IntOrString::Int(
+                                        crate::openshell::kueue_tunnel::DEFAULT_PROXY_PORT.into(),
+                                    )),
+                                    protocol: Some("TCP".to_string()),
+                                    ..Default::default()
+                                }),
+                            )
                             .chain(mcp_ports)
                             .collect(),
                     ),

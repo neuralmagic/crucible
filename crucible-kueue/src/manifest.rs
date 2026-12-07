@@ -166,6 +166,11 @@ pub enum ManifestError {
     ExposeKind { kind: &'static str },
     #[error("expose takes 1 to {MAX_EXPOSED_PORTS} distinct ports from 1 to 65535, got {got:?}")]
     ExposePorts { got: Vec<u16> },
+    #[error("expose is refused in {mode} mode: {reason}")]
+    ExposeTunnelUnavailable {
+        mode: &'static str,
+        reason: &'static str,
+    },
     #[error("results takes a Job, whose pods end; a {kind}'s files are not collected")]
     ResultsKind { kind: &'static str },
     #[error(
@@ -249,6 +254,8 @@ pub struct Normalized {
     pub pod_sets: Vec<PodSet>,
     /// The ports a Service of the workload's name exposes; none, no Service.
     pub expose: Vec<u16>,
+    pub tunnel_port: Option<u16>,
+    pub tunnel_backend: Option<crate::tunnel::TunnelBackend>,
     pub plan_hash: String,
     /// What the server added to the manifest beyond its own labels and defaults, for the plan.
     pub server_changes: Vec<String>,
@@ -363,18 +370,45 @@ impl Normalized {
         if self.kind == WorkloadKind::LeaderWorkerSet {
             selector.insert(LWS_WORKER_INDEX_LABEL.to_string(), json!("0"));
         }
-        let ports: Vec<Value> = self
-            .expose
-            .iter()
-            .map(|port| {
-                json!({"name": format!("port-{port}"), "port": port, "targetPort": port, "protocol": "TCP"})
-            })
-            .collect();
+        let ports: Vec<Value> = match (self.tunnel_port, self.tunnel_backend) {
+            (Some(base), Some(crate::tunnel::TunnelBackend::Ghostunnel)) => self
+                .expose
+                .iter()
+                .enumerate()
+                .map(|(idx, &port)| {
+                    let target = base.saturating_add(u16::try_from(idx).unwrap_or(0));
+                    json!({"name": format!("tunnel-{port}"), "port": port, "targetPort": target, "protocol": "TCP"})
+                })
+                .collect(),
+            (Some(port), _) => vec![
+                json!({"name": "tunnel", "port": port, "targetPort": port, "protocol": "TCP"}),
+            ],
+            (None, _) => self
+                .expose
+                .iter()
+                .map(|port| {
+                    json!({"name": format!("port-{port}"), "port": port, "targetPort": port, "protocol": "TCP"})
+                })
+                .collect(),
+        };
         let mut metadata = json!({
             "name": self.name,
             "namespace": namespace,
             "labels": self.object.pointer("/metadata/labels").cloned().unwrap_or_else(|| json!({})),
         });
+        if self.tunnel_port.is_some() {
+            let ports_csv: String = self
+                .expose
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let backend = self.tunnel_backend.unwrap_or_default().as_str();
+            metadata["annotations"] = json!({
+                "crucible.dev/tunnel-ports": ports_csv,
+                "crucible.dev/tunnel-backend": backend,
+            });
+        }
         if let Some(uid) = owner_uid {
             metadata["ownerReferences"] = json!([{
                 "apiVersion": self.kind.api_version(),
@@ -636,6 +670,8 @@ pub fn normalize(
         kind,
         name,
         expose: Vec::new(),
+        tunnel_port: None,
+        tunnel_backend: None,
         object,
         pod_sets,
         plan_hash,

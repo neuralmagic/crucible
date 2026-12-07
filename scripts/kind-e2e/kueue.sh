@@ -29,6 +29,7 @@ cluster            = "hub"
 namespace          = "$KUEUE_NS"
 workload_namespace = "$WORKLOAD_NS"
 shared_namespaces  = ["$WORKLOAD_NS"]
+expose_mode        = "plaintext"
 PROFILE
 
 log "[KQ] deploying crucible-kueue in $KUEUE_NS, trusting $ISSUER"

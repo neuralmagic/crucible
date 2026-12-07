@@ -108,7 +108,7 @@ crucible-broker = { path = "../crucible-broker" }
 # The shared turn-result wire contract: the AgentEvent NDJSON types, the marker literals, the
 # managed-by label, and the kubelet-captured envelope, one source, no cross-crate drift.
 crucible-contract = { path = "../crucible-contract" }
-crucible-crypto = { path = "../crucible-crypto", features = ["tonic-mtls", "gcp"] }
+crucible-crypto = { path = "../crucible-crypto", features = ["tonic-mtls", "spiffe-mtls", "gcp"] }
 # Git-as-memory for the loop workspace (stage/commit/reset/clean via libgit2). git2 stays a direct
 # dep here too, selftest.rs/publish.rs/identity.rs/manifest.rs use it directly for other work.
 crucible-vcs = { path = "../crucible-vcs" }

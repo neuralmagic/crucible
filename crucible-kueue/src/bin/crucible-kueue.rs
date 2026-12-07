@@ -7,6 +7,7 @@ use crucible_kueue::config::{
     self, ClaimMap, Config, Hardware, Labels, Lifetimes, Ownership, PullSecret, QueueVerb,
 };
 use crucible_kueue::profile::Profile;
+use crucible_kueue::tunnel::{self, ExposeMode, TunnelBackend, TunnelConfig};
 use crucible_mcp_auth::policy::ToolPolicy;
 use crucible_mcp_auth::server::{JwksTls, TrustedIssuer};
 use std::io::IsTerminal;
@@ -236,6 +237,40 @@ struct Cli {
         help = "Declarative TOML policy mapping principals to hardware pools and GPU concurrency caps; hot-reloaded on change"
     )]
     concurrency_policy: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_EXPOSE_MODE",
+        value_enum,
+        default_value = "tunnel",
+        help = "How `expose` serves workload ports: `tunnel` (default, SPIRE mTLS), `ghostunnel`, or `plaintext` (opt-in naked ClusterIP)"
+    )]
+    expose_mode: ExposeMode,
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_TUNNEL_TRUST_DOMAIN",
+        help = "SPIRE trust domain for encrypted workload tunnels; required when --expose-mode is tunnel or ghostunnel"
+    )]
+    tunnel_trust_domain: Option<String>,
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_TUNNEL_IMAGE",
+        help = "Image holding the tunnel sidecar binary; defaults to --results-image for `tunnel`"
+    )]
+    tunnel_image: Option<String>,
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_TUNNEL_SPIFFE_SOCKET",
+        default_value = tunnel::DEFAULT_SPIFFE_SOCKET,
+        help = "SPIFFE Workload API socket path mounted in the tunnel sidecar"
+    )]
+    tunnel_spiffe_socket: String,
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_TUNNEL_PORT",
+        default_value_t = tunnel::DEFAULT_TUNNEL_PORT,
+        help = "Port the SPIRE tunnel sidecar listens on and the workload Service exposes"
+    )]
+    tunnel_port: u16,
 }
 
 #[derive(clap::Subcommand)]
@@ -248,6 +283,19 @@ enum Command {
         /// Write the files' names and sizes alone when they total more than this.
         #[arg(long)]
         max_bytes: u64,
+    },
+    #[command(
+        about = "Run in an exposed workload's pod: terminate SPIRE mTLS from the owning run and forward to local exposed ports"
+    )]
+    TunnelServer {
+        #[arg(long, default_value = "0.0.0.0:8443")]
+        bind: String,
+        #[arg(long, default_value = tunnel::DEFAULT_SPIFFE_SOCKET)]
+        spiffe_socket: PathBuf,
+        #[arg(long = "allow-peer", required = true)]
+        allow_peers: Vec<String>,
+        #[arg(long = "allow-port", required = true)]
+        allow_ports: Vec<u16>,
     },
 }
 
@@ -319,6 +367,25 @@ impl Cli {
                 image,
                 max_bytes: self.results_max_bytes,
             }),
+            expose_mode: self.expose_mode,
+            tunnel: self
+                .expose_mode
+                .backend()
+                .zip(self.tunnel_trust_domain.clone())
+                .and_then(|(backend, trust_domain)| {
+                    let image = self.tunnel_image.clone().or_else(|| {
+                        (backend == TunnelBackend::Crucible)
+                            .then(|| self.results_image.clone())
+                            .flatten()
+                    })?;
+                    Some(TunnelConfig {
+                        backend,
+                        image,
+                        trust_domain,
+                        spiffe_socket: self.tunnel_spiffe_socket.clone(),
+                        port: self.tunnel_port,
+                    })
+                }),
             cluster_hardware: Vec::new(),
             storage_class_details: Vec::new(),
         })
@@ -338,6 +405,34 @@ async fn main() -> anyhow::Result<()> {
         return collector::collect(dir.clone(), *max_bytes)
             .await
             .context("collecting results");
+    }
+    if let Some(Command::TunnelServer {
+        bind,
+        spiffe_socket,
+        allow_peers,
+        allow_ports,
+    }) = &cli.command
+    {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "info".into()),
+            )
+            .with_writer(std::io::stderr)
+            .with_ansi(std::io::stderr().is_terminal())
+            .init();
+        let peers = allow_peers
+            .iter()
+            .map(|p| crucible_crypto::spiffe_mtls::SpiffeId::parse(p))
+            .collect::<Result<Vec<_>, _>>()
+            .context("parsing --allow-peer SPIFFE IDs")?;
+        let store =
+            crucible_crypto::spiffe_mtls::SvidStore::watch_workload_api(spiffe_socket, None)
+                .await
+                .context("loading workload X.509-SVID from SPIFFE Workload API")?;
+        return tunnel::serve(bind, store, peers, allow_ports.clone())
+            .await
+            .context("running SPIRE tunnel server");
     }
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -366,7 +461,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("discovering the cluster's Kueue API version")?;
     tracing::info!(version = kueue.as_str(), "kueue api");
-    if config.results.is_some() {
+    if config.results.is_some() || config.tunnel.is_some() {
         let version = client
             .apiserver_version()
             .await
@@ -374,9 +469,10 @@ async fn main() -> anyhow::Result<()> {
         if !collector::runs_sidecars(&version.major, &version.minor) {
             tracing::warn!(
                 version = %version.git_version,
-                "results need the sidecar containers of Kubernetes 1.29; refusing them"
+                "results and SPIRE tunnels need the sidecar containers of Kubernetes 1.29; disabling them"
             );
             config.results = None;
+            config.tunnel = None;
         }
     }
     let kinds = crucible_kueue::kinds::installed(&client)
