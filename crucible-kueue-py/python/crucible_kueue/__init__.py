@@ -576,19 +576,33 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         """
         captured: list[tuple[str, str]] = []
         handle = _open_log_file(dest) if dest is not None else None
+        cursor = _LogCursor()
 
-        async def pump() -> None:
-            async for pod, line in self.follow_logs(
-                kind,
-                name,
-                namespace=namespace,
-                container=container,
-                window_seconds=window_seconds,
-            ):
+        def emit(reply: Json) -> None:
+            for pod, line in cursor.consume(reply):
                 if handle is not None:
                     handle.write(f"{pod} {line}\n")
                 else:
                     captured.append((pod, line))
+
+        async def pump() -> None:
+            while True:
+                try:
+                    reply = await self.workload_logs(
+                        kind,
+                        name,
+                        namespace=namespace,
+                        container=container,
+                        follow_seconds=window_seconds,
+                        since_time=cursor.since,
+                        timestamps=True,
+                        max_bytes=_MAX_LOG_BYTES,
+                    )
+                except ToolError as error:
+                    if error.status == "not_found":
+                        return
+                    raise
+                emit(reply)
 
         task = asyncio.create_task(pump())
         body_failed = False
@@ -605,10 +619,28 @@ class AsyncClient(_Tools[Awaitable[Json]]):
                 pass
             except Exception:
                 if not body_failed:
+                    if handle is not None:
+                        handle.close()
                     raise
-            finally:
-                if handle is not None:
-                    handle.close()
+            try:
+                reply = await self.workload_logs(
+                    kind,
+                    name,
+                    namespace=namespace,
+                    container=container,
+                    since_time=cursor.since,
+                    timestamps=True,
+                    max_bytes=_MAX_LOG_BYTES,
+                )
+            except ToolError as error:
+                if error.status != "not_found" and not body_failed:
+                    if handle is not None:
+                        handle.close()
+                    raise
+            else:
+                emit(reply)
+            if handle is not None:
+                handle.close()
 
 
 class Client(_Tools[Json]):
@@ -814,15 +846,28 @@ class Client(_Tools[Json]):
         """
         captured: list[tuple[str, str]] = []
         handle = _open_log_file(dest) if dest is not None else None
+        cursor = _LogCursor()
         stop = threading.Event()
         lock = threading.Lock()
         closed = False
         failure: list[BaseException] = []
 
+        def emit(reply: Json) -> bool:
+            with lock:
+                if closed:
+                    return False
+                for pod, line in cursor.consume(reply):
+                    if handle is not None:
+                        handle.write(f"{pod} {line}\n")
+                    else:
+                        captured.append((pod, line))
+                return True
+
         def pump() -> None:
-            cursor = _LogCursor()
             try:
                 while not stop.is_set():
+                    with lock:
+                        since = cursor.since
                     try:
                         reply = self.workload_logs(
                             kind,
@@ -830,7 +875,7 @@ class Client(_Tools[Json]):
                             namespace=namespace,
                             container=container,
                             follow_seconds=window_seconds,
-                            since_time=cursor.since,
+                            since_time=since,
                             timestamps=True,
                             max_bytes=_MAX_LOG_BYTES,
                         )
@@ -838,14 +883,8 @@ class Client(_Tools[Json]):
                         if error.status == "not_found":
                             return
                         raise
-                    for pod, line in cursor.consume(reply):
-                        with lock:
-                            if closed:
-                                return
-                            if handle is not None:
-                                handle.write(f"{pod} {line}\n")
-                            else:
-                                captured.append((pod, line))
+                    if not emit(reply):
+                        return
             except BaseException as error:
                 if not stop.is_set():
                     failure.append(error)
@@ -861,6 +900,23 @@ class Client(_Tools[Json]):
         finally:
             stop.set()
             thread.join(timeout=1.0)
+            with lock:
+                since = cursor.since
+            try:
+                reply = self.workload_logs(
+                    kind,
+                    name,
+                    namespace=namespace,
+                    container=container,
+                    since_time=since,
+                    timestamps=True,
+                    max_bytes=_MAX_LOG_BYTES,
+                )
+            except ToolError as error:
+                if error.status != "not_found":
+                    failure.append(error)
+            else:
+                emit(reply)
             with lock:
                 closed = True
                 if handle is not None:

@@ -438,7 +438,12 @@ fn hub_create_session(
     label: &str,
 ) -> Result<String> {
     let crux_str = crux_bin.to_string_lossy();
-    let mut new_args: Vec<&str> = vec![
+    let attach_script = if has_token {
+        "while true; do \"$1\" --url \"$2\" attach \"$3\" --mux tmux && break; printf 'waiting for runner pod attach...\\n'; sleep 2; done"
+    } else {
+        "while true; do \"$1\" --config /dev/null --url \"$2\" attach \"$3\" --mux tmux && break; printf 'waiting for runner pod attach...\\n'; sleep 2; done"
+    };
+    let new_args: Vec<&str> = vec![
         "-S",
         unix_endpoint,
         "session",
@@ -448,12 +453,14 @@ fn hub_create_session(
         "--keep-open",
         "--json",
         "--",
+        "sh",
+        "-c",
+        attach_script,
+        "_",
         &crux_str,
+        ctrl_url,
+        run_id,
     ];
-    if !has_token {
-        new_args.extend(["--config", "/dev/null"]);
-    }
-    new_args.extend(["--url", ctrl_url, "attach", run_id, "--mux", "tmux"]);
     let out = std::process::Command::new(rex_bin)
         .args(&new_args)
         .output()
@@ -477,9 +484,9 @@ fn hub_create_session(
     }
 
     let graph_script = if has_token {
-        "while true; do printf '\\033[H\\033[2J'; \"$1\" --url \"$2\" graph \"$3\" 2>&1 || true; sleep 2; done"
+        "while true; do out=$(\"$1\" --url \"$2\" graph \"$3\" 2>&1); rc=$?; printf '\\033[H\\033[2J'; if [ \"$rc\" -eq 0 ]; then printf '%s\\n' \"$out\"; else printf 'waiting for task graph...\\n'; fi; sleep 2; done"
     } else {
-        "while true; do printf '\\033[H\\033[2J'; \"$1\" --config /dev/null --url \"$2\" graph \"$3\" 2>&1 || true; sleep 2; done"
+        "while true; do out=$(\"$1\" --config /dev/null --url \"$2\" graph \"$3\" 2>&1); rc=$?; printf '\\033[H\\033[2J'; if [ \"$rc\" -eq 0 ]; then printf '%s\\n' \"$out\"; else printf 'waiting for task graph...\\n'; fi; sleep 2; done"
     };
     let graph_out = std::process::Command::new(rex_bin)
         .args([
