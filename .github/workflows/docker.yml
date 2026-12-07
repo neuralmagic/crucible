@@ -230,7 +230,6 @@ jobs:
         with:
           images: |
             ghcr.io/${{ github.repository }}-jira
-            ${{ env.QUAY }}/${{ github.event.repository.name }}-jira
           tags: |
             type=sha,format=short
             type=ref,event=tag
