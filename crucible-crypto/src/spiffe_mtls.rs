@@ -660,7 +660,7 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(err, SpiffeMtlsError::UnauthorizedPeer { .. }));
         });
-        let _ = connect_mtls(&intruder_store, cli_io2, &server_id).await;
+        let _cli2 = connect_mtls(&intruder_store, cli_io2, &server_id).await;
         srv_task2.await.unwrap();
     }
 }
