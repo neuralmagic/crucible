@@ -107,7 +107,7 @@ files. `whoami` answers `results_max_bytes`, or null on a server that collects n
 
 ## Environments
 
-An environment is a disposable vcluster (ADR-0083) for running against a platform
+An environment is a disposable vcluster for running against a platform
 the cluster does not run: its own API server, CRDs and controllers in one host namespace, its pods
 on the host's nodes. The server provisions it through the LLMWorkloadEnvironment operator
 (`llm.redhat.com/v1alpha1`, mode `VCluster`) and reads the guest's kubeconfig on each call from

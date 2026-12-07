@@ -55,7 +55,6 @@ pub struct Config {
     pub tunnel: Option<TunnelConfig>,
     pub cluster_hardware: Vec<crate::hardware::ClusterAccelerator>,
     pub storage_class_details: Vec<crate::hardware::StorageClassInfo>,
-    /// The most environments one run may hold at a time.
     pub max_environments_per_run: usize,
 }
 

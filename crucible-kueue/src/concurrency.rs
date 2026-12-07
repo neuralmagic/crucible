@@ -1130,8 +1130,6 @@ impl CallHook for ConcurrencyHook {
     }
 }
 
-/// Whether a call's queue is the policy's to choose. An environment's pods queue through the
-/// ClusterQueue it was created with, so a workload submitted into one is already bounded.
 fn bounded(tool: &str, args: &Map<String, Value>) -> bool {
     let in_environment = args
         .get("environment")
@@ -1144,8 +1142,6 @@ fn bounded(tool: &str, args: &Map<String, Value>) -> bool {
     }
 }
 
-/// The ClusterQueues a LocalQueue the hook did not make points at. The hook's own LocalQueue
-/// has its ClusterQueue's name; any other is someone else's, such as an environment's.
 fn held_elsewhere(queues: &[LocalQueue]) -> HashSet<String> {
     queues
         .iter()

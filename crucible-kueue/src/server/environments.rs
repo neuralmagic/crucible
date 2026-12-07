@@ -18,36 +18,49 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct EnvironmentCreateArgs {
-    /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
     #[serde(default)]
+    #[schemars(
+        description = "Namespace to act in. A run's token is bound to its own; a person names one they may use."
+    )]
     pub namespace: Option<String>,
-    /// The environment's name, a DNS label the workload tools take as environment.
+    #[schemars(
+        description = "The environment's name, a DNS label the workload tools take as environment."
+    )]
     pub name: String,
-    /// LocalQueue in the namespace whose ClusterQueue admits the environment's pods.
+    #[schemars(
+        description = "LocalQueue in the namespace whose ClusterQueue admits the environment's pods."
+    )]
     pub queue: String,
-    /// How long the environment lives, in seconds (default 4 hours, at least 15 minutes, at
-    /// most 12 hours); then it and everything in it is deleted.
     #[serde(default)]
+    #[schemars(
+        description = "How long the environment lives, in seconds (default 4 hours, at least 15 minutes, at most 12 hours); then it and everything in it is deleted."
+    )]
     pub duration_seconds: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct EnvironmentRef {
-    /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
     #[serde(default)]
+    #[schemars(
+        description = "Namespace to act in. A run's token is bound to its own; a person names one they may use."
+    )]
     pub namespace: Option<String>,
-    /// The environment's name.
+    #[schemars(description = "The environment's name.")]
     pub name: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct EnvironmentApplyArgs {
-    /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
     #[serde(default)]
+    #[schemars(
+        description = "Namespace to act in. A run's token is bound to its own; a person names one they may use."
+    )]
     pub namespace: Option<String>,
-    /// The environment's name.
+    #[schemars(description = "The environment's name.")]
     pub name: String,
-    /// Objects to apply, each a JSON object with apiVersion, kind and metadata.name.
+    #[schemars(
+        description = "Objects to apply, each a JSON object with apiVersion, kind and metadata.name."
+    )]
     pub objects: Vec<Value>,
 }
 
@@ -64,6 +77,17 @@ impl KueueMcp {
         };
         let guest = environment::guest(&obj, self.kubeconfig(&obj).await?).await?;
         if access == Access::Write {
+            if !self.admits(guest.backing.as_str()).await? {
+                return Err(EnvError::NotReady {
+                    name: guest.environment,
+                    reason: format!(
+                        "namespace {} has no LocalQueue {}, so this cluster's Kueue would not admit the environment's pods; the LLMWorkloadEnvironment operator's Kueue integration must be on",
+                        guest.backing,
+                        environment::OPERATOR_QUEUE
+                    ),
+                }
+                .into());
+            }
             self.guest_policies(&guest).await?;
         }
         Ok(c.in_guest(guest, Namespace::parse(environment::GUEST_NAMESPACE)?))
@@ -121,8 +145,6 @@ impl KueueMcp {
         Ok(obj)
     }
 
-    /// The guest's administrator kubeconfig, from the Secret the operator names beside the
-    /// environment, or from the status of an operator that publishes none.
     async fn kubeconfig(&self, obj: &LLMWorkloadEnvironment) -> Result<Vec<u8>, ToolError> {
         let Some(secret) = environment::kubeconfig_secret(obj) else {
             return Ok(environment::inline_kubeconfig(obj)?);
@@ -145,7 +167,6 @@ impl KueueMcp {
             })
     }
 
-    /// Refuses a run that already holds as many environments as one run may.
     async fn room_for(
         &self,
         c: &Caller,
@@ -188,8 +209,6 @@ impl KueueMcp {
         Ok(())
     }
 
-    /// Whether the host's Kueue will admit the environment's pods: the operator's LocalQueue
-    /// is in the backing namespace.
     async fn admits(&self, backing: &str) -> Result<bool, ToolError> {
         match kueue::get::<LocalQueue>(
             &self.client,
@@ -304,6 +323,8 @@ impl KueueMcp {
                     } else if let Err(e) = environment::guest(&obj, self.kubeconfig(&obj).await?).await?.client.apiserver_version().await {
                         problems.push(format!("the guest API did not answer: {e}"));
                     }
+                } else {
+                    problems.push("status names no backing namespace".into());
                 }
                 let mut body = serde_json::to_value(&reported).map_err(|source| KubeError::Decode {
                     what: format!("{} {}", environment::KIND, args.name),

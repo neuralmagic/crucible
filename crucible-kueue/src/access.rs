@@ -303,7 +303,6 @@ fn referenced(manifest: &Value) -> (Vec<String>, Vec<String>) {
     (secrets, claims)
 }
 
-/// The checks for an `environment_*` tool, or for a workload tool acting in an environment.
 #[cfg(feature = "environments")]
 fn environment_checks(
     c: &Checks,
@@ -938,8 +937,6 @@ mod tests {
         ));
     }
 
-    /// In an environment the object lives in the guest, so what the caller needs on the host is
-    /// the environment itself: reading it to observe, changing it to act.
     #[cfg(feature = "environments")]
     #[test]
     fn a_workload_call_in_an_environment_is_checked_on_the_environment() {

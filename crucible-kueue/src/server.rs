@@ -556,14 +556,16 @@ pub struct PlanArgs {
     /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
     #[serde(default)]
     pub namespace: Option<String>,
-    /// An environment in the namespace (environment_create) to act in instead of the namespace
-    /// itself: the workload goes to the guest's `default` namespace and the environment's queue.
     #[serde(default)]
     #[cfg_attr(not(feature = "environments"), schemars(skip))]
+    #[schemars(
+        description = "An environment in the namespace (environment_create) to act in instead of the namespace itself: the workload goes to the guest's `default` namespace and the environment's queue."
+    )]
     pub environment: Option<String>,
-    /// LocalQueue name in the namespace acted in (queues_list lists them); in an environment,
-    /// omit it for the environment's own.
     #[serde(default)]
+    #[schemars(
+        description = "LocalQueue name in the namespace acted in (queues_list lists them); in an environment, omit it for the environment's own."
+    )]
     pub queue: String,
     /// The workload as a JSON object: batch/v1 Job, ray.io/v1 RayJob, leaderworkerset.x-k8s.io/v1
     /// LeaderWorkerSet, apps/v1 Deployment, apps/v1 StatefulSet, jobset.x-k8s.io/v1alpha2 JobSet,
@@ -594,10 +596,11 @@ pub struct SubmitArgs {
     /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
     #[serde(default)]
     pub namespace: Option<String>,
-    /// An environment in the namespace (environment_create) to act in instead of the namespace
-    /// itself: the workload goes to the guest's `default` namespace and the environment's queue.
     #[serde(default)]
     #[cfg_attr(not(feature = "environments"), schemars(skip))]
+    #[schemars(
+        description = "An environment in the namespace (environment_create) to act in instead of the namespace itself: the workload goes to the guest's `default` namespace and the environment's queue."
+    )]
     pub environment: Option<String>,
     /// LocalQueue name, the same one passed to workload_plan.
     #[serde(default)]
@@ -619,10 +622,11 @@ pub struct WorkloadRef {
     /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
     #[serde(default)]
     pub namespace: Option<String>,
-    /// An environment in the namespace (environment_create) to act in instead of the namespace
-    /// itself: the workload goes to the guest's `default` namespace and the environment's queue.
     #[serde(default)]
     #[cfg_attr(not(feature = "environments"), schemars(skip))]
+    #[schemars(
+        description = "An environment in the namespace (environment_create) to act in instead of the namespace itself: the workload goes to the guest's `default` namespace and the environment's queue."
+    )]
     pub environment: Option<String>,
     /// The submitted object's kind.
     pub kind: WorkloadKind,
@@ -635,10 +639,11 @@ pub struct StatusArgs {
     /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
     #[serde(default)]
     pub namespace: Option<String>,
-    /// An environment in the namespace (environment_create) to act in instead of the namespace
-    /// itself: the workload goes to the guest's `default` namespace and the environment's queue.
     #[serde(default)]
     #[cfg_attr(not(feature = "environments"), schemars(skip))]
+    #[schemars(
+        description = "An environment in the namespace (environment_create) to act in instead of the namespace itself: the workload goes to the guest's `default` namespace and the environment's queue."
+    )]
     pub environment: Option<String>,
     /// The submitted object's kind.
     pub kind: WorkloadKind,
@@ -664,10 +669,11 @@ pub struct LogArgs {
     /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
     #[serde(default)]
     pub namespace: Option<String>,
-    /// An environment in the namespace (environment_create) to act in instead of the namespace
-    /// itself: the workload goes to the guest's `default` namespace and the environment's queue.
     #[serde(default)]
     #[cfg_attr(not(feature = "environments"), schemars(skip))]
+    #[schemars(
+        description = "An environment in the namespace (environment_create) to act in instead of the namespace itself: the workload goes to the guest's `default` namespace and the environment's queue."
+    )]
     pub environment: Option<String>,
     /// The submitted object's kind.
     pub kind: WorkloadKind,
@@ -724,10 +730,11 @@ pub struct ScaleArgs {
     /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
     #[serde(default)]
     pub namespace: Option<String>,
-    /// An environment in the namespace (environment_create) to act in instead of the namespace
-    /// itself: the workload goes to the guest's `default` namespace and the environment's queue.
     #[serde(default)]
     #[cfg_attr(not(feature = "environments"), schemars(skip))]
+    #[schemars(
+        description = "An environment in the namespace (environment_create) to act in instead of the namespace itself: the workload goes to the guest's `default` namespace and the environment's queue."
+    )]
     pub environment: Option<String>,
     /// Deployment or StatefulSet.
     pub kind: WorkloadKind,
@@ -967,8 +974,6 @@ impl KueueMcp {
         }
     }
 
-    /// The request's caller, in `environment`'s guest when one is named. A write needs the
-    /// environment to be this run's and puts the server's guest policies in place first.
     async fn resolve(
         &self,
         parts: &http::request::Parts,
@@ -1001,8 +1006,6 @@ impl KueueMcp {
             .map_err(refused)
     }
 
-    /// The cluster a call's objects, pods, events and logs live in: its environment's guest, or
-    /// the host.
     fn objects(&self, c: &Caller) -> kube::Client {
         c.guest
             .as_ref()
@@ -1559,7 +1562,9 @@ impl KueueMcp {
         r: &WorkloadRef,
         active: bool,
     ) -> Result<Value, ToolError> {
-        if !r.kind.is_scalable() && r.kind.admission() == manifest::Admission::PerPod {
+        if !r.kind.is_scalable()
+            && (caller.guest.is_some() || r.kind.admission() == manifest::Admission::PerPod)
+        {
             return Err(ToolError::NotStoppable {
                 kind: r.kind.kind(),
             });
@@ -3257,6 +3262,11 @@ pub fn instructions(cfg: &Config, kinds: &[WorkloadKind]) -> String {
             " Exposed workloads are served exclusively over a SPIRE mTLS tunnel (no plaintext ClusterIP): reach http://<service.host>:<port> via the HTTP CONNECT proxy in $CRUCIBLE_KUEUE_TUNNEL_PROXY (e.g. `curl --proxy \"$CRUCIBLE_KUEUE_TUNNEL_PROXY\" http://<host>:<port>/...`).".to_string()
         }
     };
+    let environments_note = if cfg!(feature = "environments") {
+        " To run against a platform this cluster does not run (its own CRDs and controllers, such as a given KServe release), environment_create makes a disposable vcluster whose pods queue here; wait for environment_status to answer ready, install the platform with environment_apply, pass environment to the workload tools, and environment_delete it when done."
+    } else {
+        ""
+    };
     let mut domains: Vec<&str> = vec![cfg.labels.domain.as_str()];
     domains.extend(lists.reserved_domains.iter().map(String::as_str));
     format!(
@@ -3267,8 +3277,7 @@ workload_status answers a summary by default with next_action, the pods with pro
 {results}{tunnel_note} \
 {lifetime} {control} \
 Manifests are allowlisted (profile {}): {}, and labels or annotations reserved for {} are refused. {storage} \
-Kueue chooses the node; pin hardware with a nodeSelector only when hardware_describe shows the flavor spans several GPU products. \
-To run against a platform this cluster does not run (its own CRDs and controllers, such as a given KServe release), environment_create makes a disposable vcluster whose pods queue here; wait for environment_status to answer ready, install the platform with environment_apply, pass environment to the workload tools, and environment_delete it when done.",
+Kueue chooses the node; pin hardware with a nodeSelector only when hardware_describe shows the flavor spans several GPU products.{environments_note}",
         names.join(", "),
         cfg.profile.name,
         refused.join(", "),
@@ -4496,5 +4505,51 @@ mod tests {
         )
         .await;
         assert_eq!(sibling, "");
+    }
+
+    #[test]
+    fn instructions_describe_environments_only_when_the_feature_is_enabled() {
+        let text = instructions(&Config::default(), &[WorkloadKind::Job]);
+        assert_eq!(
+            text.contains("environment_create"),
+            cfg!(feature = "environments")
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_a_non_scalable_workload_in_an_environment_is_refused() {
+        let client =
+            kube::Client::try_from(kube::Config::new("https://guest.invalid".parse().unwrap()))
+                .unwrap();
+        let mcp = KueueMcp::new(
+            client.clone(),
+            KueueVersion::V1beta1,
+            Arc::new(Config::default()),
+            Arc::new(vec![WorkloadKind::Job]),
+            Arc::new(Namespaces::new(
+                client.clone(),
+                KueueVersion::V1beta1,
+                Vec::new(),
+                None,
+            )),
+        );
+        let guest = crate::caller::Guest {
+            environment: "kserve".into(),
+            client,
+            backing: Namespace::parse("env-kserve").unwrap(),
+            queue: QueueName::parse("default").unwrap(),
+        };
+        let caller = Caller::for_test().in_guest(guest, Namespace::parse("default").unwrap());
+        let r = WorkloadRef {
+            namespace: None,
+            environment: Some("kserve".into()),
+            kind: WorkloadKind::Job,
+            name: "j".into(),
+        };
+        let err = mcp.set_active(&caller, &r, false).await.unwrap_err();
+        assert!(
+            matches!(err, ToolError::NotStoppable { kind: "Job" }),
+            "{err:?}"
+        );
     }
 }

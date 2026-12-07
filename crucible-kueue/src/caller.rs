@@ -237,7 +237,6 @@ pub struct Caller {
     pub launched_by: Launcher,
     pub kube_user: String,
     pub pull_secrets: Vec<PullSecret>,
-    /// The environment the call acts in; `namespace` is then the guest's.
     pub guest: Option<Guest>,
     pub served: Served,
 }
@@ -263,9 +262,6 @@ impl fmt::Debug for Guest {
 }
 
 impl Guest {
-    /// The name the guest's syncer gives a guest object on the host:
-    /// `<name>-x-<namespace>-x-<environment>`, cut to 52 characters plus a digest of the whole
-    /// when longer than a label.
     pub fn host_name(&self, name: &str, namespace: &str) -> String {
         use sha2::Digest;
         let full = format!("{name}-x-{namespace}-x-{}", self.environment);
@@ -278,7 +274,6 @@ impl Guest {
 }
 
 impl Caller {
-    /// The same caller acting in `guest`'s workload namespace.
     pub fn in_guest(self, guest: Guest, namespace: Namespace) -> Self {
         Self {
             namespace,
@@ -287,7 +282,6 @@ impl Caller {
         }
     }
 
-    /// The namespace this call's Kueue objects live in on the host.
     pub fn kueue_namespace(&self) -> &str {
         self.guest
             .as_ref()

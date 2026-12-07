@@ -22,20 +22,14 @@ pub mod crd;
 pub const GROUP: &str = "llm.redhat.com";
 pub const KIND: &str = "LLMWorkloadEnvironment";
 pub const PLURAL: &str = "llmworkloadenvironments";
-/// The guest namespace an environment's workloads live in.
 pub const GUEST_NAMESPACE: &str = "default";
-/// The LocalQueue the operator makes in the backing namespace.
 pub const OPERATOR_QUEUE: &str = "default";
-/// Guest objects this server owns; `environment_apply` refuses to touch them.
 pub const POLICY_PREFIX: &str = "crucible-kueue-";
 
 pub const DEFAULT_SECONDS: u64 = 4 * 3600;
 
 pub const MAX_DURATION: Duration = Duration::from_secs(12 * 3600);
-/// The operator's limit on an environment's name, which its backing namespace and kubeconfig
-/// Secret names are built from.
 pub const MAX_NAME: usize = 52;
-/// The key of the kubeconfig in the Secret the operator publishes it in.
 pub const KUBECONFIG_KEY: &str = "kubeconfig";
 const HOST_IDS: &str = "crucible-kueue-host-ids";
 const GUEST_PORT: u16 = 443;
@@ -85,7 +79,6 @@ pub enum EnvError {
 }
 
 impl EnvError {
-    /// Whether the same call may succeed later.
     pub fn retryable(&self) -> bool {
         matches!(
             self,
@@ -138,7 +131,6 @@ impl Reported {
         }
     }
 
-    /// Why the operator does not call it ready, if it does not.
     pub fn not_ready(&self) -> Option<String> {
         match self.conditions.iter().find(|c| c.type_ == "Ready") {
             Some(c) if c.status == "True" => None,
@@ -148,7 +140,6 @@ impl Reported {
     }
 }
 
-/// Bounds on an environment's lifetime: the operator's own minimum, and the server's maximum.
 pub fn check_duration(seconds: u64, max: Duration) -> Result<Duration, EnvError> {
     let wanted = Duration::from_secs(seconds);
     if wanted < Duration::from_secs(15 * 60) || wanted > max {
@@ -160,9 +151,6 @@ pub fn check_duration(seconds: u64, max: Duration) -> Result<Duration, EnvError>
     Ok(wanted)
 }
 
-/// The object an environment a caller names is stored as. A run's carries a digest of its run
-/// id: the backing namespace is named after the object and is cluster-wide, so two runs using
-/// the same name must not meet, and a run reaches only what it named itself.
 pub fn object_name(name: &EnvironmentName, caller: &Caller) -> Result<EnvironmentName, EnvError> {
     use sha2::Digest;
     let (object, room) = match caller.owner {
@@ -184,7 +172,6 @@ pub fn object_name(name: &EnvironmentName, caller: &Caller) -> Result<Environmen
     })
 }
 
-/// The object `environment_create` creates.
 pub fn manifest(
     name: &str,
     cluster_queue: &str,
@@ -206,8 +193,6 @@ pub fn manifest(
     environment
 }
 
-/// The Secret the operator publishes the environment's kubeconfig in, under
-/// [`KUBECONFIG_KEY`], in the environment's own namespace.
 pub fn kubeconfig_secret(obj: &LLMWorkloadEnvironment) -> Option<&str> {
     obj.status
         .as_ref()?
@@ -218,7 +203,6 @@ pub fn kubeconfig_secret(obj: &LLMWorkloadEnvironment) -> Option<&str> {
         .filter(|n| !n.is_empty())
 }
 
-/// The kubeconfig an operator that predates [`kubeconfig_secret`] publishes in the status.
 pub fn inline_kubeconfig(obj: &LLMWorkloadEnvironment) -> Result<Vec<u8>, EnvError> {
     let bad = |reason: String| EnvError::Kubeconfig {
         name: obj.name_any(),
@@ -234,8 +218,6 @@ pub fn inline_kubeconfig(obj: &LLMWorkloadEnvironment) -> Result<Vec<u8>, EnvErr
         .map_err(|e| bad(format!("not base64: {e}")))
 }
 
-/// A client for the guest of a ready environment, reached through its in-cluster Service so the
-/// server needs neither the public route nor DNS for it.
 pub async fn guest(obj: &LLMWorkloadEnvironment, kubeconfig: Vec<u8>) -> Result<Guest, EnvError> {
     let reported = Reported::of(obj);
     let name = reported.name.clone();
@@ -275,9 +257,6 @@ pub async fn guest(obj: &LLMWorkloadEnvironment, kubeconfig: Vec<u8>) -> Result<
     })
 }
 
-/// The guest admission policy the server keeps in every environment: the host assigns pod UIDs,
-/// with a writable home for each container. The operator's LocalQueue `default` puts every pod in
-/// the backing namespace under Kueue.
 pub fn policies() -> Vec<Value> {
     let pods = json!({"resourceRules": [{
         "apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["pods"],
@@ -360,11 +339,11 @@ fn target(index: usize, object: &Value) -> Result<Target, EnvError> {
         namespace: object
             .pointer("/metadata/namespace")
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
             .map(str::to_string),
     })
 }
 
-/// Refuses an object that would replace one of the server's own guest policies.
 pub fn check_reserved(objects: &[Value]) -> Result<(), EnvError> {
     for (index, object) in objects.iter().enumerate() {
         let t = target(index, object)?;
@@ -378,9 +357,6 @@ pub fn check_reserved(objects: &[Value]) -> Result<(), EnvError> {
     Ok(())
 }
 
-/// Server-side applies `objects` into the guest in order, stopping at the first refusal, whose
-/// error names the object's index. A namespaced object without a namespace goes to
-/// [`GUEST_NAMESPACE`].
 pub async fn apply(
     client: &kube::Client,
     manager: &str,
@@ -586,6 +562,12 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn an_empty_metadata_namespace_is_treated_as_unset() {
+        let obj = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "cm", "namespace": ""}});
+        assert_eq!(target(0, &obj).unwrap().namespace, None);
     }
 
     #[test]

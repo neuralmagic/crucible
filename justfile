@@ -291,10 +291,11 @@ gen-images:
 # operator's CRD at the pinned commit. Needs `cargo install kopium`.
 gen-environment-crd rev="510f17cdcf2b090f70c2e2112bc0fc65d0546c0d":
     curl -fsSL https://raw.githubusercontent.com/kylape/llm-workload-environment-operator/{{rev}}/config/crd/bases/llm.redhat.com_llmworkloadenvironments.yaml \
-        | kopium -f - --docs --derive Default --derive PartialEq \
+        | kopium -f - --derive Default --derive PartialEq \
             --elide LlmWorkloadEnvironmentStatusHostedClusterRef \
             --elide LlmWorkloadEnvironmentStatusNodePoolRef \
             --elide LlmWorkloadEnvironmentStatusSnoVirtualMachineRef \
+        | sed '1,3s|^// |//! |' \
         | rustfmt --edition 2024 > crucible-kueue/src/environment/crd.rs
 
 # Set up the quay.io organisation the images are pushed to: repositories, the read team, the CI
