@@ -39,8 +39,21 @@ pub(crate) fn log_pane(pane: &Pane, app: &App, p: &Paint) -> El {
 
     let mode = app.log_mode;
     let body = if app.settings.log_pager {
-        let raw_lines: Vec<&str> = matched.iter().map(|line| line.raw.as_str()).collect();
-        crate::ui::terminal::log_pager_view(&raw_lines, font.family(), app, p)
+        let total = matched.len();
+        let (start, end) = app.log_pager.window(total);
+        let visible_lines: Vec<String> = matched[start..end]
+            .iter()
+            .map(|line| pager_line(line, app.run.log_task.is_some(), p))
+            .collect();
+        crate::ui::terminal::log_pager_view(
+            total,
+            start,
+            end,
+            &visible_lines,
+            font.family(),
+            app,
+            p,
+        )
     } else {
         let style = p.sized(TextStyle::new(11.5, 400.0).lh(17.0).family(font.family()));
         let mut lines = col()
@@ -644,6 +657,43 @@ fn parts(line: &LogLine, p: &Paint) -> (Option<&'static str>, Color, String, Col
         Body::Job(text) => (None, dim, text.clone(), p.c.text_base),
         Body::Plain(text) => (None, dim, text.clone(), dim),
     }
+}
+
+fn pager_line(line: &LogLine, scoped: bool, p: &Paint) -> String {
+    let mut out = String::new();
+    if let Some(at) = &line.at {
+        ink::push_sgr_fg(&mut out, p.c.text_faint);
+        out.push_str(at);
+        out.push_str("\x1b[0m ");
+    }
+    if let (Some(task), false) = (&line.task, scoped) {
+        ink::push_sgr_fg(&mut out, p.c.text_muted);
+        out.push('[');
+        out.push_str(&short(task, 18));
+        out.push_str("]\x1b[0m ");
+    }
+    let (tag, tag_ink, content, content_ink) = parts(line, p);
+    if let Some(tag) = tag {
+        out.push_str("\x1b[1m");
+        ink::push_sgr_fg(&mut out, tag_ink);
+        out.push_str(tag);
+        for _ in tag.len()..7 {
+            out.push(' ');
+        }
+        out.push_str("\x1b[0m ");
+    }
+    if matches!(
+        line.body,
+        Body::Output { .. } | Body::Job(_) | Body::Plain(_)
+    ) && !line.runs.is_empty()
+    {
+        ink::push_runs_ansi(&mut out, &content, &line.runs, content_ink);
+    } else {
+        ink::push_sgr_fg(&mut out, content_ink);
+        out.push_str(&content);
+        out.push_str("\x1b[0m");
+    }
+    out
 }
 
 fn short(text: &str, chars: usize) -> String {

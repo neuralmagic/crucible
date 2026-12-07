@@ -331,6 +331,7 @@ pub fn broker_profile() -> openshell_core::proto::ProviderProfile {
         "Per-run bearer token for the loop-pod provisioning broker",
         "Broker bearer token",
         BROKER_CRED_KEY,
+        HeaderPlacement::Bearer,
     )
 }
 
@@ -365,9 +366,17 @@ impl InferenceKeyVar {
 
     /// The endpointless profile backing [`InferenceKeyVar::provider_name`], under the same id.
     pub fn profile(self) -> openshell_core::proto::ProviderProfile {
-        let (display_name, description) = match self {
-            InferenceKeyVar::Anthropic => ("Crucible Anthropic key", "Anthropic Messages API key"),
-            InferenceKeyVar::OpenAi => ("Crucible OpenAI key", "OpenAI-compatible API key"),
+        let (display_name, description, placement) = match self {
+            InferenceKeyVar::Anthropic => (
+                "Crucible Anthropic key",
+                "Anthropic Messages API key",
+                HeaderPlacement::Header("x-api-key"),
+            ),
+            InferenceKeyVar::OpenAi => (
+                "Crucible OpenAI key",
+                "OpenAI-compatible API key",
+                HeaderPlacement::Bearer,
+            ),
         };
         env_credential_profile(
             self.provider_name().as_str(),
@@ -375,6 +384,7 @@ impl InferenceKeyVar {
             "Model API key the egress proxy injects on the inference endpoint",
             description,
             self.env(),
+            placement,
         )
     }
 }
@@ -441,13 +451,24 @@ pub fn token_grant_profile(server: &GrantedServer<'_>) -> openshell_core::proto:
     }
 }
 
+#[derive(Clone, Copy)]
+enum HeaderPlacement {
+    Bearer,
+    Header(&'static str),
+}
+
 fn env_credential_profile(
     id: &str,
     display_name: &str,
     description: &str,
     credential_description: &str,
     env_var: &str,
+    placement: HeaderPlacement,
 ) -> openshell_core::proto::ProviderProfile {
+    let (auth_style, header_name) = match placement {
+        HeaderPlacement::Bearer => ("bearer", "authorization"),
+        HeaderPlacement::Header(name) => ("header", name),
+    };
     openshell_core::proto::ProviderProfile {
         id: id.to_string(),
         display_name: display_name.to_string(),
@@ -457,6 +478,8 @@ fn env_credential_profile(
             name: "token".to_string(),
             description: credential_description.to_string(),
             env_vars: vec![env_var.to_string()],
+            auth_style: auth_style.to_string(),
+            header_name: header_name.to_string(),
             required: true,
             ..Default::default()
         }],
@@ -661,6 +684,8 @@ mod tests {
             panic!("one credential: {:?}", profile.credentials);
         };
         assert_eq!(credential.env_vars, vec![BROKER_CRED_KEY.to_string()]);
+        assert_eq!(credential.auth_style, "bearer");
+        assert_eq!(credential.header_name, "authorization");
         assert!(credential.required);
         assert_eq!(
             broker_profile().credentials[0].description,
@@ -675,9 +700,19 @@ mod tests {
             BROKER_PROVIDER_NAME.as_str(),
             AWS_PROVIDER_NAME.as_str(),
         ];
-        for (var, env) in [
-            (InferenceKeyVar::Anthropic, "ANTHROPIC_API_KEY"),
-            (InferenceKeyVar::OpenAi, "OPENAI_API_KEY"),
+        for (var, env, auth_style, header_name) in [
+            (
+                InferenceKeyVar::Anthropic,
+                "ANTHROPIC_API_KEY",
+                "header",
+                "x-api-key",
+            ),
+            (
+                InferenceKeyVar::OpenAi,
+                "OPENAI_API_KEY",
+                "bearer",
+                "authorization",
+            ),
         ] {
             assert_eq!(var.env(), env);
             let profile = var.profile();
@@ -691,6 +726,8 @@ mod tests {
                 panic!("one credential: {:?}", profile.credentials);
             };
             assert_eq!(credential.env_vars, vec![env.to_string()]);
+            assert_eq!(credential.auth_style, auth_style);
+            assert_eq!(credential.header_name, header_name);
             assert!(credential.required);
             assert!(credential.refresh.is_none() && credential.token_grant.is_none());
             names.push(var.provider_name().as_str());

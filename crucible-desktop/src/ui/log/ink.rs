@@ -1,8 +1,12 @@
 //! Terminal colors and attributes as text spans in the app's light or dark theme.
 
+use std::fmt::Write as _;
+
 use crucible_contract::console::{self, Run};
 use rune::color::srgb_decode;
 use rune::{Color, Span};
+
+use crate::ui::terminal::color_to_srgb_u8;
 
 pub(crate) const DARK: [u32; 16] = [
     0x484f58, 0xff7b72, 0x3fb950, 0xd29922, 0x58a6ff, 0xbc8cff, 0x39c5cf, 0xb1bac4, 0x6e7681,
@@ -67,12 +71,83 @@ pub(crate) fn spans(runs: &[Run], ink: Color, dark: bool) -> Vec<Span> {
         .collect()
 }
 
+pub(crate) fn push_sgr_fg(out: &mut String, color: Color) {
+    let [r, g, b] = color_to_srgb_u8(color);
+    let _ = write!(out, "\x1b[38;2;{r};{g};{b}m");
+}
+
+fn push_term_color(out: &mut String, color: console::Color, bg: bool) {
+    match color {
+        console::Color::Palette(n @ 0..=7) => {
+            let base = if bg { 40 } else { 30 };
+            let _ = write!(out, ";{}", base + u16::from(n));
+        }
+        console::Color::Palette(n @ 8..=15) => {
+            let base = if bg { 100 } else { 90 };
+            let _ = write!(out, ";{}", base + u16::from(n - 8));
+        }
+        console::Color::Palette(n) => {
+            let code = if bg { 48 } else { 38 };
+            let _ = write!(out, ";{code};5;{n}");
+        }
+        console::Color::Rgb(r, g, b) => {
+            let code = if bg { 48 } else { 38 };
+            let _ = write!(out, ";{code};2;{r};{g};{b}");
+        }
+    }
+}
+
+pub(crate) fn push_runs_ansi(out: &mut String, text: &str, runs: &[Run], base_ink: Color) {
+    let [br, bg_c, bb] = color_to_srgb_u8(base_ink);
+    let mut cursor = 0usize;
+    for run in runs {
+        let start = run.start.min(text.len());
+        let end = run.end.min(text.len());
+        if start > cursor && text.is_char_boundary(cursor) && text.is_char_boundary(start) {
+            let _ = write!(out, "\x1b[0;38;2;{br};{bg_c};{bb}m");
+            out.push_str(&text[cursor..start]);
+        }
+        if end > start && text.is_char_boundary(start) && text.is_char_boundary(end) {
+            out.push_str("\x1b[0");
+            if run.style.bold {
+                out.push_str(";1");
+            }
+            if run.style.dim {
+                out.push_str(";2");
+            }
+            if run.style.italic {
+                out.push_str(";3");
+            }
+            if run.style.underline {
+                out.push_str(";4");
+            }
+            match run.style.fg {
+                Some(fg) => push_term_color(out, fg, false),
+                None => {
+                    let _ = write!(out, ";38;2;{br};{bg_c};{bb}");
+                }
+            }
+            if let Some(bg) = run.style.bg {
+                push_term_color(out, bg, true);
+            }
+            out.push('m');
+            out.push_str(&text[start..end]);
+            cursor = end;
+        }
+    }
+    if cursor < text.len() && text.is_char_boundary(cursor) {
+        let _ = write!(out, "\x1b[0;38;2;{br};{bg_c};{bb}m");
+        out.push_str(&text[cursor..]);
+    }
+    out.push_str("\x1b[0m");
+}
+
 #[cfg(test)]
 mod tests {
     use crucible_contract::console::{Color as Term, Pen};
     use rune::Color;
 
-    use crate::ui::log::ink::{DARK, LIGHT, color, spans};
+    use crate::ui::log::ink::{DARK, LIGHT, color, push_runs_ansi, spans};
 
     #[test]
     fn the_sixteen_follow_the_theme_and_the_rest_are_fixed() {
@@ -116,5 +191,18 @@ mod tests {
             &line.text[spans[3].start as usize..spans[3].end as usize],
             "faint"
         );
+    }
+
+    #[test]
+    fn runs_reencode_to_ansi_preserving_colors_and_plain_gaps() {
+        let styled = Pen::default()
+            .write("pre \x1b[32;1mok\x1b[0m mid \x1b[38;2;10;20;30;41mrgb\x1b[0m post");
+        let mut ansi = String::new();
+        push_runs_ansi(&mut ansi, &styled.text, &styled.runs, Color::WHITE);
+        let reparsed = Pen::default().write(&ansi);
+        assert_eq!(reparsed.text, styled.text);
+        assert!(ansi.contains("\x1b[0;1;32mok"));
+        assert!(ansi.contains("\x1b[0;38;2;10;20;30;41mrgb"));
+        assert!(ansi.ends_with("\x1b[0m"));
     }
 }
