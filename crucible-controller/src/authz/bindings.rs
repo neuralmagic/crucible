@@ -649,6 +649,13 @@ pub static BINDINGS: &[Binding] = &[
         V::Update,
         Route,
     ),
+    bind(
+        "POST",
+        "/api/playbook-runs/{key}/draft",
+        R::Run,
+        V::Read,
+        Route,
+    ),
     bind("GET", "/api/one-shots", R::OneShot, V::Read, Route),
     bind("POST", "/api/one-shots", R::OneShot, V::Create, Route),
     bind(

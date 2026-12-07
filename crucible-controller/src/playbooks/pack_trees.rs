@@ -994,7 +994,7 @@ mod tests {
     async fn a_tree_a_launch_pins_survives_its_draft(pool: PgPool) {
         let digest = skeleton_draft(&pool, "studio").await;
         assert!(
-            crate::playbooks::drafts::copy_draft_pack_to(&pool, "studio", 1, "launch_1")
+            crate::launches::store::copy_draft_pack_to(&pool, "studio", 1, "launch_1")
                 .await
                 .expect("copy")
         );

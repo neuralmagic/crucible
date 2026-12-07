@@ -127,6 +127,7 @@ pub(crate) mod tests;
         crate::launches::api::playbook_runs::list_playbook_runs,
         crate::launches::api::playbook_runs::get_playbook_run,
         crate::launches::api::playbook_runs::cancel_playbook_run,
+        crate::launches::api::playbook_runs::fork_launch_to_draft,
         crate::launches::api::playbook_runs::create_one_shot,
         crate::launches::api::playbook_runs::list_one_shots,
         crate::launches::api::playbook_runs::cancel_one_shot,
@@ -353,6 +354,7 @@ pub(crate) mod tests;
         crate::launches::api::playbook_runs::OneShotDto,
         crate::launches::api::playbook_runs::OneShotView,
         crate::launches::api::playbook_runs::CreateOneShotBody,
+        crate::launches::api::playbook_runs::ForkLaunchDraftAck,
         crate::launches::api::schedules::ScheduleDto,
         crate::launches::api::schedules::ScheduleBody,
         crate::launches::api::schedules::SchedulePreviewBody,
@@ -603,6 +605,9 @@ pub fn router(state: ApiState) -> Router {
         ))
         .routes(routes!(
             crate::launches::api::playbook_runs::cancel_playbook_run
+        ))
+        .routes(routes!(
+            crate::launches::api::playbook_runs::fork_launch_to_draft
         ))
         .routes(routes!(
             crate::launches::api::playbook_runs::create_one_shot

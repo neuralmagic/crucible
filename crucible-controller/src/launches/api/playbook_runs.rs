@@ -329,7 +329,7 @@ pub(crate) async fn get_playbook_run(
     .into_response())
 }
 
-/// How `update` on a playbook launch was decided.
+/// How access to a playbook launch was decided.
 pub(crate) enum LaunchUpdate {
     /// No launch is under the key.
     NoLaunch,
@@ -343,6 +343,24 @@ pub(crate) async fn decide_launch_update(
     state: &ApiState,
     caller: &crate::authz::Caller,
     key: &str,
+) -> ApiResult<LaunchUpdate> {
+    decide_launch_access(state, caller, key, crate::authz::action::Verb::Update).await
+}
+
+/// Decide `read` on playbook launch `key` against the launch's owner.
+pub(crate) async fn decide_launch_read(
+    state: &ApiState,
+    caller: &crate::authz::Caller,
+    key: &str,
+) -> ApiResult<LaunchUpdate> {
+    decide_launch_access(state, caller, key, crate::authz::action::Verb::Read).await
+}
+
+async fn decide_launch_access(
+    state: &ApiState,
+    caller: &crate::authz::Caller,
+    key: &str,
+    verb: crate::authz::action::Verb,
 ) -> ApiResult<LaunchUpdate> {
     let owner: Option<Option<String>> =
         sqlx::query_scalar("SELECT owner FROM playbook_launches WHERE key = $1")
@@ -359,14 +377,7 @@ pub(crate) async fn decide_launch_update(
         crate::authz::model::Principal::stored(owner.as_deref()),
     );
     Ok(
-        match crate::authz::owner::decide_on(
-            state,
-            caller,
-            &launch,
-            crate::authz::action::Verb::Update,
-        )
-        .await
-        {
+        match crate::authz::owner::decide_on(state, caller, &launch, verb).await {
             Ok(_) => LaunchUpdate::Allowed,
             Err(refusal) => LaunchUpdate::Refused(refusal),
         },
@@ -429,6 +440,72 @@ pub(crate) async fn cancel_playbook_run(
         }),
     )
         .into_response())
+}
+
+/// What a fork created: the new draft and the version seeded from the launch's pack.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ForkLaunchDraftAck {
+    pub draft_id: String,
+    pub version: i64,
+}
+
+/// `POST /api/playbook-runs/{key}/draft` — copy the exact pack a launch froze into a new draft.
+/// The launch is read-only here; the copy belongs to the caller and can be edited and launched.
+#[utoipa::path(
+    post,
+    path = "/api/playbook-runs/{key}/draft",
+    params(("key" = String, Path, description = "The launch's issue key")),
+    responses(
+        (status = 201, description = "The new draft seeded from the launch's frozen pack", body = ForkLaunchDraftAck),
+        (status = 403, description = "The caller may not read the launch or create a draft", body = ErrorBody),
+        (status = 404, description = "No launch under that key, or it froze no pack", body = ErrorBody)
+    )
+)]
+pub(crate) async fn fork_launch_to_draft(
+    State(state): State<ApiState>,
+    Path(key): Path<String>,
+    identity: crate::identity::session::Identity,
+    caller: crate::authz::Caller,
+) -> Response {
+    match decide_launch_read(&state, &caller, &key).await {
+        Ok(LaunchUpdate::NoLaunch) => return not_found(format!("no playbook launch {key:?}")),
+        Ok(LaunchUpdate::Refused(refusal)) => return refusal.into_response(),
+        Ok(LaunchUpdate::Allowed) => {}
+        Err(e) => return e.into_response(),
+    }
+    let owner = match crate::authz::owner::owner_for_create(
+        &state,
+        &caller,
+        None,
+        crate::authz::action::ResourceType::PlaybookDraft,
+    )
+    .await
+    {
+        Ok(owner) => owner,
+        Err(refused) => return refused.into_response(),
+    };
+    let draft_id = format!("fork-{}", &uuid::Uuid::now_v7().to_string()[..8]);
+    let description = format!("copy of launch {key}");
+    match crate::playbooks::drafts::create(
+        state.db.pool(),
+        &draft_id,
+        &description,
+        crate::playbooks::drafts::DraftSeed::Launch { key: &key },
+        identity.0.as_deref(),
+        &owner,
+    )
+    .await
+    {
+        Ok(saved) => (
+            StatusCode::CREATED,
+            Json(ForkLaunchDraftAck {
+                draft_id,
+                version: saved.version,
+            }),
+        )
+            .into_response(),
+        Err(e) => crate::playbooks::api::drafts::draft_refusal(e),
+    }
 }
 
 /// Fold the launch's history into its dispatch state: a run means the engine started, and the
