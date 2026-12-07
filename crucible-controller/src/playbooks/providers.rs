@@ -673,6 +673,18 @@ impl ResolvedDispatch {
             model: self.model.clone(),
         }
     }
+
+    /// Prefer the pack's `[agent].model` when the launch did not pin a model. A launch pin is the
+    /// only choice that outranks the pack: without one, a written pack model is the run's model
+    /// and reaches the engine through the agent binding, instead of the provider's default.
+    pub fn prefer_pack_model(&mut self, launch_pinned_model: bool, pack_model: Option<&str>) {
+        if launch_pinned_model {
+            return;
+        }
+        if let Some(model) = pack_model.map(str::trim).filter(|m| !m.is_empty()) {
+            self.model = model.to_string();
+        }
+    }
 }
 
 impl From<ResolvedModel> for ResolvedDispatch {
@@ -2710,6 +2722,45 @@ mod tests {
         assert_eq!(inherited.provider.id, "vertex");
         assert_eq!(inherited.harness, Harness::Claude);
         Ok(())
+    }
+
+    /// A pack that names a model keeps it when the launch did not pin one; a launch pin still wins.
+    #[test]
+    fn prefer_pack_model_outranks_the_provider_default_unless_the_launch_pinned() {
+        let mut resolved = ResolvedDispatch {
+            provider: ModelProvider {
+                id: "enmaas-opencode".into(),
+                display_name: "enmaas".into(),
+                kind: ProviderKind::Custom,
+                models: vec!["qwen-3-8-27b".into()],
+                default_model: "qwen-3-8-27b".into(),
+                secret: None,
+                endpoint: Some(Endpoint {
+                    url: "https://api.enmaas.devshift.net/v1".into(),
+                    protocol: InferenceProtocol::ChatCompletions,
+                }),
+                harness: Some(Harness::OpenCode),
+                price: None,
+                model_prices: Default::default(),
+                model_limits: Default::default(),
+                enabled: true,
+                owner: crate::authz::model::Principal::platform(),
+                created_by: "test".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            },
+            model: "qwen-3-8-27b".into(),
+            harness: Harness::OpenCode,
+        };
+        resolved.prefer_pack_model(false, Some("rits/deepseek-ai/DeepSeek-V4.1-Flash-1017"));
+        assert_eq!(resolved.model, "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017");
+        resolved.model = "qwen-3-8-27b".into();
+        resolved.prefer_pack_model(true, Some("rits/deepseek-ai/DeepSeek-V4.1-Flash-1017"));
+        assert_eq!(resolved.model, "qwen-3-8-27b");
+        resolved.prefer_pack_model(false, None);
+        assert_eq!(resolved.model, "qwen-3-8-27b");
+        resolved.prefer_pack_model(false, Some("  "));
+        assert_eq!(resolved.model, "qwen-3-8-27b");
     }
 
     /// Registering is insert-or-refuse, not upsert: the id check and the write are one statement,
