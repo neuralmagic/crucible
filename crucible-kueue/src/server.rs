@@ -906,6 +906,16 @@ impl KueueMcp {
     /// Rewrites a failure that means the call named a namespace this server does not serve (its
     /// own credential refused there, a missing namespace default, or a missing LocalQueue outside
     /// the caller's namespaces) into one that lists the namespaces the caller can use.
+    #[cfg(feature = "environments")]
+    pub(in crate::server) async fn respond(
+        &self,
+        parts: &http::request::Parts,
+        requested: Option<&str>,
+        fut: impl std::future::Future<Output = Result<Value, ToolError>>,
+    ) -> CallToolResult {
+        reply(self.explain(parts, requested, fut.await).await)
+    }
+
     async fn explain(
         &self,
         parts: &http::request::Parts,

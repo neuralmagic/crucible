@@ -4,7 +4,7 @@ use crate::caller::{Caller, EnvironmentName, Guest, Namespace, OwnerKind};
 use crate::environment::crd::LLMWorkloadEnvironment;
 use crate::environment::{self, EnvError};
 use crate::kueue::{self, KubeError, LocalQueue};
-use crate::server::{Access, KueueMcp, ToolError, api_rejection_kind, controls, identity, reply};
+use crate::server::{Access, KueueMcp, ToolError, api_rejection_kind, controls, identity};
 use k8s_openapi::api::core::v1::Secret;
 use kube::api::{Api, DeleteParams, ListParams, PostParams};
 use kube::{Resource, ResourceExt};
@@ -223,6 +223,144 @@ impl KueueMcp {
             Err(e) => Err(e.into()),
         }
     }
+    async fn create_environment(
+        &self,
+        parts: &http::request::Parts,
+        args: EnvironmentCreateArgs,
+    ) -> Result<Value, ToolError> {
+        let c = self.served_caller(parts, args.namespace.as_deref()).await?;
+        let name = EnvironmentName::parse(&args.name)?;
+        let object_name = environment::object_name(&name, &c)?;
+        let duration = environment::check_duration(
+            args.duration_seconds
+                .unwrap_or(environment::DEFAULT_SECONDS),
+            environment::MAX_DURATION,
+        )?;
+        let lq = self.local_queue(&c, &args.queue).await?;
+        let l = &self.config.labels;
+        let labels = BTreeMap::from([
+            (l.managed_by.clone(), l.manager.to_string()),
+            (l.run_id.clone(), c.run_id.to_string()),
+            (l.owner_kind.clone(), c.owner.as_str().to_string()),
+            (l.launched_by.clone(), c.launched_by.as_str().to_string()),
+        ]);
+        let annotations = identity(parts)?
+            .actor
+            .iter()
+            .map(|actor| (l.actor.clone(), actor.clone()))
+            .collect();
+        let object = environment::manifest(
+            object_name.as_str(),
+            &lq.spec.cluster_queue,
+            duration,
+            labels,
+            annotations,
+        );
+        let api = self.environments(c.namespace.as_str()).await?;
+        if c.owner == OwnerKind::Run {
+            self.room_for(&c, &api, &object_name).await?;
+        }
+        let pp = PostParams {
+            dry_run: false,
+            field_manager: Some(l.manager.to_string()),
+        };
+        let created = match api.create(&pp, &object).await {
+            Ok(_) => true,
+            Err(kube::Error::Api(e)) if e.code == 409 => {
+                self.owned_environment(&c, name.as_str()).await?;
+                false
+            }
+            Err(e) => return Err(api_rejection_kind(environment::KIND, e)),
+        };
+        tracing::info!(
+            environment = %name,
+            namespace = %c.namespace,
+            run = %c.run_id,
+            created,
+            "environment created"
+        );
+        Ok(json!({
+            "name": name.as_str(),
+            "object": object_name.as_str(),
+            "namespace": c.namespace.as_str(),
+            "cluster_queue": lq.spec.cluster_queue,
+            "duration_seconds": duration.as_secs(),
+            "created": created,
+        }))
+    }
+
+    async fn status_environment(
+        &self,
+        parts: &http::request::Parts,
+        args: EnvironmentRef,
+    ) -> Result<Value, ToolError> {
+        let c = self.served_caller(parts, args.namespace.as_deref()).await?;
+        let obj = self.environment_object(&c, &args.name).await?;
+        let reported = environment::Reported::of(&obj);
+        let mut problems = Vec::new();
+        if let Some(reason) = reported.not_ready() {
+            problems.push(reason);
+        } else if let Some(backing) = reported.backing_namespace.as_deref() {
+            if !self.admits(backing).await? {
+                problems.push(format!(
+                    "namespace {backing} has no LocalQueue {}, so this cluster's Kueue would not admit the environment's pods; the LLMWorkloadEnvironment operator's Kueue integration must be on",
+                    environment::OPERATOR_QUEUE
+                ));
+            } else if let Err(e) = environment::guest(&obj, self.kubeconfig(&obj).await?)
+                .await?
+                .client
+                .apiserver_version()
+                .await
+            {
+                problems.push(format!("the guest API did not answer: {e}"));
+            }
+        } else {
+            problems.push("status names no backing namespace".into());
+        }
+        let mut body = serde_json::to_value(&reported).map_err(|source| KubeError::Decode {
+            what: format!("{} {}", environment::KIND, args.name),
+            source,
+        })?;
+        body["ready"] = json!(problems.is_empty());
+        body["problems"] = json!(problems);
+        Ok(body)
+    }
+
+    async fn apply_environment(
+        &self,
+        parts: &http::request::Parts,
+        args: EnvironmentApplyArgs,
+    ) -> Result<Value, ToolError> {
+        environment::check_reserved(&args.objects)?;
+        let c = self.served_caller(parts, args.namespace.as_deref()).await?;
+        let c = self.enter(c, &args.name, Access::Write).await?;
+        let guest = c.guest.as_ref().ok_or(ToolError::NoEnvironments)?;
+        let manager = self.config.labels.manager.as_str();
+        let applied = environment::apply(&guest.client, manager, &args.objects).await?;
+        Ok(json!({"applied": applied}))
+    }
+
+    async fn delete_environment(
+        &self,
+        parts: &http::request::Parts,
+        args: EnvironmentRef,
+    ) -> Result<Value, ToolError> {
+        let c = self.served_caller(parts, args.namespace.as_deref()).await?;
+        let object = self.owned_environment(&c, &args.name).await?.name_any();
+        self.environments(c.namespace.as_str())
+            .await?
+            .delete(&object, &DeleteParams::background())
+            .await
+            .map_err(|source| {
+                KubeError::api(
+                    "delete",
+                    format!("{} {}", environment::KIND, args.name),
+                    source,
+                )
+            })?;
+        tracing::info!(environment = %args.name, namespace = %c.namespace, "environment deleted");
+        Ok(json!({"name": args.name, "deleted": true}))
+    }
 }
 
 #[tool_router(router = environment_router, vis = "pub(crate)")]
@@ -243,51 +381,12 @@ impl KueueMcp {
         Parameters(args): Parameters<EnvironmentCreateArgs>,
     ) -> CallToolResult {
         let requested = args.namespace.clone();
-        reply(
-            self.explain(&parts, requested.as_deref(), async {
-                let c = self.served_caller(&parts, args.namespace.as_deref()).await?;
-                let name = EnvironmentName::parse(&args.name)?;
-                let object_name = environment::object_name(&name, &c)?;
-                let duration = environment::check_duration(
-                    args.duration_seconds.unwrap_or(environment::DEFAULT_SECONDS),
-                    environment::MAX_DURATION,
-                )?;
-                let lq = self.local_queue(&c, &args.queue).await?;
-                let l = &self.config.labels;
-                let labels = BTreeMap::from([
-                    (l.managed_by.clone(), l.manager.to_string()),
-                    (l.run_id.clone(), c.run_id.to_string()),
-                    (l.owner_kind.clone(), c.owner.as_str().to_string()),
-                    (l.launched_by.clone(), c.launched_by.as_str().to_string()),
-                ]);
-                let annotations = identity(&parts)?
-                    .actor
-                    .iter()
-                    .map(|actor| (l.actor.clone(), actor.clone()))
-                    .collect();
-                let object = environment::manifest(object_name.as_str(), &lq.spec.cluster_queue, duration, labels, annotations);
-                let api = self.environments(c.namespace.as_str()).await?;
-                if c.owner == OwnerKind::Run {
-                    self.room_for(&c, &api, &object_name).await?;
-                }
-                let pp = PostParams {
-                    dry_run: false,
-                    field_manager: Some(l.manager.to_string()),
-                };
-                let created = match api.create(&pp, &object).await {
-                    Ok(_) => true,
-                    Err(kube::Error::Api(e)) if e.code == 409 => {
-                        self.owned_environment(&c, name.as_str()).await?;
-                        false
-                    }
-                    Err(e) => return Err(api_rejection_kind(environment::KIND, e)),
-                };
-                tracing::info!(environment = %name, namespace = %c.namespace, run = %c.run_id, created, "environment created");
-                Ok(json!({"name": name.as_str(), "object": object_name.as_str(), "namespace": c.namespace.as_str(), "cluster_queue": lq.spec.cluster_queue, "duration_seconds": duration.as_secs(), "created": created}))
-            }
-            .await)
-            .await,
+        self.respond(
+            &parts,
+            requested.as_deref(),
+            self.create_environment(&parts, args),
         )
+        .await
     }
 
     #[tool(
@@ -306,37 +405,12 @@ impl KueueMcp {
         Parameters(args): Parameters<EnvironmentRef>,
     ) -> CallToolResult {
         let requested = args.namespace.clone();
-        reply(
-            self.explain(&parts, requested.as_deref(), async {
-                let c = self.served_caller(&parts, args.namespace.as_deref()).await?;
-                let obj = self.environment_object(&c, &args.name).await?;
-                let reported = environment::Reported::of(&obj);
-                let mut problems = Vec::new();
-                if let Some(reason) = reported.not_ready() {
-                    problems.push(reason);
-                } else if let Some(backing) = reported.backing_namespace.as_deref() {
-                    if !self.admits(backing).await? {
-                        problems.push(format!(
-                            "namespace {backing} has no LocalQueue {}, so this cluster's Kueue would not admit the environment's pods; the LLMWorkloadEnvironment operator's Kueue integration must be on",
-                            environment::OPERATOR_QUEUE
-                        ));
-                    } else if let Err(e) = environment::guest(&obj, self.kubeconfig(&obj).await?).await?.client.apiserver_version().await {
-                        problems.push(format!("the guest API did not answer: {e}"));
-                    }
-                } else {
-                    problems.push("status names no backing namespace".into());
-                }
-                let mut body = serde_json::to_value(&reported).map_err(|source| KubeError::Decode {
-                    what: format!("{} {}", environment::KIND, args.name),
-                    source,
-                })?;
-                body["ready"] = json!(problems.is_empty());
-                body["problems"] = json!(problems);
-                Ok(body)
-            }
-            .await)
-            .await,
+        self.respond(
+            &parts,
+            requested.as_deref(),
+            self.status_environment(&parts, args),
         )
+        .await
     }
 
     #[tool(
@@ -355,25 +429,12 @@ impl KueueMcp {
         Parameters(args): Parameters<EnvironmentApplyArgs>,
     ) -> CallToolResult {
         let requested = args.namespace.clone();
-        reply(
-            self.explain(
-                &parts,
-                requested.as_deref(),
-                async {
-                    environment::check_reserved(&args.objects)?;
-                    let c = self
-                        .served_caller(&parts, args.namespace.as_deref())
-                        .await?;
-                    let c = self.enter(c, &args.name, Access::Write).await?;
-                    let guest = c.guest.as_ref().ok_or(ToolError::NoEnvironments)?;
-                    let manager = self.config.labels.manager.as_str();
-                    let applied = environment::apply(&guest.client, manager, &args.objects).await?;
-                    Ok(json!({"applied": applied}))
-                }
-                .await,
-            )
-            .await,
+        self.respond(
+            &parts,
+            requested.as_deref(),
+            self.apply_environment(&parts, args),
         )
+        .await
     }
 
     #[tool(
@@ -392,20 +453,11 @@ impl KueueMcp {
         Parameters(args): Parameters<EnvironmentRef>,
     ) -> CallToolResult {
         let requested = args.namespace.clone();
-        reply(
-            self.explain(&parts, requested.as_deref(), async {
-                let c = self.served_caller(&parts, args.namespace.as_deref()).await?;
-                let object = self.owned_environment(&c, &args.name).await?.name_any();
-                self.environments(c.namespace.as_str())
-                    .await?
-                    .delete(&object, &DeleteParams::background())
-                    .await
-                    .map_err(|source| KubeError::api("delete", format!("{} {}", environment::KIND, args.name), source))?;
-                tracing::info!(environment = %args.name, namespace = %c.namespace, "environment deleted");
-                Ok(json!({"name": args.name, "deleted": true}))
-            }
-            .await)
-            .await,
+        self.respond(
+            &parts,
+            requested.as_deref(),
+            self.delete_environment(&parts, args),
         )
+        .await
     }
 }
