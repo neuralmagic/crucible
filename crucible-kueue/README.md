@@ -133,8 +133,8 @@ the image with `--build-arg FEATURES=environments`, and render `crucible deploy 
 - `environment_apply {name, objects}` server-side applies objects into the guest, in order, any
   kind, stopping at the first refusal.
 - `environment_delete` deletes one this run created.
-- `workload_plan`, `workload_submit`, `workload_status`, `workload_logs`, `workload_scale`,
-  `workload_stop`, `workload_resume` and `workload_delete` take `environment`: the object is in the
+- `workload_plan`, `workload_submit`, `workload_status`, `workload_logs`, `workload_results`,
+  `workload_scale`, `workload_stop`, `workload_resume` and `workload_delete` take `environment`: the object is in the
   guest's `default` namespace and the queue is the environment's. Queue positions and Kueue
   Workloads are read in the backing namespace. A submit there creates no task, and `expose` is
   refused.

@@ -22,6 +22,12 @@ pub struct ResultsArgs {
     /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
     #[serde(default)]
     pub namespace: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(feature = "environments"), schemars(skip))]
+    #[schemars(
+        description = "An environment in the namespace (environment_create) to act in instead of the namespace itself: the workload goes to the guest's `default` namespace and the environment's queue."
+    )]
+    pub environment: Option<String>,
     /// The submitted object's kind.
     pub kind: WorkloadKind,
     /// metadata.name of the submitted object.

@@ -2825,7 +2825,12 @@ impl KueueMcp {
                 requested.as_deref(),
                 async {
                     let c = self
-                        .served_caller(&parts, args.namespace.as_deref())
+                        .resolve(
+                            &parts,
+                            args.namespace.as_deref(),
+                            args.environment.as_deref(),
+                            Access::Read,
+                        )
                         .await?;
                     self.results(&c, args).await
                 }
@@ -4014,8 +4019,7 @@ mod tests {
                 .input_schema
                 .get("properties")
                 .is_some_and(|p| p.get("environment").is_some());
-            let acts_on_one_workload =
-                !matches!(tool.name.as_ref(), "workload_list" | "workload_results");
+            let acts_on_one_workload = tool.name != "workload_list";
             assert_eq!(takes, served && acts_on_one_workload, "{}", tool.name);
         }
     }

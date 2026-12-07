@@ -432,6 +432,7 @@ class _Tools(Generic[R]):
         name: str,
         *,
         namespace: Optional[str] = None,
+        environment: Optional[str] = None,
         pod: Optional[str] = None,
         paths: Optional[list[str]] = None,
         all: Optional[bool] = None,
@@ -442,6 +443,7 @@ class _Tools(Generic[R]):
             kind=kind,
             name=name,
             namespace=namespace,
+            environment=environment,
             pod=pod,
             paths=paths,
             all=all,
@@ -561,6 +563,7 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         namespace: Optional[str] = None,
         expose: Optional[list[int]] = None,
         results: Optional[str] = None,
+        environment: Optional[str] = None,
     ) -> Json:
         """Plan ``manifest`` and submit it under the hash the plan answered.
 
@@ -571,9 +574,11 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         ``results`` names a directory in a Job's containers whose files
         ``results()`` fetches once the Job has finished.
         """
-        plan = await self.workload_plan(queue, manifest, namespace, expose, results)
+        plan = await self.workload_plan(
+            queue, manifest, namespace, expose, results, environment
+        )
         return await self.workload_submit(
-            queue, manifest, plan["plan_hash"], namespace, expose, results
+            queue, manifest, plan["plan_hash"], namespace, expose, results, environment
         )
 
     async def results(
@@ -583,6 +588,7 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         dest: os.PathLike[str] | str,
         *,
         namespace: Optional[str] = None,
+        environment: Optional[str] = None,
         pod: Optional[str] = None,
     ) -> list[str]:
         """Write the files a Job left in its results directory below ``dest``.
@@ -596,7 +602,7 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         try:
             return json.loads(
                 await self._native.results(
-                    kind, name, os.fspath(dest), namespace, pod
+                    kind, name, os.fspath(dest), namespace, environment, pod
                 )
             )
         except NativeError as error:
@@ -870,6 +876,7 @@ class Client(_Tools[Json]):
         namespace: Optional[str] = None,
         expose: Optional[list[int]] = None,
         results: Optional[str] = None,
+        environment: Optional[str] = None,
     ) -> Json:
         """Plan ``manifest`` and submit it under the hash the plan answered.
 
@@ -880,9 +887,11 @@ class Client(_Tools[Json]):
         ``results`` names a directory in a Job's containers whose files
         ``results()`` fetches once the Job has finished.
         """
-        plan = self.workload_plan(queue, manifest, namespace, expose, results)
+        plan = self.workload_plan(
+            queue, manifest, namespace, expose, results, environment
+        )
         return self.workload_submit(
-            queue, manifest, plan["plan_hash"], namespace, expose, results
+            queue, manifest, plan["plan_hash"], namespace, expose, results, environment
         )
 
     def results(
@@ -892,6 +901,7 @@ class Client(_Tools[Json]):
         dest: os.PathLike[str] | str,
         *,
         namespace: Optional[str] = None,
+        environment: Optional[str] = None,
         pod: Optional[str] = None,
     ) -> list[str]:
         """Write the files a Job left in its results directory below ``dest``.
@@ -905,7 +915,7 @@ class Client(_Tools[Json]):
         try:
             return json.loads(
                 self._native.results_blocking(
-                    kind, name, os.fspath(dest), namespace, pod
+                    kind, name, os.fspath(dest), namespace, environment, pod
                 )
             )
         except NativeError as error:

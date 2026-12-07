@@ -38,6 +38,7 @@ class NativeClient:
         name: str,
         dest: str,
         namespace: Optional[str],
+        environment: Optional[str],
         pod: Optional[str],
     ) -> Awaitable[str]: ...
     def results_blocking(
@@ -46,5 +47,6 @@ class NativeClient:
         name: str,
         dest: str,
         namespace: Optional[str],
+        environment: Optional[str],
         pod: Optional[str],
     ) -> str: ...

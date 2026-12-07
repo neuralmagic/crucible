@@ -322,6 +322,7 @@ impl Client {
         name: &str,
         dest: &Path,
         namespace: Option<&str>,
+        environment: Option<&str>,
         pod: Option<&str>,
     ) -> Result<Vec<PathBuf>, Error> {
         let mut arguments = Map::new();
@@ -329,7 +330,11 @@ impl Client {
         arguments.insert("name".into(), json!(name));
         arguments.insert("all".into(), json!(true));
         arguments.insert("max_bytes".into(), json!(u64::MAX));
-        for (key, value) in [("namespace", namespace), ("pod", pod)] {
+        for (key, value) in [
+            ("namespace", namespace),
+            ("environment", environment),
+            ("pod", pod),
+        ] {
             if let Some(value) = value {
                 arguments.insert(key.into(), json!(value));
             }
