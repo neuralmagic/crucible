@@ -98,9 +98,16 @@ USER root
 # every native build dies without.
 RUN dnf install -y --nodocs \
         podman buildah fuse-overlayfs \
-        python3 git curl jq tar gzip tmux \
+        python3 git curl jq tar gzip \
         openssl ca-certificates \
         gcc openssl-devel pkgconfig \
+    && printf '[centos-stream-10-baseos]\n\
+name=CentOS Stream 10 - BaseOS\n\
+baseurl=https://mirror.stream.centos.org/10-stream/BaseOS/$basearch/os/\n\
+gpgcheck=0\n\
+enabled=0\n' > /etc/yum.repos.d/centos-stream-10-baseos.repo \
+    && dnf install -y --nodocs --enablerepo=centos-stream-10-baseos tmux \
+    && rm -f /etc/yum.repos.d/centos-stream-10-baseos.repo \
     && dnf clean all
 
 # OpenShell RPMs from the public Copr (rhel+epel-10). BOTH binaries are overridden below by the
