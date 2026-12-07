@@ -2189,7 +2189,7 @@ async fn a_jobs_result_files_come_back_whether_it_passed_or_failed() {
     .unwrap();
     let dest = tempfile::tempdir().unwrap();
     let written = task
-        .results("Job", &passing, dest.path(), None, None)
+        .results("Job", &passing, dest.path(), None, None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -2329,7 +2329,7 @@ async fn files_over_the_servers_limit_are_listed_and_withheld() {
     .unwrap();
     let dest = tempfile::tempdir().unwrap();
     let refused = task
-        .results("Job", &name, dest.path(), None, None)
+        .results("Job", &name, dest.path(), None, None, None)
         .await
         .unwrap_err();
     assert!(

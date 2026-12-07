@@ -81,12 +81,12 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
         config.namespaces.clone(),
         reviewer.clone(),
     ));
-    let auth = auth::Auth {
+    let auth = Arc::new(auth::Auth {
         oidc: oidc.clone(),
         people,
         claims: config.claims.clone(),
         namespaces: namespaces.clone(),
-    };
+    });
     let rules = access::KueueRules {
         queue_verb: config.queue_verb,
     };
@@ -96,10 +96,25 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
         rules: Arc::new(rules),
         policy,
         server: Some(oidc.clone()),
-        reviewer,
+        reviewer: reviewer.clone(),
         hooks,
     };
-    mcp_router(
+    #[cfg(feature = "environments")]
+    let proxy_router = environment::proxy::router(environment::proxy::ProxyState {
+        mcp: Arc::new(server::KueueMcp::new(
+            client.clone(),
+            kueue,
+            cfg.clone(),
+            kinds.clone(),
+            namespaces.clone(),
+        )),
+        reviewer,
+    })
+    .layer(axum::middleware::from_fn_with_state(
+        auth.clone(),
+        auth::authenticate,
+    ));
+    let app = mcp_router(
         move || {
             Ok(server::KueueMcp::new(
                 client.clone(),
@@ -109,7 +124,7 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
                 namespaces.clone(),
             ))
         },
-        axum::middleware::from_fn_with_state(Arc::new(auth), auth::authenticate),
+        axum::middleware::from_fn_with_state(auth, auth::authenticate),
         Mount {
             path: MCP_PATH,
             config: stateless_config(&allowed_hosts),
@@ -117,5 +132,8 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
             metadata: Some(oidc),
         },
     )
-    .route("/healthz", axum::routing::get(|| async { "ok" }))
+    .route("/healthz", axum::routing::get(|| async { "ok" }));
+    #[cfg(feature = "environments")]
+    let app = app.merge(proxy_router);
+    app
 }

@@ -132,9 +132,16 @@ the image with `--build-arg FEATURES=environments`, and render `crucible deploy 
   `problems` says why.
 - `environment_apply {name, objects}` server-side applies objects into the guest, in order, any
   kind, stopping at the first refusal.
+- `/environments/{name}/k8s` (and `/namespaces/{namespace}/environments/{name}/k8s`) reverse-proxies
+  the guest Kubernetes API using the caller's bearer token, ownership check, RBAC review (`get` on
+  `llmworkloadenvironments` with `kueue.read` for `GET`/`HEAD`, `update` with `kueue.submit` for
+  writes), and guest policy guard, so `kubectl` and `helm` can target the vcluster without the
+  guest admin kubeconfig leaving `crucible-kueue`. In Python (`crucible_kueue`),
+  `with client.environment_kubeconfig(name):` writes a temporary `KUBECONFIG` pointing at this
+  proxy for the duration of the block.
 - `environment_delete` deletes one this run created.
-- `workload_plan`, `workload_submit`, `workload_status`, `workload_logs`, `workload_scale`,
-  `workload_stop`, `workload_resume` and `workload_delete` take `environment`: the object is in the
+- `workload_plan`, `workload_submit`, `workload_status`, `workload_logs`, `workload_results`,
+  `workload_scale`, `workload_stop`, `workload_resume` and `workload_delete` take `environment`: the object is in the
   guest's `default` namespace and the queue is the environment's. Queue positions and Kueue
   Workloads are read in the backing namespace. A submit there creates no task, and `expose` is
   refused.

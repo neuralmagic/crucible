@@ -101,6 +101,24 @@ impl NativeClient {
             .map_err(raise)
     }
 
+    fn url(&self) -> String {
+        self.client.url().to_string()
+    }
+
+    fn token_file(&self) -> Option<String> {
+        match self.client.token() {
+            Token::File(path) => Some(path.to_string_lossy().into_owned()),
+            Token::Static(_) => None,
+        }
+    }
+
+    fn static_token(&self) -> Option<String> {
+        match self.client.token() {
+            Token::Static(token) => Some(token.clone()),
+            Token::File(_) => None,
+        }
+    }
+
     fn call<'py>(
         &self,
         py: Python<'py>,
@@ -155,7 +173,8 @@ impl NativeClient {
         })
     }
 
-    #[pyo3(signature = (kind, name, dest, namespace, pod))]
+    #[pyo3(signature = (kind, name, dest, namespace, environment, pod))]
+    #[allow(clippy::too_many_arguments)]
     fn results<'py>(
         &self,
         py: Python<'py>,
@@ -163,19 +182,28 @@ impl NativeClient {
         name: String,
         dest: PathBuf,
         namespace: Option<String>,
+        environment: Option<String>,
         pod: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client.clone();
         future_into_py(py, async move {
             client
-                .results(&kind, &name, &dest, namespace.as_deref(), pod.as_deref())
+                .results(
+                    &kind,
+                    &name,
+                    &dest,
+                    namespace.as_deref(),
+                    environment.as_deref(),
+                    pod.as_deref(),
+                )
                 .await
                 .map(written)
                 .map_err(raise)
         })
     }
 
-    #[pyo3(signature = (kind, name, dest, namespace, pod))]
+    #[pyo3(signature = (kind, name, dest, namespace, environment, pod))]
+    #[allow(clippy::too_many_arguments)]
     fn results_blocking(
         &self,
         py: Python<'_>,
@@ -183,11 +211,21 @@ impl NativeClient {
         name: &str,
         dest: PathBuf,
         namespace: Option<&str>,
+        environment: Option<&str>,
         pod: Option<&str>,
     ) -> PyResult<String> {
-        py.detach(|| get_runtime().block_on(self.client.results(kind, name, &dest, namespace, pod)))
-            .map(written)
-            .map_err(raise)
+        py.detach(|| {
+            get_runtime().block_on(self.client.results(
+                kind,
+                name,
+                &dest,
+                namespace,
+                environment,
+                pod,
+            ))
+        })
+        .map(written)
+        .map_err(raise)
     }
 
     #[pyo3(signature = (kind, name, until, namespace, environment, timeout_seconds))]

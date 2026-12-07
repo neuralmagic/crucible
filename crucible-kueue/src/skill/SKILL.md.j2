@@ -70,8 +70,9 @@ An environment is a disposable vcluster with its own API server, CRDs and contro
 1. **Create:** `environment_create(name, queue, duration_seconds)`; it lives 15 minutes to 12 hours (4 hours by default) and is then deleted with everything in it. A run may hold up to {{ max_environments_per_run }} at a time, each under its own `name`.
 2. **Wait:** call `environment_status(name)` until `ready` is `true`; `problems` says why it is not.
 3. **Install:** `environment_apply(name, objects)` server-side applies objects in order (CRDs, controllers, rendered charts) and stops at the first refusal, naming its index. A kind whose CRD was just applied may need a moment before the guest serves it.
-4. **Run:** pass `environment=<name>` to `workload_plan`, `workload_submit`, `workload_status`, `workload_logs`, `workload_scale`, `workload_stop`, `workload_resume` and `workload_delete`, and omit `queue`. The workload lands in the guest's `default` namespace. `expose` is refused in an environment.
-5. **Delete:** `environment_delete(name)`.
+4. **kubectl / helm:** `crucible-kueue` proxies the guest Kubernetes API at `/environments/<name>/k8s` (or `/namespaces/<ns>/environments/<name>/k8s`) using the same bearer token and RBAC checks (`kueue.read` for `GET`/`HEAD`, `kueue.submit` for writes). In Python tasks, use `with client.environment_kubeconfig(name):` to write a temporary `KUBECONFIG` and run `kubectl` or `helm` directly against the environment.
+5. **Run:** pass `environment=<name>` to `workload_plan`, `workload_submit`, `workload_status`, `workload_logs`, `workload_scale`, `workload_stop`, `workload_resume` and `workload_delete`, and omit `queue`. The workload lands in the guest's `default` namespace. `expose` is refused in an environment.
+6. **Delete:** `environment_delete(name)`.
 {%- endif %}
 
 ## Python SDK (`crucible_kueue`)
