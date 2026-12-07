@@ -1270,57 +1270,52 @@ pub async fn collect_run_pod(
     if let Some(ns) = ns.as_deref() {
         let _ = dispatcher.delete(&row.cluster, ns, pod_name).await;
     }
-    if let Some(ns) = ns.as_deref() {
-        teardown_run_gateway(dispatcher, &row.cluster, profile, pod_name, ns).await;
-    }
-    teardown_run_buildit(dispatcher, &row.cluster, profile, pod_name).await;
+    teardown_run_resources(dispatcher, &row.cluster, profile, pod_name, ns.as_deref()).await;
     crate::runs::workpod::registries::remove_logged(db.pool(), dispatcher, pod_name).await;
     Ok(())
 }
 
-/// Delete the gateway of the run on `pod_name` when `profile` isolates gateways. A failure is
-/// logged and left to the gateway sweep.
-pub(crate) async fn teardown_run_gateway(
+pub(crate) async fn teardown_run_resources(
     dispatcher: &dyn PodDispatcher,
     cluster: &str,
     profile: Option<&crucible::deploy::DeployProfile>,
     pod_name: &str,
-    loop_namespace: &str,
+    loop_namespace: Option<&str>,
 ) {
-    if let Some(profile) = profile.filter(|p| crucible::deploy::render::gateway::isolated(p))
-        && let Err(e) = crate::runs::workpod::gateway::teardown(
-            dispatcher,
-            cluster,
-            profile,
-            pod_name,
-            loop_namespace,
-        )
-        .await
+    let Some(profile) = profile else {
+        return;
+    };
+    if let Some(ns) = loop_namespace
+        && crucible::deploy::render::gateway::isolated(profile)
+        && let Err(e) =
+            crate::runs::workpod::gateway::teardown(dispatcher, cluster, profile, pod_name, ns)
+                .await
     {
         tracing::warn!(
             error = format!("{e:#}"),
+            cluster,
             pod_name,
             "deleting the run's gateway failed; the gateway sweep removes it"
         );
     }
-}
-
-pub(crate) async fn teardown_run_buildit(
-    dispatcher: &dyn PodDispatcher,
-    cluster: &str,
-    profile: Option<&crucible::deploy::DeployProfile>,
-    pod_name: &str,
-) {
-    if let Some(profile) = profile
-        && let Err(e) =
-            crate::runs::workpod::buildit::teardown(dispatcher, cluster, profile, pod_name).await
-    {
-        tracing::warn!(
-            error = format!("{e:#}"),
-            cluster,
-            pod_name,
-            "deleting the run's active buildit Jobs failed; the buildit sweep removes them"
-        );
+    let resources: [&dyn crate::runs::workpod::run_resources::RunResource; 2] = [
+        &crate::runs::workpod::buildit::BuilditJobs,
+        &crate::runs::workpod::environments::KueueEnvironments,
+    ];
+    for resource in resources {
+        if let Err(e) = crate::runs::workpod::run_resources::teardown(
+            resource, dispatcher, cluster, profile, pod_name,
+        )
+        .await
+        {
+            tracing::warn!(
+                resource = resource.name(),
+                error = format!("{e:#}"),
+                cluster,
+                pod_name,
+                "deleting the run's resources failed; the orphan sweep removes them"
+            );
+        }
     }
 }
 

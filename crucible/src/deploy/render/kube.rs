@@ -424,6 +424,11 @@ pub fn render(
         let yaml = serde_norway::to_string(&obj).context("serializing buildit RBAC")?;
         out.push_str(&format!("---\n{yaml}"));
     }
+    for obj in r.kueue_environments_reaper_rbac() {
+        let yaml =
+            serde_norway::to_string(&obj).context("serializing kueue environments reaper RBAC")?;
+        out.push_str(&format!("---\n{yaml}"));
+    }
     if let Some(policy) = r.builder_netpol() {
         let yaml = serde_norway::to_string(&policy)
             .context("serializing the builder pods' NetworkPolicy")?;
@@ -2136,6 +2141,32 @@ exit $rc
                 "crucible-buildit-reaper",
                 buildit.namespace.as_str(),
                 vec![rule("batch", &["jobs"], &["list", "delete"])],
+            ));
+        }
+        objects
+    }
+
+    fn kueue_environments_reaper_rbac(&self) -> Vec<SandboxRbacObject> {
+        if !cfg!(feature = "kueue-environments") {
+            return Vec::new();
+        }
+        let Some(kueue) = &self.profile.kueue else {
+            return Vec::new();
+        };
+        if self.profile.cluster.sandbox_readers.is_empty() {
+            return Vec::new();
+        }
+        let mut objects = Vec::new();
+        for ns in &kueue.workload_namespaces {
+            objects.extend(self.reader_grant(
+                "crucible-kueue-environments-reaper",
+                ns.as_str(),
+                vec![rbac::PolicyRule {
+                    api_groups: Some(vec!["llm.redhat.com".to_string()]),
+                    resources: Some(vec!["llmworkloadenvironments".to_string()]),
+                    verbs: vec!["list".to_string(), "delete".to_string()],
+                    ..Default::default()
+                }],
             ));
         }
         objects

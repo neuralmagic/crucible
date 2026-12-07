@@ -34,6 +34,7 @@ pub mod buildit;
 mod core;
 pub(crate) mod dispatcher;
 mod drain;
+pub mod environments;
 pub mod gateway;
 mod git_sidecar;
 mod jira_sidecar;
@@ -42,6 +43,7 @@ mod markers;
 pub mod registries;
 pub(crate) mod retry;
 mod run;
+pub(crate) mod run_resources;
 mod scrape;
 #[cfg(feature = "autoresearch")]
 mod spec;
@@ -86,6 +88,7 @@ pub(crate) use sweep::*;
 pub(crate) use buildit::BuilditSweep;
 pub use core::{WorkKind, WorkPodState};
 pub use dispatcher::{PodDispatcher, TerminalState, TurnPhase};
+pub(crate) use environments::EnvironmentSweep;
 pub(crate) use gateway::GatewaySweep;
 pub use kube_dispatcher::KubePodDispatcher;
 pub use run::{
@@ -94,5 +97,5 @@ pub use run::{
 };
 #[cfg(feature = "autoresearch")]
 pub use run::{ScopeOutcome, dispatch_scope};
-pub(crate) use run::{dispatch_run, teardown_run_buildit, teardown_run_gateway};
+pub(crate) use run::{dispatch_run, teardown_run_resources};
 pub use sweep::reconcile_on_startup;
