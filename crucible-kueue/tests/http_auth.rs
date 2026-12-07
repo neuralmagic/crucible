@@ -611,3 +611,72 @@ async fn an_authenticated_caller_discovers_and_reads_the_deployment_skill() {
         entry.verify(text.as_bytes()).unwrap();
     }
 }
+
+#[cfg(feature = "environments")]
+#[tokio::test]
+async fn environment_k8s_proxy_enforces_auth_scopes_rbac_and_policy_guard() {
+    let jwks = JwksServer::start(vec![testing::jwk("a")]).await;
+    let mcp_url = serve(&jwks, shipped_policy(), Some(TEAM_E2E)).await;
+    let base = mcp_url
+        .strip_suffix(crucible_kueue::MCP_PATH)
+        .expect("mcp_url ends with MCP_PATH");
+    let http = reqwest::Client::new();
+
+    let unauth = http
+        .get(format!("{base}/environments/dev/k8s/api/v1/pods"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let read_only = run_token(|c| {
+        c.insert("scope".into(), json!("kueue.read"));
+    });
+    let no_submit = http
+        .post(format!(
+            "{base}/environments/dev/k8s/api/v1/namespaces/default/configmaps"
+        ))
+        .bearer_auth(&read_only)
+        .json(&json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "cm"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_submit.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(no_submit.text().await.unwrap().contains("kueue.submit"));
+
+    let full = run_token(|_| {});
+    let reserved_policy = http
+        .delete(format!(
+            "{base}/environments/dev/k8s/apis/admissionregistration.k8s.io/v1/mutatingadmissionpolicies/crucible-kueue-host-ids"
+        ))
+        .bearer_auth(&full)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reserved_policy.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(
+        reserved_policy
+            .text()
+            .await
+            .unwrap()
+            .contains("crucible-kueue-")
+    );
+
+    let wrong_ns = http
+        .get(format!(
+            "{base}/namespaces/team-b/environments/dev/k8s/api/v1/pods"
+        ))
+        .bearer_auth(&full)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_ns.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let allowed = http
+        .get(format!("{base}/environments/dev/k8s/api/v1/pods"))
+        .bearer_auth(&full)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), reqwest::StatusCode::BAD_GATEWAY);
+}

@@ -15,6 +15,7 @@ import contextlib
 import json
 import os
 import socket
+import tempfile
 import threading
 import urllib.parse
 from typing import (
@@ -302,6 +303,92 @@ def _native(
         return NativeClient(url, token=token, token_file=token_file)
     except NativeError as error:
         raise _raised(error) from None
+
+
+def _environment_proxy_url(
+    base_url: str, name: str, namespace: Optional[str]
+) -> str:
+    parsed = urllib.parse.urlsplit(base_url)
+    path = parsed.path.rstrip("/")
+    if path.endswith("/mcp"):
+        path = path[: -len("/mcp")]
+    quoted_name = urllib.parse.quote(name, safe="")
+    if namespace:
+        quoted_ns = urllib.parse.quote(namespace, safe="")
+        suffix = f"/namespaces/{quoted_ns}/environments/{quoted_name}/k8s"
+    else:
+        suffix = f"/environments/{quoted_name}/k8s"
+    return urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, f"{path}{suffix}", "", "")
+    )
+
+
+def _kubeconfig_payload(
+    server: str,
+    *,
+    token: Optional[str],
+    token_file: Optional[str],
+) -> str:
+    user: dict[str, Any] = {}
+    if token_file is not None:
+        user["tokenFile"] = token_file
+    elif token is not None:
+        user["token"] = token
+    config = {
+        "apiVersion": "v1",
+        "kind": "Config",
+        "current-context": "environment",
+        "clusters": [{"name": "environment", "cluster": {"server": server}}],
+        "users": [{"name": "crucible", "user": user}],
+        "contexts": [
+            {
+                "name": "environment",
+                "context": {"cluster": "environment", "user": "crucible"},
+            }
+        ],
+    }
+    return json.dumps(config, indent=2) + "\n"
+
+
+@contextlib.contextmanager
+def _environment_kubeconfig(
+    native: NativeClient,
+    name: str,
+    namespace: Optional[str] = None,
+    *,
+    set_env: bool = True,
+) -> Iterator[str]:
+    server = _environment_proxy_url(native.url(), name, namespace)
+    payload = _kubeconfig_payload(
+        server,
+        token=native.static_token(),
+        token_file=native.token_file(),
+    )
+    fd, path = tempfile.mkstemp(prefix="crucible-env-", suffix=".kubeconfig")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    previous = os.environ.get("KUBECONFIG")
+    if set_env:
+        os.environ["KUBECONFIG"] = path
+    try:
+        yield path
+    finally:
+        if set_env:
+            if previous is None:
+                os.environ.pop("KUBECONFIG", None)
+            else:
+                os.environ["KUBECONFIG"] = previous
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 class _Tools(Generic[R]):
@@ -847,6 +934,25 @@ class AsyncClient(_Tools[Awaitable[Json]]):
             if handle is not None:
                 handle.close()
 
+    @contextlib.contextmanager
+    def environment_kubeconfig(
+        self,
+        name: str,
+        namespace: Optional[str] = None,
+        *,
+        set_env: bool = True,
+    ) -> Iterator[str]:
+        """Write a temporary kubeconfig pointing ``kubectl`` and ``helm`` at the
+        authenticated Kubernetes API proxy for environment ``name``.
+
+        Sets ``KUBECONFIG`` for the life of the ``with`` block when ``set_env``
+        is true, then restores it and deletes the temporary file on exit.
+        """
+        with _environment_kubeconfig(
+            self._native, name, namespace, set_env=set_env
+        ) as path:
+            yield path
+
 
 class Client(_Tools[Json]):
     """``AsyncClient`` for code with no event loop: every method blocks."""
@@ -1164,3 +1270,22 @@ class Client(_Tools[Json]):
                     handle.close()
             if not body_failed and failure:
                 raise failure[0]
+
+    @contextlib.contextmanager
+    def environment_kubeconfig(
+        self,
+        name: str,
+        namespace: Optional[str] = None,
+        *,
+        set_env: bool = True,
+    ) -> Iterator[str]:
+        """Write a temporary kubeconfig pointing ``kubectl`` and ``helm`` at the
+        authenticated Kubernetes API proxy for environment ``name``.
+
+        Sets ``KUBECONFIG`` for the life of the ``with`` block when ``set_env``
+        is true, then restores it and deletes the temporary file on exit.
+        """
+        with _environment_kubeconfig(
+            self._native, name, namespace, set_env=set_env
+        ) as path:
+            yield path

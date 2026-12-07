@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 pub mod crd;
+pub mod proxy;
 
 pub const GROUP: &str = "llm.redhat.com";
 pub const KIND: &str = "LLMWorkloadEnvironment";

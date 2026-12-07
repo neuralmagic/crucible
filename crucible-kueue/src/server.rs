@@ -183,7 +183,7 @@ fn gone_hint(kind: &str) -> String {
 }
 
 impl ToolError {
-    fn status(&self) -> &'static str {
+    pub(crate) fn status(&self) -> &'static str {
         match self {
             Self::Refused(_)
             | Self::Manifest(_)
@@ -791,7 +791,7 @@ fn list_selector(filter: ListFilter, labels: &Labels, caller: &Caller) -> String
 
 /// Whether a call only reads its environment or writes into it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Access {
+pub(crate) enum Access {
     Read,
     Write,
 }
@@ -984,7 +984,7 @@ impl KueueMcp {
         }
     }
 
-    async fn resolve(
+    pub(crate) async fn resolve(
         &self,
         parts: &http::request::Parts,
         namespace: Option<&str>,

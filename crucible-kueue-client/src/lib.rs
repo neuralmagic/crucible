@@ -221,6 +221,14 @@ impl Client {
         })
     }
 
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn token(&self) -> &Token {
+        &self.token
+    }
+
     async fn bearer(&self) -> Result<String, Error> {
         match &self.token {
             Token::Static(token) => Ok(token.clone()),

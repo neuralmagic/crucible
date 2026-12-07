@@ -101,6 +101,24 @@ impl NativeClient {
             .map_err(raise)
     }
 
+    fn url(&self) -> String {
+        self.client.url().to_string()
+    }
+
+    fn token_file(&self) -> Option<String> {
+        match self.client.token() {
+            Token::File(path) => Some(path.to_string_lossy().into_owned()),
+            Token::Static(_) => None,
+        }
+    }
+
+    fn static_token(&self) -> Option<String> {
+        match self.client.token() {
+            Token::Static(token) => Some(token.clone()),
+            Token::File(_) => None,
+        }
+    }
+
     fn call<'py>(
         &self,
         py: Python<'py>,
