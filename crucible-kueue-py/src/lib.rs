@@ -197,13 +197,17 @@ impl NativeClient {
         pod: Option<&str>,
     ) -> PyResult<String> {
         py.detach(|| {
-            get_runtime().block_on(
-                self.client
-                    .results(kind, name, &dest, namespace, environment, pod),
-            )
+            get_runtime().block_on(self.client.results(
+                kind,
+                name,
+                &dest,
+                namespace,
+                environment,
+                pod,
+            ))
         })
-            .map(written)
-            .map_err(raise)
+        .map(written)
+        .map_err(raise)
     }
 
     #[pyo3(signature = (kind, name, until, namespace, environment, timeout_seconds))]
