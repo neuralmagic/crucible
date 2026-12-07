@@ -488,6 +488,7 @@ mod tests {
             tls.read_exact(&mut msg).await.unwrap();
             assert_eq!(&msg, b"hello");
             tls.write_all(b"world").await.unwrap();
+            tls.shutdown().await.unwrap();
         });
 
         let proxy_task = tokio::spawn(async move {
@@ -523,6 +524,7 @@ mod tests {
         let mut reply = [0u8; 5];
         sandbox.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"world");
+        drop(sandbox);
 
         sidecar_task.await.unwrap();
         proxy_task.await.unwrap();
