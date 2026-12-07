@@ -27,6 +27,9 @@ pub const MAX_SERVER_WAIT_SECS: u64 = 50;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(MAX_SERVER_WAIT_SECS + 30);
 
+/// How long [`Client::wait`] pauses before asking again when the server could not be reached.
+const UNREACHABLE_PAUSE: Duration = Duration::from_secs(5);
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{ENV_TASK_SERVERS} is not set: the pack's [workflow] servers must name {0:?}")]
@@ -356,7 +359,8 @@ impl Client {
     /// Poll `workload_status` until the workload reaches `until` (`admitted`, `running`, `ready`
     /// or `finished`) and return that report. One that finishes without succeeding, or ends or is
     /// stopped short of `until`, is [`Error::Failed`]; one with a pod that cannot start is
-    /// [`Error::Stuck`]; `timeout` passing is [`Error::WaitTimeout`].
+    /// [`Error::Stuck`]; `timeout` passing is [`Error::WaitTimeout`]. A server that cannot be
+    /// reached, as while it is redeployed, is asked again until `timeout`, then its error returns.
     pub async fn wait(
         &self,
         kind: &str,
@@ -379,7 +383,13 @@ impl Client {
             if let Some(namespace) = namespace {
                 arguments.insert("namespace".into(), json!(namespace));
             }
-            let report = self.call("workload_status", arguments).await?;
+            let report = match self.call("workload_status", arguments).await {
+                Err(e) if unreachable(&e) && started.elapsed() + UNREACHABLE_PAUSE < timeout => {
+                    tokio::time::sleep(UNREACHABLE_PAUSE).await;
+                    continue;
+                }
+                result => result?,
+            };
             let ended = report
                 .pointer("/wait/ended")
                 .and_then(Value::as_str)
@@ -433,6 +443,14 @@ impl Client {
     }
 }
 
+fn unreachable(error: &Error) -> bool {
+    match error {
+        Error::Http { .. } => true,
+        Error::Refused { status, .. } => matches!(status, 502..=504),
+        _ => false,
+    }
+}
+
 /// The `data` of the last event in a server-sent event stream.
 fn last_event(stream: &str) -> Option<String> {
     stream
@@ -452,6 +470,60 @@ fn last_event(stream: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use crate::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A server that answers 503 to its first `down` calls, then reports a finished workload.
+    async fn restarting(down: usize) -> (String, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move || {
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n < down {
+                        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, String::new());
+                    }
+                    let report = json!({"status": "ok", "phase": "finished", "reason": SUCCEEDED,
+                                        "wait": {"ended": "reached"}});
+                    let message = json!({"jsonrpc": "2.0", "id": 1, "result":
+                                         {"content": [{"type": "text", "text": report.to_string()}]}});
+                    (axum::http::StatusCode::OK, message.to_string())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (format!("http://{addr}/mcp"), calls)
+    }
+
+    #[tokio::test]
+    async fn a_wait_rides_out_a_server_that_is_briefly_unavailable() {
+        let (url, calls) = restarting(1).await;
+        let client = Client::new(url, Token::Static("t".into())).unwrap();
+        let report = client
+            .wait("Job", "j", "finished", None, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(report["phase"], "finished");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_wait_whose_time_runs_out_while_the_server_is_unavailable_returns_its_error() {
+        let (url, _) = restarting(usize::MAX).await;
+        let client = Client::new(url, Token::Static("t".into())).unwrap();
+        let error = client
+            .wait("Job", "j", "finished", None, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Refused { status: 503, .. }),
+            "{error}"
+        );
+    }
 
     #[test]
     fn the_last_event_with_data_is_the_message() {
