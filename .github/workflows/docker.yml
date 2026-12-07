@@ -20,7 +20,7 @@ name: Docker
 #   stable        crucible-buildit only: the newest release tag's build
 #
 # crucible-kueue (docker/Containerfile.kueue) is pushed to quay.io/crucible-ai alone, with the
-# first three tags.
+# first three tags, plus an `environments-` prefixed variant built with FEATURES=environments.
 on:
   push:
     branches: [main]
@@ -353,6 +353,103 @@ jobs:
             "${REF}:${SHA}-amd64" \
             "${REF}:${SHA}-arm64"
           docker buildx imagetools inspect "${REF}:sha-${SHA:0:7}"
+
+  kueue-environments:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: [self-hosted, linux, x64, beefy, image]
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Quay
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_CRUCIBLE_AI_PUSH_USER }}
+          password: ${{ secrets.QUAY_CRUCIBLE_AI_PUSH_TOKEN }}
+
+      - name: Image metadata (labels)
+        id: meta
+        uses: docker/metadata-action@80c7e94dd9b9319bd5eb7a0e0fe9291e23a2a2e9 # v6.1.0
+        with:
+          images: ${{ env.QUAY }}/${{ github.event.repository.name }}-kueue
+          tags: |
+            type=sha,format=short,prefix=environments-sha-
+            type=ref,event=tag,prefix=environments-
+            type=raw,value=environments-latest,enable={{is_default_branch}}
+
+      - name: Build and push (${{ matrix.arch }})
+        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+        with:
+          context: .
+          file: docker/Containerfile.kueue
+          platforms: linux/${{ matrix.arch }}
+          push: true
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ github.sha }}
+            FEATURES=environments
+          tags: ${{ env.QUAY }}/${{ github.event.repository.name }}-kueue:${{ github.sha }}-environments-${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}-kueue-cache:buildcache-environments-${{ matrix.arch }}
+          cache-to: type=registry,ref=ghcr.io/${{ github.repository }}-kueue-cache:buildcache-environments-${{ matrix.arch }},mode=max
+
+  kueue-environments-manifest:
+    needs: [kueue-environments]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+
+      - name: Log in to Quay
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          registry: quay.io
+          username: ${{ secrets.QUAY_CRUCIBLE_AI_PUSH_USER }}
+          password: ${{ secrets.QUAY_CRUCIBLE_AI_PUSH_TOKEN }}
+
+      - name: Image metadata (tags)
+        id: meta
+        uses: docker/metadata-action@80c7e94dd9b9319bd5eb7a0e0fe9291e23a2a2e9 # v6.1.0
+        with:
+          images: ${{ env.QUAY }}/${{ github.event.repository.name }}-kueue
+          tags: |
+            type=sha,format=short,prefix=environments-sha-
+            type=ref,event=tag,prefix=environments-
+            type=raw,value=environments-latest,enable={{is_default_branch}}
+
+      - name: Assemble multi-arch manifest
+        env:
+          REF: ${{ env.QUAY }}/${{ github.event.repository.name }}-kueue
+          SHA: ${{ github.sha }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          args=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && args+=(-t "$tag")
+          done <<< "$TAGS"
+          docker buildx imagetools create "${args[@]}" \
+            "${REF}:${SHA}-environments-amd64" \
+            "${REF}:${SHA}-environments-arm64"
+          docker buildx imagetools inspect "${REF}:environments-sha-${SHA:0:7}"
 
   # The desktop app's browser build, which the controller embeds under /next.
   next-bundle:
