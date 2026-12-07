@@ -504,14 +504,12 @@ fn full_notes(order: &[String], g: &dto::RunGraph) -> String {
     out
 }
 
-/// The task that decides the loop `name` runs in, when it runs in one.
 fn loop_of<'a>(g: &'a dto::RunGraph, name: &str) -> Option<&'a dto::PlanTask> {
     g.tasks
         .iter()
         .find(|t| t.r#loop.iter().any(|member| member == name))
 }
 
-/// The newest `name[round-N]` row and its N.
 fn last_round<'a>(g: &'a dto::RunGraph, name: &str) -> Option<(u32, &'a dto::TaskResult)> {
     g.results
         .iter()
@@ -526,7 +524,6 @@ fn last_round<'a>(g: &'a dto::RunGraph, name: &str) -> Option<(u32, &'a dto::Tas
         .max_by_key(|(round, _)| *round)
 }
 
-/// A task's own row, or the last round's while its loop has not folded one.
 fn latest_row<'a>(g: &'a dto::RunGraph, name: &str) -> Option<&'a dto::TaskResult> {
     g.results
         .iter()
@@ -534,7 +531,6 @@ fn latest_row<'a>(g: &'a dto::RunGraph, name: &str) -> Option<&'a dto::TaskResul
         .or_else(|| last_round(g, name).map(|(_, r)| r))
 }
 
-/// `r12/60` for a loop's body task, `≤60` before its first round; `None` outside a loop.
 fn round_counter(g: &dto::RunGraph, name: &str) -> Option<String> {
     let bound = loop_of(g, name)?.loop_rounds;
     Some(match last_round(g, name) {
@@ -543,7 +539,6 @@ fn round_counter(g: &dto::RunGraph, name: &str) -> Option<String> {
     })
 }
 
-/// `score.go in yes|more` as an edge label, `go: yes / more`.
 fn again_label(decider: &dto::PlanTask) -> String {
     let (reference, values) = decider
         .again
@@ -555,8 +550,6 @@ fn again_label(decider: &dto::PlanTask) -> String {
     format!("{field}: {}", values.replace('|', " / "))
 }
 
-/// The rounds a loop has begun over its bound, `12/60`, or `≤60` before the first, then its
-/// duration where it declares one.
 fn rounds_begun(g: &dto::RunGraph, decider: &dto::PlanTask) -> String {
     let begun = decider
         .r#loop
@@ -574,7 +567,6 @@ fn rounds_begun(g: &dto::RunGraph, decider: &dto::PlanTask) -> String {
     }
 }
 
-/// Each loop's body, condition and round count, one line each.
 fn loops_block(g: &dto::RunGraph) -> String {
     let lines: Vec<String> = g
         .tasks
@@ -595,8 +587,7 @@ fn loops_block(g: &dto::RunGraph) -> String {
     format!("\nloops:\n{}", lines.concat())
 }
 
-/// The same graph as a mermaid flowchart, for pasting into the docs or a PR. A loop's body sits
-/// in one subgraph, with one dotted edge from its deciding task back to its first task.
+/// The same graph as a mermaid flowchart, for pasting into the docs or a PR.
 pub fn graph_mermaid(g: &dto::RunGraph) -> String {
     let mut out = String::from("flowchart TD\n");
     let node = |t: &dto::PlanTask| {

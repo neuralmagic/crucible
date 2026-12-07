@@ -32,8 +32,6 @@ pub const PARAMS_INPUT: &str = "params";
 /// The reserved input a revised task receives its reviewer's last verdict under, from its second
 /// round on.
 pub const REVISION_INPUT: &str = "revision";
-/// The input every task of a loop's body receives its round and the round before under. Reserved
-/// for body tasks only.
 pub const LOOP_INPUT: &str = "loop";
 /// Every key the engine writes into a task's inputs itself. A dependency named after one of
 /// them would have its entry overwritten, so [`crate::plan::ir::Plan::validate`] refuses it.
@@ -920,7 +918,6 @@ pub struct Task {
     /// Sends a failing verdict back to a dependency (see [`Revise`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revise: Option<Revise>,
-    /// The bounded loop this task decides (see [`Loop`]).
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub loop_while: Option<Loop>,
     /// How long one attempt may run before its runner kills it and it settles failed.
@@ -1025,7 +1022,6 @@ pub struct Loop {
     pub body: Vec<TaskName>,
     pub again: Again,
     pub rounds: u32,
-    /// How long after its first round begins the loop may still begin a round.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<TaskTimeout>,
 }
@@ -1034,13 +1030,11 @@ pub struct Loop {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Again {
     pub field: OutputField,
-    /// The labels another round runs on. Empty for a boolean field, which continues on `true`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub is: Vec<Label>,
 }
 
 impl Again {
-    /// Whether the deciding task's `output` asks for another round.
     pub fn holds(&self, output: Option<&serde_json::Value>) -> bool {
         match output.and_then(|output| output.get(&self.field.0)) {
             Some(serde_json::Value::Bool(go)) => self.is.is_empty() && *go,
@@ -1049,7 +1043,6 @@ impl Again {
         }
     }
 
-    /// The condition as the admitted-plan event writes it, `task.field in a|b`.
     pub fn wire(&self, task: &TaskName) -> String {
         let labels = match self.is.as_slice() {
             [] => crucible_contract::decision::NOUL_YES.to_owned(),
@@ -1063,7 +1056,6 @@ impl Again {
     }
 }
 
-/// The most rounds one loop may run. Operator-owned, like [`MAX_FANOUT_CEILING`].
 pub const MAX_LOOP_ROUNDS: u32 = 256;
 
 /// The most repair turns one agent attempt may take.
@@ -1118,8 +1110,6 @@ impl ValidPlan {
         self.plan.tasks.iter().find(|t| &t.name == name)
     }
 
-    /// Every body the plan runs in rounds: its revise loops and its loops, each in dispatch
-    /// order.
     pub fn round_loops(&self) -> Vec<RoundLoop<'_>> {
         self.tasks_topo()
             .filter_map(|decider| {
@@ -1182,22 +1172,17 @@ pub struct TimeoutPastCeiling {
 
 /// A body of tasks the executor runs in rounds: a revise loop or a loop.
 pub struct RoundLoop<'a> {
-    /// The task whose result decides another round: a revise loop's reviewer, a loop's deciding
-    /// task.
     pub decider: &'a Task,
     pub body: Vec<&'a Task>,
     pub max_rounds: u32,
     pub on: Continue<'a>,
-    /// How long after the first round begins another may still begin; a loop's own bound.
     pub duration: Option<std::time::Duration>,
 }
 
 /// What sends a [`RoundLoop`] into another round.
 #[derive(Clone, Copy, Debug)]
 pub enum Continue<'a> {
-    /// A revise loop: the reviewer settled failing.
     Failing,
-    /// A loop: the round passed and the deciding task's field holds.
     While(&'a Again),
 }
 

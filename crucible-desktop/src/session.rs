@@ -69,15 +69,12 @@ pub struct TaskView {
     pub revise: Vec<String>,
     /// The most rounds `revise` may run, the first included.
     pub max_rounds: u32,
-    /// The tasks of the loop it decides, itself among them.
     pub looped: Vec<String>,
-    /// `task.field in a|b`, the condition of the loop it decides.
     pub again: String,
-    /// The most rounds the loop it decides may run.
     pub loop_rounds: u32,
-    /// How long after its first round begins the loop may still begin a round; empty for none.
     pub loop_duration: String,
-    /// The revise loop or loop it runs in.
+    /// The revise loop it runs in, as the reviser or one of its targets.
+    /// For a loop's body task, the loop.
     pub revised: Option<Revised>,
     pub rounds: Vec<Round>,
     /// When its first attempt started, from logs that record it.
@@ -88,8 +85,8 @@ pub struct TaskView {
 /// A revise loop or a loop as one of its tasks sees it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Revised {
-    /// The task whose result starts another round: a reviser by failing, a loop's deciding task
-    /// by passing with its condition true.
+    /// The task whose failing result starts another round.
+    /// For a loop, the deciding task, whose passing result does.
     pub by: String,
     pub max_rounds: u32,
 }
@@ -379,7 +376,8 @@ pub fn round_key(key: &str) -> Option<u32> {
     key.strip_prefix("round-")?.parse().ok().filter(|n| *n >= 1)
 }
 
-/// Each task's round body and cap: a reviser's `revise` list, a deciding task's loop.
+/// Each loop task's reviser and round cap, from the revisers' `revise` lists.
+/// A loop's body tasks take its deciding task and round bound.
 fn loops(tasks: &mut [TaskView]) {
     let revisers: Vec<(String, Vec<String>, u32)> = tasks
         .iter()

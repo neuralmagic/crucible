@@ -121,7 +121,6 @@ pub struct Prior {
     pub results: BTreeMap<TaskName, TaskResult>,
     /// The same names, in the order they settled.
     pub order: Vec<TaskName>,
-    /// When each task's first attempt started, under the name its `task_started` carries.
     pub started: BTreeMap<TaskName, jiff::Timestamp>,
     pub elapsed: Duration,
     /// The run already logged its admitted graph.
@@ -1915,7 +1914,8 @@ fn run_loop(
     Ok(())
 }
 
-/// One round of a revise loop or a loop, as the task it runs as.
+/// One round of a revise loop, as the task it runs as.
+/// A loop's round takes the same form.
 fn round_task(t: &Task, round: u32) -> Task {
     Task {
         name: TaskName::round(&t.name, round),
@@ -1925,13 +1925,10 @@ fn round_task(t: &Task, round: u32) -> Task {
     }
 }
 
-/// Whether `limit` has passed on the wall clock since `began`.
 fn passed(began: jiff::Timestamp, limit: Duration) -> bool {
     Duration::try_from(jiff::Timestamp::now().duration_since(began)).is_ok_and(|gone| gone >= limit)
 }
 
-/// What a loop's body task receives under [`LOOP_INPUT`]: the round about to run, the bound, and
-/// the output of each task that passed in the round before.
 fn loop_input(round: u32, max_rounds: u32, previous: Option<&Vec<RoundRow<'_>>>) -> Value {
     let previous: serde_json::Map<String, Value> = previous
         .into_iter()
@@ -10722,7 +10719,6 @@ mod tests {
         });
     }
 
-    /// `name` as the deciding task of a loop over `body`, continuing while its boolean `go` holds.
     fn looping(name: &str, deps: &[&str], body: &[&str], rounds: u32) -> Task {
         let mut t = task(name, deps, "any", true);
         t.emits = crate::plan::ir::Emits::Typed(BTreeMap::from([(
@@ -10741,7 +10737,6 @@ mod tests {
         t
     }
 
-    /// A run that settled round one of `turn_and_score` with `go` true, its loop begun `ago`.
     fn after_round_one(ago: Duration) -> Prior {
         let pass = |output: Value| TaskResult {
             output: Some(output),
@@ -10864,7 +10859,6 @@ mod tests {
         AttemptOutcome::Pass(serde_json::json!({"go": false}))
     }
 
-    /// turn -> score (loop, `rounds` rounds) -> last
     fn turn_and_score(rounds: u32) -> ValidPlan {
         valid(
             vec![

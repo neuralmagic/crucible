@@ -1222,7 +1222,6 @@ mod tests {
         );
     }
 
-    /// `turn` and `score` loop while `score.go`, for at most five rounds; `last` reads `score`.
     const LOOPED: &str = concat!(
         r#"{"v":1,"kind":"plan_admitted","plan_version":1,"budget_usd":1.0,"tasks":["#,
         r#"{"name":"turn","kind":"agent","required":true},"#,

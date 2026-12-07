@@ -4804,8 +4804,6 @@ workflow(type = "playbook", tasks = [author, repro])
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The turn is an agent resuming one session each round; the score is a command that counts
-    /// rounds in the workspace and asks for another until the third.
     #[test]
     fn a_loop_resumes_its_session_commits_each_round_and_hands_on_the_round_before() {
         let dir = playbook_pack(
@@ -4922,7 +4920,6 @@ workflow(type = "playbook", tasks = [
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// One round outlasts the duration, so no second round begins although `go` is still true.
     #[test]
     fn a_loop_past_its_duration_ends_after_the_round_in_flight() {
         let dir = playbook_pack(

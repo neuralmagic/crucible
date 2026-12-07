@@ -85,7 +85,6 @@ struct CompileContext {
     /// Every task a DSL constructor built, keyed by name. A constructed-but-dropped task
     /// silently never runs, so it is a compile error.
     constructed_tasks: BTreeMap<String, FileSpan>,
-    /// Every `loop(...)` built, keyed by its deciding task.
     constructed_loops: BTreeMap<String, FileSpan>,
     /// Tasks with `otherwise = True`, expanded in `workflow()`.
     otherwise: BTreeSet<String>,
@@ -724,7 +723,6 @@ enum Value {
     Each(Each),
     /// `send_back(tasks, rounds = N)`.
     SendBack(Revise),
-    /// `loop(body, again, rounds)`: the body's tasks, the deciding one carrying the loop.
     Loop(Vec<Task>),
     /// `at_least(n)` or `at_most(n)`.
     Bound(Bound),
