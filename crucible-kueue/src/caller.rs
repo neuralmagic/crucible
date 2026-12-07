@@ -3,7 +3,6 @@
 //! Kubernetes RBAC's to decide, for the user the token names.
 
 use crate::config::PullSecret;
-use crate::environment::Guest;
 use crate::namespaces::Namespaces;
 use std::fmt;
 
@@ -70,6 +69,7 @@ macro_rules! dns_label_newtype {
 dns_label_newtype!(Namespace, "namespace");
 dns_label_newtype!(QueueName, "local queue");
 dns_label_newtype!(Manager, "manager name");
+#[cfg(feature = "environments")]
 dns_label_newtype!(EnvironmentName, "environment");
 
 impl Default for Manager {
@@ -240,6 +240,41 @@ pub struct Caller {
     /// The environment the call acts in; `namespace` is then the guest's.
     pub guest: Option<Guest>,
     pub served: Served,
+}
+
+/// The host side of an environment a call acts in: the guest cluster, the namespace its pods
+/// land in on the host, and the host LocalQueue they are admitted through.
+#[derive(Clone)]
+pub struct Guest {
+    pub environment: String,
+    pub client: kube::Client,
+    pub backing: Namespace,
+    pub queue: QueueName,
+}
+
+impl fmt::Debug for Guest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Guest")
+            .field("environment", &self.environment)
+            .field("backing", &self.backing)
+            .field("queue", &self.queue)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Guest {
+    /// The name the guest's syncer gives a guest object on the host:
+    /// `<name>-x-<namespace>-x-<environment>`, cut to 52 characters plus a digest of the whole
+    /// when longer than a label.
+    pub fn host_name(&self, name: &str, namespace: &str) -> String {
+        use sha2::Digest;
+        let full = format!("{name}-x-{namespace}-x-{}", self.environment);
+        if full.len() <= 63 {
+            return full;
+        }
+        let digest = hex::encode(sha2::Sha256::digest(full.as_bytes()));
+        format!("{}-{}", &full[..52], &digest[..10])
+    }
 }
 
 impl Caller {

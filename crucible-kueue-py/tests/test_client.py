@@ -35,7 +35,17 @@ class Served:
 @pytest.fixture(scope="session")
 def served() -> Iterator[Served]:
     process = subprocess.Popen(
-        ["cargo", "run", "-q", "-p", "crucible-kueue-client", "--example", "serve"],
+        [
+            "cargo",
+            "run",
+            "-q",
+            "-p",
+            "crucible-kueue-client",
+            "--features",
+            "environments",
+            "--example",
+            "serve",
+        ],
         cwd=REPO,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,

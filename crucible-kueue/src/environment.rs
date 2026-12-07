@@ -2,20 +2,24 @@
 //! serves. The guest's administrator kubeconfig is read from the object's status for one call and
 //! never leaves the server; the host's Kueue, not the guest, holds guest pods to quota.
 
-use crate::caller::{Namespace, QueueName};
+use crate::caller::{Caller, EnvironmentName, Guest, Namespace, OwnerKind, QueueName};
+use crate::environment::crd::{
+    LLMWorkloadEnvironment, LlmWorkloadEnvironmentMode, LlmWorkloadEnvironmentSpec,
+};
 use base64::Engine;
-use kube::api::{Api, ApiResource, DynamicObject, Patch, PatchParams};
+use kube::ResourceExt;
+use kube::api::{Api, DynamicObject, Patch, PatchParams};
 use kube::config::{KubeConfigOptions, Kubeconfig};
 use kube::core::GroupVersionKind;
 use kube::discovery::Scope;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::fmt;
 use std::time::Duration;
 
+pub mod crd;
+
 pub const GROUP: &str = "llm.redhat.com";
-pub const VERSION: &str = "v1alpha1";
 pub const KIND: &str = "LLMWorkloadEnvironment";
 pub const PLURAL: &str = "llmworkloadenvironments";
 /// The guest namespace an environment's workloads live in.
@@ -28,18 +32,13 @@ pub const POLICY_PREFIX: &str = "crucible-kueue-";
 pub const DEFAULT_SECONDS: u64 = 4 * 3600;
 
 pub const MAX_DURATION: Duration = Duration::from_secs(12 * 3600);
+/// The operator's limit on an environment's name, which its backing namespace and kubeconfig
+/// Secret names are built from.
+pub const MAX_NAME: usize = 52;
+/// The key of the kubeconfig in the Secret the operator publishes it in.
+pub const KUBECONFIG_KEY: &str = "kubeconfig";
 const HOST_IDS: &str = "crucible-kueue-host-ids";
 const GUEST_PORT: u16 = 443;
-
-pub fn api_resource() -> ApiResource {
-    ApiResource {
-        group: GROUP.into(),
-        version: VERSION.into(),
-        api_version: format!("{GROUP}/{VERSION}"),
-        kind: KIND.into(),
-        plural: PLURAL.into(),
-    }
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum EnvError {
@@ -77,25 +76,21 @@ pub enum EnvError {
     },
     #[error("duration must be between 15 minutes and {max_hours} hours, got {got} seconds")]
     Duration { got: u64, max_hours: u64 },
+    #[error("environment name {name} is too long; use at most {max} characters")]
+    NameTooLong { name: String, max: usize },
+    #[error(
+        "this run already has {limit} environments, the most one run may hold; delete one first"
+    )]
+    TooMany { limit: usize },
 }
 
-/// The host side of an environment a call acts in: the guest cluster, the namespace its pods
-/// land in on the host, and the host LocalQueue they are admitted through.
-#[derive(Clone)]
-pub struct Guest {
-    pub environment: String,
-    pub client: kube::Client,
-    pub backing: Namespace,
-    pub queue: QueueName,
-}
-
-impl fmt::Debug for Guest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Guest")
-            .field("environment", &self.environment)
-            .field("backing", &self.backing)
-            .field("queue", &self.queue)
-            .finish_non_exhaustive()
+impl EnvError {
+    /// Whether the same call may succeed later.
+    pub fn retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::NotReady { .. } | Self::Guest { .. } | Self::UnknownKind { .. }
+        )
     }
 }
 
@@ -119,35 +114,26 @@ pub struct Reported {
 }
 
 impl Reported {
-    pub fn of(obj: &DynamicObject) -> Self {
-        let status = obj.data.get("status");
-        let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or_default().to_string();
+    pub fn of(obj: &LLMWorkloadEnvironment) -> Self {
+        let status = obj.status.as_ref();
         let conditions = status
-            .and_then(|s| s.get("conditions"))
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|c| Condition {
-                        type_: text(c.get("type")),
-                        status: text(c.get("status")),
-                        reason: text(c.get("reason")),
-                        message: text(c.get("message")),
-                    })
-                    .collect()
+            .and_then(|s| s.conditions.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .map(|c| Condition {
+                type_: c.type_.clone(),
+                status: c.status.clone(),
+                reason: c.reason.clone(),
+                message: c.message.clone(),
             })
-            .unwrap_or_default();
+            .collect();
         Self {
-            name: obj.metadata.name.clone().unwrap_or_default(),
-            namespace: obj.metadata.namespace.clone().unwrap_or_default(),
+            name: obj.name_any(),
+            namespace: obj.namespace().unwrap_or_default(),
             backing_namespace: status
-                .and_then(|s| s.pointer("/namespaceRef/name"))
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            expires: status
-                .and_then(|s| s.get("expirationTimestamp"))
-                .and_then(Value::as_str)
-                .map(str::to_string),
+                .and_then(|s| s.namespace_ref.as_ref())
+                .and_then(|r| r.name.clone()),
+            expires: status.and_then(|s| s.expiration_timestamp.clone()),
             conditions,
         }
     }
@@ -174,28 +160,83 @@ pub fn check_duration(seconds: u64, max: Duration) -> Result<Duration, EnvError>
     Ok(wanted)
 }
 
+/// The object an environment a caller names is stored as. A run's carries a digest of its run
+/// id: the backing namespace is named after the object and is cluster-wide, so two runs using
+/// the same name must not meet, and a run reaches only what it named itself.
+pub fn object_name(name: &EnvironmentName, caller: &Caller) -> Result<EnvironmentName, EnvError> {
+    use sha2::Digest;
+    let (object, room) = match caller.owner {
+        OwnerKind::Person => (name.to_string(), MAX_NAME),
+        OwnerKind::Run => {
+            let digest = hex::encode(sha2::Sha256::digest(caller.run_id.as_str().as_bytes()));
+            (format!("{name}-{}", &digest[..8]), MAX_NAME - 9)
+        }
+    };
+    if name.as_str().len() > room {
+        return Err(EnvError::NameTooLong {
+            name: name.to_string(),
+            max: room,
+        });
+    }
+    EnvironmentName::parse(&object).map_err(|_| EnvError::NameTooLong {
+        name: name.to_string(),
+        max: room,
+    })
+}
+
 /// The object `environment_create` creates.
 pub fn manifest(
     name: &str,
     cluster_queue: &str,
     duration: Duration,
     labels: BTreeMap<String, String>,
-) -> Value {
-    json!({
-        "apiVersion": format!("{GROUP}/{VERSION}"),
-        "kind": KIND,
-        "metadata": {"name": name, "labels": labels},
-        "spec": {
-            "mode": "VCluster",
-            "duration": format!("{}s", duration.as_secs()),
-            "clusterQueue": cluster_queue,
+    annotations: BTreeMap<String, String>,
+) -> LLMWorkloadEnvironment {
+    let mut environment = LLMWorkloadEnvironment::new(
+        name,
+        LlmWorkloadEnvironmentSpec {
+            mode: Some(LlmWorkloadEnvironmentMode::VCluster),
+            duration: Some(format!("{}s", duration.as_secs())),
+            cluster_queue: Some(cluster_queue.to_string()),
+            ..Default::default()
         },
-    })
+    );
+    environment.metadata.labels = Some(labels);
+    environment.metadata.annotations = Some(annotations).filter(|a| !a.is_empty());
+    environment
+}
+
+/// The Secret the operator publishes the environment's kubeconfig in, under
+/// [`KUBECONFIG_KEY`], in the environment's own namespace.
+pub fn kubeconfig_secret(obj: &LLMWorkloadEnvironment) -> Option<&str> {
+    obj.status
+        .as_ref()?
+        .kubeconfig_secret_ref
+        .as_ref()?
+        .name
+        .as_deref()
+        .filter(|n| !n.is_empty())
+}
+
+/// The kubeconfig an operator that predates [`kubeconfig_secret`] publishes in the status.
+pub fn inline_kubeconfig(obj: &LLMWorkloadEnvironment) -> Result<Vec<u8>, EnvError> {
+    let bad = |reason: String| EnvError::Kubeconfig {
+        name: obj.name_any(),
+        reason,
+    };
+    let encoded = obj
+        .status
+        .as_ref()
+        .and_then(|s| s.kubeconfig.as_deref())
+        .ok_or_else(|| bad("status names no kubeconfig Secret and holds no kubeconfig".into()))?;
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|e| bad(format!("not base64: {e}")))
 }
 
 /// A client for the guest of a ready environment, reached through its in-cluster Service so the
 /// server needs neither the public route nor DNS for it.
-pub async fn guest(obj: &DynamicObject) -> Result<Guest, EnvError> {
+pub async fn guest(obj: &LLMWorkloadEnvironment, kubeconfig: Vec<u8>) -> Result<Guest, EnvError> {
     let reported = Reported::of(obj);
     let name = reported.name.clone();
     if let Some(reason) = reported.not_ready() {
@@ -210,15 +251,7 @@ pub async fn guest(obj: &DynamicObject) -> Result<Guest, EnvError> {
         .as_deref()
         .ok_or_else(|| bad("status names no backing namespace".into()))?;
     let backing = Namespace::parse(backing).map_err(|e| bad(e.to_string()))?;
-    let encoded = obj
-        .data
-        .pointer("/status/kubeconfig")
-        .and_then(Value::as_str)
-        .ok_or_else(|| bad("status holds no kubeconfig".into()))?;
-    let yaml = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|e| bad(format!("not base64: {e}")))?;
-    let yaml = String::from_utf8(yaml).map_err(|e| bad(format!("not UTF-8: {e}")))?;
+    let yaml = String::from_utf8(kubeconfig).map_err(|e| bad(format!("not UTF-8: {e}")))?;
     let kubeconfig = Kubeconfig::from_yaml(&yaml).map_err(|e| bad(e.to_string()))?;
     let mut config =
         kube::Config::from_custom_kubeconfig(kubeconfig, &KubeConfigOptions::default())
@@ -240,18 +273,6 @@ pub async fn guest(obj: &DynamicObject) -> Result<Guest, EnvError> {
         backing,
         queue,
     })
-}
-
-/// The name the guest's syncer gives a guest object on the host: `<name>-x-<namespace>-x-<vcluster>`,
-/// cut to 52 characters plus a digest of the whole when longer than a label.
-pub fn host_name(name: &str, namespace: &str, vcluster: &str) -> String {
-    use sha2::Digest;
-    let full = format!("{name}-x-{namespace}-x-{vcluster}");
-    if full.len() <= 63 {
-        return full;
-    }
-    let digest = hex::encode(sha2::Sha256::digest(full.as_bytes()));
-    format!("{}-{}", &full[..52], &digest[..10])
 }
 
 /// The guest admission policy the server keeps in every environment: the host assigns pod UIDs,
@@ -423,20 +444,49 @@ async fn apply_one(
 mod tests {
     use super::*;
 
-    fn lwe(status: Value) -> DynamicObject {
+    fn lwe(status: Value) -> LLMWorkloadEnvironment {
         serde_json::from_value(json!({
             "apiVersion": "llm.redhat.com/v1alpha1",
             "kind": KIND,
             "metadata": {"name": "rp", "namespace": "team-a"},
+            "spec": {},
             "status": status,
         }))
         .unwrap()
     }
 
     #[test]
+    fn the_constants_name_the_generated_resource() {
+        use kube::Resource;
+        assert_eq!(LLMWorkloadEnvironment::group(&()), GROUP);
+        assert_eq!(LLMWorkloadEnvironment::kind(&()), KIND);
+        assert_eq!(LLMWorkloadEnvironment::plural(&()), PLURAL);
+    }
+
+    #[test]
+    fn a_created_environment_is_a_vcluster_on_the_queues_cluster_queue() {
+        let labels = BTreeMap::from([("run".to_string(), "r1".to_string())]);
+        let actor = BTreeMap::from([("actor".to_string(), "spiffe://x/s1".to_string())]);
+        let created = manifest("rp", "gpu", Duration::from_secs(3600), labels, actor);
+        assert_eq!(
+            serde_json::to_value(&created).unwrap(),
+            json!({
+                "apiVersion": "llm.redhat.com/v1alpha1",
+                "kind": "LLMWorkloadEnvironment",
+                "metadata": {
+                    "name": "rp",
+                    "labels": {"run": "r1"},
+                    "annotations": {"actor": "spiffe://x/s1"},
+                },
+                "spec": {"mode": "VCluster", "duration": "3600s", "clusterQueue": "gpu"},
+            })
+        );
+    }
+
+    #[test]
     fn an_environment_is_ready_only_when_the_operator_says_so() {
         let starting = lwe(json!({"conditions": [
-            {"type": "Ready", "status": "False", "reason": "VClusterNotReady", "message": "starting"},
+            {"type": "Ready", "status": "False", "reason": "VClusterNotReady", "message": "starting", "lastTransitionTime": "2026-12-01T00:00:00Z"},
         ]}));
         assert_eq!(
             Reported::of(&starting).not_ready().as_deref(),
@@ -444,7 +494,7 @@ mod tests {
         );
         assert!(Reported::of(&lwe(json!({}))).not_ready().is_some());
         let ready = lwe(json!({
-            "conditions": [{"type": "Ready", "status": "True", "reason": "Ready", "message": ""}],
+            "conditions": [{"type": "Ready", "status": "True", "reason": "Ready", "message": "", "lastTransitionTime": "2026-12-01T00:00:00Z"}],
             "namespaceRef": {"name": "env-rp"},
         }));
         let reported = Reported::of(&ready);
@@ -457,11 +507,12 @@ mod tests {
         crate::install_tls_provider();
         let kubeconfig = "apiVersion: v1\nkind: Config\nclusters:\n- name: rp\n  cluster:\n    server: https://rp.apps.example.com\n    insecure-skip-tls-verify: true\ncontexts:\n- name: rp\n  context: {cluster: rp, user: rp}\ncurrent-context: rp\nusers:\n- name: rp\n  user: {token: abc}\n";
         let obj = lwe(json!({
-            "conditions": [{"type": "Ready", "status": "True", "reason": "Ready", "message": ""}],
+            "conditions": [{"type": "Ready", "status": "True", "reason": "Ready", "message": "", "lastTransitionTime": "2026-12-01T00:00:00Z"}],
             "namespaceRef": {"name": "env-rp"},
             "kubeconfig": base64::engine::general_purpose::STANDARD.encode(kubeconfig),
         }));
-        let guest = guest(&obj).await.unwrap();
+        assert_eq!(kubeconfig_secret(&obj), None);
+        let guest = guest(&obj, inline_kubeconfig(&obj).unwrap()).await.unwrap();
         assert_eq!(guest.backing.as_str(), "env-rp");
         assert_eq!(guest.queue.as_str(), OPERATOR_QUEUE);
         assert!(!format!("{guest:?}").contains("abc"));
@@ -469,24 +520,43 @@ mod tests {
 
     #[tokio::test]
     async fn a_guest_is_not_reached_before_the_operator_reports_it_ready() {
-        let err = guest(&lwe(json!({}))).await.unwrap_err();
+        let err = guest(&lwe(json!({})), Vec::new()).await.unwrap_err();
         assert!(matches!(err, EnvError::NotReady { .. }), "{err}");
     }
 
     #[test]
-    fn a_guest_pod_is_found_on_the_host_under_the_syncers_name() {
+    fn the_kubeconfig_comes_from_the_secret_the_operator_names() {
+        let obj = lwe(json!({"kubeconfigSecretRef": {"name": "rp-kubeconfig"}}));
+        assert_eq!(kubeconfig_secret(&obj), Some("rp-kubeconfig"));
+        assert!(matches!(
+            inline_kubeconfig(&obj),
+            Err(EnvError::Kubeconfig { .. })
+        ));
+    }
+
+    #[test]
+    fn a_runs_environment_is_stored_under_its_name_and_a_digest_of_the_run() {
+        let name = |n: &str| EnvironmentName::parse(n).unwrap();
+        let run = Caller::for_test();
+        let stored = object_name(&name("v0-21"), &run).unwrap();
+        assert!(stored.as_str().starts_with("v0-21-"), "{stored}");
+        assert_eq!(stored.as_str().len(), "v0-21-".len() + 8);
+        assert_eq!(stored, object_name(&name("v0-21"), &run).unwrap());
+        let mut other = Caller::for_test();
+        other.run_id = crate::caller::RunId::parse("run-8").unwrap();
+        assert_ne!(stored, object_name(&name("v0-21"), &other).unwrap());
+        let mut person = Caller::for_test();
+        person.owner = OwnerKind::Person;
         assert_eq!(
-            host_name("qwen-kserve-658c6c9b-8dpr4", "default", "rp-proto"),
-            "qwen-kserve-658c6c9b-8dpr4-x-default-x-rp-proto"
+            object_name(&name("kserve"), &person).unwrap().as_str(),
+            "kserve"
         );
-        assert_eq!(
-            host_name(
-                "ai-gateway-controller-59899b6864-6wknb",
-                "envoy-ai-gateway-system",
-                "rp-proto"
-            ),
-            "ai-gateway-controller-59899b6864-6wknb-x-envoy-ai-ga-8be5279f7d"
-        );
+        let long = name(&"a".repeat(44));
+        assert!(matches!(
+            object_name(&long, &run),
+            Err(EnvError::NameTooLong { max: 43, .. })
+        ));
+        assert!(object_name(&long, &person).is_ok());
     }
 
     #[test]

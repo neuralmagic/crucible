@@ -245,6 +245,14 @@ struct Cli {
         help = "How `expose` serves workload ports: `tunnel` (default, SPIRE mTLS), `ghostunnel`, or `plaintext` (opt-in naked ClusterIP)"
     )]
     expose_mode: ExposeMode,
+    #[cfg(feature = "environments")]
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_MAX_ENVIRONMENTS_PER_RUN",
+        default_value_t = config::DEFAULT_MAX_ENVIRONMENTS_PER_RUN,
+        help = "The most environments one run may hold at a time"
+    )]
+    max_environments_per_run: usize,
     #[arg(
         long,
         env = "CRUCIBLE_KUEUE_TUNNEL_TRUST_DOMAIN",
@@ -388,6 +396,10 @@ impl Cli {
                 }),
             cluster_hardware: Vec::new(),
             storage_class_details: Vec::new(),
+            #[cfg(feature = "environments")]
+            max_environments_per_run: self.max_environments_per_run,
+            #[cfg(not(feature = "environments"))]
+            max_environments_per_run: config::DEFAULT_MAX_ENVIRONMENTS_PER_RUN,
         })
     }
 }

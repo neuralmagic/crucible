@@ -55,7 +55,11 @@ pub struct Config {
     pub tunnel: Option<TunnelConfig>,
     pub cluster_hardware: Vec<crate::hardware::ClusterAccelerator>,
     pub storage_class_details: Vec<crate::hardware::StorageClassInfo>,
+    /// The most environments one run may hold at a time.
+    pub max_environments_per_run: usize,
 }
+
+pub const DEFAULT_MAX_ENVIRONMENTS_PER_RUN: usize = 4;
 
 /// The DNS domain of a cluster that names none.
 pub const DEFAULT_CLUSTER_DOMAIN: &str = "cluster.local";
@@ -179,6 +183,7 @@ impl Default for Config {
             tunnel: None,
             cluster_hardware: Vec::new(),
             storage_class_details: Vec::new(),
+            max_environments_per_run: DEFAULT_MAX_ENVIRONMENTS_PER_RUN,
         }
     }
 }

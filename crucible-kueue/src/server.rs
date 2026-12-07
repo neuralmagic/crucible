@@ -3,12 +3,9 @@
 //! server created for the same run, unless the server runs with [`Ownership::Rbac`].
 
 use crate::access::StatusPart;
-use crate::caller::{
-    ActError, Caller, EnvironmentName, Identity, NameError, Namespace, QueueName, Refusal,
-};
+use crate::caller::{ActError, Caller, Identity, NameError, Namespace, QueueName, Refusal};
 use crate::collector::ResultsDir;
 use crate::config::{Config, Labels, Ownership, QUEUE_LABEL};
-use crate::environment::{self, EnvError};
 use crate::hardware;
 use crate::kinds;
 use crate::kueue::{
@@ -24,6 +21,7 @@ use crucible_mcp_auth::access::AccessReview;
 use crucible_mcp_auth::kube::USER_CLAIM;
 use crucible_mcp_auth::principal::Principal;
 use k8s_openapi::api::core::v1::{Event, Node, Pod, Secret, Service};
+use kube::ResourceExt;
 use kube::api::{
     Api, DeleteParams, DynamicObject, ListParams, LogParams, Patch, PatchParams, PostParams,
 };
@@ -46,6 +44,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "environments")]
+mod environments;
 mod results;
 
 const MAX_WORKLOADS_SHOWN: usize = 20;
@@ -152,12 +152,17 @@ pub enum ToolError {
     },
     #[error("name a namespace: this token has no default one; {}", namespaces::describe(.usable))]
     NamespaceRequired { usable: Vec<String> },
+    #[cfg(feature = "environments")]
     #[error(transparent)]
-    Environment(#[from] EnvError),
+    Environment(#[from] crate::environment::EnvError),
     #[error("expose is not served in an environment; reach the workload from inside the guest")]
     GuestExpose,
+    #[cfg(feature = "environments")]
     #[error("this cluster serves no LLMWorkloadEnvironment, so it has no environments")]
     NoEnvironments,
+    #[cfg(not(feature = "environments"))]
+    #[error("this server is built without environments")]
+    EnvironmentsDisabled,
     #[error("queue {got} is not environment {environment}'s; omit queue or pass {want}")]
     GuestQueue {
         got: String,
@@ -200,11 +205,16 @@ impl ToolError {
             | Self::NoCaller => "refused",
             Self::Rejected { .. } => "rejected",
             Self::NotFound { .. } | Self::NotServed { .. } => "not_found",
-            Self::NamespaceRequired { .. }
-            | Self::GuestExpose
-            | Self::NoEnvironments
-            | Self::GuestQueue { .. } => "refused",
-            Self::Environment(EnvError::Guest { .. }) => "error",
+            Self::NamespaceRequired { .. } | Self::GuestExpose | Self::GuestQueue { .. } => {
+                "refused"
+            }
+            #[cfg(feature = "environments")]
+            Self::NoEnvironments => "refused",
+            #[cfg(not(feature = "environments"))]
+            Self::EnvironmentsDisabled => "refused",
+            #[cfg(feature = "environments")]
+            Self::Environment(crate::environment::EnvError::Guest { .. }) => "error",
+            #[cfg(feature = "environments")]
             Self::Environment(_) => "refused",
             Self::Kube(e) if e.is_not_found() => "not_found",
             Self::Kube(_) => "error",
@@ -231,9 +241,8 @@ impl ToolError {
                 message.contains("admission webhook") || *code == 409 || *code == 429
             }
             Self::Kube(e) => e.retryable(),
-            Self::Environment(
-                EnvError::NotReady { .. } | EnvError::Guest { .. } | EnvError::UnknownKind { .. },
-            ) => true,
+            #[cfg(feature = "environments")]
+            Self::Environment(e) => e.retryable(),
             _ => false,
         }
     }
@@ -465,9 +474,8 @@ fn stamp(object: &mut DynamicObject, labels: &Labels, plan_hash: &str, actor: Op
 
 /// Whether `caller` created `obj`: this server's managed label, and the caller's run label and
 /// kind of owner.
-fn created_by(caller: &Caller, obj: &DynamicObject, labels: &Labels) -> bool {
-    let set = obj.metadata.labels.as_ref();
-    let label = |key: &str| set.and_then(|l| l.get(key)).map(String::as_str);
+fn created_by(caller: &Caller, obj: &impl ResourceExt, labels: &Labels) -> bool {
+    let label = |key: &str| obj.labels().get(key).map(String::as_str);
     label(&labels.managed_by) == Some(labels.manager.as_str())
         && label(&labels.run_id) == Some(caller.run_id.as_str())
         && label(&labels.owner_kind) == Some(caller.owner.as_str())
@@ -475,7 +483,7 @@ fn created_by(caller: &Caller, obj: &DynamicObject, labels: &Labels) -> bool {
 
 /// Whether `caller` may stop, resume, scale or delete `obj`. Under [`Ownership::Rbac`] the access
 /// checks the guard ran already decided.
-fn controls(caller: &Caller, obj: &DynamicObject, cfg: &Config) -> bool {
+fn controls(caller: &Caller, obj: &impl ResourceExt, cfg: &Config) -> bool {
     match cfg.ownership {
         Ownership::Managed => created_by(caller, obj, &cfg.labels),
         Ownership::Rbac => true,
@@ -551,6 +559,7 @@ pub struct PlanArgs {
     /// An environment in the namespace (environment_create) to act in instead of the namespace
     /// itself: the workload goes to the guest's `default` namespace and the environment's queue.
     #[serde(default)]
+    #[cfg_attr(not(feature = "environments"), schemars(skip))]
     pub environment: Option<String>,
     /// LocalQueue name in the namespace acted in (queues_list lists them); in an environment,
     /// omit it for the environment's own.
@@ -588,6 +597,7 @@ pub struct SubmitArgs {
     /// An environment in the namespace (environment_create) to act in instead of the namespace
     /// itself: the workload goes to the guest's `default` namespace and the environment's queue.
     #[serde(default)]
+    #[cfg_attr(not(feature = "environments"), schemars(skip))]
     pub environment: Option<String>,
     /// LocalQueue name, the same one passed to workload_plan.
     #[serde(default)]
@@ -612,6 +622,7 @@ pub struct WorkloadRef {
     /// An environment in the namespace (environment_create) to act in instead of the namespace
     /// itself: the workload goes to the guest's `default` namespace and the environment's queue.
     #[serde(default)]
+    #[cfg_attr(not(feature = "environments"), schemars(skip))]
     pub environment: Option<String>,
     /// The submitted object's kind.
     pub kind: WorkloadKind,
@@ -627,6 +638,7 @@ pub struct StatusArgs {
     /// An environment in the namespace (environment_create) to act in instead of the namespace
     /// itself: the workload goes to the guest's `default` namespace and the environment's queue.
     #[serde(default)]
+    #[cfg_attr(not(feature = "environments"), schemars(skip))]
     pub environment: Option<String>,
     /// The submitted object's kind.
     pub kind: WorkloadKind,
@@ -655,6 +667,7 @@ pub struct LogArgs {
     /// An environment in the namespace (environment_create) to act in instead of the namespace
     /// itself: the workload goes to the guest's `default` namespace and the environment's queue.
     #[serde(default)]
+    #[cfg_attr(not(feature = "environments"), schemars(skip))]
     pub environment: Option<String>,
     /// The submitted object's kind.
     pub kind: WorkloadKind,
@@ -714,6 +727,7 @@ pub struct ScaleArgs {
     /// An environment in the namespace (environment_create) to act in instead of the namespace
     /// itself: the workload goes to the guest's `default` namespace and the environment's queue.
     #[serde(default)]
+    #[cfg_attr(not(feature = "environments"), schemars(skip))]
     pub environment: Option<String>,
     /// Deployment or StatefulSet.
     pub kind: WorkloadKind,
@@ -722,41 +736,6 @@ pub struct ScaleArgs {
     /// Target replica count. Kueue admits a StatefulSet only when scaling to or from zero.
     #[schemars(range(min = 0, max = 1000))]
     pub replicas: i64,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct EnvironmentCreateArgs {
-    /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
-    #[serde(default)]
-    pub namespace: Option<String>,
-    /// The environment's name, a DNS label the workload tools take as environment.
-    pub name: String,
-    /// LocalQueue in the namespace whose ClusterQueue admits the environment's pods.
-    pub queue: String,
-    /// How long the environment lives, in seconds (default 4 hours, at least 15 minutes, at
-    /// most 12 hours); then it and everything in it is deleted.
-    #[serde(default)]
-    pub duration_seconds: Option<u64>,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct EnvironmentRef {
-    /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
-    #[serde(default)]
-    pub namespace: Option<String>,
-    /// The environment's name.
-    pub name: String,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct EnvironmentApplyArgs {
-    /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
-    #[serde(default)]
-    pub namespace: Option<String>,
-    /// The environment's name.
-    pub name: String,
-    /// Objects to apply, each a JSON object with apiVersion, kind and metadata.name.
-    pub objects: Vec<Value>,
 }
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
@@ -906,8 +885,15 @@ impl KueueMcp {
             kinds,
             namespaces,
             skill,
-            tool_router: Self::tool_router(),
+            tool_router: Self::router(),
         }
+    }
+
+    fn router() -> ToolRouter<Self> {
+        let router = Self::tool_router();
+        #[cfg(feature = "environments")]
+        let router = router + Self::environment_router();
+        router
     }
 
     /// Rewrites a failure that means the call named a namespace this server does not serve (its
@@ -997,93 +983,9 @@ impl KueueMcp {
         }
     }
 
-    async fn enter(&self, c: Caller, name: &str, access: Access) -> Result<Caller, ToolError> {
-        let obj = match access {
-            Access::Read => self.environment_object(&c, name).await?,
-            Access::Write => self.owned_environment(&c, name).await?,
-        };
-        let guest = environment::guest(&obj).await?;
-        if access == Access::Write {
-            self.guest_policies(&guest).await?;
-        }
-        Ok(c.in_guest(guest, Namespace::parse(environment::GUEST_NAMESPACE)?))
-    }
-
-    async fn environments(&self, ns: &str) -> Result<Api<DynamicObject>, ToolError> {
-        let resource = environment::api_resource();
-        let served = match self
-            .client
-            .list_api_group_resources(&resource.api_version)
-            .await
-        {
-            Ok(list) => list.resources.iter().any(|r| r.name == resource.plural),
-            Err(kube::Error::Api(s)) if s.code == 404 => false,
-            Err(source) => {
-                return Err(
-                    KubeError::api("discover", resource.api_version.clone(), source).into(),
-                );
-            }
-        };
-        match served {
-            true => Ok(Api::namespaced_with(self.client.clone(), ns, &resource)),
-            false => Err(ToolError::NoEnvironments),
-        }
-    }
-
-    async fn environment_object(&self, c: &Caller, name: &str) -> Result<DynamicObject, ToolError> {
-        let name = EnvironmentName::parse(name)?;
-        let ns = c.namespace.as_str();
-        self.environments(ns)
-            .await?
-            .get_opt(name.as_str())
-            .await
-            .map_err(|source| {
-                KubeError::api("get", format!("{} {name}", environment::KIND), source)
-            })?
-            .ok_or_else(|| ToolError::NotFound {
-                kind: environment::KIND,
-                name: name.to_string(),
-                namespace: ns.to_string(),
-            })
-    }
-
-    async fn owned_environment(&self, c: &Caller, name: &str) -> Result<DynamicObject, ToolError> {
-        let obj = self.environment_object(c, name).await?;
-        if !controls(c, &obj, &self.config) {
-            return Err(ToolError::NotOwned {
-                kind: environment::KIND,
-                name: name.to_string(),
-                run: c.run_id.to_string(),
-            });
-        }
-        Ok(obj)
-    }
-
-    async fn guest_policies(&self, guest: &environment::Guest) -> Result<(), ToolError> {
-        environment::apply(
-            &guest.client,
-            self.config.labels.manager.as_str(),
-            &environment::policies(),
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Whether the host's Kueue will admit the environment's pods: the operator's LocalQueue
-    /// is in the backing namespace.
-    async fn admits(&self, backing: &str) -> Result<bool, ToolError> {
-        match kueue::get::<LocalQueue>(
-            &self.client,
-            &self.kueue.local_queues(),
-            Some(backing),
-            environment::OPERATOR_QUEUE,
-        )
-        .await
-        {
-            Ok(_) => Ok(true),
-            Err(e) if e.is_not_found() => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+    #[cfg(not(feature = "environments"))]
+    async fn enter(&self, _: Caller, _: &str, _: Access) -> Result<Caller, ToolError> {
+        Err(ToolError::EnvironmentsDisabled)
     }
 
     /// The caller a task request acts as, in the namespace its task id names. The guard has
@@ -1214,9 +1116,7 @@ impl KueueMcp {
                 let hosts: Vec<String> = pods
                     .iter()
                     .filter_map(|p| p.metadata.name.as_deref())
-                    .map(|name| {
-                        environment::host_name(name, c.namespace.as_str(), &guest.environment)
-                    })
+                    .map(|name| guest.host_name(name, c.namespace.as_str()))
                     .collect();
                 Ok(all
                     .into_iter()
@@ -3078,181 +2978,6 @@ impl KueueMcp {
             .await,
         )
     }
-
-    #[tool(
-        description = "Create an environment: a disposable vcluster with its own API server, CRDs and controllers, whose pods run on this cluster's nodes and are admitted through the named LocalQueue's ClusterQueue. Install a platform into it with environment_apply, then pass environment to the workload tools. environment_status says when it is ready.",
-        annotations(
-            title = "Create an environment",
-            read_only_hint = false,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn environment_create(
-        &self,
-        Extension(parts): Extension<http::request::Parts>,
-        Parameters(args): Parameters<EnvironmentCreateArgs>,
-    ) -> CallToolResult {
-        let requested = args.namespace.clone();
-        reply(
-            self.explain(&parts, requested.as_deref(), async {
-                let c = self.served_caller(&parts, args.namespace.as_deref()).await?;
-                let name = EnvironmentName::parse(&args.name)?;
-                let duration = environment::check_duration(
-                    args.duration_seconds.unwrap_or(environment::DEFAULT_SECONDS),
-                    environment::MAX_DURATION,
-                )?;
-                let lq = self.local_queue(&c, &args.queue).await?;
-                let l = &self.config.labels;
-                let labels = BTreeMap::from([
-                    (l.managed_by.clone(), l.manager.to_string()),
-                    (l.run_id.clone(), c.run_id.to_string()),
-                    (l.owner_kind.clone(), c.owner.as_str().to_string()),
-                    (l.launched_by.clone(), c.launched_by.as_str().to_string()),
-                ]);
-                let body = environment::manifest(name.as_str(), &lq.spec.cluster_queue, duration, labels);
-                let object: DynamicObject = serde_json::from_value(body).map_err(|source| KubeError::Decode {
-                    what: format!("{} {name}", environment::KIND),
-                    source,
-                })?;
-                let api = self.environments(c.namespace.as_str()).await?;
-                let pp = PostParams {
-                    dry_run: false,
-                    field_manager: Some(l.manager.to_string()),
-                };
-                let created = match api.create(&pp, &object).await {
-                    Ok(_) => true,
-                    Err(kube::Error::Api(e)) if e.code == 409 => {
-                        self.owned_environment(&c, name.as_str()).await?;
-                        false
-                    }
-                    Err(e) => return Err(api_rejection_kind(environment::KIND, e)),
-                };
-                tracing::info!(environment = %name, namespace = %c.namespace, run = %c.run_id, created, "environment created");
-                Ok(json!({"name": name.as_str(), "namespace": c.namespace.as_str(), "cluster_queue": lq.spec.cluster_queue, "duration_seconds": duration.as_secs(), "created": created}))
-            }
-            .await)
-            .await,
-        )
-    }
-
-    #[tool(
-        description = "Where an environment is: the operator's conditions, its expiry, and ready once its guest answers and this cluster's Kueue will admit its pods.",
-        annotations(
-            title = "Environment status",
-            read_only_hint = true,
-            destructive_hint = false,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn environment_status(
-        &self,
-        Extension(parts): Extension<http::request::Parts>,
-        Parameters(args): Parameters<EnvironmentRef>,
-    ) -> CallToolResult {
-        let requested = args.namespace.clone();
-        reply(
-            self.explain(&parts, requested.as_deref(), async {
-                let c = self.served_caller(&parts, args.namespace.as_deref()).await?;
-                let obj = self.environment_object(&c, &args.name).await?;
-                let reported = environment::Reported::of(&obj);
-                let mut problems = Vec::new();
-                if let Some(reason) = reported.not_ready() {
-                    problems.push(reason);
-                } else if let Some(backing) = reported.backing_namespace.as_deref() {
-                    if !self.admits(backing).await? {
-                        problems.push(format!(
-                            "namespace {backing} has no LocalQueue {}, so this cluster's Kueue would not admit the environment's pods; the LLMWorkloadEnvironment operator's Kueue integration must be on",
-                            environment::OPERATOR_QUEUE
-                        ));
-                    } else if let Err(e) = environment::guest(&obj).await?.client.apiserver_version().await {
-                        problems.push(format!("the guest API did not answer: {e}"));
-                    }
-                }
-                let mut body = serde_json::to_value(&reported).map_err(|source| KubeError::Decode {
-                    what: format!("{} {}", environment::KIND, args.name),
-                    source,
-                })?;
-                body["ready"] = json!(problems.is_empty());
-                body["problems"] = json!(problems);
-                Ok(body)
-            }
-            .await)
-            .await,
-        )
-    }
-
-    #[tool(
-        description = "Apply objects into an environment's guest with server-side apply, in order, stopping at the first refusal: CRDs, controllers, rendered charts, any kind. A namespaced object with no namespace goes to default. A kind whose CRD was just applied may need a moment before the guest serves it.",
-        annotations(
-            title = "Apply into an environment",
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn environment_apply(
-        &self,
-        Extension(parts): Extension<http::request::Parts>,
-        Parameters(args): Parameters<EnvironmentApplyArgs>,
-    ) -> CallToolResult {
-        let requested = args.namespace.clone();
-        reply(
-            self.explain(
-                &parts,
-                requested.as_deref(),
-                async {
-                    environment::check_reserved(&args.objects)?;
-                    let c = self
-                        .served_caller(&parts, args.namespace.as_deref())
-                        .await?;
-                    let c = self.enter(c, &args.name, Access::Write).await?;
-                    let guest = c.guest.as_ref().ok_or(ToolError::NoEnvironments)?;
-                    let manager = self.config.labels.manager.as_str();
-                    let applied = environment::apply(&guest.client, manager, &args.objects).await?;
-                    Ok(json!({"applied": applied}))
-                }
-                .await,
-            )
-            .await,
-        )
-    }
-
-    #[tool(
-        description = "Delete an environment this run created, with everything in its guest.",
-        annotations(
-            title = "Delete an environment",
-            read_only_hint = false,
-            destructive_hint = true,
-            idempotent_hint = true,
-            open_world_hint = false
-        )
-    )]
-    async fn environment_delete(
-        &self,
-        Extension(parts): Extension<http::request::Parts>,
-        Parameters(args): Parameters<EnvironmentRef>,
-    ) -> CallToolResult {
-        let requested = args.namespace.clone();
-        reply(
-            self.explain(&parts, requested.as_deref(), async {
-                let c = self.served_caller(&parts, args.namespace.as_deref()).await?;
-                self.owned_environment(&c, &args.name).await?;
-                self.environments(c.namespace.as_str())
-                    .await?
-                    .delete(&args.name, &DeleteParams::background())
-                    .await
-                    .map_err(|source| KubeError::api("delete", format!("{} {}", environment::KIND, args.name), source))?;
-                tracing::info!(environment = %args.name, namespace = %c.namespace, "environment deleted");
-                Ok(json!({"name": args.name, "deleted": true}))
-            }
-            .await)
-            .await,
-        )
-    }
 }
 
 const MAX_PAGED_LOG_OFFSET: usize = 64 * 1024 * 1024;
@@ -4182,7 +3907,7 @@ mod tests {
             "../deploy/kueue-policy.toml"
         ))
         .unwrap();
-        for tool in KueueMcp::tool_router().list_all() {
+        for tool in KueueMcp::router().list_all() {
             let args = sample_args(&tool.name);
             let call = Call::Tool {
                 name: &tool.name,
@@ -4233,7 +3958,7 @@ mod tests {
             Value::Object(m) => Principal::from_claims(m, Callers::People).unwrap(),
             _ => unreachable!(),
         };
-        for tool in KueueMcp::tool_router().list_all() {
+        for tool in KueueMcp::router().list_all() {
             let args = sample_args(&tool.name);
             let call = Call::Tool {
                 name: &tool.name,
@@ -4254,6 +3979,25 @@ mod tests {
                 "{}: {checks:?}",
                 tool.name
             );
+        }
+    }
+
+    #[test]
+    fn environments_are_served_only_by_a_build_with_the_feature() {
+        let served = cfg!(feature = "environments");
+        let tools = KueueMcp::router().list_all();
+        assert_eq!(
+            tools.iter().any(|t| t.name.starts_with("environment_")),
+            served
+        );
+        for tool in tools.iter().filter(|t| t.name.starts_with("workload_")) {
+            let takes = tool
+                .input_schema
+                .get("properties")
+                .is_some_and(|p| p.get("environment").is_some());
+            let acts_on_one_workload =
+                !matches!(tool.name.as_ref(), "workload_list" | "workload_results");
+            assert_eq!(takes, served && acts_on_one_workload, "{}", tool.name);
         }
     }
 
@@ -4287,8 +4031,15 @@ mod tests {
             "workload_resume",
             "workload_delete",
         ];
-        let tools = KueueMcp::tool_router().list_all();
-        assert_eq!(tools.len(), 18);
+        let tools = KueueMcp::router().list_all();
+        assert_eq!(
+            tools.len(),
+            if cfg!(feature = "environments") {
+                18
+            } else {
+                14
+            }
+        );
         for tool in tools {
             let name = tool.name.as_ref();
             let a = tool
@@ -4322,7 +4073,7 @@ mod tests {
     }
 
     fn property(tool: &str, field: &str) -> Value {
-        let tool = KueueMcp::tool_router()
+        let tool = KueueMcp::router()
             .list_all()
             .into_iter()
             .find(|t| t.name == tool)
@@ -4355,7 +4106,7 @@ mod tests {
 
     #[test]
     fn every_argument_is_described() {
-        for tool in KueueMcp::tool_router().list_all() {
+        for tool in KueueMcp::router().list_all() {
             let schema = Value::Object((*tool.input_schema).clone());
             let Some(props) = schema["properties"].as_object() else {
                 continue;
@@ -4588,7 +4339,7 @@ mod tests {
 
     #[test]
     fn every_tool_is_listed() {
-        let names: Vec<String> = KueueMcp::tool_router()
+        let names: Vec<String> = KueueMcp::router()
             .list_all()
             .into_iter()
             .map(|t| t.name.to_string())

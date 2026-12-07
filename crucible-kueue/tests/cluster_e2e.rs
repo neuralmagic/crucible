@@ -2346,6 +2346,7 @@ async fn files_over_the_servers_limit_are_listed_and_withheld() {
     assert_eq!(deleted["status"], "ok", "{deleted:#}");
 }
 
+#[cfg(feature = "environments")]
 #[tokio::test]
 #[ignore = "needs a cluster with Kueue and the LLMWorkloadEnvironment operator; see the module docs"]
 async fn a_job_in_an_environment_runs_in_its_guest_and_queues_on_the_host() {

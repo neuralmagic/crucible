@@ -2620,7 +2620,7 @@ mod tests {
         let client =
             kube::Client::try_from(kube::Config::new("https://guest.invalid".parse().unwrap()))
                 .unwrap();
-        let guest = crate::environment::Guest {
+        let guest = crate::caller::Guest {
             environment: "kserve".into(),
             client,
             backing: crate::caller::Namespace::parse("env-kserve").unwrap(),
