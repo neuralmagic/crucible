@@ -39,6 +39,9 @@ jobs:
       doc_packages: ${{ steps.pick.outputs.doc_packages }}
       default_packages: ${{ steps.pick.outputs.default_packages }}
       controller: ${{ steps.pick.outputs.controller }}
+      keycloak: ${{ steps.pick.outputs.keycloak }}
+      vault: ${{ steps.pick.outputs.vault }}
+      plan_model_tests: ${{ steps.pick.outputs.plan_model_tests }}
       generated_docs: ${{ steps.pick.outputs.generated_docs }}
       lint: ${{ steps.pick.outputs.lint }}
       gov: ${{ steps.pick.outputs.gov }}
@@ -51,6 +54,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
+        with:
+          cache: true
+          cache-key: xtask-changes
       - name: List changed paths
         id: diff
         env:
@@ -63,8 +69,14 @@ jobs:
               --jq '.files[] | .filename, (.previous_filename // empty)' >"$RUNNER_TEMP/changed" &&
             [ "$(wc -l <"$RUNNER_TEMP/changed")" -lt 300 ]; then
             echo "listed=true" >>"$GITHUB_OUTPUT"
+            if grep -qE '^(xtask/|scripts/ci-jobs-test\.sh$|\.github/workflows/ci\.yml$)' "$RUNNER_TEMP/changed"; then
+              echo "test_plan=true" >>"$GITHUB_OUTPUT"
+            fi
+          else
+            echo "test_plan=true" >>"$GITHUB_OUTPUT"
           fi
       - name: Test the plan
+        if: steps.diff.outputs.test_plan == 'true'
         run: scripts/ci-jobs-test.sh
       - name: Pick jobs
         id: pick
@@ -125,7 +137,7 @@ jobs:
       # a failure, so a broken step here can never pass as green.
       # It boots while the tests compile; readiness is checked after the build.
       - name: Start Keycloak
-        if: needs.changes.outputs.controller == 'true'
+        if: needs.changes.outputs.keycloak == 'true'
         env:
           KEYCLOAK_IMAGE: quay.io/keycloak/keycloak:26.4
         run: |
@@ -158,7 +170,7 @@ jobs:
       # never pass as green. The binary is copied out of the same image (it is statically linked)
       # for the handful of tests that need a server they can seal.
       - name: Start Vault
-        if: needs.changes.outputs.controller == 'true'
+        if: needs.changes.outputs.vault == 'true'
         env:
           VAULT_IMAGE: hashicorp/vault:2.0
         run: |
@@ -188,7 +200,7 @@ jobs:
         run: cargo nextest run $PACKAGES --all-features --locked --no-run
 
       - name: Wait for Keycloak
-        if: needs.changes.outputs.controller == 'true'
+        if: needs.changes.outputs.keycloak == 'true'
         run: |
           for _ in $(seq 1 120); do
             curl -fsS "$KEYCLOAK_URL/realms/crucible/.well-known/openid-configuration" \
@@ -209,7 +221,15 @@ jobs:
       # nextest for the run (parallel, per-test isolation), cargo test for doctests,
       # which nextest does not execute.
       - name: Test
-        run: cargo nextest run $PACKAGES --all-features --locked --no-tests=pass
+        env:
+          PLAN_MODEL_TESTS: ${{ needs.changes.outputs.plan_model_tests }}
+        run: |
+          if [ "$PLAN_MODEL_TESTS" = "true" ]; then
+            cargo nextest run $PACKAGES --all-features --locked --no-tests=pass
+          else
+            cargo nextest run $PACKAGES --all-features --locked --no-tests=pass \
+              -E 'not test(every_three_task_graph_keeps_the_model_invariants)'
+          fi
 
       - name: Stop Keycloak
         if: always() && env.KEYCLOAK_CONTAINER != ''
@@ -348,6 +368,25 @@ jobs:
         if: runner.environment == 'self-hosted' && always()
         run: sccache --show-stats
 
+  comments:
+    if: github.event_name != 'workflow_dispatch'
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install ast-grep
+        run: pip install --user ast-grep-cli==0.45.3
+
+      - name: No comments added to Rust beyond module and type docs
+        continue-on-error: ${{ github.event_name != 'pull_request' || github.event.pull_request.user.login != 'wseaton' }}
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.merge_group.base_sha }}
+        run: python3 scripts/no-new-comments.py --base "$BASE"
+
   # The rendered RFCs and ADRs against their governance source; no Rust build.
   gov:
     needs: changes
@@ -363,7 +402,7 @@ jobs:
         uses: jaxxstorm/action-install-gh-release@v2.1.0
         with:
           repo: govctl-org/govctl
-          tag: latest
+          tag: v0.23.0
 
       - name: Rendered RFCs and ADRs match the governance source
         run: |
@@ -418,7 +457,9 @@ jobs:
         uses: ./.github/actions/postgres
 
       - name: Test (default features)
-        run: cargo nextest run $DEFAULT_PACKAGES --locked
+        run: |
+          cargo nextest run $DEFAULT_PACKAGES --locked \
+            -E 'not test(every_three_task_graph_keeps_the_model_invariants)'
 
       - name: Stop Postgres
         if: always() && env.PG_CONTAINER != ''
@@ -587,3 +628,5 @@ jobs:
           tool: cargo-deny
       - name: cargo deny
         run: cargo deny check
+      - name: FIPS crypto dependency gate
+        run: scripts/check-fips-deps.sh

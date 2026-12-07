@@ -4,7 +4,7 @@
 
 The dialect is Starlark with assignments, `if`, `for`, comprehensions, `def`, `lambda`, `load()`, at the top level or inside a `def`. Every one of them runs at compile time: the compiled plan is a static graph, so a loop in the source unrolls into tasks rather than becoming a cycle.
 
-`prompt_file()`, `schema_file()`, and `load()` are the only file access, all confined below the pack directory, and a loaded module cannot re-export what it loaded. The surface has no processes, network access, clock, or randomness.
+`prompt_file()`, `schema_file()`, and `load()` are the only file access, all confined below the pack directory or a library it vendors (`@name//path`), and a loaded module cannot re-export what it loaded. The surface has no processes, network access, clock, or randomness.
 
 For what the engine does with the compiled graph, see [Work graphs](./work-graphs.md); for the normative rules, see the [implementation contract](./crucible-contract.md).
 
@@ -15,6 +15,8 @@ Available in every workflow type, playbooks included.
 ### `agent()`
 
 An agent turn driven by a prompt.
+
+Takes one positional argument, `name`.
 
 | Argument | Type | Purpose |
 | --- | --- | --- |
@@ -48,6 +50,8 @@ An agent turn driven by a prompt.
 ### `skill()`
 
 An agent turn whose prompt is a skill's instructions plus its arguments.
+
+Takes one positional argument, `name`.
 
 | Argument | Type | Purpose |
 | --- | --- | --- |
@@ -83,6 +87,8 @@ An agent turn whose prompt is a skill's instructions plus its arguments.
 
 A deterministic shell task in the candidate workspace.
 
+Takes one positional argument, `name`.
+
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
@@ -109,6 +115,8 @@ A deterministic shell task in the candidate workspace.
 ### `evaluate()`
 
 A measurement command. Its last non-empty stdout line is a JSON object; `pass = false` vetoes the result and numeric `score` feeds `grade()` and `top_k()`.
+
+Takes one positional argument, `name`.
 
 | Argument | Type | Purpose |
 | --- | --- | --- |
@@ -168,6 +176,11 @@ Defaults for `workflow(defaults = ...)`.
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `required` | `bool` | False makes every task advisory unless it sets `required = True`. |
+| `isolated` | `bool` | Default `isolated` for agent, skill, command, and evaluate tasks. |
+| `timeout` | `str` | Default per-attempt timeout (e.g. `10m`) for agent, skill, command, and evaluate tasks. |
+| `repair` | `int` | Default repair turns (0 to 3) for agent and skill tasks. |
+| `sandbox` | `str` | Default `[agent.sandbox.<name>]` for agent and skill tasks. |
+| `join` | `"all" \| "passed" \| "settled"` | Default dependency join for agent, skill, command, evaluate, and route tasks. |
 
 ### `send_back()`
 
@@ -204,6 +217,8 @@ Takes one positional argument, `bound`.
 
 Publish a rendered template to a controller-configured destination. The workflow selects a destination key, never an endpoint or a credential.
 
+Takes one positional argument, `name`.
+
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
@@ -217,6 +232,8 @@ Publish a rendered template to a controller-configured destination. The workflow
 
 Declare a durable agent conversation. Tasks that share one run serially under one agent config, across dependency order and loop iterations.
 
+Takes one positional argument, `name`.
+
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Session identity, referenced by `session =`. |
@@ -226,7 +243,7 @@ Declare a durable agent conversation. Tasks that share one run serially under on
 
 ### `param()`
 
-Read a launch parameter. The `params` block must be the source's first statement, and a source that declares one compiles per run. A supplied value may reach a prompt, with `+` and inside a region marked as external input, or a skill argument; `str()`, `%`, `.format()`, and string methods on it are refused, as is a value carrying the marker text. A command or evaluate task reads it from `params` in the inputs JSON at `CRUCIBLE_INPUTS_FILE` instead of its command line.
+Read a launch parameter. The `params` block must come before every statement but `calls`, and a source that declares one compiles per run. A supplied value may reach a prompt, with `+` and inside a region marked as external input, or a skill argument; `str()`, `%`, `.format()`, and string methods on it are refused, as is a value carrying the marker text. A command or evaluate task reads it from `params` in the inputs JSON at `CRUCIBLE_INPUTS_FILE` instead of its command line. A json or file parameter binds a call's parameter, or reaches an agent's prompt or a skill argument only inside the external-input markers: a json value as JSON, a file as its read-only copy under `inputs/params/<name>/`.
 
 Takes one positional argument, `name`.
 
@@ -264,6 +281,8 @@ Available to `type = "autoresearch"` and `type = "custom"`. A playbook does not 
 
 The loop's candidate-producing agent turn.
 
+Takes one positional argument, `name`.
+
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
@@ -274,6 +293,8 @@ The loop's candidate-producing agent turn.
 
 Make the candidate live through the configured world. A failure means unscoreable, not worse.
 
+Takes one positional argument, `name`.
+
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
@@ -283,6 +304,8 @@ Make the candidate live through the configured world. A failure means unscoreabl
 
 Run the manifest's frozen judge as one opaque measurement task.
 
+Takes one positional argument, `name`.
+
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
@@ -291,6 +314,8 @@ Run the manifest's frozen judge as one opaque measurement task.
 ### `grade()`
 
 Fold evaluation evidence into a measurement. Evidence includes tasks that failed or never ran, which is what the score source alone cannot see.
+
+Takes one positional argument, `name`.
 
 | Argument | Type | Purpose |
 | --- | --- | --- |
@@ -304,6 +329,8 @@ Fold evaluation evidence into a measurement. Evidence includes tasks that failed
 
 Apply the engine's keep-or-discard rule to a measurement. An `autoresearch` workflow must end here.
 
+Takes one positional argument, `name`.
+
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
@@ -313,6 +340,8 @@ Apply the engine's keep-or-discard rule to a measurement. An `autoresearch` work
 ### `top_k()`
 
 Engine-owned reducer: the best `k` dependency outputs by numeric score.
+
+Takes one positional argument, `name`.
 
 | Argument | Type | Purpose |
 | --- | --- | --- |
@@ -336,6 +365,8 @@ Available to `type = "playbook"` and `type = "custom"`. An autoresearch workflow
 
 Engine-owned decision: answers typed questions about its dependencies' outputs and records one label per question, which other tasks branch on with `when`. Every label of a question some `when` refers to, `"uncertain"` included, must be listed by a `when` or by the question's `drop`.
 
+Takes one positional argument, `name`.
+
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
@@ -357,6 +388,62 @@ Engine-owned decision: answers typed questions about its dependencies' outputs a
 | `when` | `question.any_of(...) \| question.otherwise() \| question` | Run only on some answers to one question. A question is one a `route()` asks, named `gate.<id>`, or a field a task emits typed `"boolean"` or as a list of labels, named `task.<field>`; a field needs no route, and answers no `when` reads lead nowhere. `.any_of("a", "b")` lists the answers: labels the question declares, or `"uncertain"`. `.otherwise()` is every answer no other task lists and the question does not `drop`, `"uncertain"` included; it is expanded at compile time, an unreachable one is an error, and on a choice whose options come from a field it also stands for every option the choice resolves to and is the only way to route them. A bare yes/no question means `"yes"`. Otherwise the task settles `not_taken`: no dispatch, no spend, no effect on validity, and every `all`-join dependent is not taken with it unless it lists the task as `optional(...)`. Rejoin branches with `join = "passed"` or `join = "settled"`. Playbook and custom workflows only. |
 | `answers` | `str \| list[str]` | Deprecated. Write `when = question.any_of(...)`. |
 | `otherwise` | `bool` | Deprecated. Write `when = question.otherwise()`. |
+
+### `call()`
+
+Engine-owned dispatch of a target from `@crucible//calls`, as a run of its own, compiled against the pack's `calls.lock`. The call waits for the target run and settles as it ended; its output is the target's result and its files are the target's result files.
+
+Takes one positional argument, `name`.
+
+| Argument | Type | Purpose |
+| --- | --- | --- |
+| `name` | `str` | Task identity, unique within the workflow. |
+| `target` | `playbook(...) \| github_workflow(...) \| gitlab_pipeline(...)` | The target, written here or bound to a top-level name. |
+| `params` | `dict[str, value]` | The target's parameters, each bound to a literal, `param(name)`, `producer.field`, `producer.files["path"]`, or in a mapped call `item()`. A producer is made a dependency. Every binding is checked against the lock's interface: an unknown name, an unbound required parameter, a field of another type, or a file to a non-file parameter is refused. |
+| `over` | `each(producer.field, max = N)` | Dispatch one target run per item, at most 64. |
+| `max_fanout` | `int` | Deprecated. Write `over = each(producer.field, max = N)`. |
+| `budget` | `budget(cost = usd, wall_clock = duration)` | The target run's own ceilings, in place of the controller's launch defaults. The caller's ceilings keep running while it waits. |
+| `depends_on` | `list[task]` | Dependencies besides the producers its params read. |
+| `required` | `bool` | False makes the call advisory. |
+| `join` | `"all" \| "passed" \| "settled"` | As on any task. |
+| `stage` | `"iteration" \| "epilogue"` | As on any task. |
+| `when` | `question.any_of(...) \| question.otherwise() \| question` | Run only on some answers to one question. A question is one a `route()` asks, named `gate.<id>`, or a field a task emits typed `"boolean"` or as a list of labels, named `task.<field>`; a field needs no route, and answers no `when` reads lead nowhere. `.any_of("a", "b")` lists the answers: labels the question declares, or `"uncertain"`. `.otherwise()` is every answer no other task lists and the question does not `drop`, `"uncertain"` included; it is expanded at compile time, an unreachable one is an error, and on a choice whose options come from a field it also stands for every option the choice resolves to and is the only way to route them. A bare yes/no question means `"yes"`. Otherwise the task settles `not_taken`: no dispatch, no spend, no effect on validity, and every `all`-join dependent is not taken with it unless it lists the task as `optional(...)`. Rejoin branches with `join = "passed"` or `join = "settled"`. Playbook and custom workflows only. |
+| `answers` | `str \| list[str]` | Deprecated. Write `when = question.any_of(...)`. |
+| `otherwise` | `bool` | Deprecated. Write `when = question.otherwise()`. |
+
+### `watch()`
+
+Engine-owned wait for the runs a commit started on a target's system, such as the Pipelines-as-Code PipelineRuns a push or pull request triggered. The target is a `tekton(...)` from `@crucible//calls`. The watch adds every run that appears within `appear`, passes once every matched run passed, fails as soon as one fails, and never cancels a run. Its output has `runs` and, per expected run, the results it declares.
+
+Takes one positional argument, `name`.
+
+| Argument | Type | Purpose |
+| --- | --- | --- |
+| `name` | `str` | Task identity, unique within the workflow. |
+| `target` | `tekton(...)` | The target, written here or bound to a top-level name. |
+| `commit` | `str` | The full commit id, as a literal, `param(name)`, or `producer.field`. |
+| `timeout` | `duration` | How long the watch waits in all before it fails. |
+| `appear` | `duration` | How long runs may take to appear; 10m when unset. |
+| `depends_on` | `list[task]` | Dependencies besides the producer its commit reads. |
+| `required` | `bool` | False makes the watch advisory. |
+| `join` | `"all" \| "passed" \| "settled"` | As on any task. |
+| `stage` | `"iteration" \| "epilogue"` | As on any task. |
+| `when` | `question.any_of(...) \| question.otherwise() \| question` | Run only on some answers to one question. A question is one a `route()` asks, named `gate.<id>`, or a field a task emits typed `"boolean"` or as a list of labels, named `task.<field>`; a field needs no route, and answers no `when` reads lead nowhere. `.any_of("a", "b")` lists the answers: labels the question declares, or `"uncertain"`. `.otherwise()` is every answer no other task lists and the question does not `drop`, `"uncertain"` included; it is expanded at compile time, an unreachable one is an error, and on a choice whose options come from a field it also stands for every option the choice resolves to and is the only way to route them. A bare yes/no question means `"yes"`. Otherwise the task settles `not_taken`: no dispatch, no spend, no effect on validity, and every `all`-join dependent is not taken with it unless it lists the task as `optional(...)`. Rejoin branches with `join = "passed"` or `join = "settled"`. Playbook and custom workflows only. |
+| `answers` | `str \| list[str]` | Deprecated. Write `when = question.any_of(...)`. |
+| `otherwise` | `bool` | Deprecated. Write `when = question.otherwise()`. |
+
+### `budget()`
+
+A call's ceilings for its target run.
+
+| Argument | Type | Purpose |
+| --- | --- | --- |
+| `cost` | `number` | The target run's cost ceiling in dollars. |
+| `wall_clock` | `duration` | The target run's wall-clock ceiling, such as `"30m"`. |
+
+### `item()`
+
+A mapped call's own item, as a value in `params`.
 
 ### `model()`
 
@@ -431,6 +518,95 @@ An ordinal question for `route()`. It answers its most probable level, the lowes
 Mark an entry of `depends_on` that may settle `not_taken`. Under `join = "all"` the task dispatches past it as though it passed, and its inputs carry no entry for it; one that failed or was blocked still blocks. Refused under another join, on a dependency that can never settle `not_taken`, and on a task the reviewer revises.
 
 Takes one positional argument, `task`.
+
+## Built-in modules
+
+Imported with `load()`, like a pack's own modules. A name a module exports is not in scope until it is loaded, and it can be renamed on import: `load("@crucible//calls", gl = "gitlab_pipeline")`.
+
+### `@crucible//calls`
+
+The targets `call()` and `watch()` take. Each is written in `workflow.star`, inline in the call or bound to a top-level name, from literals and other values of this module, so the controller can pin it in `calls.lock` without running the source. An inline target is pinned under its task's name, a bound one under the name it is bound to, which lets several calls share one pin.
+
+#### `playbook()`
+
+Another playbook, run as a child of this one.
+
+Takes `ref` positionally or by name.
+
+| Argument | Type | Purpose |
+| --- | --- | --- |
+| `ref` | `str` | A registered playbook id, or `draft:<id>` for a draft's head (draft packs only). |
+
+#### `github_workflow()`
+
+A GitHub Actions workflow, dispatched with its inputs.
+
+| Argument | Type | Purpose |
+| --- | --- | --- |
+| `repo` | `str` | `owner/name`. |
+| `workflow` | `str` | The workflow file, under `.github/workflows/`. |
+| `ref` | `str` | The branch or tag it runs on. |
+| `outputs` | `artifact_outputs(...)` | Where the run's result is read from. |
+
+#### `gitlab_pipeline()`
+
+A GitLab pipeline, created with typed `spec:inputs`.
+
+| Argument | Type | Purpose |
+| --- | --- | --- |
+| `host` | `str` | The GitLab host; it must be one the controller serves. |
+| `project` | `str` | The project path, `group/project`. |
+| `ref` | `str` | The branch or tag the pipeline runs on. |
+| `outputs` | `job_outputs(...)` | Where the pipeline's result is read from. Unset, the call reads none. |
+| `token` | `str` | A `[[secret]]` of kind `gitlab_token` the controller reaches the project with, in place of its own token. The playbook binds it with projection `call`; the run never receives it. |
+
+#### `tekton()`
+
+Pipelines-as-Code runs on a Tekton cluster, for `watch()` only.
+
+| Argument | Type | Purpose |
+| --- | --- | --- |
+| `cluster` | `str` | A cluster the controller is configured to watch. |
+| `namespace` | `str` | The namespace the runs start in. |
+| `repository` | `str` | The Pipelines-as-Code Repository name. |
+| `event` | `event.push \| event.pull_request` | Which runs to follow. Unset, both. |
+| `expected` | `list[pipeline_run(...)]` | The runs the watch waits for, and the results each declares. |
+| `kubeconfig` | `str` | A `[[secret]]` of kind `tekton_kubeconfig` the controller watches with, in place of its own. Its server must be the cluster's, and it must hold its token inline. The playbook binds it with projection `call`; the run never receives it. |
+
+#### `artifact_outputs()`
+
+A GitHub run's result: an uploaded artifact holding `result.json`.
+
+| Argument | Type | Purpose |
+| --- | --- | --- |
+| `artifact` | `str` | The artifact name. |
+| `fields` | `dict[str, type]` | The typed fields of the JSON object the run writes as its result. |
+| `files` | `list[str]` | Further paths the call stages for its dependents. |
+
+#### `job_outputs()`
+
+A GitLab pipeline's result: a job's artifacts holding `result.json`.
+
+| Argument | Type | Purpose |
+| --- | --- | --- |
+| `job` | `str` | The job whose artifacts hold it. |
+| `fields` | `dict[str, type]` | The typed fields of the JSON object the run writes as its result. |
+| `files` | `list[str]` | Further paths the call stages for its dependents. |
+
+#### `pipeline_run()`
+
+One PipelineRun a Tekton watch waits for.
+
+Takes `name` positionally or by name.
+
+| Argument | Type | Purpose |
+| --- | --- | --- |
+| `name` | `str` | The PipelineRun's name. |
+| `results` | `list[str]` | Task results the watch outputs for it. |
+
+#### `event`
+
+The Pipelines-as-Code event a Tekton watch follows. Members: `event.push`, `event.pull_request`.
 
 ## Reserved fields
 

@@ -106,6 +106,15 @@ policy_k   = 1                                # how many wide-round winners seed
 
 [dispatch]                                    # optional. Read by the controller, never by the engine.
 target = "cluster-a"                          # the one shared cluster every launch of this pack dispatches to
+
+[buildit]                                     # optional. Read by the controller, never by the engine.
+push_repo   = "quay.io/team/app"              # the one repository this pack's runs push builds to
+push_secret = "registry"                      # the [[secret]] (kind registry_authfile) that pushes to it
+
+[kueue]                                       # optional. Read by the controller, never by the engine.
+pull_secrets = [                              # registry credentials this pack's workloads pull with
+  { secret = "registry", registry = "quay.io/team" },
+]
 ```
 
 Rules:
@@ -125,6 +134,20 @@ Rules:
   policy fences off the pinned cluster, a pin the controller cannot reach, and local mode. A
   draft whose pin names a cluster the controller cannot reach carries a `dispatch` diagnostic on
   `crucible.toml`.
+- `[buildit]`, if present, names both `push_repo` (`<registry>/<path>`, lowercase, no scheme or
+  tag) and `push_secret`, a `[[secret]]` of kind `registry_authfile`. The run's buildit then
+  pushes to that repository with the bound authfile, read from the path the binding projects it
+  to, instead of the deployment's own push repository. Give the secret a credential that
+  reaches that one repository: the push runs in the pod the agent's build steps ran in.
+- `[kueue].pull_secrets` entries each name a `[[secret]]` of kind `registry_authfile` and the
+  `registry` (a host, or a host/path prefix) whose images pull with it; a registry appears once.
+  For the run's lifetime the controller keeps each as an image pull Secret beside crucible-kueue,
+  which copies it next to any workload the run submits whose image is on that registry. The copy
+  belongs to the workload and is deleted with it, so a Deployment that outlives the run keeps
+  pulling. The deployment must take them (`[kueue] run_pull_secrets` in the deploy profile).
+- A launch whose scope binds no secret for a name either table uses, or whose cluster has no
+  buildit (for `[buildit]`) or no crucible-kueue that takes run pull secrets (for `[kueue]`), is
+  refused before anything is created.
 - **Edition.** `edition` is 1 when absent; 1 and 2 are the editions this engine runs, and any
   other value fails the parse naming them. An `env` list in `[judge]`, `[world]`, or
   `[workflow]` needs edition 2 and fails the parse of an edition-1 manifest (§3).
@@ -375,7 +398,7 @@ uses agents and commands.
 
 This is Starlark over a constructor-only global surface: assignments, strings, numbers, booleans,
 lists, `def`, `if`/`else`, `for`, comprehensions, and calls to the functions below, at the top
-level or inside a `def`. `load()` resolves against the pack directory only. Task, session, and
+level or inside a `def`. `load()` resolves against the pack directory, or a library it vendors. Task, session, and
 workflow values are opaque and immutable, so they can be referenced directly in `depends_on`,
 `measurement`, and `result` without repeating names, and a library cannot mutate one after
 handing it back.
@@ -413,6 +436,13 @@ one is an unknown-name error where it was written, and a did-you-mean never offe
   same byte budget, their `session()` declarations precede every root reference, and a task they
   construct at module level must still appear in `workflow(tasks = ...)`. Re-export is off, so a symbol a library loads is
   not visible through it.
+- `@name//path` in `load()`, `prompt_file()`, or `schema_file()` names a file in a vendored
+  library. `[deps.<name>]` in the manifest gives its `git` URL and the `rev` to follow;
+  `crucible deps vendor` writes the library's tree to `deps/<name>/` and pins its `commit` and
+  `tree1:` digest in the same table (`--update` resolves `rev` again). Compiling checks each
+  vendored directory against its pin and never fetches. A plain path written in a library's
+  file resolves against that library, never the pack, and a pack path into `deps/<name>/` is
+  refused. The name `crucible` is reserved for `@crucible//`.
 - `workflow(type = ..., tasks = ..., result = ...)` is the explicit final expression. A list of
   tasks is accepted anywhere a list of task names is, in `tasks` and in `depends_on` alike, so a
   list never needs wrapping to be passed.
@@ -889,7 +919,7 @@ a chain, and stays a single name, or empty, otherwise. A reader should accept bo
 
 An orchestrator tells the engine where models are reached through one JSON document in
 `CRUCIBLE_INFERENCE` (contract 1.7.0), typed as `crucible_contract::inference::ResolvedInference`:
-`{"version":1,"bindings":[{"role","protocol","url"?,"model","key_env"?,"price"?}]}`. `role` is `agent` or
+`{"version":1,"bindings":[{"role","protocol","url"?,"model","key_env"?,"price"?,"limits"?}]}`. `role` is `agent` or
 `decision`; `protocol` is `messages`, `chat_completions`, `responses`, `system_one`, or
 `decisions` (contract 1.15.0, the OpenAI Decisions API, at `https://api.openai.com/v1/decisions`
 when `url` is absent). A `decision` binding speaks `system_one` or `decisions`. `key_env`
@@ -910,6 +940,13 @@ vendor-billed model (an Anthropic or OpenAI name) costs what the harness reports
 table estimate when it reports nothing, and any other model costs nothing whatever the harness
 reports. A `price` on a `decision` binding fails the run. An engine older than 1.19.0 refuses a
 document that carries a price as an unknown field.
+
+An `agent` binding may carry `limits` (contract 1.25.0):
+`{"context_window","max_output_tokens"}`, each a positive whole number of tokens, the second no
+larger than the first. The engine gives them to a harness that sets a model's limits in its own
+configuration, which today is pi. Without them that harness keeps its defaults. They do not change
+what a turn costs. `limits` on a `decision` binding fails the run. An engine older than 1.25.0
+refuses a document that carries limits as an unknown field.
 
 An orchestrator that starts a run of a launch series supplies the series' earlier terminal runs
 as one JSON document in `CRUCIBLE_HISTORY` (contract 1.9.0), typed as

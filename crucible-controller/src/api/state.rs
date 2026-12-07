@@ -75,6 +75,7 @@ pub struct ApiState {
     pub(crate) cluster_stats: Arc<crate::runs::cluster_stats::ClusterStats>,
     /// The TCP port a loop pod's control bridge listens on, dialed by the live relay.
     pub(crate) control_port: u16,
+    pub(crate) rex_port: u16,
     /// The runtime config-override store (Lane O2): `GET /api/config` reads its resolved knobs +
     /// source tags, `PUT /api/config/overrides` writes the ConfigMap. `None` in tests / when no
     /// override store is threaded (both config endpoints then answer 503).
@@ -160,6 +161,29 @@ pub struct ApiState {
     pub(crate) cluster_links: Option<Arc<crate::identity::cluster_link::ClusterLinks>>,
     /// The issuer whose people grant the consent page decides; `None` when it serves no people.
     pub(crate) people_issuer: Option<Arc<crate::agent_auth::AgentAuth>>,
+    pub(crate) calls_github: Option<crate::config::GithubToken>,
+    pub(crate) github_client_id: Option<String>,
+    pub(crate) call_tasks: crate::calls::compile::CallTasks,
+    pub(crate) call_backends: Arc<crate::calls::ExternalBackends>,
+    #[cfg(test)]
+    pub(crate) calls_tekton: Result<
+        std::collections::BTreeMap<String, crate::calls::tekton::cluster::TektonCluster>,
+        String,
+    >,
+    #[cfg(test)]
+    pub(crate) github_logins: crate::identity::github_logins::GithubLogins,
+    pub(crate) forge_signed_in: crate::identity::forge::held::SignedIn,
+    pub(crate) gitlab_hosts: Arc<Vec<crate::identity::forge::ForgeHost>>,
+    pub(crate) calls_gitlab: Option<crate::config::GitlabToken>,
+    #[cfg(test)]
+    pub(crate) gitlab_token_files: Arc<
+        Result<
+            std::collections::BTreeMap<crate::identity::forge::ForgeHost, std::path::PathBuf>,
+            String,
+        >,
+    >,
+    pub(crate) gitlab_client_ids:
+        Arc<std::collections::BTreeMap<crate::identity::forge::ForgeHost, String>>,
 }
 
 impl ApiState {
@@ -224,6 +248,7 @@ impl ApiState {
                 .flatten(),
             clusters,
             control_port: cfg.control_port,
+            rex_port: cfg.rex_port,
             config,
             #[cfg(feature = "autoresearch")]
             repo_whitelist: Arc::new(cfg.repo_whitelist()),
@@ -258,6 +283,25 @@ impl ApiState {
             contracts,
             images_refresh: Arc::new(tokio::sync::Notify::new()),
             policy,
+            calls_github: cfg.calls_github_token,
+            github_client_id: cfg
+                .github_client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+            call_tasks: Default::default(),
+            call_backends: Arc::new(crate::calls::ExternalBackends::following(cfg)),
+            #[cfg(test)]
+            calls_tekton: cfg.calls_tekton_clusters(),
+            #[cfg(test)]
+            github_logins: cfg.github_logins(),
+            forge_signed_in: cfg.forge_signed_in.clone(),
+            gitlab_hosts: Arc::new(cfg.gitlab_hosts()),
+            calls_gitlab: cfg.calls_gitlab_token,
+            #[cfg(test)]
+            gitlab_token_files: Arc::new(cfg.gitlab_token_files()),
+            gitlab_client_ids: Arc::new(cfg.gitlab_client_ids().unwrap_or_default()),
         }
     }
 
@@ -336,13 +380,13 @@ impl ApiState {
             crate::daemon::autopilot_flag::AutopilotFlag::seeded(db.pool().clone(), true);
         let clusters = Arc::new(crate::runs::clusters::ClusterClients::new(None));
         let queue = WorkQueue::new();
+        let overrides = Arc::new(crate::daemon::overrides::OverrideStore::new(
+            db.pool().clone(),
+        ));
         Self {
             db,
             schedules,
-            sink: QueueOverrideSink::new(
-                Arc::new(crate::daemon::overrides::OverrideStore::new()),
-                queue.clone(),
-            ),
+            sink: QueueOverrideSink::new(overrides, queue.clone()),
             queue,
             caps: None,
             roles: crate::identity::auth::Roles::new(vec![], vec![], vec![]),
@@ -364,6 +408,7 @@ impl ApiState {
             identities: false,
             clusters,
             control_port: 7777,
+            rex_port: 7297,
             config: None,
             #[cfg(feature = "autoresearch")]
             repo_whitelist: Arc::new(RepoWhitelist::default()),
@@ -390,6 +435,17 @@ impl ApiState {
             cluster_policy: Arc::new(Default::default()),
             policy: crate::authz::policy::ActivePolicy::default_set()
                 .expect("the shipped default policy set loads"),
+            calls_github: None,
+            github_client_id: None,
+            call_tasks: Default::default(),
+            call_backends: Arc::new(crate::calls::ExternalBackends::empty()),
+            calls_tekton: Ok(Default::default()),
+            github_logins: Default::default(),
+            forge_signed_in: Default::default(),
+            gitlab_hosts: Arc::new(Vec::new()),
+            calls_gitlab: None,
+            gitlab_token_files: Arc::new(Ok(Default::default())),
+            gitlab_client_ids: Arc::new(Default::default()),
         }
     }
 }

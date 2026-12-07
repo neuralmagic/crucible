@@ -1,0 +1,59 @@
+#:schema ../schema/adr.schema.json
+
+[govctl]
+id = "ADR-0081"
+title = "A pack vendors Starlark libraries it pins in crucible.toml"
+status = "proposed"
+date = "2026-11-28"
+refs = [
+    "RFC-0001:C-DEPS",
+    "RFC-0001:C-WORKFLOW",
+]
+
+[content]
+context = """
+A pack could reach nothing outside its own directory: [[RFC-0001:C-WORKFLOW]] confined load() to it. Packs that share gates, prompts or helper modules copied them by hand, and the copies drifted.
+
+A pack's digest is what a run records and a launch pins, and a pack's files are all a run pod receives. A run pod holds no forge credentials, so it cannot fetch a private library itself, and the controller compiles a pack from its stored tree alone."""
+decision = """
+[deps.<name>] in crucible.toml names a git URL, the rev to follow, and the pin: commit and tree digest. `crucible deps vendor` fetches each entry at its pinned commit (or resolves rev when unpinned, or with --update), refuses a tree that differs from the pin, writes it to deps/<name>/, and writes the pin back into crucible.toml. The vendored files are ordinary pack files.
+
+- **Namespace.** load("@name//path") reads deps/<name>/. A path written in a library resolves in that library. A pack-relative path into deps/<name>/ is refused, so a library file is always evaluated as part of its library. `crucible` is reserved because @crucible// names the engine's built-in modules.
+- **Integrity.** Compilation hashes each vendored directory and refuses one that differs from its pin, so a hand edit to a vendored file cannot pass as the pinned library.
+- **No fetching outside vendor.** The compiler, the controller and run pods never fetch; they see a pack tree that already holds every library."""
+consequences = """
+- Shared Starlark is pinned and reviewed once, and moving a pin is a pack diff a reviewer sees, files and all.
+- The controller, run pods and the engine image need no change: a vendored pack is a pack.
+- Vendored libraries count against the pack delivery budget, so a large library repository has to be trimmed or split.
+- Every compile hashes each vendored tree.
+- A pack with no [deps] behaves as before."""
+
+[[content.alternatives]]
+text = "Pin in crucible.toml and vendor each library into the pack"
+status = "accepted"
+pros = [
+    "The pack tree carries everything; nothing downstream changes.",
+    "One file holds the pins, and the pack digest covers them.",
+]
+cons = ["Vendored files enlarge the pack and its diffs."]
+
+[[content.alternatives]]
+text = "Pin in a separate crucible.lock and fetch into a cache that compiles read, with the controller storing libraries for pods"
+status = "rejected"
+pros = ["Packs stay small, and a library is stored once per digest."]
+cons = ["A second lock file beside calls.lock, a fetch cache, a controller library store with forge credentials, and a precompiled-graph path for pods."]
+rejection_reason = "Every piece it adds exists only to move files the pack can carry itself."
+
+[[content.alternatives]]
+text = "Copy shared files into each pack by hand"
+status = "rejected"
+pros = ["No new mechanism."]
+cons = ["Nothing says where a copy came from or whether it changed."]
+rejection_reason = "Unpinned copies are what drifted."
+
+[[content.alternatives]]
+text = "A package registry for Starlark libraries"
+status = "rejected"
+pros = ["Discovery and versioning by name."]
+cons = ["A service to run and secure; git already names and pins what is shared."]
+rejection_reason = "Git pins are enough and need no new service."

@@ -101,19 +101,10 @@ async fn clusters(env: &Env, dir: &std::path::Path) -> (Arc<ClusterClients>, kub
 }
 
 fn signing_key_pem() -> String {
-    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
-    let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
-    let der = pair.to_pkcs8v1().unwrap();
-    let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_ref());
-    let lines: Vec<&str> = b64
-        .as_bytes()
-        .chunks(64)
-        .map(|c| std::str::from_utf8(c).unwrap())
-        .collect();
-    format!(
-        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
-        lines.join("\n")
-    )
+    crucible_crypto::x509::OpenSslP256KeyPair::generate()
+        .unwrap()
+        .serialize_pem()
+        .unwrap()
 }
 
 /// A running run pod on `cluster`, launched by alice, with no sandbox bound yet.
@@ -391,6 +382,7 @@ async fn serve_controller(
             cluster: env.cluster.clone(),
             scopes: vec!["kueue.read".into(), "kueue.submit".into()],
             namespaces: Vec::new(),
+            pull_secret_namespace: None,
             remote: true,
         }],
     };
@@ -454,6 +446,7 @@ async fn serve_kueue(kube: kube::Client, controller: &str) -> String {
             reviewer: None,
             kueue: kueue_version,
             allowed_hosts: Vec::new(),
+            hooks: Vec::new(),
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

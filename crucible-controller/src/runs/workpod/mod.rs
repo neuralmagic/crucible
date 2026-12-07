@@ -30,13 +30,16 @@
 //! re-drive of queued rows.
 
 pub(crate) mod agent_servers;
+pub mod buildit;
 mod core;
 pub(crate) mod dispatcher;
 mod drain;
 pub mod gateway;
 mod git_sidecar;
+mod jira_sidecar;
 pub(crate) mod kube_dispatcher;
 mod markers;
+pub mod registries;
 pub(crate) mod retry;
 mod run;
 mod scrape;
@@ -80,15 +83,16 @@ pub(crate) use run::*;
 pub(crate) use scrape::*;
 pub(crate) use sweep::*;
 
+pub(crate) use buildit::BuilditSweep;
 pub use core::{WorkKind, WorkPodState};
 pub use dispatcher::{PodDispatcher, TerminalState, TurnPhase};
 pub(crate) use gateway::GatewaySweep;
 pub use kube_dispatcher::KubePodDispatcher;
-pub(crate) use run::dispatch_run;
 pub use run::{
     LaunchSecrets, RunAdmission, RunDisposition, RunDocs, RunRenderOpts, collect_run_pod,
     render_run_docs, run_pod_name, stamp_run_pod,
 };
 #[cfg(feature = "autoresearch")]
 pub use run::{ScopeOutcome, dispatch_scope};
+pub(crate) use run::{dispatch_run, teardown_run_buildit, teardown_run_gateway};
 pub use sweep::reconcile_on_startup;

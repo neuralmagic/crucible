@@ -24,6 +24,8 @@ export const KIND_OPTIONS: readonly { value: SecretKind; label: string }[] = [
   { value: 'kubeconfig', label: 'kubeconfig (a cluster the hub calls)' },
   { value: 'inference_api_key', label: 'inference_api_key (a model provider\'s credentials)' },
   { value: 'github_token', label: 'github_token (the hub pushes your draft PRs with it)' },
+  { value: 'gitlab_token', label: 'gitlab_token (the hub runs GitLab calls with it)' },
+  { value: 'tekton_kubeconfig', label: 'tekton_kubeconfig (the hub watches Tekton runs with it)' },
 ];
 
 /// One entry of an inference key's credentials map: the environment variable it lands in, and
@@ -98,12 +100,18 @@ export function visibilityOptions(kind: SecretKind): readonly { value: Visibilit
 /// Whether a kind's value is one line of text rather than a document. An inference key is a
 /// credentials map, edited as rows rather than as a value at all.
 export function isKeyShaped(kind: SecretKind): boolean {
-  return kind === 'opaque' || kind === 'inference_api_key' || kind === 'github_token';
+  return kind === 'opaque' || kind === 'inference_api_key' || kind === 'github_token' || kind === 'gitlab_token';
+}
+
+/// A kind the hub reads for call targets. It is bound with projection call and never reaches the pod.
+export function isCallCredential(kind: SecretKind): boolean {
+  return kind === 'gitlab_token' || kind === 'tekton_kubeconfig';
 }
 
 /// A file-shaped kind is written to a path. An environment variable would be echoed by anything
 /// that dumps the environment, so it is not on the menu for those kinds.
 export function projectionKindOptions(kind: SecretKind): readonly { value: ProjectionKind; label: string }[] {
+  if (isCallCredential(kind)) return [{ value: 'call', label: 'call (the call targets that name it)' }];
   const file: { value: ProjectionKind; label: string } = { value: 'file', label: 'file (a path in the pod)' };
   if (!isKeyShaped(kind)) return [file];
   return [{ value: 'env', label: 'env (an environment variable)' }, file];
@@ -281,7 +289,7 @@ export function emptyBindForm(kind: SecretKind): BindForm {
     scopeKind: 'repo',
     scopeId: '',
     declaredName: '',
-    projectionKind: isKeyShaped(kind) ? 'env' : 'file',
+    projectionKind: isCallCredential(kind) ? 'call' : isKeyShaped(kind) ? 'env' : 'file',
     projection: '',
     vaultToken: '',
   };
@@ -292,7 +300,7 @@ export function emptyBindForm(kind: SecretKind): BindForm {
 export function bindErrors(form: BindForm, secret: SecretDto): Map<string, string> {
   const errors = new Map<string, string>();
   if (form.scopeId.trim().length === 0) errors.set('scopeId', 'a binding needs a scope id');
-  if (form.projection.trim().length === 0) {
+  if (form.projectionKind !== 'call' && form.projection.trim().length === 0) {
     errors.set('projection', 'a binding needs a projection');
   }
   if (form.declaredName.trim().length > 0) {
@@ -320,7 +328,7 @@ export function bindBody(form: BindForm, secret: SecretDto): BindSecretBody {
     scope_kind: form.scopeKind,
     scope_id: form.scopeId.trim(),
     projection_kind: form.projectionKind,
-    projection: form.projection.trim(),
+    projection: form.projectionKind === 'call' ? (declared.length > 0 ? declared : secret.name) : form.projection.trim(),
   };
   if (declared.length > 0) body.declared_name = declared;
   if (secret.mode === 'reference') body.vault_token = form.vaultToken.trim();

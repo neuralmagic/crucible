@@ -76,6 +76,7 @@ pub struct PlaybookRunDto {
     pub transport_losses: i64,
     pub created_by: Option<String>,
     pub created_at: String,
+    pub called_by: Option<crate::calls::store::CalledBy>,
 }
 
 impl From<PlaybookRun> for PlaybookRunDto {
@@ -113,8 +114,27 @@ impl From<PlaybookRun> for PlaybookRunDto {
             transport_losses: r.transport_losses,
             created_by: r.created_by,
             created_at: r.created_at,
+            called_by: None,
         }
     }
+}
+
+async fn with_callers(
+    pool: &sqlx::PgPool,
+    rows: Vec<PlaybookRun>,
+) -> anyhow::Result<Vec<PlaybookRunDto>> {
+    let keys: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
+    let mut callers = crate::calls::store::called_by(pool, &keys).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let called_by = callers.remove(&row.key);
+            PlaybookRunDto {
+                called_by,
+                ..PlaybookRunDto::from(row)
+            }
+        })
+        .collect())
 }
 
 /// How many launches the runs list returns.
@@ -166,11 +186,7 @@ pub(crate) async fn list_playbook_runs(
     let filter = q.into_filter().map_err(ApiError::BadRequest)?;
     let rows =
         crate::launches::store::list_playbook_runs(state.db.pool(), &filter, RUNS_LIMIT).await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(PlaybookRunDto::from)
-            .collect::<Vec<_>>(),
-    ))
+    Ok(Json(with_callers(state.db.pool(), rows).await?))
 }
 
 /// Where a launch's engine is. A launch is authorized, then dispatched; nothing else stands
@@ -262,23 +278,31 @@ pub(crate) async fn get_playbook_run(
     let Some(row) = rows.into_iter().next() else {
         return Ok(not_found(format!("no playbook launch {key:?}")));
     };
-    let source_exists = match row.draft_version {
-        Some(_) => crate::playbooks::drafts::get(state.db.pool(), &row.playbook)
-            .await?
-            .is_some(),
-        None => crate::playbooks::registry::get(state.db.pool(), &row.playbook)
-            .await?
-            .is_some(),
-    };
-    let rerun = crate::launches::store::get_playbook_launch(state.db.pool(), &key)
+    let called_by = crate::calls::store::called_by(state.db.pool(), std::slice::from_ref(&key))
         .await?
+        .remove(&key);
+    let (source_exists, launch, runs, events) = tokio::try_join!(
+        async {
+            anyhow::Ok(match row.draft_version {
+                Some(_) => crate::playbooks::drafts::get(state.db.pool(), &row.playbook)
+                    .await?
+                    .is_some(),
+                None => crate::playbooks::registry::get(state.db.pool(), &row.playbook)
+                    .await?
+                    .is_some(),
+            })
+        },
+        crate::launches::store::get_playbook_launch(state.db.pool(), &key),
+        crate::launches::store::list_runs_for_launch(state.db.pool(), &key),
+        state.db.events().read_for_key(&key),
+    )?;
+    let rerun = launch
         .and_then(|launch| launch.rerun)
         .map(|rerun| RerunOfDto {
             run_id: rerun.run,
             from: rerun.from,
         });
-    let runs = crate::launches::store::list_runs_for_launch(state.db.pool(), &key).await?;
-    let dispatch = dispatch_state(&state.db.events().read_for_key(&key).await?, &runs);
+    let dispatch = dispatch_state(&events, &runs);
     let runs = runs
         .into_iter()
         .map(|r| LaunchRunDto {
@@ -293,13 +317,60 @@ pub(crate) async fn get_playbook_run(
         })
         .collect();
     Ok(Json(PlaybookLaunchDetailDto {
-        launch: PlaybookRunDto::from(row),
+        launch: PlaybookRunDto {
+            called_by,
+            ..PlaybookRunDto::from(row)
+        },
         source_exists,
         dispatch,
         runs,
         rerun,
     })
     .into_response())
+}
+
+/// How `update` on a playbook launch was decided.
+pub(crate) enum LaunchUpdate {
+    /// No launch is under the key.
+    NoLaunch,
+    Allowed,
+    Refused(crate::authz::owner::Refused),
+}
+
+/// Decide `update` on playbook launch `key` against the launch's owner. Every route that stops a
+/// launch decides here.
+pub(crate) async fn decide_launch_update(
+    state: &ApiState,
+    caller: &crate::authz::Caller,
+    key: &str,
+) -> ApiResult<LaunchUpdate> {
+    let owner: Option<Option<String>> =
+        sqlx::query_scalar("SELECT owner FROM playbook_launches WHERE key = $1")
+            .bind(key)
+            .fetch_optional(state.db.pool())
+            .await
+            .map_err(anyhow::Error::from)?;
+    let Some(owner) = owner else {
+        return Ok(LaunchUpdate::NoLaunch);
+    };
+    let launch = crate::authz::decision::Resource::new(
+        crate::authz::action::ResourceType::Run,
+        key,
+        crate::authz::model::Principal::stored(owner.as_deref()),
+    );
+    Ok(
+        match crate::authz::owner::decide_on(
+            state,
+            caller,
+            &launch,
+            crate::authz::action::Verb::Update,
+        )
+        .await
+        {
+            Ok(_) => LaunchUpdate::Allowed,
+            Err(refusal) => LaunchUpdate::Refused(refusal),
+        },
+    )
 }
 
 /// What a cancel queued: the launch, who asked, and the reason it is parked under.
@@ -330,37 +401,25 @@ pub(crate) async fn cancel_playbook_run(
     identity: crate::identity::session::Identity,
     caller: crate::authz::Caller,
 ) -> ApiResult<Response> {
-    let owner: Option<Option<String>> =
-        sqlx::query_scalar("SELECT owner FROM playbook_launches WHERE key = $1")
-            .bind(&key)
-            .fetch_optional(state.db.pool())
-            .await
-            .map_err(anyhow::Error::from)?;
-    let Some(owner) = owner else {
-        return Ok(not_found(format!("no playbook launch {key:?}")));
-    };
-    let launch = crate::authz::decision::Resource::new(
-        crate::authz::action::ResourceType::Run,
-        &key,
-        crate::authz::model::Principal::stored(owner.as_deref()),
-    );
-    if let Err(refusal) =
-        crate::authz::owner::decide_on(&state, &caller, &launch, crate::authz::action::Verb::Update)
-            .await
-    {
-        return Ok(refusal.into_response());
+    match decide_launch_update(&state, &caller, &key).await? {
+        LaunchUpdate::NoLaunch => return Ok(not_found(format!("no playbook launch {key:?}"))),
+        LaunchUpdate::Refused(refusal) => return Ok(refusal.into_response()),
+        LaunchUpdate::Allowed => {}
     }
     let reason = format!(
         "cancelled by {}",
         identity.0.as_deref().unwrap_or("an operator")
     );
-    state.sink.submit(crate::daemon::queue::Override {
-        key: crate::daemon::queue::IssueKey(key.clone()),
-        kind: crate::daemon::queue::OverrideKind::Cancel,
-        reason: Some(reason.clone()),
-        priority: None,
-        actor: identity.0.clone(),
-    });
+    state
+        .sink
+        .submit(crate::daemon::queue::Override {
+            key: crate::daemon::queue::IssueKey(key.clone()),
+            kind: crate::daemon::queue::OverrideKind::Cancel,
+            reason: Some(reason.clone()),
+            priority: None,
+            actor: identity.0.clone(),
+        })
+        .await?;
     Ok((
         StatusCode::ACCEPTED,
         Json(CancelAck {

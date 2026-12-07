@@ -114,10 +114,21 @@ pub(crate) async fn get_run(
     State(state): State<ApiState>,
     Path(run_id): Path<String>,
 ) -> ApiResult<Response> {
-    let Some(run) = crate::runs::store::get_run(state.db.pool(), &run_id).await? else {
+    let (run, (issue_key, repo), candidates, transport_losses, agent_tools) = tokio::try_join!(
+        crate::runs::store::get_run(state.db.pool(), &run_id),
+        crate::runs::store::run_issue_repo(state.db.pool(), &run_id),
+        crate::runs::store::list_candidates_for_run(state.db.pool(), &run_id),
+        crate::runs::task_results::count_transport_losses(state.db.pool(), &run_id),
+        async {
+            match state.agent_tools {
+                true => crate::runs::agent_tools::for_run(state.db.pool(), &run_id).await,
+                false => Ok(Vec::new()),
+            }
+        },
+    )?;
+    let Some(run) = run else {
         return Ok(not_found(format!("run not found: {run_id}")));
     };
-    let (issue_key, repo) = crate::runs::store::run_issue_repo(state.db.pool(), &run_id).await?;
     let agent = match issue_key.as_deref() {
         Some(key) => crate::issues::store::get_issue(state.db.pool(), key)
             .await?
@@ -126,15 +137,36 @@ pub(crate) async fn get_run(
             .unwrap_or_default(),
         None => AgentPinDto::default(),
     };
-    let candidates = crate::runs::store::list_candidates_for_run(state.db.pool(), &run_id).await?;
-    let transport_losses =
-        crate::runs::task_results::count_transport_losses(state.db.pool(), &run_id).await?;
-    let agent_tools = match state.agent_tools {
-        true => crate::runs::agent_tools::for_run(state.db.pool(), &run_id).await?,
-        false => Vec::new(),
-    };
+    let (parent, children) = tokio::try_join!(
+        crate::calls::store::called_from(state.db.pool(), &run_id),
+        crate::calls::store::children(state.db.pool(), &run_id),
+    )?;
+    let mut run = RunDto::from_parts(run, issue_key, repo, agent, transport_losses);
+    run.parent = parent.map(|p| RunParentDto {
+        run: p.run,
+        task: p.task,
+        instance: p.instance,
+    });
+    run.children = children
+        .into_iter()
+        .map(|c| RunChildDto {
+            run: match &c.handle {
+                crucible_contract::calls::TargetHandle::Playbook { run } => Some(run.clone()),
+                crucible_contract::calls::TargetHandle::GithubWorkflow { .. }
+                | crucible_contract::calls::TargetHandle::GitlabPipeline { .. }
+                | crucible_contract::calls::TargetHandle::TektonWatch { .. } => None,
+            },
+            kind: c.handle.kind(),
+            call: c.call.0,
+            task: c.task,
+            instance: c.instance,
+            attempt: c.attempt,
+            alias: c.alias.to_string(),
+            status: crate::calls::store::status_str(c.status).to_string(),
+        })
+        .collect();
     let detail = RunDetail {
-        run: RunDto::from_parts(run, issue_key, repo, agent, transport_losses),
+        run,
         candidates: candidates.into_iter().map(CandidateDto::from).collect(),
         agent_tools,
     };
@@ -196,18 +228,41 @@ pub(crate) async fn get_run_graph(
     State(state): State<ApiState>,
     Path(run_id): Path<String>,
 ) -> ApiResult<Response> {
-    let Some(plan) = crate::runs::task_results::latest_run_plan(state.db.pool(), &run_id).await?
-    else {
-        return Ok(not_found(format!("no task graph for run: {run_id}")));
+    let (plan, results, (issue_key, _)) = tokio::try_join!(
+        crate::runs::task_results::latest_run_plan(state.db.pool(), &run_id),
+        crate::runs::task_results::list_task_results(state.db.pool(), &run_id),
+        crate::runs::store::run_issue_repo(state.db.pool(), &run_id),
+    )?;
+    let mut cached_session: Option<String> = None;
+    let (plan_version, graph_json, results) = match plan {
+        Some(plan) => (plan.plan_version, plan.graph_json, results),
+        None => {
+            let live = crate::runs::task_evidence::run_session(
+                state.db.pool(),
+                &state.scratch_dir,
+                &run_id,
+            )
+            .await?;
+            let Some(content) = live else {
+                return Ok(not_found(format!("no task graph for run: {run_id}")));
+            };
+            let mut parsed = crate::runs::ingest::parse_session(&content);
+            let Some(live_plan) = parsed.plans.pop() else {
+                return Ok(not_found(format!("no task graph for run: {run_id}")));
+            };
+            cached_session = Some(content);
+            (
+                live_plan.plan_version,
+                live_plan.graph_json,
+                parsed.task_results,
+            )
+        }
     };
-    let tasks: Vec<crucible_contract::session::PlanTaskWire> =
-        serde_json::from_str(&plan.graph_json)
-            .with_context(|| format!("decoding the stored task graph for run {run_id}"))?;
-    let results = crate::runs::task_results::list_task_results(state.db.pool(), &run_id).await?;
+    let tasks: Vec<crucible_contract::session::PlanTaskWire> = serde_json::from_str(&graph_json)
+        .with_context(|| format!("decoding the stored task graph for run {run_id}"))?;
     let tasks: Vec<PlanTaskDto> = tasks.into_iter().map(PlanTaskDto::from).collect();
     // `None` here is a revision that stored no exposure, which the wire has to keep distinct from
     // a pack that declares no outputs.
-    let (issue_key, _) = crate::runs::store::run_issue_repo(state.db.pool(), &run_id).await?;
     let exposure = match issue_key.as_deref() {
         Some(key) => {
             match crate::launches::store::exposure_for_issue(state.db.pool(), key).await? {
@@ -232,6 +287,7 @@ pub(crate) async fn get_run_graph(
     });
     let read = tasks.iter().any(|t| !t.over.is_empty() || t.kind == ROUTE);
     let session = match read {
+        true if cached_session.is_some() => cached_session,
         true => {
             crate::runs::task_evidence::run_session(state.db.pool(), &state.scratch_dir, &run_id)
                 .await?
@@ -241,7 +297,7 @@ pub(crate) async fn get_run_graph(
     let fanout = mapped_widths(session.as_deref(), &tasks);
     let decisions = route_decisions(session.as_deref(), &tasks);
     Ok(Json(RunGraphDto {
-        plan_version: plan.plan_version,
+        plan_version,
         tasks,
         results: results.into_iter().map(TaskResultDto::from).collect(),
         outputs,
@@ -391,6 +447,54 @@ pub(crate) async fn live_run(
         })
         .unwrap_or_default();
     crate::runs::live::live_response(&state, &run_id, resume).await
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/runs/{run_id}/rex",
+    tag = "runs",
+    params(
+        ("run_id" = String, Path, description = "Run identifier")
+    ),
+    responses(
+        (status = 101, description = "WebSocket tunnel to the runner pod Rex server"),
+        (status = 401, description = "Unauthorized", body = ErrorBody),
+        (status = 403, description = "Forbidden", body = ErrorBody),
+        (status = 404, description = "Run not found", body = ErrorBody)
+    )
+)]
+pub(crate) async fn rex_tunnel_run(
+    State(state): State<ApiState>,
+    Path(run_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    caller: crate::authz::Caller,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Response {
+    crate::runs::rex::rex_tunnel_response(&state, &caller, &headers, &run_id, ws).await
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/runs/{run_id}/attach",
+    tag = "runs",
+    params(
+        ("run_id" = String, Path, description = "Run identifier")
+    ),
+    responses(
+        (status = 101, description = "WebSocket TTY attach stream to the runner pod tmux session"),
+        (status = 401, description = "Unauthorized", body = ErrorBody),
+        (status = 403, description = "Forbidden", body = ErrorBody),
+        (status = 404, description = "Run not found", body = ErrorBody)
+    )
+)]
+pub(crate) async fn attach_run(
+    State(state): State<ApiState>,
+    Path(run_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    caller: crate::authz::Caller,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Response {
+    crate::runs::rex::tmux_attach_response(&state, &caller, &headers, &run_id, ws).await
 }
 
 /// `GET /api/turns/{pod_name}/live` — a read-only SSE relay of a *running* turn pod's lifecycle +
@@ -566,6 +670,12 @@ pub(crate) async fn get_artifact(
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok());
+    if run.session_uri.is_none()
+        && path == "session.jsonl"
+        && let Some(live) = crate::runs::local_run::live_session(&state.scratch_dir, &run_id)
+    {
+        return crate::runs::artifacts::serve_live_session(&live, if_none_match).await;
+    }
     crate::runs::artifacts::serve_artifact(
         state.db.metrics(),
         Some(&state.contracts),

@@ -19,6 +19,8 @@ pub(crate) enum RunError {
         "a playbook needs a positive --max-cost; its source may not declare a limit its operator set"
     )]
     PlaybookNeedsBudget,
+    #[error("--rex-port requires --mux rex, got --mux {mux}")]
+    RexPortRequiresRexMux { mux: &'static str },
     #[cfg(not(feature = "autoresearch"))]
     #[error(
         "this crucible was built without the scored loop; rebuild with `--features autoresearch`, \
@@ -43,6 +45,7 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
         manifest,
         parse_only,
         variant,
+        engine,
         profile,
         clusters,
     }) = &cli.command
@@ -50,7 +53,7 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
         let mut outcome = if *parse_only {
             check::run_parse_only(manifest, variant.as_ref())?
         } else {
-            check::run(manifest, variant.as_ref())?
+            check::run(*engine, manifest, variant.as_ref())?
         };
         if let Some(profile) = profile {
             // Static wiring always; the live sandbox-SA Secret probe only on a full check.
@@ -150,6 +153,16 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
         return crate::scope::rank_grounded::run(args, engine.handle());
     }
 
+    if let Some(Cmd::Deps {
+        action: crate::cli::DepsAction::Vendor { pack, update },
+    }) = &cli.command
+    {
+        for dep in crucible::plan::deps::vendor(pack, *update)? {
+            println!("{} {} {}", dep.name, dep.commit, dep.tree);
+        }
+        return Ok(());
+    }
+
     if let Some(Cmd::Plan { action }) = &cli.command {
         return match action {
             crate::cli::PlanAction::CompileWorkflow {
@@ -211,22 +224,42 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&schema)?);
                 Ok(())
             }
-            crate::cli::PlanAction::Run {
+            crate::cli::PlanAction::Migrate {
                 file,
-                params,
-                max_cost,
-                max_time,
-                caps,
-                agent_cmd,
-                manifest,
-                compute_driver,
-                harness,
-                model,
-                resume,
-                variant,
-                rerun_of,
-                from,
-            } => {
+                write,
+                check,
+                skip_verify,
+            } => crate::plan::cli::migrate_workflow(file, *write, *check, *skip_verify),
+            crate::cli::PlanAction::Run(run_args) => {
+                let crate::cli::PlanRunArgs {
+                    file,
+                    params,
+                    max_cost,
+                    max_time,
+                    caps,
+                    agent_cmd,
+                    manifest,
+                    compute_driver,
+                    harness,
+                    model,
+                    resume,
+                    variant,
+                    rerun_of,
+                    from,
+                    interactive,
+                    mux,
+                    mux_session,
+                    keep_open,
+                    keep_open_tasks,
+                    interactive_tasks,
+                    rex_port,
+                } = run_args.as_ref();
+                let resolved_mux = mux
+                    .resolve_with(
+                        crate::openshell::interactive::MuxSelection::in_rex_env(),
+                        *rex_port,
+                    )
+                    .ok_or(RunError::RexPortRequiresRexMux { mux: "tmux" })?;
                 let engine = crate::agent::engine::EngineCtx::new()?;
                 crate::plan::cli::run(
                     file.as_deref(),
@@ -257,6 +290,14 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
                                 .cloned()
                                 .map(crucible::plan::ir::TaskName)
                                 .collect(),
+                        }),
+                        interactive: interactive.then(|| crate::plan::cli::InteractiveOpts {
+                            mux: resolved_mux,
+                            session: mux_session.clone(),
+                            keep_open: *keep_open,
+                            keep_open_tasks: keep_open_tasks.clone(),
+                            tasks: interactive_tasks.clone(),
+                            rex_port: *rex_port,
                         }),
                     },
                 )
@@ -472,6 +513,7 @@ fn playbook_launch(args: &crate::cli::DeployArgs) -> Result<Option<deploy::Playb
             parent,
             from: args.from.clone(),
         }),
+        interactive_mux: None,
     }))
 }
 
@@ -576,5 +618,80 @@ mod tests {
             "topic",
         ]);
         assert!(playbook_launch(&args).is_err());
+    }
+
+    #[test]
+    fn plan_run_interactive_flags_require_a_manifest_and_parse_with_mux() {
+        let without_manifest = [
+            "crucible",
+            "plan",
+            "run",
+            "--file",
+            "plan.toml",
+            "--interactive",
+        ];
+        assert!(<crate::cli::Cli as clap::Parser>::try_parse_from(without_manifest).is_err());
+
+        let mux_without_interactive = [
+            "crucible",
+            "plan",
+            "run",
+            "--manifest",
+            "crucible.toml",
+            "--mux",
+            "tmux",
+        ];
+        assert!(
+            <crate::cli::Cli as clap::Parser>::try_parse_from(mux_without_interactive).is_err()
+        );
+
+        let valid = [
+            "crucible",
+            "plan",
+            "run",
+            "--manifest",
+            "crucible.toml",
+            "--interactive",
+            "--mux",
+            "tmux",
+            "--mux-session",
+            "my-playbook",
+        ];
+        assert!(<crate::cli::Cli as clap::Parser>::try_parse_from(valid).is_ok());
+
+        let valid_rex = [
+            "crucible",
+            "plan",
+            "run",
+            "--manifest",
+            "crucible.toml",
+            "--interactive",
+            "--mux",
+            "rex",
+            "--mux-session",
+            "my-playbook",
+            "--keep-open",
+            "--keep-open-task",
+            "refine",
+            "--interactive-task",
+            "refine",
+            "--rex-port",
+            "7297",
+        ];
+        assert!(<crate::cli::Cli as clap::Parser>::try_parse_from(valid_rex).is_ok());
+
+        let rex_port_without_interactive = [
+            "crucible",
+            "plan",
+            "run",
+            "--manifest",
+            "crucible.toml",
+            "--rex-port",
+            "7297",
+        ];
+        assert!(
+            <crate::cli::Cli as clap::Parser>::try_parse_from(rex_port_without_interactive)
+                .is_err()
+        );
     }
 }

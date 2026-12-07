@@ -5,6 +5,8 @@
 pub mod access;
 pub mod auth;
 pub mod caller;
+pub mod collector;
+pub mod concurrency;
 pub mod config;
 pub mod hardware;
 pub mod kinds;
@@ -14,11 +16,13 @@ pub mod namespaces;
 pub mod profile;
 pub mod quantity;
 pub mod report;
+pub mod results;
 pub mod server;
+pub mod skill;
 pub mod status;
 pub mod task;
 
-use crucible_mcp_auth::access::AccessReview;
+use crucible_mcp_auth::access::{AccessReview, CallHook};
 use crucible_mcp_auth::guard::PolicyGuard;
 use crucible_mcp_auth::mount::{Mount, mcp_router, stateless_config};
 use crucible_mcp_auth::policy::ToolPolicy;
@@ -27,10 +31,8 @@ use std::sync::Arc;
 
 pub const MCP_PATH: &str = "/mcp";
 
-/// Selects aws-lc-rs as the process TLS provider. Several rustls backends are linked in, so rustls
-/// refuses to pick one; call this before building the first kube client.
 pub fn install_tls_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    crucible_crypto::jwt::install_default();
 }
 
 /// Everything a crucible-kueue app is built from. The binary fills it from flags; a host that
@@ -53,6 +55,7 @@ pub struct Options {
     /// Labels, ownership, allowlist, claim names, queue verb, lifetimes and hardware.
     /// [`config::Config::default`] is crucible's deployment.
     pub config: config::Config,
+    pub hooks: Vec<Arc<dyn CallHook>>,
 }
 
 /// The HTTP app: the MCP endpoint behind authentication and the guard; plus an
@@ -66,6 +69,7 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
         kueue,
         kinds,
         config,
+        hooks,
     } = options;
     let people = reviewer.is_some();
     let namespaces = Arc::new(namespaces::Namespaces::new(
@@ -90,6 +94,7 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
         policy,
         server: Some(oidc.clone()),
         reviewer,
+        hooks,
     };
     mcp_router(
         move || {

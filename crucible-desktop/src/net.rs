@@ -72,6 +72,11 @@ impl Net {
         Net::with_store(None)
     }
 
+    #[cfg(test)]
+    pub fn cached_for_tests(store: Arc<Store>) -> Net {
+        Net::with_store(Some(store))
+    }
+
     fn with_store(store: Option<Arc<Store>>) -> Net {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -175,7 +180,8 @@ impl Connector {
             Arc::new(wire)
         };
         let connection = Connection {
-            client: crux::Client::new(transport),
+            client: crux::Client::new(Arc::clone(&transport)),
+            wire: transport,
             runtime,
         };
         *open = Some(connection.clone());
@@ -206,10 +212,25 @@ impl Connector {
 #[derive(Clone)]
 pub struct Connection {
     pub client: crux::Client,
+    wire: Arc<dyn crux::client::Transport>,
     runtime: Handle,
 }
 
 impl Connection {
+    pub async fn text(&self, path: &str) -> Result<String, String> {
+        let (status, bytes) = self
+            .wire
+            .get_bytes(path)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        if status.is_success() {
+            Ok(text)
+        } else {
+            Err(format!("HTTP {status}: {}", text.trim()))
+        }
+    }
+
     /// Run one call to its end or [`TIMEOUT`], whichever comes first. Blocks, so not for a
     /// runtime thread.
     #[cfg(test)]
@@ -366,26 +387,28 @@ fn unsent(error: &reqwest::Error) -> bool {
     error.is_timeout() || error.is_request()
 }
 
+pub async fn bounded<F: Future>(what: &str, call: F) -> Result<F::Output, String> {
+    timeout(TIMEOUT, call)
+        .await
+        .map_err(|_| format!("{what} timed out after {}s", TIMEOUT.as_secs()))
+}
+
 /// `call`'s answer, or that it timed out after [`TIMEOUT`].
 pub async fn within<T, E: std::fmt::Display>(
     what: &str,
     call: impl Future<Output = Result<T, E>>,
 ) -> Result<T, String> {
-    match timeout(TIMEOUT, call).await {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => Err(format!("{error:#}")),
-        Err(_) => Err(format!("{what} timed out after {}s", TIMEOUT.as_secs())),
-    }
+    bounded(what, call)
+        .await?
+        .map_err(|error| format!("{error:#}"))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
-
     use crux::client::Credential;
     use crux::config::Auth;
 
-    use crate::net::{Down, Net, reaching};
+    use crate::net::{Connector, Down, Net, reaching};
     use crate::profile::{Profile, Target};
     use crate::testserver::{serve, target};
 
@@ -428,26 +451,45 @@ mod tests {
 
     #[test]
     fn every_clone_of_a_connector_uses_the_one_connection() {
-        let (url, accepted) = serve(|_| "{}".into());
+        use crate::testserver::{Reply, serve_replies};
+
+        fn key_sent(connector: &Connector) -> serde_json::Value {
+            let c = connector.connection().unwrap();
+            let answer: serde_json::Value = c.call("whoami", c.client.get("/api/whoami")).unwrap();
+            answer["key"].clone()
+        }
+
+        let (url, _) = serve_replies(|asked| {
+            Reply::ok(serde_json::json!({ "key": asked.header("authorization") }).to_string())
+        });
         let keys = tempfile::tempdir().unwrap();
         let net = Net::uncached_for_tests();
-        let connector = net.connector(target("t", &url, keys.path()));
-        for _ in 0..4 {
-            let worker = connector.clone();
-            std::thread::spawn(move || {
-                let c = worker.connection().unwrap();
-                let _: serde_json::Value = c.call("whoami", c.client.get("/api/whoami")).unwrap();
-            })
+        let target = target("t", &url, keys.path());
+        let connector = net.connector(target.clone());
+
+        target.save_key("crk_first".into()).unwrap();
+        let opener = connector.clone();
+        let opened = std::thread::spawn(move || key_sent(&opener))
             .join()
             .unwrap();
-            let c = connector.connection().unwrap();
-            let _: serde_json::Value = c.call("whoami", c.client.get("/api/whoami")).unwrap();
-        }
+        assert_eq!(opened, "Bearer crk_first");
+
+        target.save_key("crk_second".into()).unwrap();
         assert_eq!(
-            accepted.load(Ordering::SeqCst),
-            1,
-            "eight calls from five threads go over one pooled connection"
+            key_sent(&connector),
+            "Bearer crk_first",
+            "the connector a clone opened is open for the original"
         );
+        for _ in 0..3 {
+            let worker = connector.clone();
+            let sent = std::thread::spawn(move || key_sent(&worker))
+                .join()
+                .unwrap();
+            assert_eq!(
+                sent, "Bearer crk_first",
+                "a clone on another thread opens nothing of its own"
+            );
+        }
     }
 
     #[test]

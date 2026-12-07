@@ -20,8 +20,8 @@ use serde_json::Value;
 use crate::crucible::Direction;
 use crate::deadline::{Bound, Deadline, RunCeiling};
 use crate::diagram::IllegalTransition;
-use crate::plan::admission::{Admission, Lane, Refusal};
-use crate::plan::attempt::{Attempt, AttemptOutcome, BatchItem, TransportFailure};
+use crate::plan::admission::{Admission, Refusal};
+use crate::plan::attempt::{AttemptOutcome, BatchItem, TransportFailure};
 use crate::plan::files::CapturedFiles;
 use crate::plan::history::SeriesHistory;
 use crate::plan::ir::{
@@ -32,6 +32,7 @@ use crate::plan::ir::{
 use crate::plan::machine::{
     BlockedReason, PlanEvent, PlanMachine, TaskEvent, TaskMachine, TaskState,
 };
+use crate::plan::task_runner::TaskRunner;
 use crucible_contract::TransportCause;
 use crucible_contract::decision::{
     Answer, CompiledQuestion, Decision, Label, NOUL_NO, NOUL_YES, Question, QuestionId,
@@ -57,60 +58,6 @@ impl Substrate {
 
     fn supports(&self, needs: &str) -> bool {
         needs == "any" || self.caps.contains(needs)
-    }
-}
-
-/// Runs one attempt of an `Agent` or `Command` task. The engine implements this against the
-/// harness and broker; tests program it directly. `TopK` never reaches the runner: reducers
-/// are engine-owned.
-///
-/// A runner that executes work ends it at `deadline` and returns a measured failure carrying
-/// [`Deadline::note`], never a transport failure: rerunning an attempt that exceeded its limit
-/// would repeat the cost.
-pub trait TaskRunner {
-    /// Called once before the plan's clock starts, so no attempt's deadline pays for setup.
-    fn prepare(&mut self) {}
-
-    /// Run one attempt of `task` in `lane`, which carries its deadline and takes its spend and
-    /// transcript; `None` runs it outside any admission.
-    fn run(
-        &mut self,
-        task: &Task,
-        attempt: u32,
-        inputs: &BTreeMap<TaskName, Value>,
-        lane: Option<&Lane<'_>>,
-    ) -> Attempt;
-
-    /// Stage every declared file produced by the tasks named, into the workspace this task is
-    /// about to run in. An error refuses the dispatch rather than running a task whose inputs
-    /// are not there.
-    fn stage(&mut self, _task: &Task, _producers: &[&Task]) -> Result<(), String> {
-        Ok(())
-    }
-
-    /// Called once per task after it settles, with whether it passed. A runner that owns
-    /// durable state records what a passing task did and drops what a failing one did; the
-    /// default keeps nothing, which is what a stateless runner wants.
-    fn settled(&mut self, _task: &Task, _passed: bool) {}
-
-    /// What the run may still spend, called before each dispatch. A runner that takes repair
-    /// turns starts none once an attempt's own spend reaches it; the default takes none.
-    fn budget_left(&mut self, _usd: f64) {}
-
-    /// Run several isolation-marked tasks, possibly concurrently, each as a lane `admission`
-    /// admits as it starts; a refused lane never runs. The executor only batches tasks that are
-    /// simultaneously ready, so items never depend on each other. Results are in batch order.
-    /// The default runs them serially through [`TaskRunner::run`]; a runner that can
-    /// parallelize (per-task worktrees) overrides this.
-    fn run_many(
-        &mut self,
-        batch: &[BatchItem<'_>],
-        admission: &Admission,
-    ) -> Vec<Result<Attempt, Refusal>> {
-        batch
-            .iter()
-            .map(|b| admission.run(b, |lane| self.run(b.task, b.attempt, &b.inputs, Some(lane))))
-            .collect()
     }
 }
 
@@ -145,6 +92,7 @@ pub struct ExecCfg<'a> {
     /// What every task reads besides its dependencies' outputs. The loop's epilogue passes the
     /// kept candidate under [`crate::plan::ir::KEPT_INPUT`].
     pub run_inputs: Option<&'a BTreeMap<TaskName, Value>>,
+    pub calls: Option<&'a crate::plan::call_run::Controller>,
 }
 
 impl Default for ExecCfg<'_> {
@@ -161,6 +109,7 @@ impl Default for ExecCfg<'_> {
             clock: None,
             files: None,
             run_inputs: None,
+            calls: None,
         }
     }
 }
@@ -187,6 +136,7 @@ pub struct Prior {
     /// What the attempts that started and never settled are charged, since their process died
     /// before it could say what they spent.
     pub reserved_usd: f64,
+    pub calls: BTreeMap<crate::plan::call_run::CallKey, crucible_contract::calls::CallId>,
 }
 
 impl Prior {
@@ -490,6 +440,15 @@ pub fn execute(
     runner: &mut dyn TaskRunner,
     mut on_result: impl FnMut(&Task, &TaskResult),
 ) -> Result<PlanOutcome, IllegalTransition> {
+    let mut with_calls = crate::plan::call_run::WithCalls::new(
+        runner,
+        crate::plan::call_run::CallCtx {
+            controller: cfg.calls,
+            files: cfg.files,
+            dispatched: cfg.prior.map(|prior| &prior.calls),
+        },
+    );
+    let runner: &mut dyn TaskRunner = &mut with_calls;
     runner.prepare();
     let runnable = runnable_set(plan, substrate);
     let clock = Clock {
@@ -978,7 +937,7 @@ pub fn execute(
                     // Each instance settles in its own right, so a reader sees one row per item
                     // rather than one row standing for all of them.
                     let mut settled: Vec<(ItemKey, TaskResult)> = Vec::new();
-                    if node.isolation.is_some() {
+                    if node.isolation.is_some() || matches!(node.task, TaskKind::Call { .. }) {
                         let batch: Vec<BatchItem<'_>> = instances
                             .iter()
                             .zip(&keys)
@@ -1114,6 +1073,7 @@ pub fn execute(
                 | TaskKind::Command { .. }
                 | TaskKind::Evaluate { .. }
                 | TaskKind::Report { .. }
+                | TaskKind::Call { .. }
                 | TaskKind::Engine { .. } => {
                     let dispatched = run_one(t, inputs, cfg, runner, &mut ledger);
                     if dispatched.0.attempts > 0 {
@@ -1394,7 +1354,10 @@ fn inputs_for(
     staged: &[Task],
 ) -> BTreeMap<TaskName, Value> {
     let mut inputs = dependency_inputs(plan, t, results, staged);
-    if matches!(t.task, TaskKind::Command { .. } | TaskKind::Evaluate { .. }) {
+    if matches!(
+        t.task,
+        TaskKind::Command { .. } | TaskKind::Evaluate { .. } | TaskKind::Call { .. }
+    ) {
         let params = plan
             .plan()
             .params
@@ -2320,8 +2283,8 @@ fn settle_attempt(
     ))
 }
 
-/// A task that died on transport and will not be retried: the retries ran out, or a ceiling
-/// refused the next attempt with retries still allowed.
+/// A task that died on transport and will not be retried: the retries ran out, a retry could not
+/// have fixed the failure, or a ceiling refused the next attempt with retries still allowed.
 fn transport_result(
     attempts: u32,
     max_attempts: u32,
@@ -2339,6 +2302,10 @@ fn transport_result(
                 Refusal::CostCeiling => TaskEvent::TransportCutByBudget,
                 Refusal::WallClockCeiling => TaskEvent::TransportExhausted,
             },
+        ),
+        None if failure.permanent => (
+            format!("transport failure a retry cannot fix: {failure}"),
+            TaskEvent::TransportExhausted,
         ),
         None => (
             format!("transport retries exhausted ({max_attempts} attempts): {failure}"),
@@ -2468,7 +2435,8 @@ fn run_batch_with_retries<'a>(
                 }
                 Err(failure) => {
                     let cut_by_budget = item.task.task.spends() && retry_budget_blocked;
-                    if item.attempt < max_attempts && !cut_by_budget {
+                    let retryable = item.attempt < max_attempts && !failure.permanent;
+                    if retryable && !cut_by_budget {
                         next.push((
                             idx,
                             BatchItem {
@@ -2479,7 +2447,7 @@ fn run_batch_with_retries<'a>(
                             Some(failure),
                         ));
                     } else {
-                        let cut = (item.attempt < max_attempts).then_some(Refusal::CostCeiling);
+                        let cut = retryable.then_some(Refusal::CostCeiling);
                         overrun.budget |= cut.is_some();
                         done.insert(
                             idx,
@@ -3220,6 +3188,8 @@ fn reduce_top_k(inputs: &BTreeMap<TaskName, Value>, k: u32, direction: Direction
 
 #[cfg(test)]
 mod tests {
+    use crate::plan::admission::Lane;
+    use crate::plan::attempt::Attempt;
     use crate::plan::exec::*;
 
     #[test]
@@ -3423,6 +3393,8 @@ mod tests {
                 model: None,
                 effort: None,
                 sandbox: None,
+                interactive: false,
+                keep_open: false,
             },
             ..t
         }
@@ -4076,6 +4048,40 @@ mod tests {
         );
         assert!(!out.valid);
         assert_eq!(out.exit, PlanExit::ShortCircuit { task: "t".into() });
+    }
+
+    #[test]
+    fn a_permanent_transport_failure_is_not_retried() {
+        let plan = valid(vec![task("t", &[], "any", false)], 10.0);
+        let mut r = ScriptRunner::new();
+        r.on(
+            "t",
+            1,
+            || {
+                AttemptOutcome::Transport(TransportFailure::permanent(
+                    TransportCause::Provider,
+                    "pi: 403 refused",
+                ))
+            },
+            0.1,
+        );
+        r.on("t", 2, || AttemptOutcome::Pass(serde_json::json!({})), 0.1);
+        let out = execute(
+            &plan,
+            &any_substrate(),
+            ExecCfg::default(),
+            &mut r,
+            |_, _| {},
+        );
+        let t = &out.results[&"t".into()];
+        assert_eq!(t.status, TaskStatus::Transport);
+        assert_eq!(t.attempts, 1);
+        assert_eq!(t.transport, Some(TransportCause::Provider));
+        assert_eq!(
+            t.note.as_deref(),
+            Some("transport failure a retry cannot fix: pi: 403 refused")
+        );
+        assert_eq!(r.dispatched, [("t".to_string(), 1)]);
     }
 
     #[test]
@@ -9525,40 +9531,55 @@ mod tests {
     /// One test per edge set, so nextest runs them in parallel.
     /// Every task declares a typed `score`, and the last outcome is a pass whose `score` is not a
     /// number: output drift must settle as a measured failure wherever it lands in the graph.
-    #[test]
-    fn every_three_task_graph_keeps_the_model_invariants_edges_0() {
-        three_task_graphs_keep_the_model_invariants(0);
-    }
-    #[test]
-    fn every_three_task_graph_keeps_the_model_invariants_edges_1() {
-        three_task_graphs_keep_the_model_invariants(1);
-    }
-    #[test]
-    fn every_three_task_graph_keeps_the_model_invariants_edges_2() {
-        three_task_graphs_keep_the_model_invariants(2);
-    }
-    #[test]
-    fn every_three_task_graph_keeps_the_model_invariants_edges_3() {
-        three_task_graphs_keep_the_model_invariants(3);
-    }
-    #[test]
-    fn every_three_task_graph_keeps_the_model_invariants_edges_4() {
-        three_task_graphs_keep_the_model_invariants(4);
-    }
-    #[test]
-    fn every_three_task_graph_keeps_the_model_invariants_edges_5() {
-        three_task_graphs_keep_the_model_invariants(5);
-    }
-    #[test]
-    fn every_three_task_graph_keeps_the_model_invariants_edges_6() {
-        three_task_graphs_keep_the_model_invariants(6);
-    }
-    #[test]
-    fn every_three_task_graph_keeps_the_model_invariants_edges_7() {
-        three_task_graphs_keep_the_model_invariants(7);
+    const THREE_TASK_GPUS: [Option<usize>; 4] = [None, Some(0), Some(1), Some(2)];
+
+    macro_rules! three_task_model_shards {
+        ($($name:ident => ($edges:expr, $gpu:expr)),* $(,)?) => {
+            $(
+                #[test]
+                fn $name() {
+                    three_task_graphs_keep_the_model_invariants($edges, THREE_TASK_GPUS[$gpu]);
+                }
+            )*
+        };
     }
 
-    fn three_task_graphs_keep_the_model_invariants(edges: u32) {
+    three_task_model_shards! {
+        every_three_task_graph_keeps_the_model_invariants_edges_0_gpu_0 => (0, 0),
+        every_three_task_graph_keeps_the_model_invariants_edges_0_gpu_1 => (0, 1),
+        every_three_task_graph_keeps_the_model_invariants_edges_0_gpu_2 => (0, 2),
+        every_three_task_graph_keeps_the_model_invariants_edges_0_gpu_3 => (0, 3),
+        every_three_task_graph_keeps_the_model_invariants_edges_1_gpu_0 => (1, 0),
+        every_three_task_graph_keeps_the_model_invariants_edges_1_gpu_1 => (1, 1),
+        every_three_task_graph_keeps_the_model_invariants_edges_1_gpu_2 => (1, 2),
+        every_three_task_graph_keeps_the_model_invariants_edges_1_gpu_3 => (1, 3),
+        every_three_task_graph_keeps_the_model_invariants_edges_2_gpu_0 => (2, 0),
+        every_three_task_graph_keeps_the_model_invariants_edges_2_gpu_1 => (2, 1),
+        every_three_task_graph_keeps_the_model_invariants_edges_2_gpu_2 => (2, 2),
+        every_three_task_graph_keeps_the_model_invariants_edges_2_gpu_3 => (2, 3),
+        every_three_task_graph_keeps_the_model_invariants_edges_3_gpu_0 => (3, 0),
+        every_three_task_graph_keeps_the_model_invariants_edges_3_gpu_1 => (3, 1),
+        every_three_task_graph_keeps_the_model_invariants_edges_3_gpu_2 => (3, 2),
+        every_three_task_graph_keeps_the_model_invariants_edges_3_gpu_3 => (3, 3),
+        every_three_task_graph_keeps_the_model_invariants_edges_4_gpu_0 => (4, 0),
+        every_three_task_graph_keeps_the_model_invariants_edges_4_gpu_1 => (4, 1),
+        every_three_task_graph_keeps_the_model_invariants_edges_4_gpu_2 => (4, 2),
+        every_three_task_graph_keeps_the_model_invariants_edges_4_gpu_3 => (4, 3),
+        every_three_task_graph_keeps_the_model_invariants_edges_5_gpu_0 => (5, 0),
+        every_three_task_graph_keeps_the_model_invariants_edges_5_gpu_1 => (5, 1),
+        every_three_task_graph_keeps_the_model_invariants_edges_5_gpu_2 => (5, 2),
+        every_three_task_graph_keeps_the_model_invariants_edges_5_gpu_3 => (5, 3),
+        every_three_task_graph_keeps_the_model_invariants_edges_6_gpu_0 => (6, 0),
+        every_three_task_graph_keeps_the_model_invariants_edges_6_gpu_1 => (6, 1),
+        every_three_task_graph_keeps_the_model_invariants_edges_6_gpu_2 => (6, 2),
+        every_three_task_graph_keeps_the_model_invariants_edges_6_gpu_3 => (6, 3),
+        every_three_task_graph_keeps_the_model_invariants_edges_7_gpu_0 => (7, 0),
+        every_three_task_graph_keeps_the_model_invariants_edges_7_gpu_1 => (7, 1),
+        every_three_task_graph_keeps_the_model_invariants_edges_7_gpu_2 => (7, 2),
+        every_three_task_graph_keeps_the_model_invariants_edges_7_gpu_3 => (7, 3),
+    }
+
+    fn three_task_graphs_keep_the_model_invariants(edges: u32, gpu: Option<usize>) {
         const N: usize = 3;
         const EDGES: [(usize, usize); 3] = THREE_TASK_EDGES;
         const DRIFTED: usize = 4;
@@ -9601,97 +9622,97 @@ mod tests {
                 for (required, isolated) in
                     (0..(1u32 << N)).flat_map(|r| [0u32, 0b011, 0b110, 0b111].map(|i| (r, i)))
                 {
-                    for gpu in [None, Some(0), Some(1), Some(2)] {
-                        for join_pick in 0..(joins.len().pow(N as u32)) {
-                            let join = |t: usize| joins[join_pick / joins.len().pow(t as u32) % 3];
-                            if (0..N).any(|t| join(t) != Join::All && deps(t).is_empty()) {
-                                continue;
-                            }
-                            for outcome_pick in 0..(outcomes.len().pow(N as u32)) {
-                                let ceilings = std::iter::once((10.0, (1u32 << N) - 1))
-                                    .chain((0..(1u32 << N)).map(|spends| (0.25, spends)));
-                                for (budget, spends) in ceilings {
-                                    let tasks: Vec<Task> = (0..N)
-                                        .map(|t| {
-                                            let dep_names: Vec<String> =
-                                                deps(t).into_iter().map(name).collect();
-                                            let dep_refs: Vec<&str> =
-                                                dep_names.iter().map(String::as_str).collect();
-                                            let mut task = task(
-                                                &name(t),
-                                                &dep_refs,
-                                                if gpu == Some(t) { "gpu" } else { "any" },
-                                                required & (1 << t) != 0,
-                                            );
-                                            task.join = join(t);
-                                            if isolated & (1 << t) != 0 {
-                                                task.isolation = Some(Isolation::Worktree);
-                                            }
-                                            if is_epilogue(t) {
-                                                task.stage = Stage::Epilogue;
-                                            }
-                                            if spends & (1 << t) == 0 {
-                                                task.task = TaskKind::Command {
-                                                    command: "true".into(),
-                                                };
-                                            }
-                                            task.emits = crate::plan::ir::Emits::Typed(
-                                                [(
-                                                    crate::plan::ir::OutputField("score".into()),
-                                                    FieldType::Number,
-                                                )]
-                                                .into(),
-                                            );
-                                            if t % 2 == 1 {
-                                                task.timeout = Some(own_limit());
-                                            }
-                                            task
-                                        })
-                                        .collect();
-                                    let Ok(plan) = (Plan {
-                                        version: 1,
-                                        reason: None,
-                                        budget: PlanBudget { usd: budget },
-                                        params: std::collections::BTreeMap::new(),
-                                        tasks: tasks.clone(),
+                    for join_pick in 0..(joins.len().pow(N as u32)) {
+                        let join = |t: usize| joins[join_pick / joins.len().pow(t as u32) % 3];
+                        if (0..N).any(|t| join(t) != Join::All && deps(t).is_empty()) {
+                            continue;
+                        }
+                        for outcome_pick in 0..(outcomes.len().pow(N as u32)) {
+                            let ceilings = std::iter::once((10.0, (1u32 << N) - 1))
+                                .chain((0..(1u32 << N)).map(|spends| (0.25, spends)));
+                            for (budget, spends) in ceilings {
+                                let tasks: Vec<Task> = (0..N)
+                                    .map(|t| {
+                                        let dep_names: Vec<String> =
+                                            deps(t).into_iter().map(name).collect();
+                                        let dep_refs: Vec<&str> =
+                                            dep_names.iter().map(String::as_str).collect();
+                                        let mut task = task(
+                                            &name(t),
+                                            &dep_refs,
+                                            if gpu == Some(t) { "gpu" } else { "any" },
+                                            required & (1 << t) != 0,
+                                        );
+                                        task.join = join(t);
+                                        if isolated & (1 << t) != 0 {
+                                            task.isolation = Some(Isolation::Worktree);
+                                        }
+                                        if is_epilogue(t) {
+                                            task.stage = Stage::Epilogue;
+                                        }
+                                        if spends & (1 << t) == 0 {
+                                            task.task = TaskKind::Command {
+                                                command: "true".into(),
+                                            };
+                                        }
+                                        task.emits = crate::plan::ir::Emits::Typed(
+                                            [(
+                                                crate::plan::ir::OutputField("score".into()),
+                                                FieldType::Number,
+                                            )]
+                                            .into(),
+                                        );
+                                        if t % 2 == 1 {
+                                            task.timeout = Some(own_limit());
+                                        }
+                                        task
                                     })
-                                    .validate() else {
-                                        continue;
-                                    };
-                                    let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-                                    let mut runner = GraphRunner {
-                                        outcomes: (0..N)
-                                            .map(|t| (name(t), outcomes[pick(outcome_pick, t)]))
-                                            .collect(),
-                                        log: log.clone(),
-                                    };
-                                    let settled_log = log.clone();
-                                    let out = execute(
-                                        &plan,
-                                        &any_substrate(),
-                                        ExecCfg::default(),
-                                        &mut runner,
-                                        |t, r| {
-                                            settled_log.borrow_mut().push(GraphEvent::Settled(
-                                                t.name.0.clone(),
-                                                r.status,
-                                            ))
-                                        },
-                                    );
-                                    let drifted: BTreeSet<String> = (0..N)
-                                        .filter(|&t| pick(outcome_pick, t) == DRIFTED)
-                                        .map(name)
-                                        .collect();
-                                    check_graph(&tasks, &out, &log.borrow(), budget, &drifted);
-                                    runs += 1;
-                                }
+                                    .collect();
+                                let Ok(plan) = (Plan {
+                                    version: 1,
+                                    reason: None,
+                                    budget: PlanBudget { usd: budget },
+                                    params: std::collections::BTreeMap::new(),
+                                    tasks: tasks.clone(),
+                                })
+                                .validate() else {
+                                    continue;
+                                };
+                                let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                                let mut runner = GraphRunner {
+                                    outcomes: (0..N)
+                                        .map(|t| (name(t), outcomes[pick(outcome_pick, t)]))
+                                        .collect(),
+                                    log: log.clone(),
+                                };
+                                let settled_log = log.clone();
+                                let out = execute(
+                                    &plan,
+                                    &any_substrate(),
+                                    ExecCfg::default(),
+                                    &mut runner,
+                                    |t, r| {
+                                        settled_log
+                                            .borrow_mut()
+                                            .push(GraphEvent::Settled(t.name.0.clone(), r.status))
+                                    },
+                                );
+                                let drifted: BTreeSet<String> = (0..N)
+                                    .filter(|&t| pick(outcome_pick, t) == DRIFTED)
+                                    .map(name)
+                                    .collect();
+                                check_graph(&tasks, &out, &log.borrow(), budget, &drifted);
+                                runs += 1;
                             }
                         }
                     }
                 }
             }
         }
-        assert!(runs > 200_000, "edge set {edges} shrank to {runs} runs");
+        assert!(
+            runs > 50_000,
+            "edge set {edges} gpu {gpu:?} shrank to {runs} runs"
+        );
     }
 
     fn own_limit() -> crate::duration::TaskTimeout {
@@ -10025,6 +10046,8 @@ mod tests {
                 model: None,
                 effort: None,
                 sandbox: None,
+                interactive: false,
+                keep_open: false,
             },
             ..task(name, deps, "any", true)
         }

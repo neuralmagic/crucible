@@ -25,6 +25,8 @@ const MODE: i32 = 0o400;
 /// Why a run's Secret could not be assembled.
 #[derive(Debug, thiserror::Error)]
 pub enum DeliverError {
+    #[error("the binding for {name} is read by the hub for call targets and never reaches a run")]
+    CallProjection { name: String },
     #[error("the binding for {name} projects to an empty path")]
     EmptyProjection { name: String },
     #[error("the binding for {name} projects to {path}, which is not an absolute path")]
@@ -47,6 +49,8 @@ pub enum DeliverError {
     KeyCollision { key: String },
     #[error("{first} and {second} are both GitHub credentials; crucible-git lends the run one")]
     TwoGithubCredentials { first: String, second: String },
+    #[error("pack declares [jira], but this launch binds no {var} secret for crucible-jira")]
+    MissingJiraCredential { var: &'static str },
 }
 
 /// The run's GitHub credential, held by `crucible-git`: where it sits in the run's Secret, the
@@ -98,6 +102,7 @@ pub struct Delivery {
     /// The run's GitHub credential once `crucible-git` holds it: mounted into that container
     /// alone, never the loop's, so no task can read it.
     pub git_token: Option<GitToken>,
+    pub jira_env: Vec<(String, String)>,
 }
 
 impl Delivery {
@@ -153,6 +158,7 @@ impl Delivery {
         self.files.extend(other.files);
         self.plain_env.extend(other.plain_env);
         self.agent_visible.extend(other.agent_visible);
+        self.jira_env.extend(other.jira_env);
         Ok(())
     }
 }
@@ -186,6 +192,7 @@ pub fn assemble(
                     delivery.agent_visible.push(projection.to_string());
                 }
             }
+            ProjectionKind::Call => return Err(DeliverError::CallProjection { name }),
             ProjectionKind::File => {
                 if !projection.starts_with('/') {
                     return Err(DeliverError::RelativePath {
@@ -211,6 +218,7 @@ pub fn assemble(
         let github = match mint.item.projection_kind {
             ProjectionKind::Env => GITHUB_ENV.contains(&projection),
             ProjectionKind::File => minted,
+            ProjectionKind::Call => false,
         };
         if github {
             delivery.github.push(GithubBinding {
@@ -254,6 +262,7 @@ impl Delivery {
                     ));
                 }
                 ProjectionKind::File => self.files.retain(|(path, _)| path != &binding.projection),
+                ProjectionKind::Call => {}
             }
             self.git_token = Some(GitToken {
                 key: binding.key,
@@ -261,6 +270,38 @@ impl Delivery {
                 secret_id: binding.secret_id,
                 minted: binding.minted,
             });
+        }
+        Ok(kept)
+    }
+
+    pub fn absorb_jira(&mut self) -> Result<Vec<String>, DeliverError> {
+        const JIRA_VARS: &[&str] = &[
+            "JIRA_URL",
+            "JIRA_EMAIL",
+            "JIRA_USERNAME",
+            "JIRA_API_TOKEN",
+            "JIRA_CUSTOM_FIELDS",
+            "JIRA_ACCESS",
+        ];
+        let mut kept = Vec::new();
+        let mut remaining = Vec::with_capacity(self.env.len());
+        for (var, key) in std::mem::take(&mut self.env) {
+            if JIRA_VARS.contains(&var.as_str()) {
+                if self.agent_visible.iter().any(|v| v == &var) {
+                    kept.push(var.clone());
+                    remaining.push((var, key));
+                } else {
+                    self.jira_env.push((var, key));
+                }
+            } else {
+                remaining.push((var, key));
+            }
+        }
+        self.env = remaining;
+        for required in ["JIRA_URL", "JIRA_API_TOKEN"] {
+            if !self.jira_env.iter().any(|(v, _)| v == required) {
+                return Err(DeliverError::MissingJiraCredential { var: required });
+            }
         }
         Ok(kept)
     }
@@ -1009,5 +1050,62 @@ mod tests {
         let spec = p.spec.unwrap();
         assert!(spec.volumes.is_none());
         assert!(spec.containers[0].env.is_none());
+    }
+
+    #[test]
+    fn a_call_projection_is_never_delivered() {
+        let refused = assemble(
+            &[mint("bot", ProjectionKind::Call, "bot")],
+            &[row(Visibility::BrokerOnly)],
+            &["glpat-secret".to_string()],
+        )
+        .expect_err("a call projection is refused");
+        assert!(
+            matches!(&refused, DeliverError::CallProjection { name } if name == "bot"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn absorb_jira_moves_secret_vars_off_loop_and_requires_url_and_token() {
+        let mut delivery = assemble(
+            &[
+                mint("jira_url", ProjectionKind::Env, "JIRA_URL"),
+                mint("jira_email", ProjectionKind::Env, "JIRA_EMAIL"),
+                mint("jira_token", ProjectionKind::Env, "JIRA_API_TOKEN"),
+                mint("other", ProjectionKind::Env, "OTHER_VAR"),
+            ],
+            &[
+                row(Visibility::BrokerOnly),
+                row(Visibility::BrokerOnly),
+                row(Visibility::BrokerOnly),
+                row(Visibility::BrokerOnly),
+            ],
+            &[
+                "https://acme.atlassian.net".to_string(),
+                "bot@acme.test".to_string(),
+                "secret-token".to_string(),
+                "keep-me".to_string(),
+            ],
+        )
+        .unwrap();
+        let kept = delivery.absorb_jira().unwrap();
+        assert!(kept.is_empty());
+        assert_eq!(delivery.env, vec![("OTHER_VAR".into(), "other".into())]);
+        assert_eq!(delivery.jira_env.len(), 3);
+
+        let mut incomplete = assemble(
+            &[mint("jira_url", ProjectionKind::Env, "JIRA_URL")],
+            &[row(Visibility::BrokerOnly)],
+            &["https://acme.atlassian.net".to_string()],
+        )
+        .unwrap();
+        let err = incomplete.absorb_jira().unwrap_err();
+        assert!(matches!(
+            err,
+            DeliverError::MissingJiraCredential {
+                var: "JIRA_API_TOKEN"
+            }
+        ));
     }
 }

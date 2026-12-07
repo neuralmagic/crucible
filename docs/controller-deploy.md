@@ -144,6 +144,29 @@ If the controller runs loops in other clusters (spokes):
   `crucible-controller cluster-snapshot` runs on the spoke as a CronJob and posts to the push
   endpoint of the hub with a bearer token that the hub lists in `CONTROLLER_PUSH_TOKENS`.
 
+### Untrusted clusters: `crucible-runner`
+
+`crucible-runner` is a lightweight engine binary for command-only playbooks. It runs `command`,
+`evaluate`, and `report` tasks plus output-decided routes, and does not link any agent harness or
+model client (ADR-0079).
+
+- `crucible-runner plan run` accepts the same flags as `crucible plan run` so pod wrappers and the
+  desktop app can invoke it directly (`--harness` and `--model` are refused).
+- Before setting up a workspace, it refuses packs that use agent tasks, model-decided routes,
+  `call` tasks, required human-decided routes, or `[workflow].servers`. `crucible check --engine
+  runner` reports the same findings.
+- It only reads `CRUCIBLE_POD_TOKEN` to upload run evidence and fetch rerun parents. If a
+  controller URL is set without a token, it skips upload and marks the session undelivered so the
+  pod wrapper prints it for scraping.
+- It starts the run's `buildit` server when granted, and does not serve the git sidecar.
+
+Build the binary with `just runner`, or build the minimal amd64/arm64 container image with
+`just runner-image` (`docker/Containerfile.runner`). A controller running playbooks locally
+(`CONTROLLER_PLAYBOOK_EXECUTOR=local`) uses whatever binary `CRUCIBLE_BIN` points to.
+
+Note: the controller still injects the inference config and run servers into pods regardless of
+which binary runs. Stripping those for untrusted clusters is a separate controller change.
+
 ## Agent tokens
 
 The controller can act as the OAuth authorization server for sandboxed agents. An OpenShell
@@ -331,7 +354,19 @@ clusters; `[buildit]` needs neither. `[kueue] shared_namespaces` (a subset of
 render binds ClusterRole `crucible-kueue-caller` — every verb the crucible-kueue access checks
 can ask, Secret reads narrowed to `pull_secrets` — to Group `crucible:runs` there. Naming them
 explicitly means adding a team namespace to `workload_namespaces` later never opens it to every
-run. Each server's URL on each
+run. `[kueue] run_pull_secrets = true` takes the pull secrets a pack brings (`[kueue]
+pull_secrets` in its `crucible.toml`). At dispatch the controller writes each as a
+`kubernetes.io/dockerconfigjson` Secret named `<run pod>-pull-<n>` in `[kueue] namespace`, the
+run's tokens name them, and the controller deletes them when the run's pod is collected. For each
+workload the run submits whose image is on one of those registries, crucible-kueue copies the
+Secret into the workload's namespace as `<workload>-pull-<n>`, owned by the workload, so it lasts
+exactly as long as the workload does. The render then grants the `[cluster] sandbox_readers`
+accounts `secrets` create and delete and the server `secrets` get in `[kueue] namespace`, grants
+the server `secrets` create in the workload namespaces, and starts it with
+`--run-pull-secrets-namespace`; it refuses to render without a `sandbox_readers` account. Profile
+load refuses the key where `[kueue] namespace` is also the loop namespace, the rig namespace or a
+`sandbox_readers` account's namespace, since the server can then read every Secret there. Without
+the key, a launch of a pack that brings pull secrets is refused. Each server's URL on each
 of its clusters is an agent audience, with its scopes: `kueue.read kueue.submit` for crucible-kueue
 and `buildit.read buildit.build` for buildit. The rendered server trusts runs' tokens from the controller's
 `CONTROLLER_AGENT_ISSUER` (`crucible deploy render --kueue --issuer <it>`), fetching keys from
@@ -359,12 +394,14 @@ creates the `buildit-builders` NetworkPolicy there: no ingress, egress only to D
 registries' networks, or put the cluster's pod and service networks in `except`, to keep builds
 off in-cluster services. `push`
 publishes a succeeded build to `push_repo` only, tagged `<sandbox>-<build_id>`, with the loop
-pod's `[secrets] push_authfile`; without either, buildit pushes nothing. `queue` submits builder
+pod's `[secrets] push_authfile`; without either, buildit pushes nothing. A pack that names its own
+`[buildit] push_repo` and `push_secret` in `crucible.toml` pushes there instead, with the registry
+authfile its scope bound. `queue` submits builder
 pods to that Kueue LocalQueue in `namespace`; set it where Kueue manages the namespace and holds
 pods that name no queue (`manageJobsWithoutQueueName`), or builds wait 10 minutes and fail.
 `[buildit.builders]` sizes builder pods on every cluster: `node_arch` (their `kubernetes.io/arch`),
 `max_builds` live per sandbox, `pod_deadline_secs`, `requests`/`limits`, `builder`,
-`storage_driver`, and `bud_args`.
+`storage_driver`, `bud_args`, `layer_cache`, and `layer_compression`.
 `[buildit.cluster_builders.<cluster>]` replaces any of those on one cluster, so a mixed-architecture cluster can pin its builds. Without
 `node_arch`, builder pods run on the loop pod's architecture; unset limits are buildit's defaults
 (4 builds, 7200 s, no requests or limits). `builder` is what builds a Dockerfile when the
@@ -372,8 +409,13 @@ build names no builder: `buildah` (the default) or `buildkit` (experimental), wh
 `docker build` does; `buildit/README.md` lists what differs. Apply the builder admission policy of the same release, which admits the BuildKit image. `storage_driver` is `vfs` (the default), a full copy
 of the filesystem per image layer, or `overlay`, each layer stored once with kernel overlayfs in
 the builder's user namespace; `overlay` needs a kernel that allows that (5.13 and later, such as
-RHEL 9's). `bud_args` are extra `buildah bud` arguments for every Dockerfile build, placed after
-buildit's own.
+RHEL 9's). BuildKit builds use overlayfs either way: with `overlay` a build fails where it does
+not mount, with `vfs` it falls back to copying and says so in its log and `status`. `bud_args` are extra `buildah bud` arguments for every Dockerfile build, placed after
+buildit's own. `layer_cache` is where BuildKit builds keep their layers between builder pods:
+`registry` (the default), `cache-` tags of the repository builds push to, which a registry that
+is never garbage-collected grows with, or `off`. `layer_compression` is how a BuildKit build
+compresses the layers it makes: `zstd` (the default), `gzip` for runtimes older than containerd
+1.5 or Docker 23, or `uncompressed`, which keeps the layers' full size in the registry.
 
 ```toml
 [buildit]
@@ -394,8 +436,10 @@ storage_driver    = "overlay"
 bud_args          = ["--retry", "5"]
 
 [buildit.cluster_builders.spoke-b]                  # optional, per cluster
-node_arch = "amd64"
-builder   = "buildkit"
+node_arch         = "amd64"
+builder           = "buildkit"
+layer_cache       = "registry"
+layer_compression = "gzip"                          # nodes that cannot pull zstd layers
 
 [buildit.cache]                                     # optional, a cache builds share
 clusters     = ["spoke-a"]                          # default the hub; deploy it on each

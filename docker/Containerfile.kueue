@@ -1,4 +1,4 @@
-# produces: ghcr.io/neuralmagic/crucible-kueue
+# produces: quay.io/crucible-ai/crucible-kueue
 # The crucible-kueue MCP server: one per cluster, holding the Kubernetes credentials through
 # which sandboxed agents submit and watch Kueue workloads. Self-contained: compiles the one
 # crate in a builder stage, so a plain cluster build (buildit, forge) needs no CI pre-step.
@@ -8,15 +8,18 @@ ARG VERSION=dev
 ARG REVISION=unknown
 
 FROM registry.access.redhat.com/ubi10/ubi:10.2 AS build
-RUN dnf install -y --nodocs gcc gcc-c++ make cmake perl git curl \
+RUN dnf install -y --nodocs gcc gcc-c++ make cmake perl git curl openssl-devel pkgconfig binutils \
     && dnf clean all
-ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
-RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path \
-    && cargo --version
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH OPENSSL_NO_VENDOR=1
 WORKDIR /src
+COPY rust-toolchain.toml .
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path \
+    && rustup toolchain install \
+    && cargo --version
 COPY . .
 RUN cargo build --release --locked -p crucible-kueue --bin crucible-kueue \
-    && cp target/release/crucible-kueue /crucible-kueue
+    && cp target/release/crucible-kueue /crucible-kueue \
+    && scripts/check-fips-binary.sh /crucible-kueue
 
 FROM registry.access.redhat.com/ubi10/ubi-minimal:10.2
 ARG VERSION

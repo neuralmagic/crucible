@@ -82,6 +82,13 @@ pub fn parse_declared(text: &str) -> Result<Vec<DeclaredSecret>> {
                 None => SecretKind::Opaque,
             };
             let projection = match (nonempty(entry.env), nonempty(entry.path)) {
+                (None, None) if kind.is_call_credential() => {
+                    Some((ProjectionKind::Call, name.to_string()))
+                }
+                (_, _) if kind.is_call_credential() => anyhow::bail!(
+                    "the declared secret {name:?} is a {} the hub reads for call targets; it takes no env or path",
+                    kind.as_str()
+                ),
                 (Some(_), Some(_)) => anyhow::bail!(
                     "the declared secret {name:?} names both an env var and a file path; it is one or the other"
                 ),
@@ -331,5 +338,35 @@ key    = "token"
         let json =
             serde_json::json!([{"name": "not a name", "kind": "opaque", "projection": null}]);
         assert!(serde_json::from_value::<Vec<DeclaredSecret>>(json).is_err());
+    }
+
+    #[test]
+    fn a_call_credential_declares_no_projection() {
+        let declared = parse_declared(
+            "[[secret]]\nname = \"bot\"\nkind = \"gitlab_token\"\n\
+             [[secret]]\nname = \"konflux\"\nkind = \"tekton_kubeconfig\"\n",
+        )
+        .expect("parses");
+        assert_eq!(
+            declared
+                .iter()
+                .map(|d| (d.kind, d.projection.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    SecretKind::GitlabToken,
+                    Some((ProjectionKind::Call, "bot".to_owned()))
+                ),
+                (
+                    SecretKind::TektonKubeconfig,
+                    Some((ProjectionKind::Call, "konflux".to_owned()))
+                ),
+            ]
+        );
+        let refused = parse_declared(
+            "[[secret]]\nname = \"bot\"\nkind = \"gitlab_token\"\nenv = \"GITLAB_TOKEN\"\n",
+        )
+        .expect_err("an env on a call credential is refused");
+        assert!(refused.to_string().contains("no env or path"), "{refused}");
     }
 }

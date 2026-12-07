@@ -20,8 +20,10 @@ use kube::api::{DeleteParams, ListParams, LogParams, ObjectMeta, Patch, PatchPar
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock, CreateTaskResult,
-    DetailedTask, GetTaskParams, GetTaskResult, Implementation, ServerCapabilities, ServerConfig,
-    Task, TaskPayload, TaskStatus,
+    DetailedTask, GetSkillRequestParams, GetSkillResult, GetTaskParams, GetTaskResult,
+    Implementation, ListResourcesResult, ListSkillsResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig, Task,
+    TaskPayload, TaskStatus,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer};
@@ -31,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::backend::{Resources, StorageDriver};
 use crate::context::ContextDigest;
 use crate::jobs;
-use crate::logs::{Log, LogName, MAX_READ, Page, Query};
+use crate::logs::{self, Chunk, Log, LogName, MAX_READ, Page, Query};
 use crate::sandbox::{RESULTS_DIR, RelPath, SandboxDir, SandboxName, Workspace, is_label_value};
 use crate::step::{self, Fetch, Published, Snapshot, Status};
 use crate::task::{self, Progress, TaskRef};
@@ -67,9 +69,12 @@ const LABEL_SANDBOX: &str = "buildit.dev/sandbox";
 const LABEL_BUILD_ID: &str = "buildit.dev/build-id";
 /// The person a realm token acted for, on every builder pod it starts.
 const LABEL_LAUNCHED_BY: &str = "crucible.dev/launched-by";
+const LABEL_RUN_POD: &str = "crucible.dev/run-pod";
+const ANNOTATION_RUN_ID: &str = "crucible.dev/run-id";
 /// The [`ContextDigest`] of what buildit uploaded for a builder pod's first build.
 const ANNOTATION_CONTEXT_DIGEST: &str = "buildit.dev/context-digest";
 const ANNOTATION_BUILDER: &str = "buildit.dev/builder";
+const ANNOTATION_REQUEST_DIGEST: &str = "buildit.dev/request-digest";
 
 /// Scope that lets a token read build status and logs.
 pub const SCOPE_READ: &str = "buildit.read";
@@ -81,6 +86,9 @@ const DEFAULT_RUN_TIMEOUT_S: u64 = 600;
 const FROM_TIMEOUT: Duration = Duration::from_secs(300);
 const EXEC_SLACK: Duration = Duration::from_secs(60);
 const SETTLE_RETRY: Duration = Duration::from_secs(2);
+const MAX_STATUS_WAIT_S: u64 = 50;
+const STATUS_WAIT_POLL: Duration = Duration::from_secs(2);
+const MAX_WAIT_BUILDS: usize = 16;
 const SUMMARY_LINES: usize = 40;
 const SUMMARY_BYTES: usize = 8 * 1024;
 const SUMMARY_WINDOW: u64 = 256 * 1024;
@@ -99,14 +107,14 @@ const MAX_CACHES: usize = 8;
 pub(crate) const FACTS_MOUNT: &str = "/buildit";
 const CCACHE_CONF: &str = "ccache.conf";
 const CCACHE_STATS: &str = "ccache-stats.log";
-/// Where in the facts mount a build's steps are stamped (`step::build_args`).
-const STEPS_LOG: &str = "steps.log";
 const CCACHE_USER: &str = "buildit";
 const MAX_FACTS: u64 = 64 * 1024;
+const MAX_STEPS: u64 = 1024 * 1024;
 /// How much of `ccache-stats.log` a summary reads: about a line per compiled object.
 const MAX_CCACHE_STATS: u64 = 64 * 1024 * 1024;
 const DEFAULT_LOG_BYTES: u64 = 16 * 1024;
 const MAX_LOG_BYTES: u64 = 64 * 1024;
+const SHUTDOWN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Args)]
 pub struct McpArgs {
@@ -182,14 +190,21 @@ pub struct McpArgs {
     /// What builds a Dockerfile when the build names no builder; `buildkit` is experimental
     #[arg(long, env = "MCP_BUILDER", value_enum, default_value_t = jobs::Builder::Buildah)]
     pub builder: jobs::Builder,
-    /// containers-storage driver of build pods; with `--builder buildkit`, `vfs` is BuildKit's
-    /// `native` snapshotter and `overlay` its `overlayfs`
+    /// containers-storage driver of build pods. BuildKit builds use its `overlayfs` snapshotter:
+    /// with `overlay` or fail, with `vfs` where it mounts, else `native`
     #[arg(long, env = "MCP_STORAGE_DRIVER", value_enum, default_value_t = StorageDriver::Vfs)]
     pub storage_driver: StorageDriver,
     /// Extra `buildah bud` argument for every Dockerfile build buildah runs, after buildit's own
     /// (repeatable)
     #[arg(long = "bud-arg", allow_hyphen_values = true)]
     pub bud_args: Vec<String>,
+    /// Where BuildKit builds keep their layers between build pods: `registry` is the image
+    /// repository, under `cache-` tags
+    #[arg(long, env = "MCP_LAYER_CACHE", value_enum, default_value_t = jobs::LayerCache::Registry)]
+    pub layer_cache: jobs::LayerCache,
+    /// How a BuildKit build compresses the layers it makes, in its image and its layer cache
+    #[arg(long, env = "MCP_LAYER_COMPRESSION", value_enum, default_value_t = jobs::Compression::Zstd)]
+    pub layer_compression: jobs::Compression,
     /// Builds per sandbox that may be running at once; `build` is refused past this
     #[arg(long, default_value_t = 4)]
     pub max_builds: usize,
@@ -234,6 +249,17 @@ pub struct McpArgs {
     /// The directory the socket's builds read their contexts from and `run` publishes into
     #[arg(long, env = "MCP_SOCKET_WORKDIR", requires = "socket")]
     pub socket_workdir: Option<PathBuf>,
+}
+
+pub fn run_pod_label(run_id: &str) -> String {
+    use sha2::Digest;
+    if is_label_value(run_id) {
+        return run_id.to_string();
+    }
+    sha2::Sha256::digest(run_id.as_bytes())[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// The sandbox name the run itself builds under on the socket: `loop-` and a hash of the run,
@@ -351,6 +377,8 @@ pub async fn serve(client: kube::Client, args: McpArgs) -> Result<()> {
         builder: args.builder,
         storage: args.storage_driver,
         bud_args: args.bud_args,
+        layer_cache: args.layer_cache,
+        compression: args.layer_compression,
         users: args.pod_users,
         deadline_secs: args.pod_deadline,
         ttl_secs: args.job_ttl,
@@ -393,25 +421,94 @@ pub async fn serve(client: kube::Client, args: McpArgs) -> Result<()> {
         args.bind,
         broker.site.namespace
     );
-    let http = axum::serve(
-        listener,
-        router(broker.clone(), &args.allowed_hosts, policy),
-    )
-    .into_future();
-    let Some((path, caller)) = socket else {
-        return http.await.context("serving buildit mcp");
+    let local = match socket {
+        Some((path, caller)) => {
+            let unix = bind_socket(&path)?;
+            tracing::info!(
+                sandbox = caller.sandbox.as_str(),
+                path = %path.display(),
+                "buildit mcp serving run caller"
+            );
+            let policy = load_policy(policy_text.as_deref())?;
+            Some((unix, socket_router(broker.clone(), caller, policy)))
+        }
+        None => None,
     };
-    let unix = bind_socket(&path)?;
-    tracing::info!(
-        "buildit mcp serving run caller {} on {}",
-        caller.sandbox.as_str(),
-        path.display()
-    );
-    let policy = load_policy(policy_text.as_deref())?;
-    let local = axum::serve(unix, socket_router(broker, caller, policy)).into_future();
-    tokio::try_join!(http, local)
-        .map(|_| ())
-        .context("serving buildit mcp")
+    let http_router = router(broker.clone(), &args.allowed_hosts, policy);
+    serve_until_shutdown(listener, http_router, local, broker, shutdown_signal()).await
+}
+
+async fn serve_until_shutdown<F>(
+    listener: tokio::net::TcpListener,
+    http_router: axum::Router,
+    local: Option<(tokio::net::UnixListener, axum::Router)>,
+    broker: Arc<Broker>,
+    shutdown: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = &'static str>,
+{
+    let served = async move {
+        let http = axum::serve(listener, http_router).into_future();
+        let Some((unix, local_router)) = local else {
+            return http.await.context("serving buildit mcp");
+        };
+        let local = axum::serve(unix, local_router).into_future();
+        tokio::try_join!(http, local)
+            .map(|_| ())
+            .context("serving buildit mcp")
+    };
+    tokio::select! {
+        res = served => return res,
+        signal = shutdown => {
+            tracing::info!(signal, "buildit mcp shutting down; cleaning up active Jobs");
+        }
+    }
+    match tokio::time::timeout(SHUTDOWN_CLEANUP_TIMEOUT, broker.cleanup_active_jobs()).await {
+        Ok(Ok(deleted)) => {
+            tracing::info!(
+                deleted = deleted.len(),
+                "buildit mcp cleaned up active Jobs on shutdown"
+            );
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(
+                error = format!("{e:#}"),
+                "buildit mcp failed to clean up active Jobs on shutdown"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout_secs = SHUTDOWN_CLEANUP_TIMEOUT.as_secs(),
+                "buildit mcp timed out cleaning up active Jobs on shutdown"
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = term.recv() => "SIGTERM",
+                    _ = tokio::signal::ctrl_c() => "SIGINT",
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "installing SIGTERM handler failed; falling back to SIGINT");
+                let _ = tokio::signal::ctrl_c().await;
+                "SIGINT"
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
+    }
 }
 
 /// The MCP endpoint behind authentication and the guard: [`BuilditRules`] decide which calls
@@ -447,9 +544,11 @@ async fn as_caller(State(caller): State<Arc<Caller>>, mut req: Request, next: Ne
 
 fn tools(broker: &Arc<Broker>) -> impl Fn() -> std::io::Result<BuilditMcp> + Send + Sync + 'static {
     let broker = broker.clone();
+    let skill = Arc::new(crate::skill::render(&broker.skill_summary()));
     move || {
         Ok(BuilditMcp {
             broker: broker.clone(),
+            skill: skill.clone(),
         })
     }
 }
@@ -467,6 +566,7 @@ fn mount(hosts: &[String], policy: ToolPolicy, server: Option<Arc<ResourceServer
             rules: Arc::new(BuilditRules),
             server: server.clone(),
             reviewer: None,
+            hooks: Vec::new(),
         },
         metadata: server,
     }
@@ -594,9 +694,9 @@ fn cache_mounts(caches: &[CacheSpec]) -> Result<Vec<jobs::RunMount>> {
             if !names.insert(c.name.as_str()) || !paths.insert(c.path.as_str()) {
                 bail!("cache {:?} at {:?} repeats a name or path", c.name, c.path);
             }
-            if !c.key.is_empty() && c.scope != CacheScope::Cluster {
+            if (!c.key.is_empty() || c.restore_newest) && c.scope != CacheScope::Cluster {
                 bail!(
-                    "cache {:?} has a key, which only a cluster cache uses",
+                    "cache {:?} has a key or restore_newest, which only a cluster cache uses",
                     c.name
                 );
             }
@@ -749,6 +849,38 @@ pub struct Broker {
     run_caller: Option<SandboxName>,
 }
 
+impl Broker {
+    fn skill_summary(&self) -> crate::skill::SkillSummary {
+        crate::skill::SkillSummary {
+            queue: self.site.queue.clone(),
+            node_arch: self.site.node_arch.clone(),
+            builder: format!("{:?}", self.site.builder),
+            storage: format!("{:?}", self.site.storage),
+            layer_cache: format!("{:?}", self.site.layer_cache),
+            compression: format!("{:?}", self.site.compression),
+            requests: self
+                .site
+                .resources
+                .requests
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect(),
+            limits: self
+                .site
+                .resources
+                .limits
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect(),
+            deadline_secs: self.site.deadline_secs,
+            ttl_secs: self.site.ttl_secs,
+            push_repo: self.push.as_ref().map(|p| p.repo.clone()),
+            shared_cache: self.shared_cache.is_some(),
+            max_builds: self.max_builds,
+        }
+    }
+}
+
 /// What a build does with a cluster cache's snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SnapshotUse {
@@ -768,6 +900,24 @@ impl SnapshotUse {
     }
 }
 
+/// Which snapshot a build restores a cluster cache from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotRestore {
+    /// Only the one under its key; a builder pod's copy under another key is emptied.
+    Key,
+    /// The one under its key, else the newest under its name; a builder pod's copy is kept.
+    Newest,
+}
+
+impl SnapshotRestore {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Key => "key",
+            Self::Newest => "newest",
+        }
+    }
+}
+
 /// A build's cluster caches: the snapshot plan, and the header its saves send.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Snapshots {
@@ -775,7 +925,7 @@ struct Snapshots {
     auth: Option<String>,
 }
 
-/// The builds that may write ccache objects and cache snapshots to the shared cache.
+/// The builds that may write what other builds read: the shared cache and the shared layer cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum CacheWriters {
     /// No build: every build reads only.
@@ -784,6 +934,15 @@ pub enum CacheWriters {
     Run,
     /// The run's builds and every sandbox's.
     All,
+}
+
+impl CacheWriters {
+    fn admits(self, starter: Starter) -> bool {
+        match (self, starter) {
+            (Self::All, _) | (Self::Run, Starter::Run) => true,
+            (Self::Run, Starter::Sandbox) | (Self::None, _) => false,
+        }
+    }
 }
 
 /// Who started a build.
@@ -834,9 +993,14 @@ impl SharedCache {
                 (Some(_), false) => SnapshotUse::Save,
                 _ => SnapshotUse::Restore,
             };
+            let restore = match c.key.is_empty() || c.restore_newest {
+                true => SnapshotRestore::Newest,
+                false => SnapshotRestore::Key,
+            };
             snapshots.plan.push_str(&format!(
-                "{name} {key} {root}/{name} {}\n",
+                "{name} {key} {root}/{name} {} {}\n",
                 used.as_str(),
+                restore.as_str(),
                 name = c.name
             ));
             if used == SnapshotUse::Save {
@@ -855,9 +1019,13 @@ impl SharedCache {
 
     /// The write token for a build `starter` started, if it may write.
     fn token_for(&self, starter: Starter) -> Option<String> {
-        match (self.writers, starter) {
-            (CacheWriters::All, _) | (CacheWriters::Run, Starter::Run) => self.token(),
-            (CacheWriters::Run, Starter::Sandbox) | (CacheWriters::None, _) => None,
+        self.writers.admits(starter).then(|| self.token()).flatten()
+    }
+
+    fn layer_cache_writer(&self, starter: Starter) -> jobs::LayerCacheWriter {
+        match self.writers.admits(starter) {
+            true => jobs::LayerCacheWriter::Shared,
+            false => jobs::LayerCacheWriter::Own,
         }
     }
 
@@ -1004,6 +1172,10 @@ pub struct BuildParams {
     /// buildah a COPY whose wildcard matches nothing fails the build, under buildkit it copies
     /// nothing. buildkit is experimental
     pub builder: Option<jobs::Builder>,
+    /// How the layers the build adds are compressed: "gzip" (default) or "zstd". zstd exports a
+    /// large image several times faster and makes it an OCI image, which the registries and
+    /// runtimes it reaches must take. Only buildkit builds zstd layers
+    pub compression: Option<jobs::Compression>,
 }
 
 /// A cache a build declares.
@@ -1023,6 +1195,10 @@ pub struct CacheSpec {
     /// the cache holds, such as the files that pin its sources. Their hash keys its snapshot
     #[serde(default)]
     pub key: Vec<String>,
+    /// For a "cluster" cache with a `key`: when no snapshot has its key, restore the newest one
+    /// under its name, for contents a build tolerates stale, such as compiler outputs
+    #[serde(default)]
+    pub restore_newest: bool,
 }
 
 /// Where a cache lives between builds.
@@ -1034,8 +1210,9 @@ pub enum CacheScope {
     /// In the sandbox's builder pod, for its later builds there
     #[default]
     Pod,
-    /// Also in the shared cache. A new builder pod starts from the snapshot under its key, or
-    /// else the newest one, and a build that may write to the shared cache saves it under its key
+    /// Also in the shared cache. A build starts from the snapshot under its key, or with
+    /// `restore_newest` or no `key` else the newest one, and a build that may write to the
+    /// shared cache saves it under its key
     Cluster,
 }
 
@@ -1043,6 +1220,29 @@ pub enum CacheScope {
 pub struct StatusParams {
     /// build_id from build
     pub build_id: String,
+    /// Wait on the server for the build to end, up to this many seconds (max 50), then answer
+    /// as usual. Unset answers at once
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 50))]
+    pub wait_seconds: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WaitParams {
+    /// build_ids from build, at most 16
+    #[schemars(length(min = 1, max = 16))]
+    pub build_ids: Vec<String>,
+    /// Wait on the server for every build to end, up to this many seconds (max 50), then answer
+    /// as usual. Unset answers at once
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 50))]
+    pub wait_seconds: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WaitReply {
+    /// Each build's status, in the order asked
+    pub builds: Vec<StatusReply>,
 }
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1076,6 +1276,26 @@ pub struct LogsParams {
     pub tail_lines: Option<u64>,
     /// Output cap in bytes (default 16384, max 65536)
     pub max_bytes: Option<u64>,
+    /// Instead of lines: the log verbatim from this byte offset; page with next_offset until eof
+    pub offset: Option<u64>,
+}
+
+enum LogRead {
+    Lines(Query),
+    Bytes(u64),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum LogsReply {
+    Lines(Page),
+    Bytes(Chunk),
+}
+
+enum LogSource {
+    Kept(PathBuf),
+    Pod { pod: Box<Pod>, container: String },
+    Nothing,
 }
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1093,6 +1313,33 @@ pub struct BuildReply {
     /// What builds the Dockerfile; absent for a build with `base`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builder: Option<jobs::Builder>,
+    /// The same request from this sandbox was still building, and this is that build
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub already_running: bool,
+}
+
+struct Started {
+    id: BuildId,
+    snap: Snapshot,
+    context_digest: ContextDigest,
+    builder: Option<jobs::Builder>,
+    already_running: bool,
+}
+
+struct LiveBuild {
+    name: String,
+    request: Option<String>,
+}
+
+/// A digest of everything a build was asked for, its context by content.
+fn request_digest(p: &BuildParams, context: &ContextDigest) -> Result<String> {
+    use sha2::Digest;
+    let request =
+        serde_json::to_vec(&(context.as_str(), p)).context("serializing the build request")?;
+    Ok(sha2::Sha256::digest(&request)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1106,6 +1353,13 @@ pub struct StatusReply {
     /// What built the Dockerfile, while Kubernetes keeps the build's Job
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builder: Option<jobs::Builder>,
+    /// The snapshotter an ended BuildKit build kept its layers in: "overlayfs", or "native",
+    /// which copies each layer in full
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshotter: Option<String>,
+    /// How much of a BuildKit build came from its layer cache, once it has ended
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_cache: Option<step::LayerCacheUse>,
     /// The JSON object the build wrote to `/buildit/facts.json`, once it has ended
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts: Option<serde_json::Map<String, serde_json::Value>>,
@@ -1166,6 +1420,20 @@ fn bud_argv(
     Ok(out)
 }
 
+/// The builds whose layers serve each other: one Dockerfile, target and context directory.
+fn layer_cache_scope(context: &RelPath, dockerfile: &RelPath, target: Option<&str>) -> String {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    for part in [context.as_str(), dockerfile.as_str(), target.unwrap_or("")] {
+        hash.update(part.as_bytes());
+        hash.update([0]);
+    }
+    hash.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// The build of the workspace's Dockerfile that pushes its image to `dest` and leaves the digest
 /// in `jobs::buildkit_metadata`.
 fn buildctl_argv(
@@ -1173,6 +1441,8 @@ fn buildctl_argv(
     target: Option<&str>,
     build_args: &BTreeMap<String, String>,
     dest: &str,
+    compression: jobs::Compression,
+    layer_cache: Option<&jobs::LayerCacheRefs>,
 ) -> Result<Vec<String>> {
     let mut out = argv(["buildctl", "build", "--progress=plain"]);
     out.extend(argv(["--frontend", "dockerfile.v0"]));
@@ -1192,13 +1462,75 @@ fn buildctl_argv(
     for (k, v) in checked_build_args(build_args)? {
         out.extend(["--opt".to_string(), format!("build-arg:{k}={v}")]);
     }
+    let layers = match compression {
+        jobs::Compression::Gzip => String::new(),
+        other => format!(",compression={},oci-mediatypes=true", other.as_str()),
+    };
+    if let Some(cache) = layer_cache {
+        for from in &cache.import {
+            out.extend([
+                "--import-cache".to_string(),
+                format!("type=registry,ref={from}"),
+            ]);
+        }
+        out.extend([
+            "--export-cache".to_string(),
+            format!(
+                "type=registry,ref={},mode=max,image-manifest=true,oci-mediatypes=true,\
+                 compression={},ignore-error=true",
+                cache.export,
+                compression.as_str()
+            ),
+        ]);
+    }
     out.extend([
         "--output".to_string(),
-        format!("type=image,name={dest},push=true"),
+        format!("type=image,name={dest},push=true{layers}"),
         "--metadata-file".to_string(),
         jobs::buildkit_metadata(),
     ]);
     Ok(out)
+}
+
+/// The first `limit` bytes of the file `name` in a build's archived facts.
+fn fact(tar: &[u8], name: &str, limit: u64) -> Option<Vec<u8>> {
+    let mut archive = tar::Archive::new(tar);
+    for entry in archive.entries().ok()? {
+        let mut entry = entry.ok()?;
+        let path = entry.path().ok()?.to_string_lossy().into_owned();
+        if path.trim_start_matches("./") != name {
+            continue;
+        }
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut entry, limit), &mut raw).ok()?;
+        return Some(raw);
+    }
+    None
+}
+
+/// The object the build wrote to `facts.json`.
+fn facts(id: &BuildId, tar: &[u8]) -> Option<Facts> {
+    match serde_json::from_slice(&fact(tar, "facts.json", MAX_FACTS)?) {
+        Ok(serde_json::Value::Object(facts)) => Some(facts),
+        _ => {
+            tracing::warn!("build {} left a facts.json that is not a JSON object", id.0);
+            None
+        }
+    }
+}
+
+/// How a build that asks for `asked` compresses its layers when `builder` builds it, on a server
+/// whose BuildKit builds use `default` unless they ask.
+fn compression(
+    asked: Option<jobs::Compression>,
+    builder: Option<jobs::Builder>,
+    default: jobs::Compression,
+) -> Result<jobs::Compression> {
+    match (asked, builder) {
+        (asked, Some(jobs::Builder::Buildkit)) => Ok(asked.unwrap_or(default)),
+        (Some(jobs::Compression::Gzip) | None, _) => Ok(jobs::Compression::Gzip),
+        (Some(other), _) => bail!("only a buildkit build makes {} layers", other.as_str()),
+    }
 }
 
 fn checked_build_args(
@@ -1217,11 +1549,33 @@ fn summary(log: &Log) -> String {
     log.query(&tail, SUMMARY_BYTES).lines
 }
 
+fn failure_summary(log: &Log) -> String {
+    match log.failed_step() {
+        Some(step) => log.query(&step, SUMMARY_BYTES).lines,
+        None => summary(log),
+    }
+}
+
 fn usize_of(n: u64) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
 }
 
 impl LogsParams {
+    fn read(&self) -> Result<LogRead> {
+        let Some(offset) = self.offset else {
+            return self.query().map(LogRead::Lines);
+        };
+        if self.grep.is_some()
+            || self.context.is_some()
+            || self.from_line.is_some()
+            || self.to_line.is_some()
+            || self.tail_lines.is_some()
+        {
+            bail!("offset reads bytes and takes no grep, context, from_line/to_line or tail_lines");
+        }
+        Ok(LogRead::Bytes(offset))
+    }
+
     fn query(&self) -> Result<Query> {
         match (&self.grep, self.from_line, self.to_line, self.tail_lines) {
             (Some(p), None, None, None) => Query::grep(p, usize_of(self.context.unwrap_or(0))),
@@ -1439,7 +1793,18 @@ impl Broker {
         if let Some(launcher) = &caller.launched_by {
             labels.insert(LABEL_LAUNCHED_BY.to_string(), launcher.as_str().to_string());
         }
+        if let Some(run_id) = &self.run_id {
+            labels.insert(LABEL_RUN_POD.to_string(), run_pod_label(run_id));
+        }
         labels
+    }
+
+    fn base_annotations(&self) -> BTreeMap<String, String> {
+        let mut annotations = BTreeMap::new();
+        if let Some(run_id) = &self.run_id {
+            annotations.insert(ANNOTATION_RUN_ID.to_string(), run_id.clone());
+        }
+        annotations
     }
 
     /// The Job of `id`'s step `log`, listed by the caller's sandbox so no other's is seen.
@@ -1561,6 +1926,20 @@ impl Broker {
             .await
     }
 
+    /// Ends a Job whose pod cannot start, keeping `why` on it.
+    async fn give_up(&self, job: &str, why: &str) -> Result<()> {
+        let patch = serde_json::json!({
+            "metadata": { "annotations": { (jobs::ANNOTATION_UNSTARTABLE): why } },
+            "spec": { "activeDeadlineSeconds": 1 },
+        });
+        self.jobs_api()
+            .patch(job, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+            .with_context(|| format!("ending unstartable job {job}"))?;
+        tracing::info!("job {job} ended: {why}");
+        Ok(())
+    }
+
     /// Archives an ended step's exit record when its pod left none, as one killed before it
     /// wrote it does, so the step's end outlives its Job.
     async fn record_end(
@@ -1615,7 +1994,40 @@ impl Broker {
             .with_context(|| format!("reading pod {name}'s log"))
     }
 
-    /// A step's log: from this server's disk once kept, else from its pod.
+    /// Where a step's log is: this server's disk once kept, else its pod.
+    async fn log_source(
+        &self,
+        sandbox: &SandboxName,
+        id: &BuildId,
+        log: LogName,
+    ) -> Result<LogSource> {
+        let file = self.log_file(sandbox, id, log);
+        if tokio::fs::try_exists(&file).await.unwrap_or(false) {
+            return Ok(LogSource::Kept(file));
+        }
+        let Some(job) = self.step_job(sandbox, id, log).await? else {
+            bail!("build {} has no {log} log", id.0);
+        };
+        let name = job.metadata.name.clone().unwrap_or_default();
+        let Some(pod) = self.pod_of(&name).await? else {
+            return Ok(LogSource::Nothing);
+        };
+        if job_ended(&job) {
+            match self.keep_log(&job).await {
+                Ok(()) if tokio::fs::try_exists(&file).await.unwrap_or(false) => {
+                    return Ok(LogSource::Kept(file));
+                }
+                Ok(()) => {}
+                Err(e) => tracing::warn!("keeping {name}'s log: {e:#}"),
+            }
+        }
+        Ok(LogSource::Pod {
+            pod: Box::new(pod),
+            container: main_container(&job, log).to_string(),
+        })
+    }
+
+    /// The newest `window` bytes of a step's log.
     async fn read_log(
         &self,
         sandbox: &SandboxName,
@@ -1623,29 +2035,64 @@ impl Broker {
         log: LogName,
         window: u64,
     ) -> Result<Log> {
-        let file = self.log_file(sandbox, id, log);
-        if let Ok(bytes) = tokio::fs::read(&file).await {
-            return Ok(Log::last(bytes, window));
-        }
-        let Some(job) = self.step_job(sandbox, id, log).await? else {
-            bail!("build {} has no {log} log", id.0);
+        let bytes = match self.log_source(sandbox, id, log).await? {
+            LogSource::Kept(file) => tokio::fs::read(&file)
+                .await
+                .with_context(|| format!("reading {}", file.display()))?,
+            LogSource::Pod { pod, container } => match self.pod_log(&pod, &container).await {
+                Ok(text) => text.into_bytes(),
+                Err(e) => {
+                    tracing::debug!("{e:#}");
+                    Vec::new()
+                }
+            },
+            LogSource::Nothing => Vec::new(),
         };
-        let name = job.metadata.name.clone().unwrap_or_default();
-        let Some(pod) = self.pod_of(&name).await? else {
-            return Ok(Log::last(Vec::new(), window));
-        };
-        if job_ended(&job)
-            && let Err(e) = self.keep_log(&job).await
-        {
-            tracing::warn!("keeping {name}'s log: {e:#}");
-        }
-        match self.pod_log(&pod, main_container(&job, log)).await {
-            Ok(text) => Ok(Log::last(text.into_bytes(), window)),
-            Err(e) => {
-                tracing::debug!("{e:#}");
-                Ok(Log::last(Vec::new(), window))
+        Ok(Log::last(bytes, window))
+    }
+
+    /// Up to `max` bytes of a step's log from `offset`, verbatim.
+    async fn read_chunk(
+        &self,
+        sandbox: &SandboxName,
+        id: &BuildId,
+        log: LogName,
+        offset: u64,
+        max: usize,
+    ) -> Result<Chunk> {
+        let len = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+        let read = match self.log_source(sandbox, id, log).await? {
+            LogSource::Kept(file) => logs::read_at(&file, offset, len).await?,
+            LogSource::Pod { pod, container } => {
+                self.pod_log_at(&pod, &container, offset, len).await?
             }
-        }
+            LogSource::Nothing => Vec::new(),
+        };
+        Ok(Chunk::new(offset, &read, max))
+    }
+
+    async fn pod_log_at(
+        &self,
+        pod: &Pod,
+        container: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>> {
+        let name = pod.metadata.name.as_deref().unwrap_or_default();
+        let limit = i64::try_from(offset.saturating_add(len)).unwrap_or(i64::MAX);
+        let params = LogParams {
+            container: Some(container.to_string()),
+            limit_bytes: Some(limit),
+            ..Default::default()
+        };
+        let stream = self
+            .pods_api()
+            .log_stream(name, &params)
+            .await
+            .with_context(|| format!("reading pod {name}'s log"))?;
+        logs::read_from(stream, offset, len)
+            .await
+            .with_context(|| format!("reading pod {name}'s log"))
     }
 
     /// Keeps the logs of Jobs as they end, so `logs` outlives the Jobs.
@@ -1716,9 +2163,22 @@ impl Broker {
                 Seen::ended(state, digest, Some((created.clone(), ended)))
             }
         };
-        seen.context_digest = context_digest;
+        seen.context_digest = context_digest.clone();
+        seen.stuck = annotation(&job.metadata, jobs::ANNOTATION_UNSTARTABLE).map(str::to_string);
+        if seen.working == Some(Working::Running)
+            && let Some(stuck) = pod.as_ref().and_then(jobs::stuck)
+        {
+            if stuck.for_good(k8s_openapi::jiff::Timestamp::now()) {
+                self.give_up(&name, &stuck.why).await?;
+                seen = Seen::ended(step::State::Lost, None, Some((created, now_string())));
+                seen.context_digest = context_digest;
+            }
+            seen.stuck = Some(stuck.why);
+        }
         seen.builder = annotation(&job.metadata, ANNOTATION_BUILDER).and_then(jobs::Builder::parse);
-        let archived = matches!(log, LogName::Run(_)) || is_layer(&job);
+        let archived = matches!(log, LogName::Run(_))
+            || is_layer(&job)
+            || seen.builder == Some(jobs::Builder::Buildkit);
         if archived
             && matches!(
                 seen.snap.state,
@@ -1778,27 +2238,16 @@ impl Broker {
         Ok(())
     }
 
-    async fn start_build(
-        &self,
-        caller: &Caller,
-        p: BuildParams,
-    ) -> Result<(BuildId, Snapshot, ContextDigest, Option<jobs::Builder>)> {
+    async fn start_build(&self, caller: &Caller, p: BuildParams) -> Result<Started> {
         let cache = self.cache()?;
         let context = caller.workspace.context(&p.context)?;
         let recipe = Recipe::of(&p)?;
         let builder = recipe.builder(p.builder, self.site.builder)?;
+        let compression = compression(p.compression, builder, self.site.compression)?;
         let dockerfile = RelPath::parse(p.dockerfile.as_deref().unwrap_or("Dockerfile"))?;
         let limit = timeout(p.timeout_s, DEFAULT_BUILD_TIMEOUT_S);
         let mounts = run_mounts(cache_mounts(&p.caches)?, p.ccache);
         let live = self.live_builds(&caller.sandbox).await?;
-        if live.len() >= self.max_builds {
-            bail!(
-                "this sandbox has {} builds running (max {}): {}; wait for one or clean it",
-                live.len(),
-                self.max_builds,
-                live.join(", ")
-            );
-        }
         let stage = tempfile::tempdir().context("creating staging dir")?;
         let ctx = stage.path().join("ctx");
         tokio::task::block_in_place(|| {
@@ -1808,6 +2257,30 @@ impl Broker {
         })?;
         let tar = crate::context::staged_tar_bytes(&ctx)?;
         let digest = crate::context::digest(&tar)?;
+        let request = request_digest(&p, &digest)?;
+        if let Some(same) = live
+            .iter()
+            .find(|b| b.request.as_deref() == Some(request.as_str()))
+        {
+            return Ok(Started {
+                id: BuildId::parse(&same.name)?,
+                snap: Snapshot::running(&now_string()),
+                context_digest: digest,
+                builder,
+                already_running: true,
+            });
+        }
+        if live.len() >= self.max_builds {
+            bail!(
+                "this sandbox has {} builds running (max {}): {}; wait for one or clean it",
+                live.len(),
+                self.max_builds,
+                live.iter()
+                    .map(|b| b.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         let key = jobs::context_key(digest.as_str());
         if !self.has_blob(&key).await? {
             self.put_blob(&key, crate::context::gzip(&tar)?).await?;
@@ -1841,6 +2314,14 @@ impl Broker {
                     p.target.as_deref(),
                     &p.build_args,
                     &jobs::build_dest(&self.site, caller.sandbox.as_str(), id.as_str()),
+                    compression,
+                    jobs::layer_cache_refs(
+                        &self.site,
+                        caller.sandbox.as_str(),
+                        &layer_cache_scope(&context, &dockerfile, p.target.as_deref()),
+                        cache.layer_cache_writer(starter),
+                    )
+                    .as_ref(),
                 )?,
                 step::BUILDKIT_STAMPS,
             ),
@@ -1850,7 +2331,7 @@ impl Broker {
             url: cache.base(),
             auth: format!("{INPUTS_DIR}/snapshots.auth"),
         });
-        let steps = format!("{}/{STEPS_LOG}", jobs::FACTS);
+        let steps = format!("{}/{}", jobs::FACTS, jobs::STEPS_LOG);
         let runner_args = step::build_args(limit, stamps, &steps, files.as_ref(), &stage);
         let mut inputs = BTreeMap::from([
             ("cache.json".to_string(), cache.document(starter)),
@@ -1869,10 +2350,12 @@ impl Broker {
             );
         }
         let labels = self.labels(caller, &id);
-        let mut annotations = BTreeMap::from([(
+        let mut annotations = self.base_annotations();
+        annotations.insert(
             ANNOTATION_CONTEXT_DIGEST.to_string(),
             digest.as_str().to_string(),
-        )]);
+        );
+        annotations.insert(ANNOTATION_REQUEST_DIGEST.to_string(), request);
         if let Some(builder) = builder {
             annotations.insert(ANNOTATION_BUILDER.to_string(), builder.as_str().to_string());
         }
@@ -1940,7 +2423,13 @@ impl Broker {
             tar.len() / 1024,
         );
         let now = now_string();
-        Ok((id, Snapshot::running(&now), digest, builder))
+        Ok(Started {
+            id,
+            snap: Snapshot::running(&now),
+            context_digest: digest,
+            builder,
+            already_running: false,
+        })
     }
 
     /// Creates `job` and then its inputs Secret, owned by it; deletes the Job when the Secret
@@ -1974,7 +2463,7 @@ impl Broker {
     }
 
     /// The sandbox's builds that have not ended.
-    async fn live_builds(&self, sandbox: &SandboxName) -> Result<Vec<String>> {
+    async fn live_builds(&self, sandbox: &SandboxName) -> Result<Vec<LiveBuild>> {
         let sel = format!(
             "{LABEL_MANAGED_BY}={MANAGED_BY},{LABEL_SANDBOX}={},{}=build",
             sandbox.as_str(),
@@ -1989,17 +2478,23 @@ impl Broker {
             .items
             .iter()
             .filter(|j| !job_ended(j))
-            .filter_map(|j| j.metadata.name.clone())
+            .filter_map(|j| {
+                Some(LiveBuild {
+                    name: j.metadata.name.clone()?,
+                    request: annotation(&j.metadata, ANNOTATION_REQUEST_DIGEST).map(str::to_string),
+                })
+            })
             .collect())
     }
 
     pub async fn build(&self, caller: &Caller, p: BuildParams) -> Result<BuildReply> {
-        let (id, snap, context_digest, builder) = self.start_build(caller, p).await?;
+        let started = self.start_build(caller, p).await?;
         Ok(BuildReply {
-            build_id: id.0,
-            status: snap.state.status(),
-            context_digest,
-            builder,
+            build_id: started.id.0,
+            status: started.snap.state.status(),
+            context_digest: started.context_digest,
+            builder: started.builder,
+            already_running: started.already_running,
         })
     }
 
@@ -2050,7 +2545,7 @@ impl Broker {
             build: id.as_str(),
             sandbox: caller.sandbox.as_str(),
             labels: &labels,
-            annotations: BTreeMap::new(),
+            annotations: self.base_annotations(),
         };
         let spec = jobs::push_job(
             &self.site,
@@ -2116,11 +2611,57 @@ impl Broker {
 
     pub async fn status(&self, sandbox: &SandboxName, p: StatusParams) -> Result<StatusReply> {
         let id = BuildId::parse(&p.build_id)?;
-        let seen = self
-            .seen(sandbox, &id, LogName::Build)
-            .await?
-            .ok_or_else(|| anyhow!("no build {}; build again", id.0))?;
-        self.build_status(sandbox, &id, &seen).await
+        let wait = Duration::from_secs(p.wait_seconds.unwrap_or(0).min(MAX_STATUS_WAIT_S));
+        let started = Instant::now();
+        loop {
+            let seen = self
+                .seen(sandbox, &id, LogName::Build)
+                .await?
+                .ok_or_else(|| anyhow!("no build {}; build again", id.0))?;
+            if !matches!(seen.snap.state, step::State::Running)
+                || started.elapsed() + STATUS_WAIT_POLL > wait
+            {
+                return self.build_status(sandbox, &id, &seen).await;
+            }
+            tokio::time::sleep(STATUS_WAIT_POLL).await;
+        }
+    }
+
+    pub async fn wait(&self, sandbox: &SandboxName, p: WaitParams) -> Result<WaitReply> {
+        if p.build_ids.is_empty() || p.build_ids.len() > MAX_WAIT_BUILDS {
+            bail!(
+                "wait takes 1 to {MAX_WAIT_BUILDS} build_ids, not {}",
+                p.build_ids.len()
+            );
+        }
+        let ids = p
+            .build_ids
+            .iter()
+            .map(|id| BuildId::parse(id))
+            .collect::<Result<Vec<_>>>()?;
+        let wait = Duration::from_secs(p.wait_seconds.unwrap_or(0).min(MAX_STATUS_WAIT_S));
+        let started = Instant::now();
+        loop {
+            let seen = futures_util::future::try_join_all(ids.iter().map(|id| async move {
+                self.seen(sandbox, id, LogName::Build)
+                    .await?
+                    .ok_or_else(|| anyhow!("no build {}; build again", id.0))
+            }))
+            .await?;
+            let running = seen
+                .iter()
+                .any(|s| matches!(s.snap.state, step::State::Running));
+            if !running || started.elapsed() + STATUS_WAIT_POLL > wait {
+                let builds = futures_util::future::try_join_all(
+                    ids.iter()
+                        .zip(&seen)
+                        .map(|(id, seen)| self.build_status(sandbox, id, seen)),
+                )
+                .await?;
+                return Ok(WaitReply { builds });
+            }
+            tokio::time::sleep(STATUS_WAIT_POLL).await;
+        }
     }
 
     async fn build_status(
@@ -2129,21 +2670,36 @@ impl Broker {
         id: &BuildId,
         seen: &Seen,
     ) -> Result<StatusReply> {
-        let log_tail = match seen.working {
-            Some(Working::Queued) => format!(
+        let log_tail = match (seen.working, &seen.stuck) {
+            (Some(Working::Queued), _) => format!(
                 "queued in {}: waiting for Kueue to admit the build",
                 self.site.queue.as_deref().unwrap_or("the build namespace")
             ),
-            _ => summary(
-                &self
+            (Some(Working::Running) | None, Some(stuck)) => stuck.clone(),
+            _ => {
+                let log = self
                     .read_log(sandbox, id, LogName::Build, SUMMARY_WINDOW)
-                    .await?,
-            ),
+                    .await?;
+                match seen.snap.state.status() {
+                    Status::Failed => failure_summary(&log),
+                    _ => summary(&log),
+                }
+            }
         };
-        let (facts, ccache) = match seen.snap.state {
-            step::State::Running => (None, None),
-            _ => self.facts(sandbox, id).await,
+        let archived = match seen.snap.state {
+            step::State::Running => None,
+            _ => self.archived_facts(sandbox, id).await,
         };
+        let facts = archived.as_deref().and_then(|tar| facts(id, tar));
+        let steps = archived
+            .as_deref()
+            .and_then(|tar| fact(tar, jobs::STEPS_LOG, MAX_STEPS))
+            .map(|steps| String::from_utf8_lossy(&steps).into_owned())
+            .unwrap_or_default();
+        let ccache = archived
+            .as_deref()
+            .and_then(|tar| fact(tar, CCACHE_STATS, MAX_CCACHE_STATS))
+            .and_then(|stats| ccache_summary(stats.as_slice()));
         Ok(StatusReply {
             build_id: id.0.clone(),
             status: seen.snap.state.status(),
@@ -2152,65 +2708,16 @@ impl Broker {
             log_tail,
             context_digest: seen.context_digest.clone(),
             builder: seen.builder,
+            snapshotter: step::snapshotter(&steps),
+            layer_cache: step::layer_cache_use(&steps),
             facts,
             ccache,
         })
     }
 
-    /// From the facts the build archived: the object it wrote to `facts.json`, and the summary
-    /// of its `ccache-stats.log`.
-    async fn facts(
-        &self,
-        sandbox: &SandboxName,
-        id: &BuildId,
-    ) -> (Option<Facts>, Option<CcacheSummary>) {
+    async fn archived_facts(&self, sandbox: &SandboxName, id: &BuildId) -> Option<Vec<u8>> {
         let prefix = jobs::archive_prefix(sandbox.as_str(), id.as_str());
-        let Some(tar) = self
-            .blob(&format!("{prefix}/facts.tar"))
-            .await
-            .ok()
-            .flatten()
-        else {
-            return (None, None);
-        };
-        let (mut facts, mut ccache) = (None, None);
-        let mut archive = tar::Archive::new(tar.as_slice());
-        let Ok(entries) = archive.entries() else {
-            return (None, None);
-        };
-        for entry in entries {
-            let Ok(mut entry) = entry else { break };
-            let Ok(path) = entry.path().map(|p| p.to_string_lossy().into_owned()) else {
-                continue;
-            };
-            match path.trim_start_matches("./") {
-                "facts.json" => {
-                    let mut raw = Vec::new();
-                    let read = std::io::Read::read_to_end(
-                        &mut std::io::Read::take(&mut entry, MAX_FACTS),
-                        &mut raw,
-                    );
-                    facts = match (read, serde_json::from_slice(&raw)) {
-                        (Ok(_), Ok(serde_json::Value::Object(object))) => Some(object),
-                        _ => {
-                            tracing::warn!(
-                                "build {} left a facts.json that is not a JSON object",
-                                id.0
-                            );
-                            None
-                        }
-                    };
-                }
-                CCACHE_STATS => {
-                    ccache = ccache_summary(std::io::BufReader::new(std::io::Read::take(
-                        &mut entry,
-                        MAX_CCACHE_STATS,
-                    )));
-                }
-                _ => {}
-            }
-        }
-        (facts, ccache)
+        self.blob(&format!("{prefix}/facts.tar")).await.ok()?
     }
 
     async fn start_run(
@@ -2239,7 +2746,7 @@ impl Broker {
                 build: id.as_str(),
                 sandbox: caller.sandbox.as_str(),
                 labels: &labels,
-                annotations: BTreeMap::new(),
+                annotations: self.base_annotations(),
             };
             let spec = jobs::run_job(
                 &self.site,
@@ -2498,16 +3005,64 @@ impl Broker {
         Ok(Some(()))
     }
 
-    pub async fn logs(&self, sandbox: &SandboxName, p: LogsParams) -> Result<Page> {
+    pub async fn logs(&self, sandbox: &SandboxName, p: LogsParams) -> Result<LogsReply> {
         let id = BuildId::parse(&p.build_id)?;
         let name = LogName::parse(p.which.as_deref().unwrap_or("build"))?;
-        let query = p.query()?;
-        let max = p
-            .max_bytes
-            .unwrap_or(DEFAULT_LOG_BYTES)
-            .clamp(1024, MAX_LOG_BYTES);
-        let log = self.read_log(sandbox, &id, name, MAX_READ).await?;
-        Ok(log.query(&query, usize_of(max)))
+        let read = p.read()?;
+        let max = usize_of(
+            p.max_bytes
+                .unwrap_or(DEFAULT_LOG_BYTES)
+                .clamp(1024, MAX_LOG_BYTES),
+        );
+        match read {
+            LogRead::Lines(query) => {
+                let log = self.read_log(sandbox, &id, name, MAX_READ).await?;
+                Ok(LogsReply::Lines(log.query(&query, max)))
+            }
+            LogRead::Bytes(offset) => Ok(LogsReply::Bytes(
+                self.read_chunk(sandbox, &id, name, offset, max).await?,
+            )),
+        }
+    }
+
+    pub async fn cleanup_active_jobs(&self) -> Result<Vec<String>> {
+        let Some(run_id) = &self.run_id else {
+            return Ok(Vec::new());
+        };
+        let sel = format!(
+            "{LABEL_MANAGED_BY}={MANAGED_BY},{LABEL_RUN_POD}={}",
+            run_pod_label(run_id)
+        );
+        let list = self
+            .jobs_api()
+            .list(&ListParams::default().labels(&sel))
+            .await
+            .with_context(|| format!("listing active builds ({sel})"))?;
+        let mut deleted = Vec::new();
+        for job in list.items {
+            if job.metadata.deletion_timestamp.is_some() || job_ended(&job) {
+                continue;
+            }
+            let Some(name) = job.metadata.name else {
+                continue;
+            };
+            match self
+                .jobs_api()
+                .delete(&name, &DeleteParams::background())
+                .await
+            {
+                Ok(_) => deleted.push(name),
+                Err(kube::Error::Api(s)) if s.code == 404 => {}
+                Err(e) => {
+                    tracing::warn!(
+                        job = %name,
+                        error = %e,
+                        "deleting active buildit Job on shutdown failed"
+                    );
+                }
+            }
+        }
+        Ok(deleted)
     }
 
     // one build's Jobs, or every Job of the sandbox; logs this server kept stay readable
@@ -2575,6 +3130,7 @@ struct Seen {
     digest: Option<String>,
     context_digest: Option<ContextDigest>,
     builder: Option<jobs::Builder>,
+    stuck: Option<String>,
 }
 
 impl Seen {
@@ -2591,6 +3147,7 @@ impl Seen {
             digest: None,
             context_digest: None,
             builder: None,
+            stuck: None,
         }
     }
 
@@ -2609,6 +3166,7 @@ impl Seen {
             digest,
             context_digest: None,
             builder: None,
+            stuck: None,
         }
     }
 }
@@ -2856,6 +3414,7 @@ enum View {
 #[derive(Clone)]
 pub struct BuilditMcp {
     broker: Arc<Broker>,
+    skill: Arc<crucible_mcp_skills::SkillBundle>,
 }
 
 fn caller(ctx: &RequestContext<RoleServer>) -> Result<Caller> {
@@ -2875,13 +3434,14 @@ impl AccessRules for BuilditRules {
     fn scopes(&self, call: &Call<'_>) -> Result<&'static [&'static str], Refusal> {
         match call {
             Call::Tool { name, .. } => match *name {
-                "status" | "logs" => Ok(&[SCOPE_READ]),
+                "status" | "wait" | "logs" => Ok(&[SCOPE_READ]),
                 "build" | "run" | "push" | "clean" => Ok(&[SCOPE_BUILD]),
                 _ => Err(call.unserved()),
             },
             Call::Method { name, .. } => match *name {
                 "tasks/get" => Ok(&[SCOPE_READ]),
                 "tasks/cancel" => Ok(&[SCOPE_BUILD]),
+                m if crucible_mcp_skills::is_skill_method(m) => Ok(&[SCOPE_READ]),
                 _ => Err(call.unserved()),
             },
         }
@@ -2982,7 +3542,9 @@ impl BuilditMcp {
     #[tool(
         description = "Start building a Dockerfile (params: context, dockerfile, target, build_args, \
         timeout_s, builder); `push` publishes it once it succeeds. Returns build_id with status running \
-        at once, and the builder used; the build waits in the queue until there is room. Poll `status` \
+        at once, and the builder used; the build waits in the queue until there is room. The same \
+        request again while it is still building returns that build with already_running true \
+        instead of starting another. Poll `status` \
         until succeeded or failed, then `run`/`logs` as needed, and `clean` the build_id when done. A \
         Dockerfile that builds under `docker build` and fails here under buildah may build with \
         builder \"buildkit\". \
@@ -2997,18 +3559,20 @@ impl BuilditMcp {
             return complete(async { self.broker.build(&caller(&ctx)?, p).await }.await);
         }
         let started = async { self.broker.start_build(&caller(&ctx)?, p).await }.await;
-        let (id, snap, _, _) = started.map_err(|e| format!("{e:#}"))?;
+        let started = started.map_err(|e| format!("{e:#}"))?;
         let t = TaskRef {
-            build: id,
+            build: started.id,
             log: LogName::Build,
         };
-        Ok(created(&t, &snap))
+        Ok(created(&t, &started.snap))
     }
 
     #[tool(
-        description = "Report a build's status (params: build_id): running, succeeded, failed or \
-        cancelled, with exit, timed_out and the build log's last lines. Poll it after `build`; \
-        `clean` when done."
+        description = "Report a build's status (params: build_id, wait_seconds): running, succeeded, \
+        failed or cancelled, with exit, timed_out and the build log's last lines. With wait_seconds \
+        it answers when the build ends or the wait passes, so polling needs no sleep in between. An ended buildkit build \
+        also reports its snapshotter and layer_cache: whether a cache was imported and how many \
+        of its steps were cached. Poll it after `build`; `clean` when done."
     )]
     async fn status(
         &self,
@@ -3016,6 +3580,20 @@ impl BuilditMcp {
         Parameters(p): Parameters<StatusParams>,
     ) -> Result<String, String> {
         reply(async { self.broker.status(&caller(&ctx)?.sandbox, p).await }.await)
+    }
+
+    #[tool(
+        description = "Report several builds' status in one call (params: build_ids, wait_seconds): \
+        `builds` holds what `status` reports for each, in the order asked. With wait_seconds it \
+        answers when every build has ended or the wait passes. Use it instead of one `status` \
+        call per build when builds run side by side."
+    )]
+    async fn wait(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<WaitParams>,
+    ) -> Result<String, String> {
+        reply(async { self.broker.wait(&caller(&ctx)?.sandbox, p).await }.await)
     }
 
     #[tool(
@@ -3053,12 +3631,15 @@ impl BuilditMcp {
 
     #[tool(
         description = "Read part of a build or run log (params: build_id, which, grep, context, \
-        from_line, to_line, tail_lines, max_bytes), as numbered lines: grep with optional context, a from_line/to_line range, or the last tail_lines (default 100). Reports \
+        from_line, to_line, tail_lines, max_bytes, offset), as numbered lines: grep with optional context, a from_line/to_line range, or the last tail_lines (default 100). Reports \
         total_lines and matched; output is capped at max_bytes and long lines are clipped. \
         When output overflows max_bytes, tail and grep keep the newest lines (the end of the \
         log) and range keeps the first; truncated is set. \
         Only the newest 4 MiB is read; when truncated_head is set, line 1 is the first whole \
-        line of that window."
+        line of that window. \
+        With offset alone, returns the whole log's bytes verbatim from that byte offset, up to \
+        max_bytes: text, next_offset and eof; call again with next_offset until eof to read \
+        the complete log, unclipped."
     )]
     async fn logs(
         &self,
@@ -3096,9 +3677,43 @@ impl ServerHandler for BuilditMcp {
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_tasks()
+                .enable_resources()
+                .enable_skills()
                 .build(),
         )
         .with_server_info(Implementation::new("buildit", env!("CARGO_PKG_VERSION")))
+    }
+
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, McpError> {
+        Ok(self.skill.list_skills())
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, McpError> {
+        self.skill.get_skill(&request)
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(self.skill.list_resources())
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        self.skill.read_resource(&request)
     }
 
     async fn get_task(
@@ -3144,13 +3759,15 @@ mod tests {
     use std::time::Duration;
 
     use crate::jobs;
+    use crate::logs::Log;
     use crate::mcp::{
         Broker, BuildId, BuildParams, BuilditMcp, BuilditRules, CACHE_ROOT, CacheScope, CacheSpec,
-        CacheWriters, Caller, Launcher, LogsParams, MCP_PATH, PushParams, PushTarget,
-        ResourceServer, ResourceServerConfig, Response, SCOPE_BUILD, SCOPE_READ, SharedCache,
-        Snapshots, Starter, StatusCode, TokenLine, ToolPolicy, TrustedIssuer, bind_socket,
-        bud_argv, buildctl_argv, cache_mounts, ccache_conf, ccache_summary, parse_tokens, router,
-        run_mounts, run_sandbox, socket_router, unpack,
+        CacheWriters, Caller, Launcher, LogRead, LogsParams, MCP_PATH, PushParams, PushTarget,
+        ResourceServer, ResourceServerConfig, Response, SCOPE_BUILD, SCOPE_READ, SUMMARY_LINES,
+        SUMMARY_WINDOW, SharedCache, Snapshots, Starter, StatusCode, TokenLine, ToolPolicy,
+        TrustedIssuer, bind_socket, bud_argv, buildctl_argv, cache_mounts, ccache_conf,
+        ccache_summary, failure_summary, layer_cache_scope, parse_tokens, router, run_mounts,
+        run_sandbox, socket_router, summary, unpack,
     };
     use crate::sandbox::{RelPath, SandboxDir, SandboxName, Workspace};
     use crucible_mcp_auth::access::{AccessRules, Call};
@@ -3195,6 +3812,10 @@ mod tests {
                     .map(|d| <StorageDriver as clap::ValueEnum>::from_str(&d, false).unwrap())
                     .unwrap_or_default(),
                 bud_args: Vec::new(),
+                layer_cache: jobs::LayerCache::Registry,
+                compression: std::env::var("BUILDIT_E2E_LAYER_COMPRESSION")
+                    .map(|c| <jobs::Compression as clap::ValueEnum>::from_str(&c, false).unwrap())
+                    .unwrap_or_default(),
                 users: match std::env::var("BUILDIT_E2E_POD_USERS").as_deref() {
                     Ok("host") => jobs::PodUsers::Host,
                     _ => jobs::PodUsers::Namespaced,
@@ -3255,7 +3876,6 @@ mod tests {
     }
 
     fn offline_client() -> kube::Client {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         kube::Client::try_from(kube::Config::new("http://127.0.0.1:9".parse().unwrap())).unwrap()
     }
 
@@ -3959,6 +4579,53 @@ mod tests {
     }
 
     #[test]
+    fn a_log_offset_reads_bytes_and_excludes_line_queries() {
+        let params = |v: serde_json::Value| -> LogsParams {
+            let mut v = v;
+            v["build_id"] = "b".into();
+            serde_json::from_value(v).unwrap()
+        };
+        let read = params(serde_json::json!({ "offset": 7, "max_bytes": 2048 }))
+            .read()
+            .unwrap();
+        assert!(matches!(read, LogRead::Bytes(7)));
+        assert!(matches!(
+            params(serde_json::json!({ "tail_lines": 5 }))
+                .read()
+                .unwrap(),
+            LogRead::Lines(_)
+        ));
+        for v in [
+            serde_json::json!({ "offset": 0, "grep": "x" }),
+            serde_json::json!({ "offset": 0, "context": 1 }),
+            serde_json::json!({ "offset": 0, "from_line": 1 }),
+            serde_json::json!({ "offset": 0, "to_line": 1 }),
+            serde_json::json!({ "offset": 0, "tail_lines": 5 }),
+        ] {
+            assert!(params(v.clone()).read().is_err(), "{v}");
+        }
+    }
+
+    #[test]
+    fn a_failed_build_summary_keeps_the_failed_steps_output_past_the_error_report() {
+        let mut text = "#7 [base 2/2] RUN make\n#7 0.31 a.c:3: error: expected ';'\n\
+                        #7 ERROR: process \"/bin/sh -c make\" did not complete successfully\n\
+                        ------\nDockerfile:2\n"
+            .to_string();
+        for i in 0..SUMMARY_LINES {
+            text.push_str(&format!("   {i} |     && step-{i} \\\n"));
+        }
+        text.push_str("error: failed to solve\n");
+        let log = Log::last(text.into_bytes(), SUMMARY_WINDOW);
+        assert!(!summary(&log).contains("error: expected ';'"));
+        assert_eq!(
+            failure_summary(&log),
+            "1:#7 [base 2/2] RUN make\n2:#7 0.31 a.c:3: error: expected ';'\n\
+             3:#7 ERROR: process \"/bin/sh -c make\" did not complete successfully\n"
+        );
+    }
+
+    #[test]
     fn build_target_is_an_alias_of_target() {
         let parse = |v: serde_json::Value| serde_json::from_value::<BuildParams>(v);
         for key in ["target", "build_target"] {
@@ -3972,6 +4639,52 @@ mod tests {
         let schema = serde_json::to_value(rmcp::schemars::schema_for!(BuildParams)).unwrap();
         assert!(schema["properties"]["target"].is_object(), "{schema}");
         assert_ne!(schema["additionalProperties"], false, "{schema}");
+    }
+
+    #[test]
+    fn a_build_may_ask_for_zstd_layers_which_only_buildkit_builds() {
+        use crate::jobs::Builder::{Buildah, Buildkit};
+        use crate::jobs::Compression::{Gzip, Uncompressed, Zstd};
+        use crate::mcp::compression;
+        let parse = |v: serde_json::Value| serde_json::from_value::<BuildParams>(v);
+        let asked = |v: &str| {
+            parse(serde_json::json!({ "context": "svc", "compression": v })).map(|p| p.compression)
+        };
+        assert_eq!(asked("zstd").unwrap(), Some(Zstd));
+        assert_eq!(asked("gzip").unwrap(), Some(Gzip));
+        assert!(asked("estargz").is_err());
+        assert_eq!(
+            parse(serde_json::json!({ "context": "svc" }))
+                .unwrap()
+                .compression,
+            None
+        );
+        let schema = serde_json::to_value(rmcp::schemars::schema_for!(BuildParams)).unwrap();
+        assert!(schema.to_string().contains("\"zstd\""), "{schema}");
+
+        for default in [Gzip, Zstd, Uncompressed] {
+            assert_eq!(compression(None, Some(Buildkit), default).unwrap(), default);
+            for asked in [Gzip, Zstd, Uncompressed] {
+                assert_eq!(
+                    compression(Some(asked), Some(Buildkit), default).unwrap(),
+                    asked
+                );
+            }
+            for builder in [Some(Buildah), None] {
+                assert_eq!(compression(None, builder, default).unwrap(), Gzip);
+                assert_eq!(compression(Some(Gzip), builder, default).unwrap(), Gzip);
+                for asked in [Zstd, Uncompressed] {
+                    let refused = compression(Some(asked), builder, default)
+                        .unwrap_err()
+                        .to_string();
+                    assert!(
+                        refused.contains("only a buildkit build")
+                            && refused.contains(asked.as_str()),
+                        "{builder:?}: {refused}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -4016,8 +4729,100 @@ mod tests {
             status: crate::step::Status::Running,
             context_digest: ContextDigest::parse(&format!("sha256:{}", "0".repeat(64))).unwrap(),
             builder: Some(Buildkit),
+            already_running: false,
         };
-        assert_eq!(serde_json::to_value(&reply).unwrap()["builder"], "buildkit");
+        let reply = serde_json::to_value(&reply).unwrap();
+        assert_eq!(reply["builder"], "buildkit");
+        assert!(reply.get("already_running").is_none());
+    }
+
+    #[test]
+    fn status_waits_at_most_fifty_seconds_and_not_at_all_by_default() {
+        use crate::mcp::StatusParams;
+        let p: StatusParams = serde_json::from_value(serde_json::json!({"build_id": "b"})).unwrap();
+        assert_eq!(p.wait_seconds, None);
+        let schema = serde_json::to_value(rmcp::schemars::schema_for!(StatusParams)).unwrap();
+        let wait = &schema["properties"]["wait_seconds"];
+        assert_eq!(wait["minimum"], 1, "{schema}");
+        assert_eq!(wait["maximum"], 50, "{schema}");
+    }
+
+    #[test]
+    fn wait_takes_one_to_sixteen_builds_and_waits_as_status_does() {
+        use crate::mcp::WaitParams;
+        let p: WaitParams =
+            serde_json::from_value(serde_json::json!({"build_ids": ["a", "b"]})).unwrap();
+        assert_eq!(p.build_ids, ["a", "b"]);
+        assert_eq!(p.wait_seconds, None);
+        let schema = serde_json::to_value(rmcp::schemars::schema_for!(WaitParams)).unwrap();
+        let ids = &schema["properties"]["build_ids"];
+        assert_eq!(ids["minItems"], 1, "{schema}");
+        assert_eq!(ids["maxItems"], 16, "{schema}");
+        let wait = &schema["properties"]["wait_seconds"];
+        assert_eq!(wait["minimum"], 1, "{schema}");
+        assert_eq!(wait["maximum"], 50, "{schema}");
+    }
+
+    #[tokio::test]
+    async fn wait_refuses_no_builds_and_too_many_before_it_asks_the_cluster() {
+        use crate::mcp::WaitParams;
+        let dir = tempfile::tempdir().unwrap();
+        let broker = broker_value(offline_client(), &tokens(dir.path(), ""), None);
+        let sandbox = sandbox_caller("sb-a").sandbox;
+        for ids in [Vec::new(), vec!["buildit-1".to_string(); 17]] {
+            let asked = ids.len();
+            let err = broker
+                .wait(
+                    &sandbox,
+                    WaitParams {
+                        build_ids: ids,
+                        wait_seconds: None,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("wait takes 1 to 16 build_ids, not {asked}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_digest_names_the_context_by_content_and_every_parameter() {
+        use crate::context::ContextDigest;
+        use crate::mcp::{BuildParams, request_digest};
+        let params = |extra: serde_json::Value| {
+            let mut p = serde_json::json!({"context": "cand/a", "base": "img@sha256:00", "script": "true", "path": "/src"});
+            p.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<BuildParams>(p).unwrap()
+        };
+        let context =
+            |byte: &str| ContextDigest::parse(&format!("sha256:{}", byte.repeat(64))).unwrap();
+        let same = request_digest(&params(serde_json::json!({})), &context("a")).unwrap();
+        assert_eq!(same.len(), 64);
+        assert_eq!(
+            same,
+            request_digest(&params(serde_json::json!({})), &context("a")).unwrap()
+        );
+        for other in [
+            request_digest(&params(serde_json::json!({})), &context("b")).unwrap(),
+            request_digest(
+                &params(serde_json::json!({"script": "make"})),
+                &context("a"),
+            )
+            .unwrap(),
+            request_digest(
+                &params(serde_json::json!({"build_args": {"MAX_JOBS": "8"}})),
+                &context("a"),
+            )
+            .unwrap(),
+            request_digest(&params(serde_json::json!({"timeout_s": 60})), &context("a")).unwrap(),
+        ] {
+            assert_ne!(same, other);
+        }
     }
 
     #[test]
@@ -4700,6 +5505,7 @@ mod tests {
             read_only,
             scope,
             key: key.iter().map(|k| k.to_string()).collect(),
+            restore_newest: false,
         };
         let caches = [
             spec("deps", false, CacheScope::Cluster, &["vllm/cmake"]),
@@ -4712,7 +5518,7 @@ mod tests {
         let pinned = crate::context::cache_key("pinned", &tar, &[]).unwrap();
         let plan = |uses: [&str; 2]| {
             format!(
-                "deps {deps} {CACHE_ROOT}/deps {}\npinned {pinned} {CACHE_ROOT}/pinned {}\n",
+                "deps {deps} {CACHE_ROOT}/deps {} key\npinned {pinned} {CACHE_ROOT}/pinned {} newest\n",
                 uses[0], uses[1]
             )
         };
@@ -4749,6 +5555,17 @@ mod tests {
                 .snapshots(&caches[2..], &tar, Starter::Run, CACHE_ROOT)
                 .unwrap(),
             Snapshots::default()
+        );
+        let stale = CacheSpec {
+            restore_newest: true,
+            ..caches[0].clone()
+        };
+        assert_eq!(
+            cache(CacheWriters::None)
+                .snapshots(&[stale], &tar, Starter::Run, CACHE_ROOT)
+                .unwrap()
+                .plan,
+            format!("deps {deps} {CACHE_ROOT}/deps restore newest\n")
         );
         assert_eq!(
             cache(CacheWriters::Run).base(),
@@ -4839,14 +5656,16 @@ mod tests {
 
     #[test]
     fn a_buildkit_build_is_one_buildctl_that_builds_and_pushes() {
+        use crate::jobs::Compression::Zstd;
         let df = RelPath::parse("docker/Dockerfile.gpu").unwrap();
         let args = BTreeMap::from([
             ("A".to_string(), "1".to_string()),
             ("B".to_string(), "x y=z".to_string()),
         ]);
         let dest = "r:5000/builds/buildit:sb-a-buildit-00000000000000a1";
+        let gzip = jobs::Compression::Gzip;
         assert_eq!(
-            buildctl_argv(&df, Some("base"), &args, dest).unwrap(),
+            buildctl_argv(&df, Some("base"), &args, dest, gzip, None).unwrap(),
             [
                 "buildctl",
                 "build",
@@ -4871,20 +5690,125 @@ mod tests {
                 "/tmp/buildkit/metadata.json",
             ]
         );
-        let plain = buildctl_argv(&df, None, &BTreeMap::new(), dest).unwrap();
+        let plain = buildctl_argv(&df, None, &BTreeMap::new(), dest, gzip, None).unwrap();
         assert!(
             !plain
                 .iter()
                 .any(|a| a.starts_with("target=") || a.starts_with("build-arg:")),
             "{plain:?}"
         );
+        let zstd = buildctl_argv(&df, None, &BTreeMap::new(), dest, Zstd, None).unwrap();
+        assert_eq!(
+            zstd.iter()
+                .zip(&plain)
+                .filter(|(z, p)| z != p)
+                .collect::<Vec<_>>(),
+            [(
+                &format!("type=image,name={dest},push=true,compression=zstd,oci-mediatypes=true"),
+                &format!("type=image,name={dest},push=true")
+            )]
+        );
+        assert_eq!(zstd.len(), plain.len());
         for bad in ["", "A=B"] {
             let args = BTreeMap::from([(bad.to_string(), "1".to_string())]);
-            assert!(buildctl_argv(&df, None, &args, dest).is_err(), "{bad:?}");
+            assert!(
+                buildctl_argv(&df, None, &args, dest, gzip, None).is_err(),
+                "{bad:?}"
+            );
             let id = BuildId::fresh();
             assert!(
                 bud_argv(&id, &df, None, &args, &[], &[]).is_err(),
                 "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_buildkit_build_reads_and_writes_a_layer_cache_and_compresses_its_layers() {
+        let df = RelPath::parse("Dockerfile").unwrap();
+        let dest = "r:5000/builds/buildit:sb-a-buildit-00000000000000a1";
+        let refs = jobs::LayerCacheRefs {
+            import: vec![
+                "r:5000/builds/buildit:cache-00aa".to_string(),
+                "r:5000/builds/buildit:cache-sb-a-00aa".to_string(),
+            ],
+            export: "r:5000/builds/buildit:cache-sb-a-00aa".to_string(),
+        };
+        let none = BTreeMap::new();
+        let built = |compression, cache| {
+            let all = buildctl_argv(&df, None, &none, dest, compression, cache).unwrap();
+            let at = all.iter().position(|a| a == "filename=Dockerfile").unwrap();
+            all[at + 1..].to_vec()
+        };
+        assert_eq!(
+            built(jobs::Compression::Zstd, Some(&refs)),
+            [
+                "--import-cache",
+                "type=registry,ref=r:5000/builds/buildit:cache-00aa",
+                "--import-cache",
+                "type=registry,ref=r:5000/builds/buildit:cache-sb-a-00aa",
+                "--export-cache",
+                "type=registry,ref=r:5000/builds/buildit:cache-sb-a-00aa,mode=max,\
+                 image-manifest=true,oci-mediatypes=true,compression=zstd,ignore-error=true",
+                "--output",
+                "type=image,name=r:5000/builds/buildit:sb-a-buildit-00000000000000a1,push=true,\
+                 compression=zstd,oci-mediatypes=true",
+                "--metadata-file",
+                "/tmp/buildkit/metadata.json",
+            ]
+        );
+        assert_eq!(
+            built(jobs::Compression::Uncompressed, None),
+            [
+                "--output",
+                "type=image,name=r:5000/builds/buildit:sb-a-buildit-00000000000000a1,push=true,\
+                 compression=uncompressed,oci-mediatypes=true",
+                "--metadata-file",
+                "/tmp/buildkit/metadata.json",
+            ]
+        );
+        let cached = built(jobs::Compression::Gzip, Some(&refs));
+        assert!(
+            cached[5].ends_with(",compression=gzip,ignore-error=true"),
+            "the cache's layers are compressed as the image's: {cached:?}"
+        );
+    }
+
+    #[test]
+    fn a_layer_cache_is_shared_by_one_dockerfile_target_and_context_and_written_by_the_trusted() {
+        let path = |raw: &str| RelPath::parse(raw).unwrap();
+        let scope = layer_cache_scope(&path("svc/api"), &path("Dockerfile"), None);
+        assert_eq!(scope.len(), 16, "{scope}");
+        assert!(scope.bytes().all(|b| b.is_ascii_hexdigit()), "{scope}");
+        assert_eq!(
+            scope,
+            layer_cache_scope(&path("svc/api"), &path("Dockerfile"), None)
+        );
+        for other in [
+            layer_cache_scope(&path("svc"), &path("api/Dockerfile"), None),
+            layer_cache_scope(&path("svc/api"), &path("Dockerfile.gpu"), None),
+            layer_cache_scope(&path("svc/api"), &path("Dockerfile"), Some("base")),
+        ] {
+            assert_ne!(other, scope);
+        }
+
+        let cache = |writers| SharedCache {
+            url: url::Url::parse("http://cache.example.svc:8850/").unwrap(),
+            token_file: None,
+            writers,
+        };
+        use jobs::LayerCacheWriter::{Own, Shared};
+        for (writers, run, sandbox) in [
+            (CacheWriters::Run, Shared, Own),
+            (CacheWriters::All, Shared, Shared),
+            (CacheWriters::None, Own, Own),
+        ] {
+            let cache = cache(writers);
+            assert_eq!(cache.layer_cache_writer(Starter::Run), run, "{writers:?}");
+            assert_eq!(
+                cache.layer_cache_writer(Starter::Sandbox),
+                sandbox,
+                "{writers:?}"
             );
         }
     }
@@ -4940,6 +5864,7 @@ mod tests {
             read_only,
             scope: CacheScope::Pod,
             key: Vec::new(),
+            restore_newest: false,
         };
         let ok = cache_mounts(&[
             spec("ccache", "/root/.cache/ccache", false),
@@ -4994,6 +5919,10 @@ mod tests {
             keyed(CacheScope::Cluster, "/vllm/cmake"),
             keyed(CacheScope::Cluster, "vllm/../cmake"),
             keyed(CacheScope::Cluster, "."),
+            CacheSpec {
+                restore_newest: true,
+                ..spec("deps", "/src/vllm/.deps", false)
+            },
         ] {
             assert!(cache_mounts(std::slice::from_ref(&bad)).is_err(), "{bad:?}");
         }
@@ -5063,7 +5992,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a cluster: BUILDIT_E2E_KUBECONTEXT=kind-x cargo test -- --ignored"]
     async fn e2e_build_poll_restart_run_fetch_logs_and_clean() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -5171,6 +6099,24 @@ mod tests {
         let args = serde_json::json!({ "build_id": id, "which": "run:1", "to_line": 1 });
         let line = a("logs", args).await.unwrap();
         assert_eq!(line["lines"], "1:out-1\n", "{line}");
+        let args = serde_json::json!({ "build_id": id, "which": "run:1", "offset": 0 });
+        let page = a("logs", args).await.unwrap();
+        assert_eq!(
+            page,
+            serde_json::json!({ "text": "out-1\n", "offset": 0, "next_offset": 6, "eof": true })
+        );
+        let mut whole = String::new();
+        let mut offset = 0;
+        loop {
+            let args = serde_json::json!({ "build_id": id, "offset": offset, "max_bytes": 1024 });
+            let page = a("logs", args).await.unwrap();
+            whole.push_str(page["text"].as_str().unwrap());
+            offset = page["next_offset"].as_u64().unwrap();
+            if page["eof"] == true {
+                break;
+            }
+        }
+        assert!(whole.lines().any(|l| l == "hello-from-build"), "{whole}");
         let args = serde_json::json!({ "build_id": id, "which": "run:2" });
         assert!(a("logs", args.clone()).await.is_err());
         let again = serde_json::json!({ "build_id": id, "cmd": ["sh", "-c", "echo out-2"] });
@@ -5219,7 +6165,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a cluster: BUILDIT_E2E_KUBECONTEXT=kind-x cargo test -- --ignored"]
     async fn e2e_a_layer_build_runs_its_script_in_the_base_and_appends_its_path() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -5334,7 +6279,6 @@ mod tests {
     async fn e2e_a_plain_dockerfile_reads_the_ccache_objects_the_runs_own_build_seeded() {
         use crate::client::{Call, run as on_socket};
         use crate::mcp::CleanParams;
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -5405,6 +6349,7 @@ mod tests {
                 read_only: false,
                 scope: CacheScope::Pod,
                 key: Vec::new(),
+                restore_newest: false,
             }]
         };
         let build = |token: &'static str, nonce: String| {
@@ -5445,6 +6390,7 @@ mod tests {
                     caches: caches(),
                     ccache: true,
                     builder: None,
+                    compression: None,
                     base: None,
                     script: None,
                     path: None,
@@ -5465,6 +6411,7 @@ mod tests {
                 to_line: None,
                 tail_lines: None,
                 max_bytes: None,
+                offset: None,
             }),
         )
         .await;
@@ -5556,7 +6503,6 @@ mod tests {
                 BUILDIT_E2E_HOST_ADDR=<this host's address from a pod> for a cache on this host, or \
                 BUILDIT_E2E_CACHE_URL and BUILDIT_E2E_CACHE_TOKEN_FILE for a deployed one"]
     async fn e2e_buildkit_builds_what_docker_build_does_and_keeps_buildits_mounts() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -5641,7 +6587,8 @@ mod tests {
         };
         let cache = format!("deps-{run}");
         let deps = serde_json::json!([
-            { "name": cache, "path": "/deps", "scope": "cluster", "key": ["pins.txt"] }
+            { "name": cache, "path": "/deps", "scope": "cluster", "key": ["pins.txt"],
+              "restore_newest": true }
         ]);
 
         let (first, status, log) = build(serde_json::json!({
@@ -5766,10 +6713,193 @@ mod tests {
     #[ignore = "needs a cluster: BUILDIT_E2E_KUBECONTEXT=kind-x and either \
                 BUILDIT_E2E_HOST_ADDR=<this host's address from a pod> for a cache on this host, or \
                 BUILDIT_E2E_CACHE_URL and BUILDIT_E2E_CACHE_TOKEN_FILE for a deployed one"]
+    async fn e2e_a_buildkit_rebuild_takes_its_stages_from_the_layer_cache_its_writers_may_share() {
+        let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().canonicalize().unwrap();
+        let cache_token = work.join("cache-token");
+        let run = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let (cache_url, _) = e2e_cache(&work, &cache_token).await;
+        let dir = format!("lc-{run}");
+        std::fs::create_dir_all(work.join(&dir)).unwrap();
+        std::fs::write(work.join(&dir).join("note.txt"), "first\n").unwrap();
+        std::fs::write(
+            work.join(&dir).join("Dockerfile"),
+            library(
+                "FROM docker.io/library/alpine:3.20 AS deps\n\
+                 RUN head -c 1048576 /dev/urandom > /blob && date +%s%N > /stamp && echo lc-deps-\"ran\"\n\
+                 FROM docker.io/library/alpine:3.20\n\
+                 COPY --from=deps /stamp /stamp\n\
+                 COPY --from=deps /blob /blob\n\
+                 COPY note.txt /note.txt\n\
+                 RUN echo \"lc-late $(cat /note.txt)\"\n",
+            ),
+        )
+        .unwrap();
+        let file = tokens(
+            &work,
+            "tok-lc-a sb-lc-a\ntok-lc-b sb-lc-b\ntok-lc-c sb-lc-c\n",
+        );
+        let mut addrs = Vec::new();
+        let mut servers = Vec::new();
+        for writers in [CacheWriters::Run, CacheWriters::All] {
+            let client = crate::client_for(Some(&context)).await.unwrap();
+            let mut broker = Broker {
+                shared_cache: Some(SharedCache {
+                    url: url::Url::parse(&cache_url).unwrap(),
+                    token_file: Some(cache_token.clone()),
+                    writers,
+                }),
+                ..broker_value(client, &file, Some(&work))
+            };
+            broker.site.cache = cache_url.trim_end_matches('/').to_string();
+            let (addr, server) = serve(Arc::new(broker)).await;
+            addrs.push(addr);
+            servers.push(server);
+        }
+        let (sandboxes_keep_their_own, all_share) = (addrs[0].clone(), addrs[1].clone());
+        for token in ["tok-lc-a", "tok-lc-b", "tok-lc-c"] {
+            call(&all_share, token, "clean", serde_json::json!({}))
+                .await
+                .unwrap();
+        }
+        let build = |addr: &str, token: &'static str| {
+            let (addr, dir) = (addr.to_string(), dir.clone());
+            async move {
+                let args = serde_json::json!({
+                    "context": dir, "timeout_s": 600, "builder": "buildkit",
+                });
+                let started = call(&addr, token, "build", args).await.unwrap();
+                let id = started["build_id"].as_str().unwrap().to_string();
+                let only_id = serde_json::json!({ "build_id": id });
+                for _ in 0..300 {
+                    let status = call(&addr, token, "status", only_id.clone()).await.unwrap();
+                    if status["status"] != "running" {
+                        let grep = serde_json::json!({
+                            "build_id": id, "grep": "lc-|cache|CACHED|snapshotter", "max_bytes": 65536,
+                        });
+                        let log = call(&addr, token, "logs", grep).await.unwrap();
+                        let lines = log["lines"].as_str().unwrap_or_default().to_string();
+                        assert_eq!(status["status"], "succeeded", "{status}\n{lines}");
+                        let snapshotter = status["snapshotter"].as_str().unwrap_or_default();
+                        match std::env::var("BUILDIT_E2E_STORAGE_DRIVER").as_deref() {
+                            Ok("overlay") => assert_eq!(snapshotter, "overlayfs", "{status}"),
+                            _ => {
+                                assert!(["overlayfs", "native"].contains(&snapshotter), "{status}")
+                            }
+                        }
+                        assert!(
+                            lines.contains(&format!("buildkit snapshotter: {snapshotter}")),
+                            "{lines}"
+                        );
+                        return (id, status["layer_cache"].clone(), lines);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                panic!("build {id} still running after 600s");
+            }
+        };
+        let ran = |addr: &str, token: &'static str, id: &str, cmd: &'static str| {
+            let (addr, id) = (addr.to_string(), id.to_string());
+            async move {
+                let args = serde_json::json!({ "build_id": id, "cmd": ["sh", "-c", cmd] });
+                let ran = call(&addr, token, "run", args).await.unwrap();
+                assert_eq!(ran["exit"], 0, "{ran}");
+                ran["log_tail"].as_str().unwrap_or_default().to_string()
+            }
+        };
+        let used = |imported: bool, cached: usize| serde_json::json!({ "imported": imported, "steps": 5, "cached": cached });
+
+        let (first, cache, log) = build(&sandboxes_keep_their_own, "tok-lc-a").await;
+        assert_eq!(cache, used(false, 0), "nothing to read yet: {log}");
+        assert!(log.contains("lc-deps-ran"), "{log}");
+        let stamp = ran(&sandboxes_keep_their_own, "tok-lc-a", &first, "cat /stamp").await;
+        let steps = ran(
+            &sandboxes_keep_their_own,
+            "tok-lc-a",
+            &first,
+            "cat /buildit/steps.log",
+        )
+        .await;
+        for line in [
+            "importing cache manifest from ",
+            "exporting to image",
+            "exporting cache to registry",
+        ] {
+            assert!(steps.contains(line), "{line:?} is not stamped: {steps}");
+        }
+
+        let (second, cache, log) = build(&sandboxes_keep_their_own, "tok-lc-a").await;
+        assert_eq!(
+            cache,
+            used(true, 5),
+            "an unchanged rebuild runs no step: {log}"
+        );
+        assert!(!log.contains("lc-deps-ran"), "{log}");
+        assert_eq!(
+            ran(&sandboxes_keep_their_own, "tok-lc-a", &second, "cat /stamp").await,
+            stamp,
+            "the image holds what the first build made"
+        );
+
+        std::fs::write(work.join(&dir).join("note.txt"), "second\n").unwrap();
+        let (third, cache, log) = build(&sandboxes_keep_their_own, "tok-lc-a").await;
+        assert_eq!(
+            cache,
+            used(true, 2),
+            "the stage the final image only copies from is cached too, and the last cached step \
+             before the changed one is pulled for it, which buildctl does not mark: {log}"
+        );
+        assert!(
+            log.contains("lc-late second") && !log.contains("lc-deps-ran"),
+            "{log}"
+        );
+        assert_eq!(
+            ran(&sandboxes_keep_their_own, "tok-lc-a", &third, "cat /stamp").await,
+            stamp
+        );
+
+        let (_, cache, log) = build(&sandboxes_keep_their_own, "tok-lc-b").await;
+        assert_eq!(
+            cache,
+            used(false, 0),
+            "a sandbox reads no cache another sandbox wrote: {log}"
+        );
+        assert!(log.contains("lc-deps-ran"), "{log}");
+
+        let (_, cache, log) = build(&all_share, "tok-lc-b").await;
+        assert_eq!(
+            cache,
+            used(false, 0),
+            "a build that writes the shared cache reads no sandbox's own: {log}"
+        );
+        let (shared, cache, log) = build(&sandboxes_keep_their_own, "tok-lc-c").await;
+        assert_eq!(
+            cache,
+            used(true, 5),
+            "every sandbox reads the cache a trusted build wrote: {log}"
+        );
+        assert_ne!(
+            ran(&sandboxes_keep_their_own, "tok-lc-c", &shared, "cat /stamp").await,
+            stamp
+        );
+        for token in ["tok-lc-a", "tok-lc-b", "tok-lc-c"] {
+            call(&all_share, token, "clean", serde_json::json!({}))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a cluster: BUILDIT_E2E_KUBECONTEXT=kind-x and either \
+                BUILDIT_E2E_HOST_ADDR=<this host's address from a pod> for a cache on this host, or \
+                BUILDIT_E2E_CACHE_URL and BUILDIT_E2E_CACHE_TOKEN_FILE for a deployed one"]
     async fn e2e_a_cluster_cache_the_run_saves_starts_a_sandbox_s_new_pod() {
         use crate::client::{Call, run as on_socket};
         use crate::mcp::{CleanParams, RunParams};
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -5841,9 +6971,11 @@ mod tests {
                                 read_only: false,
                                 scope: CacheScope::Cluster,
                                 key: vec!["pins.txt".to_string()],
+                                restore_newest: true,
                             }],
                             ccache: false,
                             builder: None,
+                            compression: None,
                             base: None,
                             script: None,
                             path: None,
@@ -5865,6 +6997,7 @@ mod tests {
                         to_line: None,
                         tail_lines: None,
                         max_bytes: None,
+                        offset: None,
                     }),
                 )
                 .await;
@@ -5879,7 +7012,8 @@ mod tests {
             async move {
                 let args = serde_json::json!({
                     "context": "svc", "timeout_s": 600,
-                    "caches": [{ "name": "deps", "path": "/deps", "scope": "cluster", "key": ["pins.txt"] }],
+                    "caches": [{ "name": "deps", "path": "/deps", "scope": "cluster", "key": ["pins.txt"],
+                                 "restore_newest": true }],
                     "build_args": { "NONCE": nonce },
                 });
                 let started = call(&addr, token, "build", args).await.unwrap();
@@ -5988,7 +7122,6 @@ mod tests {
                 BUILDIT_E2E_HOST_ADDR=<this host's address from a pod> for a cache on this host, or \
                 BUILDIT_E2E_CACHE_URL and BUILDIT_E2E_CACHE_TOKEN_FILE for a deployed one"]
     async fn e2e_builds_of_different_sandboxes_share_ccache_objects_through_the_cache() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -6126,7 +7259,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a cluster: BUILDIT_E2E_KUBECONTEXT=kind-x cargo test -- --ignored"]
     async fn e2e_pod_deadline_reports_failed_timed_out() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -6286,7 +7418,6 @@ mod tests {
 
         use rmcp::model::TaskStatus;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap();
@@ -6494,7 +7625,6 @@ mod tests {
         use crate::mcp::{CleanParams, RunParams};
         use std::os::unix::fs::PermissionsExt;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().canonicalize().unwrap().join("ws");
@@ -6532,6 +7662,7 @@ mod tests {
                 caches: Vec::new(),
                 ccache: false,
                 builder: None,
+                compression: None,
                 base: None,
                 script: None,
                 path: None,
@@ -6591,7 +7722,13 @@ mod tests {
         assert!(started.ok, "{}", started.reply);
         assert_eq!(started.reply["status"], "running");
         assert_eq!(started.reply["context_digest"], expected.as_str());
+        assert!(started.reply.get("already_running").is_none());
         let second = started.reply["build_id"].as_str().unwrap().to_string();
+
+        let repeated = run(&socket, build(false)).await;
+        assert!(repeated.ok, "{}", repeated.reply);
+        assert_eq!(repeated.reply["build_id"], second.as_str());
+        assert_eq!(repeated.reply["already_running"], true);
 
         let cleaned = run(&socket, Call::Clean(CleanParams { build_id: None })).await;
         assert!(cleaned.ok, "{}", cleaned.reply);
@@ -6602,5 +7739,391 @@ mod tests {
             serde_json::json!(both),
             "both builds and the first's runs"
         );
+    }
+
+    #[test]
+    fn run_pod_label_keeps_valid_pod_names_and_hashes_long_or_invalid_ids() {
+        assert_eq!(
+            crate::mcp::run_pod_label("crucible-run-brave-otter-abc12"),
+            "crucible-run-brave-otter-abc12"
+        );
+        let long = format!("playbook_{}_1234567890", "x".repeat(60));
+        let hashed = crate::mcp::run_pod_label(&long);
+        assert_eq!(hashed.len(), 16);
+        assert!(crate::sandbox::is_label_value(&hashed));
+        assert_eq!(hashed, crate::mcp::run_pod_label(&long));
+
+        let invalid = "bad/run:id";
+        let hashed_invalid = crate::mcp::run_pod_label(invalid);
+        assert_eq!(hashed_invalid.len(), 16);
+        assert!(crate::sandbox::is_label_value(&hashed_invalid));
+        assert_ne!(hashed_invalid, hashed);
+    }
+
+    #[tokio::test]
+    async fn broker_stamps_run_pod_label_and_run_id_annotation_when_run_id_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("tokens");
+        std::fs::write(&tokens, "").unwrap();
+        let caller = Caller {
+            sandbox: SandboxName::parse("sb-1").unwrap(),
+            workspace: Workspace::Local {
+                dir: dir.path().to_path_buf(),
+            },
+            launched_by: None,
+        };
+        let id = BuildId::parse("buildit-0123456789abcdef").unwrap();
+
+        let client =
+            kube::Client::try_from(kube::Config::new("http://127.0.0.1:9".parse().unwrap()))
+                .unwrap();
+        let mut b = broker_value(client, &tokens, None);
+        assert!(
+            !b.labels(&caller, &id)
+                .contains_key(crate::mcp::LABEL_RUN_POD)
+        );
+        assert!(
+            !b.base_annotations()
+                .contains_key(crate::mcp::ANNOTATION_RUN_ID)
+        );
+
+        let long_run_id = format!("playbook_{}_9999", "a".repeat(60));
+        b.run_id = Some(long_run_id.clone());
+        let labels = b.labels(&caller, &id);
+        let annotations = b.base_annotations();
+        assert_eq!(
+            labels.get(crate::mcp::LABEL_RUN_POD).map(String::as_str),
+            Some(crate::mcp::run_pod_label(&long_run_id).as_str())
+        );
+        assert_eq!(
+            annotations
+                .get(crate::mcp::ANNOTATION_RUN_ID)
+                .map(String::as_str),
+            Some(long_run_id.as_str())
+        );
+    }
+
+    type DeletedJobs = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
+    async fn fake_k8s_jobs_server(
+        jobs: serde_json::Value,
+    ) -> (
+        kube::Client,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        DeletedJobs,
+    ) {
+        use axum::extract::{Path as AxumPath, State};
+        use axum::http::Uri;
+        use axum::routing::{delete, get};
+
+        #[derive(Clone)]
+        struct FakeK8s {
+            jobs: serde_json::Value,
+            listed_selectors: Arc<std::sync::Mutex<Vec<String>>>,
+            deleted: DeletedJobs,
+        }
+
+        let listed_selectors = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = FakeK8s {
+            jobs,
+            listed_selectors: listed_selectors.clone(),
+            deleted: deleted.clone(),
+        };
+
+        let app = axum::Router::new()
+            .route(
+                "/apis/batch/v1/namespaces/{ns}/jobs",
+                get(|State(s): State<FakeK8s>, uri: Uri| async move {
+                    if let Ok(parsed) = url::Url::parse(&format!("http://localhost{uri}"))
+                        && let Some((_, sel)) =
+                            parsed.query_pairs().find(|(k, _)| k == "labelSelector")
+                    {
+                        s.listed_selectors.lock().unwrap().push(sel.into_owned());
+                    }
+                    axum::Json(s.jobs)
+                }),
+            )
+            .route(
+                "/apis/batch/v1/namespaces/{ns}/jobs/{name}",
+                delete(
+                    |State(s): State<FakeK8s>,
+                     AxumPath((_ns, name)): AxumPath<(String, String)>,
+                     body: axum::body::Bytes| async move {
+                        let policy = serde_json::from_slice::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("propagationPolicy")
+                                    .and_then(|p| p.as_str())
+                                    .map(String::from)
+                            });
+                        s.deleted.lock().unwrap().push((name, policy));
+                        axum::Json(serde_json::json!({
+                            "apiVersion": "v1",
+                            "kind": "Status",
+                            "status": "Success"
+                        }))
+                    },
+                ),
+            )
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client =
+            kube::Client::try_from(kube::Config::new(format!("http://{addr}").parse().unwrap()))
+                .unwrap();
+        (client, listed_selectors, deleted)
+    }
+
+    #[tokio::test]
+    async fn cleanup_active_jobs_deletes_only_active_jobs_for_this_run() {
+        let jobs = serde_json::json!({
+            "apiVersion": "batch/v1",
+            "kind": "JobList",
+            "metadata": {},
+            "items": [
+                {
+                    "metadata": { "name": "job-running" },
+                    "status": { "active": 1 }
+                },
+                {
+                    "metadata": { "name": "job-queued" },
+                    "spec": { "suspend": true },
+                    "status": {}
+                },
+                {
+                    "metadata": { "name": "job-complete" },
+                    "status": {
+                        "conditions": [
+                            { "type": "Complete", "status": "True" }
+                        ]
+                    }
+                },
+                {
+                    "metadata": { "name": "job-failed" },
+                    "status": {
+                        "conditions": [
+                            { "type": "Failed", "status": "True" }
+                        ]
+                    }
+                },
+                {
+                    "metadata": {
+                        "name": "job-deleting",
+                        "deletionTimestamp": "2026-01-01T00:00:00Z"
+                    },
+                    "status": { "active": 1 }
+                }
+            ]
+        });
+        let (client, selectors, deleted) = fake_k8s_jobs_server(jobs).await;
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("tokens");
+        std::fs::write(&tokens, "").unwrap();
+        let mut b = broker_value(client, &tokens, None);
+        b.run_id = Some("crucible-run-cleanup".to_string());
+
+        let removed = b.cleanup_active_jobs().await.unwrap();
+        assert_eq!(removed, vec!["job-running", "job-queued"]);
+        assert_eq!(
+            *selectors.lock().unwrap(),
+            vec!["buildit.dev/managed-by=mcp,crucible.dev/run-pod=crucible-run-cleanup"]
+        );
+        assert_eq!(
+            *deleted.lock().unwrap(),
+            vec![
+                ("job-running".to_string(), Some("Background".to_string())),
+                ("job-queued".to_string(), Some("Background".to_string())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_active_jobs_is_a_noop_without_run_id() {
+        let jobs = serde_json::json!({
+            "apiVersion": "batch/v1",
+            "kind": "JobList",
+            "metadata": {},
+            "items": [{ "metadata": { "name": "job-running" }, "status": { "active": 1 } }]
+        });
+        let (client, selectors, deleted) = fake_k8s_jobs_server(jobs).await;
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("tokens");
+        std::fs::write(&tokens, "").unwrap();
+        let b = broker_value(client, &tokens, None);
+
+        let removed = b.cleanup_active_jobs().await.unwrap();
+        assert!(removed.is_empty());
+        assert!(selectors.lock().unwrap().is_empty());
+        assert!(deleted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn serve_until_shutdown_cleans_up_active_jobs_on_signal() {
+        let jobs = serde_json::json!({
+            "apiVersion": "batch/v1",
+            "kind": "JobList",
+            "metadata": {},
+            "items": [
+                { "metadata": { "name": "job-active" }, "status": { "active": 1 } },
+                {
+                    "metadata": { "name": "job-done" },
+                    "status": { "conditions": [{ "type": "Complete", "status": "True" }] }
+                }
+            ]
+        });
+        let (client, _selectors, deleted) = fake_k8s_jobs_server(jobs).await;
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("tokens");
+        std::fs::write(&tokens, "").unwrap();
+        let mut b = broker_value(client, &tokens, None);
+        b.run_id = Some("crucible-run-sigterm".to_string());
+        let broker = Arc::new(b);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_router = router(broker.clone(), &[], ToolPolicy::default());
+        let (tx, rx) = tokio::sync::oneshot::channel::<&'static str>();
+        let server = tokio::spawn(crate::mcp::serve_until_shutdown(
+            listener,
+            http_router,
+            None,
+            broker,
+            async move { rx.await.unwrap_or("SIGTERM") },
+        ));
+        let _ = tx.send("SIGTERM");
+        server.await.unwrap().unwrap();
+        assert_eq!(
+            *deleted.lock().unwrap(),
+            vec![("job-active".to_string(), Some("Background".to_string()))]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a cluster: BUILDIT_E2E_KUBECONTEXT=kind-x cargo test -- --ignored"]
+    async fn e2e_sigterm_deletes_active_jobs_and_preserves_completed() {
+        use k8s_openapi::api::batch::v1::{Job, JobSpec};
+        use k8s_openapi::api::core::v1::{Container, PodSpec, PodTemplateSpec};
+        use kube::api::{DeleteParams, ObjectMeta, PostParams};
+
+        let context = std::env::var("BUILDIT_E2E_KUBECONTEXT").unwrap();
+        let client = crate::client_for(Some(&context)).await.unwrap();
+        let ns = client.default_namespace().to_string();
+        let jobs_api: kube::Api<Job> = kube::Api::namespaced(client.clone(), &ns);
+
+        let suffix = &BuildId::fresh().0[8..16];
+        let run_id = format!("crucible-run-e2e-{suffix}");
+        let active_name = format!("buildit-e2e-active-{suffix}");
+        let done_name = format!("buildit-e2e-done-{suffix}");
+        let labels = BTreeMap::from([
+            (
+                crate::mcp::LABEL_MANAGED_BY.to_string(),
+                crate::mcp::MANAGED_BY.to_string(),
+            ),
+            (
+                crate::mcp::LABEL_RUN_POD.to_string(),
+                crate::mcp::run_pod_label(&run_id),
+            ),
+        ]);
+        let annotations =
+            BTreeMap::from([(crate::mcp::ANNOTATION_RUN_ID.to_string(), run_id.clone())]);
+
+        let make_job = |name: &str, cmd: &str| Job {
+            metadata: ObjectMeta {
+                name: Some(name.to_string()),
+                namespace: Some(ns.clone()),
+                labels: Some(labels.clone()),
+                annotations: Some(annotations.clone()),
+                ..Default::default()
+            },
+            spec: Some(JobSpec {
+                backoff_limit: Some(0),
+                template: PodTemplateSpec {
+                    spec: Some(PodSpec {
+                        restart_policy: Some("Never".to_string()),
+                        containers: vec![Container {
+                            name: "worker".to_string(),
+                            image: Some(library("docker.io/library/busybox:latest")),
+                            command: Some(vec![
+                                "sh".to_string(),
+                                "-c".to_string(),
+                                cmd.to_string(),
+                            ]),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        jobs_api
+            .create(&PostParams::default(), &make_job(&active_name, "sleep 300"))
+            .await
+            .unwrap();
+        jobs_api
+            .create(&PostParams::default(), &make_job(&done_name, "true"))
+            .await
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        loop {
+            let job = jobs_api.get(&done_name).await.unwrap();
+            if crate::mcp::job_ended(&job) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {done_name} to complete"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("tokens");
+        std::fs::write(&tokens, "tok sb-e2e\n").unwrap();
+        let mut b = broker_value(client, &tokens, None);
+        b.run_id = Some(run_id);
+        let broker = Arc::new(b);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_router = router(broker.clone(), &[], ToolPolicy::default());
+        let (tx, rx) = tokio::sync::oneshot::channel::<&'static str>();
+        let server = tokio::spawn(crate::mcp::serve_until_shutdown(
+            listener,
+            http_router,
+            None,
+            broker,
+            async move { rx.await.unwrap_or("SIGTERM") },
+        ));
+        let _ = tx.send("SIGTERM");
+        server.await.unwrap().unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match jobs_api.get(&active_name).await {
+                Err(kube::Error::Api(s)) if s.code == 404 => break,
+                Ok(j) if j.metadata.deletion_timestamp.is_some() => break,
+                Ok(_) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "active Job {active_name} was not deleted on SIGTERM"
+                    );
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(e) => panic!("unexpected error checking {active_name}: {e}"),
+            }
+        }
+        assert!(
+            jobs_api.get(&done_name).await.is_ok(),
+            "completed Job {done_name} must be preserved on SIGTERM"
+        );
+        let _ = jobs_api
+            .delete(&done_name, &DeleteParams::background())
+            .await;
     }
 }

@@ -75,10 +75,10 @@ fn instance_chips(task: &str, speakers: &[&str], picked: &str, p: &Paint) -> El 
                 .key(format!("turn-of-{speaker}"))
                 .role("button")
                 .label(format!("Show {speaker}"))
-                .h(20.0)
-                .px(7.0)
+                .h(22.0 * p.text)
+                .px(9.0)
                 .center_y()
-                .radius(p.k.radius.sm)
+                .radius(999.0)
                 .fill(if on { p.c.bg_accent } else { p.c.layer_02 })
                 .border(p.hair, p.c.border_muted)
                 .hover(p.c.hover)
@@ -87,7 +87,7 @@ fn instance_chips(task: &str, speakers: &[&str], picked: &str, p: &Paint) -> El 
                     app.run.inspect.pick = key.clone().map(Pick::Instance);
                 })
                 .child(text(label).font(p.mono(10.0, 500.0)).color(if on {
-                    p.c.text_base
+                    p.c.text_contrast
                 } else {
                     p.c.text_muted
                 })),

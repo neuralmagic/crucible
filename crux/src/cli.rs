@@ -57,6 +57,12 @@ enum Command {
     /// Recurrences: what fires when, and whether each is enabled.
     Schedules(ops::launches::Schedules),
 
+    /// Fire a schedule now instead of at its next window. Its run advances the cursor.
+    ScheduleFire(ops::launches::ScheduleFire),
+
+    /// Launch a schedule once without moving it or its cursor. Costs money against its max_cost.
+    ScheduleTestFire(ops::launches::ScheduleTestFire),
+
     /// Tracker watches: what each sweeps, and whether each is enabled.
     Watches(ops::launches::Watches),
 
@@ -218,6 +224,10 @@ enum Command {
     /// terminal: `pbpaste | crux secret-create NAME --kind opaque`. Prints metadata, never the value.
     SecretCreate(SecretCreateArgs),
 
+    /// Write a managed secret's next version. The value is read from piped stdin, never from an
+    /// argument or a terminal: `crux secret-rotate ID < FILE`. Prints metadata, never the value.
+    SecretRotate(SecretRotateArgs),
+
     /// Bind a secret to a draft, playbook, repo, or domain, so a run at that scope receives it.
     /// One scope flag and one projection flag.
     SecretBind(SecretBindArgs),
@@ -263,6 +273,22 @@ enum Command {
 
     /// Graduate a draft: push its newest compiling version and open the export PR.
     DraftGraduate(ops::drafts::DraftGraduate),
+    #[command(
+        about = "Tunnel a running runner pod's loopback Rex server to localhost through the controller."
+    )]
+    RexAttach(crate::rex_attach::RexAttachArgs),
+    #[command(
+        about = "Install Crucible's Rex command-palette actions into `~/.config/rex` and reload Rex."
+    )]
+    RexSetup(crate::rex_setup::RexSetupArgs),
+    #[command(
+        about = "Watch running runs and dynamically register per-run Rex host tunnels in Rex."
+    )]
+    RexWatch(crate::rex_watch::RexWatchArgs),
+    #[command(
+        about = "Attach the current terminal directly to a running runner pod's tmux session."
+    )]
+    Attach(crate::attach::AttachArgs),
 }
 
 /// The flags of `adopt`. The body comes from a file or stdin rather than an argument by default:
@@ -368,6 +394,25 @@ impl SecretCreateArgs {
     }
 }
 
+/// The flags of `secret-rotate`. The value never appears here: it is read from piped stdin.
+#[derive(Debug, clap::Args)]
+pub struct SecretRotateArgs {
+    /// The secret's id, as `secrets` lists it.
+    id: String,
+    #[arg(long)]
+    json: bool,
+}
+
+impl SecretRotateArgs {
+    fn into_op(self, value: ops::secrets::SecretValue) -> ops::secrets::SecretRotate {
+        ops::secrets::SecretRotate {
+            id: self.id,
+            value,
+            json: self.json,
+        }
+    }
+}
+
 /// The flags of `secret-bind`: one scope flag and one projection flag, which the operation
 /// carries as a kind and a value.
 #[derive(Debug, clap::Args)]
@@ -389,6 +434,12 @@ pub struct SecretBindArgs {
     /// Projection: the absolute path the value is written to.
     #[arg(long, group = "projection")]
     file: Option<String>,
+    #[arg(
+        long,
+        group = "projection",
+        help = "Projection: none. The controller reads a gitlab_token or tekton_kubeconfig for the call targets that name the declared name, and the run never receives it."
+    )]
+    call: bool,
     /// The manifest's `[[secret]] name` this binding satisfies. Defaults to the secret's name.
     #[arg(long)]
     declared_name: Option<String>,
@@ -404,10 +455,11 @@ impl SecretBindArgs {
             (None, None, Some(id)) => ("domain", id),
             _ => bail!("secret-bind needs exactly one of --playbook, --repo, --domain"),
         };
-        let (projection_kind, projection) = match (self.env, self.file) {
-            (Some(name), None) => ("env", name),
-            (None, Some(path)) => ("file", path),
-            _ => bail!("secret-bind needs exactly one of --env, --file"),
+        let (projection_kind, projection) = match (self.env, self.file, self.call) {
+            (Some(name), None, false) => ("env", name),
+            (None, Some(path), false) => ("file", path),
+            (None, None, true) => ("call", self.declared_name.clone().unwrap_or_default()),
+            _ => bail!("secret-bind needs exactly one of --env, --file, --call"),
         };
         Ok(ops::secrets::SecretBind {
             secret_id: self.secret_id,
@@ -442,6 +494,8 @@ pub async fn run() -> Result<()> {
         Command::Runs(op) => op.run(&c).await?,
         Command::Run(op) => op.run(&c).await?,
         Command::Schedules(op) => op.run(&c).await?,
+        Command::ScheduleFire(op) => op.run(&c).await?,
+        Command::ScheduleTestFire(op) => op.run(&c).await?,
         Command::Watches(op) => op.run(&c).await?,
         Command::Watch(op) => op.run(&c).await?,
         Command::Webhooks(op) => op.run(&c).await?,
@@ -506,6 +560,11 @@ pub async fn run() -> Result<()> {
             let value = read_secret_value(&stdin, std::io::IsTerminal::is_terminal(&stdin))?;
             args.into_op(value).run(&c).await?
         }
+        Command::SecretRotate(args) => {
+            let stdin = std::io::stdin();
+            let value = read_secret_value(&stdin, std::io::IsTerminal::is_terminal(&stdin))?;
+            args.into_op(value).run(&c).await?
+        }
         Command::SecretBind(args) => args.into_op()?.run(&c).await?,
         Command::DraftPreview(op) => op.run(&c).await?,
         Command::DraftLaunch(op) => op.run(&c).await?,
@@ -520,6 +579,22 @@ pub async fn run() -> Result<()> {
         Command::BlueprintPrivate(op) => op.run(&c).await?,
         Command::DraftPublish(op) => op.run(&c).await?,
         Command::DraftGraduate(op) => op.run(&c).await?,
+        Command::RexAttach(args) => {
+            crate::rex_attach::run(&cfg, &args).await?;
+            return Ok(());
+        }
+        Command::RexSetup(args) => {
+            crate::rex_setup::run(&args)?;
+            return Ok(());
+        }
+        Command::RexWatch(args) => {
+            crate::rex_watch::run(&cfg, &c, &args).await?;
+            return Ok(());
+        }
+        Command::Attach(args) => {
+            crate::attach::run(&cfg, &args).await?;
+            return Ok(());
+        }
     };
     println!("{}", out.trim_end());
     Ok(())
@@ -529,7 +604,8 @@ pub async fn run() -> Result<()> {
 fn read_secret_value(mut input: impl Read, terminal: bool) -> Result<ops::secrets::SecretValue> {
     if terminal {
         bail!(
-            "pipe the secret value on stdin, e.g. `pbpaste | crux secret-create NAME --kind opaque`"
+            "pipe the secret value on stdin, e.g. `pbpaste | crux secret-create NAME --kind opaque` \
+             or `crux secret-rotate ID < FILE`"
         );
     }
     let mut raw = String::new();
@@ -719,6 +795,25 @@ mod tests {
     }
 
     #[test]
+    fn secret_rotate_takes_an_id_and_no_value_argument() {
+        let cli = Cli::try_parse_from(["crux", "secret-rotate", "01b0", "--json"]).expect("parses");
+        match cli.command {
+            Command::SecretRotate(args) => {
+                assert_eq!(args.id, "01b0");
+                assert!(args.json);
+            }
+            _ => panic!("expected secret-rotate"),
+        }
+        for bad in [
+            vec!["crux", "secret-rotate"],
+            vec!["crux", "secret-rotate", "01b0", "--value", "x"],
+            vec!["crux", "secret-rotate", "01b0", "sk-positional"],
+        ] {
+            assert!(Cli::try_parse_from(&bad).is_err(), "{bad:?} must not parse");
+        }
+    }
+
+    #[test]
     fn a_secret_value_comes_from_a_pipe_and_never_a_terminal() {
         assert!(read_secret_value("ghp_abc\n".as_bytes(), false).is_ok());
         let refused = read_secret_value("ghp_abc\n".as_bytes(), true)
@@ -731,6 +826,43 @@ mod tests {
         assert!(
             read_secret_value("".as_bytes(), false).is_err(),
             "empty is refused"
+        );
+    }
+
+    #[test]
+    fn secret_bind_call_projects_nothing_under_the_declared_name() {
+        let cli = Cli::try_parse_from([
+            "crux",
+            "secret-bind",
+            "01a0",
+            "--playbook",
+            "deploys",
+            "--call",
+            "--declared-name",
+            "bot",
+        ])
+        .expect("parses");
+        let Command::SecretBind(args) = cli.command else {
+            panic!("expected secret-bind");
+        };
+        let op = args.into_op().expect("a call projection");
+        assert_eq!(
+            (op.projection_kind.as_str(), op.projection.as_str()),
+            ("call", "bot")
+        );
+        assert!(
+            Cli::try_parse_from([
+                "crux",
+                "secret-bind",
+                "01a0",
+                "--playbook",
+                "deploys",
+                "--call",
+                "--env",
+                "X"
+            ])
+            .is_err(),
+            "--call is a projection of its own"
         );
     }
 

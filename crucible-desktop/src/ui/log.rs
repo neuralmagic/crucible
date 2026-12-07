@@ -1,13 +1,15 @@
 //! The engine's console, one typed row per line.
 
 use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
-use rune_kit::{SegmentedControl, TextInput};
+use rune_kit::{IconButton, IconButtonVariant, SegmentedControl, TextInput};
 use rune_theme_opencode::icons as oc;
 
-use crate::logline::{Body, Level, LogLine, LogView};
+use crate::logline::{self, Body, Level, LogLine, LogView};
 use crate::session::{TaskState, TaskView, split_name};
-use crate::settings::LogFont;
-use crate::ui::Paint;
+use crate::ui::{Paint, Pane};
+
+pub(crate) mod ink;
+mod node;
 use crate::ui::tasks::{count, state_mark, status_color};
 use crate::unfurl::{self, Block, LogMode};
 use crate::{App, LogSource};
@@ -21,88 +23,83 @@ const BLOCK_SHOWN: usize = 300;
 const TAIL: usize = 3;
 const INDENT: f32 = 16.0;
 
-pub(crate) fn log_pane(
-    transcript: &[LogLine],
-    console: &[LogLine],
-    tasks: &[TaskView],
-    font: LogFont,
-    app: &App,
-    p: &Paint,
-) -> El {
-    let reading = if transcript.is_empty() {
-        LogSource::Console
-    } else {
-        app.log_source
-    };
-    let log = match reading {
-        LogSource::Transcript => transcript,
-        LogSource::Console => console,
-    };
-    let query = app.log_search.text.trim().to_ascii_lowercase();
-    let in_scope = |line: &&LogLine| {
-        app.run
-            .log_task
-            .as_deref()
-            .is_none_or(|task| line.is_for(task))
-            && (query.is_empty() || line.raw.to_ascii_lowercase().contains(&query))
-    };
-    let scoped: Vec<&LogLine> = log.iter().filter(in_scope).collect();
-    let matched: Vec<&LogLine> = scoped
-        .iter()
-        .copied()
-        .filter(|line| app.log_view.keeps(line, app.log_chatter))
-        .collect();
+pub(crate) fn log_pane(pane: &Pane, app: &App, p: &Paint) -> El {
+    let (transcript, console, tasks, font) = (pane.transcript, pane.log, pane.tasks, pane.log_font);
+    if let Some(node) = &app.run.call_node {
+        let log = pane.node_log.filter(|log| log.ask == node.ask);
+        return node::node_log(node, log, &app.run.node_folds, font, p);
+    }
+    let Shown {
+        reading,
+        log,
+        scoped,
+        matched,
+    } = shown(transcript, console, app);
+    let query = app.log_search.text.trim();
 
-    let style = p.sized(TextStyle::new(11.5, 400.0).lh(17.0).family(font.family()));
-    let mode = app
-        .log_mode
-        .unwrap_or_else(|| unfurl::default_mode(&matched));
-    let mut lines = col()
-        .key("log-lines")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(1.0)
-        .px(10.0)
-        .py(8.0)
-        .scroll(ScrollSpec {
-            stick_bottom: app.run.log_task.is_none() && query.is_empty() && mode == LogMode::Stream,
-        })
-        .scroll_anchor()
-        .scroll_edge_fade(8.0);
-    if matched.is_empty() {
-        lines = lines.child(
-            text(if log.is_empty() {
-                "No console output for this run yet."
-            } else {
-                "No lines match."
+    let mode = app.log_mode;
+    let body = if app.settings.log_pager {
+        let raw_lines: Vec<&str> = matched.iter().map(|line| line.raw.as_str()).collect();
+        crate::ui::terminal::log_pager_view(&raw_lines, font.family(), app, p)
+    } else {
+        let style = p.sized(TextStyle::new(11.5, 400.0).lh(17.0).family(font.family()));
+        let mut lines = col()
+            .key("log-lines")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(1.0)
+            .px(10.0)
+            .py(8.0)
+            .scroll(ScrollSpec {
+                stick_bottom: app.run.log_task.is_none()
+                    && query.is_empty()
+                    && mode == LogMode::Stream,
             })
-            .font(p.k.ty.ui)
-            .color(p.c.text_muted)
-            .py(4.0),
-        );
-    }
-    match mode {
-        LogMode::Stream => {
-            for line in matched.iter().skip(matched.len().saturating_sub(SHOWN)) {
-                let row = line_row(line, style, app.run.log_task.is_some(), p);
-                lines = lines.child(keyed(row, log, line));
+            .scroll_anchor()
+            .scroll_edge_fade(8.0);
+        if matched.is_empty() {
+            lines = lines.child(
+                text(if log.is_empty() {
+                    "No console output for this run yet."
+                } else {
+                    "No lines match."
+                })
+                .font(p.k.ty.ui)
+                .color(p.c.text_muted)
+                .py(4.0),
+            );
+        }
+        match mode {
+            LogMode::Stream => {
+                for line in matched.iter().skip(matched.len().saturating_sub(SHOWN)) {
+                    let row = line_row(line, style, app.run.log_task.is_some(), p);
+                    lines = lines.child(keyed(row, log, line));
+                }
+            }
+            LogMode::ByTask => {
+                let blocks = Blocks {
+                    log,
+                    tasks,
+                    app,
+                    style,
+                    p,
+                };
+                let plan: Vec<&str> = tasks.iter().map(|task| task.name.as_str()).collect();
+                for block in unfurl::blocks(&matched, &plan) {
+                    lines = lines.children(blocks.rows(&block, 0));
+                }
             }
         }
-        LogMode::ByTask => {
-            let blocks = Blocks {
-                log,
-                tasks,
-                app,
-                style,
-                p,
-            };
-            let plan: Vec<&str> = tasks.iter().map(|task| task.name.as_str()).collect();
-            for block in unfurl::blocks(&matched, &plan) {
-                lines = lines.children(blocks.rows(&block, 0));
-            }
-        }
-    }
+        p.k.scroll_bar(lines)
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .radius(p.k.radius.md)
+            .fill(p.c.layer_01)
+            .border(p.hair, p.c.border_muted)
+            .clip_rounded(p.k.radius.md)
+    };
 
     col()
         .key("log")
@@ -117,20 +114,67 @@ pub(crate) fn log_pane(
                 .gap(8.0)
                 .center_y()
                 .child(scope_row(app, p).grow(1.0).min_w(0.0))
-                .child(modes(mode, p))
-                .children((!transcript.is_empty()).then(|| sources(reading, p))),
+                .children((!app.settings.log_pager).then(|| modes(mode, p)))
+                .children((!transcript.is_empty()).then(|| sources(reading, p)))
+                .child(copy_button(p)),
         )
         .children((!log.is_empty()).then(|| views(&scoped, app, p)))
-        .child(
-            p.k.scroll_bar(lines)
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .radius(p.k.radius.md)
-                .fill(p.c.layer_01)
-                .border(p.hair, p.c.border_muted)
-                .clip_rounded(p.k.radius.md),
-        )
+        .child(body)
+}
+
+/// The lines the pane reads from, and the ones its task, filter and view keep.
+struct Shown<'a> {
+    reading: LogSource,
+    log: &'a [LogLine],
+    scoped: Vec<&'a LogLine>,
+    matched: Vec<&'a LogLine>,
+}
+
+fn shown<'a>(transcript: &'a [LogLine], console: &'a [LogLine], app: &App) -> Shown<'a> {
+    let reading = if transcript.is_empty() {
+        LogSource::Console
+    } else {
+        app.log_source
+    };
+    let log = match reading {
+        LogSource::Transcript => transcript,
+        LogSource::Console => console,
+    };
+    let query = app.log_search.text.trim().to_ascii_lowercase();
+    let scoped: Vec<&LogLine> = log
+        .iter()
+        .filter(|line| {
+            app.run
+                .log_task
+                .as_deref()
+                .is_none_or(|task| line.is_for(task))
+                && (query.is_empty() || line.raw.to_ascii_lowercase().contains(&query))
+        })
+        .collect();
+    let matched = scoped
+        .iter()
+        .copied()
+        .filter(|line| app.log_view.keeps(line, app.log_chatter))
+        .collect();
+    Shown {
+        reading,
+        log,
+        scoped,
+        matched,
+    }
+}
+
+/// Copies every line the pane's task, filter and view keep, drawn or not.
+fn copy_button(p: &Paint) -> El {
+    IconButton::new(&oc::COPY)
+        .variant(IconButtonVariant::GhostMuted)
+        .label("Copy log")
+        .on_press_tx(|app: &mut App, tx: &mut Tx| {
+            let (transcript, console) = app.log_lines();
+            tx.copy(logline::copy_text(shown(transcript, console, app).matched));
+        })
+        .build(p.k)
+        .key("log-copy")
 }
 
 /// One stream, or a block per task.
@@ -142,7 +186,7 @@ fn modes(mode: LogMode, p: &Paint) -> El {
     )
     .label("Log layout")
     .width(Some(150.0))
-    .on_pick(|app: &mut App, i: usize, _: &mut Tx| app.log_mode = Some(MODES[i]))
+    .on_pick(|app: &mut App, i: usize, _: &mut Tx| app.log_mode = MODES[i])
     .build(p.k)
     .key("log-modes")
 }
@@ -360,12 +404,12 @@ fn scope_row(app: &App, p: &Paint) -> El {
                 .key("log-task")
                 .role("button")
                 .label(format!("Stop showing only {task}"))
-                .h(28.0)
-                .pl(8.0)
-                .pr(4.0)
+                .h(26.0 * p.text)
+                .pl(10.0)
+                .pr(6.0)
                 .gap(4.0)
                 .center_y()
-                .radius(p.k.radius.md)
+                .radius(999.0)
                 .fill(p.c.layer_03)
                 .hover(p.c.hover)
                 .focusable(true)
@@ -400,10 +444,10 @@ fn toggle(
         .role("button")
         .label(label.to_string())
         .checked(selected)
-        .h(22.0)
-        .px(8.0)
+        .h(22.0 * p.text)
+        .px(9.0)
         .center()
-        .radius(p.k.radius.md)
+        .radius(999.0)
         .fill(if selected {
             p.c.layer_03
         } else {
@@ -462,9 +506,14 @@ fn line_row(line: &LogLine, style: TextStyle, scoped: bool, p: &Paint) -> El {
                 .w(52.0),
         );
     }
+    let spans = match line.body {
+        Body::Output { .. } | Body::Job(_) | Body::Plain(_) => ink::spans(&line.runs, ink, p.dark),
+        _ => Vec::new(),
+    };
     let content = text(content)
         .font(style)
         .color(ink)
+        .spans(spans)
         .grow(1.0)
         .min_w(0.0)
         .selectable(true)
@@ -478,7 +527,7 @@ fn line_row(line: &LogLine, style: TextStyle, scoped: bool, p: &Paint) -> El {
 }
 
 /// The tag, its colour, the text and its colour for one line.
-pub(crate) fn parts(line: &LogLine, p: &Paint) -> (Option<&'static str>, Color, String, Color) {
+fn parts(line: &LogLine, p: &Paint) -> (Option<&'static str>, Color, String, Color) {
     let dim = p.c.text_muted;
     match &line.body {
         Body::Tool {
@@ -592,6 +641,7 @@ pub(crate) fn parts(line: &LogLine, p: &Paint) -> (Option<&'static str>, Color, 
             text,
         } => (Some("OUT"), dim, text.clone(), p.c.text_base),
         Body::Output { stderr: true, text } => (Some("ERR"), p.live, text.clone(), p.c.text_base),
+        Body::Job(text) => (None, dim, text.clone(), p.c.text_base),
         Body::Plain(text) => (None, dim, text.clone(), dim),
     }
 }

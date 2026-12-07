@@ -5,11 +5,13 @@
 
 use crate::caller::Manager;
 use crate::caller::{Launcher, NameError, RunId};
+use crate::collector::Collector;
 use crate::profile::Profile;
 use crucible_mcp_auth::kube::{GROUPS_CLAIM, USER_CLAIM};
 use crucible_mcp_auth::principal::Principal;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 pub const DEFAULT_LABEL_DOMAIN: &str = "crucible.dev";
 pub const QUEUE_LABEL: &str = "kueue.x-k8s.io/queue-name";
@@ -20,6 +22,9 @@ pub const DEFAULT_MANAGER: &str = "crucible-kueue";
 pub const RUN_ID_CLAIM: &str = "run_id";
 pub const NAMESPACE_CLAIM: &str = "namespace";
 pub const NAMESPACES_CLAIM: &str = "namespaces";
+/// A run token's own pull secrets, each `name=registry`: Secrets its issuer placed in
+/// [`Config::run_pull_secret_namespace`].
+pub const PULL_SECRETS_CLAIM: &str = "pull_secrets";
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -35,8 +40,18 @@ pub struct Config {
     /// The image pull secrets a pod template may name, and the ones the server adds itself to a
     /// pod whose image is on their registries; none when empty.
     pub pull_secrets: Vec<PullSecret>,
+    /// The namespace run tokens' `pull_secrets` claims name Secrets in. The server copies one
+    /// beside each workload that pulls with it. `None`: the claim is ignored.
+    pub run_pull_secret_namespace: Option<String>,
+    /// The StorageClasses a volume claim template may name. With none, a claim names none and
+    /// takes the cluster's default class.
+    pub storage_classes: BTreeSet<String>,
     /// The cluster's DNS domain, for the host an exposed workload's Service is reached at.
     pub cluster_domain: String,
+    /// The collector added to a Job planned with `results`. `None`: `results` is refused.
+    pub results: Option<Collector>,
+    pub cluster_hardware: Vec<crate::hardware::ClusterAccelerator>,
+    pub storage_class_details: Vec<crate::hardware::StorageClassInfo>,
 }
 
 /// The DNS domain of a cluster that names none.
@@ -127,6 +142,20 @@ fn repository_of(image: &str) -> String {
     }
 }
 
+impl Config {
+    /// This configuration offering `copies` beside its own pull secrets.
+    pub fn offering(&self, copies: Vec<PullSecret>) -> std::borrow::Cow<'_, Config> {
+        if copies.is_empty() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let offered = self.pull_secrets.iter().cloned().chain(copies).collect();
+        std::borrow::Cow::Owned(Config {
+            pull_secrets: merge_pull_secrets(offered),
+            ..self.clone()
+        })
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -139,7 +168,12 @@ impl Default for Config {
             hardware: Hardware::default(),
             namespaces: Vec::new(),
             pull_secrets: Vec::new(),
+            run_pull_secret_namespace: None,
+            storage_classes: BTreeSet::new(),
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_string(),
+            results: None,
+            cluster_hardware: Vec::new(),
+            storage_class_details: Vec::new(),
         }
     }
 }
@@ -244,6 +278,7 @@ pub struct Hardware {
     /// Extended resource names; a trailing `*` matches a prefix (`nvidia.com/mig-*`).
     pub resources: Vec<String>,
     pub product_labels: Vec<String>,
+    pub driver_labels: Vec<String>,
 }
 
 impl Default for Hardware {
@@ -266,6 +301,7 @@ impl Default for Hardware {
             ]
             .map(String::from)
             .to_vec(),
+            driver_labels: vec!["nvidia.com/cuda.driver-version.full".into()],
         }
     }
 }

@@ -12,6 +12,8 @@
 //! - [`server`] is the MCP tool surface, which the controller serves in process at `/mcp`.
 
 #[cfg(feature = "cli")]
+pub mod attach;
+#[cfg(feature = "cli")]
 pub mod cli;
 pub mod client;
 pub mod config;
@@ -20,6 +22,12 @@ pub mod dto;
 pub mod ops;
 #[cfg(feature = "cli")]
 pub mod render;
+#[cfg(feature = "cli")]
+pub mod rex_attach;
+#[cfg(feature = "cli")]
+pub mod rex_setup;
+#[cfg(feature = "cli")]
+pub mod rex_watch;
 #[cfg(feature = "cli")]
 pub mod server;
 pub mod sse;

@@ -22,8 +22,8 @@ impl App {
                 self.show_pane(kind);
                 self.pane_focus = Some(kind);
             }
-            Command::LogStream => self.log_mode = Some(LogMode::Stream),
-            Command::LogByTask => self.log_mode = Some(LogMode::ByTask),
+            Command::LogStream => self.log_mode = LogMode::Stream,
+            Command::LogByTask => self.log_mode = LogMode::ByTask,
             Command::CopyLink => {
                 if let Some(link) = self.link_here(self.run.expanded.as_deref()) {
                     tx.copy(link.url());
@@ -109,13 +109,8 @@ impl App {
     /// What the palette offers now: the open run's tasks, the commands, playbooks and packs.
     pub fn palette_entries(&self) -> Vec<Entry> {
         let tasks: Vec<&str> = self.run_tasks().iter().map(|t| t.name.as_str()).collect();
-        let playbooks: Vec<&str> = self
-            .remote
-            .live
-            .playbooks(&self.launch_filter())
-            .into_iter()
-            .map(|p| p.id.as_str())
-            .collect();
+        let rows = self.visible_rows();
+        let playbooks: Vec<&str> = rows.iter().map(|row| row.id()).collect();
         let packs: Vec<&str> = self.packs.iter().map(|p| p.name.as_str()).collect();
         let profiles: Vec<String> = crate::profile::usable(&self.settings)
             .into_keys()
@@ -258,8 +253,18 @@ impl App {
 /// Return goes through the field's submit.
 pub fn palette_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
-        Key::Up => app.step_palette(-1),
-        Key::Down => app.step_palette(1),
+        Key::Up => {
+            app.step_palette(-1);
+            if let Some(open) = &app.palette {
+                tx.scroll_into_view_in("palette-list", format!("palette-{}", open.selected));
+            }
+        }
+        Key::Down => {
+            app.step_palette(1);
+            if let Some(open) = &app.palette {
+                tx.scroll_into_view_in("palette-list", format!("palette-{}", open.selected));
+            }
+        }
         Key::Escape => app.palette = None,
         _ if pressed(tx, ev).is_some_and(|s| app.keymap.command(&s) == Some(Command::Palette)) => {
             app.palette = None;
@@ -272,8 +277,18 @@ pub fn palette_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// The finder field's keys: the arrows move through hits, Escape and the finder's own key close it.
 pub fn finder_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
-        Key::Up => app.step_finder(-1),
-        Key::Down => app.step_finder(1),
+        Key::Up => {
+            app.step_finder(-1);
+            if let Some(open) = &app.remote.finder {
+                tx.scroll_into_view_in("finder-list", format!("finder-hit-{}", open.selected));
+            }
+        }
+        Key::Down => {
+            app.step_finder(1);
+            if let Some(open) = &app.remote.finder {
+                tx.scroll_into_view_in("finder-list", format!("finder-hit-{}", open.selected));
+            }
+        }
         Key::Escape => app.remote.finder = None,
         _ if pressed(tx, ev).is_some_and(|s| app.keymap.command(&s) == Some(Command::Search)) => {
             app.remote.finder = None;

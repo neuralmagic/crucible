@@ -44,6 +44,10 @@ pub trait PodDispatcher: Send + Sync {
     async fn create_secret(&self, _cluster: &str, _namespace: &str, _secret: Secret) -> Result<()> {
         Ok(())
     }
+    /// Delete the Secret `name`. One that is already gone is success. The default no-ops.
+    async fn delete_secret(&self, _cluster: &str, _namespace: &str, _name: &str) -> Result<()> {
+        Ok(())
+    }
     /// Replace one key of an existing Secret. The default refuses.
     async fn set_secret_value(
         &self,
@@ -54,6 +58,15 @@ pub trait PodDispatcher: Send + Sync {
         _value: &str,
     ) -> Result<()> {
         Err(Unsupported::SecretValues.into())
+    }
+    /// The `names` that no Secret in `namespace` carries. The default finds none missing.
+    async fn missing_secrets(
+        &self,
+        _cluster: &str,
+        _namespace: &str,
+        _names: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
+        Ok(BTreeSet::new())
     }
     /// Create a Service, returning it as the API server stored it, its `spec.clusterIP` assigned.
     /// Only an isolated run gateway needs one, so the default refuses.
@@ -105,6 +118,18 @@ pub trait PodDispatcher: Send + Sync {
     ) -> Result<()> {
         Ok(())
     }
+    async fn delete_jobs(&self, _cluster: &str, _namespace: &str, _selector: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn active_job_label_values(
+        &self,
+        _cluster: &str,
+        _namespace: &str,
+        _selector: &str,
+        _label: &str,
+    ) -> Result<BTreeSet<String>> {
+        Ok(BTreeSet::new())
+    }
     /// The values of `label` on the Pods, Services, Secrets, and NetworkPolicies in `namespace`
     /// that match the label `selector`. The default finds none.
     async fn selected_label_values(
@@ -131,6 +156,9 @@ pub trait PodDispatcher: Send + Sync {
     /// delegates to the cluster registry.
     async fn pod_namespace(&self, _cluster: &str, hub_namespace: &str) -> Result<String> {
         Ok(hub_namespace.to_string())
+    }
+    fn reaches(&self, _cluster: &str) -> bool {
+        true
     }
 }
 

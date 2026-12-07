@@ -201,6 +201,17 @@ pub struct PlanTaskWire {
     /// What a `command` or `evaluate` task runs, as the pack wrote it; empty for other kinds.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<PlanCallWire>,
+}
+
+/// A call task's target as the plan names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanCallWire {
+    pub alias: crate::calls::CallAlias,
+    pub target: crate::calls::CallKind,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub params: std::collections::BTreeMap<String, String>,
 }
 
 fn write_revise_targets<S: serde::Serializer>(targets: &[String], s: S) -> Result<S::Ok, S::Error> {
@@ -617,6 +628,17 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reused_from: Option<String>,
     },
+    CallDispatched {
+        task: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance: Option<String>,
+        attempt: u32,
+        alias: crate::calls::CallAlias,
+        call: crate::calls::CallId,
+        handle: crate::calls::TargetHandle,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<crate::calls::NodeLink>,
+    },
     /// What this run records for its launch series, emitted once before `Shutdown` by a playbook
     /// run. The orchestrator copies it into the record later runs of the series receive.
     HistoryEntry {
@@ -783,6 +805,25 @@ pub fn encode(ev: &SessionEvent) -> String {
     })
 }
 
+/// Encode one agent event as its `agent` envelope without owning the event; byte-identical to
+/// [`encode`] on `SessionEvent::Agent`.
+pub fn encode_agent(event: &AgentEvent) -> String {
+    #[derive(Serialize)]
+    struct Ref<'a> {
+        v: u8,
+        kind: &'static str,
+        event: &'a AgentEvent,
+    }
+    serde_json::to_string(&Ref {
+        v: WIRE_VERSION,
+        kind: "agent",
+        event,
+    })
+    .unwrap_or_else(|e| {
+        format!(r#"{{"v":{WIRE_VERSION},"kind":"note","msg":"encode error: {e}"}}"#)
+    })
+}
+
 /// Decode one NDJSON line. Returns `None` for blank or torn/partial lines so a tailing
 /// reader can skip them.
 pub fn decode(line: &str) -> Option<SessionEvent> {
@@ -795,6 +836,24 @@ pub fn decode(line: &str) -> Option<SessionEvent> {
 
 #[cfg(test)]
 mod tests {
+    use super::encode_agent;
+
+    #[test]
+    fn encode_agent_is_the_owned_agent_envelope_byte_for_byte() {
+        let ev = AgentEvent::Tool {
+            name: "Bash".into(),
+            summary: "$ ls".into(),
+            subagent: false,
+            input: Some(serde_json::json!({ "command": "ls" })),
+            result: None,
+            failed: false,
+        };
+        assert_eq!(
+            encode_agent(&ev),
+            encode(&SessionEvent::Agent { event: ev.clone() })
+        );
+    }
+
     use super::*;
     use crate::event::{ModelUsage, RawStream, Tokens};
     use crate::identity::{ComponentIdentity, RigIdentity};
@@ -967,6 +1026,20 @@ mod tests {
                 request: "0199c0de-7a11-71ec-9a1b-3f0f5b6a1c22".into(),
                 evidence_digest: "sha256:ab12".into(),
                 expires_at: "2026-10-06T18:00:00Z".into(),
+            },
+            SessionEvent::CallDispatched {
+                task: "ship".into(),
+                instance: Some("pr-7".into()),
+                attempt: 1,
+                alias: crate::calls::CallAlias::parse("release").expect("alias"),
+                call: crate::calls::CallId("c-1".into()),
+                handle: crate::calls::TargetHandle::Playbook {
+                    run: "run-2".into(),
+                },
+                link: Some(crate::calls::NodeLink::Run {
+                    run: "run-2".into(),
+                    task: None,
+                }),
             },
             SessionEvent::Recovery {
                 class: RecoveryClass::DiedMidTurn,
@@ -1172,6 +1245,11 @@ mod tests {
                 history_depth: 5,
                 definition: String::new(),
                 optional: Vec::new(),
+                call: Some(PlanCallWire {
+                    alias: crate::calls::CallAlias::parse("release").expect("alias"),
+                    target: crate::calls::CallKind::GithubWorkflow,
+                    params: [("version".to_string(), "build".to_string())].into(),
+                }),
             }],
             history_record: "propose-a".into(),
         });
@@ -1250,6 +1328,7 @@ mod tests {
             definition: String::new(),
             command: String::new(),
             optional: Vec::new(),
+            call: None,
         };
         let written = |revise: Vec<String>| {
             serde_json::to_value(task(revise)).expect("encodes")["revise"].clone()

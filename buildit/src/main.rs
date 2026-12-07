@@ -14,6 +14,7 @@ mod oci;
 mod pod;
 mod sandbox;
 mod schedule;
+mod skill;
 mod step;
 mod task;
 
@@ -150,6 +151,9 @@ pub struct LogsArgs {
     /// Output cap in bytes (default 16384, max 65536)
     #[arg(long)]
     pub max_bytes: Option<u64>,
+    /// Print the log verbatim from this byte offset instead of lines; continue from next_offset until eof
+    #[arg(long, conflicts_with_all = ["grep", "from_line", "to_line", "tail"])]
+    pub offset: Option<u64>,
     #[command(flatten)]
     pub server: ServerArg,
 }
@@ -245,10 +249,11 @@ pub struct BuildArgs {
     #[arg(long, requires = "server", conflicts_with = "image")]
     pub no_wait: bool,
     /// A cache every RUN step sees at PATH, kept for the sandbox's later builds; `:cluster` also
-    /// keeps it in the server's shared cache; repeatable
+    /// keeps it in the server's shared cache, and `:newest` restores the newest snapshot when
+    /// none has its --cache-key; repeatable
     #[arg(
         long = "cache",
-        value_name = "NAME=PATH[:ro][:cluster]",
+        value_name = "NAME=PATH[:ro][:cluster][:newest]",
         value_parser = parse_cache,
         requires = "server",
         conflicts_with = "image"
@@ -269,6 +274,10 @@ pub struct BuildArgs {
     /// What builds the Dockerfile on the server (default the server's); buildkit is experimental
     #[arg(long, value_enum, requires = "server", conflicts_with_all = ["image", "base"])]
     pub builder: Option<jobs::Builder>,
+    /// How the layers the build adds are compressed (default gzip); zstd needs --builder buildkit
+    /// or a server that defaults to it
+    #[arg(long, value_enum, requires = "server", conflicts_with_all = ["image", "base"])]
+    pub compression: Option<jobs::Compression>,
     /// Run --script in this image instead of building the Dockerfile; the build is the image plus
     /// --path as one new layer
     #[arg(long, requires_all = ["server", "script", "path"], conflicts_with = "image")]
@@ -286,8 +295,9 @@ pub struct BuildArgs {
 fn parse_cache(raw: &str) -> Result<mcp::CacheSpec, String> {
     let (name, mut path) = raw
         .split_once('=')
-        .ok_or_else(|| format!("{raw:?} is not NAME=PATH[:ro][:cluster]"))?;
+        .ok_or_else(|| format!("{raw:?} is not NAME=PATH[:ro][:cluster][:newest]"))?;
     let mut read_only = false;
+    let mut restore_newest = false;
     let mut scope = crate::mcp::CacheScope::Pod;
     loop {
         if let Some(rest) = path.strip_suffix(":ro") {
@@ -295,6 +305,9 @@ fn parse_cache(raw: &str) -> Result<mcp::CacheSpec, String> {
             path = rest;
         } else if let Some(rest) = path.strip_suffix(":cluster") {
             scope = crate::mcp::CacheScope::Cluster;
+            path = rest;
+        } else if let Some(rest) = path.strip_suffix(":newest") {
+            restore_newest = true;
             path = rest;
         } else {
             break;
@@ -306,6 +319,7 @@ fn parse_cache(raw: &str) -> Result<mcp::CacheSpec, String> {
         read_only,
         scope,
         key: Vec::new(),
+        restore_newest,
     })
 }
 
@@ -382,6 +396,7 @@ impl BuildArgs {
             caches,
             ccache: self.ccache,
             builder: self.builder,
+            compression: self.compression,
             base: self.base.clone(),
             script: self.script.clone(),
             path: self.path.clone(),
@@ -435,11 +450,6 @@ async fn remote(socket: &std::path::Path, call: Result<Call>) -> ExitCode {
 
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
-    // kube wants ring, oci-client's deps drag in aws-lc-rs; with both in the
-    // tree rustls refuses to guess, so pick ring explicitly
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .map_err(|_| anyhow::anyhow!("installing rustls crypto provider"))?;
     // stderr for logs, stdout stays clean for the digest-pinned ref
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -501,7 +511,10 @@ async fn main() -> Result<ExitCode> {
             }
         }
         Cmd::Status { build_id, server } => {
-            let call = Call::Status(StatusParams { build_id });
+            let call = Call::Status(StatusParams {
+                build_id,
+                wait_seconds: None,
+            });
             return Ok(remote(&server.server, Ok(call)).await);
         }
         Cmd::Run(args) => {
@@ -534,6 +547,7 @@ async fn main() -> Result<ExitCode> {
                 to_line,
                 tail,
                 max_bytes,
+                offset,
                 server,
             } = *args;
             let call = Call::Logs(LogsParams {
@@ -545,6 +559,7 @@ async fn main() -> Result<ExitCode> {
                 to_line,
                 tail_lines: tail,
                 max_bytes,
+                offset,
             });
             return Ok(remote(&server.server, Ok(call)).await);
         }
@@ -595,6 +610,57 @@ mod tests {
     }
 
     #[test]
+    fn the_server_caches_buildkit_layers_in_the_registry_as_zstd_unless_told_otherwise() {
+        let server = |extra: &[&str]| {
+            let argv = [&["mcp", "--tokens-file", "/t"], extra].concat();
+            match parse(&argv) {
+                Ok(Cmd::Mcp(args)) => (args.layer_cache, args.layer_compression),
+                Ok(_) => panic!("not the server"),
+                Err(e) => panic!("{e}"),
+            }
+        };
+        use crate::jobs::{Compression, LayerCache};
+        assert_eq!(server(&[]), (LayerCache::Registry, Compression::Zstd));
+        assert_eq!(
+            server(&["--layer-cache", "off", "--layer-compression", "gzip"]),
+            (LayerCache::Off, Compression::Gzip)
+        );
+        assert_eq!(
+            server(&["--layer-compression", "uncompressed"]).1,
+            Compression::Uncompressed
+        );
+        assert!(refused(&["mcp", "--tokens-file", "/t", "--layer-cache", "s3"]).contains("s3"));
+    }
+
+    #[test]
+    fn a_server_build_may_ask_for_zstd_layers() {
+        use crate::jobs::Compression;
+        let build = |extra: &[&str]| {
+            let argv = [&["build", "--server", "/s", "-c", "."], extra].concat();
+            match parse(&argv) {
+                Ok(Cmd::Build(args)) => args.params().unwrap().compression,
+                _ => panic!("{argv:?} is a server build"),
+            }
+        };
+        assert_eq!(build(&[]), None);
+        assert_eq!(build(&["--compression", "zstd"]), Some(Compression::Zstd));
+        assert_eq!(build(&["--compression", "gzip"]), Some(Compression::Gzip));
+        assert!(refused(&["build", "--server", "/s", "--compression", "lz4"]).contains("lz4"));
+        assert!(refused(&["build", "img:t", "--compression", "zstd"]).contains("--compression"));
+        let layer = ["--base", "b:1", "--script", "make", "--path", "/src"];
+        assert!(
+            refused(
+                &[
+                    &["build", "--server", "/s", "--compression", "zstd"],
+                    &layer[..]
+                ]
+                .concat()
+            )
+            .contains("--base")
+        );
+    }
+
+    #[test]
     fn a_server_build_declares_caches_as_name_path_and_mode() {
         let Ok(Cmd::Build(args)) = parse(&[
             "build",
@@ -638,11 +704,15 @@ mod tests {
             "--cache",
             "pinned=/opt/pinned:ro:cluster",
             "--cache",
+            "objs=/src/vllm/build:cluster:newest",
+            "--cache",
             "ccache=/root/.cache/ccache",
             "--cache-key",
             "deps=vllm/CMakeLists.txt",
             "--cache-key",
             "deps=vllm/cmake/external_projects",
+            "--cache-key",
+            "objs=vllm/CMakeLists.txt",
         ]) else {
             panic!("a server build with cluster caches parses")
         };
@@ -655,6 +725,7 @@ mod tests {
                 (c.name.as_str(), c.path.as_str(), c.read_only, c.scope, key)
             })
             .collect();
+        let cluster = crate::mcp::CacheScope::Cluster;
         assert_eq!(
             caches,
             [
@@ -662,15 +733,16 @@ mod tests {
                     "deps",
                     "/src/vllm/.deps",
                     false,
-                    crate::mcp::CacheScope::Cluster,
+                    cluster,
                     vec!["vllm/CMakeLists.txt", "vllm/cmake/external_projects"]
                 ),
+                ("pinned", "/opt/pinned", true, cluster, vec![]),
                 (
-                    "pinned",
-                    "/opt/pinned",
-                    true,
-                    crate::mcp::CacheScope::Cluster,
-                    vec![]
+                    "objs",
+                    "/src/vllm/build",
+                    false,
+                    cluster,
+                    vec!["vllm/CMakeLists.txt"]
                 ),
                 (
                     "ccache",
@@ -681,6 +753,8 @@ mod tests {
                 ),
             ]
         );
+        let newest: Vec<bool> = params.caches.iter().map(|c| c.restore_newest).collect();
+        assert_eq!(newest, [false, false, true, false]);
         let Ok(Cmd::Build(stray)) = parse(&[
             "build",
             "--server",

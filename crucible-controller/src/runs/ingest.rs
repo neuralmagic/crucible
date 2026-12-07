@@ -366,7 +366,7 @@ fn is_folded_instance(task: &str, results: &[TaskResult]) -> bool {
 
 /// Fold a session log's NDJSON into a [`ParsedRun`]. Torn/blank/foreign lines are skipped (a
 /// tailing reader's discipline), so a partially-written log still yields whatever completed.
-fn parse_session(content: &str) -> ParsedRun {
+pub(crate) fn parse_session(content: &str) -> ParsedRun {
     let mut run = ParsedRun::default();
     for line in content.lines() {
         let line = line.trim();

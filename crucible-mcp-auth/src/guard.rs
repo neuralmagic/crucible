@@ -9,7 +9,7 @@
 //! server executes exactly what was decided on. `tools/list` responses (JSON or SSE) have injected
 //! parameters removed from each tool's `inputSchema`.
 
-use crate::access::{AccessCheck, AccessReview, AccessRules, Call, ReviewError};
+use crate::access::{AccessCheck, AccessReview, AccessRules, Call, CallHook, ReviewError};
 use crate::policy::{Refusal, ToolPolicy};
 use crate::principal::Principal;
 use crate::server::{AuthError, ResourceServer};
@@ -41,6 +41,7 @@ pub struct PolicyGuard {
     pub server: Option<Arc<ResourceServer>>,
     /// Reviews access checks. A call that needs one without a reviewer is refused.
     pub reviewer: Option<Arc<dyn AccessReview>>,
+    pub hooks: Vec<Arc<dyn CallHook>>,
 }
 
 pub async fn enforce(State(guard): State<Arc<PolicyGuard>>, req: Request, next: Next) -> Response {
@@ -66,7 +67,7 @@ pub async fn enforce(State(guard): State<Arc<PolicyGuard>>, req: Request, next: 
     }
     let method = mcp_message::method(&message).map(str::to_string);
     let hide = match method.as_deref() {
-        Some(TOOLS_LIST) => !guard.policy.hides_nothing(),
+        Some(TOOLS_LIST) => !guard.policy.hides_nothing() || !guard.hooks.is_empty(),
         Some(method)
             if PROTOCOL_METHODS.contains(&method) || method.starts_with("notifications/") =>
         {
@@ -96,7 +97,7 @@ pub async fn enforce(State(guard): State<Arc<PolicyGuard>>, req: Request, next: 
     parts.headers.remove(header::CONTENT_LENGTH);
     let response = next.run(Request::from_parts(parts, Body::from(body))).await;
     if hide {
-        return hide_injected(&guard.policy, response).await;
+        return hide_injected(&guard.policy, &guard.hooks, response).await;
     }
     response
 }
@@ -149,17 +150,27 @@ async fn decide(
     principal: &Principal,
     method: &str,
 ) -> Result<(), Refusal> {
-    let checks = if method == TOOLS_CALL {
-        let (tool, args) = mcp_message::tool_call(message)?;
-        require(
-            principal,
-            &tool,
-            guard.rules.scopes(&Call::Tool { name: &tool, args })?,
-        )?;
-        guard.policy.apply(&tool, args, &principal.claims)?;
-        guard
-            .rules
-            .checks(&Call::Tool { name: &tool, args }, principal)?
+    if method == TOOLS_CALL {
+        let checks = {
+            let (tool, args) = mcp_message::tool_call(message)?;
+            require(
+                principal,
+                &tool,
+                guard.rules.scopes(&Call::Tool { name: &tool, args })?,
+            )?;
+            guard.policy.apply(&tool, args, &principal.claims)?;
+            guard
+                .rules
+                .checks(&Call::Tool { name: &tool, args }, principal)?
+        };
+        review(guard.reviewer.as_deref(), principal, &checks).await?;
+        if !guard.hooks.is_empty() {
+            let (tool, args) = mcp_message::tool_call(message)?;
+            for hook in &guard.hooks {
+                hook.before_call(principal, &tool, args).await?;
+            }
+        }
+        Ok(())
     } else {
         let params = message.get("params").unwrap_or(&Value::Null);
         let call = Call::Method {
@@ -167,9 +178,9 @@ async fn decide(
             params,
         };
         require(principal, method, guard.rules.scopes(&call)?)?;
-        guard.rules.checks(&call, principal)?
-    };
-    review(guard.reviewer.as_deref(), principal, &checks).await
+        let checks = guard.rules.checks(&call, principal)?;
+        review(guard.reviewer.as_deref(), principal, &checks).await
+    }
 }
 
 fn require(principal: &Principal, call: &str, scopes: &[&str]) -> Result<(), Refusal> {
@@ -235,7 +246,11 @@ fn plain(status: StatusCode, message: &'static str) -> Response {
     (status, axum::Json(json!({"error": message}))).into_response()
 }
 
-async fn hide_injected(policy: &ToolPolicy, response: Response) -> Response {
+async fn hide_injected(
+    policy: &ToolPolicy,
+    hooks: &[Arc<dyn CallHook>],
+    response: Response,
+) -> Response {
     let (mut parts, body) = response.into_parts();
     let Ok(bytes) = to_bytes(body, BODY_LIMIT).await else {
         return plain(
@@ -249,9 +264,9 @@ async fn hide_injected(policy: &ToolPolicy, response: Response) -> Response {
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     let rewritten = if content_type.starts_with("text/event-stream") {
-        rewrite_sse(policy, &bytes)
+        rewrite_sse(policy, hooks, &bytes)
     } else {
-        rewrite_json(policy, &bytes)
+        rewrite_json(policy, hooks, &bytes)
     };
     match rewritten {
         Some(body) => {
@@ -263,7 +278,7 @@ async fn hide_injected(policy: &ToolPolicy, response: Response) -> Response {
 }
 
 /// Hide injected parameters in a `tools/list` result; false if `message` is not one.
-fn rewrite_message(policy: &ToolPolicy, message: &mut Value) -> bool {
+fn rewrite_message(policy: &ToolPolicy, hooks: &[Arc<dyn CallHook>], message: &mut Value) -> bool {
     let Some(tools) = mcp_message::listed_tools(message) else {
         return false;
     };
@@ -274,21 +289,28 @@ fn rewrite_message(policy: &ToolPolicy, message: &mut Value) -> bool {
             tool.get_mut("inputSchema").and_then(Value::as_object_mut),
         ) {
             policy.hide_injected(&name, schema);
+            for hook in hooks {
+                hook.filter_schema(&name, schema);
+            }
         }
     }
     true
 }
 
-fn rewrite_json(policy: &ToolPolicy, bytes: &Bytes) -> Option<Vec<u8>> {
+fn rewrite_json(
+    policy: &ToolPolicy,
+    hooks: &[Arc<dyn CallHook>],
+    bytes: &Bytes,
+) -> Option<Vec<u8>> {
     let mut message: Value = serde_json::from_slice(bytes).ok()?;
-    if !rewrite_message(policy, &mut message) {
+    if !rewrite_message(policy, hooks, &mut message) {
         return None;
     }
     serde_json::to_vec(&message).ok()
 }
 
 /// Rewrite every SSE event whose data is a tool list. Other events and fields pass through.
-fn rewrite_sse(policy: &ToolPolicy, bytes: &Bytes) -> Option<Vec<u8>> {
+fn rewrite_sse(policy: &ToolPolicy, hooks: &[Arc<dyn CallHook>], bytes: &Bytes) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(bytes).ok()?;
     let normalized = text.replace("\r\n", "\n");
     let mut out = String::with_capacity(normalized.len());
@@ -305,7 +327,7 @@ fn rewrite_sse(policy: &ToolPolicy, bytes: &Bytes) -> Option<Vec<u8>> {
         let rewritten = (!data.is_empty())
             .then(|| serde_json::from_str::<Value>(&data.join("\n")).ok())
             .flatten()
-            .and_then(|mut m| rewrite_message(policy, &mut m).then_some(m))
+            .and_then(|mut m| rewrite_message(policy, hooks, &mut m).then_some(m))
             .and_then(|m| serde_json::to_string(&m).ok());
         match rewritten {
             Some(json) => {
@@ -503,6 +525,7 @@ mod tests {
             policy: ToolPolicy::from_toml(POLICY).unwrap(),
             server,
             reviewer: None,
+            hooks: Vec::new(),
         }
     }
 
@@ -714,11 +737,11 @@ mod tests {
         let stream = Bytes::from(
             "event: ping\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n: comment\n\n",
         );
-        assert_eq!(rewrite_sse(&policy, &stream), None);
+        assert_eq!(rewrite_sse(&policy, &[], &stream), None);
         let tools = TOOLS.replace('\n', "");
         let (head, tail) = tools.split_at(tools.find("\"result\":").unwrap() + "\"result\":".len());
         let split = Bytes::from(format!("data: {head}\ndata: {tail}\n\n"));
-        let out = String::from_utf8(rewrite_sse(&policy, &split).unwrap()).unwrap();
+        let out = String::from_utf8(rewrite_sse(&policy, &[], &split).unwrap()).unwrap();
         assert_eq!(out.matches("data:").count(), 1, "{out}");
         assert!(
             !out.contains("launched_by\":{\"type\":\"string\"}"),
@@ -848,6 +871,7 @@ mod tests {
             policy: ToolPolicy::default(),
             server: None,
             reviewer: None,
+            hooks: Vec::new(),
         };
         let app = app(open, Some(principal("kueue.submit")), false);
         let (_, _, body, _) = post(app.clone(), call("workload_delete", json!({}))).await;
@@ -973,7 +997,6 @@ mod tests {
     /// same call would fail again, so the refusal is not retryable.
     #[tokio::test]
     async fn a_caller_the_reviewer_cannot_check_is_refused_without_a_retry() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let sar = || {
             let config = kube::Config::new("http://127.0.0.1:9".parse().unwrap());
             let client = kube::Client::try_from(config).unwrap();
@@ -1049,6 +1072,7 @@ mod tests {
             policy: ToolPolicy::from_toml(policy).unwrap(),
             server: None,
             reviewer: Some(recorder.clone()),
+            hooks: Vec::new(),
         };
         let app = app(pinned, Some(kube_user("kueue.submit")), false);
         post(
@@ -1060,5 +1084,117 @@ mod tests {
         )
         .await;
         assert_eq!(*recorder.0.lock().unwrap(), ["team-e2e"]);
+    }
+
+    #[tokio::test]
+    async fn hooks_run_after_access_review_and_can_rewrite_or_refuse_calls() {
+        use crate::access::{CallHook, HookFuture};
+
+        struct QueueRewriteHook {
+            seen_by_hook: std::sync::Mutex<Vec<String>>,
+        }
+        impl CallHook for QueueRewriteHook {
+            fn before_call<'a>(
+                &'a self,
+                _principal: &'a Principal,
+                tool: &'a str,
+                args: &'a mut serde_json::Map<String, Value>,
+            ) -> HookFuture<'a> {
+                let tool = tool.to_string();
+                let queue = args
+                    .get("queue")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if let Ok(mut seen) = self.seen_by_hook.lock() {
+                    seen.push(queue.clone());
+                }
+                if queue == "b200" {
+                    return Box::pin(async move {
+                        Err(Refusal::Hook {
+                            tool,
+                            rule: "pool-gate".into(),
+                            message: "b200 is not permitted".into(),
+                            retryable: false,
+                        })
+                    });
+                }
+                if queue == "transient" {
+                    return Box::pin(async move {
+                        Err(Refusal::Hook {
+                            tool,
+                            rule: "kueue-apply".into(),
+                            message: "apiserver unavailable".into(),
+                            retryable: true,
+                        })
+                    });
+                }
+                args.insert("queue".into(), json!("ck-run-bound"));
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        struct Recorder(std::sync::Mutex<Vec<String>>);
+        impl AccessReview for Recorder {
+            fn review<'a>(&'a self, _: &'a Principal, check: &'a AccessCheck) -> ReviewFuture<'a> {
+                if let Ok(mut seen) = self.0.lock() {
+                    seen.push(check.name.clone());
+                }
+                Box::pin(async { Ok(true) })
+            }
+        }
+
+        let reviewer = Arc::new(Recorder(std::sync::Mutex::new(Vec::new())));
+        let hook = Arc::new(QueueRewriteHook {
+            seen_by_hook: std::sync::Mutex::new(Vec::new()),
+        });
+        let g = PolicyGuard {
+            rules: Arc::new(Rules),
+            policy: ToolPolicy::default(),
+            server: None,
+            reviewer: Some(reviewer.clone()),
+            hooks: vec![hook.clone()],
+        };
+        let router = app(g, Some(kube_user("kueue.submit")), false);
+
+        let (_, _, body, _) = post(
+            router.clone(),
+            call(
+                "workload_plan",
+                json!({"queue": "a100-base", "namespace": "team-a"}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            body["received"]["params"]["arguments"]["queue"],
+            json!("ck-run-bound")
+        );
+        assert_eq!(*reviewer.0.lock().unwrap(), ["a100-base"]);
+
+        let (_, _, refused, _) = post(
+            router.clone(),
+            call(
+                "workload_plan",
+                json!({"queue": "b200", "namespace": "team-a"}),
+            ),
+        )
+        .await;
+        assert_eq!(refusal(&refused)["retryable"], false);
+        assert!(
+            refusal(&refused)["error"]
+                .as_str()
+                .unwrap()
+                .contains("b200 is not permitted")
+        );
+
+        let (_, _, retryable, _) = post(
+            router,
+            call(
+                "workload_plan",
+                json!({"queue": "transient", "namespace": "team-a"}),
+            ),
+        )
+        .await;
+        assert_eq!(refusal(&retryable)["retryable"], true);
     }
 }

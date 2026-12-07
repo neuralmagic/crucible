@@ -9,9 +9,15 @@ use serde_json::Value;
 /// The served kinds whose API the cluster serves. A kind whose group is missing is left out; a
 /// discovery failure other than not-found is returned.
 pub async fn installed(client: &kube::Client) -> Result<Vec<WorkloadKind>, kube::Error> {
+    let listed = futures_util::future::join_all(
+        WorkloadKind::ALL
+            .into_iter()
+            .map(|kind| async move { client.list_api_group_resources(kind.api_version()).await }),
+    )
+    .await;
     let mut out = Vec::new();
-    for kind in WorkloadKind::ALL {
-        let resources = match client.list_api_group_resources(kind.api_version()).await {
+    for (kind, resources) in WorkloadKind::ALL.into_iter().zip(listed) {
+        let resources = match resources {
             Ok(list) => list,
             Err(kube::Error::Api(s)) if s.code == 404 => continue,
             Err(e) => return Err(e),
@@ -52,6 +58,15 @@ pub fn pod_selectors(kind: WorkloadKind, object: &Value) -> Vec<Selector> {
         WorkloadKind::LeaderWorkerSet => vec![equals("leaderworkerset.sigs.k8s.io/name", name)],
         WorkloadKind::JobSet => vec![equals("jobset.sigs.k8s.io/jobset-name", name)],
         WorkloadKind::PyTorchJob => vec![equals("training.kubeflow.org/job-name", name)],
+        WorkloadKind::LLMInferenceService => vec![
+            [
+                ("app.kubernetes.io/name", name),
+                ("app.kubernetes.io/part-of", "llminferenceservice"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        ],
         WorkloadKind::RayJob => {
             let mut out = vec![equals("batch.kubernetes.io/job-name", name)];
             if let Some(cluster) = object
@@ -128,6 +143,10 @@ mod tests {
         assert_eq!(
             shown(WorkloadKind::PyTorchJob, named("ddp")),
             ["training.kubeflow.org/job-name=ddp"]
+        );
+        assert_eq!(
+            shown(WorkloadKind::LLMInferenceService, named("llm")),
+            ["app.kubernetes.io/name=llm,app.kubernetes.io/part-of=llminferenceservice"]
         );
         assert_eq!(
             shown(WorkloadKind::RayJob, named("r")),

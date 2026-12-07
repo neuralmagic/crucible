@@ -5,12 +5,9 @@
 #![allow(clippy::disallowed_macros)]
 
 use anyhow::Context;
-use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use base64::Engine;
+use crucible_crypto::aead::{KEY_LEN, NONCE_LEN, open_aes_256_gcm, seal_aes_256_gcm};
 use std::sync::Arc;
-
-/// AES-256 key material length.
-const KEY_LEN: usize = 32;
 
 fn b64() -> base64::engine::general_purpose::GeneralPurpose {
     base64::engine::general_purpose::STANDARD
@@ -20,7 +17,7 @@ fn b64() -> base64::engine::general_purpose::GeneralPurpose {
 /// to try.
 struct Key {
     id: String,
-    key: LessSafeKey,
+    material: [u8; KEY_LEN],
 }
 
 /// The chart-mounted key set. The first key seals; any key may open, so a rotation is "prepend the
@@ -43,8 +40,7 @@ impl std::fmt::Debug for WebhookKeys {
 /// The id a key is recorded under: a truncated digest of the material, so a key never has to be
 /// named by hand and two deployments cannot disagree about which id means which bytes.
 fn key_id(material: &[u8]) -> String {
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(material);
+    let digest = crucible_crypto::sha256(material);
     digest
         .iter()
         .take(8)
@@ -61,16 +57,12 @@ impl WebhookKeys {
         );
         let mut keys = Vec::with_capacity(materials.len());
         for material in materials {
-            anyhow::ensure!(
-                material.len() == KEY_LEN,
-                "a webhook key must be {KEY_LEN} bytes, got {}",
-                material.len()
-            );
-            let unbound = UnboundKey::new(&AES_256_GCM, &material)
-                .map_err(|_| anyhow::anyhow!("the webhook key was refused by AES-256-GCM"))?;
+            let material: [u8; KEY_LEN] = material.try_into().map_err(|v: Vec<u8>| {
+                anyhow::anyhow!("a webhook key must be {KEY_LEN} bytes, got {}", v.len())
+            })?;
             keys.push(Key {
                 id: key_id(&material),
-                key: LessSafeKey::new(unbound),
+                material,
             });
         }
         Ok(WebhookKeys { keys })
@@ -119,16 +111,15 @@ impl WebhookKeys {
             .first()
             .ok_or_else(|| anyhow::anyhow!("no webhook key is mounted"))?;
         let mut nonce_bytes = [0u8; NONCE_LEN];
-        aws_lc_rs::rand::fill(&mut nonce_bytes)
+        crucible_crypto::fill_random(&mut nonce_bytes)
             .map_err(|_| anyhow::anyhow!("the system random source refused a nonce"))?;
-        let mut sealed = plaintext.as_bytes().to_vec();
-        key.key
-            .seal_in_place_append_tag(
-                Nonce::assume_unique_for_key(nonce_bytes),
-                Aad::from(sub.as_bytes()),
-                &mut sealed,
-            )
-            .map_err(|_| anyhow::anyhow!("sealing the webhook secret failed"))?;
+        let sealed = seal_aes_256_gcm(
+            &key.material,
+            &nonce_bytes,
+            sub.as_bytes(),
+            plaintext.as_bytes(),
+        )
+        .map_err(|_| anyhow::anyhow!("sealing the webhook secret failed"))?;
         let mut framed = nonce_bytes.to_vec();
         framed.extend_from_slice(&sealed);
         Ok((b64().encode(framed), key.id.clone()))
@@ -152,16 +143,9 @@ impl WebhookKeys {
         let (nonce_bytes, body) = framed.split_at(NONCE_LEN);
         let mut nonce = [0u8; NONCE_LEN];
         nonce.copy_from_slice(nonce_bytes);
-        let mut body = body.to_vec();
-        let opened = key
-            .key
-            .open_in_place(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(sub.as_bytes()),
-                &mut body,
-            )
+        let opened = open_aes_256_gcm(&key.material, &nonce, sub.as_bytes(), body)
             .map_err(|_| anyhow::anyhow!("the sealed secret did not authenticate"))?;
-        String::from_utf8(opened.to_vec()).context("the sealed secret is not utf-8")
+        String::from_utf8(opened).context("the sealed secret is not utf-8")
     }
 }
 

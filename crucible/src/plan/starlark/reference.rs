@@ -5,6 +5,8 @@
 //! [`crate::plan::starlark::known_kwargs`], so a constructor cannot be added, renamed, or given a
 //! new argument without the reference following it.
 
+pub mod modules;
+
 use crate::plan::attempt::DeclaredStatus;
 use crate::plan::ir::KEPT_INPUT;
 use crate::plan::ir::{
@@ -47,7 +49,7 @@ pub struct Kwarg {
 }
 
 impl Kwarg {
-    fn new(name: &'static str, ty: &'static str, purpose: impl Into<String>) -> Self {
+    pub(crate) fn new(name: &'static str, ty: &'static str, purpose: impl Into<String>) -> Self {
         Kwarg {
             name,
             ty,
@@ -269,7 +271,7 @@ pub fn functions() -> Vec<Function> {
             name: "agent",
             lane: Lane::Common,
             purpose: "An agent turn driven by a prompt.",
-            positional: None,
+            positional: Some("name"),
             kwargs: with(
                 with(
                     vec![
@@ -285,7 +287,7 @@ pub fn functions() -> Vec<Function> {
             name: "skill",
             lane: Lane::Common,
             purpose: "An agent turn whose prompt is a skill's instructions plus its arguments.",
-            positional: None,
+            positional: Some("name"),
             kwargs: with(
                 with(
                     vec![
@@ -306,7 +308,7 @@ pub fn functions() -> Vec<Function> {
             name: "command",
             lane: Lane::Common,
             purpose: "A deterministic shell task in the candidate workspace.",
-            positional: None,
+            positional: Some("name"),
             kwargs: with(
                 vec![
                     name_kwarg(),
@@ -321,7 +323,7 @@ pub fn functions() -> Vec<Function> {
             purpose: "A measurement command. Its last non-empty stdout line is a JSON object; \
                       `pass = false` vetoes the result and numeric `score` feeds `grade()` and \
                       `top_k()`.",
-            positional: None,
+            positional: Some("name"),
             kwargs: with(
                 vec![
                     name_kwarg(),
@@ -415,11 +417,42 @@ pub fn functions() -> Vec<Function> {
             lane: Lane::Common,
             purpose: "Defaults for `workflow(defaults = ...)`.",
             positional: None,
-            kwargs: vec![Kwarg::new(
-                "required",
-                "bool",
-                "False makes every task advisory unless it sets `required = True`.",
-            )],
+            kwargs: vec![
+                Kwarg::new(
+                    "required",
+                    "bool",
+                    "False makes every task advisory unless it sets `required = True`.",
+                ),
+                Kwarg::new(
+                    "isolated",
+                    "bool",
+                    "Default `isolated` for agent, skill, command, and evaluate tasks.",
+                ),
+                Kwarg::new(
+                    "timeout",
+                    "str",
+                    "Default per-attempt timeout (e.g. `10m`) for agent, skill, command, and \
+                     evaluate tasks.",
+                ),
+                Kwarg::new(
+                    "repair",
+                    "int",
+                    format!(
+                        "Default repair turns (0 to {MAX_REPAIR_CEILING}) for agent and skill \
+                         tasks."
+                    ),
+                ),
+                Kwarg::new(
+                    "sandbox",
+                    "str",
+                    "Default `[agent.sandbox.<name>]` for agent and skill tasks.",
+                ),
+                Kwarg::new(
+                    "join",
+                    "\"all\" | \"passed\" | \"settled\"",
+                    "Default dependency join for agent, skill, command, evaluate, and route tasks.",
+                ),
+            ],
         },
         Function {
             name: "send_back",
@@ -463,7 +496,7 @@ pub fn functions() -> Vec<Function> {
             lane: Lane::Common,
             purpose: "Publish a rendered template to a controller-configured destination. The \
                       workflow selects a destination key, never an endpoint or a credential.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 name_kwarg(),
                 Kwarg::new(
@@ -499,7 +532,7 @@ pub fn functions() -> Vec<Function> {
             lane: Lane::Common,
             purpose: "Declare a durable agent conversation. Tasks that share one run serially \
                       under one agent config, across dependency order and loop iterations.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 Kwarg::new(
                     "name",
@@ -518,13 +551,16 @@ pub fn functions() -> Vec<Function> {
         Function {
             name: "param",
             lane: Lane::Common,
-            purpose: "Read a launch parameter. The `params` block must be the source's first \
-                      statement, and a source that declares one compiles per run. A supplied \
+            purpose: "Read a launch parameter. The `params` block must come before every \
+                      statement but `calls`, and a source that declares one compiles per run. A supplied \
                       value may reach a prompt, with `+` and inside a region marked as external \
                       input, or a skill argument; `str()`, `%`, `.format()`, and string methods \
                       on it are refused, as is a value carrying the marker text. A command or \
                       evaluate task reads it from `params` in the inputs JSON at \
-                      `CRUCIBLE_INPUTS_FILE` instead of its command line.",
+                      `CRUCIBLE_INPUTS_FILE` instead of its command line. A json or file \
+                      parameter binds a call's parameter, or reaches an agent's prompt or a skill \
+                      argument only inside the external-input markers: a json value as JSON, a \
+                      file as its read-only copy under `inputs/params/<name>/`.",
             positional: Some("name"),
             kwargs: vec![],
         },
@@ -585,7 +621,7 @@ pub fn functions() -> Vec<Function> {
             name: "propose",
             lane: Lane::Scored,
             purpose: "The loop's candidate-producing agent turn.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 name_kwarg(),
                 Kwarg::new(
@@ -601,7 +637,7 @@ pub fn functions() -> Vec<Function> {
             lane: Lane::Scored,
             purpose: "Make the candidate live through the configured world. A failure means \
                       unscoreable, not worse.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 name_kwarg(),
                 Kwarg::new("depends_on", "list[task]", "Dependencies."),
@@ -611,7 +647,7 @@ pub fn functions() -> Vec<Function> {
             name: "measure",
             lane: Lane::Scored,
             purpose: "Run the manifest's frozen judge as one opaque measurement task.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 name_kwarg(),
                 Kwarg::new("depends_on", "list[task]", "Dependencies."),
@@ -622,7 +658,7 @@ pub fn functions() -> Vec<Function> {
             lane: Lane::Scored,
             purpose: "Fold evaluation evidence into a measurement. Evidence includes tasks that \
                       failed or never ran, which is what the score source alone cannot see.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 name_kwarg(),
                 Kwarg::new("score", "task", "The task whose score the decision uses."),
@@ -648,7 +684,7 @@ pub fn functions() -> Vec<Function> {
             lane: Lane::Scored,
             purpose: "Apply the engine's keep-or-discard rule to a measurement. An `autoresearch` \
                       workflow must end here.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 name_kwarg(),
                 Kwarg::new("measurement", "task", "The measurement being ruled on."),
@@ -663,7 +699,7 @@ pub fn functions() -> Vec<Function> {
             name: "top_k",
             lane: Lane::Scored,
             purpose: "Engine-owned reducer: the best `k` dependency outputs by numeric score.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 name_kwarg(),
                 Kwarg::new("k", "int", "How many dependencies survive."),
@@ -680,7 +716,7 @@ pub fn functions() -> Vec<Function> {
                       with `when`. Every label of a question some `when` refers to, \
                       `\"uncertain\"` included, must be listed by a `when` or by the question's \
                       `drop`.",
-            positional: None,
+            positional: Some("name"),
             kwargs: vec![
                 name_kwarg(),
                 Kwarg::new(
@@ -729,6 +765,136 @@ pub fn functions() -> Vec<Function> {
                 answers_kwarg(),
                 otherwise_kwarg(),
             ],
+        },
+        Function {
+            name: "call",
+            lane: Lane::Routed,
+            purpose: "Engine-owned dispatch of a target from `@crucible//calls`, as a run of its \
+                      own, compiled against the pack's `calls.lock`. The call waits for the target \
+                      run and \
+                      settles as it ended; its output is the target's result and its files are \
+                      the target's result files.",
+            positional: Some("name"),
+            kwargs: vec![
+                name_kwarg(),
+                Kwarg::new(
+                    "target",
+                    "playbook(...) | github_workflow(...) | gitlab_pipeline(...)",
+                    "The target, written here or bound to a top-level name.",
+                ),
+                Kwarg::new(
+                    "params",
+                    "dict[str, value]",
+                    "The target's parameters, each bound to a literal, `param(name)`, \
+                     `producer.field`, `producer.files[\"path\"]`, or in a mapped call `item()`. \
+                     A producer is made a dependency. Every binding is checked against the \
+                     lock's interface: an unknown name, an unbound required parameter, a \
+                     field of another type, or a file to a non-file parameter is refused.",
+                ),
+                Kwarg::new(
+                    "over",
+                    "each(producer.field, max = N)",
+                    format!(
+                        "Dispatch one target run per item, at most {MAX_CALL_FANOUT}.",
+                        MAX_CALL_FANOUT = crucible_contract::calls::MAX_CALL_FANOUT
+                    ),
+                ),
+                max_fanout_kwarg(),
+                Kwarg::new(
+                    "budget",
+                    "budget(cost = usd, wall_clock = duration)",
+                    "The target run's own ceilings, in place of the controller's launch \
+                     defaults. The caller's ceilings keep running while it waits.",
+                ),
+                Kwarg::new(
+                    "depends_on",
+                    "list[task]",
+                    "Dependencies besides the producers its params read.",
+                ),
+                Kwarg::new("required", "bool", "False makes the call advisory."),
+                Kwarg::new(
+                    "join",
+                    "\"all\" | \"passed\" | \"settled\"",
+                    "As on any task.",
+                ),
+                Kwarg::new("stage", "\"iteration\" | \"epilogue\"", "As on any task."),
+                when_kwarg(),
+                answers_kwarg(),
+                otherwise_kwarg(),
+            ],
+        },
+        Function {
+            name: "watch",
+            lane: Lane::Routed,
+            purpose: "Engine-owned wait for the runs a commit started on a target's system, such \
+                      as the Pipelines-as-Code PipelineRuns a push or pull request triggered. The \
+                      target is a `tekton(...)` from `@crucible//calls`. The watch adds every run that appears within `appear`, passes once every \
+                      matched run passed, fails as soon as one fails, and never cancels a run. Its \
+                      output has `runs` and, per expected run, the results it declares.",
+            positional: Some("name"),
+            kwargs: vec![
+                name_kwarg(),
+                Kwarg::new(
+                    "target",
+                    "tekton(...)",
+                    "The target, written here or bound to a top-level name.",
+                ),
+                Kwarg::new(
+                    "commit",
+                    "str",
+                    "The full commit id, as a literal, `param(name)`, or `producer.field`.",
+                ),
+                Kwarg::new(
+                    "timeout",
+                    "duration",
+                    "How long the watch waits in all before it fails.",
+                ),
+                Kwarg::new(
+                    "appear",
+                    "duration",
+                    "How long runs may take to appear; 10m when unset.",
+                ),
+                Kwarg::new(
+                    "depends_on",
+                    "list[task]",
+                    "Dependencies besides the producer its commit reads.",
+                ),
+                Kwarg::new("required", "bool", "False makes the watch advisory."),
+                Kwarg::new(
+                    "join",
+                    "\"all\" | \"passed\" | \"settled\"",
+                    "As on any task.",
+                ),
+                Kwarg::new("stage", "\"iteration\" | \"epilogue\"", "As on any task."),
+                when_kwarg(),
+                answers_kwarg(),
+                otherwise_kwarg(),
+            ],
+        },
+        Function {
+            name: "budget",
+            lane: Lane::Routed,
+            purpose: "A call's ceilings for its target run.",
+            positional: None,
+            kwargs: vec![
+                Kwarg::new(
+                    "cost",
+                    "number",
+                    "The target run's cost ceiling in dollars.",
+                ),
+                Kwarg::new(
+                    "wall_clock",
+                    "duration",
+                    "The target run's wall-clock ceiling, such as `\"30m\"`.",
+                ),
+            ],
+        },
+        Function {
+            name: "item",
+            lane: Lane::Routed,
+            purpose: "A mapped call's own item, as a value in `params`.",
+            positional: None,
+            kwargs: vec![],
         },
         Function {
             name: "model",
@@ -1057,7 +1223,7 @@ fn dialect_sentence() -> String {
 }
 
 /// A pipe ends a table cell, including inside a code span, so a union type has to escape it.
-fn cell(text: &str) -> String {
+pub(crate) fn cell(text: &str) -> String {
     text.replace('|', "\\|")
 }
 
@@ -1072,7 +1238,7 @@ pub fn markdown() -> String {
     out.push_str(&dialect_sentence());
     out.push_str(
         "\n\n`prompt_file()`, `schema_file()`, and `load()` are the only file access, all confined \
-         below the pack directory, and a loaded module cannot re-export what it loaded. The surface has no \
+         below the pack directory or a library it vendors (`@name//path`), and a loaded module cannot re-export what it loaded. The surface has no \
          processes, network access, clock, or randomness.\n\n\
          For what the engine does with the compiled graph, see [Work graphs](./work-graphs.md); \
          for the normative rules, see the [implementation contract](./crucible-contract.md).\n\n",
@@ -1124,6 +1290,8 @@ pub fn markdown() -> String {
             out.push('\n');
         }
     }
+
+    modules::markdown(&mut out);
 
     out.push_str(
         "## Reserved fields\n\nNames the engine reads and writes for itself. They are not \

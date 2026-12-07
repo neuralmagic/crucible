@@ -21,9 +21,11 @@ RUN dnf install -y --nodocs \
     && rm /tmp/protoc.zip \
     && protoc --version
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
-RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path \
-    && cargo --version
 WORKDIR /src
+COPY rust-toolchain.toml .
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path \
+    && rustup toolchain install \
+    && cargo --version
 COPY . .
 ARG CRUCIBLE_GIT_SHA
 ENV SQLX_OFFLINE=true CRUCIBLE_GIT_SHA=${CRUCIBLE_GIT_SHA} CRUCIBLE_CONTROLLER_NO_UI=1

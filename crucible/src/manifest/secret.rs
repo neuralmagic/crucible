@@ -17,6 +17,11 @@ pub enum SecretError {
     EnvNeedsOpaque { name: String, kind: String },
     #[error("[[secret]] {name:?} is declared more than once (names match case-insensitively)")]
     Duplicate { name: String },
+    #[error(
+        "[[secret]] {name:?} is kind {kind:?}, which the controller reads for call targets and \
+         never projects into a run: it takes no env or path"
+    )]
+    CallCredentialProjected { name: String, kind: String },
 }
 
 /// What a redeemed value is, which decides how it may be projected.
@@ -29,16 +34,24 @@ pub enum SecretKind {
     File,
     RegistryAuthfile,
     Kubeconfig,
+    GitlabToken,
+    TektonKubeconfig,
 }
 
 impl SecretKind {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Opaque => "opaque",
             Self::File => "file",
             Self::RegistryAuthfile => "registry_authfile",
             Self::Kubeconfig => "kubeconfig",
+            Self::GitlabToken => "gitlab_token",
+            Self::TektonKubeconfig => "tekton_kubeconfig",
         }
+    }
+
+    pub fn is_call_credential(self) -> bool {
+        matches!(self, Self::GitlabToken | Self::TektonKubeconfig)
     }
 }
 
@@ -82,6 +95,12 @@ pub fn validate_secrets(secrets: &[SecretDecl]) -> Result<(), SecretError> {
         if secret.env.is_some() && secret.path.is_some() {
             return Err(SecretError::ProjectionConflict {
                 name: secret.name.clone(),
+            });
+        }
+        if secret.kind.is_call_credential() && (secret.env.is_some() || secret.path.is_some()) {
+            return Err(SecretError::CallCredentialProjected {
+                name: secret.name.clone(),
+                kind: secret.kind.as_str().to_string(),
             });
         }
         if secret.env.is_some() && secret.kind != SecretKind::Opaque {
@@ -212,5 +231,24 @@ mod tests {
             bad.is_err(),
             "visibility belongs to the binding, not the pack"
         );
+    }
+
+    #[test]
+    fn a_call_credential_takes_no_projection() {
+        for kind in [SecretKind::GitlabToken, SecretKind::TektonKubeconfig] {
+            assert!(validate_secrets(&[decl("bot", kind, None, None)]).is_ok());
+            for (env, path) in [(Some("TOKEN"), None), (None, Some("/run/bot"))] {
+                assert_eq!(
+                    validate_secrets(&[decl("bot", kind, env, path)]),
+                    Err(SecretError::CallCredentialProjected {
+                        name: "bot".to_string(),
+                        kind: kind.as_str().to_string(),
+                    })
+                );
+            }
+        }
+        let parsed: SecretDecl =
+            toml::from_str("name = \"bot\"\nkind = \"gitlab_token\"\n").expect("parses");
+        assert_eq!(parsed.kind, SecretKind::GitlabToken);
     }
 }

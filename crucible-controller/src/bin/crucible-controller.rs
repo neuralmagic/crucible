@@ -60,6 +60,10 @@ pub(crate) enum Cmd {
     /// Print the controller API's OpenAPI spec as JSON (the input to the SPA's TypeScript
     /// codegen; no running server needed).
     Openapi,
+    #[command(
+        about = "Verify the linked OpenSSL 3 runtime has FIPS mode active and primitives pass"
+    )]
+    CheckFips,
     /// The spoke-side push agent: gather this cluster's GPU/Kueue snapshot with the ambient
     /// in-cluster identity and POST it to the hub's push endpoint. One shot — a CronJob is the
     /// scheduler. For spokes the hub cannot reach (corp-internal clusters push outbound).
@@ -159,6 +163,12 @@ fn main() -> Result<()> {
         Cmd::Db { action } => dispatch_db(action),
         Cmd::Openapi => {
             println!("{}", crucible_controller::openapi_spec()?);
+            Ok(())
+        }
+        Cmd::CheckFips => {
+            crucible_crypto::fips::verify_fips_enabled()
+                .context("verifying OpenSSL 3 FIPS runtime")?;
+            println!("fips ok");
             Ok(())
         }
         Cmd::ClusterSnapshot {
@@ -472,6 +482,10 @@ fn dispatch_autopilot(mut cfg: crucible_controller::ControllerCfg, once: bool) -
     // and `--once` share it; a partially-set config fails loudly at startup, never per-PR.
     cfg.github_app = crucible_controller::secrets::github_app::GithubAppTokenSource::from_env()
         .context("configuring the GitHub App pack-PR credential")?;
+    cfg.validate_calls_github(std::env::var("CONTROLLER_DEV_IDENTITY").ok().as_deref())
+        .context("validating the calls GitHub token source")?;
+    cfg.validate_calls_gitlab(std::env::var("CONTROLLER_DEV_IDENTITY").ok().as_deref())
+        .context("validating the calls GitLab token source")?;
     // `--once` runs the reconcile core to quiescence (the dev/test/break-glass mode);
     // the no-flag path is the resident daemon.
     if once {
@@ -722,7 +736,8 @@ async fn run_autopilot_daemon(mut cfg: crucible_controller::ControllerCfg) -> Re
     // One work queue shared between the worker and the override sink (human park/unpark/bump lands
     // in the same FIFO as the discovery/approval/pod-watch sources); the store carries the intent
     // the key alone can't.
-    let override_store = std::sync::Arc::new(crucible_controller::OverrideStore::new());
+    let override_store =
+        std::sync::Arc::new(crucible_controller::OverrideStore::new(db.pool().clone()));
     let queue = crucible_controller::WorkQueue::new();
 
     // The HTTP API + debug UI, mounted on the same runtime. Binds loopback without
@@ -881,6 +896,11 @@ async fn run_autopilot_daemon(mut cfg: crucible_controller::ControllerCfg) -> Re
                 provider,
             ));
         }
+
+        tokio::spawn(crucible_controller::runs::workpod::registries::sweep_loop(
+            db.clone(),
+            dispatcher.clone(),
+        ));
 
         // Convert legacy pack bytes to stored trees before anything below reads a pack. A failure
         // leaves rows on their legacy bytes, which every reader still falls back to.

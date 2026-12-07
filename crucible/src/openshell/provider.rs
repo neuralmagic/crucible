@@ -41,15 +41,12 @@ pub const CRED_KEY: &str = "GCP_ADC_ACCESS_TOKEN";
 /// interchangeable, see its doc comment.
 pub async fn mint_vertex_token() -> Result<String> {
     ensure_adc()?;
-    let provider = gcp_auth::provider().await.context(
-        "resolve GCP ADC (run `gcloud auth application-default login`, or set \
-         GOOGLE_APPLICATION_CREDENTIALS to a service-account key)",
-    )?;
-    let token = provider
-        .token(SCOPES)
+    crucible_crypto::gcp::mint_access_token(SCOPES)
         .await
-        .context("mint a cloud-platform-scoped Vertex access token")?;
-    Ok(token.as_str().to_string())
+        .context(
+            "mint a cloud-platform-scoped Vertex access token (run `gcloud auth application-default \
+             login`, or set GOOGLE_APPLICATION_CREDENTIALS to a service-account key)",
+        )
 }
 
 /// The openshell provider type slug for Vertex/Google Cloud. crucible mints the token itself
@@ -316,6 +313,7 @@ pub const BROKER_PROFILE_ID: &str = "crucible-broker";
 pub const BROKER_CRED_KEY: &str = "BROKER_TOKEN";
 
 /// The placeholder the sandbox sends in place of the broker token.
+#[cfg(test)]
 pub fn broker_token_placeholder() -> String {
     format!(
         "{}{}",

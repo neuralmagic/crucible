@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
+use tonic::transport::Channel;
 
 /// Gateway bind/connect port.
 pub const GATEWAY_PORT: u16 = 17670;
@@ -243,15 +243,14 @@ fn build_channel(dial: &GatewayDial) -> Result<Channel> {
         .with_context(|| format!("reading gateway client cert in {}", dir.display()))?;
     let key = std::fs::read(dir.join("tls.key"))
         .with_context(|| format!("reading gateway client key in {}", dir.display()))?;
-    let tls = ClientTlsConfig::new()
-        .ca_certificate(Certificate::from_pem(ca))
-        .identity(Identity::from_pem(cert, key));
-    let endpoint = Endpoint::from_shared(dial.endpoint.clone())
-        .context("parsing gateway endpoint URL")?
-        .connect_timeout(Duration::from_secs(10))
-        .tls_config(tls)
-        .context("configuring gateway mTLS")?;
-    Ok(endpoint.connect_lazy())
+    crucible_crypto::tonic_mtls::connect_mtls_lazy(
+        dial.endpoint.clone(),
+        &ca,
+        &cert,
+        &key,
+        Duration::from_secs(10),
+    )
+    .context("configuring gateway mTLS")
 }
 
 /// Where a gateway is dialed: its URL, and the directory holding the client's mTLS material

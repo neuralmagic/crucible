@@ -52,7 +52,8 @@ const fold = (
   fanout: FanOutCount[] = [],
   running = false,
   decisions: RouteDecision[] = [],
-) => runGraphView({ tasks, results, outputs, fanout, decisions, running });
+  started?: ReadonlySet<string>,
+) => runGraphView({ tasks, results, outputs, fanout, decisions, running, started });
 
 const result = (iter: number, taskName: string, status: string): TaskResult => ({
   iter,
@@ -476,7 +477,7 @@ describe('what a run made of a mapped task', () => {
 describe('a declared task nothing reported on', () => {
   const plan = [task('scan'), mapped('triage', 'scan.issues', ['scan']), task('roundup', ['triage'])];
 
-  it('never ran once the run is over, and is pending while it is not', () => {
+  it('never ran once the run is over, is queued while it runs, and is running once it starts', () => {
     const over = fold(plan, [result(0, 'scan', 'pass')]);
     expect(over.runtime.get('roundup')).toMatchObject({
       status: 'never ran',
@@ -484,7 +485,9 @@ describe('a declared task nothing reported on', () => {
       tone: 'none',
     });
     const going = fold(plan, [result(0, 'scan', 'pass')], [], [], true);
-    expect(going.runtime.get('roundup')?.status).toBe('pending');
+    expect(going.runtime.get('roundup')?.status).toBe('queued');
+    const started = fold(plan, [result(0, 'scan', 'pass')], [], [], true, [], new Set(['roundup']));
+    expect(started.runtime.get('roundup')?.status).toBe('running');
   });
 
   /// A mapped task is the deck its instances came out of, so its own silence is not a verdict.

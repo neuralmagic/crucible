@@ -5,7 +5,7 @@ use crate::api::state::*;
 
 use crate::daemon::queue::IssueKey;
 
-use crate::playbooks::api::admission::{Admissible, DraftHead, LaunchRequest, admit};
+use crate::playbooks::api::admission::{Admissible, DraftHead, LaunchRequest};
 
 use crate::playbooks::api::registry::{PackDispatchDto, PlaybookLaunchAck};
 
@@ -516,17 +516,19 @@ pub(crate) async fn get_playbook_draft(
         Ok(draft) => draft,
         Err(refused) => return Ok(refused),
     };
-    let actions = crate::authz::owner::actions_on(
-        &state,
-        &caller,
-        crate::authz::decision::Resource::new(
-            crate::authz::action::ResourceType::PlaybookDraft,
-            &id,
-            draft.owner.clone(),
+    let (actions, versions, placeholders) = tokio::try_join!(
+        crate::authz::owner::actions_on(
+            &state,
+            &caller,
+            crate::authz::decision::Resource::new(
+                crate::authz::action::ResourceType::PlaybookDraft,
+                &id,
+                draft.owner.clone(),
+            ),
         ),
-    )
-    .await?;
-    let versions = crate::playbooks::drafts::versions(state.db.pool(), &id).await?;
+        crate::playbooks::drafts::versions(state.db.pool(), &id),
+        crate::playbooks::blueprints::placeholders(state.db.pool(), &id),
+    )?;
     let latest = versions.first();
     let summary = DraftSummary {
         latest_version: latest.map_or(0, |v| v.version),
@@ -534,7 +536,6 @@ pub(crate) async fn get_playbook_draft(
         diagnostics: latest.map_or(0, |v| v.diagnostics.len()),
         draft,
     };
-    let placeholders = crate::playbooks::blueprints::placeholders(state.db.pool(), &id).await?;
     Ok(Json(PlaybookDraftDetail {
         draft: PlaybookDraftDto::new(summary, actions),
         versions: versions.into_iter().map(DraftVersionDto::from).collect(),
@@ -913,10 +914,27 @@ pub(crate) async fn save_playbook_draft(
         Ok(c) => c,
         Err(refusal) => return refusal,
     };
+    let mut files = body.files;
+    let backends = crate::calls::api::backends(&state);
+    if let Err(refusal) = crate::calls::locking::into_files(
+        &backends,
+        &crate::calls::api::ctx(&state),
+        &crate::calls::locking::Locking {
+            state: &state,
+            caller: &caller,
+            draft_pack: true,
+            draft: Some(&id),
+        },
+        &mut files,
+    )
+    .await
+    {
+        return unprocessable(format!("calls.lock: {refusal}"));
+    }
     match crate::playbooks::drafts::save_version(
         state.db.pool(),
         &id,
-        body.files,
+        files,
         identity.as_deref(),
         body.base_version,
     )
@@ -1273,7 +1291,8 @@ pub(crate) async fn launch_playbook_draft(
             ),
         }]);
     };
-    let authorized = match admit(
+    let uploader = caller.subject_principal().map(|p| p.to_string());
+    let authorized = match crate::playbooks::api::admission::admit_with_files(
         &state,
         head,
         LaunchRequest {
@@ -1281,6 +1300,10 @@ pub(crate) async fn launch_playbook_draft(
             max_cost: body.max_cost,
             max_time: &body.max_time,
             schema_digest: body.schema_digest.as_deref(),
+        },
+        match uploader.as_deref() {
+            Some(uploader) => crate::launches::param_files::FileValues::Uploaded { uploader },
+            None => crate::launches::param_files::FileValues::None,
         },
     )
     .await
@@ -1367,8 +1390,17 @@ pub(crate) async fn launch_playbook_draft(
     };
 
     use crate::launches::store::AdoptDraftOutcome;
-    match crate::launches::store::adopt_draft_launch(state.db.pool(), &key, &launch, &exposure)
-        .await
+    match crate::launches::store::adopt_draft_launch(
+        state.db.pool(),
+        &key,
+        &launch,
+        &exposure,
+        &crate::launches::store::Attached {
+            call: None,
+            files: &authorized.files,
+        },
+    )
+    .await
     {
         Ok(AdoptDraftOutcome::Adopted) => {}
         Ok(AdoptDraftOutcome::UnknownDraft) => return not_found(format!("no draft {id:?}")),

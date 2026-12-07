@@ -7,13 +7,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::plan::exec::Prior;
-use crate::plan::exec::{Substrate, required_tasks_held, runnable_set};
-use crate::plan::history::SeriesHistory;
-use crate::plan::ir::{Again, Continue, Plan, RoundLoop, Stage, TaskKind, TaskName, ValidPlan};
-use crate::plan::record::declared_output;
-use crate::plan::rerun::ParentRef;
-use crate::plan::resume::RunStart;
+use crate::plan::exec::{Substrate, runnable_set};
+use crate::plan::ir::{Again, Continue, RoundLoop, TaskKind, TaskName, ValidPlan};
+pub(crate) use crate::plan::run::{Ceilings, NoValidVerdict, Rerun, load, parse_params};
 use crucible::crucible::Direction;
 use crucible_contract::session::TaskStatus;
 use xai_grok_mermaid::{MermaidTheme, RenderLimits, RenderParams, default_engine, render_checked};
@@ -25,11 +21,11 @@ struct MermaidRenderFailed {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("plan did not reach a valid verdict ({exit})")]
-pub(crate) struct NoValidVerdict {
-    exit: String,
+#[error("{} has {count} pending migration(s); rerun with --write to apply", .path.display())]
+struct PendingMigrations {
+    path: std::path::PathBuf,
+    count: usize,
 }
-
 const MERMAID_COMMAND_PREVIEW_CHARS: usize = 72;
 
 /// Compile scope-time workflow authoring syntax. JSON on stdout is stable enough for a
@@ -59,18 +55,40 @@ pub fn compile_workflow(
     Ok(())
 }
 
-/// Read TOML (`.toml`) or JSON (anything else: the `PLAN.json` sentinel shape),
-/// validate, and return the frozen plan.
-pub fn load(path: &Path) -> Result<ValidPlan> {
-    let src = std::fs::read_to_string(path)
-        .with_context(|| format!("reading plan {}", path.display()))?;
-    let plan = if path.extension().is_some_and(|e| e == "toml") {
-        Plan::from_toml_str(&src)?
+pub fn migrate_workflow(file: &Path, write: bool, check: bool, skip_verify: bool) -> Result<()> {
+    let source = std::fs::read_to_string(file)
+        .with_context(|| format!("reading workflow {}", file.display()))?;
+    let migration = if skip_verify {
+        crate::plan::starlark::migrate::migrate_source(&source, file)?
     } else {
-        Plan::from_json_str(&src)?
+        crate::plan::starlark::migrate::migrate_and_verify(
+            &source,
+            file,
+            crate::plan::starlark::parent_or_cwd(file),
+        )?
     };
-    plan.validate()
-        .with_context(|| format!("validating plan {}", path.display()))
+    for change in &migration.changes {
+        eprintln!("migrated: {change}");
+    }
+    if check {
+        if migration.changed() {
+            return Err(PendingMigrations {
+                path: file.to_path_buf(),
+                count: migration.changes.len(),
+            }
+            .into());
+        }
+        return Ok(());
+    }
+    if write {
+        if migration.changed() {
+            std::fs::write(file, &migration.source)
+                .with_context(|| format!("writing migrated workflow {}", file.display()))?;
+        }
+        return Ok(());
+    }
+    print!("{}", migration.source);
+    Ok(())
 }
 
 /// Render the compiled plan: tasks in dependency-first order, plus the truncation verdict
@@ -132,6 +150,7 @@ pub fn render(plan: &ValidPlan, caps: &BTreeSet<String>) -> String {
                 }
             ),
             TaskKind::Report { .. } => "report".to_string(),
+            TaskKind::Call { alias, target, .. } => format!("call[{alias} {target}]"),
             TaskKind::Engine { .. } => t.task.label().to_string(),
         };
         if let Some(session) = &t.session {
@@ -263,7 +282,7 @@ fn render_mermaid_styled(
             TaskKind::TopK { .. } => ("{{", "}}", CLASS_STYLES[4]),
             TaskKind::Route { .. } => ("{", "}", CLASS_STYLES[4]),
             TaskKind::Report { .. } => ("[[", "]]", CLASS_STYLES[3]),
-            TaskKind::Engine { .. } => ("[[", "]]", CLASS_STYLES[5]),
+            TaskKind::Call { .. } | TaskKind::Engine { .. } => ("[[", "]]", CLASS_STYLES[5]),
         };
         let mut detail = match &t.task {
             TaskKind::Agent { harness, model, .. } => format!(
@@ -294,6 +313,9 @@ fn render_mermaid_styled(
             | TaskKind::Report { .. }
             | TaskKind::Engine { .. } => String::new(),
             TaskKind::TopK { k, .. } => format!("<br/>k={k}"),
+            TaskKind::Call { alias, target, .. } => {
+                format!("<br/>call {} ({target})", mermaid_label(alias.as_str()))
+            }
             TaskKind::Route { questions, .. } => questions
                 .keys()
                 .map(|q| format!("<br/>{}?", mermaid_label(q.as_str())))
@@ -424,18 +446,6 @@ fn render_mermaid_styled(
     out
 }
 
-/// Serialize an admitted plan for the event stream.
-/// The `Shutdown.outcome` token a finished plan reports, in the vocabulary
-/// [`crate::control::recovery::ShutdownOutcome`] parses. Only a plan that ran its whole graph is
-/// `finished`.
-fn shutdown_outcome(out: &crate::plan::exec::PlanOutcome) -> &'static str {
-    use crate::plan::exec::PlanExit;
-    match out.exit {
-        PlanExit::Completed if !out.valid => "error",
-        ref exit => exit.shutdown_token(),
-    }
-}
-
 fn mermaid_label(name: &str) -> String {
     name.replace('&', "&amp;")
         .replace('"', "&quot;")
@@ -564,18 +574,192 @@ pub fn render_png_to(
     Ok((diagram.width_px, diagram.height_px))
 }
 
-/// Compile and execute a plan: real subprocesses, real outputs, the executor's real
-/// semantics. With `--manifest`, agent tasks run through the real harness path; otherwise
-/// the shell runner handles everything (`--agent-cmd` as the agent stand-in). Exits nonzero
-/// when the plan is not valid.
-/// What the launcher supplies. A playbook's source may not declare either, so a pack cannot
-/// raise a limit its operator set; the engine refuses to dispatch one that arrives without both.
-#[derive(Debug, Clone, Default)]
-pub struct Ceilings {
-    pub usd: Option<f64>,
-    pub wall_clock: Option<std::time::Duration>,
-    /// What the operator typed, so a rejection can quote it back rather than say "invalid".
-    pub wall_clock_raw: Option<String>,
+#[derive(Clone, Copy)]
+struct GraphViewport {
+    max_cols: u16,
+    max_rows: u16,
+}
+
+impl GraphViewport {
+    fn fit_cols(self, width_px: u32, height_px: u32, header_rows: usize) -> u16 {
+        let avail_rows = usize::from(self.max_rows)
+            .saturating_sub(header_rows)
+            .max(8);
+        let max_cols = u32::from(self.max_cols);
+        let by_height = if height_px > 0 {
+            let rows_u32 = u32::try_from(avail_rows).unwrap_or(u32::MAX);
+            rows_u32
+                .saturating_mul(2)
+                .saturating_mul(width_px)
+                .checked_div(height_px)
+                .unwrap_or(max_cols)
+        } else {
+            max_cols
+        };
+        u16::try_from(max_cols.min(by_height).max(16)).unwrap_or(self.max_cols)
+    }
+}
+
+fn render_live_graph_frame(
+    plan: &ValidPlan,
+    caps: &BTreeSet<String>,
+    statuses: &BTreeMap<TaskName, TaskStatus>,
+    mux: crate::openshell::interactive::MultiplexerKind,
+    proto: Option<crate::plan::term_img::ImageProtocol>,
+    viewport: GraphViewport,
+) -> String {
+    let mut out = String::new();
+    if mux == crate::openshell::interactive::MultiplexerKind::Rex {
+        let total = plan.tasks_topo().count();
+        let settled = plan
+            .tasks_topo()
+            .filter(|t| statuses.contains_key(&t.name))
+            .count();
+        let any_failed = plan.tasks_topo().any(|t| {
+            matches!(
+                statuses.get(&t.name),
+                Some(TaskStatus::Fail | TaskStatus::Transport)
+            )
+        });
+        let osc = if total > 0 && settled >= total {
+            crate::openshell::interactive::osc7501(
+                if any_failed { "error" } else { "done" },
+                Some("playbook"),
+                None,
+                None,
+            )
+        } else {
+            let pct = u8::try_from((settled * 100) / total.max(1)).unwrap_or(100);
+            crate::openshell::interactive::osc7501("working", Some("playbook"), None, Some(pct))
+        };
+        out.push_str(&osc);
+    }
+    out.push_str("Tasks:\n");
+    let mut header_rows: usize = 3;
+    for t in plan.tasks_topo() {
+        header_rows += 1;
+        let child_passed = statuses
+            .iter()
+            .filter(|(name, status)| {
+                name.instance_of()
+                    .is_some_and(|(parent, _)| parent == t.name.as_str())
+                    && **status == TaskStatus::Pass
+            })
+            .count();
+        let child_total = statuses
+            .iter()
+            .filter(|(name, _)| {
+                name.instance_of()
+                    .is_some_and(|(parent, _)| parent == t.name.as_str())
+            })
+            .count();
+        let marker = match statuses.get(&t.name) {
+            Some(TaskStatus::Pass) => "✓ pass".to_string(),
+            Some(TaskStatus::Fail | TaskStatus::Transport) => "✗ fail".to_string(),
+            Some(TaskStatus::Blocked) => "⊘ blocked".to_string(),
+            Some(TaskStatus::NotTaken | TaskStatus::Skipped) => "· skipped".to_string(),
+            Some(TaskStatus::Truncated) => "⊘ truncated".to_string(),
+            None if child_total > 0 => format!("● active ({child_passed}/{child_total} ✓)"),
+            None if t
+                .depends_on
+                .iter()
+                .all(|d| statuses.get(d) == Some(&TaskStatus::Pass)) =>
+            {
+                "● active".to_string()
+            }
+            None => "○ pending".to_string(),
+        };
+        out.push_str(&format!("  {:<18} {marker}\n", t.name.0));
+    }
+    out.push('\n');
+    if let Some(proto) = proto {
+        let mut overrides: BTreeMap<String, &'static str> = BTreeMap::new();
+        for (i, t) in plan.tasks_topo().enumerate() {
+            let style = match statuses.get(&t.name) {
+                Some(TaskStatus::Pass) => {
+                    Some("fill:#2d6a4f,color:#f8f9fa,stroke:#52b788,stroke-width:3px")
+                }
+                Some(TaskStatus::Fail | TaskStatus::Transport) => {
+                    Some("fill:#9d0208,color:#f8f9fa,stroke:#ff4d6d,stroke-width:3px")
+                }
+                Some(
+                    TaskStatus::Blocked
+                    | TaskStatus::NotTaken
+                    | TaskStatus::Skipped
+                    | TaskStatus::Truncated,
+                ) => Some("fill:#3c3836,color:#a89984,stroke:#665c54,stroke-width:1px"),
+                None if t
+                    .depends_on
+                    .iter()
+                    .all(|d| statuses.get(d) == Some(&TaskStatus::Pass)) =>
+                {
+                    Some("fill:#b57614,color:#fbf1c7,stroke:#fabd2f,stroke-width:3px")
+                }
+                None => None,
+            };
+            if let Some(style) = style {
+                overrides.insert(format!("t{i}"), style);
+            }
+        }
+        let styled_body: String =
+            render_mermaid_styled(plan, caps, Styling::PerNode, Metadata::Preview)
+                .lines()
+                .map(|line| {
+                    if let Some(rest) = line.trim_start().strip_prefix("style ")
+                        && let Some((id, _)) = rest.split_once(' ')
+                        && let Some(new_style) = overrides.get(id)
+                    {
+                        format!("    style {id} {new_style}")
+                    } else {
+                        line.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        let src = format!(
+            "---\nconfig:\n  fontSize: {PREVIEW_FONT_PX}\n  flowchart:\n    nodeSpacing: 26\n    rankSpacing: 26\n    padding: 8\n    wrappingWidth: 160\n---\n{styled_body}\n"
+        );
+        let params = RenderParams {
+            theme: MermaidTheme::Dark,
+            target_width_px: 0,
+            scale: 1.5,
+            max_height_px: 0,
+            ..RenderParams::default()
+        };
+        if let Ok(diagram) = render_checked(
+            default_engine().as_ref(),
+            &src,
+            &params,
+            &RenderLimits::default(),
+        ) {
+            let fit_cols = viewport.fit_cols(diagram.width_px, diagram.height_px, header_rows);
+            match mux {
+                crate::openshell::interactive::MultiplexerKind::Tmux => {
+                    let img_row = header_rows + 1;
+                    let clear = crate::plan::term_img::clear_inline(proto);
+                    if !clear.is_empty() {
+                        out.push_str(&crate::plan::term_img::wrap_tmux_passthrough(clear));
+                    }
+                    out.push_str(&crate::plan::term_img::emit_tmux_at(
+                        proto,
+                        &diagram.png,
+                        Some(fit_cols),
+                        img_row,
+                        1,
+                    ));
+                }
+                crate::openshell::interactive::MultiplexerKind::Rex => {
+                    out.push_str(crate::plan::term_img::clear_inline(proto));
+                    out.push_str(&crate::plan::term_img::emit(
+                        proto,
+                        &diagram.png,
+                        Some(fit_cols),
+                    ));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// What a launch supplies beyond the graph and its parameters.
@@ -592,124 +776,210 @@ pub struct RunOpts {
     pub rerun: Option<Rerun>,
     /// The engine runtime the run's sandboxed turns run on.
     pub engine: Option<tokio::runtime::Handle>,
+    pub interactive: Option<InteractiveOpts>,
 }
 
-/// A rerun's parent and the tasks it dispatches again.
+/// Interactive multiplexer options from the CLI.
 #[derive(Debug, Clone)]
-pub struct Rerun {
-    /// The finished run: its state directory, or its evidence on the controller.
-    pub parent: ParentRef,
-    pub from: Vec<TaskName>,
+pub struct InteractiveOpts {
+    pub mux: crate::openshell::interactive::MultiplexerKind,
+    pub session: Option<String>,
+    pub keep_open: bool,
+    pub keep_open_tasks: Vec<String>,
+    pub tasks: Vec<String>,
+    pub rex_port: Option<u16>,
+}
+
+/// The full engine: agent turns through the harness, model-decided routes, and a decision desk
+/// when the controller handed the run one.
+struct FullEngine {
+    compute_driver: crate::openshell::gateway::ComputeDriver,
+    agent: AgentOverride,
+    runtime: Option<tokio::runtime::Handle>,
+    interactive: Option<InteractiveOpts>,
+    graph_cfg: Option<crate::openshell::interactive::InteractiveCfg>,
+    graph: Option<LiveGraph>,
+}
+
+/// The live task-graph pane a run renders into, once its terminal multiplexer accepted it.
+struct LiveGraph {
+    pane: crate::openshell::interactive::GraphPane,
+    mux: crate::openshell::interactive::MultiplexerKind,
+    proto: Option<crate::plan::term_img::ImageProtocol>,
+    viewport: GraphViewport,
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("--rerun-of reruns a playbook run; {manifest} does not declare a playbook")]
-struct RerunNeedsPlaybook {
+#[error("--interactive runs playbook agent tasks; {manifest} does not declare a playbook")]
+struct InteractiveNeedsPlaybook {
     manifest: String,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("--rerun-of {} is this run's own state directory; copy the parent's state elsewhere first", .0.display())]
-struct RerunIntoParent(std::path::PathBuf);
+impl crate::plan::run::Engine for FullEngine {
+    type Dispatch = crate::args::Args;
 
-#[derive(Debug, thiserror::Error)]
-#[error("--resume continues a playbook run; {manifest} does not declare a playbook")]
-struct ResumeNeedsPlaybook {
-    manifest: String,
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "a playbook needs {missing} from whoever launches it. Its source may not declare a limit its \
-     operator set, so the engine will not dispatch a task without one."
-)]
-struct MissingCeiling {
-    missing: String,
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("--max-time {raw:?} is not a duration (try `90s`, `30m`, `2h`)")]
-struct BadDuration {
-    raw: String,
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("{manifest} declares no [workflow]; pass --file, or give the manifest a graph to compile")]
-struct NoGraph {
-    manifest: String,
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("--param {got:?} is not name=value")]
-struct BadParam {
-    got: String,
-}
-
-/// Split `name=value` pairs. The value may contain `=`; the name may not, so the first one wins.
-pub fn parse_params(pairs: &[String]) -> Result<BTreeMap<String, String>> {
-    pairs
-        .iter()
-        .map(|pair| match pair.split_once('=') {
-            Some((name, value)) if !name.is_empty() => Ok((name.to_string(), value.to_string())),
-            _ => Err(BadParam { got: pair.clone() }.into()),
-        })
-        .collect()
-}
-
-/// Keep the run's task commits beside its other evidence, so a rerun can replay them.
-fn record_git_memory(paths: &crate::args::Paths) -> Result<()> {
-    let start = RunStart::read(&paths.state)?;
-    let commits = crucible_vcs::git_memory::task_commits(&paths.workspace, &start.base)?;
-    let fetched = crate::cli::workspace::fetched_blobs(&paths.workspace)?;
-    crate::plan::rerun::write_git_memory(&paths.state, &start, &commits, &fetched)?;
-    Ok(())
-}
-
-/// Where a rerun fetches a parent named by URL, inside its own state directory.
-const FETCHED_PARENT_DIR: &str = "rerun-parent";
-
-/// Seed a rerun: rebuild the workspace from the parent's base, the blobs its partial clone held
-/// and the reused tasks' commits, restore their captured files, and record where this run started.
-fn start_rerun(
-    manifest: &Path,
-    loaded: &crate::manifest::Manifest,
-    paths: &crate::args::Paths,
-    run: &str,
-    plan: &ValidPlan,
-    rerun: &Rerun,
-) -> Result<Prior> {
-    let dir = match &rerun.parent {
-        ParentRef::Dir(dir) => {
-            let same =
-                |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-                    (Ok(a), Ok(b)) => a == b,
-                    _ => false,
-                };
-            if same(dir, &paths.state) {
-                return Err(RerunIntoParent(dir.clone()).into());
+    fn prepare(
+        &mut self,
+        manifest: &Path,
+        variant: Option<&crate::manifest::variant::VariantName>,
+        params: &BTreeMap<String, String>,
+        start: crate::cli::setup::Start,
+    ) -> Result<(
+        crate::plan::harness::HarnessRunner,
+        crate::manifest::Manifest,
+    )> {
+        let (mut prepared, loaded) = crate::cli::setup::prep_plan_runner_with_params(
+            manifest,
+            variant,
+            params,
+            self.compute_driver,
+            self.agent.clone(),
+            self.runtime.clone(),
+            start,
+        )?;
+        if let Some(opts) = self.interactive.take() {
+            let playbook = loaded
+                .workflow
+                .as_ref()
+                .is_some_and(|w| w.workflow_type == crate::plan::workflow::WorkflowType::Playbook);
+            if !playbook {
+                return Err(InteractiveNeedsPlaybook {
+                    manifest: manifest.display().to_string(),
+                }
+                .into());
             }
-            dir.clone()
+            let run = std::env::var(crucible_contract::ENV_RUN_NAME)
+                .unwrap_or_else(|_| "local".to_string());
+            let session = opts
+                .session
+                .unwrap_or_else(|| crate::openshell::interactive::default_session_name(&run));
+            let cfg = crate::openshell::interactive::InteractiveCfg {
+                mux: opts.mux,
+                session,
+                task_name: String::new(),
+                keep_open: opts.keep_open,
+                keep_open_tasks: opts.keep_open_tasks,
+                tasks: opts.tasks,
+                rex_port: opts.rex_port,
+                state: crate::openshell::interactive::InteractiveState::default(),
+            };
+            crate::openshell::interactive::install_tracing(
+                cfg.state.clone(),
+                &prepared.paths.state.join("interactive.log"),
+            );
+            prepared.dispatch.interactive = Some(cfg.clone());
+            self.graph_cfg = Some(cfg);
         }
-        ParentRef::Url(url) => {
-            let dir = paths.state.join(FETCHED_PARENT_DIR);
-            crate::report::evidence_client::fetch_parent(url, &dir)?;
-            dir
+        Ok((prepared, loaded))
+    }
+
+    fn desk<'a>(
+        &self,
+        log: Option<&'a std::fs::File>,
+    ) -> Option<Box<dyn crucible::plan::decide::DecisionDesk + 'a>> {
+        crate::plan::desk::HttpDesk::from_env(log)
+            .map(|desk| Box::new(desk) as Box<dyn crucible::plan::decide::DecisionDesk + 'a>)
+    }
+
+    fn calls(&self) -> Option<crucible::plan::call_run::Controller> {
+        crucible::plan::call_run::Controller::from_env()
+    }
+
+    fn substrate(&self, caps: BTreeSet<String>) -> Result<Substrate> {
+        Ok(Substrate::detecting(
+            caps,
+            &crucible::inference::from_process_env()?,
+        ))
+    }
+
+    fn trace_context(&self) -> Option<(String, String)> {
+        crate::plan::events::trace_context()
+    }
+
+    fn flush_before_exit(&self) -> Option<fn()> {
+        Some(crate::process::flush_all_before_exit)
+    }
+
+    fn configure_dispatch(&mut self, dispatch: &mut Self::Dispatch, plan: &ValidPlan) {
+        if let Some(ref mut cfg) = dispatch.interactive {
+            let plan_interactive = plan.plan().interactive_task_names();
+            if cfg.tasks.is_empty() && !plan_interactive.is_empty() {
+                cfg.tasks = plan_interactive;
+            }
+            for name in plan.plan().keep_open_task_names() {
+                if !cfg.keep_open_tasks.contains(&name) {
+                    cfg.keep_open_tasks.push(name);
+                }
+            }
         }
-    };
-    let parent = crate::plan::rerun::ParentDir::read(&dir)?;
-    let seeded = crate::plan::rerun::plan(plan, &parent.parent, &rerun.from)?;
-    let commits = seeded.evidence(plan, &parent)?;
-    let fetched = crate::plan::rerun::read_fetched_blobs(&parent.dir)?;
-    let base =
-        crate::cli::setup::restore_for_rerun(manifest, loaded, &parent.start, &commits, &fetched)?;
-    seeded
-        .restore_captured(&parent, &paths.state)
-        .context("restoring the parent's captured files")?;
-    let tree = crucible_vcs::git_memory::tree_of(&paths.workspace, &base)?.unwrap_or_default();
-    RunStart::begin(run, base, tree, plan, loaded.variant.clone()).write(&paths.state)?;
-    Ok(seeded.prior)
+    }
+
+    fn progress_start(&mut self, plan: &ValidPlan, caps: &BTreeSet<String>, state: Option<&Path>) {
+        let (Some(cfg), Some(state)) = (self.graph_cfg.as_ref(), state) else {
+            return;
+        };
+        let mux = cfg.mux;
+        let proto = match mux {
+            crate::openshell::interactive::MultiplexerKind::Rex => {
+                Some(crate::plan::term_img::ImageProtocol::Kitty)
+            }
+            crate::openshell::interactive::MultiplexerKind::Tmux => crate::plan::term_img::detect(),
+        };
+        let width_pct = match mux {
+            crate::openshell::interactive::MultiplexerKind::Rex => 32,
+            crate::openshell::interactive::MultiplexerKind::Tmux => 34,
+        };
+        let viewport = crate::plan::term_img::geometry()
+            .map(|g| GraphViewport {
+                max_cols: u16::try_from(((u32::from(g.cols) * width_pct) / 100).clamp(20, 80))
+                    .unwrap_or(64),
+                max_rows: u16::try_from(((u32::from(g.rows) * 70) / 100).clamp(20, 56))
+                    .unwrap_or(40),
+            })
+            .unwrap_or(GraphViewport {
+                max_cols: 80,
+                max_rows: 48,
+            });
+        let initial = render_live_graph_frame(plan, caps, &BTreeMap::new(), mux, proto, viewport);
+        match crate::openshell::interactive::GraphPane::start(
+            mux,
+            &cfg.session,
+            state,
+            cfg.state.clone(),
+            &initial,
+            cfg.rex_port,
+        ) {
+            Ok(pane) => {
+                self.graph = Some(LiveGraph {
+                    pane,
+                    mux,
+                    proto,
+                    viewport,
+                });
+            }
+            Err(e) => tracing::warn!(error = %e, "live task-graph pane unavailable"),
+        }
+    }
+
+    fn progress_settled(
+        &mut self,
+        plan: &ValidPlan,
+        caps: &BTreeSet<String>,
+        statuses: &BTreeMap<TaskName, TaskStatus>,
+    ) {
+        let Some(graph) = self.graph.as_ref() else {
+            return;
+        };
+        let frame =
+            render_live_graph_frame(plan, caps, statuses, graph.mux, graph.proto, graph.viewport);
+        graph.pane.update(&frame);
+    }
 }
 
+/// Compile and execute a plan: real subprocesses, real outputs, the executor's real
+/// semantics. With `--manifest`, agent tasks run through the real harness path; otherwise
+/// the shell runner handles everything (`--agent-cmd` as the agent stand-in). Exits nonzero
+/// when the plan is not valid.
 pub fn run(
     path: Option<&Path>,
     params: &BTreeMap<String, String>,
@@ -718,8 +988,7 @@ pub fn run(
     manifest: Option<&Path>,
     opts: RunOpts,
 ) -> Result<()> {
-    use crate::plan::exec::{ExecCfg, PlanExit, TaskRunner, execute};
-    use crate::plan::runner::ShellRunner;
+    use crate::plan::run::{Launch, Source};
     let RunOpts {
         ceilings,
         compute_driver,
@@ -728,456 +997,55 @@ pub fn run(
         variant,
         rerun,
         engine,
+        interactive,
     } = opts;
-
-    if let (None, Some(raw)) = (ceilings.wall_clock, ceilings.wall_clock_raw.as_ref()) {
-        return Err(BadDuration { raw: raw.clone() }.into());
-    }
-    let history = SeriesHistory::from_env()?;
-    let run_name = std::env::var(crucible_contract::ENV_RUN_NAME).ok();
-    let run = run_name.as_deref().unwrap_or("local");
-
-    // Either the plan was handed to us, or the manifest names the graph and we compile it.
-    let mut evidence: Option<crate::args::Paths> = None;
-    // A playbook run records an entry for its launch series: under the record task its workflow
-    // names, or an empty one for a precompiled plan, which names none.
-    let mut series_entry: Option<Option<TaskName>> = None;
-    let mut playbook = false;
-    let mut prior: Option<Prior> = None;
-    let mut resuming = false;
-    // The run's agent knobs; None for a precompiled plan, which has no manifest.
-    let mut agent_args: Option<crate::args::Args> = None;
-    let (plan, mut runner, events): (ValidPlan, Box<dyn TaskRunner>, Option<std::fs::File>) =
-        match (path, manifest) {
-            (_, Some(m)) => {
-                let state = crate::cli::setup::state_dir(m);
-                let resumed = resume.then(|| RunStart::read(&state)).transpose()?;
-                let start = if resume || rerun.is_some() {
-                    crate::cli::setup::Start::Continues
-                } else {
-                    crate::cli::setup::Start::Fresh
-                };
-                let (mut prepared, loaded) = crate::cli::setup::prep_plan_runner_with_params(
-                    m,
-                    variant.as_ref(),
-                    params,
-                    compute_driver,
-                    agent,
-                    engine,
-                    start,
-                )?;
-                let session_log = prepared.paths.session_log.clone();
-                agent_args = Some(prepared.args.clone());
-                evidence = Some(prepared.paths.clone());
-                playbook = loaded.workflow.as_ref().is_some_and(|w| {
-                    w.workflow_type == crate::plan::workflow::WorkflowType::Playbook
-                });
-                if resume && !playbook {
-                    return Err(ResumeNeedsPlaybook {
-                        manifest: m.display().to_string(),
-                    }
-                    .into());
-                }
-                if rerun.is_some() && !playbook {
-                    return Err(RerunNeedsPlaybook {
-                        manifest: m.display().to_string(),
-                    }
-                    .into());
-                }
-                if playbook {
-                    series_entry = Some(None);
-                    let missing = match (ceilings.usd, ceilings.wall_clock) {
-                        (None, None) => Some("--max-cost and --max-time"),
-                        (None, Some(_)) => Some("--max-cost"),
-                        (Some(_), None) => Some("--max-time"),
-                        (Some(_), Some(_)) => None,
-                    };
-                    if let Some(missing) = missing {
-                        return Err(MissingCeiling {
-                            missing: missing.to_string(),
-                        }
-                        .into());
-                    }
-                }
-                let mut plan = match path {
-                    Some(p) => load(p)?,
-                    None => {
-                        let workflow = loaded.workflow.as_ref().ok_or_else(|| NoGraph {
-                            manifest: m.display().to_string(),
-                        })?;
-                        if workflow.workflow_type == crate::plan::workflow::WorkflowType::Playbook {
-                            series_entry = Some(workflow.history_record.clone());
-                            workflow.playbook_plan()?
-                        } else {
-                            let caps = crate::plan::workflow::WorkflowCaps::for_lane(
-                                workflow.workflow_type,
-                            )
-                            .with_persistent_sessions();
-                            crate::plan::template::iteration_template(Some(workflow), &caps)?
-                        }
-                    }
-                };
-                if let Some(usd) = ceilings.usd {
-                    plan = plan.with_budget(usd)?;
-                }
-                match (resumed, &rerun) {
-                    (Some(resumed), _) => {
-                        resumed.continues(run, &plan, variant.as_ref())?;
-                        crate::cli::setup::restore_pristine(m, &loaded, &resumed.base)?;
-                        prior = Some(crate::plan::resume::fold_log(
-                            &session_log,
-                            &plan,
-                            resumed.elapsed(jiff::Timestamp::now()),
-                        )?);
-                        resuming = true;
-                        prepared.take_over();
-                    }
-                    (None, Some(rerun)) => {
-                        prior = Some(start_rerun(m, &loaded, &prepared.paths, run, &plan, rerun)?);
-                        prepared.take_over();
-                    }
-                    (None, None) if playbook => {
-                        let workspace = &prepared.paths.workspace;
-                        let base = crucible_vcs::vcs::head_sha(workspace)
-                            .context("reading the workspace's starting commit")?;
-                        let tree = crucible_vcs::git_memory::tree_of(workspace, &base)?
-                            .unwrap_or_default();
-                        RunStart::begin(run, base, tree, &plan, variant.clone()).write(&state)?;
-                    }
-                    (None, None) => {}
-                }
-                let f = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&session_log)
-                    .with_context(|| format!("opening {}", session_log.display()))?;
-                (plan, Box::new(prepared), Some(f))
-            }
-            (Some(p), None) => {
-                let mut plan = load(p)?;
-                if let Some(usd) = ceilings.usd {
-                    plan = plan.with_budget(usd)?;
-                }
-                (
-                    plan,
-                    Box::new(ShellRunner {
-                        workdir: std::env::current_dir()
-                            .context("resolving the working directory")?,
-                        agent_cmd,
-                        env: crucible::host_env::HostEnv::inherited(),
-                        buildit_socket: None,
-                        task_servers: Vec::new(),
-                        github: false,
-                    }),
-                    None,
-                )
-            }
-            (None, None) => unreachable!("clap requires --file without --manifest"),
-        };
-    if let Some(ceiling) = ceilings.wall_clock {
-        plan.check_timeouts(ceiling)?;
-    }
-    // A task under a deadline runs in a process group of its own, where the terminal's SIGINT
-    // does not reach it.
-    let _ = ctrlc::set_handler(|| {
-        crucible::deadline::terminate_live_children();
-        std::process::exit(130);
-    });
-    // Manifest runs append plan wire events to the run's session log so tailers (and the
-    // controller's ingest) see the graph and its live progress; shell runs have no state dir.
-    let append = |f: &std::fs::File, ev: &crate::report::session::SessionEvent| {
-        use std::io::Write;
-        let mut w = f;
-        let _ = writeln!(w, "{}", crate::report::session::encode(ev));
-    };
-    // A log that already ends in a shutdown is closed: the run finished, and nothing may follow
-    // its last line.
-    let events = events.filter(|_| !prior.as_ref().is_some_and(|p| p.shut_down));
-    // A run with an ingest surface can open decision requests, which is the `human` capability.
-    let desk = crate::plan::desk::HttpDesk::from_env(events.as_ref());
-    let mut caps = caps.clone();
-    if desk.is_some() {
-        caps.insert(crucible::plan::ir::NEEDS_HUMAN.to_owned());
-    }
-    let substrate = Substrate::detecting(caps, &crucible::inference::from_process_env()?);
-    if let Some(f) = &events {
-        if let Some(prior) = prior.as_ref().filter(|_| resuming) {
-            append(
-                f,
-                &crate::report::session::SessionEvent::Recovery {
-                    class: crucible_contract::session::RecoveryClass::DiedInPlanTask,
-                    iter: 0,
-                    detail: format!(
-                        "{} of {} tasks settled, ${:.4} spent over {} before the interruption",
-                        plan.tasks_topo()
-                            .filter(|t| prior.results.contains_key(&t.name))
-                            .count(),
-                        plan.tasks_topo().count(),
-                        prior.spent_usd(),
-                        crucible::duration::Shown(prior.elapsed),
-                    ),
-                },
-            );
-        }
-        if !prior.as_ref().is_some_and(|p| p.admitted) {
-            append(
-                f,
-                &crate::plan::events::plan_admitted_event(
-                    &plan,
-                    series_entry.as_ref().and_then(Option::as_ref),
-                ),
-            );
-            if let Some(prior) = &prior {
-                for (task, result) in prior.rows(&plan) {
-                    if let Some(from) = prior.reused.get(&task.name) {
-                        append(
-                            f,
-                            &crate::plan::events::reused_result_event(
-                                plan.plan().version,
-                                &task,
-                                result,
-                                from,
-                            ),
-                        );
-                    }
-                }
-            }
-        }
-    }
-    let selected_results: std::collections::BTreeSet<_> = plan
-        .tasks_topo()
-        .filter_map(|task| match &task.task {
-            TaskKind::Report {
-                result: Some(result),
-                ..
-            } => Some(result.0.clone()),
-            _ => None,
-        })
-        .collect();
-    let mut report = crucible_contract::RunReport {
-        run: std::env::var(crucible_contract::ENV_RUN_DISPLAY_NAME)
-            .unwrap_or_else(|_| run.to_string()),
-        run_url: match (
-            std::env::var(crucible_contract::ENV_UI_BASE_URL).ok(),
-            &run_name,
-        ) {
-            (Some(base), Some(run)) => Some(format!("{}/runs/{run}", base.trim_end_matches('/'))),
-            _ => None,
+    let source = match (path, manifest) {
+        (plan, Some(manifest)) => Source::Manifest { manifest, plan },
+        (Some(plan), None) => Source::Plan {
+            plan,
+            runner: Box::new(crate::plan::runner::ShellRunner {
+                workdir: std::env::current_dir().context("resolving the working directory")?,
+                agent_cmd,
+                env: crucible::host_env::HostEnv::inherited(),
+                buildit_socket: None,
+                task_servers: Vec::new(),
+                github: false,
+                model_route: Some(crate::plan::route::model_attempt_from_env),
+            }),
         },
-        tasks: Vec::new(),
-        verdict: crucible_contract::RunVerdict::Pending,
-        results: selected_results
-            .iter()
-            .map(|name| {
-                (
-                    name.clone(),
-                    crucible_contract::ReportResult {
-                        status: "pending".to_string(),
-                        output: None,
-                    },
-                )
-            })
-            .collect(),
+        (None, None) => unreachable!("clap requires --file without --manifest"),
     };
-    let report_path = forge::storage_root().join(crucible_contract::REPORT_FILE);
-    let write_report = |report: &crucible_contract::RunReport| {
-        if let Some(parent) = report_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(bytes) = serde_json::to_vec(report) {
-            let _ = std::fs::write(&report_path, bytes);
-        }
+    let mut engine = FullEngine {
+        compute_driver,
+        agent,
+        runtime: engine,
+        interactive,
+        graph_cfg: None,
+        graph: None,
     };
-    write_report(&report);
-    let mut statuses: BTreeMap<TaskName, TaskStatus> = BTreeMap::new();
-    let mut completed_early = false;
-    let mut observe = |task: &crate::plan::ir::Task, result: &crate::plan::exec::TaskResult| {
-        report.tasks.push(crucible_contract::TaskReport {
-            name: task.name.0.clone(),
-            status: result.status,
-            cost_usd: result.cost_usd,
-            blocked: result
-                .blocked
-                .as_ref()
-                .map(crate::plan::machine::BlockedReason::wire),
-            transport: result.transport,
-        });
-        if let Some(selected) = report.results.get_mut(&task.name.0) {
-            selected.status = result.status.as_str().to_string();
-            selected.output = declared_output(task, result);
-        }
-        statuses.insert(task.name.clone(), result.status);
-        completed_early |= playbook
-            && task.stage == Stage::Iteration
-            && crate::plan::exec::declared_completion(task, result).is_some();
-        if completed_early
-            || plan
-                .tasks_topo()
-                .filter(|t| t.stage == Stage::Iteration)
-                .all(|t| statuses.contains_key(&t.name))
-        {
-            report.verdict = crucible_contract::RunVerdict::of(required_tasks_held(
-                &plan,
-                |name| match statuses.get(name) {
-                    Some(status) => Some(*status),
-                    None => completed_early.then_some(TaskStatus::NotTaken),
-                },
-            ));
-        }
-        write_report(&report);
-    };
-    if let Some(prior) = &prior {
-        for (task, result) in prior.rows(&plan) {
-            observe(&task, result);
-        }
-    }
-    let files = evidence
-        .as_ref()
-        .map(|p| crate::plan::files::CapturedFiles::new(&p.state));
-    let clock = crate::plan::admission::TaskClock::default();
-    let mut took = BTreeMap::new();
-    let out = execute(
-        &plan,
-        &substrate,
-        ExecCfg {
-            wall_clock: ceilings.wall_clock,
-            history: Some(&history),
-            early_completion: playbook,
-            prior: prior.as_ref(),
-            journal: events.as_ref(),
-            clock: Some(&clock),
-            files: files.as_ref(),
-            decisions: desk
-                .as_ref()
-                .map(|d| d as &dyn crucible::plan::decide::DecisionDesk),
-            ..ExecCfg::default()
+    let result = crate::plan::run::run(
+        &mut engine,
+        source,
+        params,
+        caps,
+        Launch {
+            ceilings,
+            resume,
+            variant,
+            rerun,
         },
-        runner.as_mut(),
-        |task, result| {
-            observe(task, result);
-            let started = clock.ran(&task.name);
-            if let Some(secs) = started {
-                took.insert(task.name.clone(), secs);
-            }
-            let secs = started.unwrap_or(0.0);
-            if let Some(f) = &events {
-                append(
-                    f,
-                    &crate::plan::events::task_result_event(
-                        plan.plan().version,
-                        0,
-                        task,
-                        result,
-                        agent_args.as_ref(),
-                        secs,
-                    ),
-                );
-            }
-        },
-    )?;
-    report.verdict = crucible_contract::RunVerdict::of(out.valid);
-    write_report(&report);
-    for t in plan.tasks_topo() {
-        if let Some(r) = out.results.get(&t.name) {
-            println!(
-                "  {:<20} {:<10} attempts={} cost=${:.4}{}{}{}",
-                t.name.0,
-                r.status.as_str(),
-                r.attempts,
-                r.cost_usd,
-                took.get(&t.name)
-                    .map(|secs| format!(" elapsed={}", elapsed(*secs)))
-                    .unwrap_or_default(),
-                r.output
-                    .as_ref()
-                    .map(|v| format!("  out={v}"))
-                    .unwrap_or_default(),
-                r.note
-                    .as_ref()
-                    .map(|n| format!("  ({n})"))
-                    .unwrap_or_default(),
-            );
-        }
-    }
-    let exit = match &out.exit {
-        PlanExit::Completed => "completed".to_string(),
-        PlanExit::Truncated { task } => format!("truncated at {task}"),
-        PlanExit::ShortCircuit { task } => format!("short-circuited at {task}"),
-        PlanExit::BudgetExceeded => "budget exceeded".to_string(),
-        PlanExit::TimeExceeded => "wall-clock ceiling reached".to_string(),
-        PlanExit::CompletedEarly { task, reason } => match reason {
-            Some(reason) => format!("completed early by {task}: {reason}"),
-            None => format!("completed early by {task}"),
-        },
-    };
-    if let Some(p) = evidence.as_ref().filter(|_| playbook)
-        && let Err(error) = record_git_memory(p)
-    {
-        eprintln!("git memory could not be kept for a rerun: {error:#}");
-    }
-    if let (Some(f), Some(record)) = (&events, &series_entry)
-        && !prior.as_ref().is_some_and(|p| p.recorded_history)
-    {
-        append(
-            f,
-            &crate::report::session::SessionEvent::HistoryEntry {
-                entry: crate::plan::record::run_entry(&plan, record.as_ref(), &out.results),
-            },
-        );
-    }
-    if let Some(f) = &events {
-        append(
-            f,
-            &crate::report::session::SessionEvent::Shutdown {
-                outcome: shutdown_outcome(&out).to_string(),
-                reason: exit.clone(),
-            },
-        );
-    }
-    if let Some(p) = &evidence {
-        crate::report::evidence_client::deliver_run_evidence(p);
-    }
-    println!(
-        "plan v{}: {} — spent ${:.4} of ${}",
-        plan.plan().version,
-        exit,
-        out.spent_usd,
-        plan.plan().budget.usd
     );
-    if !out.valid {
-        return Err(NoValidVerdict {
-            exit: exit.to_string(),
-        }
-        .into());
+    if let Some(graph) = engine.graph.take() {
+        graph.pane.close();
     }
-    println!("verdict: valid");
-    Ok(())
-}
-
-/// `secs` as the run summary prints a task's wall time: `4.2s`, `12m03s`, `1h05m09s`.
-fn elapsed(secs: f64) -> String {
-    if secs < 60.0 {
-        return format!("{secs:.1}s");
-    }
-    let whole = secs as u64;
-    let (h, m, s) = (whole / 3600, whole / 60 % 60, whole % 60);
-    match h {
-        0 => format!("{m}m{s:02}s"),
-        _ => format!("{h}h{m:02}m{s:02}s"),
-    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::manifest::variant::VariantName;
-
-    #[test]
-    fn a_tasks_wall_time_reads_in_the_largest_unit_it_reaches() {
-        assert_eq!(elapsed(4.24), "4.2s");
-        assert_eq!(elapsed(723.9), "12m03s");
-        assert_eq!(elapsed(3909.0), "1h05m09s");
-    }
+    use crate::plan::cli::*;
+    use crate::plan::ir::Plan;
 
     const SRC: &str = r#"
         version = 1

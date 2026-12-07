@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { parseSessionLine, parseStatus, type LiveStatus, type SessionLine } from './session';
+import {
+  parseSessionLine,
+  parseStatus,
+  type LivePlanTask,
+  type LiveStatus,
+  type LiveTaskResult,
+  type SessionLine,
+} from './session';
 import { appendLine, appendPodLine, type FeedRow } from './feed';
 import { openEventSource } from '../api/session';
 
@@ -11,6 +18,14 @@ export type ConnState =
   | { state: 'reconnecting' }
   | { state: 'ended'; reason: string };
 
+/// What a playbook run has admitted and settled so far, read off its session stream.
+export interface PlaybookLive {
+  plan: LivePlanTask[] | null;
+  planVersion: number;
+  started: ReadonlySet<string>;
+  results: ReadonlyMap<string, LiveTaskResult>;
+}
+
 export interface LiveSessionState {
   status: LiveStatus | null;
   connState: ConnState;
@@ -18,7 +33,15 @@ export interface LiveSessionState {
   /// The pod's phase, sent only by the spoke relay (a hub run carries richer status snapshots
   /// instead). Null on a hub run, and until the first phase arrives on a spoke one.
   phase: string | null;
+  playbook: PlaybookLive;
 }
+
+const EMPTY_PLAYBOOK: PlaybookLive = {
+  plan: null,
+  planVersion: 0,
+  started: new Set(),
+  results: new Map(),
+};
 
 /// Cap the in-memory feed; oldest rows drop past this.
 const ROW_CAP = 2000;
@@ -36,13 +59,16 @@ export function useLiveSession(runId: string, onEnded?: (reason: string) => void
   const [connState, setConnState] = useState<ConnState>({ state: 'connecting' });
   const [rows, setRows] = useState<FeedRow[]>([]);
   const [phase, setPhase] = useState<string | null>(null);
+  const [playbook, setPlaybook] = useState<PlaybookLive>(EMPTY_PLAYBOOK);
   const onEndedRef = useRef(onEnded);
   onEndedRef.current = onEnded;
 
   useEffect(() => {
+    if (runId === '') return;
     setStatus(null);
     setRows([]);
     setPhase(null);
+    setPlaybook(EMPTY_PLAYBOOK);
     setConnState({ state: 'connecting' });
 
     const source = openEventSource(`/api/runs/${encodeURIComponent(runId)}/live`);
@@ -65,8 +91,20 @@ export function useLiveSession(runId: string, onEnded?: (reason: string) => void
 
     source.addEventListener('session', (event) => {
       if (!(event instanceof MessageEvent) || typeof event.data !== 'string') return;
+      const line = parseSessionLine(event.data);
+      if (line.kind === 'plan_admitted') {
+        setPlaybook((p) => ({ ...p, plan: line.tasks, planVersion: line.plan_version }));
+      } else if (line.kind === 'task_started') {
+        setPlaybook((p) => ({ ...p, started: new Set(p.started).add(line.task) }));
+      } else if (line.kind === 'task_result') {
+        setPlaybook((p) => {
+          const results = new Map(p.results);
+          results.set(line.result.task, line.result);
+          return { ...p, results };
+        });
+      }
       rowId += 1;
-      pending.push({ id: rowId, line: parseSessionLine(event.data) });
+      pending.push({ id: rowId, line });
       markLive();
     });
 
@@ -120,5 +158,5 @@ export function useLiveSession(runId: string, onEnded?: (reason: string) => void
     };
   }, [runId]);
 
-  return { status, connState, rows, phase };
+  return { status, connState, rows, phase, playbook };
 }

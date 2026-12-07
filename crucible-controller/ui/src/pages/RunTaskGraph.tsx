@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import type { components } from '../api/schema';
 import { $api } from '../api/client';
 import { FoldSection, Section, SectionBody, SectionHeader } from '../ui';
+import type { PlaybookLive } from '../live/useLiveSession';
 import { runGraphView, targetLabel } from './taskGraph';
 import type { OutputNode } from './taskGraph';
 import { WorkflowGraph } from './WorkflowGraph';
@@ -9,9 +10,20 @@ import { WorkflowGraph } from './WorkflowGraph';
 export type RunGraph = components['schemas']['RunGraphDto'];
 
 /// The run's admitted work graph on the shared flow surface. The endpoint 404s for a run that never
-/// admitted a plan (every run from before the work-graph executor), which leaves `data` undefined —
-/// so the whole panel simply isn't there rather than showing an error a reader can do nothing about.
-export function RunTaskGraph({ runId, engineBounds = false }: { runId: string; engineBounds?: boolean }) {
+/// admitted a plan (every run from before the work-graph executor) and for one still running, whose
+/// plan and results are ingested at completion; the live stream's own admission stands in until the
+/// stored graph lands.
+export function RunTaskGraph({
+  runId,
+  engineBounds = false,
+  live,
+  running: liveRunning,
+}: {
+  runId: string;
+  engineBounds?: boolean;
+  live?: PlaybookLive;
+  running?: boolean;
+}) {
   const query = $api.useQuery(
     'get',
     '/api/runs/{run_id}/graph',
@@ -23,8 +35,42 @@ export function RunTaskGraph({ runId, engineBounds = false }: { runId: string; e
   });
   // Until the run's status is in, a task with no result is one the run has not reached yet: a
   // request still in flight is no reason to tell a reader the task will never run.
-  const running = detail.data === undefined || detail.data.run.status === 'running';
-  const graph: RunGraph | undefined = query.data;
+  const running = liveRunning ?? (detail.data === undefined || detail.data.run.status === 'running');
+  const liveGraph = useMemo<RunGraph | null>(() => {
+    if (live?.plan === null || live?.plan === undefined || live.plan.length === 0) return null;
+    const tasks = live.plan.map((task) => ({
+      name: task.name,
+      kind: task.kind,
+      depends_on: task.depends_on,
+      session: task.session,
+      needs: task.needs,
+      required: task.required,
+      over: task.over,
+      max_fanout: task.max_fanout,
+      when: task.when,
+      keyed: task.keyed,
+      loop: task.loop,
+      again: task.again,
+      loop_rounds: task.loop_rounds,
+      loop_duration: task.loop_duration,
+    }));
+    const results = [...live.results.values()].map((result) => ({
+      iter: result.iter,
+      task: result.task,
+      status: result.status,
+      note: result.note,
+      cost_usd: result.cost_usd,
+      secs: result.secs,
+      blocked: null,
+      links: [],
+      agent: null,
+      repairs: [],
+      output: result.output,
+    }));
+    return { plan_version: live.planVersion, tasks, results, fanout: [], decisions: [] };
+  }, [live]);
+  const liveOnly = query.data === undefined && liveGraph !== null;
+  const graph: RunGraph | undefined = query.data ?? liveGraph ?? undefined;
   const view = useMemo(
     () =>
       graph === undefined
@@ -36,8 +82,9 @@ export function RunTaskGraph({ runId, engineBounds = false }: { runId: string; e
             fanout: graph.fanout,
             decisions: graph.decisions,
             running,
+            started: liveOnly ? live?.started : undefined,
           }),
-    [graph, running],
+    [graph, running, liveOnly, live],
   );
 
   if (!graph || view === null || graph.tasks.length === 0) return null;

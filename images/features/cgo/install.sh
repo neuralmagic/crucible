@@ -18,7 +18,7 @@ esac
 
 zmq_sha="6653ef5910f17954861fe72332e68b03ca6e4d9c7160eb3a8de5a5a913bfab43"
 
-curl -fsSL -o /tmp/zeromq.tar.gz \
+curl -fsSL --retry 5 --retry-all-errors -o /tmp/zeromq.tar.gz \
     "https://github.com/zeromq/libzmq/releases/download/v${PIN_LIBZMQ}/zeromq-${PIN_LIBZMQ}.tar.gz"
 echo "${zmq_sha}  /tmp/zeromq.tar.gz" | sha256sum -c -
 mkdir -p /tmp/zeromq
@@ -34,7 +34,7 @@ rm -rf /tmp/zeromq /tmp/zeromq.tar.gz
 
 install_tokenizers() {
     local version="$1" sha="$2" dir="/opt/libtokenizers/v${1}"
-    curl -fsSL -o /tmp/libtokenizers.tar.gz \
+    curl -fsSL --retry 5 --retry-all-errors -o /tmp/libtokenizers.tar.gz \
         "https://github.com/daulet/tokenizers/releases/download/v${version}/libtokenizers.linux-${goarch}.tar.gz"
     echo "${sha}  /tmp/libtokenizers.tar.gz" | sha256sum -c -
     mkdir -p "${dir}"

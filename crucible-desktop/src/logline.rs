@@ -11,7 +11,7 @@
 //! plan v1: completed — spent $0.0000 of $50                      Summary
 //! ```
 
-use crucible_contract::console::strip_ansi;
+use crucible_contract::console::{Pen, Run, Styled};
 use crucible_contract::event::AgentEvent;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -97,6 +97,7 @@ pub enum Body {
         stderr: bool,
         text: String,
     },
+    Job(String),
     Plain(String),
 }
 
@@ -108,6 +109,32 @@ pub struct LogLine {
     pub task: Option<String>,
     pub body: Body,
     pub raw: String,
+    pub runs: Vec<Run>,
+}
+
+/// `lines` as text, one each. A line whose text does not name its task gets the console's
+/// `[task]` prefix.
+pub fn copy_text<'a>(lines: impl IntoIterator<Item = &'a LogLine>) -> String {
+    let mut text = String::new();
+    for line in lines {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        if let Some(task) = &line.task {
+            let named = line
+                .raw
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_prefix(task.as_str()))
+                .is_some_and(|rest| rest.starts_with(']'));
+            if !named {
+                text.push('[');
+                text.push_str(task);
+                text.push_str("] ");
+            }
+        }
+        text.push_str(&line.raw);
+    }
+    text
 }
 
 /// Which switch in the log pane a line answers to.
@@ -123,10 +150,11 @@ pub enum Group {
 impl LogLine {
     /// The lines a command task printed, from one `task_output` event, each a line for `task`.
     pub fn from_output(task: &str, stderr: bool, lines: &[String]) -> Vec<Self> {
+        let mut pen = Pen::default();
         lines
             .iter()
             .map(|text| {
-                let text = strip_ansi(text).into_owned();
+                let Styled { text, runs } = pen.write(text);
                 LogLine {
                     at: None,
                     task: Some(task.to_string()),
@@ -135,6 +163,7 @@ impl LogLine {
                         text: text.clone(),
                     },
                     raw: text,
+                    runs,
                 }
             })
             .collect()
@@ -151,6 +180,7 @@ impl LogLine {
                 warning: true,
             },
             raw: text,
+            runs: Vec::new(),
         }
     }
 
@@ -258,19 +288,32 @@ impl LogLine {
             task: Some(task.to_string()),
             body,
             raw: String::new(),
+            runs: Vec::new(),
         };
         line.raw = line.summary().unwrap_or_default();
         Some(line)
     }
 
     pub fn parse(raw: &str) -> Self {
-        let raw = strip_ansi(raw.trim_end()).into_owned();
+        Self::styled(Pen::default().write(raw.trim_end()))
+    }
+
+    pub fn job(text: Styled) -> Self {
+        let mut line = Self::styled(text);
+        if let Body::Plain(text) = &mut line.body {
+            line.body = Body::Job(std::mem::take(text));
+        }
+        line
+    }
+
+    fn styled(Styled { text: raw, runs }: Styled) -> Self {
         let (task, rest) = task_prefix(&raw);
         let mut line = LogLine {
             at: None,
             task: None,
             body: Body::Plain(raw.clone()),
             raw: raw.clone(),
+            runs,
         };
         if let Some(text) = raw.strip_prefix("[crucible] ") {
             line.body = Body::Notice {
@@ -288,6 +331,9 @@ impl LogLine {
         } else if raw.starts_with("plan v") || raw.starts_with("verdict: ") {
             line.body = Body::Summary(raw.clone());
         }
+        if !matches!(line.body, Body::Plain(_)) {
+            line.runs.clear();
+        }
         line
     }
 
@@ -297,7 +343,7 @@ impl LogLine {
             Body::Notice { .. } | Body::Trace { .. } | Body::Summary(_) | Body::Plain(_) => {
                 Group::Engine
             }
-            Body::TaskRow { .. } | Body::Output { .. } => Group::Task,
+            Body::TaskRow { .. } | Body::Output { .. } | Body::Job(_) => Group::Task,
             _ => Group::Agent,
         }
     }
@@ -442,6 +488,7 @@ impl LogLine {
             | Body::Summary(text)
             | Body::Note(text)
             | Body::Output { text, .. }
+            | Body::Job(text)
             | Body::Plain(text) => text.clone(),
             Body::Trace { text, .. } => text.clone(),
             Body::TaskRow { name, status, .. } => format!("{name} {status}"),
@@ -577,8 +624,43 @@ fn trace(raw: &str) -> Option<(String, Body)> {
 /// `  seed                 pass       attempts=1 cost=$0.0000  out={…}  (note)`.
 fn task_row(raw: &str) -> Option<Body> {
     let body = raw.strip_prefix("  ")?;
-    let mut words = body.split_whitespace();
-    let name = words.next()?;
+    let mut words = body.split_whitespace().peekable();
+    let first = words.next()?;
+    if let Some(status) = match first {
+        "✓" => Some("pass"),
+        "✗" => Some("fail"),
+        "!" => Some("transport"),
+        "⊘" => Some("blocked"),
+        "–" => Some("skipped"),
+        "○" => Some("not-taken"),
+        _ => None,
+    } {
+        let name = words.next()?;
+        let mut attempts = 1u32;
+        let mut cost = "$0.0000".to_string();
+        let mut rest_parts = Vec::new();
+        while let Some(word) = words.next() {
+            if let Some(inner) = word.strip_prefix('(')
+                && let Ok(n) = inner.parse::<u32>()
+                && words.peek().is_some_and(|w| *w == "attempts)")
+            {
+                attempts = n;
+                let _ = words.next();
+            } else if word.starts_with('$') && word[1..].parse::<f64>().is_ok() {
+                cost = word.to_string();
+            } else {
+                rest_parts.push(word);
+            }
+        }
+        return Some(Body::TaskRow {
+            name: name.to_string(),
+            status: status.to_string(),
+            attempts,
+            cost,
+            rest: rest_parts.join(" "),
+        });
+    }
+    let name = first;
     let status = words.next()?;
     let attempts = words.next()?.strip_prefix("attempts=")?.parse().ok()?;
     let cost = words.next()?.strip_prefix("cost=")?;
@@ -597,7 +679,9 @@ fn task_row(raw: &str) -> Option<Body> {
 
 #[cfg(test)]
 mod tests {
-    use crate::logline::{Activity, Body, Group, Level, LogLine, LogView, activity};
+    use crucible_contract::console::{Color, Pen, Run, Style};
+
+    use crate::logline::{Activity, Body, Group, Level, LogLine, LogView, activity, copy_text};
 
     #[test]
     fn engine_notices_and_traces_read_as_engine_lines() {
@@ -642,7 +726,17 @@ mod tests {
         assert!(!line.raw.contains('\u{1b}'));
         assert_eq!(line.group(), Group::Chatter);
 
-        let output = LogLine::from_output("seed", true, &["\u{1b}[31merror\u{1b}[0m: no".into()]);
+        assert!(line.runs.is_empty(), "a trace draws in its level's ink");
+
+        let output = LogLine::from_output(
+            "seed",
+            true,
+            &[
+                "\u{1b}[31merror\u{1b}[0m: no".into(),
+                "\u{1b}[1;33mwarning: carried".into(),
+                "onto this line\u{1b}[0m".into(),
+            ],
+        );
         assert_eq!(
             output[0].body,
             Body::Output {
@@ -650,6 +744,53 @@ mod tests {
                 text: "error: no".into()
             }
         );
+        let red = Style {
+            fg: Some(Color::Palette(1)),
+            ..Style::default()
+        };
+        assert_eq!(
+            output[0].runs,
+            vec![Run {
+                start: 0,
+                end: 5,
+                style: red
+            }]
+        );
+        let bold_yellow = Style {
+            fg: Some(Color::Palette(3)),
+            bold: true,
+            ..Style::default()
+        };
+        assert_eq!(output[2].raw, "onto this line");
+        assert_eq!(
+            output[2].runs,
+            vec![Run {
+                start: 0,
+                end: 14,
+                style: bold_yellow
+            }],
+            "style carries across one event's lines"
+        );
+    }
+
+    #[test]
+    fn plain_and_job_lines_keep_their_runs_and_engine_lines_drop_them() {
+        let plain = LogLine::parse("\u{1b}[32m\u{2714}\u{1b}[0m done  ");
+        assert_eq!(plain.body, Body::Plain("\u{2714} done".into()));
+        assert_eq!(plain.runs.len(), 1);
+        assert_eq!(plain.runs[0].end, "\u{2714}".len());
+
+        let agent = LogLine::parse("\u{1b}[31m[edit] \u{1f527} Bash $ ls\u{1b}[0m");
+        assert!(matches!(agent.body, Body::Tool { .. }));
+        assert!(agent.runs.is_empty());
+
+        let job = LogLine::job(Pen::default().write("\u{1b}[32;1m$ make\u{1b}[0;m"));
+        assert_eq!(job.body, Body::Job("$ make".into()));
+        assert_eq!(job.runs.len(), 1);
+        assert_eq!(job.group(), Group::Task);
+        assert_eq!(job.summary().as_deref(), Some("$ make"));
+        let engine = LogLine::job(Pen::default().write("[crucible] OTLP span export enabled"));
+        assert!(matches!(engine.body, Body::Notice { .. }));
     }
 
     #[test]
@@ -739,6 +880,29 @@ mod tests {
             LogLine::parse("plan v1: completed \u{2014} spent $0.0000 of $50").body,
             Body::Summary(_)
         ));
+        let tree_ok = LogLine::parse("  ✓ check    31.1s $0.1563  score=9  verdict=ok");
+        assert_eq!(
+            tree_ok.body,
+            Body::TaskRow {
+                name: "check".into(),
+                status: "pass".into(),
+                attempts: 1,
+                cost: "$0.1563".into(),
+                rest: "31.1s score=9 verdict=ok".into(),
+            }
+        );
+        let tree_fail = LogLine::parse("  ! check    30.5s (3 attempts)");
+        assert!(tree_fail.is_problem());
+        assert_eq!(
+            tree_fail.body,
+            Body::TaskRow {
+                name: "check".into(),
+                status: "transport".into(),
+                attempts: 3,
+                cost: "$0.0000".into(),
+                rest: "30.5s".into(),
+            }
+        );
     }
 
     const RUN: &str = "[crucible] OTLP span export enabled -> http://tempo
@@ -793,6 +957,44 @@ mod tests {
         assert_eq!(shown(LogView::Problems, false), 3);
         assert_eq!(shown(LogView::Engine, false), 3);
         assert_eq!(shown(LogView::Engine, true), 4);
+    }
+
+    #[test]
+    fn copied_text_keeps_every_line_and_names_each_task_once() {
+        let console = [
+            LogLine::parse("[crucible] OTLP span export enabled"),
+            LogLine::parse(
+                "\u{1b}[31m[edit[cache]] \u{1f527} Bash $ git init -q build/vllm\u{1b}[0m",
+            ),
+            LogLine::parse("plan v1: completed"),
+        ];
+        assert_eq!(
+            copy_text(&console),
+            "[crucible] OTLP span export enabled\n[edit[cache]] \u{1f527} Bash $ git init -q build/vllm\nplan v1: completed"
+        );
+
+        let output = LogLine::from_output(
+            "build",
+            false,
+            &[
+                "[127/130] Building CUDA object".into(),
+                String::new(),
+                "done".into(),
+            ],
+        );
+        assert_eq!(
+            copy_text(&output),
+            "[build] [127/130] Building CUDA object\n[build] \n[build] done"
+        );
+
+        let many: Vec<LogLine> = (0..5000)
+            .map(|i| LogLine::parse(&format!("line {i}")))
+            .collect();
+        let text = copy_text(many.iter().filter(|line| !line.raw.ends_with('7')));
+        assert_eq!(text.lines().count(), 4500);
+        assert!(text.starts_with("line 0\nline 1\n"));
+        assert!(text.ends_with("\nline 4999"));
+        assert_eq!(copy_text(&[]), "");
     }
 
     #[test]

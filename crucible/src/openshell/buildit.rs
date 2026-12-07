@@ -1,8 +1,7 @@
 //! The run's buildit, started in the loop pod when the controller granted the run a server served
 //! there by `buildit mcp`: it runs builder pods in the profile's buildit namespace from the run's
 //! own sandboxes, through the run's gateway, and takes only run tokens the controller issued for
-//! this run. Its grant, egress and `.mcp.json` entry are any agent server's
-//! ([`crate::openshell::agent_servers`]).
+//! this run. Its grant, egress and `.mcp.json` entry are any agent server's.
 
 use anyhow::{Context, Result};
 use crucible_contract::agent_servers::{BuilditSite, CacheWriters, NodeArch};
@@ -14,7 +13,7 @@ const POLICY: &str = include_str!("../../../buildit/deploy/buildit-policy.toml")
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The loop pod's push authfile (`[secrets] push_authfile`).
+/// The loop pod's push authfile (`[secrets] push_authfile`), for a run that brings none.
 const ENV_PUSH_AUTHFILE: &str = "FORGE_AUTHFILE";
 
 #[derive(Debug, thiserror::Error)]
@@ -117,6 +116,12 @@ impl Buildit<'_> {
         for arg in pods.bud_args.iter().flatten() {
             args.push(format!("--bud-arg={arg}"));
         }
+        if let Some(cache) = pods.layer_cache {
+            args.extend(["--layer-cache".to_string(), cache.to_string()]);
+        }
+        if let Some(compression) = pods.layer_compression {
+            args.extend(["--layer-compression".to_string(), compression.to_string()]);
+        }
         if let Some(cache) = &self.site.cache {
             args.extend(["--cache-url", &cache.url].map(String::from));
             let writers = match cache.writers {
@@ -145,8 +150,13 @@ impl Buildit<'_> {
         Ok(args)
     }
 
+    /// The authfile `push` reads: the run's own, else the loop pod's.
+    fn push_authfile(&self, loop_pod: Option<String>) -> Option<String> {
+        self.site.push_authfile.clone().or(loop_pod)
+    }
+
     fn listening(&self, probe: &str) -> bool {
-        crate::control::broker::port_open(probe) && self.socket.is_none_or(|s| accepts(&s.path))
+        crate::openshell::port_open(probe) && self.socket.is_none_or(|s| accepts(&s.path))
     }
 
     /// Start buildit for this run unless it is already listening, and wait until it accepts
@@ -158,7 +168,7 @@ impl Buildit<'_> {
         }
         let run_id = std::env::var(crucible_contract::ENV_POD_NAME)
             .context("buildit needs the run pod's name to know its run")?;
-        let push_authfile = std::env::var(ENV_PUSH_AUTHFILE).ok();
+        let push_authfile = self.push_authfile(std::env::var(ENV_PUSH_AUTHFILE).ok());
         if self.site.push_repo.is_some() && push_authfile.is_none() {
             tracing::warn!(
                 "buildit has a push repository but the loop pod has no push authfile; it pushes nothing"
@@ -197,6 +207,41 @@ impl Buildit<'_> {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("buildit's URL {url:?} is not an http(s) URL with a host and port: {reason}")]
+struct BadUrl {
+    url: String,
+    reason: String,
+}
+
+/// Start the buildit the controller granted this run and serve the run's own tasks on `socket`.
+/// None when the controller granted the run no buildit in this pod.
+pub fn serve_tasks(socket: &RunSocket) -> Result<Option<PathBuf>> {
+    use crucible_contract::agent_servers::{ENV_AGENT_SERVERS, LocalServer, Transport, decode};
+    let granted = decode(&std::env::var(ENV_AGENT_SERVERS).unwrap_or_default())
+        .with_context(|| format!("{ENV_AGENT_SERVERS} is not a list of servers"))?;
+    let Some((server, site)) = granted.iter().find_map(|s| match &s.transport {
+        Transport::Local(LocalServer::Buildit(site)) => Some((s, site)),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let (host, port) = crate::openshell::http_host_port(&server.url).map_err(|reason| BadUrl {
+        url: server.url.clone(),
+        reason,
+    })?;
+    Buildit {
+        site,
+        url: &server.url,
+        host: &host,
+        port,
+        socket: Some(socket),
+    }
+    .ensure_running()
+    .with_context(|| format!("starting the run's {}", server.name))?;
+    Ok(Some(socket.path.clone()))
+}
+
 fn accepts(socket: &Path) -> bool {
     std::os::unix::net::UnixStream::connect(socket).is_ok()
 }
@@ -204,7 +249,9 @@ fn accepts(socket: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::openshell::buildit::*;
-    use crucible_contract::agent_servers::{Builder, BuilderPods, SharedCache, StorageDriver};
+    use crucible_contract::agent_servers::{
+        Builder, BuilderPods, LayerCache, LayerCompression, SharedCache, StorageDriver,
+    };
     use std::collections::BTreeMap;
     use std::num::NonZeroU32;
 
@@ -217,6 +264,7 @@ mod tests {
             run_issuer: issuer.into(),
             namespace: "crucible-builds".into(),
             push_repo: push.map(str::to_string),
+            push_authfile: None,
             queue: None,
             builders: BuilderPods::default(),
             cache: None,
@@ -345,6 +393,24 @@ mod tests {
     }
 
     #[test]
+    fn a_runs_own_authfile_is_read_over_the_loop_pods() {
+        let loop_pod = || Some("/etc/quay/push.json".to_string());
+        let shared = site(ISSUER, Some("quay.io/example/crucible-smoke"));
+        assert_eq!(buildit(&shared).push_authfile(loop_pod()), loop_pod());
+        assert_eq!(buildit(&shared).push_authfile(None), None);
+        let own = BuilditSite {
+            push_authfile: Some("/etc/registry/auth.json".into()),
+            ..site(ISSUER, Some("quay.io/mine/smoke"))
+        };
+        for from_pod in [loop_pod(), None] {
+            assert_eq!(
+                buildit(&own).push_authfile(from_pod).as_deref(),
+                Some("/etc/registry/auth.json")
+            );
+        }
+    }
+
+    #[test]
     fn its_port_and_url_are_the_granted_ones() {
         let s = site(ISSUER, None);
         let elsewhere = Buildit {
@@ -374,7 +440,7 @@ mod tests {
     #[test]
     fn the_runs_own_socket_sits_in_its_state_dir_and_builds_from_its_workspace() {
         let dir = std::path::Path::new("/runs/r1/pack");
-        let paths = crate::args::Paths::for_manifest(dir.join("ws"), dir.join("state"), dir, None);
+        let paths = crate::paths::Paths::for_manifest(dir.join("ws"), dir.join("state"), dir, None);
         let socket = paths.buildit_socket();
         assert_eq!(socket.path, dir.join("state/buildit.sock"));
         assert_eq!(socket.workdir, dir.join("ws"));
@@ -459,6 +525,8 @@ mod tests {
             builder: Some(Builder::Buildah),
             storage_driver: Some(StorageDriver::Overlay),
             bud_args: Some(vec!["--retry".into(), "5".into()]),
+            layer_cache: Some(LayerCache::Off),
+            layer_compression: Some(LayerCompression::Gzip),
         };
         let on_arm = RunSite {
             run_id: "r",
@@ -487,6 +555,10 @@ mod tests {
                 "overlay",
                 "--bud-arg=--retry",
                 "--bud-arg=5",
+                "--layer-cache",
+                "off",
+                "--layer-compression",
+                "gzip",
             ],
             "the site's arch wins over the loop pod's"
         );

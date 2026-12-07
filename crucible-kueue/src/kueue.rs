@@ -2,7 +2,7 @@
 //! (whichever the cluster serves), and the quota-fit estimate. Only the fields the tools use are modeled; unknown fields are ignored so a newer
 //! Kueue does not break deserialization.
 
-use kube::api::{Api, DynamicObject, ListParams};
+use kube::api::{Api, DeleteParams, DynamicObject, ListParams, Patch, PatchParams};
 use kube::core::ApiResource;
 use kube_quantity::ParsedQuantity;
 use serde::de::DeserializeOwned;
@@ -80,6 +80,9 @@ impl KueueVersion {
     }
     pub fn workloads(self) -> ApiResource {
         self.resource("Workload", "workloads")
+    }
+    pub fn cohorts(self) -> ApiResource {
+        self.resource("Cohort", "cohorts")
     }
 }
 
@@ -185,6 +188,44 @@ pub async fn list<T: DeserializeOwned>(
     objs.items.into_iter().map(|o| decode(o, &what)).collect()
 }
 
+pub async fn apply(
+    client: &kube::Client,
+    ar: &ApiResource,
+    namespace: Option<&str>,
+    name: &str,
+    manager: &str,
+    body: Value,
+) -> Result<(), KubeError> {
+    let api: Api<DynamicObject> = match namespace {
+        Some(ns) => Api::namespaced_with(client.clone(), ns, ar),
+        None => Api::all_with(client.clone(), ar),
+    };
+    let what = format!("{} {name}", ar.kind);
+    let params = PatchParams::apply(manager).force();
+    api.patch(name, &params, &Patch::Apply(&body))
+        .await
+        .map_err(|source| KubeError::api("apply", what, source))?;
+    Ok(())
+}
+
+pub async fn delete(
+    client: &kube::Client,
+    ar: &ApiResource,
+    namespace: Option<&str>,
+    name: &str,
+) -> Result<(), KubeError> {
+    let api: Api<DynamicObject> = match namespace {
+        Some(ns) => Api::namespaced_with(client.clone(), ns, ar),
+        None => Api::all_with(client.clone(), ar),
+    };
+    let what = format!("{} {name}", ar.kind);
+    match api.delete(name, &DeleteParams::default()).await {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(s)) if s.code == 404 => Ok(()),
+        Err(source) => Err(KubeError::api("delete", what, source)),
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Meta {
@@ -222,6 +263,12 @@ pub fn condition<'a>(conditions: &'a [Condition], type_: &str) -> Option<&'a Con
 
 pub fn is_true(conditions: &[Condition], type_: &str) -> bool {
     condition(conditions, type_).is_some_and(|c| c.status == "True")
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Cohort {
+    pub metadata: Meta,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -293,14 +340,25 @@ pub struct ResourceQuota {
     pub lending_limit: Option<Value>,
 }
 
+fn null_to_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ClusterQueueStatus {
     pub pending_workloads: i64,
     pub reserving_workloads: i64,
     pub admitted_workloads: i64,
+    #[serde(deserialize_with = "null_to_default")]
     pub flavors_usage: Vec<FlavorUsage>,
+    #[serde(deserialize_with = "null_to_default")]
     pub flavors_reservation: Vec<FlavorUsage>,
+    #[serde(deserialize_with = "null_to_default")]
     pub conditions: Vec<Condition>,
     pub fair_sharing: Value,
 }
@@ -309,6 +367,7 @@ pub struct ClusterQueueStatus {
 #[serde(rename_all = "camelCase", default)]
 pub struct FlavorUsage {
     pub name: String,
+    #[serde(deserialize_with = "null_to_default")]
     pub resources: Vec<ResourceUsage>,
 }
 
@@ -330,8 +389,11 @@ pub struct ResourceFlavor {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ResourceFlavorSpec {
+    #[serde(deserialize_with = "null_to_default")]
     pub node_labels: BTreeMap<String, String>,
+    #[serde(deserialize_with = "null_to_default")]
     pub node_taints: Vec<Value>,
+    #[serde(deserialize_with = "null_to_default")]
     pub tolerations: Vec<Value>,
     pub topology_name: Option<String>,
 }
@@ -355,8 +417,10 @@ pub struct WorkloadSpec {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WorkloadStatus {
+    #[serde(deserialize_with = "null_to_default")]
     pub conditions: Vec<Condition>,
     pub admission: Option<Value>,
+    #[serde(deserialize_with = "null_to_default")]
     pub admission_checks: Vec<Value>,
     pub requeue_state: Option<Value>,
 }
@@ -374,6 +438,7 @@ pub struct PendingWorkload {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 struct PendingWorkloadsSummary {
+    #[serde(deserialize_with = "null_to_default")]
     items: Vec<PendingWorkload>,
 }
 
@@ -451,9 +516,12 @@ pub fn fit(requests: &BTreeMap<String, ParsedQuantity>, cq: &ClusterQueue) -> Fi
     let zero = crate::quantity::zero();
     let requested: BTreeMap<&String, &ParsedQuantity> =
         requests.iter().filter(|(_, q)| **q > zero).collect();
-    let usage: BTreeMap<(&str, &str), ParsedQuantity> = cq
-        .status
-        .flavors_usage
+    let usage_source = if !cq.status.flavors_reservation.is_empty() {
+        &cq.status.flavors_reservation
+    } else {
+        &cq.status.flavors_usage
+    };
+    let usage: BTreeMap<(&str, &str), ParsedQuantity> = usage_source
         .iter()
         .flat_map(|f| {
             f.resources.iter().map(move |r| {
@@ -464,6 +532,11 @@ pub fn fit(requests: &BTreeMap<String, ParsedQuantity>, cq: &ClusterQueue) -> Fi
             })
         })
         .collect();
+    let in_cohort = cq
+        .spec
+        .cohort_name
+        .as_deref()
+        .is_some_and(|c| !c.is_empty());
     let mut covered: Vec<&str> = Vec::new();
     let mut groups = Vec::new();
     for group in &cq.spec.resource_groups {
@@ -491,17 +564,18 @@ pub fn fit(requests: &BTreeMap<String, ParsedQuantity>, cq: &ClusterQueue) -> Fi
                     .unwrap_or_else(crate::quantity::zero);
                 let free = nominal.clone() - used.clone();
                 let cap = match (
-                    cq.spec.cohort_name.as_ref(),
-                    quota.and_then(|q| q.borrowing_limit.as_ref()),
+                    in_cohort,
+                    quota.and_then(|q| q.borrowing_limit.as_ref().filter(|v| !v.is_null())),
                 ) {
-                    (Some(_), Some(limit)) => {
-                        nominal.clone() + quantity(limit).unwrap_or_else(crate::quantity::zero)
-                    }
-                    _ => nominal.clone(),
+                    (true, Some(limit)) => Some(
+                        nominal.clone() + quantity(limit).unwrap_or_else(crate::quantity::zero),
+                    ),
+                    (true, None) => None,
+                    (false, _) => Some(nominal.clone()),
                 };
                 let row_verdict = if **req <= free {
                     Verdict::FitsNow
-                } else if **req <= cap {
+                } else if cap.as_ref().is_none_or(|c| **req <= *c) {
                     Verdict::WaitsForQuota
                 } else {
                     Verdict::NeverFits
@@ -718,5 +792,37 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(q.spec.cohort_name.as_deref(), Some("pool"));
+    }
+
+    #[test]
+    fn omitted_borrowing_limit_in_a_cohort_waits_for_quota_and_null_slices_deserialize() {
+        let cq: ClusterQueue = serde_json::from_value(json!({
+            "metadata": {"name": "burst"},
+            "spec": {
+                "cohortName": "shared",
+                "resourceGroups": [{
+                    "coveredResources": ["nvidia.com/gpu"],
+                    "flavors": [{
+                        "name": "gpu",
+                        "resources": [{"name": "nvidia.com/gpu", "nominalQuota": "0"}]
+                    }]
+                }]
+            },
+            "status": {
+                "flavorsUsage": null,
+                "flavorsReservation": null,
+                "conditions": null
+            }
+        }))
+        .unwrap();
+        let req = BTreeMap::from([(
+            "nvidia.com/gpu".to_string(),
+            ParsedQuantity::try_from("4").unwrap(),
+        )]);
+        assert_eq!(fit(&req, &cq).verdict, Verdict::WaitsForQuota);
+
+        let summary: PendingWorkloadsSummary =
+            serde_json::from_value(json!({"items": null})).unwrap();
+        assert!(summary.items.is_empty());
     }
 }

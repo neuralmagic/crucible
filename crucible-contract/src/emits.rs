@@ -74,10 +74,14 @@ impl FieldType {
 
     /// The scalar type a token names.
     pub fn scalar(token: &str) -> Option<FieldType> {
-        Self::SCALARS
-            .iter()
-            .find(|(name, _)| *name == token)
-            .map(|(_, ty)| ty.clone())
+        match token {
+            "int" => Some(FieldType::Integer),
+            "bool" => Some(FieldType::Boolean),
+            _ => Self::SCALARS
+                .iter()
+                .find(|(name, _)| *name == token)
+                .map(|(_, ty)| ty.clone()),
+        }
     }
 
     /// The token of a scalar type; `None` for a label list.
@@ -443,6 +447,10 @@ impl JsonSchema {
 
     pub fn admits(&self, value: &Value) -> bool {
         self.refusal(value).is_none()
+    }
+
+    pub fn document(&self) -> &Value {
+        &self.0
     }
 
     /// The finitely many values every instance is one of, when the schema bounds them with

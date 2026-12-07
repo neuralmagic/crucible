@@ -4,6 +4,7 @@
 
 use crate::access::StatusPart;
 use crate::caller::{ActError, Caller, Identity, NameError, Namespace, QueueName, Refusal};
+use crate::collector::ResultsDir;
 use crate::config::{Config, Labels, Ownership, QUEUE_LABEL};
 use crate::hardware;
 use crate::kinds;
@@ -13,12 +14,13 @@ use crate::kueue::{
 use crate::manifest::{self, ManifestError, Normalized, WorkloadKind};
 use crate::namespaces::{self, Namespaces};
 use crate::report::{self, Detail, Situation, Until, WaitEnd};
+use crate::server::results::ResultsArgs;
 use crate::status::{self, Phase, Readiness, Rollup};
 use crate::task::{self, Outcome, TaskRef};
 use crucible_mcp_auth::access::AccessReview;
 use crucible_mcp_auth::kube::USER_CLAIM;
 use crucible_mcp_auth::principal::Principal;
-use k8s_openapi::api::core::v1::{Event, Node, Pod, Service};
+use k8s_openapi::api::core::v1::{Event, Node, Pod, Secret, Service};
 use kube::api::{
     Api, DeleteParams, DynamicObject, ListParams, LogParams, Patch, PatchParams, PostParams,
 };
@@ -28,19 +30,25 @@ use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock, CreateTaskResult,
-    DetailedTask, GetTaskParams, GetTaskResult, ServerCapabilities, ServerConfig, Task,
-    TaskPayload, TaskStatus,
+    DetailedTask, GetSkillRequestParams, GetSkillResult, GetTaskParams, GetTaskResult,
+    ListResourcesResult, ListSkillsResult, PaginatedRequestParams, ReadResourceRequestParams,
+    ReadResourceResponse, ServerCapabilities, ServerConfig, Task, TaskPayload, TaskStatus,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer};
 use rmcp::{ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod results;
+
 const MAX_WORKLOADS_SHOWN: usize = 20;
+/// How long a submit waits for a deleted workload's pull Secret to be collected.
+const STALE_PULL_SECRET_WAIT: Duration = Duration::from_secs(15);
+const STALE_PULL_SECRET_POLL: Duration = Duration::from_secs(1);
 const MAX_REPLICAS: i64 = 1000;
 const MAX_LOG_PODS: usize = 4;
 const DEFAULT_TAIL: i64 = 200;
@@ -90,14 +98,30 @@ pub enum ToolError {
         name: String,
         existing: String,
     },
+    #[error(
+        "{kind} {name} was not planned with results, so nothing collects its files; plan it with results naming the directory it writes them to"
+    )]
+    NoResults { kind: &'static str, name: String },
     #[error("since_time {got:?} is not an RFC 3339 time: {reason}")]
     SinceTime { got: String, reason: String },
     #[error("since_time and since_seconds both given; a log read starts at one of them")]
     TwoSinces,
+    #[error("offset pages one pod's whole log: {fix}")]
+    Offset { fix: &'static str },
     #[error(
         "a Service named {name} already exists and is not this {kind}'s; delete it or pick another name"
     )]
     ServiceTaken { kind: &'static str, name: String },
+    #[error(
+        "a Secret named {name} already exists and is not this {kind}'s, so its pods cannot pull \
+         with the run's own pull secret; delete the {kind} and that Secret, or pick another name"
+    )]
+    PullSecretTaken { kind: &'static str, name: String },
+    #[error(
+        "the run's pull secret {name} is not on this cluster as an image pull Secret; it lasts \
+         only while the run does"
+    )]
+    PullSecretGone { name: String },
     #[error("{kind} {name} cannot be resumed: {detail}")]
     NotStopped {
         kind: &'static str,
@@ -106,6 +130,10 @@ pub enum ToolError {
     },
     #[error("{kind} has no replicas to scale; workload_scale takes Deployment or StatefulSet")]
     NotScalable { kind: &'static str },
+    #[error(
+        "{kind} cannot be stopped: Kueue admits its pods one by one and it has no replicas to scale; delete it with workload_delete"
+    )]
+    NotStoppable { kind: &'static str },
     #[error("replicas must be between 0 and {max}, got {got}")]
     Replicas { got: i64, max: i64 },
     #[error("the API server rejected the {kind}: {message}")]
@@ -144,10 +172,15 @@ impl ToolError {
             | Self::HashMismatch { .. }
             | Self::Conflict { .. }
             | Self::ServiceTaken { .. }
+            | Self::PullSecretTaken { .. }
+            | Self::PullSecretGone { .. }
+            | Self::NoResults { .. }
             | Self::SinceTime { .. }
             | Self::TwoSinces
+            | Self::Offset { .. }
             | Self::NotStopped { .. }
             | Self::NotScalable { .. }
+            | Self::NotStoppable { .. }
             | Self::Replicas { .. }
             | Self::NoCaller => "refused",
             Self::Rejected { .. } => "rejected",
@@ -303,6 +336,21 @@ struct Snapshot {
 
 impl Snapshot {
     fn readiness(&self, kind: WorkloadKind) -> Option<Readiness> {
+        if kind == WorkloadKind::LLMInferenceService {
+            let ready_role = |wanted: &str| {
+                self.pods
+                    .iter()
+                    .filter(|p| report::role(kind, p) == wanted)
+                    .filter(|p| report::pod_ready(p))
+                    .count()
+            };
+            return Some(status::llm_service_readiness(
+                &self.object.data,
+                i64::try_from(ready_role("decode")).unwrap_or(i64::MAX),
+                i64::try_from(ready_role("prefill")).unwrap_or(i64::MAX),
+                &self.rollup,
+            ));
+        }
         (!kind.is_batch()).then(|| status::readiness(&self.object.data, &self.rollup))
     }
 
@@ -477,16 +525,26 @@ pub struct PlanArgs {
     pub queue: String,
     /// The workload as a JSON object: batch/v1 Job, ray.io/v1 RayJob, leaderworkerset.x-k8s.io/v1
     /// LeaderWorkerSet, apps/v1 Deployment, apps/v1 StatefulSet, jobset.x-k8s.io/v1alpha2 JobSet,
-    /// or kubeflow.org/v1 PyTorchJob (whoami lists those installed). metadata.name is required;
+    /// kubeflow.org/v1 PyTorchJob, or serving.kserve.io/v1alpha2 LLMInferenceService (whoami lists
+    /// those installed). metadata.name is required;
     /// the namespace and queue label are filled in. Pod templates may not use host access,
     /// privilege, another service account, or scheduling fields that bypass Kueue; the server's
     /// allowlist profile (whoami) decides Secrets, volume claims and tolerations.
-    pub manifest: Value,
-    /// Ports of a Deployment, StatefulSet or LeaderWorkerSet to expose in the namespace: the
+    pub manifest: Map<String, Value>,
+    /// Ports of a Job, Deployment, StatefulSet or LeaderWorkerSet to expose in the namespace: the
     /// server creates a Service of the workload's name for them (a LeaderWorkerSet's leaders),
-    /// deleted with the workload, and plan, submit and status report where to reach it.
+    /// deleted with the workload, and plan, submit and status report where to reach it. A Job
+    /// that serves ends at its activeDeadlineSeconds and is deleted with its Service after its
+    /// ttlSecondsAfterFinished.
     #[serde(default)]
     pub expose: Vec<u16>,
+    /// A directory in a Job's containers, as an absolute path, whose files to collect: the
+    /// server mounts an empty volume there and adds a container that writes the files it holds
+    /// to its own log once the Job's containers exit, whether they passed or failed.
+    /// workload_results then lists and returns them. whoami says how many bytes one pod's files
+    /// may total; larger artifacts belong in a registry.
+    #[serde(default)]
+    pub results: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -497,12 +555,15 @@ pub struct SubmitArgs {
     /// LocalQueue name, the same one passed to workload_plan.
     pub queue: String,
     /// The manifest exactly as passed to workload_plan.
-    pub manifest: Value,
-    /// plan_hash returned by workload_plan for this queue, manifest and expose.
+    pub manifest: Map<String, Value>,
+    /// plan_hash returned by workload_plan for this queue, manifest, expose and results.
     pub plan_hash: String,
     /// The ports exactly as passed to workload_plan.
     #[serde(default)]
     pub expose: Vec<u16>,
+    /// The results directory exactly as passed to workload_plan.
+    #[serde(default)]
+    pub results: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -567,8 +628,9 @@ pub struct LogArgs {
     /// Keep only lines containing this text (case-sensitive), applied before the byte budget.
     #[serde(default)]
     pub grep: Option<String>,
-    /// Total bytes of log text across all pods (default 16384, max 1048576). Each pod keeps the
-    /// end of its log; `bytes_omitted` counts what was cut from the front.
+    /// Total bytes of log text across all pods (default 16384, max 1048576), or the page size
+    /// with offset. Each pod keeps the end of its log; `bytes_omitted` counts what was cut from
+    /// the front.
     #[serde(default)]
     #[schemars(range(min = 1024, max = 1048576))]
     pub max_bytes: Option<usize>,
@@ -588,6 +650,10 @@ pub struct LogArgs {
     /// Start each line with the RFC 3339 time it was written.
     #[serde(default)]
     pub timestamps: bool,
+    /// Read the named pod's log from this byte, max_bytes at a time, in place of its tail. Each
+    /// answer gives next_offset to pass next and eof; start at 0 to read the whole log.
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -656,20 +722,32 @@ pub struct KueueMcp {
     /// The served kinds the cluster has installed.
     kinds: Arc<Vec<WorkloadKind>>,
     namespaces: Arc<Namespaces>,
+    skill: Arc<crucible_mcp_skills::SkillBundle>,
     tool_router: ToolRouter<Self>,
 }
 
 #[derive(Serialize)]
 struct PodSummary {
     name: String,
+    role: &'static str,
     phase: Option<String>,
     node: Option<String>,
     restarts: i32,
     waiting: Vec<String>,
     terminated: Vec<String>,
+    /// What each started container runs, as the kubelet resolved it: the image a controller
+    /// injected and the digest it pulled.
+    images: Vec<ContainerImage>,
 }
 
-fn pod_summary(p: &Pod) -> PodSummary {
+#[derive(Serialize)]
+struct ContainerImage {
+    container: String,
+    image: String,
+    image_id: String,
+}
+
+fn pod_summary(kind: WorkloadKind, p: &Pod) -> PodSummary {
     let statuses = p
         .status
         .as_ref()
@@ -677,6 +755,7 @@ fn pod_summary(p: &Pod) -> PodSummary {
         .unwrap_or_default();
     PodSummary {
         name: p.metadata.name.clone().unwrap_or_default(),
+        role: report::role(kind, p),
         phase: p.status.as_ref().and_then(|s| s.phase.clone()),
         node: p.spec.as_ref().and_then(|s| s.node_name.clone()),
         restarts: statuses.iter().map(|c| c.restart_count).sum(),
@@ -704,6 +783,14 @@ fn pod_summary(p: &Pod) -> PodSummary {
                 ))
             })
             .collect(),
+        images: statuses
+            .iter()
+            .map(|c| ContainerImage {
+                container: c.name.clone(),
+                image: c.image.clone(),
+                image_id: c.image_id.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -715,12 +802,14 @@ impl KueueMcp {
         kinds: Arc<Vec<WorkloadKind>>,
         namespaces: Arc<Namespaces>,
     ) -> Self {
+        let skill = Arc::new(crate::skill::render(&config, &kinds));
         Self {
             client,
             kueue,
             config,
             kinds,
             namespaces,
+            skill,
             tool_router: Self::tool_router(),
         }
     }
@@ -924,17 +1013,22 @@ impl KueueMcp {
             source,
         })?;
         let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
+        let api = &api;
+        let lists = futures_util::future::try_join_all(
+            kinds::pod_selectors(kind, &object)
+                .into_iter()
+                .map(|selector| async move {
+                    let lp = ListParams::default().labels(&selector.to_string());
+                    api.list(&lp)
+                        .await
+                        .map_err(|source| KubeError::api("list", format!("pods of {name}"), source))
+                }),
+        )
+        .await?;
         let mut pods: Vec<Pod> = Vec::new();
-        for selector in kinds::pod_selectors(kind, &object) {
-            let lp = ListParams::default().labels(&selector.to_string());
-            let found = api
-                .list(&lp)
-                .await
-                .map_err(|source| KubeError::api("list", format!("pods of {name}"), source))?;
-            for p in found.items {
-                if !pods.iter().any(|q| q.metadata.uid == p.metadata.uid) {
-                    pods.push(p);
-                }
+        for p in lists.into_iter().flat_map(|found| found.items) {
+            if !pods.iter().any(|q| q.metadata.uid == p.metadata.uid) {
+                pods.push(p);
             }
         }
         Ok(pods)
@@ -981,11 +1075,14 @@ impl KueueMcp {
         queue: &str,
         manifest: Value,
         expose: &[u16],
+        results: Option<&str>,
     ) -> Result<(Normalized, ClusterQueue), ToolError> {
         let lq = self.local_queue(caller, queue).await?;
         let queue = QueueName::parse(queue)?;
-        let normalized =
-            manifest::normalize(manifest, caller, &queue, &self.config)?.exposing(expose)?;
+        let results = results.map(ResultsDir::parse).transpose()?;
+        let normalized = manifest::normalize(manifest, caller, &queue, &self.config)?
+            .collecting(results.as_ref(), &self.config)?
+            .exposing(expose)?;
         let cq = self.cluster_queue(&lq).await?;
         Ok((normalized, cq))
     }
@@ -1011,6 +1108,113 @@ impl KueueMcp {
             .create(&pp, &object)
             .await
             .map_err(|e| api_rejection(n.kind, e))
+    }
+
+    /// The docker config of each of the caller's own pull secrets `n`'s pods name, in the order
+    /// of `n.pull_copies`, read from the server's pull secret namespace. One that is not there
+    /// as an image pull Secret is refused.
+    async fn pull_sources(&self, n: &Normalized) -> Result<Vec<Value>, ToolError> {
+        let Some(namespace) = self.config.run_pull_secret_namespace.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), namespace);
+        let secrets = &secrets;
+        futures_util::future::try_join_all(n.pull_copies.iter().map(|copy| async move {
+            let gone = || ToolError::PullSecretGone {
+                name: copy.source.clone(),
+            };
+            let secret = secrets
+                .get_opt(&copy.source)
+                .await
+                .map_err(|e| KubeError::api("get", format!("Secret {}", copy.source), e))?
+                .ok_or_else(gone)?;
+            let secret = serde_json::to_value(&secret).map_err(|source| KubeError::Decode {
+                what: format!("Secret {}", copy.source),
+                source,
+            })?;
+            manifest::docker_config(&secret).cloned().ok_or_else(gone)
+        }))
+        .await
+    }
+
+    /// Copy `sources`, as [`Self::pull_sources`] read them, into the caller's namespace under
+    /// the names `n`'s pods pull with, owned by `owner` so they are deleted with it; with no
+    /// owner, a dry run. A copy that already exists is taken as `owner`'s own unless `owner` is
+    /// `fresh`, just created: one left by a deleted workload of the same name is waited out, and
+    /// any other is refused.
+    async fn copy_pull_secrets(
+        &self,
+        caller: &Caller,
+        n: &Normalized,
+        sources: &[Value],
+        owner: Option<&DynamicObject>,
+        fresh: bool,
+    ) -> Result<(), ToolError> {
+        let namespace = caller.namespace.as_str();
+        let owner_uid = owner.and_then(|o| o.metadata.uid.as_deref());
+        let copies: Api<Secret> = Api::namespaced(self.client.clone(), namespace);
+        let pp = PostParams {
+            dry_run: owner.is_none(),
+            field_manager: Some(self.config.labels.manager.to_string()),
+        };
+        for (copy, source) in n.pull_copies.iter().zip(sources) {
+            let wanted = n.pull_secret(copy, namespace, source, owner_uid);
+            let secret: Secret =
+                serde_json::from_value(wanted).map_err(|source| KubeError::Decode {
+                    what: format!("the pull Secret {}", copy.name),
+                    source,
+                })?;
+            let mut waited = Duration::ZERO;
+            loop {
+                match copies.create(&pp, &secret).await {
+                    Ok(_) => break,
+                    Err(kube::Error::Api(e)) if e.code == 409 && !fresh => {
+                        let existing = copies.get(&copy.name).await.map_err(|source| {
+                            KubeError::api("get", format!("Secret {}", copy.name), source)
+                        })?;
+                        let owned = existing
+                            .metadata
+                            .owner_references
+                            .iter()
+                            .flatten()
+                            .any(|r| owner_uid == Some(r.uid.as_str()));
+                        if !owned {
+                            return Err(ToolError::PullSecretTaken {
+                                kind: n.kind.kind(),
+                                name: copy.name.clone(),
+                            });
+                        }
+                        break;
+                    }
+                    Err(kube::Error::Api(e)) if e.code == 409 => {
+                        if waited >= STALE_PULL_SECRET_WAIT {
+                            return Err(ToolError::PullSecretTaken {
+                                kind: n.kind.kind(),
+                                name: copy.name.clone(),
+                            });
+                        }
+                        tokio::time::sleep(STALE_PULL_SECRET_POLL).await;
+                        waited += STALE_PULL_SECRET_POLL;
+                    }
+                    Err(kube::Error::Api(e)) if (400..500).contains(&e.code) && e.code != 404 => {
+                        return Err(ToolError::Rejected {
+                            kind: "Secret",
+                            code: e.code,
+                            message: e.message,
+                        });
+                    }
+                    Err(source) => {
+                        return Err(KubeError::api(
+                            "create",
+                            format!("Secret {}", copy.name),
+                            source,
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Where the Service exposing `n` is reached: its name, its host in the cluster and its ports.
@@ -1198,34 +1402,45 @@ impl KueueMcp {
         r: &WorkloadRef,
         active: bool,
     ) -> Result<Value, ToolError> {
+        if !r.kind.is_scalable() && r.kind.admission() == manifest::Admission::PerPod {
+            return Err(ToolError::NotStoppable {
+                kind: r.kind.kind(),
+            });
+        }
         let obj = self.owned_object(caller, r.kind, &r.name).await?;
         if r.kind.is_scalable() {
             return self.scale_active(caller, r, &obj, active).await;
         }
         let ns = caller.namespace.as_str();
         let pods = self.pods_of(ns, r.kind, &obj).await?;
-        let wl = self
-            .workloads_of(ns, &obj, &pods)
-            .await?
-            .into_iter()
-            .next()
-            .ok_or(ToolError::NotFound {
+        let wls = self.workloads_of(ns, &obj, &pods).await?;
+        if wls.is_empty() {
+            return Err(ToolError::NotFound {
                 kind: "Workload",
                 name: format!("owned by {} {}", r.kind.kind(), r.name),
                 namespace: ns.to_string(),
-            })?;
+            });
+        }
         let api: Api<DynamicObject> =
             Api::namespaced_with(self.client.clone(), ns, &self.kueue.workloads());
-        api.patch(
-            &wl.metadata.name,
-            &PatchParams::default(),
-            &Patch::Merge(json!({"spec": {"active": active}})),
-        )
-        .await
-        .map_err(|source| {
-            KubeError::api("patch", format!("Workload {}", wl.metadata.name), source)
-        })?;
-        Ok(json!({"workload": wl.metadata.name, "active": active}))
+        let mut names = Vec::with_capacity(wls.len());
+        for wl in wls {
+            api.patch(
+                &wl.metadata.name,
+                &PatchParams::default(),
+                &Patch::Merge(json!({"spec": {"active": active}})),
+            )
+            .await
+            .map_err(|source| {
+                KubeError::api("patch", format!("Workload {}", wl.metadata.name), source)
+            })?;
+            names.push(wl.metadata.name);
+        }
+        let mut body = json!({"workload": names[0], "active": active});
+        if names.len() > 1 {
+            body["workloads"] = json!(names);
+        }
+        Ok(body)
     }
 
     async fn snapshot(
@@ -1295,13 +1510,29 @@ impl KueueMcp {
         let cq = self.cluster_queue(&lq).await.map_err(|e| e.to_string())?;
         let object = serde_json::to_value(&snap.object).map_err(|e| e.to_string())?;
         let sets = manifest::pod_sets_of(kind, &object).map_err(|e| e.to_string())?;
-        let requests = match kind.admission() {
+        match kind.admission() {
             manifest::Admission::PerPod => {
-                sets.first().map(|s| s.per_pod.clone()).unwrap_or_default()
+                let mut worst: Option<kueue::FitReport> = None;
+                for set in &sets {
+                    let fit = kueue::fit(&set.per_pod, &cq);
+                    let rank = |v: kueue::Verdict| match v {
+                        kueue::Verdict::FitsNow => 0,
+                        kueue::Verdict::WaitsForQuota => 1,
+                        kueue::Verdict::NeverFits => 2,
+                    };
+                    if worst
+                        .as_ref()
+                        .is_none_or(|cur| rank(fit.verdict) > rank(cur.verdict))
+                    {
+                        worst = Some(fit);
+                    }
+                }
+                Ok(worst.unwrap_or_else(|| kueue::fit(&BTreeMap::new(), &cq)))
             }
-            manifest::Admission::AllOrNothing => manifest::total_requests(&sets),
-        };
-        Ok(kueue::fit(&requests, &cq))
+            manifest::Admission::AllOrNothing => {
+                Ok(kueue::fit(&manifest::total_requests(&sets), &cq))
+            }
+        }
     }
 
     async fn report(
@@ -1326,11 +1557,13 @@ impl KueueMcp {
                 .collect(),
             false => Vec::new(),
         };
-        let (queue_position, position) = self.queue_positions(ns, &pending).await;
-        let fit = match (workloads_read, head.phase) {
-            (true, Phase::Pending) => Some(self.refit(c, kind, snap).await),
-            _ => None,
-        };
+        let ((queue_position, position), fit) =
+            tokio::join!(self.queue_positions(ns, &pending), async {
+                match (workloads_read, head.phase) {
+                    (true, Phase::Pending) => Some(self.refit(c, kind, snap).await),
+                    _ => None,
+                }
+            });
         let problems = match pods_read {
             true => report::problem_pods(kind, &snap.pods),
             false => Vec::new(),
@@ -1476,7 +1709,12 @@ impl KueueMcp {
                 );
                 set(
                     "pod_list",
-                    json!(snap.pods.iter().map(pod_summary).collect::<Vec<_>>()),
+                    json!(
+                        snap.pods
+                            .iter()
+                            .map(|p| pod_summary(kind, p))
+                            .collect::<Vec<_>>()
+                    ),
                 );
             }
         }
@@ -1547,7 +1785,7 @@ impl KueueMcp {
         if !wait.is_null() {
             body["wait"] = wait;
         }
-        if !args.kind.is_batch()
+        if args.kind.takes_service()
             && let Some(service) = self
                 .exposed(c.namespace.as_str(), &args.name, &snap.object)
                 .await?
@@ -1683,17 +1921,17 @@ impl KueueMcp {
                     Some(p) => self.namespaces.usable(p).await,
                     None => Vec::new(),
                 };
+                let local_queues = self.kueue.local_queues();
+                let params = ListParams::default();
+                let listed = futures_util::future::join_all(usable.iter().map(|ns| {
+                    kueue::list::<LocalQueue>(&self.client, &local_queues, Some(ns), &params)
+                }))
+                .await;
                 let mut queues = serde_json::Map::new();
-                for ns in &usable {
-                    let names: Vec<String> = kueue::list::<LocalQueue>(
-                        &self.client,
-                        &self.kueue.local_queues(),
-                        Some(ns),
-                        &ListParams::default(),
-                    )
-                    .await
-                    .map(|qs| qs.into_iter().map(|q| q.metadata.name).collect())
-                    .unwrap_or_default();
+                for (ns, listed) in usable.iter().zip(listed) {
+                    let names: Vec<String> = listed
+                        .map(|qs| qs.into_iter().map(|q| q.metadata.name).collect())
+                        .unwrap_or_default();
                     queues.insert(ns.clone(), json!(names));
                 }
                 Ok(json!({
@@ -1706,6 +1944,7 @@ impl KueueMcp {
                     "submittable_kinds": self.kinds.iter().map(|k| format!("{} {}", k.api_version(), k.kind())).collect::<Vec<_>>(),
                     "ownership": self.config.ownership,
                     "allowlist_profile": self.config.profile.name,
+                    "results_max_bytes": self.config.results.as_ref().map(|r| r.max_bytes),
                 }))
             }
             .await)
@@ -1855,19 +2094,31 @@ impl KueueMcp {
             self.explain(&parts, requested.as_deref(), async {
                 let c = self.served_caller(&parts, args.namespace.as_deref()).await?;
                 let lq = self.local_queue(&c, &args.queue).await?;
-                let cq = self.cluster_queue(&lq).await?;
-                let nodes: Vec<Node> = Api::<Node>::all(self.client.clone())
-                    .list(&ListParams::default())
-                    .await
-                    .map_err(|source| KubeError::api("list", "nodes", source))?
-                    .items;
-                let mut flavors = Vec::new();
-                for group in &cq.spec.resource_groups {
-                    for f in &group.flavors {
-                        let rf: ResourceFlavor = kueue::get(&self.client, &self.kueue.resource_flavors(), None, &f.name).await?;
-                        flavors.push(hardware::describe(&rf, &group.covered_resources, &nodes, &self.config.hardware));
-                    }
-                }
+                let (cq, nodes) = tokio::try_join!(self.cluster_queue(&lq), async {
+                    Api::<Node>::all(self.client.clone())
+                        .list(&ListParams::default())
+                        .await
+                        .map_err(|source| ToolError::from(KubeError::api("list", "nodes", source)))
+                })?;
+                let nodes: Vec<Node> = nodes.items;
+                let resource_flavors = self.kueue.resource_flavors();
+                let wanted: Vec<_> = cq
+                    .spec
+                    .resource_groups
+                    .iter()
+                    .flat_map(|group| group.flavors.iter().map(move |f| (group, f)))
+                    .collect();
+                let fetched = futures_util::future::try_join_all(wanted.iter().map(|(_, f)| {
+                    kueue::get::<ResourceFlavor>(&self.client, &resource_flavors, None, &f.name)
+                }))
+                .await?;
+                let flavors: Vec<_> = wanted
+                    .iter()
+                    .zip(&fetched)
+                    .map(|((group, _), rf)| {
+                        hardware::describe(rf, &group.covered_resources, &nodes, &self.config.hardware)
+                    })
+                    .collect();
                 Ok(json!({"queue": lq.metadata.name, "cluster_queue": cq.metadata.name, "flavors": flavors}))
             }
             .await)
@@ -1876,7 +2127,7 @@ impl KueueMcp {
     }
 
     #[tool(
-        description = "Validate a workload without creating it: pins it to the namespace and queue, runs a server-side dry run, and estimates whether the queue's quota can admit it (fit: fits_now, waits_for_quota, never_fits). Returns the plan_hash workload_submit requires, how long a finished Job or RayJob is kept (finished_retention_seconds), and server_changes: what the server added, such as the image pull secret an image's registry needs. Planning a workload already submitted with the same plan answers the same plan again; one of that name with other content is refused. With expose, a Deployment, StatefulSet or LeaderWorkerSet also gets a Service of its name for those ports, and service says where it will be reached.",
+        description = "Validate a workload without creating it: pins it to the namespace and queue, runs a server-side dry run, and estimates whether the queue's quota can admit it (fit: fits_now, waits_for_quota, never_fits). Returns the plan_hash workload_submit requires, how long a finished Job or RayJob is kept (finished_retention_seconds), and server_changes: what the server added, such as the image pull secret an image's registry needs. Planning a workload already submitted with the same plan answers the same plan again; one of that name with other content is refused. With expose, a Job, Deployment, StatefulSet or LeaderWorkerSet also gets a Service of its name for those ports, and service says where it will be reached. With results, a Job's files in that directory are collected when its containers exit, for workload_results to return.",
         annotations(
             title = "Plan a workload",
             read_only_hint = true,
@@ -1893,10 +2144,22 @@ impl KueueMcp {
             self.explain(&parts, requested.as_deref(), async {
                 let c = self.served_caller(&parts, args.namespace.as_deref()).await?;
                 let actor = identity(&parts)?.actor.as_deref();
-                let (n, cq) = self.plan(&c, &args.queue, args.manifest, &args.expose).await?;
+                let (n, cq) = self
+                    .plan(
+                        &c,
+                        &args.queue,
+                        Value::Object(args.manifest),
+                        &args.expose,
+                        args.results.as_deref(),
+                    )
+                    .await?;
+                let pull_sources = self.pull_sources(&n).await?;
                 let (dry_run, service) = match self.create(&c, &n, actor, true).await {
-                    Ok(_) => ("accepted", self.expose(&c, &n, None, true).await?),
-                    Err(ToolError::Rejected { .. })
+                    Ok(_) => {
+                        self.copy_pull_secrets(&c, &n, &pull_sources, None, false).await?;
+                        ("accepted", self.expose(&c, &n, None, true).await?)
+                    }
+                    Err(ToolError::Rejected { code: 409, .. })
                         if self.get_object(&c, n.kind, &n.name).await.is_ok() =>
                     {
                         let existing = self.owned_object(&c, n.kind, &n.name).await?;
@@ -1954,7 +2217,7 @@ impl KueueMcp {
     }
 
     #[tool(
-        description = "Create a planned workload. The manifest, queue and expose must be the ones passed to workload_plan and plan_hash must match. Resubmitting an identical plan is a no-op. service says where an exposed workload is reached once its pods are ready.",
+        description = "Create a planned workload. The manifest, queue, expose and results must be the ones passed to workload_plan and plan_hash must match. Resubmitting an identical plan is a no-op. service says where an exposed workload is reached once its pods are ready.",
         annotations(
             title = "Submit a workload",
             read_only_hint = false,
@@ -1977,7 +2240,16 @@ impl KueueMcp {
                 let parts = parts.ok_or(ToolError::NoCaller)?;
                 let c = self.served_caller(parts, args.namespace.as_deref()).await?;
                 let actor = identity(parts)?.actor.as_deref();
-                let (n, _) = self.plan(&c, &args.queue, args.manifest, &args.expose).await?;
+                let (n, _) = self
+                    .plan(
+                        &c,
+                        &args.queue,
+                        Value::Object(args.manifest),
+                        &args.expose,
+                        args.results.as_deref(),
+                    )
+                    .await?;
+                let pull_sources = self.pull_sources(&n).await?;
                 if n.plan_hash != args.plan_hash {
                     return Err(ToolError::HashMismatch {
                         got: args.plan_hash,
@@ -1988,10 +2260,42 @@ impl KueueMcp {
                     Ok(obj) => {
                         tracing::info!(kind = n.kind.kind(), name = %n.name, namespace = %c.namespace, run = %c.run_id, "workload submitted");
                         let task = n.kind.is_batch().then(|| new_task(&c.namespace, n.kind, &n.name, &obj));
-                        let service = self.expose(&c, &n, Some(&obj), false).await?;
+                        let setup = async {
+                            self.copy_pull_secrets(&c, &n, &pull_sources, Some(&obj), true).await?;
+                            self.expose(&c, &n, Some(&obj), false).await
+                        }
+                        .await;
+                        let service = match setup {
+                            Ok(service) => service,
+                            Err(err) => {
+                                let dp = DeleteParams {
+                                    preconditions: obj.metadata.uid.clone().map(|uid| {
+                                        kube::api::Preconditions {
+                                            uid: Some(uid),
+                                            resource_version: None,
+                                        }
+                                    }),
+                                    ..DeleteParams::background()
+                                };
+                                if let Err(rollback_err) = self
+                                    .dynamic(n.kind, c.namespace.as_str())
+                                    .delete(&n.name, &dp)
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        kind = n.kind.kind(),
+                                        name = %n.name,
+                                        namespace = %c.namespace,
+                                        error = %rollback_err,
+                                        "failed to roll back workload after setup failure"
+                                    );
+                                }
+                                return Err(err);
+                            }
+                        };
                         Ok((json!({"kind": n.kind, "name": n.name, "uid": obj.metadata.uid, "task_id": task.as_ref().map(|t| t.task_id.clone()), "finished_retention_seconds": n.retention_seconds(), "service": service, "submitted": true}), task))
                     }
-                    Err(ToolError::Rejected { .. }) if self.get_object(&c, n.kind, &n.name).await.is_ok() => {
+                    Err(ToolError::Rejected { code: 409, .. }) if self.get_object(&c, n.kind, &n.name).await.is_ok() => {
                         let existing = self.owned_object(&c, n.kind, &n.name).await?;
                         let hash = existing
                             .metadata
@@ -2008,6 +2312,7 @@ impl KueueMcp {
                             });
                         }
                         let task = n.kind.is_batch().then(|| new_task(&c.namespace, n.kind, &n.name, &existing));
+                        self.copy_pull_secrets(&c, &n, &pull_sources, Some(&existing), false).await?;
                         let service = self.expose(&c, &n, Some(&existing), false).await?;
                         Ok((json!({"kind": n.kind, "name": n.name, "uid": existing.metadata.uid, "task_id": task.as_ref().map(|t| t.task_id.clone()), "finished_retention_seconds": n.retention_seconds(), "service": service, "submitted": false, "note": "already submitted with this plan"}), task))
                     }
@@ -2083,12 +2388,13 @@ impl KueueMcp {
                 let ns = c.namespace.as_str();
                 let labels = &self.config.labels;
                 let selector = list_selector(args.filter.unwrap_or_default(), labels, &c);
-                let workloads = self.namespace_workloads(ns).await?;
-                let pods: Vec<Pod> = Api::<Pod>::namespaced(self.client.clone(), ns)
-                    .list(&ListParams::default())
-                    .await
-                    .map_err(|source| KubeError::api("list", "pods", source))?
-                    .items;
+                let (workloads, pods) = tokio::try_join!(self.namespace_workloads(ns), async {
+                    Api::<Pod>::namespaced(self.client.clone(), ns)
+                        .list(&ListParams::default())
+                        .await
+                        .map_err(|source| ToolError::from(KubeError::api("list", "pods", source)))
+                })?;
+                let pods: Vec<Pod> = pods.items;
                 let mut rows = Vec::new();
                 for &kind in self.kinds.iter() {
                     let objs = match self.dynamic(kind, ns).list(&ListParams::default().labels(&selector)).await {
@@ -2136,7 +2442,7 @@ impl KueueMcp {
     }
 
     #[tool(
-        description = "Tail container logs of a workload's pods within a byte budget (16 KiB by default, up to 1 MiB): failed pods first, then a RayJob's head and submitter or a LeaderWorkerSet's leader. Filter with grep and since_seconds or since_time. With follow_seconds it keeps reading for that long, so a pod that dies meanwhile is read to its end.",
+        description = "Tail container logs of a workload's pods within a byte budget (16 KiB by default, up to 1 MiB): failed pods first, then a RayJob's head and submitter or a LeaderWorkerSet's leader. Filter with grep and since_seconds or since_time. With follow_seconds it keeps reading for that long, so a pod that dies meanwhile is read to its end. To read one pod's whole log, name the pod and pass offset 0, then each answer's next_offset until eof; max_bytes is the page size.",
         annotations(
             title = "Workload logs",
             read_only_hint = true,
@@ -2158,6 +2464,7 @@ impl KueueMcp {
                         .served_caller(&parts, args.namespace.as_deref())
                         .await?;
                     let ns = c.namespace.as_str();
+                    let page = log_page_request(&args)?;
                     let obj = self.get_object(&c, args.kind, &args.name).await?;
                     let mut pods = self.pods_of(ns, args.kind, &obj).await?;
                     if let Some(want) = &args.pod {
@@ -2183,10 +2490,7 @@ impl KueueMcp {
                     } else {
                         DEFAULT_TAIL
                     };
-                    let budget = args
-                        .max_bytes
-                        .unwrap_or(DEFAULT_LOG_BUDGET)
-                        .clamp(MIN_LOG_BUDGET, MAX_LOG_BYTES as usize);
+                    let budget = log_budget(args.max_bytes);
                     let since_time = match args.since_time.as_deref() {
                         None => None,
                         Some(_) if args.since_seconds.is_some() => {
@@ -2199,6 +2503,19 @@ impl KueueMcp {
                             }
                         })?),
                     };
+                    if let (Some(page), [pod]) = (page, pods.as_slice()) {
+                        let lp = LogParams {
+                            container: args
+                                .container
+                                .clone()
+                                .or_else(|| report::default_container(pod)),
+                            since_time,
+                            timestamps: args.timestamps,
+                            previous: args.previous,
+                            ..LogParams::default()
+                        };
+                        return self.log_page(ns, args.kind, pod, lp, page).await;
+                    }
                     let tail_lines = match (args.tail_lines, since_time) {
                         (None, Some(_)) => None,
                         (lines, _) => Some(lines.unwrap_or(default_tail).clamp(1, MAX_TAIL)),
@@ -2207,6 +2524,8 @@ impl KueueMcp {
                         tokio::time::Instant::now()
                             + Duration::from_secs(s.clamp(1, MAX_WAIT_SECONDS))
                     });
+                    let follow_cap = (budget / pods.len().max(1)).max(1);
+                    let (full_tx, full_rx) = tokio::sync::watch::channel(false);
                     let reads = pods.iter().map(|p| {
                         let name = report::pod_name(p).to_string();
                         let container = args
@@ -2225,10 +2544,15 @@ impl KueueMcp {
                             ..LogParams::default()
                         };
                         let api = &api;
+                        let full_tx = &full_tx;
+                        let full_rx = full_rx.clone();
                         async move {
                             let read = match follow_until {
                                 None => api.logs(&name, &lp).await,
-                                Some(until) => follow_log(api, &name, &lp, until).await,
+                                Some(until) => {
+                                    follow_log(api, &name, &lp, until, follow_cap, full_tx, full_rx)
+                                        .await
+                                }
                             };
                             (name, container, read)
                         }
@@ -2296,6 +2620,36 @@ impl KueueMcp {
     }
 
     #[tool(
+        description = "The files a Job planned with results left in its results directory, from its newest pod: their paths and sizes, and, for the paths named or with all, their contents within a byte budget (16 KiB by default). state is collected, pending (the Job's containers have not exited), withheld (too many bytes or files to collect) or failed. A file that is not UTF-8 text comes back as base64. The files last as long as the pod: read them before finished_retention_seconds passes or the Job is stopped or deleted.",
+        annotations(
+            title = "Workload results",
+            read_only_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn workload_results(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        Parameters(args): Parameters<ResultsArgs>,
+    ) -> CallToolResult {
+        let requested = args.namespace.clone();
+        reply(
+            self.explain(
+                &parts,
+                requested.as_deref(),
+                async {
+                    let c = self
+                        .served_caller(&parts, args.namespace.as_deref())
+                        .await?;
+                    self.results(&c, args).await
+                }
+                .await,
+            )
+            .await,
+        )
+    }
+
+    #[tool(
         description = "Set the replica count of a Deployment or StatefulSet this run submitted. New Deployment pods queue individually; a StatefulSet scales only to or from zero.",
         annotations(
             title = "Scale a workload",
@@ -2341,7 +2695,7 @@ impl KueueMcp {
     }
 
     #[tool(
-        description = "Hold a submitted workload out of the queue until workload_resume. Jobs, RayJobs, and LeaderWorkerSets are deactivated in Kueue (evicted if admitted); Deployments and StatefulSets scale to zero and remember their replica count.",
+        description = "Hold a submitted workload out of the queue until workload_resume. Jobs, RayJobs, and LeaderWorkerSets are deactivated in Kueue (evicted if admitted); Deployments and StatefulSets scale to zero and remember their replica count. An LLMInferenceService cannot be stopped, only deleted.",
         annotations(
             title = "Stop a workload",
             read_only_hint = false,
@@ -2419,9 +2773,16 @@ impl KueueMcp {
         reply(
             self.explain(&parts, requested.as_deref(), async {
                 let c = self.served_caller(&parts, r.namespace.as_deref()).await?;
-                self.owned_object(&c, r.kind, &r.name).await?;
+                let obj = self.owned_object(&c, r.kind, &r.name).await?;
+                let dp = DeleteParams {
+                    preconditions: obj.metadata.uid.clone().map(|uid| kube::api::Preconditions {
+                        uid: Some(uid),
+                        resource_version: None,
+                    }),
+                    ..DeleteParams::background()
+                };
                 self.dynamic(r.kind, c.namespace.as_str())
-                    .delete(&r.name, &DeleteParams::background())
+                    .delete(&r.name, &dp)
                     .await
                     .map_err(|source| KubeError::api("delete", format!("{} {}", r.kind.kind(), r.name), source))?;
                 tracing::info!(kind = r.kind.kind(), name = %r.name, namespace = %c.namespace, "workload deleted");
@@ -2433,36 +2794,207 @@ impl KueueMcp {
     }
 }
 
-/// What `pod` writes to its log until `until` or until its log ends, keeping at most the last
-/// [`MAX_LOG_BYTES`].
+const MAX_PAGED_LOG_OFFSET: usize = 64 * 1024 * 1024;
+
+impl KueueMcp {
+    async fn log_page(
+        &self,
+        ns: &str,
+        kind: WorkloadKind,
+        pod: &Pod,
+        mut lp: LogParams,
+        req: PageRequest,
+    ) -> Result<Value, ToolError> {
+        let name = report::pod_name(pod);
+        let failed = |source| KubeError::api("read logs of", name.to_string(), source);
+        lp.limit_bytes = Some(req.limit_bytes);
+        let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
+        let timeout = Duration::from_secs(MAX_WAIT_SECONDS);
+        let read = tokio::time::timeout(timeout, async {
+            let stream = api.log_stream(name, &lp).await.map_err(failed)?;
+            read_log_page(stream, req)
+                .await
+                .map_err(|e| failed(kube::Error::ReadEvents(e)))
+        })
+        .await
+        .map_err(|_| {
+            failed(kube::Error::ReadEvents(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out reading log page",
+            )))
+        })??;
+        let mut body = json!({
+            "pod": name,
+            "role": report::role(kind, pod),
+            "phase": report::pod_state(pod),
+            "offset": req.offset,
+            "page_bytes": req.page,
+            "log": read.log,
+            "next_offset": read.next_offset,
+            "eof": read.size.is_some(),
+        });
+        if let Some(c) = lp.container {
+            body["container"] = json!(c);
+        }
+        if let Some(size) = read.size {
+            body["size"] = json!(size);
+        }
+        Ok(body)
+    }
+}
+
+/// The byte offset and page size of a paged log read, refused when the call does not name
+/// exactly one pod or narrows the log in a way that moves byte positions between calls.
+fn log_page_request(args: &LogArgs) -> Result<Option<PageRequest>, ToolError> {
+    let Some(offset) = args.offset else {
+        return Ok(None);
+    };
+    let fix = if args.pod.is_none() {
+        "name the pod to read"
+    } else if args.grep.is_some() {
+        "drop grep"
+    } else if args.tail_lines.is_some() {
+        "drop tail_lines"
+    } else if args.since_seconds.is_some() {
+        "drop since_seconds, or use since_time"
+    } else if args.follow_seconds.is_some() {
+        "drop follow_seconds"
+    } else if offset > MAX_PAGED_LOG_OFFSET {
+        "offset exceeds the 64 MiB paging limit; use tail_lines or since_time"
+    } else {
+        let page = log_budget(args.max_bytes);
+        let limit_bytes = offset
+            .checked_add(page + 1)
+            .and_then(|end| i64::try_from(end).ok())
+            .ok_or(ToolError::Offset {
+                fix: "pass an offset a previous answer gave",
+            })?;
+        return Ok(Some(PageRequest {
+            offset,
+            page,
+            limit_bytes,
+        }));
+    };
+    Err(ToolError::Offset { fix })
+}
+
+fn log_budget(max_bytes: Option<usize>) -> usize {
+    max_bytes
+        .unwrap_or(DEFAULT_LOG_BUDGET)
+        .clamp(MIN_LOG_BUDGET, MAX_LOG_BYTES as usize)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageRequest {
+    offset: usize,
+    page: usize,
+    /// One byte past the page, so a full page shows whether the log goes on.
+    limit_bytes: i64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LogPage {
+    log: String,
+    next_offset: usize,
+    /// The log's length in bytes, known once the page reaches its end.
+    size: Option<usize>,
+}
+
+/// The `page` bytes of `log` from `offset`, ending on a UTF-8 character boundary, holding at
+/// most one page in memory.
+async fn read_log_page(
+    log: impl futures_util::AsyncRead,
+    PageRequest { offset, page, .. }: PageRequest,
+) -> std::io::Result<LogPage> {
+    use futures_util::AsyncReadExt;
+    let mut log = std::pin::pin!(log);
+    let mut skipped = 0;
+    let mut kept: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 16 * 1024];
+    while kept.len() <= page {
+        let n = log.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let skip = (offset - skipped).min(n);
+        skipped += skip;
+        let rest = &chunk[skip..n];
+        let take = (page + 1 - kept.len()).min(rest.len());
+        kept.extend_from_slice(&rest[..take]);
+    }
+    if kept.len() <= page {
+        return Ok(LogPage {
+            log: String::from_utf8_lossy(&kept).into_owned(),
+            next_offset: skipped + kept.len(),
+            size: Some(skipped + kept.len()),
+        });
+    }
+    kept.truncate(page);
+    let cut = (page.saturating_sub(3)..page)
+        .rev()
+        .find(|&i| kept[i] & 0xC0 != 0x80)
+        .filter(|&i| std::str::from_utf8(&kept[i..]).is_err_and(|e| e.error_len().is_none()))
+        .unwrap_or(page);
+    Ok(LogPage {
+        log: String::from_utf8_lossy(&kept[..cut]).into_owned(),
+        next_offset: skipped + cut,
+        size: None,
+    })
+}
+
 async fn follow_log(
     api: &Api<Pod>,
     pod: &str,
     lp: &LogParams,
     until: tokio::time::Instant,
+    cap: usize,
+    full_tx: &tokio::sync::watch::Sender<bool>,
+    mut full_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<String, kube::Error> {
+    let stream = tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(until) => return Ok(String::new()),
+        _ = full_rx.wait_for(|&hit| hit) => return Ok(String::new()),
+        res = api.log_stream(pod, lp) => res?,
+    };
+    let stream = std::pin::pin!(stream);
+    Ok(read_log_bounded(stream, pod, until, cap, full_tx, &mut full_rx).await)
+}
+
+async fn read_log_bounded<R: futures_util::AsyncRead + Unpin>(
+    mut stream: R,
+    pod: &str,
+    until: tokio::time::Instant,
+    cap: usize,
+    full_tx: &tokio::sync::watch::Sender<bool>,
+    full_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> String {
     use futures_util::AsyncReadExt;
-    let cap = usize::try_from(MAX_LOG_BYTES).unwrap_or(usize::MAX);
-    let stream = api.log_stream(pod, lp).await?;
-    let mut stream = std::pin::pin!(stream);
-    let mut kept: Vec<u8> = Vec::new();
+    let mut kept = Vec::new();
     let mut chunk = vec![0u8; 16 * 1024];
-    loop {
-        match tokio::time::timeout_at(until, stream.read(&mut chunk)).await {
-            Err(_) | Ok(Ok(0)) => break,
-            Ok(Ok(n)) => {
-                kept.extend_from_slice(&chunk[..n]);
-                if kept.len() > cap {
-                    kept.drain(..kept.len() - cap);
+    while kept.len() < cap {
+        let want = chunk.len().min(cap - kept.len());
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(until) => break,
+            _ = full_rx.wait_for(|&hit| hit) => break,
+            res = stream.read(&mut chunk[..want]) => match res {
+                Ok(0) => break,
+                Ok(n) => kept.extend_from_slice(&chunk[..n]),
+                Err(e) => {
+                    tracing::debug!(pod, error = %e, "log stream ended early");
+                    break;
                 }
-            }
-            Ok(Err(e)) => {
-                tracing::debug!(pod, error = %e, "log stream ended early");
-                break;
-            }
+            },
         }
     }
-    Ok(String::from_utf8_lossy(&kept).into_owned())
+    if kept.len() >= cap {
+        let _ = full_tx.send(true);
+        if let Some(end) = kept.iter().rposition(|&b| b == b'\n') {
+            kept.truncate(end + 1);
+        }
+    }
+    String::from_utf8_lossy(&kept).into_owned()
 }
 
 fn duration(seconds: i64) -> String {
@@ -2516,6 +3048,24 @@ pub fn instructions(cfg: &Config, kinds: &[WorkloadKind]) -> String {
         true => "scheduler and runtime class fields",
         false => "priority, scheduler and runtime class fields",
     });
+    let classes: Vec<&str> = cfg.storage_classes.iter().map(String::as_str).collect();
+    let storage = match classes.is_empty() {
+        true => {
+            "A volume claim takes the cluster's default storage class; storageClassName is refused."
+                .to_string()
+        }
+        false => format!(
+            "A volume claim may set storageClassName to one of {}; without it the claim takes the cluster's default class.",
+            classes.join(", ")
+        ),
+    };
+    let results = match &cfg.results {
+        Some(collector) => format!(
+            "To get files out of a Job, plan and submit it with results naming the directory it writes them to, then call workload_results once it has finished, passed or failed: it lists the files and returns the ones asked for. One pod's files may total {} bytes; they are deleted with the pod.",
+            collector.max_bytes
+        ),
+        None => "This server collects no files from a workload; what it prints to its log is what comes back.".to_string(),
+    };
     let mut domains: Vec<&str> = vec![cfg.labels.domain.as_str()];
     domains.extend(lists.reserved_domains.iter().map(String::as_str));
     format!(
@@ -2523,8 +3073,9 @@ pub fn instructions(cfg: &Config, kinds: &[WorkloadKind]) -> String {
 Flow: whoami (the namespaces you can use and their queues) -> queues_list -> hardware_describe/queue_describe -> workload_plan -> workload_submit -> workload_status with until=admitted|running|ready|finished, which waits on the server up to 50s per call (or, for a batch workload, tasks/get when the client speaks the tasks extension) -> workload_logs. \
 Every tool answers JSON text with a status: ok; refused (the request is not allowed or not valid: fix it, do not retry it as is); rejected (the API server or an admission webhook refused it); not_found; error (the server could not complete it); failed (a finished task whose workload failed). Anything but ok comes back with isError and a retryable flag: retry a retryable call a few times with a pause, change a non-retryable one. \
 workload_status answers a summary by default with next_action, the pods with problems and their exit messages; detail=full adds every Workload's conditions and every pod. Logs come within a 16 KiB budget, failed pods first; narrow them with grep and since_seconds. \
+{results} \
 {lifetime} {control} \
-Manifests are allowlisted (profile {}): {}, and labels or annotations reserved for {} are refused. \
+Manifests are allowlisted (profile {}): {}, and labels or annotations reserved for {} are refused. {storage} \
 Kueue chooses the node; pin hardware with a nodeSelector only when hardware_describe shows the flavor spans several GPU products.",
         names.join(", "),
         cfg.profile.name,
@@ -2540,9 +3091,43 @@ impl ServerHandler for KueueMcp {
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_tasks()
+                .enable_resources()
+                .enable_skills()
                 .build(),
         )
         .with_instructions(instructions(&self.config, &self.kinds))
+    }
+
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, McpError> {
+        Ok(self.skill.list_skills())
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, McpError> {
+        self.skill.get_skill(&request)
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(self.skill.list_resources())
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _ctx: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        self.skill.read_resource(&request)
     }
 
     async fn get_task(
@@ -2588,6 +3173,7 @@ impl ServerHandler for KueueMcp {
         if current.status().is_terminal() {
             return Ok(());
         }
+        self.set_active(&c, &r, false).await.map_err(internal)?;
         self.annotate(
             &c,
             t.kind,
@@ -2597,7 +3183,6 @@ impl ServerHandler for KueueMcp {
         )
         .await
         .map_err(internal)?;
-        self.set_active(&c, &r, false).await.map_err(internal)?;
         tracing::info!(task = %request.task_id, namespace = %c.namespace, "task cancelled");
         Ok(())
     }
@@ -2607,6 +3192,26 @@ impl ServerHandler for KueueMcp {
 mod tests {
     use crate::access::KueueRules;
     use crate::server::*;
+
+    #[test]
+    fn a_full_pod_list_names_each_pods_role_and_the_digests_it_runs() {
+        let pod: Pod = serde_json::from_value(json!({
+            "metadata": {"name": "llm-kserve-prefill-x", "labels": {"app.kubernetes.io/component": "llminferenceservice-workload-prefill"}},
+            "spec": {"nodeName": "gpu-1", "containers": []},
+            "status": {"phase": "Running", "containerStatuses": [{
+                "name": "main", "image": "registry.example/vllm:3.6", "imageID": "registry.example/vllm@sha256:ab",
+                "ready": true, "restartCount": 0
+            }]}
+        }))
+        .unwrap();
+        let line =
+            serde_json::to_value(pod_summary(WorkloadKind::LLMInferenceService, &pod)).unwrap();
+        assert_eq!(line["role"], "prefill");
+        assert_eq!(
+            line["images"],
+            json!([{"container": "main", "image": "registry.example/vllm:3.6", "image_id": "registry.example/vllm@sha256:ab"}])
+        );
+    }
     use crucible_mcp_auth::access::{AccessRules, Call};
     use crucible_mcp_auth::principal::{Callers, Principal};
 
@@ -3194,6 +3799,7 @@ mod tests {
             "workload_status",
             "workload_list",
             "workload_logs",
+            "workload_results",
             "workload_plan",
         ];
         let destructive = ["workload_delete", "workload_stop", "workload_scale"];
@@ -3204,7 +3810,7 @@ mod tests {
             "workload_delete",
         ];
         let tools = KueueMcp::tool_router().list_all();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
         for tool in tools {
             let name = tool.name.as_ref();
             let a = tool
@@ -3261,6 +3867,7 @@ mod tests {
             bounds("workload_logs", "follow_seconds"),
             (Some(1), Some(50))
         );
+        assert_eq!(bounds("workload_results", "max_bytes"), (Some(1), None));
         assert_eq!(bounds("workload_scale", "replicas"), (Some(0), Some(1000)));
         assert_eq!(
             bounds("workload_status", "timeout_seconds"),
@@ -3282,6 +3889,13 @@ mod tests {
                     || p["anyOf"].is_array();
                 assert!(described, "{}.{field} has no description: {p}", tool.name);
             }
+        }
+    }
+
+    #[test]
+    fn the_manifest_is_advertised_as_an_object() {
+        for tool in ["workload_plan", "workload_submit"] {
+            assert_eq!(property(tool, "manifest")["type"], "object", "{tool}");
         }
     }
 
@@ -3325,12 +3939,29 @@ mod tests {
             "profile strict",
             "crucible.dev, kueue.x-k8s.io",
             "PyTorchJob",
+            "storageClassName is refused",
+            "collects no files",
         ] {
             assert!(
                 crucible.contains(want),
                 "instructions lack {want:?}: {crucible}"
             );
         }
+        let collecting = Config {
+            results: Some(crate::collector::Collector {
+                image: "quay.io/example/crucible-kueue:1".into(),
+                max_bytes: 4096,
+            }),
+            ..Config::default()
+        };
+        let collecting = instructions(&collecting, &WorkloadKind::ALL);
+        for want in ["workload_results", "may total 4096 bytes"] {
+            assert!(
+                collecting.contains(want),
+                "instructions lack {want:?}: {collecting}"
+            );
+        }
+        assert!(!collecting.contains("collects no files"));
     }
 
     #[test]
@@ -3339,6 +3970,7 @@ mod tests {
             labels: Labels::new("kueue-mcp.example.com"),
             ownership: Ownership::Rbac,
             profile: crate::profile::Profile::tenant(),
+            storage_classes: ["gpu-local", "shared"].map(String::from).into(),
             lifetimes: crate::config::Lifetimes {
                 active_deadline_seconds: None,
                 ttl_seconds_after_finished: Some(600),
@@ -3357,6 +3989,10 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("profile tenant"), "{text}");
+        assert!(
+            text.contains("may set storageClassName to one of gpu-local, shared;"),
+            "{text}"
+        );
         assert!(
             text.contains("reserved for kueue-mcp.example.com are refused"),
             "{text}"
@@ -3390,6 +4026,7 @@ mod tests {
             namespace: Namespace::parse("team-a").unwrap(),
             launched_by: crate::caller::Launcher::parse("alice").unwrap(),
             kube_user: "alice".into(),
+            pull_secrets: Vec::new(),
             served: crate::caller::Served::for_test(),
         };
         assert_eq!(
@@ -3430,6 +4067,7 @@ mod tests {
             namespace: Namespace::parse("team-a").unwrap(),
             launched_by: crate::caller::Launcher::parse("alice").unwrap(),
             kube_user: "alice".into(),
+            pull_secrets: Vec::new(),
             served: crate::caller::Served::for_test(),
         };
         let with = |labels: Value| -> DynamicObject {
@@ -3485,6 +4123,7 @@ mod tests {
             "workload_status",
             "workload_list",
             "workload_logs",
+            "workload_results",
             "workload_stop",
             "workload_resume",
             "workload_scale",
@@ -3495,5 +4134,136 @@ mod tests {
                 "missing {want} in {names:?}"
             );
         }
+    }
+
+    async fn paged(log: &[u8], page: usize) -> Vec<LogPage> {
+        let mut pages = Vec::new();
+        let mut offset = 0;
+        loop {
+            let read = futures_util::io::Cursor::new(log.to_vec());
+            let got = read_log_page(
+                read,
+                PageRequest {
+                    offset,
+                    page,
+                    limit_bytes: 0,
+                },
+            )
+            .await
+            .unwrap();
+            offset = got.next_offset;
+            let done = got.size.is_some();
+            pages.push(got);
+            if done {
+                return pages;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn following_next_offset_from_zero_reads_a_whole_log_larger_than_one_read() {
+        let log: String = (0..4000).map(|i| format!("line {i} é\n")).collect();
+        let pages = paged(log.as_bytes(), 1024).await;
+        assert!(pages.len() > 40);
+        assert!(pages.iter().all(|p| p.log.len() <= 1024));
+        assert_eq!(
+            pages.iter().map(|p| p.log.as_str()).collect::<String>(),
+            log
+        );
+        assert_eq!(pages.last().unwrap().size, Some(log.len()));
+        assert!(pages[..pages.len() - 1].iter().all(|p| p.size.is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_page_ends_before_a_character_it_would_split() {
+        let log = "é".repeat(1000);
+        let pages = paged(log.as_bytes(), 1025).await;
+        assert_eq!(pages[0].next_offset, 1024);
+        assert_eq!(pages[0].log, "é".repeat(512));
+        assert_eq!(
+            pages.iter().map(|p| p.log.as_str()).collect::<String>(),
+            log
+        );
+    }
+
+    #[tokio::test]
+    async fn an_offset_past_the_end_answers_an_empty_last_page_with_the_size() {
+        let read = futures_util::io::Cursor::new(b"short log\n".to_vec());
+        let got = read_log_page(
+            read,
+            PageRequest {
+                offset: 4096,
+                page: 1024,
+                limit_bytes: 0,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            got,
+            LogPage {
+                log: String::new(),
+                next_offset: 10,
+                size: Some(10),
+            }
+        );
+    }
+
+    #[test]
+    fn an_offset_needs_one_named_pod_and_a_log_whose_bytes_stay_put() {
+        let args = |extra: Value| -> LogArgs {
+            let mut v = json!({"kind": "Job", "name": "j", "pod": "j-0", "offset": 0});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(v).unwrap()
+        };
+        let refused = |extra: Value| match log_page_request(&args(extra)) {
+            Err(ToolError::Offset { fix }) => fix,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refused(json!({"pod": null})), "name the pod to read");
+        assert_eq!(refused(json!({"grep": "x"})), "drop grep");
+        assert_eq!(refused(json!({"tail_lines": 5})), "drop tail_lines");
+        assert!(refused(json!({"since_seconds": 5})).contains("since_time"));
+        assert_eq!(refused(json!({"follow_seconds": 5})), "drop follow_seconds");
+        assert!(refused(json!({"offset": MAX_PAGED_LOG_OFFSET + 1})).contains("64 MiB"));
+        assert!(refused(json!({"offset": usize::MAX})).contains("64 MiB"));
+        assert_eq!(
+            log_page_request(&args(
+                json!({"since_time": "2026-01-01T00:00:00Z", "max_bytes": 1 << 30})
+            ))
+            .unwrap(),
+            Some(PageRequest {
+                offset: 0,
+                page: 1024 * 1024,
+                limit_bytes: 1024 * 1024 + 1,
+            })
+        );
+        assert_eq!(
+            log_page_request(&args(json!({"offset": null}))).unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn follow_log_returns_early_on_a_line_boundary_at_the_cap() {
+        let data = b"line one\nline two\nline three\n".as_slice();
+        let (full_tx, mut full_rx) = tokio::sync::watch::channel(false);
+        let until = tokio::time::Instant::now() + Duration::from_secs(30);
+        let got = read_log_bounded(data, "pod-a", until, 22, &full_tx, &mut full_rx).await;
+        assert_eq!(got, "line one\nline two\n");
+        assert!(*full_rx.borrow());
+
+        let sibling = read_log_bounded(
+            futures_util::io::Cursor::new(b"late\n"),
+            "pod-b",
+            until,
+            22,
+            &full_tx,
+            &mut full_rx,
+        )
+        .await;
+        assert_eq!(sibling, "");
     }
 }

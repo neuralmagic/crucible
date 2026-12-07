@@ -26,6 +26,7 @@ pub mod model;
 pub mod names;
 pub mod pod_token;
 pub(crate) mod rerun;
+pub(crate) mod rex;
 pub mod run_files;
 pub mod store;
 pub mod task_evidence;

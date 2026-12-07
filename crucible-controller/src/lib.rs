@@ -23,6 +23,7 @@ pub mod api;
 pub mod authz;
 #[cfg(feature = "autoresearch")]
 pub mod builds;
+pub mod calls;
 pub mod client;
 pub(crate) mod clock;
 pub mod config;
@@ -68,13 +69,8 @@ pub use runs::workpod::{
     render_run_docs, run_pod_name, stamp_run_pod,
 };
 
-/// Choose the process-level rustls `CryptoProvider`, once. Both backends are in the dependency
-/// tree, so rustls refuses to pick one on its own and panics inside the first TLS client build.
-/// Idempotent: a provider already installed stays installed.
 pub fn install_crypto_provider() {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    }
+    crucible_crypto::jwt::install_default();
 }
 
 /// Generate the OpenAPI spec for all `/api/*` routes as JSON. Can be called without a running server
@@ -123,6 +119,7 @@ pub(crate) fn human_router(
         guard: both.clone(),
     });
     let decisions = decisions::run_routes(state.db.clone());
+    let calls = calls::api::run_routes(state.clone());
     let router = api::router(state)
         .merge(spa::router(ui, next))
         .layer(axum::middleware::from_fn_with_state(
@@ -131,6 +128,7 @@ pub(crate) fn human_router(
         ))
         .merge(evidence)
         .merge(decisions)
+        .merge(calls)
         .merge(identity::oidc::routes::router(auth.routes));
     let router = match auth.issuer.filter(|i| i.people.is_some()) {
         Some(issuer) => router.merge(agent_auth::people::router(issuer)),
@@ -449,7 +447,9 @@ mod tests {
         let state = crate::api::state::ApiState::new(
             db.clone(),
             crate::daemon::overrides::QueueOverrideSink::new(
-                Arc::new(crate::daemon::overrides::OverrideStore::new()),
+                Arc::new(crate::daemon::overrides::OverrideStore::new(
+                    db.pool().clone(),
+                )),
                 crate::daemon::queue::WorkQueue::new(),
             ),
             crate::daemon::queue::WorkQueue::new(),

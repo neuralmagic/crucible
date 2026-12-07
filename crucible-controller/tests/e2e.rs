@@ -526,6 +526,8 @@ async fn register_ranker(db: &Db, url: &str) -> Result<()> {
     reg::upsert(
         db.pool(),
         &reg::NewProvider {
+            model_limits: Default::default(),
+            model_prices: Default::default(),
             owner: crucible_controller::authz::model::Principal::platform(),
             id: "e2e-ranker",
             display_name: "e2e ranker",
@@ -564,6 +566,17 @@ fn test_cfg(state_dir: &Path, repos: Vec<String>) -> ControllerCfg {
         secret_provider: None,
         runtime: Default::default(),
         local_secret_allowlist: Vec::new(),
+        calls_github_token: None,
+        forge_signed_in: Default::default(),
+        gitlab_hosts: Vec::new(),
+        calls_gitlab_token: None,
+        gitlab_token_files: Vec::new(),
+        gitlab_client_ids: Vec::new(),
+        github_logins: Vec::new(),
+        github_client_id: None,
+        calls_tekton_kubeconfigs: Vec::new(),
+        calls_tekton_results: Vec::new(),
+        calls_tekton_grants: Vec::new(),
         state_dir: state_dir.to_path_buf(),
         scratch_dir: None,
         db: test_ledger_url(),
@@ -575,6 +588,8 @@ fn test_cfg(state_dir: &Path, repos: Vec<String>) -> ControllerCfg {
         dispatch_cluster_by_contract: Vec::new(),
         clusters_dir: None,
         control_port: 7777,
+        rex_port: 7297,
+        interactive_mux: crucible_controller::config::InteractiveMuxMode::Auto,
         playbook_executor: crucible_controller::PlaybookExecutor::Pod,
         playbook_max_cost_cap: 25.0,
         playbook_max_time_cap: crucible_controller::model::MaxTime::hours(4),
@@ -828,7 +843,7 @@ async fn full_chain_new_to_done_with_once_idempotence() -> Result<()> {
 
     // The assembled daemon — the same `assemble` the binary calls.
     let queue = WorkQueue::new();
-    let overrides = Arc::new(OverrideStore::new());
+    let overrides = Arc::new(OverrideStore::new(db.pool().clone()));
     let wiring = daemon::assemble(
         &db,
         &cfg,
@@ -1113,7 +1128,7 @@ async fn crash_recovery_reconciles_a_missed_completion() -> Result<()> {
             &db,
             &cfg,
             WorkQueue::new(),
-            Arc::new(OverrideStore::new()),
+            Arc::new(OverrideStore::new(db.pool().clone())),
             completions1,
             crucible_controller::authz::policy::ActivePolicy::default_set()
                 .expect("the shipped default policy set loads"),
@@ -1167,7 +1182,7 @@ async fn crash_recovery_reconciles_a_missed_completion() -> Result<()> {
             &db,
             &cfg,
             WorkQueue::new(),
-            Arc::new(OverrideStore::new()),
+            Arc::new(OverrideStore::new(db.pool().clone())),
             completions2,
             crucible_controller::authz::policy::ActivePolicy::default_set()
                 .expect("the shipped default policy set loads"),
@@ -1454,7 +1469,7 @@ async fn a_pinned_pack_dispatches_every_launch_to_its_cluster() -> Result<()> {
     cfg.runtime.dispatcher = launcher.clone();
 
     let queue = WorkQueue::new();
-    let overrides = Arc::new(OverrideStore::new());
+    let overrides = Arc::new(OverrideStore::new(db.pool().clone()));
     let wiring = daemon::assemble(
         &db,
         &cfg,
@@ -1793,7 +1808,7 @@ async fn standing_launches_fire_through_one_sweep() -> Result<()> {
     // The assembled daemon and the API it shares its queue and override store with — the same
     // wiring the binary does.
     let queue = WorkQueue::new();
-    let overrides = Arc::new(OverrideStore::new());
+    let overrides = Arc::new(OverrideStore::new(db.pool().clone()));
     let wiring = daemon::assemble(
         &db,
         &cfg,
@@ -2071,7 +2086,7 @@ async fn launch_rig(opts: RigOpts) -> Result<LaunchRig> {
     } else {
         queue.clone()
     };
-    let overrides = Arc::new(OverrideStore::new());
+    let overrides = Arc::new(OverrideStore::new(db.pool().clone()));
     let wiring = daemon::assemble(
         &db,
         &cfg,

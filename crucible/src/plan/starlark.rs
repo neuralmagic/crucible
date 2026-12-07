@@ -1,15 +1,18 @@
 //! Deterministic Starlark frontend for [`WorkflowCfg`]. Scope freezes the compiled IR, so runtime
 //! never evaluates the source. Only `prompt_file`, `schema_file`, and `load` can read files, and
-//! all are confined to the pack directory; process, environment, network, clock, and randomness APIs are
-//! unavailable.
+//! all are confined to the pack directory, each library it vendors confined to its own; process,
+//! environment, network, clock, and randomness APIs are unavailable.
 
+mod call;
 pub mod error;
-mod globals;
+pub(crate) mod globals;
 pub mod idents;
 mod loader;
+pub mod migrate;
 pub mod params;
 pub mod placeholder;
 pub mod reference;
+pub(crate) mod targets;
 mod values;
 
 use std::cell::{RefCell, RefMut};
@@ -26,6 +29,7 @@ use crate::crucible::Direction;
 use crate::duration::TaskTimeout;
 use crate::errors::FileError;
 use crate::knobs::{Harness, ReasoningEffort};
+use crate::plan::deps::{self, DepName, Root};
 use crate::plan::diag;
 use crate::plan::ir::{
     Again, Decider, Emits, EngineOp, Isolation, Join, Loop, MAX_FANOUT_CEILING, MAX_LOOP_ROUNDS,
@@ -68,6 +72,7 @@ pub struct CompiledWorkflow {
 #[derive(Debug)]
 struct CompileContext {
     pack_dir: PathBuf,
+    deps: BTreeMap<DepName, PathBuf>,
     /// Parameter values bound before evaluation, so `param()` is a lookup and the compiled graph
     /// carries no unresolved reference.
     params: BTreeMap<String, ParamValue>,
@@ -88,8 +93,7 @@ struct CompileContext {
     field_routes: BTreeMap<TaskName, FieldRoute>,
     /// Tasks whose `depends_on` lists `others()`, expanded in `workflow()`.
     others: BTreeSet<String>,
-    /// Tasks that set `required` themselves, which `task_defaults` leaves alone.
-    explicit_required: BTreeSet<String>,
+    explicit_knobs: BTreeMap<String, ExplicitKnobs>,
     /// `session(...)` declarations by name, with the declaring site.
     sessions: BTreeMap<String, (SessionDecl, FileSpan)>,
     /// Declared sessions bound to at least one task.
@@ -100,6 +104,36 @@ struct CompileContext {
     /// The first [`CompileError`] a constructor raised, parked while the marker error unwinds
     /// the evaluator.
     thrown: Option<CompileError>,
+    param_types: BTreeMap<String, params::ParamType>,
+    declared_calls:
+        BTreeMap<crucible_contract::calls::CallAlias, crucible_contract::calls::CallTarget>,
+    calls_lock: Option<crucible_contract::calls::CallsLock>,
+    declared_secrets: Option<Vec<DeclaredSecret>>,
+}
+
+/// A `[[secret]]` as the compiler reads it: its name and kind, and nothing it projects.
+#[derive(Debug, serde::Deserialize)]
+struct DeclaredSecret {
+    name: String,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+impl DeclaredSecret {
+    fn kind(&self) -> &str {
+        self.kind.as_deref().unwrap_or("opaque")
+    }
+}
+
+/// Which `task_defaults` knobs a task explicitly supplied at its own call site.
+#[derive(Clone, Copy, Debug, Default)]
+struct ExplicitKnobs {
+    required: bool,
+    isolated: bool,
+    timeout: bool,
+    repair: bool,
+    sandbox: bool,
+    join: bool,
 }
 
 /// The route that answers a `when` reading `producer.field`.
@@ -116,6 +150,7 @@ enum PathKind {
     Prompt,
     Schema,
     Module,
+    Lock,
 }
 
 impl PathKind {
@@ -124,6 +159,7 @@ impl PathKind {
             PathKind::Prompt => "reading prompt metadata",
             PathKind::Schema => "reading schema metadata",
             PathKind::Module => "reading module metadata",
+            PathKind::Lock => "reading call lock metadata",
         }
     }
 
@@ -133,6 +169,7 @@ impl PathKind {
             PathKind::Prompt => "prompt_file",
             PathKind::Schema => "schema_file",
             PathKind::Module => "load",
+            PathKind::Lock => "call",
         }
     }
 
@@ -141,6 +178,7 @@ impl PathKind {
             PathKind::Prompt => "resolving prompt file",
             PathKind::Schema => "resolving schema file",
             PathKind::Module => "resolving module file",
+            PathKind::Lock => "resolving call lock",
         }
     }
 
@@ -149,6 +187,7 @@ impl PathKind {
             PathKind::Prompt => "reading prompt file",
             PathKind::Schema => "reading schema file",
             PathKind::Module => "reading module file",
+            PathKind::Lock => "reading call lock",
         }
     }
 }
@@ -201,20 +240,100 @@ impl PathRejection {
     }
 }
 
+/// A path resolved to a file in the pack or in a dependency.
+struct Resolved {
+    root: Root,
+    shown: PathBuf,
+    canonical: PathBuf,
+}
+
 impl CompileContext {
-    /// The pack-relative and canonical forms of `raw`, or why the pack refuses it. Every
+    fn root_of(&self, at: &FileSpan) -> Root {
+        let file = Path::new(at.file.filename());
+        self.deps
+            .iter()
+            .find(|(_, dir)| file.starts_with(dir))
+            .map_or(Root::Pack, |(name, _)| Root::Dep(name.clone()))
+    }
+
+    fn resolve(&self, from: &Root, raw: &str, kind: PathKind) -> Result<Resolved> {
+        let (root, path) = match deps::split(raw) {
+            None => (from.clone(), raw),
+            Some(Ok((name, path))) => (Root::Dep(name), path),
+            Some(Err(error)) => {
+                return Err(CompileError::PathRejected {
+                    call: kind.call(),
+                    raw: raw.to_owned(),
+                    why: error.to_string(),
+                });
+            }
+        };
+        let dir = match &root {
+            Root::Pack => {
+                if let Some(name) = self.vendored_under(path) {
+                    return Err(CompileError::DepByPath {
+                        call: kind.call(),
+                        raw: raw.to_owned(),
+                        name,
+                    });
+                }
+                self.pack_dir.clone()
+            }
+            Root::Dep(name) => {
+                self.deps
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| CompileError::DepUnknown {
+                        call: kind.call(),
+                        raw: raw.to_owned(),
+                        name: name.clone(),
+                    })?
+            }
+        };
+        let (relative, canonical) =
+            Self::resolve_under(&dir, path, kind).map_err(|rejection| rejection.at(kind, raw))?;
+        let shown = match &root {
+            Root::Pack => relative,
+            Root::Dep(name) => PathBuf::from(format!("@{name}//{}", relative.display())),
+        };
+        Ok(Resolved {
+            root,
+            shown,
+            canonical,
+        })
+    }
+
+    fn vendored_under(&self, path: &str) -> Option<DepName> {
+        let mut segments = Path::new(path)
+            .components()
+            .filter(|c| !matches!(c, Component::CurDir));
+        let (Some(Component::Normal(first)), Some(Component::Normal(second))) =
+            (segments.next(), segments.next())
+        else {
+            return None;
+        };
+        if first != deps::VENDOR_DIR {
+            return None;
+        }
+        self.deps
+            .keys()
+            .find(|name| second == name.as_str())
+            .cloned()
+    }
+
+    /// The relative and canonical forms of `raw` under `dir`, or why it is refused. Every
     /// component is stat'd with `symlink_metadata`, so a symlinked intermediate directory is
     /// refused as well as a symlinked leaf.
-    fn resolve_in_pack(
-        &self,
+    fn resolve_under(
+        dir: &Path,
         raw: &str,
         kind: PathKind,
     ) -> std::result::Result<(PathBuf, PathBuf), PathRejection> {
         let relative = safe_relative_path(raw)?;
-        let root = std::fs::canonicalize(&self.pack_dir)
-            .map_err(FileError::at("resolving pack directory", &self.pack_dir))
+        let root = std::fs::canonicalize(dir)
+            .map_err(FileError::at("resolving pack directory", dir))
             .map_err(PathRejection::File)?;
-        let mut path = self.pack_dir.clone();
+        let mut path = dir.to_path_buf();
         let mut metadata = None;
         for component in relative.components() {
             let Component::Normal(component) = component else {
@@ -283,6 +402,20 @@ impl CompileContext {
                 ParamValue::StringList(items) => {
                     Value::List(items.iter().cloned().map(Value::String).collect())
                 }
+                ParamValue::Json(value) => match self.param_types.get(name) {
+                    Some(ty @ (params::ParamType::Json | params::ParamType::File)) => {
+                        Value::ParamRef {
+                            name: name.to_owned(),
+                            ty: *ty,
+                            shown: call::param_text(name, *ty, value),
+                        }
+                    }
+                    _ => {
+                        return Err(CompileError::ParamNotAValue {
+                            name: name.to_owned(),
+                        });
+                    }
+                },
             }),
             None => Err(CompileError::ParamNotDeclared {
                 name: name.to_owned(),
@@ -292,10 +425,18 @@ impl CompileContext {
 
     /// The bytes of a pack file a constructor embeds in the IR, charged to the workflow's embed
     /// budget.
-    fn embed(&mut self, raw: &str, kind: PathKind, max: usize) -> Result<(PathBuf, Vec<u8>)> {
-        let (relative, canonical) = self
-            .resolve_in_pack(raw, kind)
-            .map_err(|rejection| rejection.at(kind, raw))?;
+    fn embed(
+        &mut self,
+        raw: &str,
+        at: &FileSpan,
+        kind: PathKind,
+        max: usize,
+    ) -> Result<(PathBuf, Vec<u8>)> {
+        let Resolved {
+            shown: relative,
+            canonical,
+            ..
+        } = self.resolve(&self.root_of(at), raw, kind)?;
         let too_large = |bytes: u64| CompileError::EmbedTooLarge {
             call: kind.call(),
             raw: raw.to_owned(),
@@ -321,14 +462,117 @@ impl CompileContext {
         Ok((relative, bytes))
     }
 
-    fn prompt_file(&mut self, raw: &str) -> Result<String> {
-        let (relative, bytes) = self.embed(raw, PathKind::Prompt, MAX_PROMPT_BYTES)?;
+    fn prompt_file(&mut self, raw: &str, at: &FileSpan) -> Result<String> {
+        let (relative, bytes) = self.embed(raw, at, PathKind::Prompt, MAX_PROMPT_BYTES)?;
         self.prompt_files.insert(relative);
         Ok(String::from_utf8(bytes)?)
     }
 
-    fn schema_file(&mut self, raw: &str) -> Result<SchemaFile> {
-        let (relative, bytes) = self.embed(raw, PathKind::Schema, MAX_SCHEMA_BYTES)?;
+    fn declared_secrets(&mut self) -> Result<&[DeclaredSecret]> {
+        #[derive(serde::Deserialize)]
+        struct Secrets {
+            #[serde(default)]
+            secret: Vec<DeclaredSecret>,
+        }
+        if self.declared_secrets.is_none() {
+            let manifest = self.pack_dir.join("crucible.toml");
+            let secrets = match std::fs::read_to_string(&manifest) {
+                Ok(text) => {
+                    toml::from_str::<Secrets>(&text)
+                        .map_err(|e| CompileError::SecretsUnreadable {
+                            detail: e.to_string(),
+                        })?
+                        .secret
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => {
+                    return Err(CompileError::SecretsUnreadable {
+                        detail: e.to_string(),
+                    });
+                }
+            };
+            self.declared_secrets = Some(secrets);
+        }
+        Ok(self.declared_secrets.as_deref().unwrap_or_default())
+    }
+
+    fn call_credential(
+        &mut self,
+        ctor: &'static str,
+        argument: &'static str,
+        name: &str,
+        wanted: &'static str,
+    ) -> Result<()> {
+        let declared = self.declared_secrets()?;
+        let Some(secret) = declared.iter().find(|s| s.name.eq_ignore_ascii_case(name)) else {
+            let suggestion = crate::plan::diag::suggest(
+                name,
+                declared
+                    .iter()
+                    .filter(|s| s.kind() == wanted)
+                    .map(|s| s.name.as_str()),
+            )
+            .map(str::to_owned);
+            return Err(CompileError::CallCredentialUndeclared {
+                ctor,
+                argument,
+                name: name.to_owned(),
+                suggestion,
+            });
+        };
+        if secret.kind() != wanted {
+            return Err(CompileError::CallCredentialWrongKind {
+                ctor,
+                argument,
+                name: name.to_owned(),
+                kind: secret.kind().to_owned(),
+                wanted,
+            });
+        }
+        Ok(())
+    }
+
+    fn calls_lock(&mut self) -> std::result::Result<&crucible_contract::calls::CallsLock, String> {
+        use crucible_contract::calls::{CallsLock, LOCK_FILE};
+        if self.calls_lock.is_none() {
+            let (_, canonical) = Self::resolve_under(&self.pack_dir, LOCK_FILE, PathKind::Lock)
+                .map_err(|why| format!("the pack's {LOCK_FILE} cannot be read: {why}"))?;
+            let text = std::fs::read_to_string(&canonical)
+                .map_err(|e| format!("reading {LOCK_FILE}: {e}"))?;
+            let lock = CallsLock::parse(&text).map_err(|e| e.to_string())?;
+            lock.covers(&self.declared_calls)
+                .map_err(|e| format!("{LOCK_FILE}: {e}"))?;
+            self.calls_lock = Some(lock);
+        }
+        self.calls_lock
+            .as_ref()
+            .ok_or_else(|| format!("the pack has no {LOCK_FILE}"))
+    }
+
+    fn locked_call(
+        &mut self,
+        alias: &crucible_contract::calls::CallAlias,
+    ) -> std::result::Result<crucible_contract::calls::LockedCall, String> {
+        if !self.declared_calls.contains_key(alias) {
+            let known: Vec<&str> = self.declared_calls.keys().map(|a| a.as_str()).collect();
+            return Err(format!(
+                "workflow.star declares no target named {alias}; it declares {}",
+                if known.is_empty() {
+                    "none".to_string()
+                } else {
+                    known.join(", ")
+                }
+            ));
+        }
+        self.calls_lock()?
+            .calls
+            .get(alias)
+            .cloned()
+            .ok_or_else(|| format!("calls.lock pins no target named {alias}"))
+    }
+
+    fn schema_file(&mut self, raw: &str, at: &FileSpan) -> Result<SchemaFile> {
+        let (relative, bytes) = self.embed(raw, at, PathKind::Schema, MAX_SCHEMA_BYTES)?;
         let invalid = |error| CompileError::InvalidSchema {
             raw: raw.to_owned(),
             error,
@@ -375,6 +619,7 @@ impl CompileState {
             site: FileSpan { file, span },
             inner: RefCell::new(CompileContext {
                 pack_dir: pack_dir.to_path_buf(),
+                deps: BTreeMap::new(),
                 params: BTreeMap::new(),
                 supplied: BTreeSet::new(),
                 prompt_files: BTreeSet::new(),
@@ -385,11 +630,15 @@ impl CompileState {
                 otherwise: BTreeSet::new(),
                 field_routes: BTreeMap::new(),
                 others: BTreeSet::new(),
-                explicit_required: BTreeSet::new(),
+                explicit_knobs: BTreeMap::new(),
                 sessions: BTreeMap::new(),
                 bound_sessions: BTreeSet::new(),
                 string_session_refs: BTreeMap::new(),
                 thrown: None,
+                param_types: BTreeMap::new(),
+                declared_calls: BTreeMap::new(),
+                declared_secrets: None,
+                calls_lock: None,
             }),
         }
     }
@@ -485,6 +734,15 @@ enum Value {
     Others,
     /// `task_defaults(...)`.
     Defaults(TaskDefaults),
+    ParamRef {
+        name: String,
+        ty: params::ParamType,
+        shown: String,
+    },
+    CallFile(values::CallFile),
+    Item,
+    Budget(crucible_contract::calls::CallBudget),
+    Target(targets::Built),
     /// A starlark value outside the DSL's own space: a dict, a function, a struct. The `take_*`
     /// helpers report it with the same wrong-type sentence a wrong scalar gets.
     Opaque,
@@ -615,7 +873,8 @@ const SCORED_FUNCTIONS: &[&str] = &[
 
 /// Typed decisions, present in the playbook and custom lanes and absent from autoresearch.
 const ROUTED_FUNCTIONS: &[&str] = &[
-    "choice", "human", "model", "noul", "optional", "output", "pick", "route", "score",
+    "budget", "call", "choice", "human", "item", "model", "noul", "optional", "output", "pick",
+    "route", "score", "watch",
 ];
 
 /// The callable surface of one lane, for unknown-function suggestions. A playbook author is
@@ -769,6 +1028,37 @@ fn known_kwargs(function: &str) -> &'static [&'static str] {
             "answers",
             "otherwise",
         ],
+        "call" => &[
+            "name",
+            "target",
+            "params",
+            "over",
+            "max_fanout",
+            "budget",
+            "depends_on",
+            "required",
+            "join",
+            "stage",
+            "when",
+            "answers",
+            "otherwise",
+        ],
+        "watch" => &[
+            "name",
+            "target",
+            "commit",
+            "timeout",
+            "appear",
+            "depends_on",
+            "required",
+            "join",
+            "stage",
+            "when",
+            "answers",
+            "otherwise",
+        ],
+        "budget" => &["cost", "wall_clock"],
+        "item" => &[],
         "noul" => &["ask", "drop"],
         "choice" => &["ask", "options", "multiple", "drop"],
         "pick" => &["ask", "source", "multiple"],
@@ -787,7 +1077,9 @@ fn known_kwargs(function: &str) -> &'static [&'static str] {
         "decide" => &["name", "measurement", "depends_on"],
         "session" => &["name", "harness", "model", "effort"],
         "others" => &[],
-        "task_defaults" => &["required"],
+        "task_defaults" => &[
+            "required", "isolated", "timeout", "repair", "sandbox", "join",
+        ],
         "workflow" => &["type", "tasks", "defaults", "result", "history_record"],
         _ => &[],
     }
@@ -801,6 +1093,12 @@ fn constructor(
     state: &CompileState,
     at: &FileSpan,
 ) -> Result<Value> {
+    match function {
+        "call" | "watch" => {}
+        "agent" => call::refuse_param_refs(&named, &["prompt"])?,
+        "skill" => call::refuse_param_refs(&named, &["args"])?,
+        _ => call::refuse_param_refs(&named, &[])?,
+    }
     if function == "workflow" {
         let workflow_type = match take_string_default(&mut named, "type", "autoresearch")?.as_str()
         {
@@ -932,14 +1230,24 @@ fn constructor(
         "agent" | "skill" => {
             let name = take_declared_name(&mut named, "name")?;
             let prompt = if function == "skill" {
-                skill_prompt(&mut named, state, &name.0)?
+                skill_prompt(&mut named, state, &name.0, at)?
             } else {
                 take_prompt(&mut named, "prompt")?
             };
             let mut harness: Option<Harness> = take_choice(&mut named, "harness")?;
             let mut model = take_optional_string(&mut named, "model")?;
             let mut effort: Option<ReasoningEffort> = take_choice(&mut named, "effort")?;
+            if named.contains_key("sandbox") {
+                state
+                    .context_mut()
+                    .explicit_knobs
+                    .entry(name.0.clone())
+                    .or_default()
+                    .sandbox = true;
+            }
             let sandbox = take_optional_string(&mut named, "sandbox")?;
+            let keep_open = take_bool_default(&mut named, "keep_open", false)?;
+            let interactive = take_bool_default(&mut named, "interactive", false)? || keep_open;
             let session = take_session(&mut named, state, at)?;
             if let Some(decl) = &session {
                 // A session is one serial conversation under one agent config, so
@@ -980,6 +1288,8 @@ fn constructor(
                 model,
                 effort,
                 sandbox,
+                interactive,
+                keep_open,
             };
             dsl_task(&mut named, state, name, kind, session.map(|decl| decl.name))?
         }
@@ -990,6 +1300,8 @@ fn constructor(
             };
             dsl_task(&mut named, state, name, kind, None)?
         }
+        "call" => call::call_task(&mut named, state)?,
+        "watch" => call::watch_task(&mut named, state)?,
         "evaluate" => {
             let name = take_declared_name(&mut named, "name")?;
             let command = take_string(&mut named, "run")?;
@@ -1007,7 +1319,7 @@ fn constructor(
                 destination: take_report_destination(&mut named)?,
                 template: {
                     let path = take_string(&mut named, "template")?;
-                    state.context_mut().prompt_file(&path)?
+                    state.context_mut().prompt_file(&path, at)?
                 },
                 result: take_optional_task_name(&mut named, "result")?,
                 severity_field: take_optional_string(&mut named, "severity_field")?
@@ -1081,7 +1393,7 @@ fn constructor(
         "route" => {
             let name = take_declared_name(&mut named, "name")?;
             let questions = take_questions(&mut named)?;
-            let DeciderSpec { decider, timeout } = take_decider(&mut named, state, &name)?;
+            let DeciderSpec { decider, timeout } = take_decider(&mut named, state, &name, at)?;
             let needs = match decider {
                 Decider::Model { .. } => crate::plan::ir::NEEDS_DECISION,
                 Decider::Output { .. } => "any",
@@ -1089,7 +1401,7 @@ fn constructor(
             };
             let (depends_on, optional) = take_dependencies(&mut named, state, &name)?;
             let (over, max_fanout) = take_fanout(&mut named)?;
-            note_explicit_required(&named, state, &name);
+            note_explicit_knobs(&named, state, &name);
             let mut task = Task {
                 task: TaskKind::Route { questions, decider },
                 depends_on,
@@ -1333,13 +1645,43 @@ fn value_constructor(
             Value::SendBack(Revise { tasks, max_rounds })
         }
         "others" => Value::Others,
-        "task_defaults" => Value::Defaults(TaskDefaults {
-            required: match named.remove("required") {
+        "item" => Value::Item,
+        "budget" => call::budget(named)?,
+        "task_defaults" => {
+            let required = match named.remove("required") {
                 None | Some(Value::None) => None,
                 Some(Value::Bool(required)) => Some(required),
                 Some(_) => return Err(wrong_type("required", "True or False")),
-            },
-        }),
+            };
+            let isolated = match named.remove("isolated") {
+                None | Some(Value::None) => None,
+                Some(Value::Bool(isolated)) => Some(isolated),
+                Some(_) => return Err(wrong_type("isolated", "True or False")),
+            };
+            let timeout = take_timeout(named)?;
+            let repair = match named.remove("repair") {
+                None | Some(Value::None) => None,
+                Some(Value::Int(n)) => match u32::try_from(n) {
+                    Ok(rounds) if rounds <= MAX_REPAIR_CEILING => Some(rounds),
+                    _ => return Err(CompileError::RepairOutOfRange { got: n }),
+                },
+                Some(_) => return Err(CompileError::RepairNotInteger),
+            };
+            let sandbox = take_optional_string(named, "sandbox")?;
+            let join = match named.remove("join") {
+                None | Some(Value::None) => None,
+                Some(Value::String(raw)) => Some(parse_join(&raw)?),
+                Some(_) => return Err(wrong_type("join", "a string")),
+            };
+            Value::Defaults(TaskDefaults {
+                required,
+                isolated,
+                timeout,
+                repair,
+                sandbox,
+                join,
+            })
+        }
         "at_least" | "at_most" => {
             let threshold = match take_value(named, "bound")? {
                 Value::Int(value) => f64::from(value),
@@ -1373,7 +1715,7 @@ fn value_constructor(
         }
         "human" => {
             let review = match take_optional_string(named, "review")? {
-                Some(path) => Some(state.context_mut().prompt_file(&path)?),
+                Some(path) => Some(state.context_mut().prompt_file(&path, at)?),
                 None => None,
             };
             Value::Decider(DeciderSpec {
@@ -1551,11 +1893,11 @@ fn dsl_task(
     kind: TaskKind,
     session: Option<String>,
 ) -> Result<Task> {
+    note_explicit_knobs(named, state, &name);
     let when = take_when(named, state, &name)?;
     let repair = take_repair(named, &kind)?;
     let (depends_on, optional) = take_dependencies(named, state, &name)?;
     let (over, max_fanout) = take_fanout(named)?;
-    note_explicit_required(named, state, &name);
     let mut task = Task {
         name,
         task: kind,
@@ -1600,9 +1942,26 @@ fn dsl_task(
     Ok(task)
 }
 
-fn note_explicit_required(named: &BTreeMap<String, Value>, state: &CompileState, name: &TaskName) {
+fn note_explicit_knobs(named: &BTreeMap<String, Value>, state: &CompileState, name: &TaskName) {
+    let mut ctx = state.context_mut();
+    let entry = ctx.explicit_knobs.entry(name.0.clone()).or_default();
     if named.contains_key("required") {
-        state.context_mut().explicit_required.insert(name.0.clone());
+        entry.required = true;
+    }
+    if named.contains_key("isolated") {
+        entry.isolated = true;
+    }
+    if named.contains_key("timeout") {
+        entry.timeout = true;
+    }
+    if named.contains_key("repair") {
+        entry.repair = true;
+    }
+    if named.contains_key("sandbox") {
+        entry.sandbox = true;
+    }
+    if named.contains_key("join") {
+        entry.join = true;
     }
 }
 
@@ -1941,21 +2300,54 @@ pub(crate) fn assemble(
 }
 
 fn apply_defaults(tasks: &mut [Task], defaults: TaskDefaults, state: &CompileState) {
-    let Some(required) = defaults.required else {
-        return;
-    };
     let context = state.context_mut();
-    for task in tasks.iter_mut().filter(|task| {
-        matches!(
+    for task in tasks.iter_mut() {
+        let explicit = context
+            .explicit_knobs
+            .get(&task.name.0)
+            .copied()
+            .unwrap_or_default();
+        let is_core = matches!(
             task.task,
-            TaskKind::Agent { .. }
-                | TaskKind::Command { .. }
-                | TaskKind::Evaluate { .. }
-                | TaskKind::Route { .. }
-        )
-    }) {
-        if !context.explicit_required.contains(&task.name.0) {
+            TaskKind::Agent { .. } | TaskKind::Command { .. } | TaskKind::Evaluate { .. }
+        );
+        let is_routed = is_core || matches!(task.task, TaskKind::Route { .. });
+        if is_routed
+            && let Some(required) = defaults.required
+            && !explicit.required
+        {
             task.required = required;
+        }
+        if is_routed
+            && let Some(join) = defaults.join
+            && !explicit.join
+            && (!task.depends_on.is_empty() || context.others.contains(&task.name.0))
+        {
+            task.join = join;
+        }
+        if is_core
+            && let Some(isolated) = defaults.isolated
+            && !explicit.isolated
+        {
+            task.isolation = isolation(isolated);
+        }
+        if is_core
+            && let Some(timeout) = defaults.timeout
+            && !explicit.timeout
+        {
+            task.timeout = Some(timeout);
+        }
+        if let TaskKind::Agent { sandbox, .. } = &mut task.task {
+            if let Some(repair) = defaults.repair
+                && !explicit.repair
+            {
+                task.repair = repair;
+            }
+            if let Some(default_sandbox) = &defaults.sandbox
+                && !explicit.sandbox
+            {
+                *sandbox = Some(default_sandbox.clone());
+            }
         }
     }
 }
@@ -2404,6 +2796,7 @@ fn take_decider(
     named: &mut BTreeMap<String, Value>,
     state: &CompileState,
     name: &TaskName,
+    at: &FileSpan,
 ) -> Result<DeciderSpec> {
     let decider = match named.remove("decider") {
         None | Some(Value::None) => None,
@@ -2436,7 +2829,7 @@ fn take_decider(
     let human = take_bool_default(named, "human", false)?;
     let review = match take_optional_string(named, "review")? {
         Some(_) if !human => return Err(CompileError::ReviewWithoutHuman { task: task() }),
-        Some(path) => Some(state.context_mut().prompt_file(&path)?),
+        Some(path) => Some(state.context_mut().prompt_file(&path, at)?),
         None => None,
     };
     let timeout = take_timeout(named)?;
@@ -2507,6 +2900,7 @@ fn take_output_fields(named: &mut BTreeMap<String, Value>) -> Result<Emits> {
         Value::List(fields) => fields
             .into_iter()
             .map(|field| match field {
+                Value::String(field) if field == "files" => Err(CompileError::ReservedEmitField),
                 Value::String(field) => Ok(OutputField(field)),
                 _ => Err(CompileError::EmitsEntryNotString),
             })
@@ -2515,6 +2909,9 @@ fn take_output_fields(named: &mut BTreeMap<String, Value>) -> Result<Emits> {
         Value::Map(fields) => fields
             .into_iter()
             .map(|(field, ty)| {
+                if field == "files" {
+                    return Err(CompileError::ReservedEmitField);
+                }
                 let ty = field_type(&field, ty)?;
                 Ok((OutputField(field), ty))
             })
@@ -2655,6 +3052,10 @@ fn take_prompt(named: &mut BTreeMap<String, Value>, name: &str) -> Result<String
     match take_value(named, name)? {
         Value::String(value) => Ok(value),
         Value::External(segments) => render_prompt(&segments),
+        Value::ParamRef { shown, .. } => render_prompt(&[values::Segment {
+            text: shown,
+            external: true,
+        }]),
         _ => Err(wrong_type(name, "a string")),
     }
 }
@@ -2734,10 +3135,11 @@ fn skill_prompt(
     named: &mut BTreeMap<String, Value>,
     state: &CompileState,
     task: &str,
+    at: &FileSpan,
 ) -> Result<String> {
     let directory = take_string(named, "skill")?;
     let path = format!("{}/{SKILL_FILE}", directory.trim_end_matches('/'));
-    let body = strip_frontmatter(&state.context_mut().prompt_file(&path)?);
+    let body = strip_frontmatter(&state.context_mut().prompt_file(&path, at)?);
 
     let mut segments = vec![values::Segment {
         text: body,
@@ -2785,6 +3187,10 @@ fn argument_segments(value: &Value, task: &str, key: &str) -> Result<Vec<values:
         Value::Float(n) => plain(n.to_string()),
         Value::Bool(b) => plain(b.to_string()),
         Value::External(segments) => Ok(segments.clone()),
+        Value::ParamRef { shown, .. } => Ok(vec![values::Segment {
+            text: shown.clone(),
+            external: true,
+        }]),
         Value::List(items) => {
             let mut out = Vec::new();
             for (index, item) in items.iter().enumerate() {
@@ -3219,6 +3625,29 @@ pub fn declared_params(source: &str, filename: &Path) -> Result<serde_json::Valu
     Ok(read_params(source, filename)?.json_schema())
 }
 
+#[tracing::instrument(skip_all, fields(source = %filename.display()), err)]
+pub fn declared_calls(
+    source: &str,
+    filename: &Path,
+) -> Result<BTreeMap<crucible_contract::calls::CallAlias, crucible_contract::calls::CallTarget>> {
+    on_compile_stack(|| {
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err(CompileError::SourceTooLarge {
+                bytes: source.len(),
+            });
+        }
+        reject_deep_nesting(source, filename)?;
+        match AstModule::parse(
+            &filename.display().to_string(),
+            source.to_owned(),
+            &dialect(),
+        ) {
+            Ok(ast) => targets::read(&ast),
+            Err(_) => Ok(BTreeMap::new()),
+        }
+    })
+}
+
 /// The declarations themselves, typed, for a launcher that has values to bind rather than a form
 /// to draw: [`params::Params::bind`] parses and constrains supplied text through the same code the
 /// compiler runs, so a launcher cannot disagree with the compiler about what a pack accepts.
@@ -3434,10 +3863,28 @@ fn compile_source_here(
     let idents = idents::scan(&ast, lane);
     let globals = lane_globals(lane);
     let state = CompileState::new(pack_dir, filename);
-    let declared_params = params::Params::read(&ast)?;
-    let declares_params = !declared_params.is_empty();
+    state.context_mut().deps = deps::locate(pack_dir)?;
     {
         let mut context = state.context_mut();
+        context.declared_calls = targets::read(&ast)?;
+        if !context.declared_calls.is_empty() {
+            context
+                .calls_lock()
+                .map_err(|detail| CompileError::CallsUnpinned { detail })?;
+        }
+    }
+    let mut declared_params = params::Params::read(&ast)?;
+    let declares_params = !declared_params.is_empty();
+    {
+        let site = state.site();
+        let mut context = state.context_mut();
+        declared_params
+            .read_schemas(|path| context.schema_file(path, &site).map(|file| file.schema))?;
+        context.param_types = declared_params
+            .specs()
+            .iter()
+            .map(|spec| (spec.name.clone(), spec.ty))
+            .collect();
         match binding {
             Binding::Supplied(supplied) | Binding::Launch(supplied) => {
                 context.params = declared_params.bind(supplied)?;
@@ -6017,7 +6464,7 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
             ),
             (
                 "task_defaults",
-                "c = command(name = \"c\", run = \"true\")\nworkflow(type = \"playbook\", tasks = [c], defaults = task_defaults(required = False{extra}))\n",
+                "c = command(name = \"c\", run = \"true\")\nworkflow(type = \"playbook\", tasks = [c], defaults = task_defaults(required = False, isolated = True, timeout = \"10m\", repair = 1, sandbox = \"box\", join = \"passed\"{extra}))\n",
             ),
             (
                 "workflow",
@@ -7528,7 +7975,7 @@ workflow(type = "playbook", tasks = [a])
         let late = "x = 1\nparams = {\"a\": {\"type\": \"string\", \"default\": \"d\"}}\nworkflow(type = \"playbook\", tasks = [])\n";
         let error =
             crate::errors::report(&declared_params(late, &pack.join("workflow.star")).unwrap_err());
-        assert!(error.contains("first statement"), "{error}");
+        assert!(error.contains("before every statement"), "{error}");
 
         let _ = std::fs::remove_dir_all(&pack);
     }
@@ -10186,5 +10633,173 @@ workflow(type = "playbook", tasks = [plan, draft, lint, proof, side, check])
             }),
             "plan is before the target and side is not downstream of it"
         );
+    }
+
+    #[test]
+    fn params_and_emits_accept_int_integer_and_bool_boolean_aliases() {
+        let aliased = compiled(
+            "type-aliases-a",
+            r#"params = {
+    "count": {"type": "integer", "default": 2},
+    "flag": {"type": "boolean", "default": False},
+}
+a = command(name = "a", run = "true", emits = {"n": "int", "ok": "bool"})
+workflow(type = "playbook", tasks = [a])
+"#,
+        );
+        let canonical = compiled(
+            "type-aliases-b",
+            r#"params = {
+    "count": {"type": "int", "default": 2},
+    "flag": {"type": "bool", "default": False},
+}
+a = command(name = "a", run = "true", emits = {"n": "integer", "ok": "boolean"})
+workflow(type = "playbook", tasks = [a])
+"#,
+        );
+        assert_eq!(aliased.canonical_json, canonical.canonical_json);
+    }
+
+    #[test]
+    fn task_and_session_constructors_accept_a_leading_positional_name() {
+        let positional = compiled(
+            "positional-name-a",
+            r#"s = session("s")
+a = command("a", run = "true", emits = {"ok": "boolean"})
+b = agent("b", prompt = "p", session = s, depends_on = [a])
+g = route("g", decider = output(a), questions = {"ok": noul(ask = "ok?")})
+workflow(type = "playbook", tasks = [a, b, g])
+"#,
+        );
+        let keyword = compiled(
+            "positional-name-b",
+            r#"s = session(name = "s")
+a = command(name = "a", run = "true", emits = {"ok": "boolean"})
+b = agent(name = "b", prompt = "p", session = s, depends_on = [a])
+g = route(name = "g", decider = output(a), questions = {"ok": noul(ask = "ok?")})
+workflow(type = "playbook", tasks = [a, b, g])
+"#,
+        );
+        assert_eq!(positional.canonical_json, keyword.canonical_json);
+
+        let dup = refused(
+            "positional-name-dup",
+            r#"a = command("a", name = "a", run = "true")
+workflow(type = "playbook", tasks = [a])
+"#,
+        );
+        assert!(dup.contains("positional"), "{dup}");
+    }
+
+    #[test]
+    fn task_defaults_apply_isolated_timeout_repair_sandbox_and_join_to_eligible_tasks() {
+        let compiled = compiled(
+            "task-defaults-expanded",
+            r#"a = command("a", run = "true", isolated = False, timeout = "5m")
+b = agent("b", prompt = "p", depends_on = [a])
+c = agent("c", prompt = "p", depends_on = [a], sandbox = "custom", repair = 0, join = "all")
+g = route("g", decider = output(a), questions = {"q": noul(ask = "q?")})
+workflow(
+    type = "playbook",
+    tasks = [a, b, c, g],
+    defaults = task_defaults(
+        required = False,
+        isolated = True,
+        timeout = "20m",
+        repair = 2,
+        sandbox = "default-box",
+        join = "passed",
+    ),
+)
+"#,
+        );
+        let a = named(&compiled, "a");
+        assert!(!a.required);
+        assert_eq!(a.isolation, None, "explicit isolated = False wins");
+        assert_eq!(a.timeout, Some("5m".parse::<TaskTimeout>().unwrap()));
+        assert_eq!(
+            a.join,
+            Join::All,
+            "root tasks with no dependencies keep join = all"
+        );
+        let b = named(&compiled, "b");
+        assert_eq!(b.isolation, Some(Isolation::Worktree));
+        assert_eq!(b.timeout, Some("20m".parse::<TaskTimeout>().unwrap()));
+        assert_eq!(b.repair, 2);
+        assert_eq!(b.join, Join::Passed);
+        let TaskKind::Agent { sandbox, .. } = &b.task else {
+            panic!("b is an agent");
+        };
+        assert_eq!(sandbox.as_deref(), Some("default-box"));
+
+        let c = named(&compiled, "c");
+        assert_eq!(c.repair, 0, "explicit repair = 0 wins");
+        assert_eq!(c.join, Join::All, "explicit join = all wins");
+        let TaskKind::Agent { sandbox, .. } = &c.task else {
+            panic!("c is an agent");
+        };
+        assert_eq!(sandbox.as_deref(), Some("custom"), "explicit sandbox wins");
+
+        let g = named(&compiled, "g");
+        assert!(!g.required);
+        assert_eq!(g.join, Join::Passed);
+        assert_eq!(g.timeout, None, "route does not take task_defaults timeout");
+    }
+
+    #[test]
+    fn emits_refuses_reserved_files_field() {
+        for source in [
+            "a = command(\"a\", run = \"true\", emits = [\"files\"])\nworkflow(type = \"playbook\", tasks = [a])\n",
+            "a = command(\"a\", run = \"true\", emits = {\"files\": \"list\"})\nworkflow(type = \"playbook\", tasks = [a])\n",
+        ] {
+            let error = refused("reserved-files-emit", source);
+            assert!(error.contains("files"), "{error}");
+        }
+    }
+
+    #[test]
+    fn agent_interactive_and_keep_open_compile_to_ir_and_keep_open_implies_interactive() {
+        let source = r#"
+plain = agent("plain", prompt = "run headless")
+live = agent("live", prompt = "watch me", interactive = True)
+collab = agent("collab", prompt = "stay open", keep_open = True)
+workflow(type = "playbook", tasks = [plain, live, collab])
+"#;
+        let compiled = compiled("interactive-flags", source);
+        assert!(compiled.workflow.has_interactive_tasks());
+
+        let TaskKind::Agent {
+            interactive: p_int,
+            keep_open: p_keep,
+            ..
+        } = &named(&compiled, "plain").task
+        else {
+            panic!("plain is agent");
+        };
+        assert!(!p_int && !p_keep);
+
+        let TaskKind::Agent {
+            interactive: l_int,
+            keep_open: l_keep,
+            ..
+        } = &named(&compiled, "live").task
+        else {
+            panic!("live is agent");
+        };
+        assert!(*l_int && !l_keep);
+
+        let TaskKind::Agent {
+            interactive: c_int,
+            keep_open: c_keep,
+            ..
+        } = &named(&compiled, "collab").task
+        else {
+            panic!("collab is agent");
+        };
+        assert!(*c_int && *c_keep);
+
+        let plan = compiled.workflow.playbook_plan().expect("plan");
+        assert_eq!(plan.plan().interactive_task_names(), vec!["live", "collab"]);
+        assert_eq!(plan.plan().keep_open_task_names(), vec!["collab"]);
     }
 }

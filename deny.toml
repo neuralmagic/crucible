@@ -30,7 +30,6 @@ ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste proc-macro via starlark; compile-time only" },
     { id = "RUSTSEC-2023-0071", reason = "rsa via openidconnect; the controller only verifies RS256 ID-token signatures with the issuer's public JWKS, no private-key operation exists for the timing side channel to leak, and no fixed release exists" },
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 via openidconnect -> p256/p384 0.13; the controller only verifies ES256/ES384 ID-token signatures with the issuer's public JWKS, no secret operand exists for the timing side channel to leak, and the fix is only in 0.7" },
-    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile via openshell-core v0.1.2 (one rustls_pemfile::certs call in driver_utils); unmaintained, not vulnerable, and still used on upstream main" },
     { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml via the vendored mermaid renderer's serde_yaml; parses our own diagram front matter in memory" },
     # zbus 5's split-out crates, folded into zbus 6. Reached through ujira -> keyring's Linux
     # secret-service backend; replaced once keyring moves to zbus 6.
@@ -39,7 +38,9 @@ ignore = [
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive via ujira -> keyring secret-service backend; unmaintained, not vulnerable" },
     { id = "RUSTSEC-2026-0319", reason = "anymap2 via kingfisher-rules -> liquid-core (rule templating); unmaintained, not vulnerable" },
     { id = "RUSTSEC-2020-0163", reason = "term_size via kingfisher-core -> tokei; unmaintained, not vulnerable" },
-    { id = "RUSTSEC-2026-0441", reason = "pin-utils via postgresql_embedded -> reqwest-retry -> wasmtimer, a wasm32-only dependency never built for our targets; unmaintained, not vulnerable" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono via cedar-policy, cel, gcp_auth, oauth2/openidconnect, oci-client, parquet, rmcp and schemars, no direct use; unmaintained, not vulnerable" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz via kingfisher-core -> tokei -> tera, a build dependency; unmaintained, not vulnerable" },
+    { id = "RUSTSEC-2026-0559", reason = "chrono-tz-build, the build script of chrono-tz; compile-time only" },
 ]
 
 [licenses]

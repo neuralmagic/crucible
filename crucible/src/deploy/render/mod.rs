@@ -14,7 +14,7 @@
 //!
 //! Split into [`kube`] (the loop `Pod`/RBAC/`NetworkPolicy` renderer) and [`turn`] (the one-shot
 //! WorkPod turn renderer), the two share only the profile-derived helpers (`resources`,
-//! `secret_env_vars`, `node_avoid_affinity`) and a handful of mount-path consts.
+//! `secret_env_vars`, `node_affinity`) and a handful of mount-path consts.
 
 pub mod dispatch;
 pub mod gateway;
@@ -56,7 +56,7 @@ pub(in crate::deploy) fn pin_image(
 
 pub(in crate::deploy) use kube::role_binding;
 pub use kube::{
-    MANAGED_BY_LABEL, PACK_TARBALL_KEY, PackDelivery, PlaybookLaunch, RUN_INPUTS_KEY, RenderInput,
-    RenderOpts, RerunLaunch, render,
+    InteractiveMux, MANAGED_BY_LABEL, PACK_TARBALL_KEY, PackDelivery, PlaybookLaunch,
+    RUN_INPUTS_KEY, RenderInput, RenderOpts, RerunLaunch, render,
 };
 pub use turn::{PackPath, PackPathError, TurnKind, TurnOpts, render_turn};

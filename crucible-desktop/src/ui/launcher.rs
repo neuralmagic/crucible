@@ -2,10 +2,12 @@
 //! button that starts it.
 
 use rune::{El, TextEdit, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, Dialog, SegmentedControl, Spinner, Switch, TextInput};
+use rune_kit::{
+    Button, ButtonVariant, Checkbox, Dialog, SegmentedControl, Spinner, Switch, TextArea, TextInput,
+};
 use rune_theme_opencode::icons as oc;
 
-use crate::form::{Kind, Scale, duration, minutes};
+use crate::form::{Answer, Confirmation, Kind, Scale, duration, minutes};
 use crate::live::Target;
 use crate::ui::desk::{field, pills};
 use crate::ui::slider::Slider;
@@ -16,6 +18,9 @@ use crate::{App, Stage};
 const SHEET: f32 = 520.0;
 const PAD: f32 = 20.0;
 const INNER: f32 = SHEET - 2.0 * PAD;
+/// How far a gated field sits in from the switch that enables it: its rule and the gap after.
+const RULE: f32 = 2.0;
+const INDENT: f32 = RULE + 10.0;
 /// The tallest the form gets before it scrolls, and how much it gives up while a refusal shows
 /// under it: the sheet does not scroll, so anything taller than the window is cut off.
 const BODY: f32 = 520.0;
@@ -34,7 +39,10 @@ enum Slot {
 fn edit(app: &mut App, slot: Slot) -> &mut TextEdit {
     if let Some(launcher) = app.remote.launcher.as_mut() {
         let found = match slot {
-            Slot::Answer(i) => launcher.answers.get_mut(i),
+            Slot::Answer(i) => match launcher.answers.get_mut(i) {
+                Some(Answer::Text(edit)) => Some(edit.as_mut()),
+                _ => None,
+            },
             Slot::Cost => Some(&mut launcher.cost),
             Slot::Time => Some(&mut launcher.time),
             Slot::Model => Some(&mut launcher.runs_on.model),
@@ -218,7 +226,7 @@ fn problem(message: &str, p: &Paint) -> El {
         )
 }
 
-fn label(name: &str, help: &str, required: bool, p: &Paint) -> El {
+fn label(name: &str, about: &str, required: bool, p: &Paint) -> El {
     let mut row_ = row().gap(4.0).center_y().child(
         text(name.to_string())
             .font(p.k.ty.ui_medium)
@@ -227,10 +235,17 @@ fn label(name: &str, help: &str, required: bool, p: &Paint) -> El {
     if required {
         row_ = row_.child(el().size(5.0, 5.0).radius(2.5).fill(p.c.bg_accent));
     }
-    if !help.is_empty() {
-        row_ = row_.help(help.to_string());
-    }
-    row_
+    col()
+        .w_full()
+        .gap(2.0)
+        .child(row_)
+        .children((!about.is_empty()).then(|| {
+            text(about.to_string())
+                .font(p.k.ty.small)
+                .color(p.c.text_muted)
+                .w_full()
+                .wrap()
+        }))
 }
 
 /// What a rerun reuses and dispatches again, or why it cannot go yet.
@@ -325,6 +340,11 @@ fn fact(name: &str, value: String, p: &Paint) -> El {
         )
 }
 
+/// The form's answer to field `i`.
+fn answer_at(app: &mut App, i: usize) -> Option<&mut Answer> {
+    app.remote.launcher.as_mut()?.answers.get_mut(i)
+}
+
 /// The choice that switches an open list to a typed value; never sent.
 const OTHER: &str = "Other\u{2026}";
 
@@ -342,42 +362,91 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
             .child(runs_on(app, p, layer))
             .child(ceilings(app, p));
     }
-    let texts: Vec<String> = launcher.answers.iter().map(|a| a.text.clone()).collect();
+    let answers = &launcher.answers;
     let mut fields = col().w_full().gap(14.0);
     for (i, field) in launcher.fields.iter().enumerate() {
-        let answer = texts.get(i).map(String::as_str).unwrap_or_default();
+        if !field.shown(&launcher.fields, answers) {
+            continue;
+        }
+        let held = answers.get(i);
+        let answer = held.map_or("", Answer::text);
+        let buffer = match held {
+            Some(Answer::Text(edit)) => edit.as_ref(),
+            _ => &app.scratch,
+        };
         let issue = launcher
             .problems
             .iter()
             .find(|(at, _)| *at == i)
             .map(|(_, why)| why.clone());
-        let off = !field.enabled(&launcher.fields, &texts);
+        let gated = field.offer.enabled_by.is_some();
+        let width = if gated { INNER - INDENT } else { INNER };
         let typed = |id: String| {
-            TextInput::new(launcher.answers.get(i).unwrap_or(&app.scratch))
-                .placeholder(field.placeholder(&launcher.fields, &texts))
-                .width(Some(INNER))
+            TextInput::new(buffer)
+                .placeholder(field.placeholder(&launcher.fields, answers))
+                .width(Some(width))
                 .invalid(issue.is_some())
-                .disabled(off)
                 .on_edit(move |app: &mut App| edit(app, Slot::Answer(i)))
                 .build(p.k)
                 .key(id)
         };
-        let offered = field.offered(&launcher.fields, &texts);
+        let offered = field.offered(&launcher.fields, answers);
         let control = match (&field.kind, offered) {
-            (Kind::Bool, _) => Switch::new(answer == "true")
+            (Kind::File(_), _) => file_pick(app, i, &field.name, issue.is_some(), width, p),
+            (Kind::Multiline | Kind::Json(_), _) => TextArea::new(buffer)
+                .placeholder(field.placeholder(&launcher.fields, answers))
+                .rows(8)
+                .width(Some(width))
+                .invalid(issue.is_some())
+                .on_edit(move |app: &mut App| edit(app, Slot::Answer(i)))
+                .build(p.k)
+                .key(format!("launch-param-{}", field.name)),
+            (Kind::Bool, _) => Switch::new(matches!(held, Some(Answer::Flag(true))))
                 .label(field.name.clone())
                 .hide_label()
-                .disabled(off)
                 .on_toggle(move |app: &mut App| {
-                    let on = edit(app, Slot::Answer(i)).text == "true";
-                    *edit(app, Slot::Answer(i)) = TextEdit::new(if on { "false" } else { "true" });
+                    if let Some(Answer::Flag(on)) = answer_at(app, i) {
+                        *on = !*on;
+                    }
                 })
                 .build(p.k),
-            (Kind::Choice(values), _) if values.len() <= 4 && !field.offer.allow_other && !off => {
-                let picks = values.clone();
-                SegmentedControl::new(values, values.iter().position(|v| v == answer))
+            (Kind::MultiChoice(values), _) => {
+                let mut boxes = row()
+                    .key(format!("launch-picks-{}", field.name))
+                    .w_full()
+                    .gap(16.0)
+                    .flex_wrap();
+                for (n, value) in values.iter().enumerate() {
+                    let picked =
+                        matches!(held, Some(Answer::MultiChoice(picks)) if picks.contains(&n));
+                    boxes = boxes.child(
+                        Checkbox::new(picked)
+                            .label(value.clone())
+                            .on_toggle(move |app: &mut App| {
+                                if let Some(Answer::MultiChoice(picks)) = answer_at(app, i)
+                                    && !picks.remove(&n)
+                                {
+                                    picks.insert(n);
+                                }
+                            })
+                            .build(p.k),
+                    );
+                }
+                boxes
+            }
+            (Kind::Choice(values), _) if values.len() <= 4 && !field.offer.allow_other => {
+                let mut picks: Vec<String> = Vec::new();
+                let mut labels: Vec<String> = Vec::new();
+                if field.picks_default() {
+                    picks.push(String::new());
+                    labels.push(field.default_label(&launcher.fields, answers));
+                }
+                picks.extend(values.iter().cloned());
+                labels.extend(values.iter().cloned());
+                let width = 110.0 * labels.len() as f32;
+                SegmentedControl::new(&labels, picks.iter().position(|v| v == answer))
                     .label(field.name.clone())
-                    .width(Some(110.0 * values.len() as f32))
+                    .width(Some(width))
                     .on_pick(move |app: &mut App, pick: usize, _: &mut Tx| {
                         if let Some(value) = picks.get(pick) {
                             *edit(app, Slot::Answer(i)) = TextEdit::new(value);
@@ -392,10 +461,16 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                 if field.offer.allow_other {
                     values.push(OTHER.to_string());
                 }
+                let defaulted = field.picks_default();
+                if defaulted {
+                    values.insert(0, field.default_label(&launcher.fields, answers));
+                }
                 let current = if other {
-                    Some(OTHER)
+                    Some(OTHER.to_string())
+                } else if defaulted && answer.is_empty() {
+                    values.first().cloned()
                 } else {
-                    listed.then_some(answer)
+                    listed.then(|| answer.to_string())
                 };
                 let mut pick = row()
                     .key(format!("launch-choices-{}", field.name))
@@ -403,7 +478,7 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                     .gap(6.0)
                     .flex_wrap();
                 for (n, value) in values.into_iter().enumerate() {
-                    let chosen = current == Some(value.as_str());
+                    let chosen = current.as_deref() == Some(value.as_str());
                     pick = pick.child(
                         Button::new(value.clone())
                             .variant(if chosen {
@@ -411,7 +486,6 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                             } else {
                                 ButtonVariant::Outline
                             })
-                            .disabled(off)
                             .on_press(move |app: &mut App| {
                                 let Some(launcher) = app.remote.launcher.as_mut() else {
                                     return;
@@ -422,8 +496,9 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                                 } else {
                                     launcher.typing.remove(&i);
                                 }
+                                let blank = typing || (defaulted && n == 0);
                                 if let Some(slot) = launcher.answers.get_mut(i) {
-                                    *slot = TextEdit::new(if typing { "" } else { value.as_str() });
+                                    *slot = Answer::typed(if blank { "" } else { value.as_str() });
                                 }
                             })
                             .build(p.k)
@@ -438,15 +513,26 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
             }
             _ => typed(format!("launch-param-{}", field.name)),
         };
-        fields = fields.child(
-            col()
-                .key(format!("field-{}", field.name))
+        let about = match field.confirmation(&launcher.fields, answers) {
+            Some(Confirmation::Needed(message)) => message,
+            _ => field.description.clone(),
+        };
+        let mut block = col()
+            .key(format!("field-{}", field.name))
+            .w_full()
+            .gap(6.0)
+            .child(label(&field.name, &about, field.required, p))
+            .child(control)
+            .children(issue.map(|why| text(why).font(p.k.ty.small).color(p.c.danger.fg)));
+        if gated {
+            block = row()
+                .key(format!("gated-{}", field.name))
                 .w_full()
-                .gap(6.0)
-                .child(label(&field.name, &field.description, field.required, p))
-                .child(control)
-                .children(issue.map(|why| text(why).font(p.k.ty.small).color(p.c.danger.fg))),
-        );
+                .gap(INDENT - RULE)
+                .child(el().w(RULE).h_full().fill(p.c.border_muted))
+                .child(block.grow(1.0).min_w(0.0));
+        }
+        fields = fields.child(block);
     }
     if launcher.fields.is_empty() {
         fields = fields.child(
@@ -476,6 +562,56 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         )
 }
 
+const CHOOSE: f32 = 84.0;
+
+fn file_pick(app: &App, i: usize, name: &str, invalid: bool, width: f32, p: &Paint) -> El {
+    let answer = app
+        .remote
+        .launcher
+        .as_ref()
+        .and_then(|launcher| match launcher.answers.get(i) {
+            Some(Answer::Text(edit)) => Some(edit.as_ref()),
+            _ => None,
+        })
+        .unwrap_or(&app.scratch);
+    let title = name.to_string();
+    row()
+        .key(format!("launch-file-{name}"))
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            TextInput::new(answer)
+                .width(Some(width - CHOOSE - 8.0))
+                .invalid(invalid)
+                .on_edit(move |app: &mut App| edit(app, Slot::Answer(i)))
+                .build(p.k)
+                .key(format!("launch-param-{name}")),
+        )
+        .child(
+            Button::new("Choose")
+                .variant(ButtonVariant::Neutral)
+                .on_press_tx(move |_: &mut App, tx: &mut Tx| {
+                    let options = rune::FileDialogOptions {
+                        title: title.clone(),
+                        ..Default::default()
+                    };
+                    tx.open_file(options, move |app: &mut App, result, _| match result {
+                        Ok(Some(path)) => app.pick_param_file(i, &path),
+                        Ok(None) => {}
+                        Err(error) => {
+                            if let Some(launcher) = app.remote.launcher.as_mut() {
+                                launcher.refusal = Some(error.to_string());
+                            }
+                        }
+                    });
+                })
+                .build(p.k)
+                .w(CHOOSE)
+                .key(format!("launch-choose-{name}")),
+        )
+}
+
 /// Launch now, or save a schedule that launches on a cron.
 fn when(app: &App, p: &Paint) -> El {
     let scheduled = app
@@ -489,7 +625,8 @@ fn when(app: &App, p: &Paint) -> El {
         .on_pick(|app: &mut App, i: usize, _: &mut Tx| {
             let owner = app.owners().into_iter().next().unwrap_or_default();
             if let Some(launcher) = &mut app.remote.launcher {
-                launcher.schedule = (i == 1).then(|| crate::admin::ScheduleForm::new(&owner));
+                launcher.schedule =
+                    (i == 1).then(|| crate::admin::forms::ScheduleForm::new(&owner));
                 launcher.refusal = None;
             }
         })
@@ -498,7 +635,7 @@ fn when(app: &App, p: &Paint) -> El {
 }
 
 /// The cron, its zone and the owner of a schedule.
-fn schedule_fields(form: &crate::admin::ScheduleForm, app: &App, p: &Paint) -> El {
+fn schedule_fields(form: &crate::admin::forms::ScheduleForm, app: &App, p: &Paint) -> El {
     let mut owners = app.owners();
     if !form.owner.is_empty() && !owners.contains(&form.owner) {
         owners.insert(0, form.owner.clone());

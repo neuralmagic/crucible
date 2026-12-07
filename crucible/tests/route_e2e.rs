@@ -49,7 +49,7 @@ depends_on = ["fix"]
 [[task]]
 name = "punt"
 kind = "command"
-command = "touch punt.ran && echo '{}'"
+command = "cp \"$CRUCIBLE_INPUTS_FILE\" punt-inputs.json && touch punt.ran && echo '{}'"
 depends_on = ["gate"]
 when = { task = "gate", question = "area", is = ["frontend", "uncertain"] }
 
@@ -171,30 +171,30 @@ fn run_with(dir: &Path, document: Option<&str>, key: Option<&str>) -> Run {
     }
 }
 
-fn status_of<'a>(stdout: &'a str, task: &str) -> &'a str {
+fn status_of(stdout: &str, task: &str) -> &'static str {
     stdout
         .lines()
         .find_map(|line| {
             let mut words = line.split_whitespace();
-            (words.next() == Some(task)).then(|| words.next().unwrap_or(""))
+            let glyph = words.next()?;
+            let name = words.next()?;
+            (name == task).then(|| match glyph {
+                "✓" => "pass",
+                "✗" => "fail",
+                "!" => "transport",
+                "○" => "not_taken",
+                "–" => "skipped",
+                "⊘" => "blocked",
+                other => panic!("unexpected status glyph {other:?} for {task} in:\n{stdout}"),
+            })
         })
         .unwrap_or_else(|| panic!("no row for {task} in:\n{stdout}"))
 }
 
-/// The JSON a task's row printed after `out=`.
-fn out_of(stdout: &str, task: &str) -> serde_json::Value {
-    let row = stdout
-        .lines()
-        .find(|line| line.split_whitespace().next() == Some(task))
-        .unwrap_or_else(|| panic!("no row for {task} in:\n{stdout}"));
-    let (_, out) = row
-        .split_once("out=")
-        .unwrap_or_else(|| panic!("no out= on {task}'s row: {row}"));
-    serde_json::Deserializer::from_str(out)
-        .into_iter::<serde_json::Value>()
-        .next()
-        .and_then(Result::ok)
-        .unwrap_or_else(|| panic!("{task}'s out= is not JSON: {row}"))
+fn read_json(path: PathBuf) -> serde_json::Value {
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}\n{text}", path.display()))
 }
 
 fn ran(dir: &Path) -> Vec<String> {
@@ -352,7 +352,7 @@ depends_on = ["scan", "judge"]
 over = { task = "scan", field = "items" }
 max_fanout = 4
 when = { task = "judge", question = "urgent", is = ["yes"] }
-command = "if [ -n \"$ROUTE_E2E_KEY$CRUCIBLE_INFERENCE\" ]; then echo '{\"saw\": true}'; else echo '{\"saw\": false}'; fi"
+command = "if [ -n \"$ROUTE_E2E_KEY$CRUCIBLE_INFERENCE\" ]; then echo true >> saw.log && echo '{\"saw\": true}'; else echo false >> saw.log && echo '{\"saw\": false}'; fi"
 "#;
 
 /// A route mapped over a list asks the model once per item, with that item and its keyed entry
@@ -375,10 +375,11 @@ fn a_mapped_route_asks_once_per_item_with_that_items_state() {
     assert!(run.ok, "{}\n{}", run.stdout, run.stderr);
     assert_eq!(status_of(&run.stdout, "judge"), "pass");
     assert_eq!(status_of(&run.stdout, "fix"), "pass");
+    let saw = std::fs::read_to_string(dir.join("saw.log")).unwrap_or_default();
     assert_eq!(
-        run.stdout.matches("{\"saw\":false}").count(),
-        2,
-        "every item ran, and no task process saw the decision binding: {}",
+        saw.lines().collect::<Vec<_>>(),
+        ["false", "false"],
+        "every item ran, and no task process saw the decision binding: {saw}\n{}",
         run.stdout
     );
 
@@ -409,12 +410,9 @@ fn an_answer_below_min_confidence_takes_the_uncertain_branch() {
     assert_eq!(ran(&dir), ["page", "punt", "wrap"]);
     assert_eq!(status_of(&run.stdout, "fix"), "not_taken");
     assert_eq!(status_of(&run.stdout, "verify"), "not_taken");
-    assert!(
-        run.stdout.contains("\"label\":\"uncertain\""),
-        "{}",
-        run.stdout
-    );
-    assert!(run.stdout.contains("\"confidence\":0.55"), "{}", run.stdout);
+    let inputs = read_json(dir.join("punt-inputs.json"));
+    assert_eq!(inputs["gate"]["area"]["label"], "uncertain", "{inputs}");
+    assert_eq!(inputs["gate"]["area"]["confidence"], 0.55, "{inputs}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -551,6 +549,13 @@ over = { task = "scan", field = "items" }
 max_fanout = 4
 when = { task = "match", question = "package", is = ["uncertain"], any_option = true }
 command = "echo '{}'"
+
+[[task]]
+name = "capture"
+kind = "command"
+depends_on = ["match", "analyze"]
+join = "settled"
+command = "cp \"$CRUCIBLE_INPUTS_FILE\" inputs.json && echo '{}'"
 "#;
 
 /// Each element of a mapped route is asked over its own option list, read from the producer's
@@ -572,11 +577,12 @@ fn a_dynamic_choice_asks_each_item_over_its_own_options() {
     assert!(run.ok, "{}\n{}", run.stdout, run.stderr);
     assert_eq!(status_of(&run.stdout, "match"), "fail");
     assert!(
-        run.stdout.contains("(1 of 3 instances failed: c)"),
+        run.stdout.contains("1 of 3 instances failed: c"),
         "only the element whose list is too short fails: {}",
         run.stdout
     );
-    let decided = out_of(&run.stdout, "match");
+    let inputs = read_json(dir.join("inputs.json"));
+    let decided = &inputs["match"]["output"];
     let a = &decided["outputs"]["a"]["package"];
     assert_eq!(
         (&a["label"], &a["confidence"]),
@@ -599,7 +605,7 @@ fn a_dynamic_choice_asks_each_item_over_its_own_options() {
     );
     assert_eq!(status_of(&run.stdout, "analyze"), "pass");
     assert_eq!(
-        out_of(&run.stdout, "analyze"),
+        inputs["analyze"]["output"],
         serde_json::json!({"failed": 0, "instances": 3, "not_taken": 1, "outputs": {"a": {}, "b": {}}, "passed": 2}),
         "any option runs the analysis, the failed element's is not taken: {}",
         run.stdout
@@ -677,7 +683,7 @@ name = "review"
 kind = "command"
 depends_on = ["match"]
 when = { task = "match", question = "package", is = ["uncertain"] }
-command = "touch review.ran && echo '{}'"
+command = "cp \"$CRUCIBLE_INPUTS_FILE\" review-inputs.json && touch review.ran && echo '{}'"
 
 [[task]]
 name = "analyze"
@@ -695,11 +701,8 @@ command = "touch analyze.ran && echo '{}'"
     assert!(run.ok, "{}\n{}", run.stdout, run.stderr);
     assert_eq!(ran(&dir), ["review"], "0.6 is below min_confidence");
     assert_eq!(status_of(&run.stdout, "analyze"), "not_taken");
-    assert!(
-        run.stdout.contains(r#""label":"uncertain""#),
-        "{}",
-        run.stdout
-    );
+    let inputs = read_json(dir.join("review-inputs.json"));
+    assert_eq!(inputs["match"]["package"]["label"], "uncertain", "{inputs}");
 
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 1);

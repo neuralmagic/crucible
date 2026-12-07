@@ -527,6 +527,62 @@ impl Join {
     }
 }
 
+/// Where one target parameter's value comes from. Every value is bound when the call becomes
+/// ready, never at compile time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "from", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Binding {
+    Literal {
+        value: serde_json::Value,
+    },
+    Param {
+        name: String,
+    },
+    Field {
+        producer: TaskName,
+        field: OutputField,
+    },
+    File {
+        producer: TaskName,
+        path: String,
+    },
+    Item {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<OutputField>,
+    },
+}
+
+impl Binding {
+    pub fn producer(&self) -> Option<&TaskName> {
+        match self {
+            Binding::Field { producer, .. } | Binding::File { producer, .. } => Some(producer),
+            Binding::Literal { .. } | Binding::Param { .. } | Binding::Item { .. } => None,
+        }
+    }
+}
+
+/// What a task asks a model for. Every task that draws on the run's cost ceiling asks one, and
+/// no other task does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelAsk {
+    /// An agent turn through a harness.
+    AgentTurn,
+    /// A route task's decision model.
+    DecisionRoute,
+    /// The scored loop's propose turn.
+    ProposeTurn,
+}
+
+impl std::fmt::Display for ModelAsk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ModelAsk::AgentTurn => "an agent turn",
+            ModelAsk::DecisionRoute => "a decision model",
+            ModelAsk::ProposeTurn => "the scored loop's propose turn",
+        })
+    }
+}
+
 /// What a task *is*. The executor owns advancement; agents only ever run inside `Agent` tasks.
 ///
 /// Internally tagged so TOML and JSON authoring read naturally:
@@ -547,6 +603,10 @@ pub enum TaskKind {
         effort: Option<ReasoningEffort>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sandbox: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interactive: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_open: bool,
     },
     /// A plan-authored command. Trusted scripts require frozen manifest injects.
     Command { command: String },
@@ -580,6 +640,18 @@ pub enum TaskKind {
         questions: BTreeMap<QuestionId, CompiledQuestion>,
         decider: Decider,
     },
+    Call {
+        alias: crucible_contract::calls::CallAlias,
+        target: crucible_contract::calls::CallKind,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        bindings: BTreeMap<String, Binding>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget: Option<crucible_contract::calls::CallBudget>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        interface_digest: String,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        file_params: BTreeSet<String>,
+    },
     /// A capability-owned engine operation.
     Engine {
         op: EngineOp,
@@ -603,6 +675,7 @@ impl TaskKind {
             TaskKind::Report { .. } => "report",
             TaskKind::TopK { .. } => "top_k",
             TaskKind::Route { .. } => "route",
+            TaskKind::Call { .. } => "call",
             TaskKind::Engine { op, .. } => match op {
                 EngineOp::Propose => "engine_propose",
                 EngineOp::Apply => "engine_apply",
@@ -636,6 +709,7 @@ impl TaskKind {
             | TaskKind::Evaluate { .. }
             | TaskKind::Report { .. }
             | TaskKind::TopK { .. }
+            | TaskKind::Call { .. }
             | TaskKind::Route {
                 decider: Decider::Output { .. } | Decider::Human { .. },
                 ..
@@ -649,6 +723,22 @@ impl TaskKind {
                     | EngineOp::MeasureDiff,
                 ..
             } => false,
+        }
+    }
+
+    /// What this task asks a model for, if it asks one. Agrees with [`TaskKind::spends`].
+    pub fn model_ask(&self) -> Option<ModelAsk> {
+        match self {
+            TaskKind::Agent { .. } => Some(ModelAsk::AgentTurn),
+            TaskKind::Route {
+                decider: Decider::Model { .. },
+                ..
+            } => Some(ModelAsk::DecisionRoute),
+            TaskKind::Engine {
+                op: EngineOp::Propose,
+                ..
+            } => Some(ModelAsk::ProposeTurn),
+            _ => None,
         }
     }
 }
@@ -1891,6 +1981,56 @@ pub fn declared_questions(
 }
 
 impl Plan {
+    pub fn has_interactive_tasks(&self) -> bool {
+        self.tasks.iter().any(|t| {
+            matches!(
+                t.task,
+                TaskKind::Agent {
+                    interactive: true,
+                    ..
+                } | TaskKind::Agent {
+                    keep_open: true,
+                    ..
+                }
+            )
+        })
+    }
+
+    pub fn interactive_task_names(&self) -> Vec<String> {
+        self.tasks
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.task,
+                    TaskKind::Agent {
+                        interactive: true,
+                        ..
+                    } | TaskKind::Agent {
+                        keep_open: true,
+                        ..
+                    }
+                )
+            })
+            .map(|t| t.name.0.clone())
+            .collect()
+    }
+
+    pub fn keep_open_task_names(&self) -> Vec<String> {
+        self.tasks
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.task,
+                    TaskKind::Agent {
+                        keep_open: true,
+                        ..
+                    }
+                )
+            })
+            .map(|t| t.name.0.clone())
+            .collect()
+    }
+
     /// A dynamic choice's `options_from`: a field of an unmapped dependency, typed as a list, or
     /// for a mapped route as an object keyed by element.
     fn validate_options_from(
@@ -2579,7 +2719,24 @@ impl Plan {
                 };
             if matches!(t.task, TaskKind::TopK { .. }) {
                 for d in &t.depends_on {
-                    match score(d) {
+                    // Engine tasks cannot declare emits, but propose (`{"cost_usd"}`) and
+                    // apply (`{}`) have fixed outputs with no score, so read those as an
+                    // omitted score too.
+                    let fixed_without_score = index.get(d).is_some_and(|&i| {
+                        matches!(
+                            self.tasks[i].task,
+                            TaskKind::Engine {
+                                op: EngineOp::Propose | EngineOp::Apply,
+                                ..
+                            }
+                        )
+                    });
+                    let declared = if fixed_without_score {
+                        Declared::Omitted
+                    } else {
+                        score(d)
+                    };
+                    match declared {
                         Declared::Omitted => {
                             return Err(PlanError::TopKSourceOmitsScore {
                                 task: task(),
@@ -3093,6 +3250,7 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use crate::plan::ir::*;
+    use serde_json::json;
 
     fn agent(name: &str, deps: &[&str]) -> Task {
         Task {
@@ -3103,6 +3261,8 @@ mod tests {
                 model: None,
                 effort: None,
                 sandbox: None,
+                interactive: false,
+                keep_open: false,
             },
             depends_on: deps.iter().map(|d| (*d).into()).collect(),
             session: None,
@@ -3513,6 +3673,58 @@ mod tests {
     fn a_human_route_does_not_spend() {
         let gate = human_route("gate", &[], &[("pick", pick_question("a", "items", false))]);
         assert!(!gate.task.spends());
+    }
+
+    /// One task of every kind that differs on whether it asks a model.
+    fn every_kind() -> Vec<Task> {
+        let propose = Task {
+            task: TaskKind::Engine {
+                op: EngineOp::Propose,
+                source: None,
+                tiebreak: None,
+            },
+            ..agent("propose", &[])
+        };
+        vec![
+            agent("scan", &[]),
+            model_route("gate", &["scan"], &[]),
+            propose,
+            human_route(
+                "human",
+                &[],
+                &[("pick", pick_question("a", "items", false))],
+            ),
+            output_route("read", "scan", &[]),
+        ]
+    }
+
+    #[test]
+    fn model_ask_names_what_each_spending_task_asks() {
+        let tasks = every_kind();
+        let asks: Vec<(&str, ModelAsk)> = tasks
+            .iter()
+            .filter_map(|t| Some((t.name.0.as_str(), t.task.model_ask()?)))
+            .collect();
+        assert_eq!(
+            asks,
+            [
+                ("scan", ModelAsk::AgentTurn),
+                ("gate", ModelAsk::DecisionRoute),
+                ("propose", ModelAsk::ProposeTurn),
+            ]
+        );
+    }
+
+    #[test]
+    fn model_ask_agrees_with_spends_over_every_kind() {
+        for task in every_kind() {
+            assert_eq!(
+                task.task.spends(),
+                task.task.model_ask().is_some(),
+                "{}",
+                task.name.0
+            );
+        }
     }
 
     fn human_route(name: &str, deps: &[&str], questions: &[(&str, Question)]) -> Task {
@@ -4354,6 +4566,38 @@ mod tests {
         // Empty emits = undeclared = unchecked.
         assert!(
             plan(vec![agent("m", &[]), top_k("pick", &["m"])])
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn top_k_dependency_on_an_engine_task_without_a_score_is_rejected() {
+        let engine = |name: &str, op: EngineOp| {
+            let mut t = agent(name, &[]);
+            t.task = TaskKind::Engine {
+                op,
+                source: None,
+                tiebreak: None,
+            };
+            t
+        };
+        for op in [EngineOp::Propose, EngineOp::Apply] {
+            let err = plan(vec![engine("e", op), top_k("pick", &["e"])])
+                .validate()
+                .unwrap_err();
+            assert_eq!(
+                err,
+                PlanError::TopKSourceOmitsScore {
+                    task: "pick".to_owned(),
+                    dependency: "e".to_owned(),
+                },
+                "{op:?}"
+            );
+        }
+        // Measure reports a score, so it stays a valid top_k input.
+        assert!(
+            plan(vec![engine("e", EngineOp::Measure), top_k("pick", &["e"])])
                 .validate()
                 .is_ok()
         );
@@ -6834,5 +7078,96 @@ emits = ["lines"]
             .unwrap();
         assert!(listed.admits("scheduler"));
         assert!(!listed.admits("frontend"));
+    }
+
+    #[test]
+    fn a_call_task_kind_round_trips() {
+        let kind: TaskKind = serde_json::from_value(serde_json::json!({
+            "kind": "call",
+            "alias": "release",
+            "target": "github_workflow",
+            "bindings": {
+                "version": {"from": "field", "producer": "plan", "field": "version"},
+                "notes": {"from": "file", "producer": "plan", "path": "notes.md"},
+            },
+            "budget": {"wall_clock_secs": 600},
+        }))
+        .unwrap();
+        let TaskKind::Call {
+            alias,
+            target,
+            bindings,
+            budget,
+            ..
+        } = &kind
+        else {
+            panic!("decoded {kind:?}");
+        };
+        assert_eq!(alias.as_str(), "release");
+        assert_eq!(*target, crucible_contract::calls::CallKind::GithubWorkflow);
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(budget.and_then(|b| b.wall_clock_secs), Some(600));
+        assert_eq!(kind.label(), "call");
+        assert!(!kind.spends());
+        assert!(!kind.may_complete_early());
+        let again: TaskKind = serde_json::from_value(serde_json::to_value(&kind).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&again).unwrap(),
+            serde_json::to_value(&kind).unwrap()
+        );
+        assert!(
+            serde_json::from_value::<TaskKind>(
+                serde_json::json!({"kind": "call", "alias": "Bad", "target": "playbook"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bindings_round_trip_by_source() {
+        for (binding, wire) in [
+            (
+                Binding::Literal {
+                    value: json!({"a": [1]}),
+                },
+                json!({"from": "literal", "value": {"a": [1]}}),
+            ),
+            (
+                Binding::Param {
+                    name: "repo".into(),
+                },
+                json!({"from": "param", "name": "repo"}),
+            ),
+            (
+                Binding::Field {
+                    producer: TaskName("plan".into()),
+                    field: OutputField("version".into()),
+                },
+                json!({"from": "field", "producer": "plan", "field": "version"}),
+            ),
+            (
+                Binding::File {
+                    producer: TaskName("plan".into()),
+                    path: "notes.md".into(),
+                },
+                json!({"from": "file", "producer": "plan", "path": "notes.md"}),
+            ),
+            (Binding::Item { field: None }, json!({"from": "item"})),
+        ] {
+            assert_eq!(serde_json::to_value(&binding).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<Binding>(wire).unwrap(),
+                binding.clone()
+            );
+        }
+        assert_eq!(
+            Binding::File {
+                producer: TaskName("p".into()),
+                path: "x".into()
+            }
+            .producer(),
+            Some(&TaskName("p".into()))
+        );
+        assert!(serde_json::from_value::<Binding>(json!({"from": "env"})).is_err());
     }
 }

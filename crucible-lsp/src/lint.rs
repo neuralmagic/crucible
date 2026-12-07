@@ -31,6 +31,7 @@ pub const SHADOWS_COMPILE: &[&str] = &[
     "missing-pack-file",
     "wrong-lane",
     "unknown-argument",
+    "unknown-module",
 ];
 
 const UNNECESSARY: &[&str] = &[
@@ -188,6 +189,14 @@ impl Lints<'_> {
     fn calls(&mut self) {
         for call in &self.index.calls {
             if !self.is_constructor(call) {
+                if self
+                    .cx
+                    .reference
+                    .resolve(Some(self.index), &call.callee, call.span.start)
+                    .is_some()
+                {
+                    self.unknown_arguments(call);
+                }
                 continue;
             }
             self.wrong_lane(call);
@@ -223,7 +232,11 @@ impl Lints<'_> {
     }
 
     fn unknown_arguments(&mut self, call: &Call) {
-        let Some(function) = self.cx.reference.function(&call.callee) else {
+        let Some(function) =
+            self.cx
+                .reference
+                .resolve(Some(self.index), &call.callee, call.span.start)
+        else {
             return;
         };
         let known: Vec<&str> = function.kwargs.iter().map(|k| k.name).collect();
@@ -294,25 +307,44 @@ impl Lints<'_> {
         }
     }
 
-    /// Whether `required` may have another default here: the file's `workflow()` sets
-    /// `defaults`, or the file is a module some other file's `workflow()` lists.
-    fn required_may_be_defaulted(&self) -> bool {
-        let mut workflows = self
+    fn defaulted_knobs(&self) -> BTreeSet<&'static str> {
+        const ALL: [&str; 4] = ["required", "isolated", "join", "repair"];
+        let workflows: Vec<_> = self
             .index
             .calls
             .iter()
             .filter(|call| call.callee == "workflow" && self.is_constructor(call))
-            .peekable();
-        workflows.peek().is_none() || workflows.any(|call| call.kwarg("defaults").is_some())
+            .collect();
+        if workflows.is_empty() {
+            return BTreeSet::from(["required"]);
+        }
+        let mut knobs = BTreeSet::new();
+        for wf in workflows {
+            let Some(defaults) = wf.kwarg("defaults") else {
+                continue;
+            };
+            match &defaults.kind {
+                ValueKind::Call(idx) if self.index.calls[*idx].callee == "task_defaults" => {
+                    let inner = &self.index.calls[*idx];
+                    for knob in ALL {
+                        if inner.kwarg(knob).is_some() {
+                            knobs.insert(knob);
+                        }
+                    }
+                }
+                _ => {
+                    knobs.extend(ALL);
+                }
+            }
+        }
+        knobs
     }
 
     fn redundant_defaults(&mut self, call: &Call) {
         let mut found = Vec::new();
-        let required_defaulted = self.required_may_be_defaulted();
+        let defaulted = self.defaulted_knobs();
         for (functions, kwarg, default) in DEFAULTS {
-            if !functions.contains(&call.callee.as_str())
-                || (*kwarg == "required" && required_defaulted)
-            {
+            if !functions.contains(&call.callee.as_str()) || defaulted.contains(kwarg) {
                 continue;
             }
             let Some(arg) = call
@@ -376,7 +408,20 @@ impl Lints<'_> {
             .map(|load| (load.module.clone(), load.module_span.clone()))
             .collect();
         for (module, at) in loads {
-            self.pack_file(&module, at, Want::File { extension: None });
+            if !module.starts_with("@crucible//") {
+                self.pack_file(&module, at, Want::File { extension: None });
+            } else if self.cx.reference.module(&module).is_none() {
+                let known: Vec<&str> = self.cx.reference.modules.iter().map(|m| m.label).collect();
+                self.push(
+                    at,
+                    DiagnosticSeverity::ERROR,
+                    "unknown-module",
+                    format!(
+                        "`{module}` is not a built-in module; there is {}",
+                        known.join(", ")
+                    ),
+                );
+            }
         }
     }
 
@@ -590,6 +635,22 @@ mod tests {
             !unknown[1].message.contains("did you mean"),
             "{}",
             unknown[1].message
+        );
+    }
+
+    #[test]
+    fn an_imported_constructor_reports_an_unknown_argument() {
+        let fixture = fixture();
+        let source = "load(\"@crucible//calls\", \"gitlab_pipeline\")\n\
+                      p = gitlab_pipeline(host = \"h\", projct = \"g/p\", ref = \"main\")\n";
+        let found = lint(&fixture, source, None);
+        let unknown = coded(&found, "unknown-argument");
+        let names: Vec<_> = unknown.iter().map(|f| covered(source, f)).collect();
+        assert_eq!(names, ["projct"]);
+        assert!(
+            unknown[0].message.contains("did you mean `project`"),
+            "{}",
+            unknown[0].message
         );
     }
 

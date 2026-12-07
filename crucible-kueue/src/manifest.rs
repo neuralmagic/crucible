@@ -4,7 +4,7 @@
 //! secret, or a scheduling escape from Kueue is refused by not being on the list.
 
 use crate::caller::{Caller, QueueName};
-use crate::config::{Config, Lifetimes, QUEUE_LABEL};
+use crate::config::{Config, Lifetimes, PullSecret, QUEUE_LABEL};
 use kube::core::ApiResource;
 use kube_quantity::ParsedQuantity;
 use rmcp::schemars;
@@ -23,6 +23,7 @@ pub enum WorkloadKind {
     StatefulSet,
     JobSet,
     PyTorchJob,
+    LLMInferenceService,
 }
 
 /// The most ports one workload exposes.
@@ -42,7 +43,7 @@ pub enum Admission {
 }
 
 impl WorkloadKind {
-    pub const ALL: [WorkloadKind; 7] = [
+    pub const ALL: [WorkloadKind; 8] = [
         Self::Job,
         Self::RayJob,
         Self::LeaderWorkerSet,
@@ -50,11 +51,12 @@ impl WorkloadKind {
         Self::StatefulSet,
         Self::JobSet,
         Self::PyTorchJob,
+        Self::LLMInferenceService,
     ];
 
     pub fn admission(self) -> Admission {
         match self {
-            Self::Deployment => Admission::PerPod,
+            Self::Deployment | Self::LLMInferenceService => Admission::PerPod,
             _ => Admission::AllOrNothing,
         }
     }
@@ -68,10 +70,31 @@ impl WorkloadKind {
         )
     }
 
+    /// Kinds `expose` gives a Service. A RayJob, JobSet or PyTorchJob has Services its own
+    /// controller makes, and an LLMInferenceService a Gateway route.
+    pub fn takes_service(self) -> bool {
+        matches!(
+            self,
+            Self::Job | Self::Deployment | Self::StatefulSet | Self::LeaderWorkerSet
+        )
+    }
+
     /// Kinds whose stop and resume scale `spec.replicas` to zero and back, since Kueue gives
     /// them no single Workload to deactivate.
     pub fn is_scalable(self) -> bool {
         matches!(self, Self::Deployment | Self::StatefulSet)
+    }
+
+    /// Kueue has no integration for the kind, so its pods carry the queue label themselves and
+    /// Kueue's pod integration admits each one.
+    pub fn queues_pods(self) -> bool {
+        self == Self::LLMInferenceService
+    }
+
+    /// The controller runs the pods as a service account it creates for the object, and injects a
+    /// sidecar that reads the API with its token, so the token stays mounted.
+    pub fn mounts_controller_token(self) -> bool {
+        self == Self::LLMInferenceService
     }
 
     pub fn api_version(self) -> &'static str {
@@ -82,6 +105,7 @@ impl WorkloadKind {
             Self::Deployment | Self::StatefulSet => "apps/v1",
             Self::JobSet => "jobset.x-k8s.io/v1alpha2",
             Self::PyTorchJob => "kubeflow.org/v1",
+            Self::LLMInferenceService => "serving.kserve.io/v1alpha2",
         }
     }
 
@@ -94,6 +118,7 @@ impl WorkloadKind {
             Self::StatefulSet => "StatefulSet",
             Self::JobSet => "JobSet",
             Self::PyTorchJob => "PyTorchJob",
+            Self::LLMInferenceService => "LLMInferenceService",
         }
     }
 
@@ -106,6 +131,7 @@ impl WorkloadKind {
             Self::StatefulSet => "statefulsets",
             Self::JobSet => "jobsets",
             Self::PyTorchJob => "pytorchjobs",
+            Self::LLMInferenceService => "llminferenceservices",
         }
     }
 
@@ -135,13 +161,23 @@ pub enum ManifestError {
     #[error("manifest must be a JSON object")]
     NotObject,
     #[error(
-        "expose takes a Deployment, StatefulSet or LeaderWorkerSet; a {kind} serves nothing to reach"
+        "expose takes a Job, Deployment, StatefulSet or LeaderWorkerSet; a {kind} makes its own Services"
     )]
-    ExposeBatch { kind: &'static str },
+    ExposeKind { kind: &'static str },
     #[error("expose takes 1 to {MAX_EXPOSED_PORTS} distinct ports from 1 to 65535, got {got:?}")]
     ExposePorts { got: Vec<u16> },
+    #[error("results takes a Job, whose pods end; a {kind}'s files are not collected")]
+    ResultsKind { kind: &'static str },
     #[error(
-        "{api_version}/{kind} is not submittable; allowed: batch/v1 Job, ray.io/v1 RayJob, leaderworkerset.x-k8s.io/v1 LeaderWorkerSet, apps/v1 Deployment, apps/v1 StatefulSet, jobset.x-k8s.io/v1alpha2 JobSet, kubeflow.org/v1 PyTorchJob"
+        "results takes an absolute directory path with no . or .. in it, such as /results, got {got:?}"
+    )]
+    ResultsDir { got: String },
+    #[error(
+        "this server collects no results; have the workload print what it found and read workload_logs"
+    )]
+    NoCollector,
+    #[error(
+        "{api_version}/{kind} is not submittable; allowed: batch/v1 Job, ray.io/v1 RayJob, leaderworkerset.x-k8s.io/v1 LeaderWorkerSet, apps/v1 Deployment, apps/v1 StatefulSet, jobset.x-k8s.io/v1alpha2 JobSet, kubeflow.org/v1 PyTorchJob, serving.kserve.io/v1alpha2 LLMInferenceService"
     )]
     Kind { api_version: String, kind: String },
     #[error("metadata.name is required and must be a DNS-1123 label, got {0:?}")]
@@ -167,6 +203,12 @@ pub enum ManifestError {
         false => format!("it offers {}. The server adds the secret an image's registry needs to the pod itself; an image on any other registry must be public, so dropping the field does not let a private image pull", allowed.join(", ")),
     })]
     PullSecret {
+        path: String,
+        name: String,
+        allowed: Vec<String>,
+    },
+    #[error("{path}: storage class {name:?} is not one this server offers; it offers {}. Without the field a claim takes the cluster's default class", allowed.join(", "))]
+    StorageClass {
         path: String,
         name: String,
         allowed: Vec<String>,
@@ -210,6 +252,30 @@ pub struct Normalized {
     pub plan_hash: String,
     /// What the server added to the manifest beyond its own labels and defaults, for the plan.
     pub server_changes: Vec<String>,
+    /// The caller's own pull secrets the workload's pods name, to copy beside it.
+    pub pull_copies: Vec<PullCopy>,
+}
+
+/// A copy of one of the caller's own pull secrets, made in the workload's namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullCopy {
+    /// The copy's name, which the workload's pods pull with.
+    pub name: String,
+    /// The Secret it is copied from, in [`Config::run_pull_secret_namespace`].
+    pub source: String,
+}
+
+/// The type of an image pull Secret, and the one key it holds.
+const DOCKER_CONFIG_TYPE: &str = "kubernetes.io/dockerconfigjson";
+const DOCKER_CONFIG_KEY: &str = ".dockerconfigjson";
+
+/// The docker config `secret` holds, when it is an image pull Secret.
+pub fn docker_config(secret: &Value) -> Option<&Value> {
+    let typed = secret.get("type").and_then(Value::as_str) == Some(DOCKER_CONFIG_TYPE);
+    secret
+        .pointer("/data")
+        .and_then(|data| data.get(DOCKER_CONFIG_KEY))
+        .filter(|_| typed)
 }
 
 impl Normalized {
@@ -217,14 +283,14 @@ impl Normalized {
         total_requests(&self.pod_sets)
     }
 
-    /// Expose `ports` of the workload's pods through a Service of its name. Only kinds that serve
-    /// take one. The ports are part of the plan, so they change its hash.
+    /// Expose `ports` of the workload's pods through a Service of its name. The ports are part
+    /// of the plan, so they change its hash.
     pub fn exposing(mut self, ports: &[u16]) -> Result<Self, ManifestError> {
         if ports.is_empty() {
             return Ok(self);
         }
-        if self.kind.is_batch() {
-            return Err(ManifestError::ExposeBatch {
+        if !self.kind.takes_service() {
+            return Err(ManifestError::ExposeKind {
                 kind: self.kind.kind(),
             });
         }
@@ -237,8 +303,46 @@ impl Normalized {
             });
         }
         self.expose = distinct;
-        self.plan_hash = plan_hash(&json!({"object": self.object, "expose": self.expose}));
+        self.rehash();
         Ok(self)
+    }
+
+    pub(crate) fn rehash(&mut self) {
+        self.plan_hash = match self.expose.is_empty() {
+            true => plan_hash(&self.object),
+            false => plan_hash(&json!({"object": self.object, "expose": self.expose})),
+        };
+    }
+
+    /// The Secret `copy` names, in `namespace`: `docker_config` under the workload's own labels,
+    /// owned by the workload when `owner_uid` names it, so it is deleted with it.
+    pub fn pull_secret(
+        &self,
+        copy: &PullCopy,
+        namespace: &str,
+        docker_config: &Value,
+        owner_uid: Option<&str>,
+    ) -> Value {
+        let mut metadata = json!({
+            "name": copy.name,
+            "namespace": namespace,
+            "labels": self.object.pointer("/metadata/labels").cloned().unwrap_or_else(|| json!({})),
+        });
+        if let Some(uid) = owner_uid {
+            metadata["ownerReferences"] = json!([{
+                "apiVersion": self.kind.api_version(),
+                "kind": self.kind.kind(),
+                "name": self.name,
+                "uid": uid,
+            }]);
+        }
+        json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": metadata,
+            "type": DOCKER_CONFIG_TYPE,
+            "data": {DOCKER_CONFIG_KEY: docker_config},
+        })
     }
 
     /// The Service exposing the workload's ports in `namespace`, selecting its pods by the
@@ -309,6 +413,12 @@ pub fn total_requests(sets: &[PodSet]) -> BTreeMap<String, ParsedQuantity> {
 /// Bounds a batch workload's lifetime where its manifest does not: an active deadline, and a TTL
 /// after it finishes. A RayJob honors a TTL only when it shuts its cluster down after the job, and
 /// KubeRay refuses one otherwise, so it gets the TTL only then.
+fn insert_default_i64(map: &mut Map<String, Value>, key: &str, value: i64) {
+    if matches!(map.get(key), None | Some(Value::Null)) {
+        map.insert(key.to_string(), Value::from(value));
+    }
+}
+
 fn default_lifetimes(
     spec: &mut Map<String, Value>,
     kind: WorkloadKind,
@@ -317,8 +427,7 @@ fn default_lifetimes(
     match kind {
         WorkloadKind::JobSet => {
             if let Some(ttl) = lifetimes.ttl_seconds_after_finished {
-                spec.entry("ttlSecondsAfterFinished")
-                    .or_insert_with(|| Value::from(ttl));
+                insert_default_i64(spec, "ttlSecondsAfterFinished", ttl);
             }
             if let (Some(deadline), Some(Value::Array(jobs))) = (
                 lifetimes.active_deadline_seconds,
@@ -329,9 +438,7 @@ fn default_lifetimes(
                         .pointer_mut("/template/spec")
                         .and_then(Value::as_object_mut)
                     {
-                        job_spec
-                            .entry("activeDeadlineSeconds")
-                            .or_insert_with(|| Value::from(deadline));
+                        insert_default_i64(job_spec, "activeDeadlineSeconds", deadline);
                     }
                 }
             }
@@ -347,7 +454,7 @@ fn default_lifetimes(
                 ),
             ] {
                 if let Some(v) = value {
-                    run.entry(key).or_insert_with(|| Value::from(v));
+                    insert_default_i64(run, key, v);
                 }
             }
             return Ok(());
@@ -355,14 +462,12 @@ fn default_lifetimes(
         _ => {}
     }
     if let Some(deadline) = lifetimes.active_deadline_seconds {
-        spec.entry("activeDeadlineSeconds")
-            .or_insert_with(|| Value::from(deadline));
+        insert_default_i64(spec, "activeDeadlineSeconds", deadline);
     }
     let ttl_applies = kind == WorkloadKind::Job
         || spec.get("shutdownAfterJobFinishes") == Some(&Value::Bool(true));
     if let (true, Some(ttl)) = (ttl_applies, lifetimes.ttl_seconds_after_finished) {
-        spec.entry("ttlSecondsAfterFinished")
-            .or_insert_with(|| Value::from(ttl));
+        insert_default_i64(spec, "ttlSecondsAfterFinished", ttl);
     }
     Ok(())
 }
@@ -466,10 +571,18 @@ pub fn normalize(
         )?;
     }
 
+    let own = own_pull_copies(&name, caller, cfg);
+    let offering = cfg.offering(own.iter().map(|(_, offered)| offered.clone()).collect());
+    let cfg = offering.as_ref();
     let mut root = Value::Object(obj);
     check_object_fields(kind, &root, cfg)?;
     let mut pod_sets = Vec::new();
     let mut server_changes = Vec::new();
+    let pod_labels: &[&str] = if kind.queues_pods() {
+        &[&l.workload, &l.run_id, QUEUE_LABEL]
+    } else {
+        &[&l.workload, &l.run_id]
+    };
     for slot in template_slots(kind, &root)? {
         let template = root
             .pointer_mut(&slot.pointer)
@@ -478,24 +591,28 @@ pub fn normalize(
                 kind: kind.kind(),
                 path: slot.pointer.clone(),
             })?;
-        let tmeta = object_entry(template, "metadata", &format!("{}/metadata", slot.pointer))?;
-        check_reserved(
-            tmeta,
-            &format!("{}/metadata", slot.pointer),
-            &[&l.workload, &l.run_id],
-            cfg,
-        )?;
-        let tlabels = object_entry(
-            tmeta,
-            "labels",
-            &format!("{}/metadata/labels", slot.pointer),
-        )?;
+        let meta_path = slot.meta_path();
+        let tmeta = match slot.meta {
+            Some(key) => {
+                let m = object_entry(template, key, &meta_path)?;
+                only_fields(m, &["labels", "annotations"], &meta_path)?;
+                m
+            }
+            None => &mut *template,
+        };
+        check_reserved(tmeta, &meta_path, pod_labels, cfg)?;
+        let tlabels = object_entry(tmeta, "labels", &format!("{meta_path}/labels"))?;
         set_label(tlabels, &l.workload, &name)?;
         set_label(tlabels, &l.run_id, caller.run_id.as_str())?;
-        let spec_path = format!("{}/spec", slot.pointer);
-        let spec = object_entry(template, "spec", &spec_path)?;
+        if kind.queues_pods() {
+            set_label(tlabels, QUEUE_LABEL, queue.as_str())?;
+        }
+        let spec_path = slot.spec_path();
+        let spec = object_entry(template, slot.spec, &spec_path)?;
         check_pod_spec(spec, &spec_path, cfg)?;
-        spec.insert("automountServiceAccountToken".into(), Value::Bool(false));
+        if !kind.mounts_controller_token() {
+            spec.insert("automountServiceAccountToken".into(), Value::Bool(false));
+        }
         server_changes.extend(add_pull_secrets(spec, &spec_path, cfg)?);
         pod_sets.push(PodSet {
             name: slot.name,
@@ -507,6 +624,12 @@ pub fn normalize(
     if matches!(kind, WorkloadKind::Deployment | WorkloadKind::StatefulSet) {
         pin_selector(&mut root, &name, caller.run_id.as_str(), cfg)?;
     }
+    let named = pull_secret_names(kind, &root)?;
+    let pull_copies = own
+        .into_iter()
+        .filter(|(copy, _)| named.contains(&copy.name))
+        .map(|(copy, _)| copy)
+        .collect();
     let object = root;
     let plan_hash = plan_hash(&object);
     Ok(Normalized {
@@ -517,12 +640,49 @@ pub fn normalize(
         pod_sets,
         plan_hash,
         server_changes,
+        pull_copies,
     })
+}
+
+/// The copies workload `name` may make of the caller's own pull secrets, each with the pull
+/// secret the copy is offered as; none where the server takes no run pull secrets.
+fn own_pull_copies(name: &str, caller: &Caller, cfg: &Config) -> Vec<(PullCopy, PullSecret)> {
+    if cfg.run_pull_secret_namespace.is_none() {
+        return Vec::new();
+    }
+    caller
+        .pull_secrets
+        .iter()
+        .enumerate()
+        .map(|(i, source)| {
+            let copy = PullCopy {
+                name: format!("{name}-pull-{i}"),
+                source: source.name.clone(),
+            };
+            let offered = PullSecret {
+                name: copy.name.clone(),
+                registries: source.registries.clone(),
+            };
+            (copy, offered)
+        })
+        .collect()
+}
+
+/// Every image pull secret the pod templates of `object` name.
+fn pull_secret_names(kind: WorkloadKind, object: &Value) -> Result<Vec<String>, ManifestError> {
+    Ok(template_slots(kind, object)?
+        .into_iter()
+        .filter_map(|slot| object.pointer(&format!("{}/imagePullSecrets", slot.spec_path())))
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|entry| entry.get("name").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect())
 }
 
 /// Adds each configured pull secret whose registry serves one of the pod's images and that the
 /// pod does not already name, returning a line per addition.
-fn add_pull_secrets(
+pub(crate) fn add_pull_secrets(
     spec: &mut Map<String, Value>,
     path: &str,
     cfg: &Config,
@@ -575,7 +735,7 @@ pub fn pod_sets_of(kind: WorkloadKind, object: &Value) -> Result<Vec<PodSet>, Ma
     template_slots(kind, object)?
         .into_iter()
         .map(|slot| {
-            let spec_path = format!("{}/spec", slot.pointer);
+            let spec_path = slot.spec_path();
             let spec = object
                 .pointer(&spec_path)
                 .and_then(Value::as_object)
@@ -631,10 +791,38 @@ fn write_canonical(v: &Value, out: &mut Vec<u8>) {
     }
 }
 
+/// Where one set of identical pods is described: `pointer` names the object holding the pod's
+/// labels under `meta` (the object itself when `None`) and its PodSpec under `spec`.
 struct TemplateSlot {
     name: String,
     pointer: String,
+    meta: Option<&'static str>,
+    spec: &'static str,
     count: u32,
+}
+
+impl TemplateSlot {
+    /// A PodTemplateSpec at `pointer`.
+    fn pod_template(name: impl Into<String>, pointer: impl Into<String>, count: u32) -> Self {
+        Self {
+            name: name.into(),
+            pointer: pointer.into(),
+            meta: Some("metadata"),
+            spec: "spec",
+            count,
+        }
+    }
+
+    fn meta_path(&self) -> String {
+        match self.meta {
+            Some(key) => format!("{}/{key}", self.pointer),
+            None => self.pointer.clone(),
+        }
+    }
+
+    fn spec_path(&self) -> String {
+        format!("{}/{}", self.pointer, self.spec)
+    }
 }
 
 fn template_slots(kind: WorkloadKind, root: &Value) -> Result<Vec<TemplateSlot>, ManifestError> {
@@ -663,20 +851,16 @@ fn template_slots(kind: WorkloadKind, root: &Value) -> Result<Vec<TemplateSlot>,
     match kind {
         WorkloadKind::Job => {
             require("/spec/template")?;
-            slots.push(TemplateSlot {
-                name: "main".into(),
-                pointer: "/spec/template".into(),
-                count: count_at("/spec/parallelism", 1)?,
-            });
+            slots.push(TemplateSlot::pod_template(
+                "main",
+                "/spec/template",
+                count_at("/spec/parallelism", 1)?,
+            ));
         }
         WorkloadKind::RayJob => {
             let head = "/spec/rayClusterSpec/headGroupSpec/template";
             require(head)?;
-            slots.push(TemplateSlot {
-                name: "head".into(),
-                pointer: head.into(),
-                count: 1,
-            });
+            slots.push(TemplateSlot::pod_template("head", head, 1));
             let groups = root
                 .pointer("/spec/rayClusterSpec/workerGroupSpecs")
                 .and_then(Value::as_array)
@@ -691,27 +875,27 @@ fn template_slots(kind: WorkloadKind, root: &Value) -> Result<Vec<TemplateSlot>,
                     .to_string();
                 let replicas = count_at(&format!("{base}/replicas"), 1)?;
                 let hosts = count_at(&format!("{base}/numOfHosts"), 1)?;
-                slots.push(TemplateSlot {
+                slots.push(TemplateSlot::pod_template(
                     name,
-                    pointer: format!("{base}/template"),
-                    count: replicas.saturating_mul(hosts),
-                });
+                    format!("{base}/template"),
+                    replicas.saturating_mul(hosts),
+                ));
             }
             if root.pointer("/spec/submitterPodTemplate").is_some() {
-                slots.push(TemplateSlot {
-                    name: "submitter".into(),
-                    pointer: "/spec/submitterPodTemplate".into(),
-                    count: 1,
-                });
+                slots.push(TemplateSlot::pod_template(
+                    "submitter",
+                    "/spec/submitterPodTemplate",
+                    1,
+                ));
             }
         }
         WorkloadKind::Deployment | WorkloadKind::StatefulSet => {
             require("/spec/template")?;
-            slots.push(TemplateSlot {
-                name: "main".into(),
-                pointer: "/spec/template".into(),
-                count: count_at("/spec/replicas", 1)?,
-            });
+            slots.push(TemplateSlot::pod_template(
+                "main",
+                "/spec/template",
+                count_at("/spec/replicas", 1)?,
+            ));
         }
         WorkloadKind::JobSet => {
             let jobs = root
@@ -729,11 +913,11 @@ fn template_slots(kind: WorkloadKind, root: &Value) -> Result<Vec<TemplateSlot>,
                     .to_string();
                 let replicas = count_at(&format!("{base}/replicas"), 1)?;
                 let parallelism = count_at(&format!("{base}/template/spec/parallelism"), 1)?;
-                slots.push(TemplateSlot {
+                slots.push(TemplateSlot::pod_template(
                     name,
                     pointer,
-                    count: replicas.saturating_mul(parallelism),
-                });
+                    replicas.saturating_mul(parallelism),
+                ));
             }
             if jobs == 0 {
                 require("/spec/replicatedJobs/0/template/spec/template")?;
@@ -751,10 +935,30 @@ fn template_slots(kind: WorkloadKind, root: &Value) -> Result<Vec<TemplateSlot>,
             for role in specs {
                 let base = format!("/spec/pytorchReplicaSpecs/{role}");
                 require(&format!("{base}/template"))?;
+                slots.push(TemplateSlot::pod_template(
+                    role.to_lowercase(),
+                    format!("{base}/template"),
+                    count_at(&format!("{base}/replicas"), 1)?,
+                ));
+            }
+        }
+        WorkloadKind::LLMInferenceService => {
+            require("/spec/template")?;
+            slots.push(TemplateSlot {
+                name: "decode".into(),
+                pointer: "/spec".into(),
+                meta: None,
+                spec: "template",
+                count: count_at("/spec/replicas", 1)?,
+            });
+            if root.pointer("/spec/prefill").is_some() {
+                require("/spec/prefill/template")?;
                 slots.push(TemplateSlot {
-                    name: role.to_lowercase(),
-                    pointer: format!("{base}/template"),
-                    count: count_at(&format!("{base}/replicas"), 1)?,
+                    name: "prefill".into(),
+                    pointer: "/spec/prefill".into(),
+                    meta: None,
+                    spec: "template",
+                    count: count_at("/spec/prefill/replicas", 1)?,
                 });
             }
         }
@@ -765,22 +969,18 @@ fn template_slots(kind: WorkloadKind, root: &Value) -> Result<Vec<TemplateSlot>,
             let size = count_at("/spec/leaderWorkerTemplate/size", 1)?;
             let leader = "/spec/leaderWorkerTemplate/leaderTemplate";
             if root.pointer(leader).is_some() {
-                slots.push(TemplateSlot {
-                    name: "leader".into(),
-                    pointer: leader.into(),
-                    count: replicas,
-                });
-                slots.push(TemplateSlot {
-                    name: "worker".into(),
-                    pointer: worker.into(),
-                    count: replicas.saturating_mul(size.saturating_sub(1)),
-                });
+                slots.push(TemplateSlot::pod_template("leader", leader, replicas));
+                slots.push(TemplateSlot::pod_template(
+                    "worker",
+                    worker,
+                    replicas.saturating_mul(size.saturating_sub(1)),
+                ));
             } else {
-                slots.push(TemplateSlot {
-                    name: "worker".into(),
-                    pointer: worker.into(),
-                    count: replicas.saturating_mul(size),
-                });
+                slots.push(TemplateSlot::pod_template(
+                    "worker",
+                    worker,
+                    replicas.saturating_mul(size),
+                ));
             }
         }
     }
@@ -1053,8 +1253,30 @@ const RUN_POLICY: &[&str] = &[
     "suspend",
 ];
 const REPLICA_SPEC: &[&str] = &["replicas", "restartPolicy", "template"];
+const LLMISVC_SPEC: &[&str] = &[
+    "model",
+    "replicas",
+    "parallelism",
+    "template",
+    "prefill",
+    "router",
+    "labels",
+    "annotations",
+    "storageInitializer",
+];
+const LLMISVC_PREFILL: &[&str] = &[
+    "replicas",
+    "parallelism",
+    "template",
+    "labels",
+    "annotations",
+];
+const LLMISVC_PARALLELISM: &[&str] = &["tensor", "pipeline", "data", "dataLocal", "expert"];
+const LLMISVC_MODEL_SCHEMES: &[&str] = &["hf://", "pvc://"];
+const LLMISVC_CONTROLLER_DOMAINS: &[&str] = &["kserve.io", "llm-d.ai", "opendatahub.io"];
 const PVC_TEMPLATE: &[&str] = &["metadata", "spec"];
 const PVC_SPEC: &[&str] = &["accessModes", "resources", "volumeMode"];
+const PVC_SPEC_CLASSED: &[&str] = &["accessModes", "resources", "storageClassName", "volumeMode"];
 
 /// Object-level fields outside the pod templates. Each kind's spec is allowlisted, so fields that
 /// hand the object to another controller (`managedBy`, `clusterSelector`), adopt foreign pods,
@@ -1088,12 +1310,118 @@ fn check_object_fields(
             Ok(())
         }
         WorkloadKind::RayJob => check_rayjob(spec),
-        WorkloadKind::JobSet => check_jobset(spec),
+        WorkloadKind::JobSet => check_jobset(spec, cfg),
         WorkloadKind::PyTorchJob => check_pytorchjob(spec),
+        WorkloadKind::LLMInferenceService => {
+            if let Some(meta) = top.get("metadata") {
+                check_controller_keys(object_at(meta, "/metadata")?, "/metadata")?;
+            }
+            check_llm_service(spec, cfg)
+        }
     }
 }
 
-fn check_jobset(spec: &Map<String, Value>) -> Result<(), ManifestError> {
+/// Only the decode and prefill pod templates are the caller's: the router is the cluster's preset,
+/// and the model comes from a source whose access is checked.
+fn check_llm_service(spec: &Map<String, Value>, cfg: &Config) -> Result<(), ManifestError> {
+    only_fields(spec, LLMISVC_SPEC, "/spec")?;
+    check_controller_keys(spec, "/spec")?;
+    if let Some(model) = spec.get("model") {
+        let model = object_at(model, "/spec/model")?;
+        only_fields(model, &["uri", "name"], "/spec/model")?;
+        if let Some(uri) = model.get("uri") {
+            let allow_pvc = cfg
+                .profile
+                .lists
+                .volume_sources
+                .contains("persistentVolumeClaim");
+            let u = uri.as_str().unwrap_or_default();
+            if u.starts_with("pvc://") {
+                if !allow_pvc {
+                    return Err(forbidden(
+                        "/spec/model/uri".into(),
+                        "pvc:// model sources under this profile",
+                    ));
+                }
+            } else if !LLMISVC_MODEL_SCHEMES.iter().any(|s| u.starts_with(s)) {
+                return Err(forbidden(
+                    "/spec/model/uri".into(),
+                    "a model source other than hf:// or pvc://",
+                ));
+            }
+        }
+    }
+    if let Some(si) = spec.get("storageInitializer") {
+        let si_path = "/spec/storageInitializer";
+        let si = object_at(si, si_path)?;
+        only_fields(si, &["enabled"], si_path)?;
+        if let Some(enabled) = si.get("enabled")
+            && !enabled.is_boolean()
+        {
+            return Err(ManifestError::Shape {
+                path: format!("{si_path}/enabled"),
+                expected: "a boolean",
+            });
+        }
+    }
+    for (path, value) in [
+        ("/spec/parallelism", spec.get("parallelism")),
+        (
+            "/spec/prefill/parallelism",
+            spec.get("prefill").and_then(|p| p.get("parallelism")),
+        ),
+    ] {
+        if let Some(v) = value {
+            only_fields(object_at(v, path)?, LLMISVC_PARALLELISM, path)?;
+        }
+    }
+    if let Some(prefill) = spec.get("prefill") {
+        let prefill = object_at(prefill, "/spec/prefill")?;
+        only_fields(prefill, LLMISVC_PREFILL, "/spec/prefill")?;
+        check_controller_keys(prefill, "/spec/prefill")?;
+    }
+    if let Some(router) = spec.get("router") {
+        let router = object_at(router, "/spec/router")?;
+        only_fields(router, &["scheduler", "route", "gateway"], "/spec/router")?;
+        if let Some((part, _)) = router
+            .iter()
+            .find(|(_, v)| v.as_object().is_none_or(|m| !m.is_empty()))
+        {
+            return Err(forbidden(
+                format!("/spec/router/{part}"),
+                "configuring the router beyond the cluster's preset",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses labels and annotations in the domains KServe and llm-d read, which select pods,
+/// route traffic and switch the controller's behavior.
+fn check_controller_keys(meta: &Map<String, Value>, path: &str) -> Result<(), ManifestError> {
+    for field in ["labels", "annotations"] {
+        let Some(map) = meta.get(field).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let map = object_at(map, &format!("{path}/{field}"))?;
+        let controlled = |key: &str| {
+            key.split_once('/').is_some_and(|(domain, _)| {
+                LLMISVC_CONTROLLER_DOMAINS
+                    .iter()
+                    .any(|d| domain == *d || domain.ends_with(&format!(".{d}")))
+            }) || key.starts_with("app.kubernetes.io/")
+        };
+        if let Some(key) = map.keys().find(|k| controlled(k)) {
+            return Err(forbidden(
+                format!("{path}/{field}/{key}"),
+                "a label or annotation the inference service controller reads",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_jobset(spec: &Map<String, Value>, cfg: &Config) -> Result<(), ManifestError> {
     only_fields(spec, JOBSET_SPEC, "/spec")?;
     let Some(jobs) = spec.get("replicatedJobs") else {
         return Ok(());
@@ -1106,6 +1434,12 @@ fn check_jobset(spec: &Map<String, Value>) -> Result<(), ManifestError> {
             let t_path = format!("{path}/template");
             let template = object_at(template, &t_path)?;
             only_fields(template, &["metadata", "spec"], &t_path)?;
+            if let Some(meta) = template.get("metadata") {
+                let m_path = format!("{t_path}/metadata");
+                let meta = object_at(meta, &m_path)?;
+                only_fields(meta, &["labels", "annotations"], &m_path)?;
+                check_reserved(meta, &m_path, &[], cfg)?;
+            }
             if let Some(job_spec) = template.get("spec") {
                 let s_path = format!("{t_path}/spec");
                 only_fields(object_at(job_spec, &s_path)?, JOB_SPEC, &s_path)?;
@@ -1189,24 +1523,43 @@ fn check_claim_templates(
     Ok(())
 }
 
-/// A claim the workload provisions: default storage class only, empty, never cloned from or
-/// bound to an existing volume.
+/// A claim the workload provisions: empty, never cloned from or bound to an existing volume, on
+/// the default storage class or one the server offers.
 fn check_claim_template(t: &Value, path: &str, cfg: &Config) -> Result<(), ManifestError> {
     let t = object_at(t, path)?;
     only_fields(t, PVC_TEMPLATE, path)?;
     if let Some(meta) = t.get("metadata") {
-        check_reserved(
-            object_at(meta, &format!("{path}/metadata"))?,
-            &format!("{path}/metadata"),
-            &[],
-            cfg,
-        )?;
+        let m_path = format!("{path}/metadata");
+        let meta = object_at(meta, &m_path)?;
+        only_fields(meta, &["name", "labels", "annotations"], &m_path)?;
+        check_reserved(meta, &m_path, &[], cfg)?;
     }
-    if let Some(spec) = t.get("spec") {
-        let s_path = format!("{path}/spec");
-        only_fields(object_at(spec, &s_path)?, PVC_SPEC, &s_path)?;
+    let Some(spec) = t.get("spec") else {
+        return Ok(());
+    };
+    let s_path = format!("{path}/spec");
+    let spec = object_at(spec, &s_path)?;
+    let offered = &cfg.storage_classes;
+    if offered.is_empty() {
+        return only_fields(spec, PVC_SPEC, &s_path);
     }
-    Ok(())
+    only_fields(spec, PVC_SPEC_CLASSED, &s_path)?;
+    let Some(class) = spec.get("storageClassName") else {
+        return Ok(());
+    };
+    let c_path = format!("{s_path}/storageClassName");
+    let name = class.as_str().ok_or(ManifestError::Shape {
+        path: c_path.clone(),
+        expected: "a string",
+    })?;
+    if offered.contains(name) {
+        return Ok(());
+    }
+    Err(ManifestError::StorageClass {
+        path: c_path,
+        name: name.to_string(),
+        allowed: offered.iter().cloned().collect(),
+    })
 }
 
 /// Pins a Deployment or StatefulSet selector to the server-set template labels, so its
@@ -1296,19 +1649,35 @@ fn check_pod_spec(
 fn check_volume(vol: &Value, path: &str, cfg: &Config) -> Result<(), ManifestError> {
     let lists = &cfg.profile.lists;
     let vol = object_at(vol, path)?;
-    let source = vol.keys().find(|k| k.as_str() != "name");
-    match source {
-        Some(k) if lists.volume_sources.contains(k) => {}
-        Some(k) => {
+    if vol.get("name").and_then(Value::as_str) == Some(crate::collector::NAME) {
+        return Err(forbidden(
+            format!("{path}/name"),
+            "the name crucible-results, which the results collector takes,",
+        ));
+    }
+    let mut source_count = 0usize;
+    for k in vol.keys().filter(|k| k.as_str() != "name") {
+        if !lists.volume_sources.contains(k) {
             return Err(forbidden(format!("{path}/{k}"), "this volume type"));
         }
-        None => return Ok(()),
+        source_count += 1;
     }
-    if vol.len() > 2 {
+    if source_count == 0 {
+        return Ok(());
+    }
+    if source_count > 1 {
         return Err(ManifestError::Shape {
             path: path.to_string(),
             expected: "a name and exactly one volume source",
         });
+    }
+    if let Some(secret) = vol.get("secret") {
+        let s_path = format!("{path}/secret");
+        only_fields(
+            object_at(secret, &s_path)?,
+            &["secretName", "items", "defaultMode", "optional"],
+            &s_path,
+        )?;
     }
     if let Some(ephemeral) = vol.get("ephemeral") {
         let e_path = format!("{path}/ephemeral");
@@ -1326,11 +1695,17 @@ fn check_volume(vol: &Value, path: &str, cfg: &Config) -> Result<(), ManifestErr
                 .iter()
                 .enumerate()
             {
-                only_fields(
-                    object_at(src, &format!("{p_path}/sources/{i}"))?,
-                    &lists.projected_sources,
-                    &format!("{p_path}/sources/{i}"),
-                )?;
+                let s_path = format!("{p_path}/sources/{i}");
+                let src = object_at(src, &s_path)?;
+                only_fields(src, &lists.projected_sources, &s_path)?;
+                if let Some(secret) = src.get("secret") {
+                    let sec_path = format!("{s_path}/secret");
+                    only_fields(
+                        object_at(secret, &sec_path)?,
+                        &["name", "items", "optional"],
+                        &sec_path,
+                    )?;
+                }
             }
         }
     }
@@ -1340,6 +1715,12 @@ fn check_volume(vol: &Value, path: &str, cfg: &Config) -> Result<(), ManifestErr
 fn check_container(c: &Value, path: &str, cfg: &Config) -> Result<(), ManifestError> {
     let lists = &cfg.profile.lists;
     let c = object_at(c, path)?;
+    if c.get("name").and_then(Value::as_str) == Some(crate::collector::NAME) {
+        return Err(forbidden(
+            format!("{path}/name"),
+            "the name crucible-results, which the results collector takes,",
+        ));
+    }
     only_fields(c, &lists.container, path)?;
     if let Some(env) = c.get("env") {
         for (i, e) in array_of(env, &format!("{path}/env"))?.iter().enumerate() {
@@ -1451,6 +1832,21 @@ fn check_security_context(
     if sc.get("runAsUser").and_then(Value::as_i64) == Some(0) {
         return Err(forbidden(field("runAsUser"), "running as root"));
     }
+    for key in ["runAsGroup", "fsGroup"] {
+        if sc.get(key).and_then(Value::as_i64) == Some(0) {
+            return Err(forbidden(field(key), "running as root group"));
+        }
+    }
+    if sc
+        .get("supplementalGroups")
+        .and_then(Value::as_array)
+        .is_some_and(|groups| groups.iter().any(|g| g.as_i64() == Some(0)))
+    {
+        return Err(forbidden(
+            field("supplementalGroups"),
+            "running as root group",
+        ));
+    }
     if let Some(mount) = sc.get("procMount").and_then(Value::as_str)
         && mount != "Default"
     {
@@ -1482,23 +1878,42 @@ fn check_security_context(
     Ok(())
 }
 
-/// Effective per-pod requests: the sum over containers, raised to the largest init container,
-/// with limits standing in for requests a container leaves unset.
+/// Effective per-pod requests, with limits standing in for requests a container leaves unset:
+/// the sum over containers and sidecars (init containers that restart always), raised to the
+/// largest init container counted with the sidecars started before it.
 fn pod_requests(
     spec: &Map<String, Value>,
     path: &str,
 ) -> Result<BTreeMap<String, ParsedQuantity>, ManifestError> {
-    let mut sum: BTreeMap<String, ParsedQuantity> = BTreeMap::new();
+    let mut sidecars: BTreeMap<String, ParsedQuantity> = BTreeMap::new();
+    let mut init_peak: BTreeMap<String, ParsedQuantity> = BTreeMap::new();
+    for (i, c) in array_at(spec, "initContainers").iter().enumerate() {
+        let requests = container_requests(c, &format!("{path}/initContainers/{i}"))?;
+        if c.get("restartPolicy").and_then(Value::as_str) == Some("Always") {
+            for (k, v) in requests {
+                crate::quantity::add_into(&mut sidecars, &k, v);
+            }
+            continue;
+        }
+        let mut running = sidecars.clone();
+        for (k, v) in requests {
+            crate::quantity::add_into(&mut running, &k, v);
+        }
+        for (k, v) in running {
+            if init_peak.get(&k).is_none_or(|cur| v > *cur) {
+                init_peak.insert(k, v);
+            }
+        }
+    }
+    let mut sum = sidecars;
     for (i, c) in array_at(spec, "containers").iter().enumerate() {
         for (k, v) in container_requests(c, &format!("{path}/containers/{i}"))? {
             crate::quantity::add_into(&mut sum, &k, v);
         }
     }
-    for (i, c) in array_at(spec, "initContainers").iter().enumerate() {
-        for (k, v) in container_requests(c, &format!("{path}/initContainers/{i}"))? {
-            if sum.get(&k).is_none_or(|cur| v > *cur) {
-                sum.insert(k, v);
-            }
+    for (k, v) in init_peak {
+        if sum.get(&k).is_none_or(|cur| v > *cur) {
+            sum.insert(k, v);
         }
     }
     Ok(sum)
@@ -1529,6 +1944,12 @@ fn container_requests(
                     path: format!("{path}/resources/{source}/{k}"),
                     value: text.clone(),
                 })?;
+            if !crate::quantity::in_bounds(&q) {
+                return Err(ManifestError::Quantity {
+                    path: format!("{path}/resources/{source}/{k}"),
+                    value: text,
+                });
+            }
             out.insert(k.clone(), q);
         }
     }
@@ -1578,20 +1999,13 @@ fn object_entry<'a>(
 
 #[cfg(test)]
 mod tests {
-    use crate::caller::{Launcher, Namespace, QueueName, RunId};
+    use crate::caller::{Launcher, QueueName};
     use crate::config::PullSecret;
     use crate::manifest::*;
     use serde_json::json;
 
     fn caller() -> Caller {
-        Caller {
-            owner: crate::caller::OwnerKind::Run,
-            run_id: RunId::parse("run-7").unwrap(),
-            namespace: Namespace::parse("team-a").unwrap(),
-            launched_by: Launcher::parse("alice").unwrap(),
-            kube_user: "alice-k8s".into(),
-            served: crate::caller::Served::for_test(),
-        }
+        Caller::for_test()
     }
 
     fn queue() -> QueueName {
@@ -1630,6 +2044,97 @@ mod tests {
             m["spec"]["template"]["spec"][k] = v.clone();
         }
         m
+    }
+
+    fn llm_service() -> Value {
+        let pod = json!({"containers": [{
+            "name": "main",
+            "resources": {"requests": {"nvidia.com/gpu": "1"}, "limits": {"nvidia.com/gpu": "1"}}
+        }]});
+        json!({
+            "apiVersion": "serving.kserve.io/v1alpha2",
+            "kind": "LLMInferenceService",
+            "metadata": {"name": "llm"},
+            "spec": {
+                "model": {"uri": "hf://Qwen/Qwen3-0.6B", "name": "Qwen/Qwen3-0.6B"},
+                "replicas": 2,
+                "template": pod,
+                "prefill": {"replicas": 3, "template": pod},
+                "router": {"scheduler": {}, "route": {}, "gateway": {}}
+            }
+        })
+    }
+
+    #[test]
+    fn an_inference_service_queues_its_decode_and_prefill_pods_itself() {
+        let n = normalize(llm_service(), &caller(), &queue(), &Config::default()).unwrap();
+        for labels in ["/spec/labels", "/spec/prefill/labels"] {
+            let labels = n.object.pointer(labels).unwrap();
+            assert_eq!(labels[QUEUE_LABEL], "gpu");
+            assert_eq!(labels["crucible.dev/workload"], "llm");
+            assert_eq!(labels["crucible.dev/run-id"], "run-7");
+        }
+        for spec in ["/spec/template", "/spec/prefill/template"] {
+            assert_eq!(
+                n.object
+                    .pointer(&format!("{spec}/automountServiceAccountToken")),
+                None
+            );
+        }
+        let sets: Vec<(&str, u32)> = n
+            .pod_sets
+            .iter()
+            .map(|s| (s.name.as_str(), s.count))
+            .collect();
+        assert_eq!(sets, [("decode", 2), ("prefill", 3)]);
+        let mut hostile = llm_service();
+        hostile["spec"]["prefill"]["template"]["hostNetwork"] = json!(true);
+        assert!(normalize(hostile, &caller(), &queue(), &Config::default()).is_err());
+    }
+
+    #[test]
+    fn an_inference_service_takes_only_the_preset_router_and_checked_model_sources() {
+        let refused = |path: &str, value: Value| {
+            let mut m = llm_service();
+            let (parent, key) = path.rsplit_once('/').unwrap();
+            m.pointer_mut(parent).unwrap()[key] = value;
+            match normalize(m, &caller(), &queue(), &Config::default()) {
+                Err(ManifestError::Forbidden { .. } | ManifestError::NotAllowed { .. }) => {}
+                other => panic!("{path}: {other:?}"),
+            }
+        };
+        refused(
+            "/spec/router/scheduler",
+            json!({"template": {"containers": []}}),
+        );
+        refused(
+            "/spec/router/route",
+            json!({"http": {"refs": [{"name": "other"}]}}),
+        );
+        refused(
+            "/spec/model",
+            json!({"uri": "s3://bucket/model", "name": "m"}),
+        );
+        refused("/spec/model", json!({"uri": "hf://m", "lora": {}}));
+        refused("/spec/prefill", json!({"worker": {}}));
+        refused("/spec/parallelism", json!({"dataRPCPort": 1}));
+        refused(
+            "/metadata",
+            json!({"name": "llm", "annotations": {"serving.kserve.io/stop": "true"}}),
+        );
+        refused(
+            "/spec/router",
+            json!({"scheduler": {}, "route": {}, "gateway": {}, "ingress": {}}),
+        );
+        let mut m = llm_service();
+        m["spec"]["labels"] = json!({"app.kubernetes.io/name": "other"});
+        assert!(normalize(m, &caller(), &queue(), &Config::default()).is_err());
+        let mut m = llm_service();
+        m["spec"]["prefill"]["labels"] = json!({"llm-d.ai/role": "decode"});
+        assert!(normalize(m, &caller(), &queue(), &Config::default()).is_err());
+        let mut m = llm_service();
+        m["spec"]["worker"] = json!({});
+        assert!(normalize(m, &caller(), &queue(), &Config::default()).is_err());
     }
 
     #[test]
@@ -1807,6 +2312,145 @@ mod tests {
             pull_secrets: vec![PullSecret::parse("quay-pull=quay.io/example").unwrap()],
             ..Config::default()
         }
+    }
+
+    fn taking() -> Config {
+        Config {
+            run_pull_secret_namespace: Some("crucible-kueue".into()),
+            ..quay()
+        }
+    }
+
+    fn bringing() -> Caller {
+        Caller {
+            pull_secrets: vec![
+                PullSecret::parse("run-7-pull-0=quay.io/mine").unwrap(),
+                PullSecret::parse("run-7-pull-1=ghcr.io/mine").unwrap(),
+            ],
+            ..caller()
+        }
+    }
+
+    #[test]
+    fn a_pod_pulling_from_a_callers_registry_names_a_copy_of_the_callers_secret() {
+        let n = normalize(
+            imaged("ghcr.io/mine/smoke@sha256:ab"),
+            &bringing(),
+            &queue(),
+            &taking(),
+        )
+        .unwrap();
+        assert_eq!(
+            n.object.pointer("/spec/template/spec/imagePullSecrets"),
+            Some(&json!([{"name": "train-pull-1"}]))
+        );
+        assert_eq!(
+            n.server_changes,
+            [
+                "/spec/template/spec/imagePullSecrets: added train-pull-1 to pull ghcr.io/mine/smoke@sha256:ab"
+            ]
+        );
+        assert_eq!(
+            n.pull_copies,
+            [PullCopy {
+                name: "train-pull-1".into(),
+                source: "run-7-pull-1".into(),
+            }]
+        );
+        let again = normalize(n.object.clone(), &bringing(), &queue(), &taking()).unwrap();
+        assert_eq!(
+            again.plan_hash, n.plan_hash,
+            "a normalized manifest is its own plan"
+        );
+        assert_eq!(again.pull_copies, n.pull_copies);
+        assert!(
+            again.server_changes.is_empty(),
+            "{:?}",
+            again.server_changes
+        );
+    }
+
+    #[test]
+    fn a_callers_own_pull_secret_is_offered_to_it_alone_and_only_where_the_server_takes_them() {
+        let image = || imaged("quay.io/mine/smoke@sha256:ab");
+        let others = normalize(image(), &caller(), &queue(), &taking()).unwrap();
+        assert!(others.pull_copies.is_empty());
+        assert!(
+            others.server_changes.is_empty(),
+            "{:?}",
+            others.server_changes
+        );
+
+        let not_taking = normalize(image(), &bringing(), &queue(), &quay()).unwrap();
+        assert!(not_taking.pull_copies.is_empty());
+        assert_eq!(
+            not_taking
+                .object
+                .pointer("/spec/template/spec/imagePullSecrets"),
+            None
+        );
+
+        let pulling = |name: &str| with_pod(json!({"imagePullSecrets": [{"name": name}]}));
+        let source = normalize(pulling("run-7-pull-0"), &bringing(), &queue(), &taking())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            source.contains(
+                "\"run-7-pull-0\" is not one this server offers; it offers quay-pull (quay.io/example), train-pull-0 (quay.io/mine), train-pull-1 (ghcr.io/mine)"
+            ),
+            "{source}"
+        );
+        let public = normalize(job(), &bringing(), &queue(), &taking()).unwrap();
+        assert!(public.pull_copies.is_empty());
+    }
+
+    #[test]
+    fn a_pull_copy_is_the_sources_docker_config_owned_by_the_workload() {
+        let n = normalize(
+            imaged("quay.io/mine/smoke@sha256:ab"),
+            &bringing(),
+            &queue(),
+            &taking(),
+        )
+        .unwrap();
+        let copy = &n.pull_copies[0];
+        let source = json!({
+            "metadata": {"name": "run-7-pull-0", "namespace": "crucible-kueue", "uid": "s-1"},
+            "type": "kubernetes.io/dockerconfigjson",
+            "data": {".dockerconfigjson": "eyJhdXRocyI6e319"},
+        });
+        let config = docker_config(&source).unwrap();
+        let owned = n.pull_secret(copy, "team-a", config, Some("uid-9"));
+        assert_eq!(
+            owned,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {
+                    "name": "train-pull-0",
+                    "namespace": "team-a",
+                    "labels": n.object["metadata"]["labels"],
+                    "ownerReferences": [{
+                        "apiVersion": "batch/v1",
+                        "kind": "Job",
+                        "name": "train",
+                        "uid": "uid-9",
+                    }],
+                },
+                "type": "kubernetes.io/dockerconfigjson",
+                "data": {".dockerconfigjson": "eyJhdXRocyI6e319"},
+            })
+        );
+        assert_eq!(owned["metadata"]["labels"]["crucible.dev/run-id"], "run-7");
+        let dry = n.pull_secret(copy, "team-a", config, None);
+        assert!(dry["metadata"].get("ownerReferences").is_none());
+
+        let mut opaque = source.clone();
+        opaque["type"] = json!("Opaque");
+        assert_eq!(docker_config(&opaque), None);
+        let mut empty = source.clone();
+        empty["data"] = json!({});
+        assert_eq!(docker_config(&empty), None);
     }
 
     fn imaged(image: &str) -> Value {
@@ -2241,14 +2885,70 @@ mod tests {
     }
 
     #[test]
-    fn only_serving_kinds_expose_and_only_a_few_distinct_ports() {
-        let batch = normalize(job(), &caller(), &queue(), &Config::default())
+    fn an_exposed_job_gets_a_service_it_owns_selecting_its_pods() {
+        let n = normalize(job(), &caller(), &queue(), &Config::default())
             .unwrap()
-            .exposing(&[8000]);
+            .exposing(&[8000])
+            .unwrap();
+        let service = n
+            .service("team-a", "crucible.dev/workload", Some("uid-1"))
+            .unwrap();
         assert_eq!(
-            batch.unwrap_err().to_string(),
-            "expose takes a Deployment, StatefulSet or LeaderWorkerSet; a Job serves nothing to reach"
+            service["metadata"]["ownerReferences"],
+            json!([{"apiVersion": "batch/v1", "kind": "Job", "name": n.name, "uid": "uid-1"}])
         );
+        assert_eq!(
+            service["spec"]["selector"],
+            json!({"crucible.dev/workload": n.name})
+        );
+        assert_eq!(
+            n.object["spec"]["template"]["metadata"]["labels"]["crucible.dev/workload"],
+            json!(n.name)
+        );
+    }
+
+    #[test]
+    fn kinds_with_their_own_services_do_not_expose() {
+        let ray = json!({
+            "apiVersion": "ray.io/v1",
+            "kind": "RayJob",
+            "metadata": {"name": "tune"},
+            "spec": {"entrypoint": "python t.py", "rayClusterSpec": {"headGroupSpec": {
+                "template": {"spec": {"containers": [{"name": "head"}]}}
+            }}}
+        });
+        for (manifest, kind) in [
+            (jobset(), "JobSet"),
+            (pytorchjob(), "PyTorchJob"),
+            (ray, "RayJob"),
+        ] {
+            let refused = normalize(manifest, &caller(), &queue(), &Config::default())
+                .unwrap()
+                .exposing(&[8000]);
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                format!(
+                    "expose takes a Job, Deployment, StatefulSet or LeaderWorkerSet; a {kind} makes its own Services"
+                )
+            );
+        }
+        for kind in WorkloadKind::ALL {
+            assert_eq!(
+                kind.takes_service(),
+                !matches!(
+                    kind,
+                    WorkloadKind::RayJob
+                        | WorkloadKind::JobSet
+                        | WorkloadKind::PyTorchJob
+                        | WorkloadKind::LLMInferenceService
+                ),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_few_distinct_ports_are_exposed() {
         for bad in [vec![0], vec![8000, 8000], (1..=9).collect::<Vec<u16>>()] {
             let refused = normalize(deployment(), &caller(), &queue(), &Config::default())
                 .unwrap()
@@ -2458,6 +3158,26 @@ mod tests {
             .total_requests();
         assert_eq!(total["cpu"], ParsedQuantity::try_from("2").unwrap());
         assert_eq!(total["memory"], ParsedQuantity::try_from("1Gi").unwrap());
+    }
+
+    #[test]
+    fn sidecars_add_to_requests_and_to_the_init_containers_started_after_them() {
+        let total = |init_cpu: &str| {
+            let mut m = job();
+            m["spec"]["parallelism"] = json!(1);
+            m["spec"]["template"]["spec"]["initContainers"] = json!([
+                {"name": "s1", "restartPolicy": "Always", "resources": {"requests": {"cpu": "1", "memory": "32Mi"}}},
+                {"name": "i", "resources": {"requests": {"cpu": init_cpu}}},
+                {"name": "s2", "restartPolicy": "Always", "resources": {"limits": {"cpu": "1"}}},
+            ]);
+            normalize(m, &caller(), &queue(), &Config::default())
+                .unwrap()
+                .total_requests()
+        };
+        let q = |s: &str| ParsedQuantity::try_from(s).unwrap();
+        assert_eq!(total("1")["cpu"], q("2500m"));
+        assert_eq!(total("1")["memory"], q("1056Mi"));
+        assert_eq!(total("4")["cpu"], q("5"));
     }
 
     #[test]
@@ -2910,6 +3630,76 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_may_name_only_a_storage_class_the_server_offers() {
+        let cfg = Config {
+            storage_classes: ["gpu-local", "shared"].map(String::from).into(),
+            ..Config::default()
+        };
+        let classed = |class: Value| {
+            let mut m = statefulset();
+            m["spec"]["volumeClaimTemplates"][0]["spec"]["storageClassName"] = class;
+            m
+        };
+        let ephemeral = |class: &str| {
+            let mut m = job();
+            m["spec"]["template"]["spec"]["volumes"] = json!([{"name": "v", "ephemeral": {"volumeClaimTemplate": {
+                "spec": {"accessModes": ["ReadWriteOnce"], "storageClassName": class, "resources": {"requests": {"storage": "1Gi"}}}
+            }}}]);
+            m
+        };
+
+        let n = normalize(classed(json!("gpu-local")), &caller(), &queue(), &cfg).unwrap();
+        assert_eq!(
+            n.object
+                .pointer("/spec/volumeClaimTemplates/0/spec/storageClassName"),
+            Some(&json!("gpu-local"))
+        );
+        assert!(normalize(ephemeral("shared"), &caller(), &queue(), &cfg).is_ok());
+        assert!(normalize(statefulset(), &caller(), &queue(), &cfg).is_ok());
+
+        let err =
+            normalize(classed(json!("control-plane")), &caller(), &queue(), &cfg).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "/spec/volumeClaimTemplates/0/spec/storageClassName: storage class \"control-plane\" is not one this server offers; it offers gpu-local, shared. Without the field a claim takes the cluster's default class"
+        );
+        for refused in [
+            ephemeral("control-plane"),
+            ephemeral(""),
+            classed(json!(null)),
+            classed(json!(["gpu-local"])),
+        ] {
+            let err = normalize(refused, &caller(), &queue(), &cfg).unwrap_err();
+            assert!(err.to_string().contains("storageClassName"), "{err}");
+        }
+        for (needle, field, value) in [
+            ("volumeName", "volumeName", json!("pv-victim")),
+            (
+                "dataSource",
+                "dataSource",
+                json!({"kind": "PersistentVolumeClaim", "name": "victim"}),
+            ),
+        ] {
+            let mut m = classed(json!("gpu-local"));
+            m["spec"]["volumeClaimTemplates"][0]["spec"][field] = value;
+            let err = normalize(m, &caller(), &queue(), &cfg).unwrap_err();
+            assert!(err.to_string().contains(needle), "{needle}: {err}");
+        }
+
+        let err = normalize(
+            classed(json!("gpu-local")),
+            &caller(),
+            &queue(),
+            &Config::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ManifestError::NotAllowed { .. }),
+            "with no classes offered the field itself is refused: {err}"
+        );
+    }
+
+    #[test]
     fn deployment_and_statefulset_selectors_are_pinned_to_the_server_labels() {
         let n = normalize(statefulset(), &caller(), &queue(), &Config::default()).unwrap();
         let sel = n.object.pointer("/spec/selector/matchLabels").unwrap();
@@ -2925,5 +3715,182 @@ mod tests {
         let mut m = statefulset();
         m["spec"]["selector"]["matchFields"] = json!([]);
         refused_with(m, "matchFields");
+    }
+
+    #[test]
+    fn projected_secret_rejects_unknown_secret_name_field() {
+        let cfg = Config {
+            profile: crate::profile::Profile::tenant(),
+            ..Default::default()
+        };
+        let mut m = job();
+        m["spec"]["template"]["spec"]["volumes"] = json!([{
+            "name": "v",
+            "projected": {
+                "sources": [{
+                    "secret": {
+                        "secretName": "allowed",
+                        "name": "target"
+                    }
+                }]
+            }
+        }]);
+        let err = normalize(m, &caller(), &queue(), &cfg).unwrap_err();
+        assert!(err.to_string().contains("secretName"), "{err}");
+    }
+
+    #[test]
+    fn volume_without_name_rejects_multiple_or_disallowed_sources() {
+        let mut m = job();
+        m["spec"]["template"]["spec"]["volumes"] = json!([{
+            "emptyDir": {},
+            "hostPath": {"path": "/"}
+        }]);
+        let err = normalize(m, &caller(), &queue(), &Config::default()).unwrap_err();
+        assert!(err.to_string().contains("hostPath"), "{err}");
+    }
+
+    #[test]
+    fn llm_inference_service_restricts_storage_initializer_and_strict_pvc_uri() {
+        let base = || {
+            json!({
+                "apiVersion": "serving.kserve.io/v1alpha2",
+                "kind": "LLMInferenceService",
+                "metadata": {"name": "llm"},
+                "spec": {
+                    "model": {"uri": "hf://org/model"},
+                    "template": {"containers": [{"name": "main", "image": "vllm:latest"}]}
+                }
+            })
+        };
+        let mut ok_si = base();
+        ok_si["spec"]["storageInitializer"] = json!({"enabled": false});
+        normalize(ok_si, &caller(), &queue(), &Config::default()).unwrap();
+
+        let mut bad_si = base();
+        bad_si["spec"]["storageInitializer"] = json!({"image": "attacker/init:latest"});
+        refused_with(bad_si, "storageInitializer");
+
+        let mut pvc_uri = base();
+        pvc_uri["spec"]["model"]["uri"] = json!("pvc://other-claim/model");
+        refused_with(pvc_uri.clone(), "pvc://");
+
+        let tenant_cfg = Config {
+            profile: crate::profile::Profile::tenant(),
+            ..Default::default()
+        };
+        normalize(pvc_uri, &caller(), &queue(), &tenant_cfg).unwrap();
+    }
+
+    #[test]
+    fn jobset_replicated_job_template_metadata_blocks_reserved_labels_and_finalizers() {
+        let mut m = json!({
+            "apiVersion": "jobset.x-k8s.io/v1alpha2",
+            "kind": "JobSet",
+            "metadata": {"name": "train"},
+            "spec": {
+                "replicatedJobs": [{
+                    "name": "w",
+                    "template": {
+                        "metadata": {"labels": {"crucible.dev/run-id": "victim"}},
+                        "spec": {"template": {"spec": {"containers": [{"name": "c", "image": "i"}]}}}
+                    }
+                }]
+            }
+        });
+        refused_with(m.clone(), "crucible.dev/run-id");
+        m["spec"]["replicatedJobs"][0]["template"]["metadata"] =
+            json!({"finalizers": ["example.com/hold"]});
+        refused_with(m, "finalizers");
+    }
+
+    #[test]
+    fn pod_and_pvc_templates_reject_finalizers_and_owner_references() {
+        let mut m = job();
+        m["spec"]["template"]["metadata"] = json!({"finalizers": ["example.com/hold"]});
+        refused_with(m, "finalizers");
+
+        let mut s = statefulset();
+        s["spec"]["volumeClaimTemplates"] = json!([{
+            "metadata": {"name": "data", "finalizers": ["example.com/hold"]},
+            "spec": {"accessModes": ["ReadWriteOnce"]}
+        }]);
+        refused_with(s, "finalizers");
+    }
+
+    #[test]
+    fn explicit_null_lifetimes_still_receive_defaults() {
+        let mut m = job();
+        m["spec"]["activeDeadlineSeconds"] = Value::Null;
+        m["spec"]["ttlSecondsAfterFinished"] = Value::Null;
+        let cfg = Config::default();
+        let n = normalize(m, &caller(), &queue(), &cfg).unwrap();
+        assert_eq!(
+            n.object
+                .pointer("/spec/activeDeadlineSeconds")
+                .and_then(Value::as_i64),
+            cfg.lifetimes.active_deadline_seconds
+        );
+        assert_eq!(
+            n.object
+                .pointer("/spec/ttlSecondsAfterFinished")
+                .and_then(Value::as_i64),
+            cfg.lifetimes.ttl_seconds_after_finished
+        );
+    }
+
+    #[test]
+    fn negative_quantities_and_root_gids_are_refused() {
+        let mut neg = job();
+        neg["spec"]["template"]["spec"]["containers"][0]["resources"] =
+            json!({"requests": {"nvidia.com/gpu": "-1"}});
+        assert!(matches!(
+            normalize(neg, &caller(), &queue(), &Config::default()),
+            Err(ManifestError::Quantity { .. })
+        ));
+
+        for (field, val) in [
+            ("runAsGroup", json!(0)),
+            ("fsGroup", json!(0)),
+            ("supplementalGroups", json!([1000, 0])),
+        ] {
+            let mut m = job();
+            m["spec"]["template"]["spec"]["securityContext"] = json!({ field: val });
+            refused_with(m, field);
+        }
+    }
+
+    #[test]
+    fn huge_and_extreme_scale_quantities_are_refused_without_panicking() {
+        for (a, b) in [
+            (
+                "50000000000000000000000000000",
+                "50000000000000000000000000000",
+            ),
+            ("100Ei", "1n"),
+        ] {
+            let mut m = job();
+            m["spec"]["template"]["spec"]["containers"] = json!([
+                {"name": "a", "image": "img", "resources": {"requests": {"memory": a}}},
+                {"name": "b", "image": "img", "resources": {"requests": {"memory": b}}},
+            ]);
+            assert!(matches!(
+                normalize(m, &caller(), &queue(), &Config::default()),
+                Err(ManifestError::Quantity { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn collector_name_is_reserved_even_without_results() {
+        let mut init = job();
+        init["spec"]["template"]["spec"]["initContainers"] =
+            json!([{"name": "crucible-results", "image": "busybox"}]);
+        refused_with(init, "crucible-results");
+
+        let mut vol = job();
+        vol["spec"]["template"]["spec"]["volumes"] =
+            json!([{"name": "crucible-results", "emptyDir": {}}]);
+        refused_with(vol, "crucible-results");
     }
 }

@@ -34,7 +34,6 @@ fn var(k: &str) -> String {
 }
 
 async fn kube_client(context: &str) -> kube::Client {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let options = kube::config::KubeConfigOptions {
         context: Some(context.to_string()),
         ..Default::default()

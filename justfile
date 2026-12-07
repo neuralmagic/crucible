@@ -64,6 +64,16 @@ formal:
 formal-mutants:
     python3 formal/mutate.py
 
+# Build crucible-runner: the engine binary that runs a playbook's commands and calls no model
+# (ADR-0079).
+runner:
+    cargo build --release --locked -p crucible-runner
+
+# Package crucible-runner as a container image. The platform defaults to the arm64 cluster;
+# `just runner-image linux/amd64` builds the x86_64 image.
+runner-image platform="linux/arm64" tag="crucible-runner:local":
+    podman build --platform {{platform}} -f docker/Containerfile.runner -t {{tag}} .
+
 # Lint + test the Rust workspace.
 lint:
     cargo fmt --check && cargo clippy --workspace --all-targets --all-features && cargo clippy -p crucible --all-targets && cargo test --workspace --all-features && cargo test -p crucible
@@ -103,6 +113,17 @@ dev-pg:
     fi
     echo "DATABASE_URL=postgres://postgres:ci@localhost:55432/crucible"
 
+# Run Jaeger on http://localhost:16686, taking OTLP spans on :4318. Start `just controller-local`
+# with OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 to send it every call poll and forge request.
+traces:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! podman container exists crucible-jaeger; then
+        podman run -d --rm --name crucible-jaeger -p 16686:16686 -p 4318:4318 \
+            docker.io/jaegertracing/jaeger:2.23.0 >/dev/null
+    fi
+    echo "http://localhost:16686"
+
 # See docs/controller-local.md.
 # Run the controller on this machine: embedded Postgres, no auth, no Vault, no cluster.
 controller-local port="8870" user=env_var("USER"):
@@ -137,11 +158,123 @@ controller-local port="8870" user=env_var("USER"):
         CONTROLLER_ADMINS={{user}} \
         CONTROLLER_SESSION_SECURE=false \
         CONTROLLER_PLAYBOOK_EXECUTOR=local \
+        CONTROLLER_CALLS_GITHUB_TOKEN=person \
+        CONTROLLER_CALLS_GITLAB_TOKEN=person \
+        CONTROLLER_GITLAB_HOSTS="${CONTROLLER_GITLAB_HOSTS:-gitlab.com}" \
         CONTROLLER_SCOPE_EXECUTOR=disabled \
         CONTROLLER_STATE_DIR="$state" \
         CRUCIBLE_BIN="$bin/crucible" \
         RUST_LOG="${RUST_LOG:-info}" \
         "$bin/crucible-controller" autopilot
+
+# The ci call dispatches CALLS_DEMO_REPO (owner/name) with the linked GitHub token, else `gh auth token`.
+# Save examples/calls/{child,parent} as drafts on `just controller-local`, launch the parent.
+calls-example port="8870" max_cost="1" max_time="30m":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    repo="${CALLS_DEMO_REPO:-}"
+    [[ "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || {
+        echo "set CALLS_DEMO_REPO to the owner/name of the repository the ci call dispatches (examples/calls/README.md)" >&2
+        exit 1
+    }
+    parent=$(mktemp -d)
+    trap 'rm -rf "${parent:?}"' EXIT
+    cp -R examples/calls/parent/. "$parent"
+    for file in workflow.star workflow-agent.star; do
+        sed -i.orig "s#OWNER/REPO#$repo#g" "$parent/$file"
+        rm "${parent:?}/${file:?}.orig"
+    done
+    if grep -rq "OWNER/REPO" "$parent"; then
+        echo "calls-parent: a file still names OWNER/REPO" >&2
+        exit 1
+    fi
+    SQLX_OFFLINE=true cargo build -q -p crux --bin crux
+    crux="${CARGO_TARGET_DIR:-$PWD/target}/debug/crux"
+    unset CONTROLLER_API_TOKEN
+    export CONTROLLER_URL=http://127.0.0.1:{{port}} CONTROLLER_CONFIG=/dev/null
+    gh auth status >/dev/null 2>&1 || { echo "gh is not logged in: the ci call needs it" >&2; exit 1; }
+    save() {
+        local id=$1 dir=$2 description=$3 base saved
+        if ! "$crux" draft-log "$id" --json >/dev/null 2>&1; then
+            "$crux" draft-create "$id" --description "$description" --json >/dev/null
+        fi
+        base=$("$crux" draft-log "$id" --json | jq '[.[].version] | max')
+        saved=$("$crux" draft-push "$id" "$dir" --base-version "$base" --json)
+        if [ "$(jq -r '.error // empty' <<<"$saved")" ]; then
+            echo "$id: $(jq -r .error <<<"$saved")" >&2
+            exit 1
+        fi
+        jq -r --arg id "$id" '"\($id) v\(.version)" + ([.diagnostics[]? | "\n  \(.file // ""):\(.line // ""): \(.message)"] | join(""))' <<<"$saved"
+    }
+    save calls-child examples/calls/child "Digest notes under a label and a JSON config"
+    save calls-parent "$parent" "Call calls-child and a GitHub workflow on $repo"
+    "$crux" draft-files calls-parent --json | jq -e '.files | has("calls.lock")' >/dev/null \
+        || { echo "calls-parent: the controller saved no calls.lock" >&2; exit 1; }
+    "$crux" draft-launch calls-parent --max-cost {{max_cost}} --max-time {{max_time}} --json | jq -r .key
+
+# Save examples/calls/gitlab as the `calls-gitlab` draft on `just controller-local` and launch it.
+# CALLS_GITLAB_PROJECT is <host>/<group>/<project>, a project holding examples/calls/gitlab/ci/.gitlab-ci.yml
+# on main; the call uses your desktop GitLab sign-in, else `glab`. The host must be in
+# CONTROLLER_GITLAB_HOSTS.
+calls-gitlab-example port="8870" max_cost="1" max_time="30m":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    target="${CALLS_GITLAB_PROJECT:-}"
+    [[ "$target" =~ ^([a-z0-9.-]+(:[0-9]+)?)/([A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+)$ ]] || {
+        echo "set CALLS_GITLAB_PROJECT to <host>/<group>/<project> (examples/calls/README.md)" >&2
+        exit 1
+    }
+    host="${BASH_REMATCH[1]}" project="${BASH_REMATCH[3]}"
+    pack=$(mktemp -d)
+    trap 'rm -rf "${pack:?}"' EXIT
+    cp -R examples/calls/gitlab/. "$pack"
+    rm -rf "${pack:?}/ci"
+    sed -i.orig "s#GITLAB_HOST#$host#; s#GITLAB_PROJECT#$project#" "$pack/workflow.star"
+    rm "${pack:?}/workflow.star.orig"
+    SQLX_OFFLINE=true cargo build -q -p crux --bin crux
+    crux="${CARGO_TARGET_DIR:-$PWD/target}/debug/crux"
+    unset CONTROLLER_API_TOKEN
+    export CONTROLLER_URL=http://127.0.0.1:{{port}} CONTROLLER_CONFIG=/dev/null
+    id=calls-gitlab
+    if ! "$crux" draft-log "$id" --json >/dev/null 2>&1; then
+        "$crux" draft-create "$id" --description "Run a GitLab pipeline on $host/$project" --json >/dev/null
+    fi
+    base=$("$crux" draft-log "$id" --json | jq '[.[].version] | max')
+    saved=$("$crux" draft-push "$id" "$pack" --base-version "$base" --json)
+    if [ "$(jq -r '.error // empty' <<<"$saved")" ]; then
+        echo "$id: $(jq -r .error <<<"$saved")" >&2
+        exit 1
+    fi
+    jq -r --arg id "$id" '"\($id) v\(.version)" + ([.diagnostics[]? | "\n  \(.file // ""):\(.line // ""): \(.message)"] | join(""))' <<<"$saved"
+    "$crux" draft-files "$id" --json | jq -e '.files | has("calls.lock")' >/dev/null \
+        || { echo "$id: the controller saved no calls.lock" >&2; exit 1; }
+    "$crux" draft-launch "$id" --max-cost {{max_cost}} --max-time {{max_time}} --json | jq -r .key
+
+# Launch a Konflux demo pack: `konflux-watch` watches the pull request builds of a ModelExpress
+# commit (params '{"commit":"<sha>"}'); `konflux-pr` pushes to a reused pull request first, with
+# your own git and gh logins. Start `just controller-local` with
+# CONTROLLER_CALLS_TEKTON_CLUSTERS=konflux=<kubeconfig>, CONTROLLER_CALLS_TEKTON_RESULTS=konflux=<url>
+# and CONTROLLER_CALLS_TEKTON_GRANTS=konflux/<namespace>=user:<your login>.
+konflux-example pack params='{}' port="8870" max_time="2h":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ -d "examples/{{pack}}" ] || { echo "no pack examples/{{pack}}" >&2; exit 1; }
+    SQLX_OFFLINE=true cargo build -q -p crux --bin crux
+    crux="${CARGO_TARGET_DIR:-$PWD/target}/debug/crux"
+    unset CONTROLLER_API_TOKEN
+    export CONTROLLER_URL=http://127.0.0.1:{{port}} CONTROLLER_CONFIG=/dev/null
+    id={{pack}}
+    if ! "$crux" draft-log "$id" --json >/dev/null 2>&1; then
+        "$crux" draft-create "$id" --description "Konflux demo: {{pack}}" --json >/dev/null
+    fi
+    base=$("$crux" draft-log "$id" --json | jq '[.[].version] | max')
+    saved=$("$crux" draft-push "$id" "examples/{{pack}}" --base-version "$base" --json)
+    if [ "$(jq -r '.error // empty' <<<"$saved")" ]; then
+        echo "$id: $(jq -r .error <<<"$saved")" >&2
+        exit 1
+    fi
+    jq -r --arg id "$id" '"\($id) v\(.version)" + ([.diagnostics[]? | "\n  \(.file // ""):\(.line // ""): \(.message)"] | join(""))' <<<"$saved"
+    "$crux" draft-launch "$id" --params '{{params}}' --max-cost 0.01 --max-time {{max_time}} --json | jq -r .key
 
 # Regenerate the controller UI's OpenAPI spec + typed client (build artifacts, not committed):
 # `cargo run -p crucible-controller --bin openapi-spec` -> openapi.json -> openapi-typescript.
@@ -153,6 +286,12 @@ ui-types:
 # image) from images/features/ + images/matrix.toml.
 gen-images:
     cargo xtask images gen
+
+# Set up the quay.io organisation the images are pushed to: repositories, the read team, the CI
+# robot and its Actions secrets, and the pull Secret. Prompts for a Quay token and before each
+# change; `just quay-setup --dry-run` only prints them (scripts/quay-setup.sh).
+quay-setup *args:
+    scripts/quay-setup.sh {{args}}
 
 # Regenerate docs/dsl-reference.md from the compiler's DSL tables (the pre-commit hook's job,
 # for when you want it without a commit).
@@ -222,12 +361,28 @@ kueue-e2e context loop_image kueue_image controller_image pull_secret push_repo 
         ANTHROPIC_BASE_URL={{anthropic_base_url}} ANTHROPIC_KEY_SECRET={{anthropic_key_secret}} \
         SANDBOX_SCC_ROLE={{sandbox_scc_role}} LOOP_SCC_ROLE={{loop_scc_role}} scripts/kueue-e2e.sh
 
+# A loop image for the kueue e2e of an engine-only change: this checkout's `crucible` over <base>,
+# a published runtime image whose Cargo.lock matches (docker/Containerfile.runtime-overlay). Builds
+# on <context> with the buildit CLI and prints the digest-pinned ref last. Further arguments go to
+# buildit, e.g. `--cache-hostpath <path> --node <node>` to keep the cargo cache between builds.
+runtime-overlay context namespace base tag *args:
+    buildit build {{tag}} --kubecontext {{context}} -n {{namespace}} \
+        -f docker/Containerfile.runtime-overlay -c . --build-arg BASE={{base}} \
+        --request cpu=32 --request memory=64Gi {{args}}
+
 # kueue-e2e with a cluster's values from e2e/kueue/clusters/<name>.env (git-ignored; copy
 # openshift.env.example or kubernetes.env.example). Pass pack= to launch another pack.
 kueue-e2e-cluster name loop_image kueue_image controller_image pack="e2e/kueue/pack":
     set -a && . e2e/kueue/clusters/{{name}}.env && set +a && \
         PACK={{pack}} LOOP_IMAGE={{loop_image}} KUEUE_IMAGE={{kueue_image}} \
         CONTROLLER_IMAGE={{controller_image}} scripts/kueue-e2e.sh
+
+# The kueue e2e's pi session pack on <name>: two pi turns share one conversation across two fresh
+# sandboxes and a third task takes a repair turn (e2e/kueue/pi-session-pack). Its verify task
+# passes only when the second turn reports a codeword only the first was told.
+pi-session-e2e name loop_image kueue_image controller_image:
+    PARAMS="{\"codeword\": \"cw-$(openssl rand -hex 12)\"}" \
+        just kueue-e2e-cluster {{name}} {{loop_image}} {{kueue_image}} {{controller_image}} e2e/kueue/pi-session-pack
 
 # The kueue e2e's task pack on <name>: a command task with no agent runs GPU Jobs on two queues
 # and serves a LeaderWorkerSet through crucible-kueue with its task token, on loop pods that carry
@@ -302,23 +457,64 @@ route-serving-forward namespace="weaton-dev" context="coreweave-waldorf":
 route-serving-down namespace="weaton-dev" context="coreweave-waldorf":
     kubectl --context {{context}} -n {{namespace}} delete deploy/dgemma-systemone svc/dgemma-systemone --ignore-not-found
 
+# Build the report example's view plugin into examples/report/ui/report.wasm, with the paths
+# the compiler embeds rewritten so the module carries none from this machine.
+example-report-view:
+    RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix={{ justfile_directory() }}=." cargo build --release --target wasm32-unknown-unknown --manifest-path examples/report/ui/report/Cargo.toml --target-dir target/view-plugins
+    cp target/view-plugins/wasm32-unknown-unknown/release/report_view.wasm examples/report/ui/report.wasm
+
+# Build the stack example's live view plugin, a falling-block game, into its pack.
+example-stack-view:
+    RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix={{ justfile_directory() }}=." cargo build --release --target wasm32-unknown-unknown --manifest-path examples/stack/ui/stack/Cargo.toml --target-dir target/view-plugins
+    cp target/view-plugins/wasm32-unknown-unknown/release/stack_view.wasm examples/stack/ui/stack.wasm
+
+# Run the report example's view plugin tests natively.
+example-report-test:
+    cargo test --locked --manifest-path examples/report/ui/report/Cargo.toml --target-dir target/view-plugins
+
+# Run the stack example's view plugin tests natively.
+example-stack-test:
+    cargo test --locked --manifest-path examples/stack/ui/stack/Cargo.toml --target-dir target/view-plugins
+
+# Type-check the report-ts example's view plugin and write the JavaScript the app runs.
+example-report-ts-view:
+    npx --yes -p typescript@5.9.3 tsc --strict --noEmitOnError --target es2022 --module es2022 --lib es2022 --outDir examples/report-ts/ui crucible-view/js/crucible-view.d.ts examples/report-ts/ui/report.ts
+
+# Fetch the engine JavaScript view plugins run in, which the desktop app is built with: Javy's
+# QuickJS module, checked against its digest.
+desktop-js-engine:
+    sh crucible-desktop/js-engine.sh
+
 # Open the desktop app (Crucible Playbooks), its own Cargo workspace on Rune.
 desktop-run:
     sh crucible-desktop/rune-patches.sh
+    sh crucible-desktop/js-engine.sh
     cd crucible-desktop && cargo run
 
 # Build the release binary and open it as a bundled .app with the dock icon, crucible-lsp inside.
 desktop-release *args:
     cargo build --release -p crucible-lsp
     sh crucible-desktop/rune-patches.sh
+    sh crucible-desktop/js-engine.sh
     cd crucible-desktop && cargo build --release
     sh crucible-desktop/macos-bundle.sh
     open "crucible-desktop/target/release/Crucible Playbooks.app" --args {{ args }}
+
+# Build the release .app of an unmerged feature and open it: "Crucible Playbooks (<name>)" with
+# the green icon and its own bundle id, beside any installed release. `just desktop-feature runs-view`.
+desktop-feature name *args:
+    cargo build --release -p crucible-lsp
+    sh crucible-desktop/rune-patches.sh
+    sh crucible-desktop/js-engine.sh
+    cd crucible-desktop && cargo build --release
+    FEATURE="{{ name }}" sh crucible-desktop/macos-bundle.sh
+    open "crucible-desktop/target/release/Crucible Playbooks ({{ name }}).app" --args {{ args }}
 
 # Build and install the release .app, crucible-lsp inside, into ~/Applications.
 desktop-install:
     cargo build --release -p crucible-lsp
     sh crucible-desktop/rune-patches.sh
+    sh crucible-desktop/js-engine.sh
     cd crucible-desktop && cargo build --release
     sh crucible-desktop/macos-bundle.sh
     mkdir -p ~/Applications
@@ -330,6 +526,7 @@ desktop-install:
 # anything else. Needs Python >= 3.13 (rune-dev uses PurePosixPath.full_match).
 desktop-hot:
     sh crucible-desktop/rune-patches.sh
+    sh crucible-desktop/js-engine.sh
     python3.14 vendor/rune/scripts/rune-dev \
         --manifest-path crucible-desktop/Cargo.toml --patch 'src/ui/*.rs' --local -- --scene local
 
@@ -340,14 +537,27 @@ desktop-agent-image:
 # Format, lint and test the desktop app.
 desktop-check:
     sh crucible-desktop/rune-patches.sh
+    sh crucible-desktop/js-engine.sh
     cd crucible-desktop && cargo fmt --check && cargo clippy --all-targets --all-features --locked -- -D warnings && cargo test --locked
+
+# Run `desktops` idle desktop apps' workers against the controller at `url` for `secs` and print
+# each route's requests a minute per desktop and its 304s; fails over the idle budget
+# (crucible-desktop/src/budget.rs). `just desktop-budget http://127.0.0.1:8870 20`.
+desktop-budget url desktops="1" secs="120" focused="true":
+    sh crucible-desktop/rune-patches.sh
+    sh crucible-desktop/js-engine.sh
+    cd crucible-desktop && CRUCIBLE_BUDGET_URL={{ url }} CRUCIBLE_BUDGET_DESKTOPS={{ desktops }} \
+        CRUCIBLE_BUDGET_SECS={{ secs }} CRUCIBLE_BUDGET_FOCUSED={{ focused }} \
+        cargo test --release --lib budget::tests::idle_desktops_against_a_controller -- --ignored --nocapture
 
 # Lint the desktop app's library, and the crux client under it, for the browser (wasm32, Rune's
 # web target).
 desktop-web-check:
     sh crucible-desktop/rune-patches.sh
+    sh crucible-desktop/js-engine.sh
     rustup target add wasm32-unknown-unknown
     cargo clippy -p crux --no-default-features --target wasm32-unknown-unknown -- -D warnings
+    cargo clippy -p crucible-ci --target wasm32-unknown-unknown -- -D warnings
     cd crucible-desktop && cargo clippy --lib --locked --target wasm32-unknown-unknown -- -D warnings
 
 # Build the desktop app for the browser (dev profile) and serve it on http://localhost:8765,
@@ -356,6 +566,7 @@ desktop-web-check:
 # crucible-desktop/Cargo.lock.
 desktop-web *args:
     sh crucible-desktop/rune-patches.sh
+    sh crucible-desktop/js-engine.sh
     rustup target add wasm32-unknown-unknown
     cd crucible-desktop && CARGO="$(command -v cargo)" bash ../vendor/rune/scripts/web-build.sh crucible-playbooks --dev --out target/web
     python3 crucible-desktop/web-dev-proxy.py --dir crucible-desktop/target/web {{ args }}
@@ -364,8 +575,10 @@ desktop-web *args:
 # serves under /next. Release profile unless `just controller-next --dev`.
 controller-next *args:
     sh crucible-desktop/rune-patches.sh
+    sh crucible-desktop/js-engine.sh
     rustup target add wasm32-unknown-unknown
     cd crucible-desktop && CARGO="$(command -v cargo)" bash ../vendor/rune/scripts/web-build.sh crucible-playbooks --no-html --out ../crucible-controller/next-dist {{ args }}
+    cp crucible-desktop/THIRD-PARTY-NOTICES crucible-controller/next-dist/
 
 # Run a command in the Fedora builder (crucible-desktop/linux/Containerfile) with the repo at /src,
 # for the host's architecture. Cargo's registry and target directory persist in podman volumes.
@@ -378,7 +591,8 @@ desktop-fedora *cmd:
 
 # Lint and test the desktop app on Fedora, in a container.
 desktop-linux-check:
-    just desktop-fedora 'sh crucible-desktop/rune-patches.sh && cargo build --locked -p crucible-lsp \
+    just desktop-fedora 'sh crucible-desktop/rune-patches.sh && sh crucible-desktop/js-engine.sh \
+        && cargo build --locked -p crucible-lsp \
         && cd crucible-desktop && cargo clippy --all-targets --all-features --locked -- -D warnings \
         && CRUCIBLE_LSP=/target/debug/crucible-lsp dbus-run-session -- cargo test --locked'
 
@@ -406,7 +620,7 @@ desktop-linux-vm:
 
 # Build the desktop app's Fedora RPM, in a container, into crucible-desktop/target/linux.
 desktop-linux version="0.0.0":
-    VERSION={{ version }} just desktop-fedora 'sh crucible-desktop/rune-patches.sh \
+    VERSION={{ version }} just desktop-fedora 'sh crucible-desktop/rune-patches.sh && sh crucible-desktop/js-engine.sh \
         && cargo build --release --locked -p crucible-lsp \
         && (cd crucible-desktop && cargo build --release --locked) \
         && sh crucible-desktop/linux-bundle.sh'

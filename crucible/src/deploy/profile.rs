@@ -58,6 +58,8 @@ pub struct DeployProfile {
     /// `crucible-git`, started in each run's loop pod on the clusters it names.
     #[serde(default)]
     pub git: Option<GitCfg>,
+    #[serde(default)]
+    pub jira: Option<JiraCfg>,
     /// Other MCP servers that take agent tokens, each `[[agent_servers]]`.
     #[serde(default)]
     pub agent_servers: Vec<AgentServerCfg>,
@@ -230,6 +232,18 @@ pub struct KueueCfg {
     /// registry (a host or host/path prefix).
     #[serde(default)]
     pub pull_secrets: Vec<String>,
+    /// Take the pull secrets a pack brings (`[kueue] pull_secrets` in its manifest): the
+    /// controller writes each run's into `namespace` and deletes them when the run ends, and the
+    /// server copies one beside each workload that pulls with it, owned by that workload.
+    /// `deploy render --kueue` grants the controller `secrets` create and delete and the server
+    /// `secrets` get in `namespace`, and the server `secrets` create in the workload namespaces.
+    #[serde(default)]
+    pub run_pull_secrets: bool,
+    /// The StorageClasses a workload's volume claims may name, by cluster:
+    /// `storage_classes = { east = ["fast-local"] }`. On a cluster with none, a claim names none
+    /// and takes the cluster's default class.
+    #[serde(default)]
+    pub storage_classes: BTreeMap<String, Vec<String>>,
     /// What a pod template may ask for. `strict`, the default, refuses Secrets, volume claims
     /// beyond ephemeral ones, tolerations, priority classes and resource claims; `tenant` admits
     /// them, which GPU workloads that tolerate a node taint or read a model token need.
@@ -397,6 +411,48 @@ impl GitCfg {
     }
 }
 
+pub const DEFAULT_JIRA_PORT: u16 = 8854;
+pub const DEFAULT_JIRA_URL: &str = "http://host.openshell.internal:8854/mcp";
+
+fn default_jira_profile_scopes() -> Vec<String> {
+    ["jira.read", "jira.comment", "jira.write"]
+        .map(String::from)
+        .to_vec()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JiraCfg {
+    #[serde(
+        default = "hub_clusters",
+        alias = "cluster",
+        deserialize_with = "one_or_many"
+    )]
+    pub clusters: Vec<String>,
+    #[serde(default)]
+    pub run_jwks_uri: Option<url::Url>,
+    #[serde(default)]
+    pub url: Option<url::Url>,
+    #[serde(default = "default_jira_profile_scopes")]
+    pub scopes: Vec<String>,
+}
+
+impl JiraCfg {
+    pub fn port(&self) -> u16 {
+        self.url
+            .as_ref()
+            .and_then(url::Url::port_or_known_default)
+            .unwrap_or(DEFAULT_JIRA_PORT)
+    }
+
+    pub fn url(&self) -> String {
+        match &self.url {
+            Some(url) => url.to_string(),
+            None => DEFAULT_JIRA_URL.to_string(),
+        }
+    }
+}
+
 /// The `[buildit]` table. A run on one of `clusters` starts buildit in its loop pod, which runs
 /// builder pods in `namespace` for the run's own sandboxes, accepting their tokens from the
 /// controller's agent issuer (`CONTROLLER_AGENT_ISSUER`).
@@ -442,8 +498,8 @@ pub struct BuilditCfg {
     #[serde(default)]
     pub queue: Option<KubeName>,
     /// Builder pods on every cluster: `node_arch`, `max_builds`, `pod_deadline_secs`, `requests`,
-    /// `limits`, `builder`, `storage_driver` and `bud_args`. Unset, they run on the loop pod's
-    /// architecture with buildit's defaults.
+    /// `limits`, `builder`, `storage_driver`, `bud_args`, `layer_cache` and `layer_compression`.
+    /// Unset, they run on the loop pod's architecture with buildit's defaults.
     #[serde(default)]
     pub builders: BuilderPods,
     /// Builder pods on one cluster, each setting replacing `builders`' there:
@@ -866,6 +922,11 @@ pub struct Cluster {
     /// nodeAffinity `NotIn` on `kubernetes.io/hostname` for every pod this profile renders.
     #[serde(default)]
     pub avoid_nodes: Vec<String>,
+    /// The node architectures this deployment's images run on; rendered as a required
+    /// nodeAffinity `In` on `kubernetes.io/arch` for every pod this profile renders. Empty adds
+    /// none.
+    #[serde(default = "default_arches")]
+    pub arches: Vec<Arch>,
     /// The controller's base URL as a pod reaches it, e.g.
     /// `http://crucible-controller.autoresearch.svc:8080`. A run pod gets it as
     /// `CRUCIBLE_CONTROLLER_URL` and uploads its evidence to its run there under the run token
@@ -1021,6 +1082,27 @@ pub const DEFAULT_SANDBOX_SERVICE_ACCOUNT: &str = "crucible-sandbox";
 /// Where supervisors find the SPIFFE Workload API: the SPIRE agent's socket name under both the
 /// upstream chart and the Zero Trust Workload Identity Manager.
 pub const DEFAULT_SPIFFE_SOCKET: &str = "/spiffe-workload-api/spire-agent.sock";
+
+/// A node architecture, as the `kubernetes.io/arch` label names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Arch {
+    Amd64,
+    Arm64,
+}
+
+impl Arch {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Amd64 => "amd64",
+            Self::Arm64 => "arm64",
+        }
+    }
+}
+
+fn default_arches() -> Vec<Arch> {
+    vec![Arch::Amd64]
+}
 
 /// Where the OpenShell image workflow pushes the sandbox runtime image, tagged `sha-<rev>`.
 pub const SANDBOX_RUNTIME_IMAGE_REPO: &str = "ghcr.io/neuralmagic/openshell-sandbox";
@@ -1243,9 +1325,25 @@ pub struct NamespaceOverlap {
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error(
+    "[kueue] run_pull_secrets lets crucible-kueue read the Secrets in kueue.namespace, \
+     {namespace:?}, which is also {shared}; give the server a namespace of its own"
+)]
+pub struct PullSecretNamespaceShared {
+    pub namespace: String,
+    pub shared: &'static str,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[error("kueue.shared_namespaces names {namespace:?}, which kueue.workload_namespaces does not")]
 pub struct NotSharedNamespace {
     pub namespace: String,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("kueue.storage_classes names cluster {cluster:?}, which is not one of kueue.clusters")]
+pub struct NotStorageClassCluster {
+    pub cluster: String,
 }
 
 impl DeployProfile {
@@ -1265,6 +1363,12 @@ impl DeployProfile {
             .with_context(|| format!("validating deploy profile {}", path.display()))?;
         profile
             .check_shared_namespaces()
+            .with_context(|| format!("validating deploy profile {}", path.display()))?;
+        profile
+            .check_pull_secret_namespace()
+            .with_context(|| format!("validating deploy profile {}", path.display()))?;
+        profile
+            .check_storage_classes()
             .with_context(|| format!("validating deploy profile {}", path.display()))?;
         profile
             .agent_servers()
@@ -1349,6 +1453,49 @@ impl DeployProfile {
             }
         }
         Ok(())
+    }
+
+    /// Refuse `[kueue] run_pull_secrets` where the server's namespace is also the loop, rig or
+    /// controller's: the server then reads Secrets in its own namespace.
+    pub fn check_pull_secret_namespace(&self) -> Result<(), PullSecretNamespaceShared> {
+        let Some(kueue) = self.kueue.as_ref().filter(|k| k.run_pull_secrets) else {
+            return Ok(());
+        };
+        let namespace = kueue.namespace.as_str();
+        let cluster = &self.cluster;
+        let readers = cluster.sandbox_readers.iter().map(|sa| {
+            (
+                "a cluster.sandbox_readers account's namespace",
+                sa.namespace.as_str(),
+            )
+        });
+        let shared = [
+            ("cluster.loop_namespace", cluster.loop_namespace.as_str()),
+            ("cluster.rig_namespace", cluster.rig_namespace.as_str()),
+        ]
+        .into_iter()
+        .chain(readers)
+        .find(|(_, other)| *other == namespace);
+        match shared {
+            Some((shared, _)) => Err(PullSecretNamespaceShared {
+                namespace: namespace.to_string(),
+                shared,
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuse a `[kueue] storage_classes` entry for a cluster that is not in `clusters`.
+    pub fn check_storage_classes(&self) -> Result<(), NotStorageClassCluster> {
+        let Some(kueue) = &self.kueue else {
+            return Ok(());
+        };
+        match kueue.storage_classes.keys().find(|c| !kueue.serves(c)) {
+            Some(stray) => Err(NotStorageClassCluster {
+                cluster: stray.clone(),
+            }),
+            None => Ok(()),
+        }
     }
 
     /// The platform the profile states for `cluster`: the hub's on `[cluster]`, a spoke's on its
@@ -1461,6 +1608,21 @@ mod tests {
             profile.cluster.sandbox_runtime_image().unwrap(),
             "registry.example.com/sandbox:x"
         );
+    }
+
+    #[test]
+    fn arches_default_to_amd64_and_take_a_list() {
+        let arches = |extra: &str| -> Result<Vec<Arch>, toml::de::Error> {
+            let text = BASE.replace("[cluster]", &format!("[cluster]\n{extra}"));
+            Ok(toml::from_str::<DeployProfile>(&text)?.cluster.arches)
+        };
+        assert_eq!(arches("").unwrap(), vec![Arch::Amd64]);
+        assert_eq!(
+            arches("arches = [\"arm64\", \"amd64\"]").unwrap(),
+            vec![Arch::Arm64, Arch::Amd64]
+        );
+        assert!(arches("arches = []").unwrap().is_empty());
+        assert!(arches("arches = [\"riscv64\"]").is_err());
     }
 
     /// Every profile written before `avoid_nodes` existed must keep parsing, with an empty list.

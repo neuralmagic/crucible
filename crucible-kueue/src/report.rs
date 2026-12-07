@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 /// Waiting reasons a container does not leave without a new manifest or outside help.
 const STUCK_REASONS: &[&str] = &[
     "ImagePullBackOff",
-    "ErrImagePull",
     "InvalidImageName",
     "CrashLoopBackOff",
     "CreateContainerConfigError",
@@ -78,11 +77,12 @@ pub fn pod_state(p: &Pod) -> &str {
         .unwrap_or("Unknown")
 }
 
-fn pod_ready(p: &Pod) -> bool {
-    p.status
-        .as_ref()
-        .and_then(|s| s.conditions.as_ref())
-        .is_some_and(|c| c.iter().any(|c| c.type_ == "Ready" && c.status == "True"))
+pub fn pod_ready(p: &Pod) -> bool {
+    p.metadata.deletion_timestamp.is_none()
+        && p.status
+            .as_ref()
+            .and_then(|s| s.conditions.as_ref())
+            .is_some_and(|c| c.iter().any(|c| c.type_ == "Ready" && c.status == "True"))
 }
 
 fn label<'a>(p: &'a Pod, key: &str) -> Option<&'a str> {
@@ -110,6 +110,12 @@ pub fn role(kind: WorkloadKind, p: &Pod) -> &'static str {
             {
                 "submitter"
             }
+            _ => "pod",
+        },
+        WorkloadKind::LLMInferenceService => match label(p, "app.kubernetes.io/component") {
+            Some("llminferenceservice-workload") => "decode",
+            Some("llminferenceservice-workload-prefill") => "prefill",
+            Some("llminferenceservice-router-scheduler") => "scheduler",
             _ => "pod",
         },
         WorkloadKind::LeaderWorkerSet => {
@@ -168,6 +174,9 @@ fn nonempty(s: Option<&String>) -> Option<String> {
 }
 
 pub fn problem(kind: WorkloadKind, p: &Pod) -> Option<ProblemPod> {
+    if p.metadata.deletion_timestamp.is_some() {
+        return None;
+    }
     let status = p.status.as_ref();
     let containers: Vec<&ContainerStatus> = status
         .into_iter()
@@ -297,7 +306,13 @@ pub fn reached(
     match until {
         Until::Finished => finished,
         Until::Admitted => finished || admitted,
-        Until::Running => finished || (admitted && pods.iter().any(|p| pod_state(p) == "Running")),
+        Until::Running => {
+            finished
+                || (admitted
+                    && pods
+                        .iter()
+                        .any(|p| matches!(pod_state(p), "Running" | "Succeeded")))
+        }
         Until::Ready if kind.is_batch() => {
             finished
                 || (admitted
@@ -411,7 +426,7 @@ pub fn tail(text: &str, keep: usize) -> (&str, usize) {
         start += 1;
     }
     if let Some(i) = text[start..].find('\n')
-        && i < keep / 4
+        && start + i + 1 < text.len()
     {
         start += i + 1;
     }
@@ -442,6 +457,7 @@ pub fn default_container(p: &Pod) -> Option<String> {
         .annotations
         .as_ref()
         .and_then(|a| a.get("kubectl.kubernetes.io/default-container"))
+        .filter(|name| !name.is_empty() && containers.iter().any(|c| c.name == **name))
         .cloned()
         .or_else(|| containers.first().map(|c| c.name.clone()))
 }
@@ -782,6 +798,10 @@ mod tests {
         let (kept, omitted) = tail("ééé", 3);
         assert_eq!(kept, "é");
         assert_eq!(omitted, 4);
+        let long = format!("{}\nok\n", "a".repeat(200));
+        let (kept, omitted) = tail(&long, 50);
+        assert_eq!(kept, "ok\n");
+        assert_eq!(omitted, long.len() - kept.len());
     }
 
     #[test]

@@ -131,7 +131,7 @@ impl SigningKey {
     /// A PKCS#8 P-256 private key. Its `kid` is the RFC 7638 thumbprint of the public key, so a
     /// rotated key gets a new `kid` without configuration.
     pub fn from_pem(pem: &[u8]) -> Result<Self, jsonwebtoken::errors::Error> {
-        let _ = jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER.install_default();
+        crucible_crypto::jwt::install_default();
         let key = EncodingKey::from_ec_pem(pem)?;
         let mut public = Jwk::from_encoding_key(&key, Algorithm::ES256)?;
         let kid = public.thumbprint(ThumbprintHash::SHA256)?;
@@ -166,6 +166,8 @@ pub struct Audience {
     pub scopes: Vec<String>,
     /// The namespaces a token names, the first as the default.
     pub namespaces: Vec<String>,
+    /// Where the server reads a run's own pull secrets from; none, it takes none.
+    pub pull_secret_namespace: Option<String>,
     /// Whether its tokens need no sandbox, so a task may hold one: the server runs outside the
     /// loop pod.
     pub remote: bool,
@@ -181,6 +183,7 @@ impl Audience {
             cluster: cluster.clone(),
             scopes: server.scopes.clone(),
             namespaces: server.namespaces.clone(),
+            pull_secret_namespace: server.pull_secret_namespace.clone(),
             remote: matches!(server.hosting, crucible::deploy::servers::Hosting::Remote),
         })
     }
@@ -577,6 +580,9 @@ pub struct AgentGrant {
     /// The `namespaces` claim, the audience's namespaces; the first is also the `namespace`
     /// claim, the default.
     pub namespaces: Vec<String>,
+    /// The `pull_secrets` claim: the run's own pull Secrets the audience's server copies from,
+    /// each `name=registry`.
+    pub pull_secrets: Vec<String>,
 }
 
 /// A minted token. Never printed.
@@ -640,7 +646,7 @@ pub struct PeopleMetadata {
 /// A fresh random `jti`.
 pub fn token_id() -> Result<String, MintError> {
     let mut jti = [0u8; JTI_BYTES];
-    aws_lc_rs::rand::fill(&mut jti).map_err(|_| MintError::Random)?;
+    crucible_crypto::fill_random(&mut jti).map_err(|_| MintError::Random)?;
     Ok(crucible_contract::artifact::lower_hex(&jti))
 }
 
@@ -892,9 +898,18 @@ impl AgentIssuer {
             if let Some(workdir) = &grant.run.workdir {
                 map.insert("workdir".into(), json!(workdir));
             }
+            if let Some(workflow) = &grant.run.workflow {
+                map.insert("workflow".into(), json!(workflow));
+            }
+            if let Some(owner) = &grant.run.owner {
+                map.insert("owner".into(), json!(owner));
+            }
             if let Some(default) = grant.namespaces.first() {
                 map.insert("namespace".into(), json!(default));
                 map.insert("namespaces".into(), json!(grant.namespaces));
+            }
+            if !grant.pull_secrets.is_empty() {
+                map.insert("pull_secrets".into(), json!(grant.pull_secrets));
             }
         }
         let access_token = self.sign(&claims)?;
@@ -1436,6 +1451,7 @@ mod tests {
             owner: owner.map(str::to_string),
             sandbox_name: Some("ci-0123abcd".into()),
             workdir: Some("/sandbox/repo".into()),
+            workflow: Some("kueue-e2e".into()),
         }
     }
 
@@ -1504,6 +1520,7 @@ mod tests {
             audience: KUEUE.into(),
             scopes: vec![SCOPE_READ.into(), SCOPE_SUBMIT.into()],
             namespaces: namespaces.iter().map(|n| n.to_string()).collect(),
+            pull_secrets: Vec::new(),
         }
     }
 
@@ -1553,6 +1570,8 @@ mod tests {
                 "kube_cluster": "dev",
                 "sandbox": "ci-0123abcd",
                 "workdir": "/sandbox/repo",
+                "workflow": "kueue-e2e",
+                "owner": "team:ml",
                 "scope": "kueue.read kueue.submit",
                 "namespace": "crucible-kueue-e2e",
                 "namespaces": ["crucible-kueue-e2e", "team-b"],
@@ -1584,9 +1603,28 @@ mod tests {
         )
         .await;
         assert_ne!(a["jti"], b["jti"]);
-        for key in ["namespace", "namespaces", "queues", "role"] {
+        for key in ["namespace", "namespaces", "pull_secrets", "queues", "role"] {
             assert!(!a.contains_key(key), "{key}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_token_names_the_pull_secrets_its_run_brought() {
+        let spire = Spire::start().await;
+        let issuer = testing::issuer(&spire, &EcKey::generate());
+        let bringing = AgentGrant {
+            pull_secrets: vec![format!("{POD}-pull-0=quay.io/mine")],
+            ..grant(&["crucible-kueue-e2e"])
+        };
+        let claims = verified(
+            &issuer,
+            &issuer.mint(&bringing, now()).unwrap().access_token,
+        )
+        .await;
+        assert_eq!(
+            claims["pull_secrets"],
+            json!([format!("{POD}-pull-0=quay.io/mine")])
+        );
     }
 
     #[tokio::test]
@@ -1917,5 +1955,46 @@ mod tests {
             AgentIssuerConfig::from_lookup(lookup(&bad)),
             Err(ConfigError::Key { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn minted_run_tokens_carry_workflow_and_owner_claims() {
+        let key = EcKey::generate();
+        let issuer = AgentIssuer::new(
+            AgentIssuerConfig::from_lookup(lookup(&HashMap::from([
+                ("CONTROLLER_AGENT_ISSUER", ISSUER.to_string()),
+                ("CONTROLLER_AGENT_SIGNING_KEY", key.pem()),
+            ])))
+            .unwrap()
+            .unwrap(),
+            |_: &ClusterSpire| -> crucible_mcp_auth::jwks::Jwks { unreachable!() },
+        );
+        let team_grant = AgentGrant {
+            launcher: "mbonanni".into(),
+            actor: Actor::Task("repro".into()),
+            run: run(Some("user:mbonanni"), Some("team:perf")),
+            audience: KUEUE.into(),
+            scopes: vec!["kueue.submit".into()],
+            kube: RunIdentity {
+                user: "crucible:run:crucible-run-brave-otter".into(),
+                groups: vec!["crucible:runs".into()],
+            },
+            namespaces: vec!["team-e2e".into()],
+            pull_secrets: Vec::new(),
+        };
+        let minted = issuer.mint(&team_grant, now()).unwrap();
+        let claims = verified(&issuer, &minted.access_token).await;
+        assert_eq!(claims["sub"], "mbonanni");
+        assert_eq!(claims["workflow"], "kueue-e2e");
+        assert_eq!(claims["owner"], "team:perf");
+        assert!(!claims.contains_key("team"));
+
+        let user_grant = AgentGrant {
+            run: run(Some("user:mbonanni"), Some("user:mbonanni")),
+            ..team_grant
+        };
+        let minted = issuer.mint(&user_grant, now()).unwrap();
+        let claims = verified(&issuer, &minted.access_token).await;
+        assert_eq!(claims["owner"], "user:mbonanni");
     }
 }

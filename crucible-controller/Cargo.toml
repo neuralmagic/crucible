@@ -15,7 +15,9 @@ strum.workspace = true
 # The shared turn-result wire contract: the marker literals the scrapers match, the managed-by
 # selector, the Tier 1 envelope, and the AgentEvent NDJSON types the SSE relay reads — one
 # source of truth, no cross-crate "keep in sync" drift.
+crucible-ci = { path = "../crucible-ci" }
 crucible-contract = { path = "../crucible-contract", features = ["openapi"] }
+crucible-crypto = { path = "../crucible-crypto", features = ["jwt", "rcgen", "gcp"] }
 crucible = { path = "../crucible", default-features = false }
 crucible-vcs = { path = "../crucible-vcs" }
 # The cluster-boundary traits (PodDispatcher, ConfigMapApi) are async + used as `dyn`, which
@@ -33,7 +35,7 @@ toml = "1.1"
 forge = { path = "../forge" }
 # Reads a dispatch image's OCI config labels for the contract-version check (`contract.rs`); the
 # same client and version forge's digest pinning uses, so no new tree.
-oci-client = "0.18.0"
+oci-client = { version = "0.18.0", default-features = false, features = ["native-tls"] }
 crucible-capability = { path = "../capability", features = ["openapi"] }
 clap.workspace = true
 # Parses the cron expressions on `playbook_schedules`; `crate::schedules::cron` drives its field
@@ -57,7 +59,7 @@ tokio = { workspace = true, features = ["sync", "process", "signal"] }
 sqlx = { version = "0.9", default-features = false, features = [
     "runtime-tokio",
     "postgres",
-    "tls-rustls",
+    "tls-native-tls",
     "migrate",
     "macros",
     "json",
@@ -73,21 +75,18 @@ url = "2"
 ipnet = "2"
 # The daemon's pod watch (lane D only — no other crate needs the async kube client;
 # `forge::kube` is the sync, block_on-wrapped client the rest of the engine uses).
-kube = { workspace = true, features = ["client", "runtime", "rustls-tls"] }
+kube = { workspace = true, features = ["client", "runtime", "openssl-tls", "ws"] }
+secrecy = "0.10"
 k8s-openapi.workspace = true
 futures-util = "0.3"
 # Parse the rendered loop-pod YAML in the kube launch path (the maintained serde_yaml fork the
 # `crucible`/`forge` deploy renderers already use) so the launcher can stamp the issue-key
 # annotation/label before creating the Pod.
 serde_norway = "0.9"
-# rustls 0.23 needs a process-level CryptoProvider chosen explicitly when several are in the dep
-# tree (aws-lc-rs is, via aws-sdk) — installed once before the pod watch's first client connect,
-# same as `forge::kube`.
-rustls = "0.23"
 # Mints each isolated run gateway's CA, server, and client certificates.
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem"] }
 # Triage's GitHub client (async — crucible/src/scope.rs's `goal_from_issue` is the sync sibling).
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
 # The MCP host answers its own API calls by calling the api router as a `tower::Service` — the
 # same in-process `oneshot` the handler tests use (the bors pattern, no TCP), in production.
 tower = { version = "0.5", features = ["util"] }
@@ -104,16 +103,11 @@ http-body-util = "0.1"
 # Signs the GitHub App's RS256 JWT (github_app.rs) — the credential exchanged for the pack-PR
 # installation token — and the agent access tokens (agent_auth). The version crucible-mcp-auth
 # verifies with.
-jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
-# The OIDC relying party: discovery, the authorization-code + PKCE request, the token exchange, and
-# ID token validation against the issuer's JWKS. `default-features = false` drops its bundled
-# reqwest 0.12 — the HTTP calls run on this crate's own reqwest 0.13 client through the
-# `AsyncHttpClient` closure in `oidc::http_client`, so no second http/tls generation enters the tree.
-openidconnect = { version = "4", default-features = false }
+jsonwebtoken = { version = "11", default-features = false, features = ["use_pem"] }
 oauth2 = { version = "5", default-features = false }
 # The HTTP API (lane F): default features give the Json/Form extractors the frozen routes need
 # (API clients POST JSON).
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 # zstd for API responses, for clients that ask for it.
 tower-http = { version = "0.6", features = ["compression-gzip", "compression-zstd"] }
 # Server-side HTTP sessions (cookie id -> Postgres row) on the human surface. The store is pinned
@@ -132,20 +126,12 @@ rand = "0.10"
 petname = { version = "3", default-features = false, features = ["default-rng", "default-words"] }
 # Percent-encodes OIDC logout query strings and URL path segments.
 percent-encoding = "2"
-# AES-256-GCM for webhook secrets at rest, under the chart-mounted key. Already the crypto
-# provider under rustls and jsonwebtoken in this tree, so it adds no new build.
-aws-lc-rs = "1.18"
 # Evaluates webhook transforms (ADR-0055). Pinned to master by rev until a release carries
 # cel-rust#341, which makes `map` and `filter` linear.
 cel = { git = "https://github.com/cel-rust/cel-rust", rev = "92f4376e200124e8dbafe5323a69cbe6bc3765c6" }
-# Mints the ranker's Vertex access token from ADC (the crucible::openshell::provider pattern,
-# in-process here since ranking never shells out to a `claude` CLI the loop image doesn't carry).
-# genai's vertex adapter expects a pre-minted OAuth2 bearer (it does no ADC itself), so the mint
-# stays here and is injected through genai's ServiceTargetResolver.
-gcp_auth = { version = "0.12", optional = true }
 # The ranker's multi-provider LLM client (lane J2): Claude-on-Vertex and the OpenAI-compatible
 # custom-endpoint arm (vLLM/llm-d, wiremock in tests) behind one `exec_chat` interface.
-genai = { version = "0.7.0", optional = true }
+genai = { version = "0.7.0", optional = true, default-features = false, features = ["native-tls", "system-proxy"] }
 # The Prometheus client (the de-facto tikv crate, not the `metrics` facade): the controller
 # re-exports what it already ingests at `/metrics`. `default-features = false` drops the protobuf
 # exposition path — we serve only the text format the shared kube-prometheus-stack scrapes.
@@ -175,8 +161,8 @@ mime_guess = "2"
 # On-demand analytics sidecars (`GET /api/export/*.parquet`), replacing the SSG's parquet files so
 # DuckDB keeps reading over the API. Same version/features as `crucible`'s report.rs writer so the
 # on-disk format is identical (schema mirrored from report.rs — see `export.rs`).
-parquet = { version = "60.0.0", default-features = false, features = ["snap"] }
-parquet_derive = "60.0.0"
+parquet = { version = "60.2.0", default-features = false, features = ["snap"] }
+parquet_derive = "60.2.0"
 # Stream a downloaded artifact temp file back through axum without buffering it in memory (the
 # artifact proxy — session.jsonl can be tens of MB).
 tokio-util = { version = "0.7", features = ["io"] }
@@ -202,7 +188,7 @@ postgresql_embedded = { version = "0.22", default-features = false, features = [
 [features]
 # The machine-initiated scored lane: GitHub discovery and triage, ranking, scope proposal and its
 # approval gate, image builds, and scored loop runs. Off, the controller is the playbook engine.
-autoresearch = ["dep:genai", "dep:gcp_auth"]
+autoresearch = ["dep:genai"]
 # `DATABASE_URL=embedded`: the daemon runs its own Postgres under the state dir.
 embedded-db = ["dep:postgresql_embedded"]
 
@@ -220,7 +206,8 @@ tokio = { workspace = true, features = ["test-util"] }
 wiremock = "0.6"
 # The HTTPS stand-ins in the gateway and client-metadata tests. Already in the tree at this version
 # via kube's rustls stack.
-tokio-rustls = { version = "0.26", default-features = false }
+openssl = "0.10"
+tokio-openssl = "0.6"
 # UI-page and JSON-payload golden snapshots. "filters" redacts the rendered-at timestamps that
 # would otherwise make every page snapshot flaky.
 insta = { version = "1", features = ["filters"] }

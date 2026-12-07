@@ -1,6 +1,7 @@
 use crate::runs::workpod::dispatcher::{PodDispatcher, TerminalState, TurnPhase};
 use anyhow::{Context, Result};
 use k8s_openapi::NamespaceResourceScope;
+use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{ConfigMap, Pod, PodStatus, Secret, Service};
 use k8s_openapi::api::networking::v1::NetworkPolicy;
 use std::collections::BTreeSet;
@@ -61,6 +62,16 @@ impl PodDispatcher for KubePodDispatcher {
         Ok(())
     }
 
+    async fn delete_secret(&self, cluster: &str, namespace: &str, name: &str) -> Result<()> {
+        let client = self.clusters.client(cluster).await?;
+        let api: kube::Api<Secret> = kube::Api::namespaced(client, namespace);
+        match api.delete(name, &kube::api::DeleteParams::default()).await {
+            Ok(_) => Ok(()),
+            Err(kube::Error::Api(s)) if s.code == 404 => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("deleting Secret {namespace}/{name}")),
+        }
+    }
+
     async fn set_secret_value(
         &self,
         cluster: &str,
@@ -80,6 +91,25 @@ impl PodDispatcher for KubePodDispatcher {
         .await
         .with_context(|| format!("patching Secret {namespace}/{secret}"))?;
         Ok(())
+    }
+
+    async fn missing_secrets(
+        &self,
+        cluster: &str,
+        namespace: &str,
+        names: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
+        let client = self.clusters.client(cluster).await?;
+        let api: kube::Api<Secret> = kube::Api::namespaced(client, namespace);
+        let present: BTreeSet<String> = api
+            .list_metadata(&kube::api::ListParams::default())
+            .await
+            .with_context(|| format!("listing Secrets in {namespace}"))?
+            .items
+            .into_iter()
+            .filter_map(|secret| secret.metadata.name)
+            .collect();
+        Ok(names.difference(&present).cloned().collect())
     }
 
     async fn create_service(
@@ -160,6 +190,55 @@ impl PodDispatcher for KubePodDispatcher {
             return Ok(());
         }
         Ok(())
+    }
+
+    async fn delete_jobs(&self, cluster: &str, namespace: &str, selector: &str) -> Result<()> {
+        let client = self.clusters.client(cluster).await?;
+        let api: kube::Api<Job> = kube::Api::namespaced(client, namespace);
+        let found = api
+            .list(&kube::api::ListParams::default().labels(selector))
+            .await
+            .with_context(|| format!("listing Jobs in {namespace} matching {selector}"))?;
+        for job in found.items {
+            if job.metadata.deletion_timestamp.is_some() || job_ended(&job) {
+                continue;
+            }
+            let Some(name) = job.metadata.name else {
+                continue;
+            };
+            match api
+                .delete(&name, &kube::api::DeleteParams::background())
+                .await
+            {
+                Ok(_) => {}
+                Err(kube::Error::Api(s)) if s.code == 404 => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("deleting Job {namespace}/{name}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn active_job_label_values(
+        &self,
+        cluster: &str,
+        namespace: &str,
+        selector: &str,
+        label: &str,
+    ) -> Result<BTreeSet<String>> {
+        let client = self.clusters.client(cluster).await?;
+        let api: kube::Api<Job> = kube::Api::namespaced(client, namespace);
+        let found = api
+            .list(&kube::api::ListParams::default().labels(selector))
+            .await
+            .with_context(|| format!("listing Jobs in {namespace} matching {selector}"))?;
+        Ok(found
+            .items
+            .into_iter()
+            .filter(|job| job.metadata.deletion_timestamp.is_none() && !job_ended(job))
+            .filter_map(|job| job.metadata.labels?.remove(label))
+            .collect())
     }
 
     async fn selected_label_values(
@@ -254,6 +333,20 @@ impl PodDispatcher for KubePodDispatcher {
     async fn pod_namespace(&self, cluster: &str, hub_namespace: &str) -> Result<String> {
         self.clusters.pod_namespace(cluster, hub_namespace).await
     }
+
+    fn reaches(&self, cluster: &str) -> bool {
+        self.clusters.reaches(cluster)
+    }
+}
+
+fn job_ended(job: &Job) -> bool {
+    job.status
+        .as_ref()
+        .and_then(|s| s.conditions.as_ref())
+        .is_some_and(|cs| {
+            cs.iter()
+                .any(|c| (c.type_ == "Complete" || c.type_ == "Failed") && c.status == "True")
+        })
 }
 
 /// Delete every `K` in `namespace` matching `selector`, one by one: not every kind serves

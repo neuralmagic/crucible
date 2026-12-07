@@ -18,11 +18,10 @@ use crate::crucible::Direction;
 use crate::deadline::Deadline;
 use crate::plan::admission::Lane;
 use crate::plan::attempt::{Attempt, AttemptOutcome, own_note};
-use crate::plan::exec::TaskRunner;
 use crate::plan::ir::{Decider, Task, TaskKind, TaskName};
 use crate::plan::output::{Finished, Output, json_line, run_echoed};
+use crate::plan::task_runner::TaskRunner;
 use crucible_contract::TransportCause;
-use crucible_contract::inference::{ENV_INFERENCE, InferenceRole};
 
 /// Upstream results as JSON, set only while they fit [`INPUTS_ENV_MAX`].
 pub const INPUTS_ENV: &str = "CRUCIBLE_INPUTS";
@@ -52,6 +51,9 @@ pub struct ShellRunner {
     /// The MCP servers command and evaluate tasks reach with the tokens in their files, exported
     /// as [`crucible_contract::task_servers::ENV_TASK_SERVERS`].
     pub task_servers: Vec<crucible_contract::task_servers::TaskServer>,
+    /// What answers a model-decided route. `None` fails one, and leaves the decision client out
+    /// of a binary that never sets it.
+    pub model_route: Option<crate::plan::route::ModelRoute>,
 }
 
 impl TaskRunner for ShellRunner {
@@ -173,6 +175,7 @@ impl ShellRunner {
                 model,
                 effort,
                 sandbox,
+                ..
             } => {
                 if let Some(name) = sandbox {
                     return Attempt::failed(
@@ -212,6 +215,12 @@ impl ShellRunner {
                     cmd.env("CRUCIBLE_EFFORT", e.as_flag());
                 }
             }
+            TaskKind::Call { alias, .. } => {
+                return Attempt::failed(
+                    0.0,
+                    format!("call {alias} refused: this runner does not dispatch call targets"),
+                );
+            }
             TaskKind::Report {
                 template,
                 result,
@@ -245,30 +254,13 @@ impl ShellRunner {
                 questions,
                 decider: Decider::Model { min_confidence, .. },
             } => {
-                let inference = match crate::inference::from_process_env() {
-                    Ok(inference) => inference,
-                    Err(error) => return Attempt::failed(0.0, error.to_string()),
-                };
-                let Some(binding) = inference.binding(InferenceRole::Decision) else {
+                let Some(decide) = self.model_route else {
                     return Attempt::failed(
                         0.0,
-                        format!("{ENV_INFERENCE} holds no decision binding"),
+                        "model-decided route reached a runner that calls no model".to_string(),
                     );
                 };
-                let endpoint =
-                    match crucible_broker::decide::Endpoint::from_binding(binding, |name| {
-                        std::env::var(name).ok()
-                    }) {
-                        Ok(endpoint) => endpoint,
-                        Err(error) => return Attempt::failed(0.0, error.to_string()),
-                    };
-                return crate::plan::route::model_attempt(
-                    &endpoint,
-                    task,
-                    questions,
-                    *min_confidence,
-                    inputs,
-                );
+                return decide(task, questions, *min_confidence, inputs);
             }
             TaskKind::Route {
                 decider: Decider::Output { .. } | Decider::Human { .. },
@@ -498,7 +490,7 @@ mod tests {
         plan: &crate::plan::ir::ValidPlan,
         substrate: &Substrate,
         cfg: ExecCfg,
-        runner: &mut dyn crate::plan::exec::TaskRunner,
+        runner: &mut dyn crate::plan::task_runner::TaskRunner,
         on_result: impl FnMut(&crate::plan::ir::Task, &crate::plan::exec::TaskResult),
     ) -> crate::plan::exec::PlanOutcome {
         crate::plan::exec::execute(plan, substrate, cfg, runner, on_result)
@@ -514,6 +506,7 @@ mod tests {
             buildit_socket: None,
             github: false,
             task_servers: Vec::new(),
+            model_route: Some(crate::plan::route::model_attempt_from_env),
         }
     }
 
@@ -1380,6 +1373,8 @@ mod tests {
                 model: None,
                 effort: None,
                 sandbox: Some("bare".into()),
+                interactive: false,
+                keep_open: false,
             },
             depends_on: vec![],
             session: None,
@@ -1408,6 +1403,7 @@ mod tests {
             buildit_socket: None,
             github: false,
             task_servers: Vec::new(),
+            model_route: Some(crate::plan::route::model_attempt_from_env),
         };
         let a = r.run(&t, 1, &BTreeMap::new(), None);
         match a.outcome {
@@ -1428,6 +1424,8 @@ mod tests {
                 model: None,
                 effort: None,
                 sandbox: None,
+                interactive: false,
+                keep_open: false,
             },
             depends_on: vec![],
             session: None,
@@ -1464,6 +1462,8 @@ mod tests {
             model: None,
             effort: None,
             sandbox: None,
+            interactive: false,
+            keep_open: false,
         };
         let mut r = ShellRunner {
             agent_cmd: Some(show.into()),
@@ -1502,6 +1502,8 @@ mod tests {
             model: None,
             effort: None,
             sandbox: None,
+            interactive: false,
+            keep_open: false,
         };
         let mut r = ShellRunner {
             agent_cmd: Some(show.into()),
@@ -1534,6 +1536,8 @@ mod tests {
                 model: Some("codex".into()),
                 effort: None,
                 sandbox: None,
+                interactive: false,
+                keep_open: false,
             },
             depends_on: vec![],
             session: None,
@@ -1580,6 +1584,8 @@ mod tests {
                 model: None,
                 effort: None,
                 sandbox: None,
+                interactive: false,
+                keep_open: false,
             },
             depends_on: vec![],
             session: None,
@@ -1661,6 +1667,8 @@ mod tests {
                 model: None,
                 effort: None,
                 sandbox: None,
+                interactive: false,
+                keep_open: false,
             },
             depends_on: vec![],
             session: None,

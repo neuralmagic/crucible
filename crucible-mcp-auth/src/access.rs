@@ -88,6 +88,20 @@ pub trait AccessRules: Send + Sync {
 
 pub type ReviewFuture<'a> = Pin<Box<dyn Future<Output = Result<bool, ReviewError>> + Send + 'a>>;
 
+pub type HookFuture<'a> = Pin<Box<dyn Future<Output = Result<(), Refusal>> + Send + 'a>>;
+
+/// Server-provided async hook run on `tools/call` after policy rules and access review.
+pub trait CallHook: Send + Sync {
+    fn before_call<'a>(
+        &'a self,
+        principal: &'a Principal,
+        tool: &'a str,
+        args: &'a mut Map<String, Value>,
+    ) -> HookFuture<'a>;
+
+    fn filter_schema(&self, _tool: &str, _schema: &mut Map<String, Value>) {}
+}
+
 /// Why an [`AccessCheck`] was not decided.
 #[derive(Debug, thiserror::Error)]
 pub enum ReviewError {

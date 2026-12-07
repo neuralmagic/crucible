@@ -88,11 +88,6 @@ const SPOKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A connected client (in-cluster SA token when running in a pod, else the kubeconfig `kube-rs` resolves
 /// from `$KUBECONFIG`/`~/.kube/config`, the same precedence `kubectl` uses).
 async fn client() -> Result<Client> {
-    // rustls 0.23 won't auto-pick a CryptoProvider when several are linked (aws-lc-rs is, via aws-sdk),
-    // so choose one before the TLS handshake. Idempotent: a second install just returns Err, ignored.
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    }
     Client::try_default()
         .await
         .context("connecting to the Kubernetes API (in-cluster SA or kubeconfig)")
@@ -143,9 +138,6 @@ impl KubeTarget {
         else {
             return client().await;
         };
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
-            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        }
         let kubeconfig = match path {
             Some(p) => kube::config::Kubeconfig::read_from(p)
                 .with_context(|| format!("reading kubeconfig {}", p.display()))?,
@@ -655,14 +647,12 @@ pub fn free_gpus() -> Result<u32> {
         let c = client().await?;
         let nodes: Api<Node> = Api::all(c.clone());
         let pods: Api<Pod> = Api::all(c);
-        let nodes = nodes
-            .list(&ListParams::default())
-            .await
-            .context("listing nodes")?;
-        let running = pods
-            .list(&ListParams::default().fields("status.phase=Running"))
-            .await
-            .context("listing running pods")?;
+        let all = ListParams::default();
+        let running = ListParams::default().fields("status.phase=Running");
+        let (nodes, running) = tokio::try_join!(
+            async { nodes.list(&all).await.context("listing nodes") },
+            async { pods.list(&running).await.context("listing running pods") },
+        )?;
         Ok(sum_node_gpus(&nodes.items).saturating_sub(sum_pod_gpu_requests(&running.items)))
     })?
 }

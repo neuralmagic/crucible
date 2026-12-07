@@ -1,6 +1,7 @@
 #![allow(clippy::disallowed_macros)]
 
 use std::fmt;
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use regex::{Regex, RegexBuilder};
@@ -74,6 +75,82 @@ pub struct Page {
     pub truncated_head: bool,
 }
 
+/// Bytes `offset..next_offset` of a log, verbatim; `eof` once they reach its current end.
+#[derive(Debug, Serialize)]
+pub struct Chunk {
+    pub text: String,
+    pub offset: u64,
+    pub next_offset: u64,
+    pub eof: bool,
+}
+
+impl Chunk {
+    /// `read` holds the log from `offset`; more than `max` bytes of it means the log goes on.
+    pub fn new(offset: u64, read: &[u8], max: usize) -> Self {
+        let end = if read.len() <= max {
+            read.len()
+        } else {
+            (max.saturating_sub(3)..max)
+                .rev()
+                .find(|&i| read[i] & 0xC0 != 0x80)
+                .filter(|&i| {
+                    std::str::from_utf8(&read[i..max]).is_err_and(|e| e.error_len().is_none())
+                })
+                .filter(|&i| i > 0)
+                .unwrap_or(max)
+        };
+        Self {
+            text: String::from_utf8_lossy(&read[..end]).into_owned(),
+            offset,
+            next_offset: offset.saturating_add(u64::try_from(end).unwrap_or(u64::MAX)),
+            eof: end == read.len(),
+        }
+    }
+}
+
+/// Up to `len` bytes of `file` from `offset`.
+pub async fn read_at(file: &Path, offset: u64, len: u64) -> Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut f = tokio::fs::File::open(file)
+        .await
+        .with_context(|| format!("opening {}", file.display()))?;
+    f.seek(std::io::SeekFrom::Start(offset))
+        .await
+        .with_context(|| format!("seeking {} to {offset}", file.display()))?;
+    let mut read = Vec::new();
+    f.take(len)
+        .read_to_end(&mut read)
+        .await
+        .with_context(|| format!("reading {}", file.display()))?;
+    Ok(read)
+}
+
+/// Up to `len` bytes of `log` after its first `offset`, which are read and dropped as they come.
+pub async fn read_from(
+    log: impl futures_util::AsyncRead,
+    offset: u64,
+    len: u64,
+) -> std::io::Result<Vec<u8>> {
+    use futures_util::AsyncReadExt;
+    let mut log = std::pin::pin!(log);
+    let len = usize::try_from(len).unwrap_or(usize::MAX);
+    let (mut skipped, mut kept) = (0u64, Vec::new());
+    let mut buf = vec![0u8; 16 * 1024];
+    while kept.len() < len {
+        let n = log.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let skip = usize::try_from(offset - skipped)
+            .unwrap_or(usize::MAX)
+            .min(n);
+        skipped += skip as u64;
+        let rest = &buf[skip..n];
+        kept.extend_from_slice(&rest[..(len - kept.len()).min(rest.len())]);
+    }
+    Ok(kept)
+}
+
 pub struct Log {
     text: String,
     truncated_head: bool,
@@ -99,6 +176,27 @@ impl Log {
             text: String::from_utf8_lossy(&bytes).into_owned(),
             truncated_head,
         }
+    }
+
+    /// The query for the output of the step a failed build stopped at: the lines of the BuildKit
+    /// vertex that reported an `ERROR`, else every line from the last buildah `STEP`.
+    pub fn failed_step(&self) -> Option<Query> {
+        let vertex = self.text.lines().rev().find_map(|line| {
+            let (id, rest) = line.strip_prefix('#')?.split_once(' ')?;
+            let digits = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
+            (digits && rest.starts_with("ERROR:")).then_some(id)
+        });
+        if let Some(id) = vertex {
+            return Query::grep(&format!("^#{id} "), 0).ok();
+        }
+        let from_step = self
+            .text
+            .lines()
+            .rev()
+            .position(|line| line.starts_with("STEP "))?;
+        Some(Query::Tail {
+            lines: from_step + 1,
+        })
     }
 
     pub fn query(&self, query: &Query, max_bytes: usize) -> Page {
@@ -219,7 +317,7 @@ impl Budget {
 
 #[cfg(test)]
 mod tests {
-    use crate::logs::{Log, LogName, MAX_READ, Query};
+    use crate::logs::{Chunk, Log, LogName, MAX_READ, Query, read_at, read_from};
 
     fn log(text: &str) -> Log {
         Log::from_bytes(text.as_bytes().to_vec(), MAX_READ)
@@ -413,5 +511,147 @@ mod tests {
         assert!(exact.truncated_head);
         assert_eq!(exact.lines, "");
         assert_eq!(page(Log::last(Vec::new(), 9)).total_lines, 0);
+    }
+
+    #[test]
+    fn byte_chunks_end_on_a_character_boundary() {
+        let text = "aé€😀b".as_bytes();
+        let pages: Vec<(String, u64, bool)> = [(0, 2), (1, 2), (1, 3), (3, 4), (6, 4), (10, 4)]
+            .iter()
+            .map(|&(at, max)| {
+                let c = Chunk::new(at, &text[usize::try_from(at).unwrap()..], max);
+                (c.text, c.next_offset, c.eof)
+            })
+            .collect();
+        assert_eq!(
+            pages,
+            [
+                ("a".to_string(), 1, false),
+                ("é".to_string(), 3, false),
+                ("é".to_string(), 3, false),
+                ("€".to_string(), 6, false),
+                ("😀".to_string(), 10, false),
+                ("b".to_string(), 11, true),
+            ]
+        );
+        let cut = Chunk::new(0, &"€".as_bytes()[..2], 1024);
+        assert_eq!(
+            (cut.text.as_str(), cut.next_offset, cut.eof),
+            ("\u{fffd}", 2, true)
+        );
+        let ends_cut = Chunk::new(0, &"a€".as_bytes()[..3], 1024);
+        assert_eq!(
+            (ends_cut.text.as_str(), ends_cut.next_offset, ends_cut.eof),
+            ("a\u{fffd}", 3, true)
+        );
+        for bad in [0xC0, 0xF5, 0xF7] {
+            let c = Chunk::new(0, &[b'a', b'b', bad, b'c', b'd'], 3);
+            assert_eq!(
+                (c.text.as_str(), c.next_offset, c.eof),
+                ("ab\u{fffd}", 3, false),
+                "{bad:#x}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_log_drops_its_skipped_prefix_across_reads() {
+        let whole: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        for (offset, len) in [
+            (0, 10),
+            (16_383, 2),
+            (16_384, 40_000),
+            (99_990, 50),
+            (200_000, 5),
+        ] {
+            let got = read_from(futures_util::io::Cursor::new(&whole), offset, len)
+                .await
+                .unwrap();
+            let start = usize::try_from(offset).unwrap().min(whole.len());
+            let end = (start + usize::try_from(len).unwrap()).min(whole.len());
+            assert_eq!(got, whole[start..end], "{offset}+{len}");
+        }
+        let endless =
+            futures_util::io::AsyncReadExt::take(futures_util::io::repeat(b'x'), u64::MAX);
+        let far = read_from(endless, 1 << 30, 4).await.unwrap();
+        assert_eq!(far, b"xxxx");
+    }
+
+    #[tokio::test]
+    async fn paging_a_kept_log_by_offset_returns_all_of_it_verbatim() {
+        let mut whole = "first line\n".to_string();
+        whole.push_str(&format!("{}é\n", "long".repeat(50_000)));
+        while u64::try_from(whole.len()).unwrap() <= MAX_READ + 4096 {
+            whole.push_str("€ filler line\n");
+        }
+        whole.push_str("last line, no newline");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("build.log");
+        std::fs::write(&file, &whole).unwrap();
+        for max in [1024, 65_536] {
+            let (mut got, mut offset, mut calls) = (String::new(), 0, 0);
+            loop {
+                let read = read_at(&file, offset, u64::try_from(max).unwrap() + 1)
+                    .await
+                    .unwrap();
+                let chunk = Chunk::new(offset, &read, max);
+                assert!(chunk.text.len() <= max);
+                assert_eq!(chunk.offset, offset);
+                got.push_str(&chunk.text);
+                offset = chunk.next_offset;
+                calls += 1;
+                if chunk.eof {
+                    break;
+                }
+            }
+            assert_eq!(got, whole);
+            assert_eq!(offset, u64::try_from(whole.len()).unwrap());
+            assert!(calls > whole.len() / max);
+        }
+        let past = read_at(&file, u64::try_from(whole.len()).unwrap() + 9, 1025)
+            .await
+            .unwrap();
+        let chunk = Chunk::new(u64::try_from(whole.len()).unwrap() + 9, &past, 1024);
+        assert_eq!((chunk.text.as_str(), chunk.eof), ("", true));
+    }
+
+    #[test]
+    fn a_failed_buildkit_build_points_at_its_erroring_vertex() {
+        let log = log("#5 [base 1/2] FROM busybox\n\
+             #7 [base 2/2] RUN make\n\
+             #5 DONE 0.1s\n\
+             #7 0.20 cc -c a.c\n\
+             #7 0.31 a.c:3: error: expected ';'\n\
+             #7 ERROR: process \"/bin/sh -c make\" did not complete successfully: exit code: 2\n\
+             ------\n\
+              > [base 2/2] RUN make:\n\
+             Dockerfile:2\n\
+             error: failed to solve\n");
+        let step = log.failed_step().unwrap();
+        assert_eq!(
+            log.query(&step, 1024).lines,
+            "2:#7 [base 2/2] RUN make\n\
+             --\n\
+             4:#7 0.20 cc -c a.c\n\
+             5:#7 0.31 a.c:3: error: expected ';'\n\
+             6:#7 ERROR: process \"/bin/sh -c make\" did not complete successfully: exit code: 2\n"
+        );
+    }
+
+    #[test]
+    fn a_failed_buildah_build_points_at_its_last_step() {
+        let log = log("$ buildah bud\n\
+             STEP 1/2: FROM busybox\n\
+             STEP 2/2: RUN make\n\
+             a.c:3: error: expected ';'\n\
+             Error: building at STEP \"RUN make\": exit status 2\n");
+        let step = log.failed_step().unwrap();
+        assert_eq!(
+            log.query(&step, 1024).lines,
+            "3:STEP 2/2: RUN make\n\
+             4:a.c:3: error: expected ';'\n\
+             5:Error: building at STEP \"RUN make\": exit status 2\n"
+        );
+        assert!(self::log("$ setup\nfailed\n").failed_step().is_none());
     }
 }

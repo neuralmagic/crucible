@@ -556,6 +556,50 @@ mod tests {
                 "0086_run_git_token_minted_at.sql",
                 "36665cefe94bdc1253f5c5c3d13207a4b358437b843c6dfa3666953d1242e97e",
             ),
+            (
+                "0087_pending_overrides.sql",
+                "39840a02f05c140b92fd5adbc5c6b8980631e62b0ecae752626d76c23ae3b628",
+            ),
+            (
+                "0088_launch_test_cursor.sql",
+                "af16ad3ccfe8fc97067cf24431cf50a2e4d443cbf9be0d7d2df1b743aa42f82e",
+            ),
+            (
+                "0089_provider_model_limits.sql",
+                "2fd25ea8019061ab5497dee21f52b5469a0645fd470903047df69461dda6c6ea",
+            ),
+            (
+                "0090_run_pull_secrets.sql",
+                "5c73dcde4786b981f93fd62df7561512583cc6e192939d27cff3d4f3a0d040ad",
+            ),
+            (
+                "0091_provider_model_prices.sql",
+                "5ce4bc74c9d964ce9367ec20ef48e02a2d63c1e5500c6ecac2dc92a55ac2d669",
+            ),
+            (
+                "0092_call_target_runs.sql",
+                "a3aa9b0e5edd435bb0ea3f1bdff5dc7432af1047c88292626c0be8561d4da9ad",
+            ),
+            (
+                "0093_forge_links.sql",
+                "5df4dd13b9061b783658d7e3f29ef3ab06390582f2c3a404cd1e2ce191c4cab5",
+            ),
+            (
+                "0094_gitlab_call_kind.sql",
+                "51c01c7644ab6d9569b0eca454678d6092e5c6764c75f31e519e2d35680b19c0",
+            ),
+            (
+                "0095_call_next_poll.sql",
+                "a007abf25510b4ad65a75572e503723e6c77169294c42185a2a2ad1ce8e68e3a",
+            ),
+            (
+                "0096_call_cancel_attempts.sql",
+                "cf14cc50eca8eec0a11d7c8e354173317bbff71e81c8aaa3b327017184c63875",
+            ),
+            (
+                "0097_call_credentials.sql",
+                "e287de956f309fea10e64a2a2141fe3910f35cb308d95fe4763d6cf762b7c2bd",
+            ),
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
         for (name, want) in pinned {

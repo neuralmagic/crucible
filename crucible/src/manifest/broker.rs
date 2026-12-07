@@ -48,6 +48,8 @@ pub struct BrokerCfg {
     /// The build *target* (`FORGE_*`: registry, push authfile, deploy name) is the loop pod's env.
     #[serde(default)]
     pub build: bool,
+    #[serde(default)]
+    pub log: crate::manifest::McpLog,
 }
 
 impl Default for BrokerCfg {
@@ -59,6 +61,7 @@ impl Default for BrokerCfg {
             name: default_broker_name(),
             bin: String::new(),
             build: false,
+            log: crate::manifest::McpLog::default(),
         }
     }
 }
@@ -287,6 +290,28 @@ mod tests {
         let m: Manifest = toml::from_str(toml_str).expect("parses");
         assert!(m.agent.broker.url.is_none());
         assert!(m.agent.broker.enabled);
+        assert_eq!(m.agent.broker.log, crate::manifest::McpLog::Warn);
+    }
+
+    #[test]
+    fn broker_cfg_log_override_parses_from_toml() {
+        let toml_str = r#"
+            [repo]
+            path = "."
+            [agent]
+            backend = "openshell"
+            goal = "test"
+            [agent.broker]
+            enabled = true
+            bin = "my-broker"
+            log = "info"
+            [judge]
+            measure_cmd = "./m"
+            direction = "higher"
+            objective = "x"
+        "#;
+        let m: Manifest = toml::from_str(toml_str).expect("parses");
+        assert_eq!(m.agent.broker.log, crate::manifest::McpLog::Info);
     }
 
     #[test]

@@ -177,6 +177,15 @@ pub enum WorkflowError {
     ReviseOutsidePlaybook { task: String },
     #[error("task {task:?} decides a loop, which only a playbook runs")]
     LoopOutsidePlaybook { task: String },
+    #[error("call task {task:?} is refused in an autoresearch workflow")]
+    CallInAutoresearch { task: String },
+    #[error(
+        "call task {task:?} is in the revise loop of {reviewer:?}; a call dispatches a run of its \
+         own and cannot be sent back"
+    )]
+    CallInReviseLoop { task: String, reviewer: String },
+    #[error("call task {task:?} is bound to session {session:?}; a call has no session")]
+    CallInSession { task: String, session: String },
     #[error("task {task:?} declares history, which only a playbook launched in a series receives")]
     HistoryOutsidePlaybook { task: String },
     #[error(
@@ -342,6 +351,36 @@ impl WorkflowCfg {
             return Err(WorkflowError::RouteInAutoresearch {
                 task: task.name.0.clone(),
             });
+        }
+
+        let is_call = |task: &Task| matches!(task.task, TaskKind::Call { .. });
+        if self.workflow_type == WorkflowType::Autoresearch
+            && let Some(task) = self.tasks.iter().find(|task| is_call(task))
+        {
+            return Err(WorkflowError::CallInAutoresearch {
+                task: task.name.0.clone(),
+            });
+        }
+        if let Some(task) = self.tasks.iter().find(|task| is_call(task))
+            && let Some(session) = &task.session
+        {
+            return Err(WorkflowError::CallInSession {
+                task: task.name.0.clone(),
+                session: session.clone(),
+            });
+        }
+        for reviewer in &self.tasks {
+            let Some(revise) = &reviewer.revise else {
+                continue;
+            };
+            if let Some(task) = self.tasks.iter().find(|task| {
+                is_call(task) && (task.name == reviewer.name || revise.tasks.contains(&task.name))
+            }) {
+                return Err(WorkflowError::CallInReviseLoop {
+                    task: task.name.0.clone(),
+                    reviewer: reviewer.name.0.clone(),
+                });
+            }
         }
 
         if self.workflow_type != WorkflowType::Playbook
@@ -535,6 +574,21 @@ impl WorkflowCfg {
             }
         }
         Ok(())
+    }
+
+    pub fn has_interactive_tasks(&self) -> bool {
+        self.tasks.iter().any(|t| {
+            matches!(
+                t.task,
+                TaskKind::Agent {
+                    interactive: true,
+                    ..
+                } | TaskKind::Agent {
+                    keep_open: true,
+                    ..
+                }
+            )
+        })
     }
 
     /// The graph one playbook run executes: these tasks and params, admitted under the playbook

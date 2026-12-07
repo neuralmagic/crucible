@@ -614,15 +614,17 @@ function SecretDetail({
               }}
               options={projectionKindOptions(secret.kind)}
             />
-            <TextField
-              id="bind-projection"
-              label={form.projectionKind === 'env' ? 'Variable name' : 'File path'}
-              mono
-              required
-              value={form.projection}
-              onChange={(projection) => { setBindForm({ ...form, projection }); }}
-              error={form.projection.length > 0 ? (bindProblems.get('projection') ?? null) : null}
-            />
+            {form.projectionKind !== 'call' && (
+              <TextField
+                id="bind-projection"
+                label={form.projectionKind === 'env' ? 'Variable name' : 'File path'}
+                mono
+                required
+                value={form.projection}
+                onChange={(projection) => { setBindForm({ ...form, projection }); }}
+                error={form.projection.length > 0 ? (bindProblems.get('projection') ?? null) : null}
+              />
+            )}
             {secret.mode === 'reference' && (
               <PasswordField
                 id="bind-vault-token"

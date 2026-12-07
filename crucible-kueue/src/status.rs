@@ -124,6 +124,39 @@ pub fn readiness(object: &Value, rollup: &Rollup) -> Readiness {
     }
 }
 
+/// An LLMInferenceService reports no replica counts: it wants its decode and prefill replicas,
+/// `ready_decode` and `ready_prefill` of them are ready, and it is ready once KServe's `Ready`
+/// condition holds too.
+pub fn llm_service_readiness(
+    object: &Value,
+    ready_decode: i64,
+    ready_prefill: i64,
+    rollup: &Rollup,
+) -> Readiness {
+    let count = |ptr: &str| object.pointer(ptr).and_then(Value::as_i64).unwrap_or(1);
+    let decode_replicas = count("/spec/replicas");
+    let prefill_replicas = object
+        .pointer("/spec/prefill")
+        .and_then(Value::as_object)
+        .map_or(0, |_| count("/spec/prefill/replicas"));
+    let replicas = decode_replicas + prefill_replicas;
+    let kserve_ready = object
+        .pointer("/status/conditions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|c| c["type"] == "Ready" && c["status"] == "True");
+    Readiness {
+        ready: replicas > 0
+            && ready_decode >= decode_replicas
+            && ready_prefill >= prefill_replicas
+            && kserve_ready
+            && rollup.headline.phase == Phase::Admitted,
+        replicas,
+        ready_replicas: ready_decode + ready_prefill,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Rollup {
     #[serde(flatten)]
@@ -182,6 +215,47 @@ mod tests {
             counts: BTreeMap::new(),
         };
         readiness(&object, &rollup)
+    }
+
+    #[test]
+    fn an_inference_service_is_ready_once_kserve_and_every_decode_and_prefill_pod_are() {
+        let rollup = |phase| Rollup {
+            headline: PhaseReport {
+                phase,
+                reason: String::new(),
+                message: String::new(),
+            },
+            counts: BTreeMap::new(),
+        };
+        let svc = |ready: &str| {
+            serde_json::json!({"spec": {"replicas": 2, "prefill": {"replicas": 1}},
+                "status": {"conditions": [{"type": "Ready", "status": ready}]}})
+        };
+        let admitted = rollup(Phase::Admitted);
+        assert_eq!(
+            llm_service_readiness(&svc("True"), 2, 1, &admitted),
+            Readiness {
+                ready: true,
+                replicas: 3,
+                ready_replicas: 3
+            }
+        );
+        assert!(!llm_service_readiness(&svc("True"), 3, 0, &admitted).ready);
+        assert!(!llm_service_readiness(&svc("True"), 1, 1, &admitted).ready);
+        assert!(!llm_service_readiness(&svc("False"), 2, 1, &admitted).ready);
+        assert!(!llm_service_readiness(&svc("True"), 2, 1, &rollup(Phase::Pending)).ready);
+        let null_prefill = serde_json::json!({
+            "spec": {"replicas": 2, "prefill": null},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]}
+        });
+        assert_eq!(
+            llm_service_readiness(&null_prefill, 2, 0, &admitted),
+            Readiness {
+                ready: true,
+                replicas: 2,
+                ready_replicas: 2
+            }
+        );
     }
 
     #[test]

@@ -26,13 +26,6 @@ pub struct DescVars {
     pub profile_motivation: Option<String>,
     /// Example `target` values for a multi-component rig. `BROKER_DESC_PROFILE_TARGET_EXAMPLE`.
     pub profile_target_example: Option<String>,
-    /// The JIRA projects the search guidance names, in the order to list them.
-    /// `BROKER_JIRA_PROJECTS` (comma/whitespace separated).
-    pub jira_projects: Vec<String>,
-    /// Example JQL for `jira_search`. `BROKER_DESC_JIRA_JQL_EXAMPLE`.
-    pub jira_jql_example: Option<String>,
-    /// Example issue key for `jira_get_issue`. `BROKER_DESC_JIRA_KEY_EXAMPLE`.
-    pub jira_key_example: Option<String>,
 }
 
 impl DescVars {
@@ -43,16 +36,6 @@ impl DescVars {
             profile_backend: env_nonempty("BROKER_DESC_PROFILE_BACKEND"),
             profile_motivation: env_nonempty("BROKER_DESC_PROFILE_MOTIVATION"),
             profile_target_example: env_nonempty("BROKER_DESC_PROFILE_TARGET_EXAMPLE"),
-            jira_projects: env_nonempty("BROKER_JIRA_PROJECTS")
-                .map(|s| {
-                    s.split(|c: char| c == ',' || c.is_whitespace())
-                        .filter(|p| !p.is_empty())
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            jira_jql_example: env_nonempty("BROKER_DESC_JIRA_JQL_EXAMPLE"),
-            jira_key_example: env_nonempty("BROKER_DESC_JIRA_KEY_EXAMPLE"),
         }
     }
 
@@ -65,8 +48,6 @@ impl DescVars {
             ("profile", self.profile()),
             ("profile_query", self.profile_query()),
             ("codegen_build", self.codegen_build()),
-            ("jira_search", self.jira_search()),
-            ("jira_get_issue", self.jira_get_issue()),
         ]
     }
 
@@ -170,54 +151,6 @@ impl DescVars {
              can fetch_log it to watch progress."
         )
     }
-
-    fn jira_search(&self) -> String {
-        let jql = self
-            .jira_jql_example
-            .as_deref()
-            .unwrap_or("project = PROJ AND labels = my-team");
-        let scope = match prose_list(&self.jira_projects) {
-            Some(list) => format!(
-                "When gathering context for a goal, the projects of interest are {list} — scope \
-                 your JQL to these rather than the whole instance. "
-            ),
-            None => String::new(),
-        };
-        let (noun, example_project) = match self.jira_projects.first() {
-            Some(first) => ("These RFEs are", first.as_str()),
-            None => ("Issues here may be", "internal"),
-        };
-        format!(
-            "Search JIRA by JQL (read-only, mediated — the broker holds the credentials, you \
-             never see a token). Pass `jql` (e.g. `{jql}`) and an optional `limit`. Returns \
-             COMPACT rows {{key, summary, type, status, labels}} — call jira_get_issue for \
-             detail. {scope}Returns {{\"status\":\"disabled\"}} when JIRA isn't configured. \
-             {noun} AUTHORITATIVE for feature requirements but INTERNAL: reason about them \
-             freely in your thinking and notes, but NEVER reference the internal SOURCE in \
-             anything public — not the project key, epic name, ticket key, title, or a quote — \
-             in code comments, commit messages, PR/issue bodies, or summaries. Don't even write \
-             'the {example_project} epic requires X'; state X as an engineering requirement on \
-             its own merits. Public artifacts attribute only public sources (upstream RFCs/PRs, \
-             the code)."
-        )
-    }
-
-    fn jira_get_issue(&self) -> String {
-        let key = self.jira_key_example.as_deref().unwrap_or("PROJ-1234");
-        format!(
-            "Fetch one JIRA issue by key (read-only, mediated). Pass `issue_key` (e.g. `{key}`). \
-             Returns a CURATED record by default — summary/status/type/priority/labels/ \
-             components/description plus the custom fields that matter (intelligence_requested, \
-             target_version, team, epic_link, product_manager, RICE/reach/confidence/effort, \
-             release_type, sfdc_cases_links, blocked), with null fields omitted. Set `raw=true` \
-             for the full untouched issue when you need a field the curated view drops. \
-             {{\"status\":\"disabled\"}} when JIRA isn't configured. The issue is AUTHORITATIVE \
-             for requirements but INTERNAL — reason about it freely, but never name the internal \
-             source (project/epic/ticket key, title, quote) in public artifacts (code comments, \
-             commit messages, PR/issue bodies, summaries); state requirements on their own \
-             merits, attributing only public sources."
-        )
-    }
 }
 
 /// Overwrite the routed tools' descriptions with the rendered ones. Applied once at server
@@ -235,16 +168,6 @@ fn env_nonempty(k: &str) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-}
-
-/// `a`, `a and b`, or `a, b, and c` (the serial-comma list the guidance sentence wants).
-fn prose_list(items: &[String]) -> Option<String> {
-    match items {
-        [] => None,
-        [one] => Some(one.clone()),
-        [a, b] => Some(format!("{a} and {b}")),
-        [head @ .., last] => Some(format!("{}, and {last}", head.join(", "))),
-    }
 }
 
 #[cfg(test)]
@@ -282,18 +205,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prose_list_uses_the_serial_comma() {
-        let items = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(prose_list(&items(&[])), None);
-        assert_eq!(prose_list(&items(&["A"])).as_deref(), Some("A"));
-        assert_eq!(prose_list(&items(&["A", "B"])).as_deref(), Some("A and B"));
-        assert_eq!(
-            prose_list(&items(&["A", "B", "C"])).as_deref(),
-            Some("A, B, and C")
-        );
-    }
-
     /// A flavored render lands the phrases where the templates put them (the exact internal
     /// deployment strings are byte-pinned by a test that never ships in the public export).
     #[test]
@@ -304,9 +215,6 @@ mod tests {
             profile_backend: Some("Router/pprof".into()),
             profile_motivation: Some("in the noise (the gate can't isolate it)".into()),
             profile_target_example: Some("`alpha` or `beta`".into()),
-            jira_projects: vec!["AAA".into(), "BBB".into()],
-            jira_jql_example: Some("project = AAA AND labels = x".into()),
-            jira_key_example: Some("AAA-42".into()),
         };
         let get = |name: &str| {
             vars.rendered()
@@ -323,10 +231,5 @@ mod tests {
         assert!(get("profile").contains("pass `target` (e.g. `alpha` or `beta`) to pick"));
         assert!(get("profile_query").contains("for the Router/pprof backend:"));
         assert!(get("codegen_build").starts_with("Build your CURRENT Upstream workspace edits"));
-        let search = get("jira_search");
-        assert!(search.contains("(e.g. `project = AAA AND labels = x`)"));
-        assert!(search.contains("the projects of interest are AAA and BBB — scope"));
-        assert!(search.contains("'the AAA epic requires X'"));
-        assert!(get("jira_get_issue").contains("(e.g. `AAA-42`)"));
     }
 }

@@ -9,7 +9,7 @@ pub(crate) mod run;
 pub(crate) mod scored;
 pub(crate) mod selftest;
 pub(crate) mod setup;
-pub(crate) mod workspace;
+pub(crate) use crucible::workspace;
 
 use crate::args::Args;
 #[cfg(feature = "autoresearch")]
@@ -68,6 +68,10 @@ pub(crate) enum Cmd {
         /// Every declared variant is parsed and validated, and its graph compiled, either way.
         #[arg(long, value_name = "NAME")]
         variant: Option<crate::manifest::variant::VariantName>,
+        /// The engine binary the check answers for. `runner` also fails a pack `crucible-runner`
+        /// refuses: a task that asks a model, a required human decision, `[workflow].servers`.
+        #[arg(long, value_enum, default_value_t, conflicts_with = "parse_only")]
+        engine: check::Engine,
         /// Also validate a deploy profile's cluster wiring: the named [measure].cluster resolves
         /// against the fleet file, its secret name is non-empty, no bastion (not implemented yet),
         /// and, live, the sandbox SA cannot read the spoke kubeconfig Secret in the loop namespace.
@@ -107,6 +111,13 @@ pub(crate) enum Cmd {
     Plan {
         #[command(subcommand)]
         action: PlanAction,
+    },
+    #[command(
+        about = "Starlark libraries a pack pins under `[deps]` and vendors under `deps/<name>/`."
+    )]
+    Deps {
+        #[command(subcommand)]
+        action: DepsAction,
     },
     /// Print the loop's control states: the transition table the driver runs on, as the
     /// reference page (`docs/loop-states.md` is generated from it), as Graphviz dot (the
@@ -209,6 +220,24 @@ pub(crate) struct FlowArgs {
     pub out: PathBuf,
 }
 
+/// `crucible deps vendor`.
+#[derive(clap::Subcommand)]
+pub(crate) enum DepsAction {
+    #[command(
+        about = "Write each `[deps]` entry under `deps/<name>/` at its pinned commit, and pin the commit and tree of any entry that has none."
+    )]
+    Vendor {
+        #[arg(
+            long,
+            default_value = ".",
+            help = "The pack directory holding `crucible.toml`."
+        )]
+        pack: PathBuf,
+        #[arg(long, help = "Resolve each entry's `rev` again and move its pin.")]
+        update: bool,
+    },
+}
+
 /// `crucible plan <show|run>`: compile and inspect a plan, or execute one.
 #[derive(clap::Subcommand)]
 pub(crate) enum PlanAction {
@@ -269,6 +298,29 @@ pub(crate) enum PlanAction {
         #[arg(long)]
         file: PathBuf,
     },
+    #[command(
+        about = "Rewrite deprecated workflow DSL syntax in a Starlark source file and verify the compiled graph is unchanged."
+    )]
+    Migrate {
+        #[arg(long, help = "The workflow source to migrate.")]
+        file: PathBuf,
+        #[arg(
+            long,
+            conflicts_with = "check",
+            help = "Write the migrated source back to --file in place instead of printing to stdout."
+        )]
+        write: bool,
+        #[arg(
+            long,
+            help = "Exit non-zero if --file has pending migrations, without modifying it."
+        )]
+        check: bool,
+        #[arg(
+            long,
+            help = "Skip compiling before and after to check IR equivalence (for library modules without a workflow() call)."
+        )]
+        skip_verify: bool,
+    },
     /// Print a frozen pack's resolved output bounds and capability disclosure as JSON, computed
     /// without executing any pack content. The controller extracts this to show an approver what
     /// a pack may write and what it can reach.
@@ -287,69 +339,120 @@ pub(crate) enum PlanAction {
     /// Execute a plan with the shell runner: `command` tasks run as real subprocesses,
     /// `agent` tasks run `--agent-cmd` (the command-backend stand-in). Exits nonzero when
     /// the plan does not reach a valid verdict.
-    Run {
-        /// The plan file to execute. Omit it to build the plan from `--manifest`'s own
-        /// `[workflow]`, which is how a playbook runs: the pack names its graph and the engine
-        /// compiles it per run.
-        #[arg(long, required_unless_present = "manifest")]
-        file: Option<PathBuf>,
-        /// A parameter value, `name=value`, repeatable. What the pack's `params` block declares
-        /// is what it accepts; `crucible plan params --file <source>` prints the schema. Only a
-        /// `--manifest` run compiles a graph, so a precompiled `--file` plan takes none.
-        #[arg(long = "param", value_name = "NAME=VALUE", conflicts_with = "file")]
-        params: Vec<String>,
-        /// Total cost ceiling for the run, in USD. A playbook must be given one: its source may
-        /// not declare a limit its operator set.
-        #[arg(long)]
-        max_cost: Option<f64>,
-        /// Total wall-clock ceiling for the run (`90s`, `30m`, `2h`). A playbook must be given
-        /// one, for the same reason.
-        #[arg(long)]
-        max_time: Option<String>,
-        /// Substrate capabilities (repeatable). `any`-needs tasks always run.
-        #[arg(long = "cap")]
-        caps: Vec<String>,
-        /// Stand-in command for agent tasks; receives CRUCIBLE_PROMPT / _HARNESS / _MODEL /
-        /// _EFFORT in env. Without it, agent tasks are refused.
-        #[arg(long, conflicts_with = "manifest")]
-        agent_cmd: Option<String>,
-        /// Run agent tasks through the real harness path using this manifest's `[agent]`
-        /// config (workspace set up exactly as a loop run). Command tasks run in the
-        /// workspace.
-        #[arg(long)]
-        manifest: Option<PathBuf>,
-        /// OpenShell compute driver for an agent task's sandbox: `podman` (default, nests it
-        /// beside the runner) or `kubernetes` (schedules it as a sibling pod in-cluster). Fixed
-        /// per deployment, so a rendered wrapper passes it; the manifest cannot declare it.
-        #[arg(long, value_enum, default_value_t = openshell::gateway::ComputeDriver::Podman)]
-        compute_driver: openshell::gateway::ComputeDriver,
-        /// The harness every agent task runs, replacing the manifest's `[agent].harness`. A task
-        /// that pins its own harness keeps it. Only a `--manifest` run has an agent to replace.
-        #[arg(long, value_enum, requires = "manifest")]
-        harness: Option<crate::knobs::Harness>,
-        /// The model every agent task asks for, replacing the manifest's `[agent].model`. A task
-        /// that pins its own model keeps it.
-        #[arg(long, requires = "manifest")]
-        model: Option<String>,
-        /// Continue the playbook run the manifest's state dir holds: tasks its session log
-        /// settled are not dispatched again, and its spend and elapsed time count against the
-        /// ceilings. The graph compiled now must be the one the run started with.
-        #[arg(long, requires = "manifest")]
-        resume: bool,
-        /// The `[variant.<name>]` of the manifest to read; the base manifest without it.
-        #[arg(long, value_name = "NAME", requires = "manifest")]
-        variant: Option<crate::manifest::variant::VariantName>,
-        /// Rerun a finished playbook run: the tasks `--from` names, everything downstream of
-        /// them, and every task the run did not pass run again; every other task is reused with
-        /// its output, files, and commits. PARENT is that run's state directory, or its evidence
-        /// on the controller (`https://controller/api/evidence/runs/<id>`), fetched with the run token in
-        /// CRUCIBLE_POD_TOKEN or a person's CONTROLLER_API_TOKEN.
-        #[arg(long, value_name = "PARENT", requires = "manifest")]
-        rerun_of: Option<crucible::plan::rerun::ParentRef>,
-        /// A task the rerun dispatches again, with everything downstream of it. Repeatable.
-        #[arg(long, value_name = "TASK", requires = "rerun_of")]
-        from: Vec<String>,
-    },
+    Run(Box<PlanRunArgs>),
+}
+
+#[derive(clap::Args)]
+pub(crate) struct PlanRunArgs {
+    /// The plan file to execute. Omit it to build the plan from `--manifest`'s own
+    /// `[workflow]`, which is how a playbook runs: the pack names its graph and the engine
+    /// compiles it per run.
+    #[arg(long, required_unless_present = "manifest")]
+    pub file: Option<PathBuf>,
+    /// A parameter value, `name=value`, repeatable. What the pack's `params` block declares
+    /// is what it accepts; `crucible plan params --file <source>` prints the schema. Only a
+    /// `--manifest` run compiles a graph, so a precompiled `--file` plan takes none.
+    #[arg(long = "param", value_name = "NAME=VALUE", conflicts_with = "file")]
+    pub params: Vec<String>,
+    /// Total cost ceiling for the run, in USD. A playbook must be given one: its source may
+    /// not declare a limit its operator set.
+    #[arg(long)]
+    pub max_cost: Option<f64>,
+    /// Total wall-clock ceiling for the run (`90s`, `30m`, `2h`). A playbook must be given
+    /// one, for the same reason.
+    #[arg(long)]
+    pub max_time: Option<String>,
+    /// Substrate capabilities (repeatable). `any`-needs tasks always run.
+    #[arg(long = "cap")]
+    pub caps: Vec<String>,
+    /// Stand-in command for agent tasks; receives CRUCIBLE_PROMPT / _HARNESS / _MODEL /
+    /// _EFFORT in env. Without it, agent tasks are refused.
+    #[arg(long, conflicts_with = "manifest")]
+    pub agent_cmd: Option<String>,
+    /// Run agent tasks through the real harness path using this manifest's `[agent]`
+    /// config (workspace set up exactly as a loop run). Command tasks run in the
+    /// workspace.
+    #[arg(long)]
+    pub manifest: Option<PathBuf>,
+    /// OpenShell compute driver for an agent task's sandbox: `podman` (default, nests it
+    /// beside the runner) or `kubernetes` (schedules it as a sibling pod in-cluster). Fixed
+    /// per deployment, so a rendered wrapper passes it; the manifest cannot declare it.
+    #[arg(long, value_enum, default_value_t = openshell::gateway::ComputeDriver::Podman)]
+    pub compute_driver: openshell::gateway::ComputeDriver,
+    /// The harness every agent task runs, replacing the manifest's `[agent].harness`. A task
+    /// that pins its own harness keeps it. Only a `--manifest` run has an agent to replace.
+    #[arg(long, value_enum, requires = "manifest")]
+    pub harness: Option<crate::knobs::Harness>,
+    /// The model every agent task asks for, replacing the manifest's `[agent].model`. A task
+    /// that pins its own model keeps it.
+    #[arg(long, requires = "manifest")]
+    pub model: Option<String>,
+    /// Continue the playbook run the manifest's state dir holds: tasks its session log
+    /// settled are not dispatched again, and its spend and elapsed time count against the
+    /// ceilings. The graph compiled now must be the one the run started with.
+    #[arg(long, requires = "manifest")]
+    pub resume: bool,
+    /// The `[variant.<name>]` of the manifest to read; the base manifest without it.
+    #[arg(long, value_name = "NAME", requires = "manifest")]
+    pub variant: Option<crate::manifest::variant::VariantName>,
+    /// Rerun a finished playbook run: the tasks `--from` names, everything downstream of
+    /// them, and every task the run did not pass run again; every other task is reused with
+    /// its output, files, and commits. PARENT is that run's state directory, or its evidence
+    /// on the controller (`https://controller/api/evidence/runs/<id>`), fetched with the run token in
+    /// CRUCIBLE_POD_TOKEN or a person's CONTROLLER_API_TOKEN.
+    #[arg(long, value_name = "PARENT", requires = "manifest")]
+    pub rerun_of: Option<crucible::plan::rerun::ParentRef>,
+    /// A task the rerun dispatches again, with everything downstream of it. Repeatable.
+    #[arg(long, value_name = "TASK", requires = "rerun_of")]
+    pub from: Vec<String>,
+    #[arg(
+        long,
+        requires = "manifest",
+        help = "Run playbook agent tasks interactively inside a named terminal multiplexer session."
+    )]
+    pub interactive: bool,
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = crate::openshell::interactive::MuxSelection::Auto,
+        requires = "interactive",
+        help = "Terminal multiplexer adapter used by `--interactive` (`auto` detects Rex, else tmux)."
+    )]
+    pub mux: crate::openshell::interactive::MuxSelection,
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "interactive",
+        help = "Named multiplexer session for `--interactive` (defaults to `crucible-<run>`)."
+    )]
+    pub mux_session: Option<String>,
+    #[arg(
+        long,
+        requires = "interactive",
+        help = "Keep interactive agent panes open after `PLAN_TASK_RESULT.json` is written until you exit."
+    )]
+    pub keep_open: bool,
+    #[arg(
+        long = "keep-open-task",
+        value_name = "TASK",
+        requires = "interactive",
+        help = "Keep specific interactive task panes open after `PLAN_TASK_RESULT.json` is written until you exit (repeatable; matches fan-out parents too)."
+    )]
+    pub keep_open_tasks: Vec<String>,
+    #[arg(
+        long = "interactive-task",
+        value_name = "TASK",
+        requires = "interactive",
+        help = "Restrict `--interactive` to specific task names (repeatable; matches fan-out parents too). Omit to run every agent task interactively."
+    )]
+    pub interactive_tasks: Vec<String>,
+    #[arg(
+        long,
+        value_name = "PORT",
+        requires = "interactive",
+        help = "Start a loopback Rex server on 127.0.0.1:PORT (`--mux rex`) so remote clients can attach via port-forward."
+    )]
+    pub rex_port: Option<u16>,
 }
 
 /// How `crucible plan dsl-reference` renders the DSL surface.
@@ -746,6 +849,31 @@ mod tests {
                 "f.html",
             ])
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn check_answers_for_the_full_engine_unless_told_the_runner() {
+        let engine = |extra: &[&str]| {
+            let argv = ["crucible", "check", "--manifest", "crucible.toml"]
+                .iter()
+                .chain(extra);
+            match Cli::try_parse_from(argv).map(|cli| cli.command) {
+                Ok(Some(Cmd::Check { engine, .. })) => Ok(engine),
+                Ok(_) => panic!("check parses as its subcommand"),
+                Err(e) => Err(e.kind()),
+            }
+        };
+        assert_eq!(engine(&[]), Ok(check::Engine::Full));
+        assert_eq!(engine(&["--engine", "full"]), Ok(check::Engine::Full));
+        assert_eq!(engine(&["--engine", "runner"]), Ok(check::Engine::Runner));
+        assert_eq!(
+            engine(&["--engine", "runner", "--parse-only"]),
+            Err(clap::error::ErrorKind::ArgumentConflict)
+        );
+        assert_eq!(
+            engine(&["--engine", "agentless"]),
+            Err(clap::error::ErrorKind::InvalidValue)
         );
     }
 

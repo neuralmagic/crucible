@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import type { ReactNode } from 'react';
 import { cn, Status } from '../ui';
-import { useLiveSession, type ConnState } from './useLiveSession';
+import { useLiveSession, type ConnState, type LiveSessionState } from './useLiveSession';
 import { connLabel } from './connLabel';
 import { scorePoints } from './feed';
 import { SessionFeed } from './SessionFeed';
@@ -15,23 +15,34 @@ interface LiveSessionProps {
   onEnded?: (reason: string) => void;
   /// Wall-tile mode: shorter feed, sparkline, no filter toolbar.
   compact?: boolean;
+  /// A stream the parent already holds, so the run page feeds the graph from one subscription.
+  state?: LiveSessionState;
 }
 
 /// The live pane on a running run: a status header fed by `status` snapshots, a live score
 /// sparkline, and the shared session scrollback ([`SessionFeed`]) over the SSE-fed rows.
-export function LiveSession({ runId, onEnded, compact = false }: LiveSessionProps) {
-  const { status, connState, rows } = useLiveSession(runId, onEnded);
-  const points = useMemo(() => scorePoints(rows), [rows]);
+export function LiveSession({ runId, onEnded, compact = false, state }: LiveSessionProps) {
+  if (state !== undefined) return <LiveSessionBody state={state} compact={compact} />;
+  return <ConnectedLiveSession runId={runId} onEnded={onEnded} compact={compact} />;
+}
+
+function ConnectedLiveSession({ runId, onEnded, compact }: { runId: string; onEnded?: (reason: string) => void; compact: boolean }) {
+  const state = useLiveSession(runId, onEnded);
+  return <LiveSessionBody state={state} compact={compact} />;
+}
+
+function LiveSessionBody({ state, compact }: { state: LiveSessionState; compact: boolean }) {
+  const points = useMemo(() => scorePoints(state.rows), [state.rows]);
 
   return (
     <div className="overflow-hidden border border-rule-hard bg-surface">
-      <StatusHeader status={status} connState={connState} />
+      <StatusHeader status={state.status} connState={state.connState} />
       {points.length >= 2 && (
         <div className="border-b border-rule bg-sunk px-3.5 py-1.5">
           <Sparkline points={points} height={compact ? 28 : 40} />
         </div>
       )}
-      <SessionFeed rows={rows} compact={compact} />
+      <SessionFeed rows={state.rows} compact={compact} />
     </div>
   );
 }

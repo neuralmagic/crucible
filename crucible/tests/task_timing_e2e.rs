@@ -68,10 +68,10 @@ fn run(dir: &Path) -> (Vec<Value>, String) {
 fn summary_secs(stdout: &str, task: &str) -> f64 {
     let line = stdout
         .lines()
-        .find(|l| l.split_whitespace().next() == Some(task))
+        .find(|l| l.split_whitespace().nth(1) == Some(task))
         .unwrap_or_else(|| panic!("no summary line for {task}: {stdout}"));
     line.split_whitespace()
-        .find_map(|field| field.strip_prefix("elapsed="))
+        .nth(2)
         .and_then(|v| v.strip_suffix('s'))
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(|| panic!("no elapsed seconds on {line:?}"))

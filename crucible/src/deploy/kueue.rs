@@ -32,6 +32,13 @@ pub struct MissingKueueTable;
 pub struct NoKueueImage;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error(
+    "[kueue] run_pull_secrets needs [cluster] sandbox_readers: the controller identity that \
+     writes a run's pull Secrets into the server's namespace"
+)]
+pub struct NoPullSecretWriter;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum KueueClusterError {
     #[error("[kueue] serves {clusters:?}; name the one to render with --kueue-cluster")]
     Several { clusters: Vec<String> },
@@ -108,6 +115,7 @@ pub fn render(profile: &DeployProfile, opts: &RenderOpts, target: &KueueTarget) 
             authz,
             &image,
             pull_secret,
+            crate::deploy::render::pod::node_affinity(profile),
         )?),
     )?;
     push("Service", yaml(&service(cfg)))?;
@@ -116,7 +124,7 @@ pub fn render(profile: &DeployProfile, opts: &RenderOpts, target: &KueueTarget) 
         "cluster ClusterRoleBinding",
         yaml(&cluster_role_binding(cfg)),
     )?;
-    push("workload ClusterRole", yaml(&workload_cluster_role()))?;
+    push("workload ClusterRole", yaml(&workload_cluster_role(cfg)))?;
     for namespace in &cfg.workload_namespaces {
         push(
             "workload RoleBinding",
@@ -126,6 +134,34 @@ pub fn render(profile: &DeployProfile, opts: &RenderOpts, target: &KueueTarget) 
     push("caller ClusterRole", yaml(&caller_cluster_role(cfg)))?;
     for namespace in &cfg.shared_namespaces {
         push("caller RoleBinding", yaml(&caller_binding(cfg, namespace)))?;
+    }
+    if cfg.run_pull_secrets {
+        let writers = &profile.cluster.sandbox_readers;
+        if writers.is_empty() {
+            return Err(NoPullSecretWriter.into());
+        }
+        let writers = writers
+            .iter()
+            .map(|sa| rbac::Subject {
+                kind: "ServiceAccount".to_string(),
+                name: sa.name.to_string(),
+                namespace: Some(sa.namespace.to_string()),
+                ..Default::default()
+            })
+            .collect();
+        for (name, verbs, subjects) in [
+            (PULL_SECRET_WRITER, &["create", "delete"][..], writers),
+            (PULL_SECRET_READER, &["get"][..], vec![server_subject(cfg)]),
+        ] {
+            push(
+                "pull secret Role",
+                yaml(&pull_secret_role(cfg, name, verbs)),
+            )?;
+            push(
+                "pull secret RoleBinding",
+                yaml(&pull_secret_binding(cfg, name, subjects)),
+            )?;
+        }
     }
     Ok(docs.join("---\n"))
 }
@@ -209,7 +245,13 @@ fn service_account(cfg: &KueueCfg) -> core::ServiceAccount {
     }
 }
 
-fn args(cfg: &KueueCfg, cluster: &str, issuer: &str, authz: KubeAuthz) -> Result<Vec<String>> {
+fn args(
+    cfg: &KueueCfg,
+    cluster: &str,
+    issuer: &str,
+    authz: KubeAuthz,
+    image: &str,
+) -> Result<Vec<String>> {
     let jwks = cfg
         .run_jwks_uri(issuer)
         .with_context(|| format!("deriving the key set URI of {issuer}"))?;
@@ -249,7 +291,17 @@ fn args(cfg: &KueueCfg, cluster: &str, issuer: &str, authz: KubeAuthz) -> Result
     for secret in &cfg.pull_secrets {
         args.extend(["--pull-secret".to_string(), secret.clone()]);
     }
+    if cfg.run_pull_secrets {
+        args.extend([
+            "--run-pull-secrets-namespace".to_string(),
+            cfg.namespace.to_string(),
+        ]);
+    }
+    for class in cfg.storage_classes.get(cluster).into_iter().flatten() {
+        args.extend(["--storage-class".to_string(), class.clone()]);
+    }
     args.extend(["--cluster-domain".to_string(), cfg.cluster_domain.clone()]);
+    args.extend(["--results-image".to_string(), image.to_string()]);
     if cfg.allowlist_profile != crate::deploy::profile::KueueAllowlist::Strict {
         args.extend([
             "--allowlist-profile".to_string(),
@@ -269,6 +321,7 @@ fn deployment(
     authz: KubeAuthz,
     image: &str,
     pull_secret: &str,
+    affinity: Option<core::Affinity>,
 ) -> Result<apps::Deployment> {
     let probe = |initial: i32| core::Probe {
         http_get: Some(core::HTTPGetAction {
@@ -289,7 +342,7 @@ fn deployment(
         name: NAME.to_string(),
         image: Some(image.to_string()),
         image_pull_policy: Some("IfNotPresent".to_string()),
-        args: Some(args(cfg, cluster, issuer, authz)?),
+        args: Some(args(cfg, cluster, issuer, authz, image)?),
         env: Some(vec![env("RUST_LOG", "info".to_string())]),
         ports: Some(vec![core::ContainerPort {
             name: Some(PORT_NAME.to_string()),
@@ -344,6 +397,7 @@ fn deployment(
                         name: pull_secret.to_string(),
                     }]),
                     containers: vec![container],
+                    affinity,
                     ..Default::default()
                 }),
             },
@@ -411,31 +465,45 @@ fn cluster_role_binding(cfg: &KueueCfg) -> rbac::ClusterRoleBinding {
     }
 }
 
-/// Namespaced workload verbs, granted only where a RoleBinding names them.
-fn workload_cluster_role() -> rbac::ClusterRole {
+/// Namespaced workload verbs, granted only where a RoleBinding names them. With
+/// `run_pull_secrets`, also creating the copies of runs' pull Secrets their workloads own.
+fn workload_cluster_role(cfg: &KueueCfg) -> rbac::ClusterRole {
+    let copies = cfg
+        .run_pull_secrets
+        .then(|| rule(&[""], &["secrets"], &["create"]));
     rbac::ClusterRole {
         metadata: meta(format!("{NAME}-workloads"), None),
-        rules: Some(vec![
-            rule(&[KUEUE_GROUP], &["localqueues"], &["get", "list"]),
-            rule(&[KUEUE_GROUP], &["workloads"], &["get", "list", "patch"]),
-            rule(
-                &[VISIBILITY_GROUP],
-                &["localqueues/pendingworkloads"],
-                &["get", "list"],
-            ),
-            rule(&["batch"], &["jobs"], WORKLOAD_VERBS),
-            rule(&["ray.io"], &["rayjobs"], WORKLOAD_VERBS),
-            rule(
-                &["leaderworkerset.x-k8s.io"],
-                &["leaderworkersets"],
-                WORKLOAD_VERBS,
-            ),
-            rule(&["apps"], &["deployments", "statefulsets"], WORKLOAD_VERBS),
-            rule(&["jobset.x-k8s.io"], &["jobsets"], WORKLOAD_VERBS),
-            rule(&["kubeflow.org"], &["pytorchjobs"], WORKLOAD_VERBS),
-            rule(&[""], &["pods", "pods/log", "events"], &["get", "list"]),
-            rule(&[""], &["services"], &["get", "create"]),
-        ]),
+        rules: Some(
+            vec![
+                rule(&[KUEUE_GROUP], &["localqueues"], &["get", "list"]),
+                rule(&[KUEUE_GROUP], &["workloads"], &["get", "list", "patch"]),
+                rule(
+                    &[VISIBILITY_GROUP],
+                    &["localqueues/pendingworkloads"],
+                    &["get", "list"],
+                ),
+                rule(&["batch"], &["jobs"], WORKLOAD_VERBS),
+                rule(&["ray.io"], &["rayjobs"], WORKLOAD_VERBS),
+                rule(
+                    &["leaderworkerset.x-k8s.io"],
+                    &["leaderworkersets"],
+                    WORKLOAD_VERBS,
+                ),
+                rule(&["apps"], &["deployments", "statefulsets"], WORKLOAD_VERBS),
+                rule(&["jobset.x-k8s.io"], &["jobsets"], WORKLOAD_VERBS),
+                rule(&["kubeflow.org"], &["pytorchjobs"], WORKLOAD_VERBS),
+                rule(
+                    &["serving.kserve.io"],
+                    &["llminferenceservices"],
+                    WORKLOAD_VERBS,
+                ),
+                rule(&[""], &["pods", "pods/log", "events"], &["get", "list"]),
+                rule(&[""], &["services"], &["get", "create"]),
+            ]
+            .into_iter()
+            .chain(copies)
+            .collect(),
+        ),
         ..Default::default()
     }
 }
@@ -458,23 +526,23 @@ fn caller_cluster_role(cfg: &KueueCfg) -> rbac::ClusterRole {
         rule(&[KUEUE_GROUP], &["localqueues"], &["get", "list", "use"]),
         rule(&[KUEUE_GROUP], &["workloads"], &["get", "list", "patch"]),
         rule(&[""], &["pods", "pods/log", "events"], &["get", "list"]),
-        rule(&[""], &["persistentvolumeclaims"], &["get"]),
         rule(&[""], &["services"], &["create"]),
     ];
+    if cfg.allowlist_profile == crate::deploy::profile::KueueAllowlist::Tenant {
+        rules.push(rule(&[""], &["persistentvolumeclaims"], &["get"]));
+    }
     for kind in SERVED_KINDS {
         let plural = kind.1;
         rules.push(rule(&[kind.0], &[plural], CALLER_KIND_VERBS));
         rules.push(rule(&[kind.0], &[&format!("{plural}/scale")], &["update"]));
     }
-    let mut readable: Vec<String> = cfg
-        .pull_secrets
-        .iter()
-        .map(|entry| entry.split('=').next().unwrap_or_default().to_string())
-        .filter(|name| !name.is_empty())
-        .collect();
-    if cfg.allowlist_profile == crate::deploy::profile::KueueAllowlist::Tenant {
-        readable.extend(cfg.secrets.iter().map(|name| name.to_string()));
-    }
+    let mut readable: Vec<String> =
+        if cfg.allowlist_profile == crate::deploy::profile::KueueAllowlist::Tenant {
+            cfg.secrets.iter().map(ToString::to_string).collect()
+        } else {
+            Vec::new()
+        };
+    readable.sort();
     readable.dedup();
     if !readable.is_empty() {
         rules.push(rbac::PolicyRule {
@@ -498,6 +566,7 @@ const SERVED_KINDS: &[(&str, &str)] = &[
     ("apps", "statefulsets"),
     ("jobset.x-k8s.io", "jobsets"),
     ("kubeflow.org", "pytorchjobs"),
+    ("serving.kserve.io", "llminferenceservices"),
 ];
 
 const CALLER_KIND_VERBS: &[&str] = &["create", "get", "list", "patch", "update", "delete"];
@@ -512,6 +581,32 @@ fn caller_binding(_cfg: &KueueCfg, namespace: &KubeName) -> rbac::RoleBinding {
             name: RUNS_GROUP.to_string(),
             ..Default::default()
         }]),
+    }
+}
+
+/// The controller's Role over runs' pull Secrets in the server's namespace: it writes one at
+/// dispatch and deletes it when the run ends.
+const PULL_SECRET_WRITER: &str = "crucible-kueue-run-pull-secret-writer";
+
+/// The server's Role over them: it reads the one a workload's images need, to copy it.
+const PULL_SECRET_READER: &str = "crucible-kueue-run-pull-secret-reader";
+
+fn pull_secret_role(cfg: &KueueCfg, name: &str, verbs: &[&str]) -> rbac::Role {
+    rbac::Role {
+        metadata: meta(name, Some(cfg.namespace.as_str())),
+        rules: Some(vec![rule(&[""], &["secrets"], verbs)]),
+    }
+}
+
+fn pull_secret_binding(
+    cfg: &KueueCfg,
+    name: &str,
+    subjects: Vec<rbac::Subject>,
+) -> rbac::RoleBinding {
+    rbac::RoleBinding {
+        metadata: meta(name, Some(cfg.namespace.as_str())),
+        role_ref: role_ref("Role", name),
+        subjects: Some(subjects),
     }
 }
 
@@ -564,6 +659,38 @@ mod tests {
             .unwrap_or_else(|| panic!("no {kind} {name}"))
     }
 
+    #[test]
+    fn the_server_stays_off_the_nodes_the_profile_avoids() {
+        let pod = |text: &str| {
+            find(&docs(text), "Deployment", "crucible-kueue")["spec"]["template"]["spec"].clone()
+        };
+        let expressions = |text: &str| {
+            pod(text)["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+                ["nodeSelectorTerms"][0]["matchExpressions"]
+                .clone()
+        };
+        let amd64 = serde_json::json!(
+            {"key": "kubernetes.io/arch", "operator": "In", "values": ["amd64"]}
+        );
+        assert_eq!(expressions(PROFILE), serde_json::json!([amd64]));
+
+        let avoiding = PROFILE.replace(
+            "[cluster]",
+            "[cluster]\n        avoid_nodes = [\"cpu-07\", \"g12e099\"]",
+        );
+        assert_eq!(
+            expressions(&avoiding),
+            serde_json::json!([amd64, {
+                "key": "kubernetes.io/hostname",
+                "operator": "NotIn",
+                "values": ["cpu-07", "g12e099"],
+            }])
+        );
+
+        let any_arch = PROFILE.replace("[cluster]", "[cluster]\n        arches = []");
+        assert!(pod(&any_arch).get("affinity").is_none());
+    }
+
     fn args(docs: &[serde_json::Value]) -> Vec<String> {
         find(docs, "Deployment", "crucible-kueue")["spec"]["template"]["spec"]["containers"][0]
             ["args"]
@@ -599,8 +726,14 @@ mod tests {
                 "crucible-kueue-e2e",
                 "--cluster-domain",
                 "cluster.local",
+                "--results-image",
+                "registry.example.com/crucible-kueue:latest",
                 "--insecure-jwks-http",
             ]
+        );
+        assert_eq!(
+            deploy["spec"]["template"]["spec"]["containers"][0]["image"],
+            "registry.example.com/crucible-kueue:latest"
         );
         let pulling = crate::deploy::kueue::tests::docs(&PROFILE.replace(
             "[kueue]",
@@ -950,7 +1083,7 @@ mod tests {
             "pull_secrets = [\"quay-pull\"]\nsecrets = [\"hf-token\"]",
         ));
         assert!(!args(&strict).iter().any(|a| a == "--allowlist-profile"));
-        assert_eq!(secrets(&strict), Some(serde_json::json!(["quay-pull"])));
+        assert_eq!(secrets(&strict), None);
 
         let tenant = docs(&with(
             "allowlist_profile = \"tenant\"\npull_secrets = [\"quay-pull\"]\nsecrets = [\"hf-token\"]",
@@ -962,10 +1095,7 @@ mod tests {
                 .any(|w| w == ["--allowlist-profile", "tenant"]),
             "{flags:?}"
         );
-        assert_eq!(
-            secrets(&tenant),
-            Some(serde_json::json!(["quay-pull", "hf-token"]))
-        );
+        assert_eq!(secrets(&tenant), Some(serde_json::json!(["hf-token"])));
 
         let none = docs(&with("allowlist_profile = \"tenant\""));
         assert_eq!(secrets(&none), None, "tenant alone reads no Secret");
@@ -987,13 +1117,16 @@ mod tests {
         let role = find(&rendered, "ClusterRole", "crucible-kueue-caller");
         let rules = role["rules"].as_array().unwrap();
         assert!(
-            rules.contains(&serde_json::json!({
-                "apiGroups": [""],
-                "resources": ["secrets"],
-                "verbs": ["get"],
-                "resourceNames": ["quay-pull"],
-            })),
-            "{rules:?}"
+            !rules
+                .iter()
+                .any(|r| r["resources"] == serde_json::json!(["secrets"])),
+            "pull secrets are not data-plane readable: {rules:?}"
+        );
+        assert!(
+            !rules
+                .iter()
+                .any(|r| r["resources"] == serde_json::json!(["persistentvolumeclaims"])),
+            "strict profile grants no PVC reads: {rules:?}"
         );
         let binding = find(&rendered, "RoleBinding", "crucible-kueue-runs");
         assert_eq!(binding["metadata"]["namespace"], "crucible-kueue-e2e");
@@ -1008,6 +1141,132 @@ mod tests {
                 .iter()
                 .any(|d| d["kind"] == "RoleBinding"
                     && d["metadata"]["name"] == "crucible-kueue-runs")
+        );
+    }
+
+    #[test]
+    fn run_pull_secrets_has_the_controller_write_them_and_the_server_copy_them() {
+        let plain = docs(PROFILE);
+        assert!(!plain.iter().any(|d| {
+            d["metadata"]["name"]
+                .as_str()
+                .is_some_and(|n| n.contains("pull-secret"))
+        }));
+        assert!(!args(&plain).contains(&"--run-pull-secrets-namespace".to_string()));
+        let creates_secrets = |docs: &[serde_json::Value]| {
+            find(docs, "ClusterRole", "crucible-kueue-workloads")["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["resources"] == serde_json::json!(["secrets"]))
+        };
+        assert!(!creates_secrets(&plain));
+
+        let taking = PROFILE
+            .replace(
+                "namespace = \"crucible-system\"\n        workload",
+                "namespace = \"crucible-kueue\"\n        run_pull_secrets = true\n        workload",
+            )
+            .replace(
+                "[image]",
+                "sandbox_readers = [\"crucible/crucible-controller\"]\n[image]",
+            );
+        let rendered = docs(&taking);
+        assert!(
+            args(&rendered)
+                .windows(2)
+                .any(|w| w == ["--run-pull-secrets-namespace", "crucible-kueue"])
+        );
+        assert!(
+            find(&rendered, "ClusterRole", "crucible-kueue-workloads")["rules"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!({
+                    "apiGroups": [""],
+                    "resources": ["secrets"],
+                    "verbs": ["create"],
+                }))
+        );
+        for (name, verbs, subject) in [
+            (
+                "crucible-kueue-run-pull-secret-writer",
+                serde_json::json!(["create", "delete"]),
+                serde_json::json!({
+                    "kind": "ServiceAccount",
+                    "name": "crucible-controller",
+                    "namespace": "crucible",
+                }),
+            ),
+            (
+                "crucible-kueue-run-pull-secret-reader",
+                serde_json::json!(["get"]),
+                serde_json::json!({
+                    "kind": "ServiceAccount",
+                    "name": "crucible-kueue",
+                    "namespace": "crucible-kueue",
+                }),
+            ),
+        ] {
+            let role = find(&rendered, "Role", name);
+            assert_eq!(role["metadata"]["namespace"], "crucible-kueue");
+            assert_eq!(
+                role["rules"],
+                serde_json::json!([{"apiGroups": [""], "resources": ["secrets"], "verbs": verbs}])
+            );
+            let binding = find(&rendered, "RoleBinding", name);
+            assert_eq!(binding["metadata"]["namespace"], "crucible-kueue");
+            assert_eq!(binding["roleRef"]["kind"], "Role");
+            assert_eq!(binding["subjects"], serde_json::json!([subject]));
+        }
+
+        let no_writer = PROFILE.replace("[kueue]", "[kueue]\nrun_pull_secrets = true");
+        let err = render(&profile(&no_writer), &RenderOpts::default(), &target(None)).unwrap_err();
+        assert!(
+            err.downcast_ref::<NoPullSecretWriter>().is_some(),
+            "{err:#}"
+        );
+    }
+
+    /// The server reads every Secret in its namespace once it takes run pull secrets, so it
+    /// shares that namespace with no loop pod, rig or controller.
+    #[test]
+    fn a_server_that_takes_run_pull_secrets_has_a_namespace_of_its_own() {
+        use crate::deploy::profile::PullSecretNamespaceShared;
+        let taking = |profile: &str| {
+            toml::from_str::<DeployProfile>(
+                &profile.replace("[kueue]", "[kueue]\nrun_pull_secrets = true"),
+            )
+            .expect("parses")
+            .check_pull_secret_namespace()
+        };
+        assert_eq!(
+            taking(PROFILE),
+            Err(PullSecretNamespaceShared {
+                namespace: "crucible-system".into(),
+                shared: "cluster.loop_namespace",
+            })
+        );
+        let own = PROFILE.replace(
+            "namespace = \"crucible-system\"\n        workload",
+            "namespace = \"crucible-kueue\"\n        workload",
+        );
+        assert_eq!(taking(&own), Ok(()));
+        let beside_the_controller = own.replace(
+            "[image]",
+            "sandbox_readers = [\"crucible-kueue/crucible-controller\"]\n[image]",
+        );
+        assert_eq!(
+            taking(&beside_the_controller),
+            Err(PullSecretNamespaceShared {
+                namespace: "crucible-kueue".into(),
+                shared: "a cluster.sandbox_readers account's namespace",
+            })
+        );
+        assert_eq!(
+            toml::from_str::<DeployProfile>(PROFILE)
+                .expect("parses")
+                .check_pull_secret_namespace(),
+            Ok(())
         );
     }
 
@@ -1027,6 +1286,39 @@ mod tests {
         );
     }
 
+    /// Each cluster's server offers the storage classes the profile lists for that cluster.
+    #[test]
+    fn a_clusters_server_offers_the_storage_classes_listed_for_it() {
+        let with = |tables: &str| PROFILE.replace("[kueue]", &format!("[kueue]\n{tables}"));
+        let offered = |rendered: &[serde_json::Value]| -> Vec<String> {
+            args(rendered)
+                .windows(2)
+                .filter(|w| w[0] == "--storage-class")
+                .map(|w| w[1].clone())
+                .collect()
+        };
+        assert!(offered(&docs(PROFILE)).is_empty());
+
+        let listed = with("storage_classes = { ocp = [\"gpu-local\", \"shared\"] }");
+        assert_eq!(offered(&docs(&listed)), ["gpu-local", "shared"]);
+        toml::from_str::<DeployProfile>(&listed)
+            .unwrap()
+            .check_storage_classes()
+            .unwrap();
+
+        let stray = with("storage_classes = { elsewhere = [\"gpu-local\"] }");
+        assert!(offered(&docs(&stray)).is_empty());
+        assert_eq!(
+            toml::from_str::<DeployProfile>(&stray)
+                .unwrap()
+                .check_storage_classes()
+                .unwrap_err(),
+            crate::deploy::profile::NotStorageClassCluster {
+                cluster: "elsewhere".into()
+            }
+        );
+    }
+
     /// The caller role covers every access check crucible-kueue can produce.
     #[test]
     fn the_caller_role_covers_every_access_check_crucible_kueue_can_produce() {
@@ -1035,7 +1327,7 @@ mod tests {
         use crucible_mcp_auth::principal::{Callers, Principal};
         let shared = PROFILE.replace(
             "[kueue]",
-            "[kueue]\nshared_namespaces = [\"crucible-kueue-e2e\"]\npull_secrets = [\"quay-pull\"]",
+            "[kueue]\nallowlist_profile = \"tenant\"\nshared_namespaces = [\"crucible-kueue-e2e\"]\npull_secrets = [\"quay-pull\"]\nsecrets = [\"hf-token\"]",
         );
         let rendered = docs(&shared);
         let role = find(&rendered, "ClusterRole", "crucible-kueue-caller");
@@ -1094,6 +1386,7 @@ mod tests {
             "StatefulSet",
             "JobSet",
             "PyTorchJob",
+            "LLMInferenceService",
         ];
         let mut calls: Vec<(&str, serde_json::Map<String, serde_json::Value>)> = Vec::new();
         fn tool(
@@ -1127,7 +1420,7 @@ mod tests {
                     "queue": "crucible-e2e",
                     "manifest": {"kind": kind, "spec": {"template": {"spec": {
                         "volumes": [
-                            {"name": "a", "secret": {"secretName": "quay-pull"}},
+                            {"name": "a", "secret": {"secretName": "hf-token"}},
                             {"name": "b", "persistentVolumeClaim": {"claimName": "data"}}
                         ]
                     }}}}
@@ -1147,6 +1440,10 @@ mod tests {
             ("workload_list", serde_json::json!({})),
             (
                 "workload_logs",
+                serde_json::json!({"kind": "Job", "name": "train"}),
+            ),
+            (
+                "workload_results",
                 serde_json::json!({"kind": "Job", "name": "train"}),
             ),
             (
@@ -1209,6 +1506,7 @@ mod tests {
             ("apps", "statefulsets"),
             ("jobset.x-k8s.io", "jobsets"),
             ("kubeflow.org", "pytorchjobs"),
+            ("serving.kserve.io", "llminferenceservices"),
         ]
     }
 

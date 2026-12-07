@@ -1,0 +1,43 @@
+---
+name: {{ name }}
+description: {{ description }}
+---
+
+# buildit
+
+Build container images and run containerized commands in cluster builder pods.
+
+## Deployment configuration
+{% if queue is not none %}
+- **Kueue queue:** `{{ queue }}`
+{%- else %}
+- **Kueue queue:** none (direct pod scheduling)
+{%- endif %}
+{%- if node_arch is not none %}
+- **Target architecture:** `{{ node_arch }}`
+{%- endif %}
+- **Builder:** {{ builder }} (storage: {{ storage }}, layer cache: {{ layer_cache }}, compression: {{ compression }})
+{%- if requests %}
+- **Default builder requests:** {{ requests | join(", ") }}
+{%- endif %}
+{%- if limits %}
+- **Default builder limits:** {{ limits | join(", ") }}
+{%- endif %}
+- **Build lifetimes:** max runtime {{ deadline_secs }}s, finished Job retention {{ ttl_secs }}s
+{%- if push_repo is not none %}
+- **Push repository:** `{{ push_repo }}`
+{%- else %}
+- **Push repository:** disabled
+{%- endif %}
+- **Cluster build cache:** {{ "enabled" if shared_cache else "disabled" }}
+- **Concurrent builds per caller:** {{ max_builds }}
+
+## MCP workflow
+
+1. Start an image build with `build` (or run a command in an image with `run`).
+2. Track completion with `wait` or `status` (or `tasks/get` when using the MCP tasks extension).
+3. Read build or run output with `logs` (supports `tail`, `grep`, and byte-offset paging).
+{%- if push_repo is not none %}
+4. Push a completed build to `{{ push_repo }}` with `push`.
+{%- endif %}
+- Use `clean` to remove cached build state when troubleshooting stale layers.

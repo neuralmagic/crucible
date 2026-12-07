@@ -9,7 +9,7 @@
 //! | queue_describe, hardware_describe     | kueue.read   | `get` or `use` the localqueue          |
 //! | workload_status, tasks/get            | kueue.read   | `get` the workload                     |
 //! | workload_list                         | kueue.read   | `list` kueue workloads                 |
-//! | workload_logs                         | kueue.read   | `get` pods/log                         |
+//! | workload_logs, workload_results       | kueue.read   | `get` pods/log                         |
 //! | workload_plan, workload_submit        | kueue.submit | `use` (or `get`) the localqueue, `create` the kind, `get` each Secret and PVC it names, `create` services when it exposes ports |
 //! | workload_scale                        | kueue.submit | `update` the workload's scale          |
 //! | workload_stop, workload_resume        | kueue.submit | `update` the workload; `patch` kueue workloads unless it scales |
@@ -111,7 +111,9 @@ impl AccessRules for KueueRules {
         match call {
             Call::Tool { name, .. } => match *name {
                 "whoami" | "queues_list" | "queue_describe" | "hardware_describe"
-                | "workload_status" | "workload_list" | "workload_logs" => Ok(READ),
+                | "workload_status" | "workload_list" | "workload_logs" | "workload_results" => {
+                    Ok(READ)
+                }
                 "workload_plan" | "workload_submit" | "workload_scale" | "workload_stop"
                 | "workload_resume" | "workload_delete" => Ok(SUBMIT),
                 _ => Err(call.unserved()),
@@ -119,6 +121,7 @@ impl AccessRules for KueueRules {
             Call::Method { name, .. } => match *name {
                 "tasks/get" => Ok(READ),
                 "tasks/cancel" => Ok(SUBMIT),
+                m if crucible_mcp_skills::is_skill_method(m) => Ok(READ),
                 _ => Err(call.unserved()),
             },
         }
@@ -219,6 +222,40 @@ fn kind(call: &str, rule: &str, value: Option<&Value>) -> Result<WorkloadKind, R
         })
 }
 
+/// The `kind` of a call's manifest, refusing a manifest that is not a JSON object.
+fn manifest_kind<'a>(
+    call: &str,
+    args: &'a Map<String, Value>,
+) -> Result<Option<&'a Value>, Refusal> {
+    match args.get("manifest") {
+        Some(Value::Object(manifest)) => Ok(manifest.get("kind")),
+        None => Ok(None),
+        Some(other) => Err(Refusal::ReviewError {
+            tool: call.to_string(),
+            rule: "workload-create".to_string(),
+            error: format!(
+                "manifest must be a JSON object, got {}{}",
+                json_type(other),
+                match other {
+                    Value::String(_) => " (pass the object itself, not JSON encoded in a string)",
+                    _ => "",
+                }
+            ),
+        }),
+    }
+}
+
+fn json_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
 /// The Secrets and PersistentVolumeClaims a manifest names, wherever they appear: the server
 /// creates its pods with its own identity, so the caller must be able to read them itself.
 fn referenced(manifest: &Value) -> (Vec<String>, Vec<String>) {
@@ -230,8 +267,18 @@ fn referenced(manifest: &Value) -> (Vec<String>, Vec<String>) {
                         |key: &str| child.get(key).and_then(Value::as_str).map(str::to_string);
                     match k.as_str() {
                         "secretKeyRef" | "secretRef" => secrets.extend(name("name")),
-                        "secret" => secrets.extend(name("secretName").or_else(|| name("name"))),
+                        "secret" => {
+                            secrets.extend(name("secretName"));
+                            secrets.extend(name("name"));
+                        }
                         "persistentVolumeClaim" => claims.extend(name("claimName")),
+                        "uri" => claims.extend(
+                            child
+                                .as_str()
+                                .and_then(|u| u.strip_prefix("pvc://"))
+                                .and_then(|path| path.split('/').next())
+                                .map(str::to_string),
+                        ),
                         _ => {}
                     }
                     walk(child, secrets, claims);
@@ -305,7 +352,7 @@ fn tool_checks(
             "list",
             "",
         )],
-        "workload_logs" => vec![c.check(
+        "workload_logs" | "workload_results" => vec![c.check(
             "pod-logs",
             "you may not read pod logs in this namespace",
             ("", "pods", "log"),
@@ -313,11 +360,7 @@ fn tool_checks(
             "",
         )],
         "workload_plan" | "workload_submit" => {
-            let kind = kind(
-                tool,
-                "workload-create",
-                args.get("manifest").and_then(|m| m.get("kind")),
-            )?;
+            let kind = kind(tool, "workload-create", manifest_kind(tool, args)?)?;
             let mut checks = vec![
                 c.check(
                     "queue-use",
@@ -413,6 +456,9 @@ fn method_checks(
     params: &Value,
     default_namespace: &str,
 ) -> Result<Vec<AccessCheck>, Refusal> {
+    if crucible_mcp_skills::is_skill_method(method) {
+        return Ok(Vec::new());
+    }
     let (rule, message, verb) = match method {
         "tasks/get" => ("task-get", "you may not read this workload", "get"),
         "tasks/cancel" => ("task-cancel", "you may not cancel this workload", "update"),
@@ -552,6 +598,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_manifest_that_is_not_an_object_is_refused_by_name_not_as_an_empty_kind() {
+        let job = json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "j"}});
+        for tool in ["workload_plan", "workload_submit"] {
+            let refusal = tool_checks_for(
+                &person(),
+                tool,
+                json!({"namespace": "team-b", "queue": "gpu", "manifest": job.to_string()}),
+            )
+            .unwrap_err();
+            assert_eq!(
+                refusal.to_string(),
+                format!(
+                    "{tool} refused: access check workload-create could not be made: manifest \
+                     must be a JSON object, got a string (pass the object itself, not JSON \
+                     encoded in a string)"
+                )
+            );
+            let refusal = tool_checks_for(
+                &person(),
+                tool,
+                json!({"namespace": "team-b", "queue": "gpu", "manifest": [job]}),
+            )
+            .unwrap_err();
+            assert!(
+                refusal
+                    .to_string()
+                    .ends_with("manifest must be a JSON object, got an array"),
+                "{refusal}"
+            );
+            assert!(
+                tool_checks_for(
+                    &person(),
+                    tool,
+                    json!({"namespace": "team-b", "queue": "gpu", "manifest": job}),
+                )
+                .is_ok(),
+                "{tool}"
+            );
+        }
+    }
+
     /// Anyone who may submit to a queue may describe it and its hardware: the one check is `get`
     /// on the LocalQueue or the verb submitting needs, and nothing about nodes, pods or Workloads.
     #[test]
@@ -611,6 +699,22 @@ mod tests {
                 "secret-get /secrets/ get ns=team-b name=tls",
                 "pvc-get /persistentvolumeclaims/ get ns=team-b name=data",
             ]
+        );
+    }
+
+    #[test]
+    fn an_inference_service_model_claim_is_checked_for_the_caller() {
+        let manifest = json!({"kind": "LLMInferenceService",
+            "spec": {"model": {"uri": "pvc://weights/models/qwen", "name": "qwen"}}});
+        let checks = tool_checks_for(
+            &person(),
+            "workload_submit",
+            json!({"namespace": "team-b", "queue": "gpu", "manifest": manifest}),
+        )
+        .unwrap();
+        assert_eq!(
+            shown(checks)[2..],
+            ["pvc-get /persistentvolumeclaims/ get ns=team-b name=weights"]
         );
     }
 
@@ -754,5 +858,54 @@ mod tests {
             ),
             Err(Refusal::ReviewError { .. })
         ));
+    }
+
+    #[test]
+    fn a_secret_object_naming_both_secret_name_and_name_checks_both() {
+        let checks = tool_checks_for(
+            &person(),
+            "workload_plan",
+            json!({
+                "namespace": "team-a",
+                "queue": "q",
+                "manifest": {
+                    "apiVersion": "batch/v1",
+                    "kind": "Job",
+                    "metadata": {"name": "j"},
+                    "spec": {
+                        "template": {
+                            "spec": {
+                                "volumes": [{
+                                    "name": "v",
+                                    "projected": {
+                                        "sources": [{
+                                            "secret": {
+                                                "secretName": "allowed-secret",
+                                                "name": "target-secret"
+                                            }
+                                        }]
+                                    }
+                                }],
+                                "containers": [{"name": "c", "image": "img"}]
+                            }
+                        }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let shown = shown(checks);
+        assert!(
+            shown
+                .iter()
+                .any(|s| s == "secret-get /secrets/ get ns=team-a name=allowed-secret"),
+            "{shown:?}"
+        );
+        assert!(
+            shown
+                .iter()
+                .any(|s| s == "secret-get /secrets/ get ns=team-a name=target-secret"),
+            "{shown:?}"
+        );
     }
 }

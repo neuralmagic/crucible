@@ -89,10 +89,16 @@
 #      the run, its launcher and the task; the token is in no pod spec, Secret or log; a pack
 #      naming a server the run was not granted fails its task naming the servers it was; a task
 #      serves an image as a Deployment with a port exposed, reaches it by the Service host the
-#      server reports from itself and from a Job, and the Service is deleted with the Deployment
+#      server reports from itself and from a Job, and the Service is deleted with the Deployment;
+#      a Job planned with results leaves files the task fetches and declares, a later task reads
+#      them as that task's output, and a Job that fails still hands back what it wrote
+#   BC a [buildit] profile grants sandbox_readers list/delete on batch/jobs in the build namespace;
+#      cancelling a running launch deletes its active buildit Jobs while preserving Complete Jobs;
+#      BuilditSweep reaps orphaned active buildit Jobs while preserving Complete Jobs; and buildit
+#      mcp deletes its run's active Jobs on SIGTERM while preserving Complete Jobs
 # The scenarios run in three shards at once, each on its own kind cluster, database, and controller
 # ports, sharing one registry and loop image: store (A P U F C B D L T I W E X Q V M), pods
-# (H R S K Y JP JT), and lease (O J N), in scripts/kind-e2e/<shard>.sh. Arguments name the shards to run.
+# (H R S K Y JP JT BC), and lease (O J N), in scripts/kind-e2e/<shard>.sh. Arguments name the shards to run.
 # The kueue shard (KQ) runs only when named: it installs Kueue KUEUE_VERSION on its cluster and
 # builds crucible-kueue and the crucible_kueue Python extension from this checkout.
 # Needs docker, kind, kubectl, jq, curl, git, shasum, openssl. Uses $DATABASE_URL and $PG_CONTAINER when
@@ -482,6 +488,15 @@ slug() {
     local s="${1//\//_}"
     s="${s//#/_}"
     echo "${s//:/_}"
+}
+
+# run_dir_name <run id>: a local run's directory name under scratch/local-runs.
+run_dir_name() { printf %s "$1" | shasum -a 256 | cut -d' ' -f1 | cut -c1-16; }
+
+# local_pack <label>: the pack directory of the label's local run, resolved through the run id
+# settle recorded in run-<label>.json.
+local_pack() {
+    printf '%s/scratch/local-runs/%s/pack' "$WORK" "$(run_dir_name "$(jq -r '.runs[0].run_id' "$WORK/run-$1.json")")"
 }
 
 # label <key>: the issue-key label a launch's pod carries.
@@ -891,8 +906,8 @@ NODE_ARCH=$(docker info -f '{{.Architecture}}')
 case "$NODE_ARCH" in x86_64 | amd64) NODE_ARCH=amd64 ;; aarch64 | arm64) NODE_ARCH=arm64 ;; esac
 
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
-    log "building the controller, crux, and crucible for the host, beside both with the autoresearch lane"
-    (cd "$ROOT" && SQLX_OFFLINE=true cargo build --locked -q -p crucible -p crucible-controller -p crux --bins) &
+    log "building the controller, crux, buildit, and crucible for the host, beside both with the autoresearch lane"
+    (cd "$ROOT" && SQLX_OFFLINE=true cargo build --locked -q -p crucible -p crucible-controller -p crux -p buildit --bins) &
     BUILD_PIDS+=($!)
     (cd "$ROOT" && SQLX_OFFLINE=true cargo build --locked -q -p crucible --features autoresearch \
         --bin crucible --target-dir "$ROOT/target/autoresearch")
@@ -913,6 +928,13 @@ if [ -n "${CRUCIBLE_LINUX_BIN:-}" ]; then
     LOOP_BASE="${LOOP_BASE:-ubuntu:24.04}"
 elif [ "$(uname -s)" = Linux ] && [ "$HOST_ARCH" = "$NODE_ARCH" ]; then
     strip -o "$TOP/image/crucible" "$AUTORESEARCH_ENGINE"
+    if [ -z "${LOOP_BASE:-}" ] && [ -r /etc/os-release ]; then
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        case "${ID:-}" in
+            fedora) LOOP_BASE="fedora:${VERSION_ID:-43}" ;;
+        esac
+    fi
     LOOP_BASE="${LOOP_BASE:-ubuntu:24.04}"
 else
     log "building crucible for linux/$NODE_ARCH in rust:1-bookworm"
@@ -1002,8 +1024,8 @@ if has_shard kueue; then
         -f "$FIX/Containerfile.kueue" -t "crucible-e2e-kueue:$ID" "$TOP/kueue-image" >/dev/null
     push_image "crucible-e2e-kueue:$ID"
 fi
-sed "s|@LOOP_IMAGE@|$LOOP_IMAGE|g" "$FIX/profile.toml.in" >"$TOP/profile.toml"
-sed "s|@LOOP_IMAGE@|$MISMATCH_IMAGE|g" "$FIX/profile.toml.in" >"$TOP/profile-mismatch.toml"
+sed -e "s|@LOOP_IMAGE@|$LOOP_IMAGE|g" -e "s|@NODE_ARCH@|$NODE_ARCH|g" "$FIX/profile.toml.in" >"$TOP/profile.toml"
+sed -e "s|@LOOP_IMAGE@|$MISMATCH_IMAGE|g" -e "s|@NODE_ARCH@|$NODE_ARCH|g" "$FIX/profile.toml.in" >"$TOP/profile-mismatch.toml"
 awk '{ print } /^\[cluster\]$/ { print "state_pvc = \"crucible-e2e-state\"" }' "$TOP/profile.toml" >"$TOP/profile-state.toml"
 
 for p in ${BUILD_PIDS[@]+"${BUILD_PIDS[@]}"}; do

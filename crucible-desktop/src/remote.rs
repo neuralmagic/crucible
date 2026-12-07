@@ -16,18 +16,27 @@ use crate::{GraphSource, Launcher, admin, captured, finder, live, preview};
 
 pub struct Remote {
     pub target: Target,
-    pub live_client: live::Client,
+    pub live_client: live::client::Client,
     pub live_seen: u64,
     pub live: Arc<LiveView>,
     pub live_detail: Option<Arc<LiveDetail>>,
     /// The launch key the live worker was last told to read.
     pub live_sent: Option<String>,
+    pub focus_sent: Option<bool>,
+    /// The playbook whose every launch the worker was last told to list.
+    pub history_sent: Option<String>,
     /// The launch the Compare pane reads against, as last asked of the worker.
     pub compare_sent: Option<String>,
+    pub node_sent: Option<crate::live::calls::NodeAsk>,
     /// That launch's run, once read.
     pub live_base: Option<live::Base>,
+    /// The draft save whose pack the live worker was last told to read.
+    pub draft_sent: Option<(String, i64)>,
+    /// That save's pack, once read.
+    pub draft_pack: Option<Arc<live::DraftPack>>,
     /// Playbooks the controller has registered: the ones a launch form can start.
     pub registered: Vec<String>,
+    pub shareable: Vec<crux::client::Shared>,
     /// The open launch form, when there is one.
     pub launcher: Option<Launcher>,
     /// The newest worker reply a launch form has taken.
@@ -39,19 +48,22 @@ pub struct Remote {
     /// The newest drop reply taken.
     pub dropped_seen: u64,
 
-    pub admin_client: admin::Client,
+    pub admin_client: admin::client::Client,
     pub admin_seen: u64,
     pub admin_sent: Option<admin::Watch>,
     /// Schedules, secrets, shares and decision requests as last read.
     pub admin: admin::AdminView,
     /// The management pages' picks and half-filled forms.
-    pub desk: admin::Desk,
+    pub desk: admin::desk::Desk,
 
     /// The run finder, while open.
     pub finder: Option<finder::Finder>,
     pub finder_client: finder::Client,
     pub finder_seen: u64,
 
+    /// The report the live worker last built for the Report pane.
+    pub report: Option<std::sync::Arc<crate::report::Built<crate::report::Wanted>>>,
+    pub runs_ask: crate::report::RunsAsk,
     /// The captured file last asked of the live worker, by run, key and listed size.
     pub file_sent: Option<(String, String, u64)>,
     /// The captured file the live worker last fetched.
@@ -104,27 +116,35 @@ impl Remote {
         let connector = net.connector(target.clone());
         let remote = Remote {
             target,
-            live_client: live::Client::spawn(connector.clone(), drafts.clone()),
+            live_client: live::client::Client::spawn(connector.clone(), drafts.clone()),
             live_seen: 0,
             live: Arc::default(),
             live_detail: None,
             live_sent: None,
+            history_sent: None,
+            focus_sent: None,
             compare_sent: None,
+            node_sent: None,
             live_base: None,
+            draft_sent: None,
+            draft_pack: None,
             registered: Vec::new(),
+            shareable: Vec::new(),
             launcher: None,
             replies: 0,
             notified: 0,
             pinned: None,
             dropped_seen: 0,
-            admin_client: admin::Client::spawn(connector.clone()),
+            admin_client: admin::client::Client::spawn(connector.clone()),
             admin_seen: 0,
             admin_sent: None,
             admin: admin::AdminView::default(),
-            desk: admin::Desk::default(),
+            desk: admin::desk::Desk::default(),
             finder: None,
             finder_client: finder::Client::spawn(connector),
             finder_seen: 0,
+            report: None,
+            runs_ask: crate::report::RunsAsk::default(),
             file_sent: None,
             opened_file: None,
             file_diff: rune_kit::diff::DiffState::default(),

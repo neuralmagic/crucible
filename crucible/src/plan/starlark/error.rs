@@ -1,6 +1,7 @@
 //! What the workflow compiler refuses, with the source span it refused at.
 
 use crate::errors::FileError;
+use crate::plan::deps::DepName;
 use crate::plan::diag;
 use crate::plan::ir::{
     MAX_FANOUT_CEILING, MAX_LOOP_ROUNDS, MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING,
@@ -155,8 +156,36 @@ pub enum CompileError {
         raw: String,
         why: String,
     },
-    #[error("params must be the source's first statement")]
+    #[error("params must come before every statement but load()")]
     ParamsNotFirst,
+    #[error("call targets must be readable without evaluating the source: {detail}")]
+    CallTargetNotLiteral { detail: String },
+    #[error("{detail}")]
+    CallTargetInvalid { detail: String },
+    #[error("{detail}")]
+    CallsUnpinned { detail: String },
+    #[error(
+        "{ctor}({argument} = {name:?}) names no [[secret]] the pack's crucible.toml declares{}",
+        suggestion.as_ref().map(|s| format!("; did you mean {s:?}?")).unwrap_or_default()
+    )]
+    CallCredentialUndeclared {
+        ctor: &'static str,
+        argument: &'static str,
+        name: String,
+        suggestion: Option<String>,
+    },
+    #[error(
+        "{ctor}({argument} = {name:?}) names a [[secret]] of kind {kind}; {argument} takes a {wanted}"
+    )]
+    CallCredentialWrongKind {
+        ctor: &'static str,
+        argument: &'static str,
+        name: String,
+        kind: String,
+        wanted: &'static str,
+    },
+    #[error("reading the [[secret]] declarations of crucible.toml: {detail}")]
+    SecretsUnreadable { detail: String },
     #[error("params must be readable without evaluating the source: {detail}")]
     ParamsNotLiteral { detail: String },
     #[error("parameter {param:?} declares no type")]
@@ -282,6 +311,31 @@ pub enum CompileError {
     },
     #[error("param({name:?}) names no declared parameter")]
     ParamNotDeclared { name: String },
+    #[error("call {task:?} cannot target {target:?}: {detail}")]
+    CallTarget {
+        task: String,
+        target: String,
+        detail: String,
+    },
+    #[error("call {task:?} cannot bind parameter {param:?}: {detail}")]
+    CallBinding {
+        task: String,
+        param: String,
+        detail: String,
+    },
+    #[error("call {task:?} maps over at most {max} items, not {got}")]
+    CallFanout { task: String, got: u32, max: u32 },
+    #[error("budget(...): {detail}")]
+    BudgetInvalid { detail: String },
+    #[error("file parameter {param:?} must declare max_bytes")]
+    ParamFileNeedsMaxBytes { param: String },
+    #[error("file parameter {param:?} declares max_bytes above the {max} byte limit")]
+    ParamMaxBytesTooLarge { param: String, max: u64 },
+    #[error(
+        "param({name:?}) is a json or file parameter; tasks receive it under params, a call as a \
+         binding, and an agent prompt as external input, not as a value in the source"
+    )]
+    ParamNotAValue { name: String },
     #[error("workflow evaluation failed: {0}")]
     Eval(String),
     #[error("workflow evaluation called fail(): {0}")]
@@ -295,8 +349,26 @@ pub enum CompileError {
     LoadCycle { raw: String },
     #[error("workflow and its loaded modules exceed {MAX_TOTAL_SOURCE_BYTES} bytes of source")]
     LoadSourceBudgetSpent,
+    #[error("{name} comes from {module}: add load({module:?}, {name:?})")]
+    NotLoaded { name: String, module: &'static str },
+    #[error("load({raw:?}): {detail}")]
+    BuiltinModule { raw: String, detail: String },
     #[error("load({raw:?}) resolved to no module")]
     LoadUnresolved { raw: String },
+    #[error("{call}({raw:?}) names dependency \"{name}\", which crucible.toml does not declare")]
+    DepUnknown {
+        call: &'static str,
+        raw: String,
+        name: DepName,
+    },
+    #[error("{call}({raw:?}) reaches into vendored dependency \"{name}\"; write @{name}//path")]
+    DepByPath {
+        call: &'static str,
+        raw: String,
+        name: DepName,
+    },
+    #[error(transparent)]
+    Deps(#[from] crate::plan::deps::Error),
     #[error("unknown workflow variable {name:?}{}", diag::hint(.suggestion.as_deref()))]
     UnknownVariable {
         name: String,
@@ -543,6 +615,11 @@ pub enum CompileError {
     EmitsEntryNotString,
     #[error("argument \"emits\" must be a list of field names, or a dict from field name to type")]
     EmitsNotList,
+    #[error(
+        "emits may not declare a field named \"files\"; `<task>.files` is reserved for accessing \
+         emitted files"
+    )]
+    ReservedEmitField,
     #[error(
         "emits field {field:?} has unknown type {got:?}{}; use \"string\", \"integer\", \
          \"number\", \"boolean\", \"list\", \"object\", \"link\", \"links\", a list of \

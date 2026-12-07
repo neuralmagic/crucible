@@ -4,6 +4,8 @@
 
 # crucible
 
+**Crucible puts an agentic outer loop around the orchestration and CI you already run.**
+
 Crucible runs agent work as a declared graph of tasks. You write the graph in Starlark. A
 task can be an agent turn, a command, an evaluation, or a decision that the engine owns.
 Crucible compiles the graph into a static plan and executes it in one Git workspace under a
@@ -22,7 +24,7 @@ Crucible has two lanes:
   last accepted state.
 
 <p align="center">
-  <img src="docs/img/controller-run.png" alt="A playbook run in the crucible control plane: the admitted task graph with a fanned-out build and measure, one failed instance, and the judge that kept the winner." width="960">
+  <img src="crucible-desktop/docs/report-charts.png" alt="A playbook run in Crucible Playbooks: the task graph, task cards, spend and status bar, and an interactive triage report with charts." width="960">
 </p>
 
 A domain is a `crucible.toml` manifest and a set of executable commands. Domain code can use
@@ -79,10 +81,7 @@ The controller links the engine in-process ([RFC-0004](docs/rfc/RFC-0004.md)). I
 `ghcr.io/neuralmagic/crucible-controller`, built on the runtime image.
 
 <p align="center">
-  <img src="docs/img/controller-dashboard.png" alt="The dashboard: pipeline volume, capacity against the admission caps, and today's spend by kind." width="800">
-</p>
-<p align="center">
-  <img src="docs/img/controller-studio.png" alt="The draft studio: a playbook pack edited in place, compiled on save, with its launch form and task graph beside the editor." width="800">
+  <img src="crucible-desktop/docs/history.png" alt="A draft playbook run in Crucible Playbooks: the task graph and task cards beside the versioned pack history diff, with Fix with agent, Rerun, and Launch controls." width="960">
 </p>
 
 ## Why not Argo or Tekton
@@ -117,6 +116,77 @@ Crucible's executor has properties that neither system provides:
   ([ADR-0015](docs/adr/ADR-0015.md)). The graph runner does not
   create a container for the turn.
 
+## Calling your existing CI
+
+Crucible executes its own graph, and it calls into the systems you already have. A `call()`
+task starts another playbook, a GitHub Actions workflow, or a GitLab pipeline as a run of its
+own, waits for it, and hands its typed result and files to the tasks after it. A `watch()` task
+waits for the Tekton PipelineRuns that a commit started, such as the Konflux builds an agent's
+pull request triggers. An agent can open the change, CI can build and test it, and the next
+task can read what CI produced.
+
+The target's jobs draw live inside the caller's graph, in the target system's colours. Each
+frame links the run, every job's own page, the commit and the pull request, and its job logs
+open in the app.
+
+<p align="center">
+  <img src="docs/img/calls-github.png" alt="A playbook whose prep task feeds a child playbook and a GitHub Actions workflow. Both draw as frames in the graph: the child's read and digest tasks, and the workflow's prepare, two-leg build and report jobs in GitHub purple, titled snapshotd #14. Their results meet in the summary task." width="960">
+</p>
+
+Targets come from the `@crucible//calls` module:
+
+```python
+load("@crucible//calls", "artifact_outputs", "github_workflow")
+
+prep = command(name = "prep", run = "python3 prep.py", emits = {"label": "string"})
+ci = call(
+    name = "ci",
+    target = github_workflow(
+        repo = "acme/app",
+        workflow = ".github/workflows/release.yml",
+        ref = "main",
+        outputs = artifact_outputs(
+            artifact = "crucible-result",
+            fields = {"summary": "string", "legs": "integer"},
+            files = ["notes.md"],
+        ),
+    ),
+    params = {"message": prep.label},
+    depends_on = [prep],
+)
+summary = command(name = "summary", run = "python3 summary.py", depends_on = [ci])
+workflow(type = "playbook", tasks = [prep, ci, summary], result = summary)
+```
+
+`summary` reads `ci`'s fields from its inputs and `notes.md` under `inputs/ci/`.
+
+| Target | Task | Starts or follows | Takes | Returns |
+| --- | --- | --- | --- | --- |
+| `playbook()` | `call()` | another playbook, pinned to a revision or a draft head | its params, including `json` and `file` | its result and files |
+| `github_workflow()` | `call()` | a `workflow_dispatch` run | the workflow's inputs | `result.json` and files from a named artifact |
+| `gitlab_pipeline()` | `call()` | a pipeline on a configured GitLab host | its `spec:inputs`, typed | `result.json` and files from a named job's artifacts |
+| `tekton()` | `watch()` | the Pipelines-as-Code PipelineRuns a commit started | the commit | each run's declared results |
+
+<p align="center">
+  <img src="docs/img/calls-gitlab.png" alt="A GitLab pipeline drawn in GitLab orange inside its caller's graph: build, a two-job test stage and report, titled crucible-call-demo #4, between the prep and report tasks." width="800">
+</p>
+<p align="center">
+  <img src="docs/img/calls-konflux.png" alt="A pr task pushes a pull request and hands its commit to a watch on Konflux, which waits for the two Pipelines-as-Code PipelineRuns that commit started. Both passed, and the report task reads their image digests." width="800">
+</p>
+
+When it saves a pack, the controller writes `calls.lock`. The lock pins each target (a playbook
+revision, or a workflow file at a commit) and records its interface. A dispatch whose target's
+interface has moved since is refused. A cluster controller dispatches with the GitHub App or a
+GitLab bot token, and only for a person whose linked account may run the target's pipelines
+(on a protected branch or tag, that means push or merge). People link their GitHub and GitLab
+accounts in the desktop app's Settings, and the controller accepts only tokens issued by its own
+GitHub App or GitLab application. A Tekton watch needs an operator grant on its namespace. A local
+controller uses your own login: the account you linked, or else `gh` and `glab`.
+
+[`examples/calls`](examples/calls/README.md) calls a playbook, a GitHub workflow and a GitLab
+pipeline (`just calls-example`, `just calls-gitlab-example`). [`examples/konflux-pr`](examples/konflux-pr)
+pushes a pull request and watches the Konflux builds it starts (`just konflux-example konflux-pr`).
+
 ## Requirements
 
 To build Crucible, you need:
@@ -145,12 +215,12 @@ newest release:
 curl -fsSL https://raw.githubusercontent.com/neuralmagic/crucible/main/scripts/install-desktop.sh | sh
 ```
 
-The script takes a version (`| sh -s 0.7.0`), checks the download against its published
+The script takes a version (`| sh -s 0.9.5`), checks the download against its published
 checksum, and on macOS unpacks the app into `/Applications` (`| APPS=~/Applications sh` puts it
 in yours). By hand, on macOS:
 
 ```bash
-v=0.7.0
+v=0.9.5
 curl -LO "https://github.com/neuralmagic/crucible/releases/download/v$v/Crucible-Playbooks-v$v-aarch64-apple-darwin.zip"
 ditto -x -k "Crucible-Playbooks-v$v-aarch64-apple-darwin.zip" /Applications
 xattr -d com.apple.quarantine "/Applications/Crucible Playbooks.app"
@@ -163,9 +233,19 @@ Settings, Privacy & Security, Open Anyway allows it too.
 And on Fedora (x86_64 or aarch64):
 
 ```bash
-v=0.7.0
+v=0.9.5
 sudo dnf install "https://github.com/neuralmagic/crucible/releases/download/v$v/crucible-playbooks-$v-1.fc45.$(uname -m).rpm"
 ```
+
+The [`nightly`](https://github.com/neuralmagic/crucible/releases/tag/nightly) prerelease is the
+same build of `main`, replaced each night `main` has moved. To install it:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/neuralmagic/crucible/main/scripts/install-desktop.sh | sh -s nightly
+```
+
+A nightly installs over a tagged release, has a green icon, and is not offered by the app's
+update check; run the command again for a newer one, or without `nightly` to go back.
 
 From a checkout, `just desktop-install` builds and installs the macOS app into `~/Applications`,
 and `just desktop-linux` builds the RPM in a Fedora container. The app signs in to a controller
@@ -190,7 +270,19 @@ Release binaries and images include the feature.
 
 Put the destination directory on `PATH`. The
 [GitHub releases page](https://github.com/neuralmagic/crucible/releases) lists published
-binaries for the platforms that have them.
+binaries for the platforms that have them: Linux x86_64 and macOS arm64, one tarball each
+holding `crucible`, `crux`, `crucible-lsp`, the forge binaries and the controller.
+
+The nightly build of `main` carries the same tarballs. Its asset names include the build date
+and commit, so fetch it by pattern with the [GitHub CLI](https://cli.github.com/):
+
+```bash
+target=aarch64-apple-darwin   # or x86_64-unknown-linux-gnu
+gh release download nightly --repo neuralmagic/crucible --pattern "crucible-nightly-*-$target.tar.gz*"
+shasum -a 256 -c crucible-nightly-*-"$target".tar.gz.sha256
+mkdir -p ~/.local/bin
+tar -xzf crucible-nightly-*-"$target".tar.gz -C ~/.local/bin
+```
 
 ## Local example
 

@@ -4,7 +4,7 @@
 //! Per turn: ensure the gateway is up → mint a Vertex token and create/update the provider →
 //! create the sandbox (attaching that provider) → apply the egress policy → upload the
 //! workspace → targeted-upload each relayed cred to its sandbox path → upload the env script
-//! and the prompt → optionally restore a private Claude session → exec claude (prompt over stdin), streaming its `stream-json` into the shared
+//! and the prompt → optionally restore a private agent session → exec claude (prompt over stdin), streaming its `stream-json` into the shared
 //! [`crate::agent::turn::StreamPump`] → sweep the sandbox log for egress denials
 //! (blocked-connection attempts are turn telemetry) → download the workspace and private session back → delete
 //! the sandbox (per-turn-fresh, so a discarded iteration leaves no residue).
@@ -73,10 +73,22 @@ pub enum OpenshellCliError {
          whatever the turn had already done is neither complete nor reportable"
     )]
     ExecStreamBroke { code: tonic::Code, message: String },
-    #[error("private session locator is outside Claude's pinned config directory")]
-    LocatorOutsideConfigDir,
-    #[error("Claude transcript path does not match the admitted session id")]
-    TranscriptSessionMismatch,
+    #[error(
+        "private session locator {locator:?} is not a {harness} transcript of session {session}"
+    )]
+    LocatorOutsideConfigDir {
+        harness: &'static str,
+        locator: String,
+        session: String,
+    },
+    #[error(
+        "{harness} transcript {transcript:?} does not belong to the admitted session {session}"
+    )]
+    TranscriptSessionMismatch {
+        harness: &'static str,
+        transcript: String,
+        session: String,
+    },
     #[error(
         "workspace retrieval failed after bounded retry; sandbox '{sandbox}' was preserved for operator recovery: {detail}"
     )]
@@ -123,11 +135,9 @@ pub fn turn(
     deadline: Option<crucible::deadline::Deadline>,
     mut sink: impl FnMut(&str, RawStream, Option<&AgentEvent>),
 ) -> TurnOutcome {
+    // The pump scrubs the stream and renders console lines from scrubbed events; every other
+    // site below scrubs what it hands the sink.
     let redactor = Redactor::with_rules(turn.secret_rules.clone());
-    let mut sink = |line: &str, stream: RawStream, ev: Option<&AgentEvent>| {
-        let ev = ev.map(|ev| redactor.event(ev));
-        sink(&redactor.text(line), stream, ev.as_deref());
-    };
     // The whole turn is async; the engine runtime drives it. The one `block_on` in the openshell
     // path. A missing runtime surfaces like any orchestration failure (through the sink, a $0
     // no-op turn).
@@ -137,10 +147,11 @@ pub fn turn(
             let message = "the engine runtime is not initialized (EngineCtx::new was not called \
                            before an async call site) — this is an engine wiring bug"
                 .to_string();
-            let ev = AgentEvent::Error {
+            let error = AgentEvent::Error {
                 error_type: "openshell".into(),
                 message: message.clone(),
             };
+            let ev = redactor.event(&error);
             sink("", RawStream::Stderr, Some(&ev));
             return TurnOutcome::failed(
                 0.0,
@@ -167,10 +178,11 @@ pub fn turn(
         Err(e) => {
             let failure = masked(failure_of(e), &redactor);
             if let TurnFailure::Orchestration { message, .. } = &failure {
-                let ev = AgentEvent::Error {
+                let error = AgentEvent::Error {
                     error_type: "openshell".into(),
                     message: message.clone(),
                 };
+                let ev = redactor.event(&error);
                 sink("", RawStream::Stderr, Some(&ev));
             }
             TurnOutcome::failed(spent.get(), failure)
@@ -261,16 +273,22 @@ fn spawn_stop_bridge(cancel: CancellationToken, deadline: Option<Instant>) -> Ab
 /// slow steps below (`run_os` is silent on success) were invisible otherwise, most painfully the
 /// sandbox create, whose in-pod podman pull of the sandbox image can run 15+ minutes with zero
 /// output. The console renders it as a detail line; the scope activity feed relays it to pod stdout.
-fn stage(sink: &mut impl FnMut(&str, RawStream, Option<&AgentEvent>), msg: &str) {
+fn stage(
+    redactor: &Redactor,
+    sink: &mut impl FnMut(&str, RawStream, Option<&AgentEvent>),
+    msg: &str,
+) {
     // A parallel tracing event on the turn's span (exported over OTLP when enabled); NOT a second
     // copy on the human channel, the sink line below is the console/session narration.
     tracing::info!(stage = msg, "openshell stage");
-    let ev = AgentEvent::Log {
+    let log = AgentEvent::Log {
         level: "stage".to_string(),
         label: "openshell".to_string(),
         value: Some(msg.to_string()),
     };
-    sink(msg, RawStream::Stderr, Some(&ev));
+    let ev = redactor.event(&log);
+    let line = redactor.text(msg);
+    sink(&line, RawStream::Stderr, Some(&ev));
 }
 
 const DEFAULT_CODEX_API_KEY_ENV: &str = "OPENAI_API_KEY";
@@ -370,7 +388,7 @@ async fn try_turn(
 
     // 1. Gateway up (idempotent, boots on the first turn, no-ops after). `None` = the
     //    default supervisor emulator image; the *agent* image is `--from` on create below.
-    stage(sink, "starting the openshell gateway");
+    stage(redactor, sink, "starting the openshell gateway");
     let access = gateway::GatewayAccess::from_env()?;
     let version_warning = gateway::ensure_running(turn.compute_driver, &access, turn.gateway_boot)
         .await
@@ -378,10 +396,12 @@ async fn try_turn(
     // A degraded version check (rev mismatch, unparseable version) is turn telemetry, not a
     // failure, too-old already errored above.
     if let Some(warning) = version_warning {
-        let ev = AgentEvent::Raw {
+        let raw = AgentEvent::Raw {
             text: warning.clone(),
             stream: RawStream::Stderr,
         };
+        let ev = redactor.event(&raw);
+        let warning = redactor.text(&warning);
         sink(&warning, RawStream::Stderr, Some(&ev));
     }
     // The gateway is up, open the typed gRPC client for the rest of the turn (control plane;
@@ -473,11 +493,7 @@ async fn try_turn(
         turn.broker.enabled.then_some(turn.broker.name.as_str()),
         turn.mcp.iter().map(|s| s.key.as_str()),
     )?;
-    let broker_auth = BrokerAuth::resolve(
-        turn.broker.enabled,
-        turn.broker_token,
-        !agent_servers.is_empty(),
-    );
+    let broker_auth = BrokerAuth::resolve(turn.broker.enabled, turn.broker_token);
     if let Some(token) = turn.broker_token {
         redactor.add(token);
     }
@@ -486,7 +502,7 @@ async fn try_turn(
             redactor.add(value);
         }
     }
-    if let (BrokerAuth::Provider(_), Some(token)) = (&broker_auth, turn.broker_token) {
+    if let (BrokerAuth::Provider, Some(token)) = (&broker_auth, turn.broker_token) {
         ensure_static_provider(&gw, &StaticProvider::broker(), token).await?;
     }
 
@@ -522,6 +538,7 @@ async fn try_turn(
         .await
         .context("clearing a stale sandbox before create")?;
     stage(
+        redactor,
         sink,
         &format!(
             "creating sandbox from {} (pulls the image on first use, up to {}s before the wait gives up)",
@@ -574,10 +591,11 @@ async fn try_turn(
             name.clone(),
         )),
     } {
-        let ev = AgentEvent::Raw {
+        let raw = AgentEvent::Raw {
             text: format!("sandbox bind failed (its agent token requests will be refused): {e:#}"),
             stream: RawStream::Stderr,
         };
+        let ev = redactor.event(&raw);
         sink("", RawStream::Stderr, Some(&ev));
     }
 
@@ -589,10 +607,11 @@ async fn try_turn(
     //     env would collapse every turn's broker spans onto the first turn's trace).
     if turn.broker.enabled {
         if let Err(e) = write_turn_token().await {
-            let ev = AgentEvent::Raw {
+            let raw = AgentEvent::Raw {
                 text: format!("turn-token write failed (candidate budget stays uncapped): {e:#}"),
                 stream: RawStream::Stderr,
             };
+            let ev = redactor.event(&raw);
             sink("", RawStream::Stderr, Some(&ev));
         }
         if let Err(e) = write_traceparent_files(
@@ -601,10 +620,11 @@ async fn try_turn(
         )
         .await
         {
-            let ev = AgentEvent::Raw {
+            let raw = AgentEvent::Raw {
                 text: format!("turn-traceparent write failed (broker spans self-root): {e:#}"),
                 stream: RawStream::Stderr,
             };
+            let ev = redactor.event(&raw);
             sink("", RawStream::Stderr, Some(&ev));
         }
     }
@@ -639,10 +659,11 @@ async fn try_turn(
         ) {
             Ok(c) => Some(c),
             Err(e) => {
-                let ev = AgentEvent::Raw {
+                let raw = AgentEvent::Raw {
                     text: format!("otel collector unavailable (cost falls back to estimate): {e}"),
                     stream: RawStream::Stderr,
                 };
+                let ev = redactor.event(&raw);
                 sink("", RawStream::Stderr, Some(&ev));
                 None
             }
@@ -743,7 +764,7 @@ async fn try_turn(
         .context("applying the sandbox egress policy")?;
 
         // 5. Upload the workspace (dotfiles included), landing at /sandbox/<basename>.
-        stage(sink, "uploading the workspace into the sandbox");
+        stage(redactor, sink, "uploading the workspace into the sandbox");
         let ws = p.workspace.to_string_lossy().to_string();
         run_os(
             &sandbox::workdir_upload_args(&name, &ws),
@@ -815,11 +836,8 @@ async fn try_turn(
         //     resolved in step 4 so each URL and its egress entry agree. Each `[mcp]` server gets
         //     a fresh token naming this sandbox and its workdir.
         let seed_token = match &broker_auth {
-            BrokerAuth::Provider(Placeholder::Issued) => {
+            BrokerAuth::Provider => {
                 Some(issued_placeholder(&gw, &name, provider::BROKER_CRED_KEY, &cancel).await?)
-            }
-            BrokerAuth::Provider(Placeholder::Canonical) => {
-                Some(provider::broker_token_placeholder())
             }
             BrokerAuth::None => turn.broker_token.map(str::to_string),
         };
@@ -870,26 +888,97 @@ async fn try_turn(
             )
             .await?;
         }
+        let skills_dir = harness.spec().skills_dir;
+        let mut uploaded_skill_files = 0usize;
+        let run_servers = std::env::var(crucible_contract::task_servers::ENV_RUN_SERVERS)
+            .ok()
+            .and_then(|raw| crucible_contract::task_servers::decode_run_servers(&raw).ok())
+            .unwrap_or_default();
+        for server in &servers {
+            let exchanged = match server.token {
+                Some(_) => None,
+                None => {
+                    let matched = run_servers
+                        .iter()
+                        .find(|s| s.name.as_str() == server.name)
+                        .cloned();
+                    match matched {
+                        Some(run_server) => {
+                            match tokio::task::spawn_blocking(move || {
+                                crate::plan::task_tokens::TokenEndpoint::from_env()
+                                    .and_then(|ep| ep.exchange_one(&run_server, "mcp-skills"))
+                            })
+                            .await
+                            {
+                                Ok(Ok(tok)) => {
+                                    redactor.add(&tok);
+                                    Some(tok)
+                                }
+                                Ok(Err(e)) => {
+                                    tracing::warn!(
+                                        server = server.name,
+                                        error = %e,
+                                        "exchanging loop-pod token for MCP skills failed"
+                                    );
+                                    None
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        server = server.name,
+                                        error = %e,
+                                        "loop-pod token exchange task panicked"
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                        None => None,
+                    }
+                }
+            };
+            let skill_token = server.token.or(exchanged.as_deref());
+            let skill_files = crate::openshell::mcp_skills::fetch_server_skills(
+                server.name,
+                server.url,
+                skill_token,
+                skills_dir,
+            )
+            .await;
+            for file in &skill_files {
+                let tmp = write_temp("mcp-skill", &file.content).await?;
+                run_os(
+                    &sandbox::file_upload_args(&name, &tmp.path().to_string_lossy(), &file.dest),
+                    &format!("skill upload {}", file.dest),
+                    &cancel,
+                )
+                .await?;
+                uploaded_skill_files += 1;
+            }
+        }
+        if uploaded_skill_files > 0 {
+            stage(
+                redactor,
+                sink,
+                &format!("materialized {uploaded_skill_files} MCP skill file(s) into {skills_dir}"),
+            );
+            tracing::info!(
+                sandbox = %name,
+                files = uploaded_skill_files,
+                skills_dir,
+                "uploaded materialized MCP skills into sandbox"
+            );
+        }
 
-        // The sandbox itself is intentionally per-turn-fresh. A continuing Claude solver gets
+        // The sandbox itself is intentionally per-turn-fresh. A continuing solver gets
         // only its private native transcript restored outside the uploaded workspace; world state
         // still comes exclusively from Crucible's retain/restore decision.
         if let Some(session) = session
             && session.is_resume()
         {
-            restore_private_session(p, session, &gw, &name, &cancel).await?;
+            restore_private_session(p, harness, session, &gw, &name, &cancel).await?;
         }
 
-        // 8. Exec the agent (prompt over stdin), streaming its stdout through the harness decoder.
-        stage(sink, "sandbox ready — starting the agent");
         let mcp_seeded = !servers.is_empty();
-        let argv = match session {
-            Some(session) => backend
-                .sandbox_session_argv(&turn.agent, mcp_seeded, session)
-                .context("building continuing sandbox harness argv")?,
-            None => backend.sandbox_argv(&turn.agent, mcp_seeded),
-        };
-        let wrapper = crate::agent::harness::exec_wrapper(&basename, &argv);
         let exec_opts = ExecOpts {
             json,
             cancel: &cancel,
@@ -934,8 +1023,139 @@ async fn try_turn(
             crate::agent::tool_chain::ToolChain::declared(turn.tool_plugins),
             turn.pricing,
         );
-        let exec_result =
-            exec_and_stream(&gw, &name, &wrapper, pump, &exec_opts, spent, sink).await;
+        let exec_result = if let Some(interactive) = turn.interactive {
+            let active_session =
+                session
+                    .cloned()
+                    .unwrap_or_else(|| crate::agent::agent_session::SessionTurn {
+                        logical_name: interactive.task_name.clone(),
+                        provider_id: uuid::Uuid::now_v7().to_string(),
+                        completed_turns: 0,
+                    });
+            let interactive_argv = backend
+                .sandbox_interactive_argv(&turn.agent, mcp_seeded, &active_session)
+                .context("building interactive sandbox harness argv")?;
+            let workdir = crate::agent::harness::SandboxLayout::workdir(&basename);
+            let remote_script = crate::openshell::interactive::render_remote_script(
+                crate::openshell::interactive::RemoteScriptPaths {
+                    workdir: &workdir,
+                    env_script: crate::agent::harness::SandboxLayout::ENV_SCRIPT,
+                    prompt: crate::agent::harness::SandboxLayout::PROMPT,
+                },
+                &interactive.task_name,
+                &name,
+                harness.as_str(),
+                &interactive_argv,
+                !interactive.should_keep_open(&interactive.task_name),
+            );
+            let script_tmp = write_temp("interactive", &remote_script).await?;
+            run_os(
+                &sandbox::file_upload_args(
+                    &name,
+                    &script_tmp.path().to_string_lossy(),
+                    crate::openshell::interactive::REMOTE_SCRIPT,
+                ),
+                "interactive launcher upload",
+                &cancel,
+            )
+            .await?;
+            stage(
+                redactor,
+                sink,
+                "sandbox ready — attaching interactive agent",
+            );
+            match crate::openshell::interactive::run_interactive_session(
+                &name,
+                interactive,
+                &cancel,
+            )
+            .await
+            {
+                Err(e) => Err(e),
+                Ok(()) => {
+                    let result_path = format!(
+                        "{}/PLAN_TASK_RESULT.json",
+                        SandboxLayout::workdir(&basename)
+                    );
+                    let has_result = gw
+                        .exec(
+                            &name,
+                            &["test".to_string(), "-f".to_string(), result_path],
+                            &cancel,
+                            |_| {},
+                        )
+                        .await
+                        .is_ok_and(|out| out.exit_code == Some(0));
+                    if has_result {
+                        Ok(crate::agent::turn::TurnCost::new(turn.pricing))
+                    } else {
+                        let has_transcript = match harness.spec().transcript {
+                            TranscriptLocator::NewestJsonl { sandbox_root, glob } => {
+                                newest_transcript_path(&gw, &name, sandbox_root, glob, &cancel)
+                                    .await
+                                    .is_some()
+                            }
+                            TranscriptLocator::File { .. } => true,
+                        };
+                        let handoff_argv = if has_transcript {
+                            stage(
+                                redactor,
+                                sink,
+                                "operator ceded control — resuming agent headlessly",
+                            );
+                            let handoff_tmp = write_temp(
+                                "handoff-prompt",
+                                crate::openshell::interactive::HANDOFF_PROMPT,
+                            )
+                            .await?;
+                            run_os(
+                                &sandbox::file_upload_args(
+                                    &name,
+                                    &handoff_tmp.path().to_string_lossy(),
+                                    SandboxLayout::PROMPT,
+                                ),
+                                "handoff prompt upload",
+                                &cancel,
+                            )
+                            .await?;
+                            let resumed = crate::agent::agent_session::SessionTurn {
+                                logical_name: active_session.logical_name,
+                                provider_id: active_session.provider_id,
+                                completed_turns: active_session.completed_turns.saturating_add(1),
+                            };
+                            backend
+                                .sandbox_session_argv(&turn.agent, mcp_seeded, &resumed)
+                                .context("building headless handoff argv")?
+                        } else {
+                            stage(
+                                redactor,
+                                sink,
+                                "interactive session ended before first turn — running agent headlessly",
+                            );
+                            backend.sandbox_argv(&turn.agent, mcp_seeded)
+                        };
+                        let wrapper = crate::agent::harness::exec_wrapper(&basename, &handoff_argv);
+                        exec_and_stream(
+                            &gw, &name, &wrapper, pump, &exec_opts, spent, redactor, sink,
+                        )
+                        .await
+                    }
+                }
+            }
+        } else {
+            stage(redactor, sink, "sandbox ready — starting the agent");
+            let argv = match session {
+                Some(session) => backend
+                    .sandbox_session_argv(&turn.agent, mcp_seeded, session)
+                    .context("building continuing sandbox harness argv")?,
+                None => backend.sandbox_argv(&turn.agent, mcp_seeded),
+            };
+            let wrapper = crate::agent::harness::exec_wrapper(&basename, &argv);
+            exec_and_stream(
+                &gw, &name, &wrapper, pump, &exec_opts, spent, redactor, sink,
+            )
+            .await
+        };
         if let Some(refresher) = &refresher {
             refresher.abort();
         }
@@ -943,7 +1163,7 @@ async fn try_turn(
         // is about to be deleted. Replay it before unwinding: a turn that exits non-zero having
         // written nothing to stderr is otherwise indistinguishable from one that never started.
         if exec_result.is_err() {
-            replay_sandbox_log(&gw, &name, LogReplay::Tail, sink).await;
+            replay_sandbox_log(&gw, &name, LogReplay::Tail, redactor, sink).await;
         }
         let mut cost = exec_result?;
         spent.raise(cost.total());
@@ -953,32 +1173,38 @@ async fn try_turn(
         if let Some(c) = &collector
             && let Some(summary) = c.summary()
         {
-            let ev = summary.to_event();
-            cost.observe(&ev);
+            let summary = summary.to_event();
+            cost.observe(&summary);
             spent.raise(cost.total());
+            let ev = redactor.event(&summary);
             sink("", RawStream::Stdout, Some(&ev));
         }
 
         // 8b. Sweep the sandbox log for egress denials before teardown. An agent probing
         //     blocked endpoints mid-turn is signal (reward-hacking telemetry), so denials
         //     land in the run log. Best-effort: a logs failure never fails the turn.
-        replay_sandbox_log(&gw, &name, LogReplay::DenialsOnly, sink).await;
+        replay_sandbox_log(&gw, &name, LogReplay::DenialsOnly, redactor, sink).await;
 
         // 9. Download the workspace back (the agent's edits round-trip to the host).
-        stage(sink, "agent turn done — downloading the workspace");
+        stage(
+            redactor,
+            sink,
+            "agent turn done — downloading the workspace",
+        );
         let sandbox_workdir = SandboxLayout::workdir(&basename);
         retrieve_workspace(&name, &sandbox_workdir, p.workspace.as_path(), &cancel).await?;
 
         // Save the updated native transcript before telemetry parsing and teardown. It is private
         // 0600 runtime state, never appended to session.jsonl or published with the run record.
         if let Some(session) = session {
-            persist_private_session(p, session, &gw, &name, &cancel).await?;
+            persist_private_session(p, harness, session, &gw, &name, &cancel).await?;
         }
 
         // The post-turn transcript fetch: pure telemetry garnish for claude (export-gated), but
         // a backfill harness's ONLY source of result events + cost, so for those it runs
         // unconditionally and a failure is loud (see `graft_turn_telemetry`).
         if harness.spec().backfill_required
+            || turn.interactive.is_some()
             || crate::agent::engine::TurnExport::resolve().emits_anything()
         {
             graft_turn_telemetry(
@@ -1041,6 +1267,7 @@ async fn replay_sandbox_log(
     gw: &Gateway,
     name: &str,
     what: LogReplay,
+    redactor: &Redactor,
     sink: &mut impl FnMut(&str, RawStream, Option<&AgentEvent>),
 ) {
     let lines = gw.sandbox_logs(name).await;
@@ -1061,7 +1288,9 @@ async fn replay_sandbox_log(
             denial,
             fields: line.fields.clone().into_iter().collect(),
         };
-        sink(line.message.trim_end(), RawStream::Stderr, Some(&ev));
+        let ev = redactor.event(&ev);
+        let message = redactor.text(line.message.trim_end());
+        sink(&message, RawStream::Stderr, Some(&ev));
     }
 }
 
@@ -1142,31 +1371,18 @@ fn binds_sandboxes(
         .and(target)
 }
 
-/// How the sandbox's `.mcp.json` names the broker token.
-#[derive(Debug, PartialEq, Eq)]
-enum Placeholder {
-    /// [`provider::broker_token_placeholder`].
-    Canonical,
-    /// The placeholder the gateway issued the workload, read from the sandbox.
-    Issued,
-}
-
 /// How the sandbox authenticates to the run's broker.
 #[derive(Debug, PartialEq, Eq)]
 enum BrokerAuth {
     /// No broker provider this turn: the seed carries whatever token the run holds, in clear.
     None,
-    /// The token is a static credential on the broker provider and the seed carries only a
-    /// placeholder, so the real token never enters the sandbox. The issued placeholder only
-    /// alongside a token grant; otherwise the canonical one.
-    Provider(Placeholder),
+    Provider,
 }
 
 impl BrokerAuth {
-    fn resolve(enabled: bool, token: Option<&str>, token_grant: bool) -> Self {
-        match (enabled, token, token_grant) {
-            (true, Some(_), true) => BrokerAuth::Provider(Placeholder::Issued),
-            (true, Some(_), false) => BrokerAuth::Provider(Placeholder::Canonical),
+    fn resolve(enabled: bool, token: Option<&str>) -> Self {
+        match (enabled, token) {
+            (true, Some(_)) => BrokerAuth::Provider,
             _ => BrokerAuth::None,
         }
     }
@@ -1174,7 +1390,7 @@ impl BrokerAuth {
     /// The gateway provider the sandbox attaches and the broker endpoint binds to.
     fn provider(&self) -> Option<&'static grpc::ProviderName> {
         match self {
-            BrokerAuth::Provider(_) => Some(&provider::BROKER_PROVIDER_NAME),
+            BrokerAuth::Provider => Some(&provider::BROKER_PROVIDER_NAME),
             BrokerAuth::None => None,
         }
     }
@@ -1392,6 +1608,7 @@ struct ExecOpts<'a> {
 /// stream yields, and return the turn's running cost. The stream's stderr is replayed through the
 /// sink after the agent exits, mirroring the old CLI-child behavior. `cancel` unwinds the exec on
 /// Ctrl-C (see [`Gateway::exec`]); a tool chain stop unwinds only the exec, so teardown still runs.
+#[allow(clippy::too_many_arguments)]
 async fn exec_and_stream(
     gw: &Gateway,
     name: &str,
@@ -1399,18 +1616,19 @@ async fn exec_and_stream(
     mut pump: crate::agent::turn::StreamPump,
     opts: &ExecOpts<'_>,
     spent: &CostMeter,
+    redactor: &Redactor,
     sink: &mut impl FnMut(&str, RawStream, Option<&AgentEvent>),
 ) -> Result<crate::agent::turn::TurnCost> {
     let stop = opts.cancel.child_token();
     let exec = gw
         .exec(name, command, &stop, |line| {
-            pump.push(line, opts.json, sink);
+            pump.push(line, opts.json, Some(redactor), sink);
             if pump.stopped().is_some() {
                 stop.cancel();
             }
         })
         .await?;
-    let crate::agent::turn::PumpEnd { cost, stopped } = pump.finish(sink);
+    let crate::agent::turn::PumpEnd { cost, stopped } = pump.finish(Some(redactor), sink);
     let (exit_code, transport_error) = (exec.exit_code, exec.transport_error);
     // Bank it here, not at the caller's `?`: the agent can bill real tokens and still exit
     // non-zero below, and a turn that spent money is never reported free.
@@ -1427,6 +1645,8 @@ async fn exec_and_stream(
                 text: t.to_string(),
                 stream: RawStream::Stderr,
             };
+            let ev = redactor.event(&ev);
+            let line = redactor.text(&line);
             sink(&line, RawStream::Stderr, Some(&ev));
         }
     }
@@ -1644,6 +1864,7 @@ async fn graft_turn_telemetry(
                 message: "transcript fetch failed — the turn's result and cost are unavailable"
                     .into(),
             };
+            let ev = redactor.event(&ev);
             sink("", RawStream::Stderr, Some(&ev));
         }
         return;
@@ -1688,7 +1909,8 @@ async fn graft_turn_telemetry(
     if harness.spec().backfill_required {
         for ev in &artifacts.events {
             cost.observe(ev);
-            sink("", RawStream::Stdout, Some(ev));
+            let ev = redactor.event(ev);
+            sink("", RawStream::Stdout, Some(&ev));
         }
         if let Some(c) = artifacts.cost_usd {
             cost.report(c);
@@ -1706,22 +1928,33 @@ fn private_session_paths(
     (root.join("locator"), root.join("transcript.jsonl"))
 }
 
-fn valid_private_remote(remote: &str, session: &crate::agent::agent_session::SessionTurn) -> bool {
-    Harness::Claude
+fn valid_private_remote(
+    harness: Harness,
+    remote: &str,
+    session: &crate::agent::agent_session::SessionTurn,
+) -> bool {
+    let path = std::path::Path::new(remote);
+    harness
         .spec()
         .transcript
         .jsonl_tree()
         .is_some_and(|(root, _)| remote.starts_with(&format!("{root}/")))
-        && remote.ends_with(&format!("/{}.jsonl", session.provider_id))
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                crate::agent::harness::backend(harness).is_session_transcript(name, session)
+            })
         && !remote.contains("..")
-        && std::path::Path::new(remote).is_absolute()
+        && path.is_absolute()
 }
 
-/// Restore one Claude Code transcript into a new sandbox at the exact private path where the
+/// Restore one harness transcript into a new sandbox at the exact private path where the
 /// previous sandbox wrote it. The locator is validated against the pinned config root and opaque
 /// session UUID before it is used as an upload target.
 async fn restore_private_session(
     p: &Paths,
+    harness: Harness,
     session: &crate::agent::agent_session::SessionTurn,
     gw: &Gateway,
     name: &str,
@@ -1732,8 +1965,13 @@ async fn restore_private_session(
         .await
         .with_context(|| format!("reading private session locator {}", locator_path.display()))?;
     let remote = remote.trim();
-    if !valid_private_remote(remote, session) {
-        return Err(OpenshellCliError::LocatorOutsideConfigDir.into());
+    if !valid_private_remote(harness, remote, session) {
+        return Err(OpenshellCliError::LocatorOutsideConfigDir {
+            harness: harness.spec().name,
+            locator: remote.to_string(),
+            session: session.provider_id.clone(),
+        }
+        .into());
     }
     let parent = std::path::Path::new(remote)
         .parent()
@@ -1747,7 +1985,7 @@ async fn restore_private_session(
         |_| {},
     )
     .await
-    .context("creating Claude's private session directory")?;
+    .context("creating the private session directory")?;
     run_os(
         &sandbox::file_upload_args(name, &transcript_path.to_string_lossy(), remote),
         "private session restore",
@@ -1756,25 +1994,53 @@ async fn restore_private_session(
     .await
 }
 
-/// Persist the updated Claude transcript outside the disposable sandbox. This is deliberately a
+/// What a saved transcript holds where the sandbox printed a reserved credential marker.
+const CREDENTIAL_MARKER_REDACTED: &str = "[credential placeholder]";
+
+/// `transcript` with the gateway's reserved credential markers taken out. The egress proxy
+/// refuses a request body that carries one it cannot resolve, and the next turn's sandbox is
+/// issued different ones.
+fn without_credential_markers(transcript: Vec<u8>) -> Vec<u8> {
+    match String::from_utf8(transcript) {
+        Ok(text) => text
+            .replace(
+                openshell_core::secrets::PLACEHOLDER_PREFIX_PUBLIC,
+                CREDENTIAL_MARKER_REDACTED,
+            )
+            .replace(
+                openshell_core::secrets::PROVIDER_ALIAS_MARKER_PUBLIC,
+                CREDENTIAL_MARKER_REDACTED,
+            )
+            .into_bytes(),
+        Err(not_text) => not_text.into_bytes(),
+    }
+}
+
+/// Persist the updated harness transcript outside the disposable sandbox. This is deliberately a
 /// private engine file, mode 0600, and is never part of the public session-event/publish contract.
 async fn persist_private_session(
     p: &Paths,
+    harness: Harness,
     session: &crate::agent::agent_session::SessionTurn,
     gw: &Gateway,
     name: &str,
     cancel: &CancellationToken,
 ) -> Result<()> {
-    let (root, glob) = Harness::Claude
+    let (root, glob) = harness
         .spec()
         .transcript
         .jsonl_tree()
-        .context("claude keeps its transcripts in a jsonl tree")?;
+        .context("the harness keeps no jsonl transcript tree to resume from")?;
     let remote = newest_transcript_path(gw, name, root, glob, cancel)
         .await
-        .context("Claude turn produced no resumable private transcript")?;
-    if !valid_private_remote(&remote, session) {
-        return Err(OpenshellCliError::TranscriptSessionMismatch.into());
+        .context("the turn produced no resumable private transcript")?;
+    if !valid_private_remote(harness, &remote, session) {
+        return Err(OpenshellCliError::TranscriptSessionMismatch {
+            harness: harness.spec().name,
+            transcript: remote,
+            session: session.provider_id.clone(),
+        }
+        .into());
     }
 
     let scratch = tempfile::tempdir().context("creating private session download scratch")?;
@@ -1787,9 +2053,11 @@ async fn persist_private_session(
     let downloaded = newest_jsonl(scratch.path())
         .await
         .context("private session download contained no transcript")?;
-    let bytes = fs::read(&downloaded)
-        .await
-        .context("reading downloaded private session transcript")?;
+    let bytes = without_credential_markers(
+        fs::read(&downloaded)
+            .await
+            .context("reading downloaded private session transcript")?,
+    );
 
     let (locator_path, transcript_path) = private_session_paths(p, session);
     let root = locator_path
@@ -2000,23 +2268,13 @@ mod tests {
     }
 
     #[test]
-    fn the_broker_placeholder_reads_the_sandbox_only_alongside_a_token_grant() {
-        use crate::openshell::run::{BrokerAuth, Placeholder};
+    fn the_broker_auth_uses_the_issued_provider_placeholder_whenever_enabled_with_a_token() {
+        use crate::openshell::run::BrokerAuth;
+        assert_eq!(BrokerAuth::resolve(true, Some("t")), BrokerAuth::Provider);
+        assert_eq!(BrokerAuth::resolve(true, None), BrokerAuth::None);
+        assert_eq!(BrokerAuth::resolve(false, Some("t")), BrokerAuth::None);
         assert_eq!(
-            BrokerAuth::resolve(true, Some("t"), false),
-            BrokerAuth::Provider(Placeholder::Canonical)
-        );
-        assert_eq!(
-            BrokerAuth::resolve(true, Some("t"), true),
-            BrokerAuth::Provider(Placeholder::Issued)
-        );
-        assert_eq!(BrokerAuth::resolve(true, None, true), BrokerAuth::None);
-        assert_eq!(
-            BrokerAuth::resolve(false, Some("t"), true),
-            BrokerAuth::None
-        );
-        assert_eq!(
-            BrokerAuth::resolve(true, Some("t"), false).provider(),
+            BrokerAuth::resolve(true, Some("t")).provider(),
             Some(&crate::openshell::provider::BROKER_PROVIDER_NAME)
         );
         assert_eq!(BrokerAuth::None.provider(), None);
@@ -2034,6 +2292,7 @@ mod tests {
     #[test]
     fn an_orchestration_error_is_classified_by_the_typed_error_in_its_chain() {
         let gateway = anyhow::Error::from(gateway::GatewayError::HealthTimeout {
+            waited: std::time::Duration::from_secs(60),
             last_status: String::new(),
             log_tail: String::new(),
         })
@@ -2071,6 +2330,7 @@ mod tests {
                 protocol: crucible_contract::inference::InferenceProtocol::Responses,
                 model: "m".into(),
                 price: None,
+                limits: None,
             }),
             ..Default::default()
         };
@@ -2640,25 +2900,111 @@ mod tests {
             completed_turns: 1,
         };
         assert!(valid_private_remote(
+            Harness::Claude,
             "/sandbox/.claude/projects/-sandbox-work/018f47a0-0000-7000-8000-000000000000.jsonl",
             &session
         ));
         assert!(!valid_private_remote(
+            Harness::Claude,
             "/sandbox/.claude/projects/-sandbox-work/other.jsonl",
             &session
         ));
         assert!(!valid_private_remote(
+            Harness::Claude,
             "/sandbox/.claude/projects/../../etc/018f47a0-0000-7000-8000-000000000000.jsonl",
             &session
         ));
         assert!(!valid_private_remote(
+            Harness::Claude,
             "/tmp/018f47a0-0000-7000-8000-000000000000.jsonl",
             &session
         ));
         assert!(!valid_private_remote(
+            Harness::Claude,
             "/sandbox/.claude/projects-evil/018f47a0-0000-7000-8000-000000000000.jsonl",
             &session
         ));
+    }
+
+    #[test]
+    fn a_saved_session_carries_no_reserved_credential_marker() {
+        use openshell_core::secrets::{
+            PROVIDER_ALIAS_MARKER_PUBLIC, contains_reserved_credential_marker_bytes,
+            placeholder_for_env_key_for_revision,
+        };
+        let placeholder = placeholder_for_env_key_for_revision("ANTHROPIC_API_KEY", 7);
+        let line = |text: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({ "role": "toolResult", "content": text })
+            )
+        };
+        let printed = [
+            line("PI_MODEL=m"),
+            line(&format!("ANTHROPIC_API_KEY={placeholder}\nPI_OFFLINE=1")),
+            line(&format!(
+                "alias {PROVIDER_ALIAS_MARKER_PUBLIC}abc and {placeholder}"
+            )),
+        ]
+        .concat();
+        assert!(contains_reserved_credential_marker_bytes(
+            printed.as_bytes()
+        ));
+
+        let saved = without_credential_markers(printed.clone().into_bytes());
+        assert!(!contains_reserved_credential_marker_bytes(&saved));
+        let saved = String::from_utf8(saved).unwrap();
+        let lines: Vec<serde_json::Value> = saved
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["content"], "PI_MODEL=m");
+        let env = lines[1]["content"].as_str().unwrap();
+        assert!(
+            env.starts_with("ANTHROPIC_API_KEY=[credential placeholder]"),
+            "{env}"
+        );
+        assert!(env.ends_with("\nPI_OFFLINE=1"), "{env}");
+
+        let clean = line("nothing reserved here").into_bytes();
+        assert_eq!(without_credential_markers(clean.clone()), clean);
+        let binary = vec![0xff, 0xfe, 0x00, 0x41];
+        assert_eq!(without_credential_markers(binary.clone()), binary);
+    }
+
+    #[test]
+    fn private_session_locator_is_pinned_to_the_turns_harness() {
+        let session = crate::agent::agent_session::SessionTurn {
+            logical_name: "solver".into(),
+            provider_id: "018f47a0-0000-7000-8000-000000000000".into(),
+            completed_turns: 1,
+        };
+        let pi = "/sandbox/.pi/agent/sessions/--sandbox-work--/\
+                  2026-11-18T03-30-47-424Z_018f47a0-0000-7000-8000-000000000000.jsonl";
+        let claude =
+            "/sandbox/.claude/projects/-sandbox-work/018f47a0-0000-7000-8000-000000000000.jsonl";
+        assert!(valid_private_remote(Harness::Pi, pi, &session));
+        assert!(!valid_private_remote(Harness::Pi, claude, &session));
+        assert!(!valid_private_remote(Harness::Claude, pi, &session));
+        assert!(!valid_private_remote(
+            Harness::Pi,
+            "/sandbox/.pi/agent/sessions/--sandbox-work--/2026-11-18T03-30-47-424Z_other.jsonl",
+            &session
+        ));
+        assert!(!valid_private_remote(
+            Harness::Pi,
+            "/sandbox/.pi/agent/sessions/../../../etc/\
+             2026-11-18T03-30-47-424Z_018f47a0-0000-7000-8000-000000000000.jsonl",
+            &session
+        ));
+        for harness in [Harness::Codex, Harness::OpenCode] {
+            assert!(!valid_private_remote(harness, pi, &session), "{harness:?}");
+            assert!(
+                !valid_private_remote(harness, claude, &session),
+                "{harness:?}"
+            );
+        }
     }
 
     /// A non-recording turn CLEARS the per-turn traceparent channel, a stale file would parent

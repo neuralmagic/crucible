@@ -54,6 +54,7 @@ pub struct Wiring {
     completions: CompletionStream,
     /// The due-time triggers the launch loop drives. `None` runs no launch loop.
     launches: Option<Arc<dyn DueSource>>,
+    calls: Option<Arc<dyn DueSource>>,
     /// Fresh non-terminal keys for the manual reconcile-now pass (the API's kick-it-now button):
     /// the pass runs a discovery poll AND a full re-enqueue, so stuck rows re-drive immediately
     /// instead of waiting out the cadence.
@@ -160,7 +161,12 @@ pub async fn assemble(
         Arc::new(crate::launches::pending::PendingLaunches::new(
             db.pool().clone(),
         )),
+        Arc::new(crate::daemon::overrides::PendingOverrides::new(
+            db.pool().clone(),
+        )),
     ]));
+    let calls: Arc<dyn DueSource> =
+        Arc::new(crate::calls::refresh::CallRefresh::new(db.clone(), cfg));
     let mut sources: Vec<Arc<dyn DiscoverySource>> = vec![
         Arc::new(trigger_sweep(vec![Arc::new(
             crate::launches::watches::WatchTrigger::new(crate::launches::jira::trackers(
@@ -220,6 +226,7 @@ pub async fn assemble(
         discovery,
         completions,
         launches: Some(launches),
+        calls: Some(calls),
         reenqueue_all,
     }
 }
@@ -230,23 +237,35 @@ pub(crate) async fn agent_sources(
     db: &crate::client::Db,
     cfg: &crate::config::ControllerCfg,
 ) -> Vec<Arc<dyn DiscoverySource>> {
-    let isolated = match cfg.profile().await {
-        Ok(profile) => profile.is_some_and(|p| crucible::deploy::render::gateway::isolated(&p)),
+    let (isolated, has_buildit) = match cfg.profile().await {
+        Ok(profile) => (
+            profile
+                .as_ref()
+                .is_some_and(|p| crucible::deploy::render::gateway::isolated(p)),
+            profile.as_ref().is_some_and(|p| p.buildit.is_some()),
+        ),
         Err(e) => {
             tracing::warn!(
                 error = format!("{e:#}"),
-                "reading the deploy profile failed; the gateway sweep runs and rereads it"
+                "reading the deploy profile failed; the gateway and buildit sweeps run and reread it"
             );
-            true
+            (true, true)
         }
     };
-    match isolated {
-        true => vec![Arc::new(crate::runs::workpod::GatewaySweep::new(
+    let mut sources: Vec<Arc<dyn DiscoverySource>> = Vec::new();
+    if isolated {
+        sources.push(Arc::new(crate::runs::workpod::GatewaySweep::new(
             db.clone(),
             cfg.clone(),
-        ))],
-        false => Vec::new(),
+        )));
     }
+    if has_buildit {
+        sources.push(Arc::new(crate::runs::workpod::BuilditSweep::new(
+            db.clone(),
+            cfg.clone(),
+        )));
+    }
+    sources
 }
 
 /// Poll several sources in sequence on each timer tick (the upstream watermark, the approval gate,
@@ -295,9 +314,13 @@ impl DueSource for MultiDue {
     fn next_due(&self, held: Vec<String>) -> BoxFuture<Result<Option<jiff::Timestamp>>> {
         let sources = self.sources.clone();
         Box::pin(async move {
+            let probes = futures_util::future::join_all(
+                sources.iter().map(|src| src.next_due(held.clone())),
+            )
+            .await;
             let mut earliest: Option<jiff::Timestamp> = None;
-            for src in &sources {
-                match src.next_due(held.clone()).await {
+            for probe in probes {
+                match probe {
                     Ok(Some(due)) => earliest = Some(earliest.map_or(due, |e| e.min(due))),
                     Ok(None) => {}
                     Err(e) => tracing::warn!(
@@ -432,9 +455,11 @@ impl ClusterWatchSource for KubeWatchSource {
     }
 }
 
+const POD_WATCH_TIMEOUT_SECS: u32 = 25;
+
 /// A namespaced pod watch over [`MANAGED_BY_SELECTOR`], mapped to completed pods' issue keys via
-/// [`pod_completion_key`]. Endless: `default_backoff` reconnects internally, so a watch error is
-/// logged with its cluster and the stream continues.
+/// [`pod_completion_key`]. Endless: `default_backoff` reconnects internally; routine 410-Expired
+/// relists log at debug and repeated identical errors warn only on transition.
 fn pod_completion_watch(
     client: kube::Client,
     namespace: &str,
@@ -445,23 +470,63 @@ fn pod_completion_watch(
     use kube::runtime::{WatchStreamExt, watcher};
 
     let api: Api<Pod> = Api::namespaced(client, namespace);
-    let cfg = watcher::Config::default().labels(MANAGED_BY_SELECTOR);
+    let cfg = watcher::Config::default()
+        .labels(MANAGED_BY_SELECTOR)
+        .timeout(POD_WATCH_TIMEOUT_SECS);
     let cluster = cluster.to_string();
+    let last_error: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
     Box::pin(
         watcher(api, cfg)
             .default_backoff()
             .applied_objects()
             .filter_map(move |res| {
                 let cluster = cluster.clone();
+                let last_error = last_error.clone();
                 async move {
                     match res {
-                        Ok(pod) => pod_completion_key(&pod),
-                        Err(e) => {
-                            tracing::warn!(
+                        Ok(pod) => {
+                            let recovered =
+                                last_error.lock().ok().and_then(|mut g| g.take()).is_some();
+                            if recovered {
+                                tracing::info!(%cluster, "daemon: pod watch recovered");
+                            }
+                            pod_completion_key(&pod)
+                        }
+                        Err(watcher::Error::WatchError(ref status)) if status.code == 410 => {
+                            tracing::debug!(
                                 %cluster,
-                                error = format!("{e:#}"),
-                                "daemon: pod watch error (reconnecting)"
+                                error = format!("{status}"),
+                                "daemon: pod watch resource version expired; relisting"
                             );
+                            None
+                        }
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            let changed = last_error
+                                .lock()
+                                .ok()
+                                .map(|mut g| {
+                                    if g.as_deref() == Some(msg.as_str()) {
+                                        false
+                                    } else {
+                                        *g = Some(msg.clone());
+                                        true
+                                    }
+                                })
+                                .unwrap_or(true);
+                            if changed {
+                                tracing::warn!(
+                                    %cluster,
+                                    error = msg,
+                                    "daemon: pod watch error (reconnecting)"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    %cluster,
+                                    error = msg,
+                                    "daemon: pod watch error unchanged (reconnecting)"
+                                );
+                            }
                             None
                         }
                     }
@@ -622,6 +687,7 @@ pub async fn run_led(
         discovery,
         completions,
         launches,
+        calls,
         reenqueue_all,
     } = wiring;
 
@@ -685,6 +751,24 @@ pub async fn run_led(
                 hold,
             },
             launch_wake.clone(),
+        ));
+    }
+    if let Some(calls) = calls {
+        let hold = match cfg.discovery_interval_fn.clone() {
+            Some(f) => f,
+            None => {
+                let fixed = cfg.discovery_interval;
+                Arc::new(move || fixed)
+            }
+        };
+        sources.spawn(launch_loop::run(
+            calls,
+            queue.clone(),
+            launch_loop::LaunchLoopCfg {
+                probe: cfg.launch_probe,
+                hold,
+            },
+            Arc::new(tokio::sync::Notify::new()),
         ));
     }
 
@@ -1182,6 +1266,7 @@ mod tests {
             discovery,
             completions,
             launches,
+            calls: None,
             reenqueue_all: Arc::new(move || {
                 let keys = reenqueue_keys.clone();
                 Box::pin(async move { Ok(keys) })

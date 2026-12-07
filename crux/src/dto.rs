@@ -331,11 +331,34 @@ pub struct RunLog {
     pub dispatch: String,
     #[serde(default)]
     pub text: Option<String>,
-    /// True when the head was dropped to fit the controller's cap.
+    /// True when `text` is not the whole log.
     #[serde(default)]
     pub truncated: bool,
+    /// Byte offset of `text` in the whole log.
+    #[serde(default)]
+    pub start: u64,
+    /// Where the next window starts, when the log already holds more.
+    #[serde(default)]
+    pub next: Option<u64>,
+    #[serde(default)]
+    pub total_bytes: u64,
+    /// Which copy of the output `text` came from. Absent from a controller that only serves the
+    /// tail.
+    #[serde(default)]
+    pub source: Option<String>,
     #[serde(default)]
     pub location: Option<String>,
+}
+
+impl RunLog {
+    /// Where a read after this window picks up.
+    pub fn resume(&self) -> anyhow::Result<u64> {
+        anyhow::ensure!(
+            self.source.is_some() || self.text.is_none(),
+            "this controller serves only a log's tail and cannot resume one; it needs upgrading"
+        );
+        Ok(self.next.unwrap_or(self.total_bytes))
+    }
 }
 
 /// `GET /api/runs/{run_id}/files`: what the run's tasks captured.
@@ -957,6 +980,29 @@ impl Diagnostic {
     }
 }
 
+/// One draft, as `GET /api/playbook-drafts` lists it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlaybookDraft {
+    pub id: String,
+    #[serde(default)]
+    pub description: String,
+    /// `user:<login>` or `team:<slug>`.
+    #[serde(default)]
+    pub owner: String,
+    /// The newest save; 0 when nothing is saved yet.
+    #[serde(default)]
+    pub latest_version: i64,
+    #[serde(default)]
+    pub compiles: bool,
+    /// Set once the graduated pack was imported: the draft is read-only from then on.
+    #[serde(default)]
+    pub retired_at: Option<String>,
+    #[serde(default)]
+    pub created_by: Option<String>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
 /// `GET /api/playbook-drafts/{id}/files`: the whole pack at one save, and the base a writer edits
 /// from.
 #[derive(Debug, Clone, Deserialize)]
@@ -1241,6 +1287,12 @@ pub struct Provider {
     pub harness: Option<String>,
     #[serde(default)]
     pub price: Option<ProviderPrice>,
+    /// What each model costs, by model id; a model with no entry is charged `price`.
+    #[serde(default)]
+    pub model_prices: std::collections::BTreeMap<String, ProviderPrice>,
+    /// What each model can take and give, in tokens, by model id.
+    #[serde(default)]
+    pub model_limits: std::collections::BTreeMap<String, ModelLimits>,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -1288,7 +1340,7 @@ pub enum InferenceProtocol {
 
 /// A provider as `PUT /api/providers/{id}` takes it. Fields a kind has no use for stay off the
 /// wire.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProviderBody {
     pub display_name: String,
     pub kind: ProviderKind,
@@ -1305,11 +1357,17 @@ pub struct ProviderBody {
     pub secret_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret_owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price: Option<ProviderPrice>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_prices: std::collections::BTreeMap<String, ProviderPrice>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_limits: std::collections::BTreeMap<String, ModelLimits>,
     pub enabled: bool,
 }
 
 /// `POST /api/providers`: a new registration under `id`, owned by `owner`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RegisterProvider {
     pub id: String,
     pub owner: String,
@@ -1343,12 +1401,19 @@ pub struct DispatchTarget {
 }
 
 /// USD per million tokens for each billed bucket.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 pub struct ProviderPrice {
     pub input: f64,
     pub output: f64,
     pub cache_read: f64,
     pub cache_write: f64,
+}
+
+/// One model's context window and output limit, in tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ModelLimits {
+    pub context_window: u32,
+    pub max_output_tokens: u32,
 }
 
 /// A registry secret's metadata. The value never leaves the controller.
@@ -1582,6 +1647,18 @@ pub struct PlaybookRun {
     pub description: Option<String>,
     #[serde(default)]
     pub created_at: String,
+    #[serde(default)]
+    pub called_by: Option<CalledBy>,
+}
+
+/// The calling run and call task a target run was dispatched by.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CalledBy {
+    pub run: String,
+    pub launch: String,
+    pub task: String,
+    #[serde(default)]
+    pub instance: Option<String>,
 }
 
 /// One launch whole: what it was launched with, where its engine went, and the runs it
@@ -1691,6 +1768,27 @@ pub struct RunRow {
     /// Where the run was dispatched. Absent on a controller that predates recorded location.
     #[serde(default)]
     pub cluster: Option<String>,
+}
+
+/// What a schedule's test firing receives as its cursor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "from", rename_all = "snake_case")]
+pub enum TestCursor {
+    /// The value the schedule holds now.
+    #[default]
+    Stored,
+    /// Nothing, as on the schedule's first firing.
+    None,
+    /// This value in place of the stored one.
+    Value { value: String },
+}
+
+/// `POST /api/schedules/{id}/test-fire`: the launch it minted and the cursor that launch got.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TestFire {
+    pub key: String,
+    pub schedule: String,
+    pub cursor: TestCursor,
 }
 
 /// A recurrence: what it launches, when it next fires, and whether it can still fire at all.
@@ -1962,6 +2060,13 @@ pub struct CelDiagnostic {
 pub struct WebhookCheck {
     #[serde(default)]
     pub diagnostics: Vec<CelDiagnostic>,
+}
+
+/// What a file parameter upload stored.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct UploadAck {
+    pub digest: String,
+    pub size: u64,
 }
 
 /// The launch acknowledgement: which issue the launch became.

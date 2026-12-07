@@ -16,30 +16,36 @@ path = "src/bin/crucible-kueue.rs"
 [dependencies]
 anyhow.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.23"
 clap.workspace = true
+crucible-crypto = { path = "../crucible-crypto", features = ["jwt"] }
 crucible-mcp-auth = { path = "../crucible-mcp-auth", features = ["kube"] }
+crucible-mcp-skills = { path = "../crucible-mcp-skills" }
+flate2 = "1"
 futures-util = { version = "0.3", features = ["io"] }
 hex = "0.4"
 jiff.workspace = true
 http = "1"
 k8s-openapi.workspace = true
-kube = { workspace = true, features = ["client", "rustls-tls"] }
+kube = { workspace = true, features = ["client", "openssl-tls"] }
 kube_quantity = "0.9"
 rmcp = { workspace = true, features = ["server", "macros", "transport-streamable-http-server"] }
-rustls = "0.23"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
+tar = "0.4"
 toml = "0.8"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["signal"] }
+tokio = { workspace = true, features = ["fs", "signal"] }
 moka = { workspace = true, features = ["future"] }
 url.workspace = true
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls"] }
+crucible-kueue-client = { path = "../crucible-kueue-client" }
+tempfile = "3"
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "native-tls"] }
 crucible-mcp-auth = { path = "../crucible-mcp-auth", features = ["e2e"] }
 tower = { version = "0.5", features = ["util"] }
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }

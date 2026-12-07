@@ -33,10 +33,11 @@ pub(crate) fn palette(app: &App, p: &Paint, layer: &mut Vec<El>) {
         .build(p.k)
         .key("palette-query")
         .w_full();
+    let row_h = ROW * p.text;
     let mut list = col()
         .key("palette-list")
         .w_full()
-        .max_h(ROW * 12.0)
+        .max_h(row_h * 12.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -62,13 +63,13 @@ pub(crate) fn palette(app: &App, p: &Paint, layer: &mut Vec<El>) {
                 .label(entry.title.clone())
                 .checked(on)
                 .w_full()
-                .h(ROW)
+                .h(row_h)
                 .px(10.0)
                 .gap(10.0)
                 .center_y()
                 .radius(p.k.radius.md)
                 .fill(if on {
-                    p.c.bg_accent
+                    p.c.layer_03
                 } else {
                     rune::Color::TRANSPARENT
                 })
@@ -91,7 +92,7 @@ pub(crate) fn palette(app: &App, p: &Paint, layer: &mut Vec<El>) {
                     text(entry.kind.to_string())
                         .font(p.mono(10.5, 400.0))
                         .color(p.c.text_faint)
-                        .w(64.0),
+                        .w(64.0 * p.text),
                 ),
         );
     }
@@ -108,7 +109,7 @@ pub(crate) fn palette(app: &App, p: &Paint, layer: &mut Vec<El>) {
         .border(p.hair, p.c.border_muted)
         .modal(true, |app: &mut App| app.palette = None)
         .child(input)
-        .child(list);
+        .child(p.k.scroll_bar(list).w_full());
     layer.push(
         el().key("palette-scrim")
             .absolute(0.0, 0.0)
@@ -123,8 +124,8 @@ pub(crate) fn palette(app: &App, p: &Paint, layer: &mut Vec<El>) {
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .padding(16.0)
-            .pt(96.0)
+            .pt(72.0)
+            .px(24.0)
             .items_center()
             .child(panel),
     );

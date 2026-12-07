@@ -447,15 +447,13 @@ async fn resolve_target(
 /// Mint a `cloud-platform`-scoped Vertex access token from ADC (genai's vertex adapter expects
 /// a pre-minted bearer; it does not resolve ADC itself).
 async fn mint_vertex_token() -> Result<String> {
-    let provider = gcp_auth::provider().await.context(
-        "resolve GCP ADC for the ranker (run `gcloud auth application-default login`, or set \
-         GOOGLE_APPLICATION_CREDENTIALS to a service-account key)",
-    )?;
-    let token = provider
-        .token(VERTEX_SCOPES)
+    crucible_crypto::gcp::mint_access_token(VERTEX_SCOPES)
         .await
-        .context("mint a cloud-platform-scoped Vertex access token for the ranker")?;
-    Ok(token.as_str().to_string())
+        .context(
+            "mint a cloud-platform-scoped Vertex access token for the ranker (run `gcloud auth \
+             application-default login`, or set GOOGLE_APPLICATION_CREDENTIALS to a service-account \
+             key)",
+        )
 }
 
 /// Run one bounded ranking call for an issue down its provider chain. Never an error: a ranker that
@@ -1183,6 +1181,8 @@ mod tests {
         crate::playbooks::providers::upsert(
             db.pool(),
             &crate::playbooks::providers::NewProvider {
+                model_limits: Default::default(),
+                model_prices: Default::default(),
                 owner: crate::authz::model::Principal::platform(),
                 id: "gateway",
                 display_name: "Gateway",
@@ -1213,6 +1213,8 @@ mod tests {
     fn a_messages_endpoint_gains_v1_and_an_openai_one_is_used_as_given() {
         let dispatch = |protocol, url: &str| ResolvedDispatch {
             provider: crate::playbooks::providers::ModelProvider {
+                model_limits: Default::default(),
+                model_prices: Default::default(),
                 id: "p".to_string(),
                 display_name: "p".to_string(),
                 kind: ProviderKind::Custom,

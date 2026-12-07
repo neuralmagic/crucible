@@ -7,6 +7,14 @@ pub fn zero() -> ParsedQuantity {
     ParsedQuantity::try_from("0").unwrap_or_default()
 }
 
+pub fn max_request() -> ParsedQuantity {
+    ParsedQuantity::try_from("100Ti").unwrap_or_default()
+}
+
+pub fn in_bounds(q: &ParsedQuantity) -> bool {
+    *q >= zero() && *q <= max_request()
+}
+
 pub fn serialize<S: serde::Serializer>(q: &ParsedQuantity, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(&q.to_string())
 }

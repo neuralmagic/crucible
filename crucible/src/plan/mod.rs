@@ -5,7 +5,9 @@
 pub mod admission;
 pub mod admitted;
 pub mod attempt;
+pub mod call_run;
 pub mod decide;
+pub mod deps;
 pub mod diag;
 pub mod exec;
 pub mod files;
@@ -15,14 +17,22 @@ pub mod machine;
 pub mod options;
 pub mod output;
 pub mod param;
+pub mod param_files;
 pub mod record;
+pub mod refusal;
 pub mod rerun;
 pub mod resume;
 pub mod route;
+pub mod run;
 pub mod runner;
+pub mod session_events;
+pub mod setup;
 pub mod starlark;
+pub mod task_runner;
+pub mod template;
 pub mod term_img;
 pub mod workflow;
+pub mod workspace_runner;
 pub mod worktree;
 
 /// The exit code of a run that finished with an invalid verdict, or ended at setup. It is not a

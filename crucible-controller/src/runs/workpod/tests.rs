@@ -3014,6 +3014,7 @@ async fn a_loop_run_exports_its_item_and_a_playbook_launch_exports_none(
             agent: AgentSelection::default(),
             rerun: None,
             variant: None,
+            interactive_mux: None,
         },
         None,
     )
@@ -3263,6 +3264,8 @@ async fn a_resolved_provider_reaches_the_loop_wrapper(pool: sqlx::PgPool) -> Res
     crate::playbooks::providers::upsert(
         &pool,
         &crate::playbooks::providers::NewProvider {
+            model_limits: Default::default(),
+            model_prices: Default::default(),
             owner: crate::authz::model::Principal::platform(),
             id: "openai-plat",
             display_name: "OpenAI",
@@ -3337,6 +3340,8 @@ async fn a_resolved_provider_reaches_the_playbook_wrapper(pool: sqlx::PgPool) ->
     crate::playbooks::providers::upsert(
         &pool,
         &crate::playbooks::providers::NewProvider {
+            model_limits: Default::default(),
+            model_prices: Default::default(),
             owner: crate::authz::model::Principal::platform(),
             id: "openai-plat",
             display_name: "OpenAI",
@@ -3383,6 +3388,7 @@ async fn a_resolved_provider_reaches_the_playbook_wrapper(pool: sqlx::PgPool) ->
             agent: AgentSelection::from_resolved(resolved.as_ref()),
             rerun: None,
             variant: None,
+            interactive_mux: None,
         },
         None,
     )
@@ -3550,6 +3556,7 @@ async fn dispatch_run_renders_a_playbook_launch_from_its_stored_row(
             agent: AgentSelection::default(),
             rerun: None,
             variant: None,
+            interactive_mux: None,
         },
         None,
     )
@@ -3635,6 +3642,7 @@ async fn dispatch_run_mints_the_run_token_into_its_secret(pool: sqlx::PgPool) ->
                 from: vec!["draft".to_string()],
             }),
             variant: None,
+            interactive_mux: None,
         },
         None,
     )
@@ -5035,6 +5043,8 @@ async fn the_resolved_providers_key_is_delivered_with_the_scopes_bindings(
     crate::playbooks::providers::upsert(
         &pool,
         &crate::playbooks::providers::NewProvider {
+            model_limits: Default::default(),
+            model_prices: Default::default(),
             owner: crate::authz::model::Principal::platform(),
             id: "openai-plat",
             display_name: "OpenAI",
@@ -5159,6 +5169,7 @@ async fn the_resolved_providers_key_is_delivered_with_the_scopes_bindings(
         inference_document(pod).bindings,
         vec![
             InferenceBinding {
+                limits: None,
                 role: InferenceRole::Agent,
                 protocol: WireProtocol::Responses,
                 url: None,
@@ -5167,6 +5178,7 @@ async fn the_resolved_providers_key_is_delivered_with_the_scopes_bindings(
                 price: None,
             },
             InferenceBinding {
+                limits: None,
                 role: InferenceRole::Decision,
                 protocol: WireProtocol::Decisions,
                 url: None,
@@ -5211,6 +5223,8 @@ async fn a_grounded_rank_runs_under_its_resolved_provider(pool: sqlx::PgPool) ->
     crate::playbooks::providers::upsert(
         &pool,
         &crate::playbooks::providers::NewProvider {
+            model_limits: Default::default(),
+            model_prices: Default::default(),
             owner: crate::authz::model::Principal::platform(),
             id: "gateway",
             display_name: "Gateway",
@@ -5321,6 +5335,8 @@ async fn a_custom_provider_delivers_its_endpoint_and_price_beside_its_key(
     crate::playbooks::providers::upsert(
         &pool,
         &crate::playbooks::providers::NewProvider {
+            model_limits: Default::default(),
+            model_prices: Default::default(),
             owner: crate::authz::model::Principal::platform(),
             id: "onprem",
             display_name: "On-prem vLLM",
@@ -5404,6 +5420,7 @@ async fn a_custom_provider_delivers_its_endpoint_and_price_beside_its_key(
     assert_eq!(
         inference_document(pod).bindings,
         vec![InferenceBinding {
+            limits: None,
             role: InferenceRole::Agent,
             protocol: WireProtocol::Responses,
             url: Some("http://vllm.internal:8000/v1".to_string()),
@@ -5460,6 +5477,8 @@ async fn a_provider_key_the_dispatch_cannot_resolve_refuses_the_run(
     let admin = crate::authz::model::Principal::parse("user:platform-admin").expect("a principal");
     // Registered nowhere: `register_inference_key` is deliberately not called.
     let missing = crate::playbooks::providers::ModelProvider {
+        model_limits: Default::default(),
+        model_prices: Default::default(),
         owner: crate::authz::model::Principal::platform(),
         id: "openai-plat".to_string(),
         display_name: "OpenAI".to_string(),
@@ -5778,6 +5797,7 @@ enum KueueEvent {
     ConfigMap { namespace: String },
     Pod(Box<Pod>),
     Secret(Box<k8s_openapi::api::core::v1::Secret>),
+    SecretDeleted { namespace: String, name: String },
 }
 
 struct KueueDispatcher {
@@ -5813,6 +5833,16 @@ impl PodDispatcher for KueueDispatcher {
             .lock()
             .expect("lock")
             .push(KueueEvent::Secret(Box::new(secret)));
+        Ok(())
+    }
+    async fn delete_secret(&self, _cluster: &str, ns: &str, name: &str) -> Result<()> {
+        self.events
+            .lock()
+            .expect("lock")
+            .push(KueueEvent::SecretDeleted {
+                namespace: ns.to_string(),
+                name: name.to_string(),
+            });
         Ok(())
     }
     async fn await_terminal(
@@ -5986,6 +6016,300 @@ async fn without_agent_tokens_a_run_gets_no_crucible_kueue_access(
     Ok(())
 }
 
+const REGISTRY_AUTHFILE: &str = r#"{"auths":{"quay.io":{"auth":"bWluZTpzM2NyM3Q="}}}"#;
+
+const PACK_REGISTRY_TABLES: &str = r#"
+[[secret]]
+name = "registry"
+kind = "registry_authfile"
+path = "/etc/registry/auth.json"
+
+[buildit]
+push_repo = "quay.io/mine/smoke"
+push_secret = "registry"
+
+[kueue]
+pull_secrets = [{ secret = "registry", registry = "quay.io/mine" }]
+"#;
+
+/// [`kueue_profile`] with a `[buildit]` on the same cluster, crucible-kueue taking run pull
+/// secrets when `run_pull_secrets`.
+fn registries_profile(dir: &Path, run_pull_secrets: bool) -> std::path::PathBuf {
+    let path = kueue_profile(dir);
+    let mut text = std::fs::read_to_string(&path).expect("profile");
+    if run_pull_secrets {
+        text = text.replacen("[kueue]\n", "[kueue]\nrun_pull_secrets = true\n", 1);
+    }
+    text.push_str("[buildit]\ncluster = \"hub\"\npush_repo = \"quay.io/shared/smoke\"\n");
+    std::fs::write(&path, text).expect("profile");
+    path
+}
+
+/// Register a registry authfile owned by alice and bind it to the repo scope as the file the
+/// pack's `[[secret]]` names.
+async fn bind_registry_authfile(pool: &sqlx::PgPool) -> Result<()> {
+    use crate::authz::model::Principal;
+    use crate::secrets::store::{NewBinding, NewSecret};
+    use crate::secrets::{
+        ConsumerClass, ProjectionKind, ScopeKind, SecretKind, SecretMode, SecretName, Visibility,
+    };
+    let owner = Principal::parse("user:alice").expect("owner");
+    let name = SecretName::parse("registry").expect("name");
+    let id = uuid::Uuid::now_v7().to_string();
+    let mut conn = pool.acquire().await?;
+    crate::secrets::store::insert(
+        &mut conn,
+        &NewSecret {
+            id: &id,
+            name: &name,
+            owner: &owner,
+            kind: SecretKind::RegistryAuthfile,
+            visibility: Visibility::BrokerOnly,
+            consumer: ConsumerClass::Run,
+            mode: SecretMode::Managed,
+            vault_path: "user:alice/registry",
+            current_version: Some(1),
+            created_by: Some("alice"),
+        },
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    crate::secrets::store::insert_binding(
+        &mut conn,
+        &NewBinding {
+            id: &uuid::Uuid::now_v7().to_string(),
+            secret_id: &id,
+            scope_kind: ScopeKind::Repo,
+            scope_id: "owner/repo",
+            projection_kind: ProjectionKind::File,
+            projection: "/etc/registry/auth.json",
+            declared_name: &name,
+            pack_rev: None,
+            schema_digest: None,
+            created_by: Some("alice"),
+        },
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(())
+}
+
+/// Dispatch a loop run of a pack that brings a push repository and a pull secret, with its
+/// registry authfile bound; the admission and every kube object the dispatch touched, in order.
+async fn dispatch_bringing_registries(
+    db: &Db,
+    tmp: &Path,
+    run_pull_secrets: bool,
+    dispatcher: Arc<KueueDispatcher>,
+) -> Result<RunAdmission> {
+    let profile = registries_profile(tmp, run_pull_secrets);
+    let cfg = crate::testing::cfg_from_args([
+        "ctl",
+        "--deploy-profile",
+        &profile.to_string_lossy(),
+        "--render-no-pin",
+        "--grounded-sandbox-image",
+        "img",
+        "--agent-issuer",
+        AGENT_ISSUER,
+        "--agent-spire",
+        "hub=https://oidc.hub.example spiffe://hub.example/openshell/gateway/ spire/oidc:443",
+    ]);
+    let pack = crate::testing::fixtures::write_loop_pack(tmp);
+    let manifest = pack.join("crucible.toml");
+    let mut text = std::fs::read_to_string(&manifest)?;
+    text.push_str(PACK_REGISTRY_TABLES);
+    std::fs::write(&manifest, text)?;
+    let secrets = crate::runs::workpod::LaunchSecrets {
+        provider: Some(std::sync::Arc::new(
+            crate::secrets::provider::MapProvider::new([(
+                "registry".to_string(),
+                REGISTRY_AUTHFILE.to_string(),
+            )]),
+        )),
+        exposure: None,
+        ..repo_secrets(crate::authz::model::Principals::new(Some("alice"), &[]))
+    };
+    dispatch_run(
+        db,
+        &cfg,
+        dispatcher,
+        &dispatching(db, "owner/repo#7", "owner_repo_7-42").await,
+        &materialized(pack),
+        &BTreeMap::new(),
+        None,
+        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+        Some(&secrets),
+    )
+    .await
+}
+
+/// A pack's `[buildit]` and `[kueue]` tables reach the run: its buildit pushes to the pack's
+/// repository with the authfile the binding mounts, its pull Secret is in crucible-kueue's
+/// namespace before the loop pod exists, its tokens name that Secret, and collection deletes it.
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_run_pushes_and_pulls_with_the_registry_credentials_its_pack_brings(
+    pool: sqlx::PgPool,
+) -> Result<()> {
+    let _g = crate::ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir()?;
+    bind_registry_authfile(&pool).await?;
+    let db = Db::new(pool);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let dispatcher = Arc::new(KueueDispatcher {
+        events: events.clone(),
+    });
+    let out = dispatch_bringing_registries(&db, tmp.path(), true, dispatcher.clone()).await?;
+    let RunAdmission::Launched { pod_name, .. } = out else {
+        panic!("expected a launch, got {out:?}");
+    };
+    let seen = events.lock().expect("lock").clone();
+
+    let env = loop_env(&seen);
+    let servers = crucible_contract::agent_servers::decode(
+        env.iter()
+            .find(|e| e.name == crucible_contract::agent_servers::ENV_AGENT_SERVERS)
+            .and_then(|e| e.value.as_deref())
+            .unwrap_or_default(),
+    )?;
+    let site = servers
+        .iter()
+        .find_map(|s| match &s.transport {
+            crucible_contract::agent_servers::Transport::Local(
+                crucible_contract::agent_servers::LocalServer::Buildit(site),
+            ) => Some(site),
+            _ => None,
+        })
+        .expect("the run gets buildit");
+    assert_eq!(site.push_repo.as_deref(), Some("quay.io/mine/smoke"));
+    assert_eq!(
+        site.push_authfile.as_deref(),
+        Some("/etc/registry/auth.json")
+    );
+    let mounted = seen.iter().any(|e| match e {
+        KueueEvent::Pod(pod) => pod
+            .spec
+            .iter()
+            .flat_map(|spec| &spec.containers)
+            .flat_map(|c| c.volume_mounts.iter().flatten())
+            .any(|m| m.mount_path == "/etc/registry/auth.json"),
+        _ => false,
+    });
+    assert!(mounted, "the loop pod mounts the authfile buildit reads");
+
+    let pull_name = format!("{pod_name}-pull-0");
+    let position = |wanted: &dyn Fn(&KueueEvent) -> bool| seen.iter().position(wanted);
+    let pull_at = position(
+        &|e| matches!(e, KueueEvent::Secret(s) if s.metadata.name.as_deref() == Some(&pull_name)),
+    )
+    .expect("the pull Secret is created");
+    let pod_at = position(&|e| matches!(e, KueueEvent::Pod(_))).expect("the loop pod");
+    assert!(pull_at < pod_at, "the pull Secret precedes the loop pod");
+    let KueueEvent::Secret(pull) = &seen[pull_at] else {
+        unreachable!()
+    };
+    assert_eq!(pull.metadata.namespace.as_deref(), Some("crucible-system"));
+    assert_eq!(
+        pull.type_.as_deref(),
+        Some("kubernetes.io/dockerconfigjson")
+    );
+    assert_eq!(
+        pull.string_data.as_ref().expect("data")[".dockerconfigjson"],
+        REGISTRY_AUTHFILE
+    );
+    assert!(
+        pull.metadata.owner_references.is_none(),
+        "the loop pod is in another namespace and cannot own it"
+    );
+
+    let claim =
+        crate::runs::workpod::registries::claim(db.pool(), &pod_name, "crucible-system").await?;
+    assert_eq!(claim, [format!("{pull_name}=quay.io/mine")]);
+
+    let tools = crate::runs::agent_tools::for_run(db.pool(), "owner_repo_7-42").await?;
+    let limits = |server: &str| {
+        tools
+            .iter()
+            .find(|t| t.server.as_str() == server)
+            .map(|t| t.limits.clone())
+            .unwrap_or_default()
+    };
+    assert_eq!(limits("buildit")["push_repo"], "quay.io/mine/smoke");
+    assert_eq!(
+        limits("kueue")["pull_secrets"],
+        format!("{pull_name}=quay.io/mine")
+    );
+
+    collect_run_pod(
+        &db,
+        dispatcher.as_ref(),
+        "autoresearch",
+        None,
+        &pod_name,
+        RunDisposition::Finished,
+    )
+    .await?;
+    let deleted: Vec<(String, String)> = events
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter_map(|e| match e {
+            KueueEvent::SecretDeleted { namespace, name } => {
+                Some((namespace.clone(), name.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deleted, [("crucible-system".to_string(), pull_name)]);
+    let claim =
+        crate::runs::workpod::registries::claim(db.pool(), &pod_name, "crucible-system").await?;
+    assert!(claim.is_empty(), "{claim:?}");
+    Ok(())
+}
+
+/// Where crucible-kueue takes no run pull secrets, a pack that brings one is refused before
+/// anything is created.
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_pack_that_brings_pull_secrets_is_refused_where_none_are_taken(
+    pool: sqlx::PgPool,
+) -> Result<()> {
+    let _g = crate::ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir()?;
+    bind_registry_authfile(&pool).await?;
+    let db = Db::new(pool);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let dispatcher = Arc::new(KueueDispatcher {
+        events: events.clone(),
+    });
+    let out = dispatch_bringing_registries(&db, tmp.path(), false, dispatcher).await?;
+    let RunAdmission::SecretsRefused { reason } = out else {
+        panic!("expected a refusal, got {out:?}");
+    };
+    assert!(reason.contains("[kueue] run_pull_secrets"), "{reason}");
+    assert!(events.lock().expect("lock").is_empty());
+    Ok(())
+}
+
+/// A pack that names a registry secret its scope did not bind is refused by the registry's own
+/// check, the same as any other declared secret.
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_pack_whose_registry_secret_is_unbound_is_refused(pool: sqlx::PgPool) -> Result<()> {
+    let _g = crate::ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir()?;
+    let db = Db::new(pool);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let dispatcher = Arc::new(KueueDispatcher {
+        events: events.clone(),
+    });
+    let out = dispatch_bringing_registries(&db, tmp.path(), true, dispatcher).await?;
+    let RunAdmission::SecretsRefused { reason } = out else {
+        panic!("expected a refusal, got {out:?}");
+    };
+    assert!(reason.contains("registry"), "{reason}");
+    assert!(events.lock().expect("lock").is_empty());
+    Ok(())
+}
+
 /// Every kube object the isolated-gateway tests see, in order.
 #[derive(Debug, Clone)]
 enum GatewayEvent {
@@ -6020,6 +6344,10 @@ enum GatewayEvent {
         namespace: String,
         selector: String,
     },
+    DeleteJobs {
+        namespace: String,
+        selector: String,
+    },
 }
 
 /// A cluster boundary that records every create, hands out ClusterIPs from `172.30.0.10` up, and
@@ -6029,6 +6357,9 @@ struct GatewayDispatcher {
     events: Arc<Mutex<Vec<GatewayEvent>>>,
     fail_network_policy: bool,
     gateways: std::collections::BTreeSet<String>,
+    created: std::collections::BTreeSet<String>,
+    active_jobs: std::collections::BTreeSet<String>,
+    absent_secrets: std::collections::BTreeSet<String>,
 }
 
 impl GatewayDispatcher {
@@ -6071,6 +6402,15 @@ impl PodDispatcher for GatewayDispatcher {
             secret: Box::new(secret),
         });
         Ok(())
+    }
+    async fn missing_secrets(
+        &self,
+        _cluster: &str,
+        ns: &str,
+        names: &std::collections::BTreeSet<String>,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        assert_eq!(ns, "sandboxes");
+        Ok(names.intersection(&self.absent_secrets).cloned().collect())
     }
     async fn create_service(
         &self,
@@ -6127,6 +6467,25 @@ impl PodDispatcher for GatewayDispatcher {
         });
         Ok(())
     }
+    async fn delete_jobs(&self, _cluster: &str, ns: &str, selector: &str) -> Result<()> {
+        self.push(GatewayEvent::DeleteJobs {
+            namespace: ns.to_string(),
+            selector: selector.to_string(),
+        });
+        Ok(())
+    }
+    async fn active_job_label_values(
+        &self,
+        _cluster: &str,
+        ns: &str,
+        selector: &str,
+        label: &str,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        assert_eq!(ns, "crucible-builds");
+        assert_eq!(selector, crucible_contract::buildit::jobs_selector());
+        assert_eq!(label, crucible_contract::buildit::LABEL_RUN_POD);
+        Ok(self.active_jobs.clone())
+    }
     async fn selected_label_values(
         &self,
         _cluster: &str,
@@ -6134,13 +6493,19 @@ impl PodDispatcher for GatewayDispatcher {
         selector: &str,
         label: &str,
     ) -> Result<std::collections::BTreeSet<String>> {
+        use crucible::deploy::render::gateway as render;
         assert_eq!(ns, "sandboxes");
-        assert_eq!(
-            selector,
-            crucible::deploy::render::gateway::gateway_selector()
-        );
-        assert_eq!(label, crucible::deploy::render::gateway::GATEWAY_FOR_LABEL);
-        Ok(self.gateways.clone())
+        match label {
+            render::GATEWAY_FOR_LABEL => {
+                assert_eq!(selector, render::gateway_selector());
+                Ok(self.gateways.clone())
+            }
+            render::GATEWAY_ID_LABEL => {
+                assert_eq!(selector, render::GATEWAY_ID_LABEL);
+                Ok(self.created.clone())
+            }
+            other => panic!("unexpected label {other}"),
+        }
     }
     async fn await_terminal(
         &self,
@@ -6235,7 +6600,8 @@ async fn an_isolated_dispatch_starts_the_runs_gateway_beside_its_sandboxes(
             GatewayEvent::NetworkPolicy { namespace, .. } => ("networkpolicy", namespace.as_str()),
             GatewayEvent::DeleteSelected { namespace, .. }
             | GatewayEvent::DeleteServices { namespace, .. }
-            | GatewayEvent::DeleteSandboxes { namespace, .. } => ("delete", namespace.as_str()),
+            | GatewayEvent::DeleteSandboxes { namespace, .. }
+            | GatewayEvent::DeleteJobs { namespace, .. } => ("delete", namespace.as_str()),
         })
         .collect();
     assert_eq!(
@@ -6502,6 +6868,61 @@ async fn a_gateway_that_fails_to_start_is_torn_down_with_the_launch(
 }
 
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_sandbox_namespace_without_the_gateways_pull_secret_refuses_the_launch(
+    pool: sqlx::PgPool,
+) -> Result<()> {
+    let _g = crate::ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir()?;
+    let db = Db::new(pool);
+    let profile = isolated_profile(tmp.path());
+    let pull_secret = crucible::deploy::DeployProfile::load(&profile)?
+        .image
+        .pull_secret;
+    let dispatcher = Arc::new(GatewayDispatcher {
+        absent_secrets: [pull_secret.clone()].into(),
+        ..Default::default()
+    });
+    let err = dispatch_isolated(&db, tmp.path(), &profile, dispatcher.clone())
+        .await
+        .expect_err("the launch is refused");
+    let refusal = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::runs::workpod::gateway::DispatchError>())
+        .unwrap_or_else(|| panic!("a typed refusal in {err:#}"));
+    let crate::runs::workpod::gateway::DispatchError::PullSecretsMissing {
+        cluster,
+        namespace,
+        secrets,
+    } = refusal
+    else {
+        panic!("expected missing pull Secrets, got {refusal}");
+    };
+    assert_eq!(namespace, "sandboxes");
+    assert_eq!(cluster, crate::runs::clusters::HUB_CLUSTER);
+    assert_eq!(
+        secrets,
+        &std::collections::BTreeSet::from([pull_secret.clone()])
+    );
+    let message = refusal.to_string();
+    assert!(
+        message.contains(&pull_secret) && message.contains("namespace sandboxes"),
+        "{message}"
+    );
+    let events = dispatcher.events();
+    assert!(
+        !events.iter().any(|e| matches!(e, GatewayEvent::Pod { .. })),
+        "neither a gateway pod that cannot pull nor a loop pod waiting on it: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, GatewayEvent::DeleteSelected { namespace, .. } if namespace == "sandboxes")),
+        "the reserved gateway Service is torn down: {events:?}"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn a_profile_without_a_sandbox_namespace_runs_its_gateway_in_the_loop_pod(
     pool: sqlx::PgPool,
 ) -> Result<()> {
@@ -6618,6 +7039,91 @@ async fn collecting_an_isolated_run_deletes_its_gateway(pool: sqlx::PgPool) -> R
 }
 
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn cancelling_an_isolated_run_deletes_its_gateway(pool: sqlx::PgPool) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Db::new(pool);
+    seed_running_issue(&db, "owner/repo#7").await?;
+    insert_run_pod(&db, "crucible-run-iso", WorkPodState::Running).await?;
+    crate::runs::store::insert_run(
+        db.pool(),
+        &crate::NewRun {
+            run_id: "run-iso".into(),
+            scope: None,
+            issue: Some("owner/repo#7".into()),
+            identity_digest: None,
+            status: "running".into(),
+            pod: Some("crucible-run-iso".into()),
+            session_uri: None,
+            best_score: None,
+            cost_usd: None,
+        },
+    )
+    .await?;
+    let dispatcher = Arc::new(GatewayDispatcher::default());
+    let mut cfg = crate::testing::cfg_from_args(["ctl", "--pod-namespace", "autoresearch"]);
+    cfg.deploy_profile = Some(isolated_profile(tmp.path()));
+    cfg.runtime.dispatcher = dispatcher.clone();
+
+    let cancelled =
+        crate::runs::cancel::cancel_runs(&db, &cfg, "owner/repo#7", Some("wren")).await?;
+
+    assert_eq!(cancelled, 1);
+    let deleted: Vec<(String, String)> = dispatcher
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            GatewayEvent::DeleteSelected {
+                namespace,
+                selector,
+            }
+            | GatewayEvent::DeleteServices {
+                namespace,
+                selector,
+            } => Some((namespace, selector)),
+            _ => None,
+        })
+        .collect();
+    let own = crucible::deploy::render::gateway::run_gateway_selector("crucible-run-iso");
+    let created = crucible::deploy::render::gateway::gateway_created_selector(
+        &crucible::deploy::render::gateway::GatewayNames::for_run_pod("crucible-run-iso"),
+    );
+    assert_eq!(
+        deleted,
+        [
+            ("sandboxes".to_string(), created),
+            ("autoresearch".to_string(), own.clone()),
+            ("sandboxes".to_string(), own),
+        ]
+    );
+    assert!(
+        dispatcher.events().iter().any(
+            |e| matches!(e, GatewayEvent::DeleteSandboxes { namespace, .. } if namespace == "sandboxes")
+        ),
+        "the cancelled run's Sandboxes go with it"
+    );
+
+    let shared = Arc::new(GatewayDispatcher::default());
+    insert_run_pod(&db, "crucible-run-shared", WorkPodState::Running).await?;
+    sqlx::query(
+        "UPDATE runs SET status = 'running', pod = 'crucible-run-shared' WHERE run_id = 'run-iso'",
+    )
+    .execute(db.pool())
+    .await?;
+    let mut cfg = crate::testing::cfg_from_args(["ctl", "--pod-namespace", "autoresearch"]);
+    cfg.deploy_profile = Some(shared_profile(tmp.path()));
+    cfg.runtime.dispatcher = shared.clone();
+    assert_eq!(
+        crate::runs::cancel::cancel_runs(&db, &cfg, "owner/repo#7", Some("wren")).await?,
+        1
+    );
+    assert!(
+        shared.events().is_empty(),
+        "a profile without isolation has no gateway to delete"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn the_gateway_sweep_removes_gateways_whose_run_pod_is_not_running(
     pool: sqlx::PgPool,
 ) -> Result<()> {
@@ -6672,6 +7178,60 @@ async fn the_gateway_sweep_removes_gateways_whose_run_pod_is_not_running(
         untouched.events().is_empty(),
         "a profile without isolation sweeps nothing"
     );
+    Ok(())
+}
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn the_gateway_sweep_removes_sandboxes_whose_gateway_is_already_gone(
+    pool: sqlx::PgPool,
+) -> Result<()> {
+    use crucible::deploy::render::gateway::{GATEWAY_ID_LABEL, GatewayNames};
+    let tmp = tempfile::tempdir()?;
+    let db = Db::new(pool);
+    let long = format!("crucible-run-{}", "x".repeat(60));
+    insert_run_pod(&db, "crucible-run-live", WorkPodState::Running).await?;
+    insert_run_pod(&db, &long, WorkPodState::Running).await?;
+    insert_run_pod(&db, "crucible-run-cancelled", WorkPodState::Collected).await?;
+    let id = |pod: &str| GatewayNames::for_run_pod(pod).gateway_id;
+    let dispatcher = GatewayDispatcher {
+        created: [
+            id("crucible-run-live"),
+            id(&long),
+            id("crucible-run-cancelled"),
+            id("crucible-run-unknown"),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let mut cfg = crate::testing::cfg_from_args(["ctl", "--pod-namespace", "autoresearch"]);
+    cfg.deploy_profile = Some(isolated_profile(tmp.path()));
+    crate::runs::workpod::gateway::sweep_orphan_gateways(&db, &dispatcher, &cfg).await;
+    let stray = |pod: &str| format!("{GATEWAY_ID_LABEL}={}", id(pod));
+    let deleted: Vec<(&str, String)> = dispatcher
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            GatewayEvent::DeleteSandboxes {
+                namespace,
+                selector,
+            } if namespace == "sandboxes" => Some(("sandboxes", selector)),
+            GatewayEvent::DeleteSelected {
+                namespace,
+                selector,
+            } if namespace == "sandboxes" => Some(("selected", selector)),
+            _ => None,
+        })
+        .collect();
+    let mut expected = vec![
+        ("sandboxes", stray("crucible-run-cancelled")),
+        ("selected", stray("crucible-run-cancelled")),
+        ("sandboxes", stray("crucible-run-unknown")),
+        ("selected", stray("crucible-run-unknown")),
+    ];
+    expected.sort();
+    let mut deleted = deleted;
+    deleted.sort();
+    assert_eq!(deleted, expected);
     Ok(())
 }
 
@@ -6773,7 +7333,8 @@ async fn an_isolated_turn_gets_its_own_gateway(pool: sqlx::PgPool) -> Result<()>
             GatewayEvent::NetworkPolicy { namespace, .. } => ("networkpolicy", namespace.as_str()),
             GatewayEvent::DeleteSelected { namespace, .. }
             | GatewayEvent::DeleteServices { namespace, .. }
-            | GatewayEvent::DeleteSandboxes { namespace, .. } => ("delete", namespace.as_str()),
+            | GatewayEvent::DeleteSandboxes { namespace, .. }
+            | GatewayEvent::DeleteJobs { namespace, .. } => ("delete", namespace.as_str()),
         })
         .collect();
     assert_eq!(
@@ -6846,4 +7407,160 @@ fn only_a_cluster_the_hub_has_no_client_for_is_push_only() {
     );
     assert!(!push_only(false, false));
     assert!(!push_only(false, true));
+}
+
+fn buildit_profile(dir: &Path) -> std::path::PathBuf {
+    let dir = dir.join("buildit");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let path = crate::testing::fixtures::write_deploy_profile(&dir);
+    let body = std::fs::read_to_string(&path).expect("read");
+    std::fs::write(
+        &path,
+        format!("{body}\n[buildit]\nnamespace = \"crucible-builds\"\n"),
+    )
+    .expect("write");
+    path
+}
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn cancelling_a_run_deletes_its_active_buildit_jobs(pool: sqlx::PgPool) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Db::new(pool);
+    seed_running_issue(&db, "owner/repo#8").await?;
+    insert_run_pod(&db, "crucible-run-bld", WorkPodState::Running).await?;
+    crate::runs::store::insert_run(
+        db.pool(),
+        &crate::NewRun {
+            run_id: "run-bld".into(),
+            scope: None,
+            issue: Some("owner/repo#8".into()),
+            identity_digest: None,
+            status: "running".into(),
+            pod: Some("crucible-run-bld".into()),
+            session_uri: None,
+            best_score: None,
+            cost_usd: None,
+        },
+    )
+    .await?;
+    let dispatcher = Arc::new(GatewayDispatcher::default());
+    let mut cfg = crate::testing::cfg_from_args(["ctl", "--pod-namespace", "autoresearch"]);
+    cfg.deploy_profile = Some(buildit_profile(tmp.path()));
+    cfg.runtime.dispatcher = dispatcher.clone();
+
+    let cancelled =
+        crate::runs::cancel::cancel_runs(&db, &cfg, "owner/repo#8", Some("wren")).await?;
+    assert_eq!(cancelled, 1);
+
+    let deleted: Vec<(String, String)> = dispatcher
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            GatewayEvent::DeleteJobs {
+                namespace,
+                selector,
+            } => Some((namespace, selector)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deleted,
+        [(
+            "crucible-builds".to_string(),
+            crucible_contract::buildit::run_jobs_selector("crucible-run-bld"),
+        )]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn collecting_a_run_pod_deletes_its_active_buildit_jobs(pool: sqlx::PgPool) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Db::new(pool);
+    insert_run_pod(&db, "crucible-run-done", WorkPodState::Running).await?;
+    let dispatcher = Arc::new(GatewayDispatcher::default());
+    let profile_path = buildit_profile(tmp.path());
+    let profile: crucible::deploy::DeployProfile =
+        toml::from_str(&std::fs::read_to_string(&profile_path)?)?;
+
+    collect_run_pod(
+        &db,
+        dispatcher.as_ref(),
+        "autoresearch",
+        Some(&profile),
+        "crucible-run-done",
+        RunDisposition::Finished,
+    )
+    .await?;
+
+    let deleted: Vec<(String, String)> = dispatcher
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            GatewayEvent::DeleteJobs {
+                namespace,
+                selector,
+            } => Some((namespace, selector)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deleted,
+        [(
+            "crucible-builds".to_string(),
+            crucible_contract::buildit::run_jobs_selector("crucible-run-done"),
+        )]
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn the_buildit_sweep_removes_active_jobs_whose_run_pod_is_not_running(
+    pool: sqlx::PgPool,
+) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Db::new(pool);
+    insert_run_pod(&db, "crucible-run-live", WorkPodState::Running).await?;
+    insert_run_pod(&db, "crucible-run-ended", WorkPodState::Collected).await?;
+    let dispatcher = Arc::new(GatewayDispatcher {
+        active_jobs: [
+            "crucible-run-live",
+            "crucible-run-ended",
+            "crucible-run-missing",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        ..Default::default()
+    });
+    let mut cfg = crate::testing::cfg_from_args(["ctl", "--pod-namespace", "autoresearch"]);
+    cfg.deploy_profile = Some(buildit_profile(tmp.path()));
+
+    crate::runs::workpod::buildit::sweep_orphan_buildit_jobs(&db, dispatcher.as_ref(), &cfg).await;
+
+    let deleted: Vec<(String, String)> = dispatcher
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            GatewayEvent::DeleteJobs {
+                namespace,
+                selector,
+            } => Some((namespace, selector)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deleted,
+        [
+            (
+                "crucible-builds".to_string(),
+                crucible_contract::buildit::run_jobs_selector("crucible-run-ended"),
+            ),
+            (
+                "crucible-builds".to_string(),
+                crucible_contract::buildit::run_jobs_selector("crucible-run-missing"),
+            ),
+        ]
+    );
+    Ok(())
 }

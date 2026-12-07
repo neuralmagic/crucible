@@ -1,27 +1,16 @@
 //! Schedules, secrets, shares and decision requests, read and changed through crux on a task of
 //! their own so a slow call never holds up the launch list.
 
-use std::collections::{BTreeMap, HashSet};
-use std::future::Future;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+mod act;
+pub mod app;
+pub mod client;
+pub mod desk;
+pub mod forms;
+
+use std::collections::BTreeMap;
 
 use crux::client::Shared;
 use crux::dto;
-use rune::time::Instant;
-use rune::{TextEdit, Waker};
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-
-use crate::net::{Connection, Connector, Task, within};
-
-/// How often what is on screen is read again.
-const SHOWN: Duration = Duration::from_secs(15);
-/// How often the decision queue is read while nothing shows it, for the badge and notifications.
-const QUEUE: Duration = Duration::from_secs(30);
-/// How many of a webhook's newest deliveries are read.
-const DELIVERIES: i64 = 20;
-/// How many of the newest transitions the Activity page reads.
-const EVENTS: usize = 200;
 
 /// A read that has not come back yet, failed, or landed.
 pub type Loaded<T> = Option<Result<T, String>>;
@@ -98,6 +87,17 @@ pub enum Action {
     MoveSecret {
         secret: String,
         owner: String,
+    },
+    /// Fire schedule `id` now instead of at its next window.
+    FireSchedule {
+        id: String,
+        playbook: String,
+    },
+    /// Launch schedule `id` once with `cursor`, leaving the schedule as it is.
+    TestFireSchedule {
+        id: String,
+        playbook: String,
+        cursor: dto::TestCursor,
     },
     /// Create a schedule, or replace schedule `id` whole.
     SaveSchedule {
@@ -239,6 +239,8 @@ pub enum Did {
     Answer,
     CreateSecret,
     MoveSecret,
+    FireSchedule,
+    TestFireSchedule,
     SaveSchedule,
     RegisterImport,
     DiscardImport,
@@ -283,6 +285,8 @@ impl Action {
             Action::Answer { .. } => Did::Answer,
             Action::CreateSecret { .. } => Did::CreateSecret,
             Action::MoveSecret { .. } => Did::MoveSecret,
+            Action::FireSchedule { .. } => Did::FireSchedule,
+            Action::TestFireSchedule { .. } => Did::TestFireSchedule,
             Action::SaveSchedule { .. } => Did::SaveSchedule,
             Action::RegisterImport { .. } => Did::RegisterImport,
             Action::DiscardImport { .. } => Did::DiscardImport,
@@ -333,6 +337,8 @@ impl Action {
                     .unwrap_or("the secret")
             ),
             Action::MoveSecret { owner, .. } => format!("Moved to {owner}"),
+            Action::FireSchedule { playbook, .. } => format!("Firing {playbook}"),
+            Action::TestFireSchedule { playbook, .. } => format!("Test-firing {playbook}"),
             Action::SaveSchedule { id: None, .. } => "Scheduled".to_string(),
             Action::SaveSchedule { id: Some(_), .. } => "Saved the schedule".to_string(),
             Action::RegisterImport { id, .. } => format!("Registered {id}"),
@@ -398,6 +404,8 @@ pub struct AdminView {
     pub shares: Option<(Shared, Loaded<Vec<dto::Share>>)>,
     pub decisions: Loaded<Vec<dto::DecisionSummary>>,
     pub decision: Option<(String, Loaded<dto::Decision>)>,
+    /// The open decision requests read in full, by id, for the notes that announce them.
+    pub details: BTreeMap<String, dto::Decision>,
     /// Scope packs to approve, imports to settle and kept PRs to review.
     pub approvals: Loaded<dto::Approvals>,
     pub keys: Loaded<Vec<dto::ApiKey>>,
@@ -438,1078 +446,8 @@ pub struct AdminView {
     pub acted: Option<Acted>,
 }
 
-enum Msg {
-    Watch(Watch),
-    Act(Action),
-    Reconnect,
-}
-
-/// The UI-side handle to the worker. Dropping it ends its task.
-pub struct Client {
-    tx: UnboundedSender<Msg>,
-    shared: Arc<Mutex<Published>>,
-    _task: Option<Task>,
-}
-
-#[derive(Default)]
-struct Published {
-    view: AdminView,
-    version: u64,
-    waker: Option<Waker>,
-}
-
-impl Client {
-    pub fn spawn(connector: Connector) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let shared = Arc::new(Mutex::new(Published::default()));
-        let task = match connector.runtime() {
-            Ok(runtime) => Some(Task::spawn(
-                &runtime,
-                run(connector, rx, Arc::clone(&shared)),
-            )),
-            Err(why) => {
-                let view = AdminView {
-                    decisions: Some(Err(why)),
-                    ..AdminView::default()
-                };
-                publish(&shared, view);
-                None
-            }
-        };
-        Client {
-            tx,
-            shared,
-            _task: task,
-        }
-    }
-
-    pub fn set_waker(&self, waker: Waker) {
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.waker = Some(waker);
-        }
-    }
-
-    pub fn watch(&self, watch: Watch) {
-        let _ = self.tx.send(Msg::Watch(watch));
-    }
-
-    pub fn act(&self, action: Action) {
-        let _ = self.tx.send(Msg::Act(action));
-    }
-
-    pub fn reconnect(&self) {
-        let _ = self.tx.send(Msg::Reconnect);
-    }
-
-    pub fn take(&self, seen: u64) -> Option<(u64, AdminView)> {
-        let shared = self.shared.lock().ok()?;
-        (shared.version > seen).then(|| (shared.version, shared.view.clone()))
-    }
-}
-
-fn publish(shared: &Mutex<Published>, view: AdminView) {
-    let waker = match shared.lock() {
-        Ok(mut shared) => {
-            shared.view = view;
-            shared.version += 1;
-            shared.waker.clone()
-        }
-        Err(_) => return,
-    };
-    if let Some(waker) = waker {
-        waker();
-    }
-}
-
-struct Worker {
-    connector: Connector,
-    view: AdminView,
-    acted: u64,
-}
-
-impl Worker {
-    async fn refresh(&mut self, watch: &Watch) {
-        let read = match self.connector.connect().await {
-            Ok(c) => read(&c.client, watch).await,
-            Err(why) => Read::failed(&why, watch),
-        };
-        self.view.decisions = Some(read.decisions);
-        self.view.approvals = Some(read.approvals);
-        if let Some(schedules) = read.schedules {
-            self.view.schedules = Some(schedules);
-        }
-        if let Some(secrets) = read.secrets {
-            self.view.secrets = Some(secrets);
-        }
-        self.view.secret = read.secret.map(|(id, view)| (id, Some(view)));
-        self.view.shares = read.shares.map(|(of, shares)| (of, Some(shares)));
-        self.view.decision = read.decision.map(|(id, decision)| (id, Some(decision)));
-        if let Some(keys) = read.keys {
-            self.view.keys = Some(keys);
-        }
-        if let Some(mcp) = read.mcp {
-            self.view.mcp = Some(mcp);
-        }
-        if !watch.keys {
-            self.view.minted = None;
-        }
-        if let Some(teams) = read.teams {
-            self.view.teams = Some(teams);
-        }
-        self.view.team_audit = read.team_audit.map(|(slug, audit)| (slug, Some(audit)));
-        if let Some(webhooks) = read.webhooks {
-            self.view.webhooks = Some(webhooks);
-        }
-        self.view.deliveries = read.deliveries.map(|(id, list)| (id, Some(list)));
-        let rotated = self.view.rotated.as_ref().map(|r| r.webhook.id.as_str());
-        let elsewhere = watch
-            .webhook
-            .as_deref()
-            .is_some_and(|shown| Some(shown) != rotated);
-        if !watch.webhooks || elsewhere {
-            self.view.rotated = None;
-        }
-        self.view.webhook_schema = read.webhook_schema.map(|(id, schema)| (id, Some(schema)));
-        if let Some(presets) = read.presets {
-            self.view.presets = Some(presets);
-        }
-        if let Some(providers) = read.providers {
-            self.view.providers = Some(providers);
-        }
-        if let Some(blueprints) = read.blueprints {
-            self.view.blueprints = Some(blueprints);
-        }
-        if let Some(version) = read.version {
-            self.view.version = Some(version);
-        }
-        self.view.issues = read.issues.map(|(status, issues)| (status, Some(issues)));
-        self.view.issue = read.issue.map(|(key, issue)| (key, Some(issue)));
-        if !watch.blueprints {
-            self.view.used = None;
-        }
-        if let Some(events) = read.events {
-            self.view.events = Some(events);
-        }
-        if let Some(sets) = read.policy_sets {
-            self.view.policy_sets = Some(sets);
-        }
-        if !watch.policy {
-            self.view.stored_policy = None;
-            self.view.explained = None;
-        }
-        if let Some((config, access, autopilot, repos)) = read.admin {
-            self.view.config = Some(config);
-            self.view.access = Some(access);
-            self.view.autopilot = Some(autopilot);
-            self.view.repos = Some(repos);
-        }
-        if watch.webhook_form.is_none() {
-            self.view.webhook_check = None;
-            self.view.webhook_preview = None;
-        }
-    }
-
-    async fn act(&mut self, action: Action) {
-        let what = action.what();
-        let result = match self.connector.connect().await {
-            Ok(c) => act(&c, &action, &mut self.view).await,
-            Err(why) => Err(why),
-        };
-        self.acted += 1;
-        self.view.acted = Some(Acted {
-            seq: self.acted,
-            did: action.did(),
-            result: result.map(|()| what),
-        });
-    }
-}
-
-/// One pass over what `Watch` asks for, read all at once.
-struct Read {
-    decisions: Result<Vec<dto::DecisionSummary>, String>,
-    approvals: Result<dto::Approvals, String>,
-    schedules: Option<Result<Vec<dto::Schedule>, String>>,
-    secrets: Option<Result<Vec<dto::Secret>, String>>,
-    secret: Option<(String, Result<SecretView, String>)>,
-    shares: Option<(Shared, Result<Vec<dto::Share>, String>)>,
-    decision: Option<(String, Result<dto::Decision, String>)>,
-    keys: Option<Result<Vec<dto::ApiKey>, String>>,
-    mcp: Option<Result<dto::McpSignIns, String>>,
-    teams: Option<Result<Vec<dto::Team>, String>>,
-    team_audit: Option<(String, Result<Vec<dto::TeamAudit>, String>)>,
-    webhooks: Option<Result<Vec<dto::Webhook>, String>>,
-    deliveries: Option<(String, Result<Vec<dto::WebhookDelivery>, String>)>,
-    webhook_schema: Option<(String, Result<serde_json::Value, String>)>,
-    presets: Option<Result<Vec<dto::WebhookPreset>, String>>,
-    providers: Option<Result<Vec<dto::Provider>, String>>,
-    blueprints: Option<Result<Vec<dto::Blueprint>, String>>,
-    events: Option<Result<Vec<dto::Event>, String>>,
-    admin: Option<Controller>,
-    policy_sets: Option<Result<Vec<dto::PolicySet>, String>>,
-    issues: Option<(InStatus, Result<Vec<dto::Issue>, String>)>,
-    issue: Option<(String, Result<dto::IssueDetail, String>)>,
-    version: Option<Result<dto::Version, String>>,
-}
-
 /// The status an issue list is asked for; none is every status.
 pub type InStatus = Option<String>;
-
-/// What the Admin page reads: settings, access lists, the autopilot flag and the watched repos.
-type Controller = (
-    Result<dto::ControllerConfig, String>,
-    Result<dto::Access, String>,
-    Result<dto::Autopilot, String>,
-    Result<Vec<dto::WatchedRepo>, String>,
-);
-
-impl Read {
-    fn failed(why: &str, watch: &Watch) -> Read {
-        let why = why.to_string();
-        Read {
-            decisions: Err(why.clone()),
-            approvals: Err(why.clone()),
-            schedules: watch.schedules.then(|| Err(why.clone())),
-            secrets: watch.secrets.then(|| Err(why.clone())),
-            secret: watch.secret.clone().map(|id| (id, Err(why.clone()))),
-            shares: watch.shares.clone().map(|of| (of, Err(why.clone()))),
-            decision: watch.decision.clone().map(|id| (id, Err(why.clone()))),
-            keys: watch.keys.then(|| Err(why.clone())),
-            mcp: watch.keys.then(|| Err(why.clone())),
-            teams: watch.teams.then(|| Err(why.clone())),
-            team_audit: watch
-                .team_audit
-                .clone()
-                .map(|slug| (slug, Err(why.clone()))),
-            webhooks: watch.webhooks.then(|| Err(why.clone())),
-            deliveries: watch.webhook.clone().map(|id| (id, Err(why.clone()))),
-            webhook_schema: watch.webhook_form.clone().map(|id| (id, Err(why.clone()))),
-            presets: watch.webhook_form.is_some().then(|| Err(why.clone())),
-            providers: watch.providers.then(|| Err(why.clone())),
-            blueprints: watch.blueprints.then(|| Err(why.clone())),
-            events: watch.activity.then(|| Err(why.clone())),
-            policy_sets: watch.policy.then(|| Err(why.clone())),
-            issues: watch
-                .issues
-                .clone()
-                .map(|status| (status, Err(why.clone()))),
-            issue: watch.issue.clone().map(|key| (key, Err(why.clone()))),
-            version: watch.about.then(|| Err(why.clone())),
-            admin: watch.admin.then(|| {
-                (
-                    Err(why.clone()),
-                    Err(why.clone()),
-                    Err(why.clone()),
-                    Err(why.clone()),
-                )
-            }),
-        }
-    }
-}
-
-/// `read`'s answer when `on`, and nothing asked otherwise.
-async fn when<T>(on: bool, read: impl Future<Output = T>) -> Option<T> {
-    if on { Some(read.await) } else { None }
-}
-
-async fn read(client: &crux::Client, watch: &Watch) -> Read {
-    let secret = async {
-        let id = watch.secret.as_ref()?;
-        let (detail, audit) = tokio::join!(
-            within("the secret", client.secret(id)),
-            within("its audit trail", client.secret_audit(id)),
-        );
-        let view = detail.and_then(|detail| {
-            Ok(SecretView {
-                detail,
-                audit: audit?,
-            })
-        });
-        Some((id.clone(), view))
-    };
-    let shares = async {
-        let of = watch.shares.as_ref()?;
-        Some((of.clone(), within("the shares", client.shares(of)).await))
-    };
-    let decision = async {
-        let id = watch.decision.as_ref()?;
-        let decision = within("the decision request", client.decision(id)).await;
-        Some((id.clone(), decision))
-    };
-    let team_audit = async {
-        let slug = watch.team_audit.as_ref()?;
-        let audit = within("the team's audit trail", client.team_audit(slug)).await;
-        Some((slug.clone(), audit))
-    };
-    let deliveries = async {
-        let id = watch.webhook.as_ref()?;
-        let list = within(
-            "the deliveries",
-            client.webhook_deliveries(id, None, Some(DELIVERIES)),
-        )
-        .await;
-        Some((id.clone(), list))
-    };
-    let webhook_schema = async {
-        let playbook = watch.webhook_form.as_ref()?;
-        let schema = within("the params schema", client.playbook_schema(playbook)).await;
-        Some((playbook.clone(), schema))
-    };
-    let issues = async {
-        let status = watch.issues.as_ref()?;
-        let list = within("the issues", client.lane_issues(status.as_deref())).await;
-        Some((status.clone(), list))
-    };
-    let issue = async {
-        let key = watch.issue.as_ref()?;
-        let detail = within("the issue", client.issue::<dto::IssueDetail>(key)).await;
-        Some((key.clone(), detail))
-    };
-    let (
-        decisions,
-        approvals,
-        schedules,
-        secrets,
-        secret,
-        shares,
-        decision,
-        keys,
-        mcp,
-        teams,
-        team_audit,
-        webhooks,
-        deliveries,
-        webhook_schema,
-        presets,
-        providers,
-        blueprints,
-        events,
-        admin,
-        policy_sets,
-        issues,
-        issue,
-        version,
-    ) = tokio::join!(
-        within("the decision queue", client.decisions()),
-        within("the approval queue", client.approvals()),
-        when(watch.schedules, within("the schedules", client.schedules())),
-        when(watch.secrets, within("the secrets", client.secrets())),
-        secret,
-        shares,
-        decision,
-        when(watch.keys, within("the API keys", client.api_keys())),
-        when(watch.keys, within("the MCP clients", client.mcp_sign_ins())),
-        when(watch.teams, within("the teams", client.teams())),
-        team_audit,
-        when(watch.webhooks, within("the webhooks", client.webhooks())),
-        deliveries,
-        webhook_schema,
-        when(
-            watch.webhook_form.is_some(),
-            within("the presets", client.webhook_presets()),
-        ),
-        when(watch.providers, within("the providers", client.providers())),
-        when(
-            watch.blueprints,
-            within("the blueprints", client.blueprints()),
-        ),
-        when(
-            watch.activity,
-            within("the activity", client.events(EVENTS))
-        ),
-        when(watch.admin, async {
-            tokio::join!(
-                within("the settings", client.config()),
-                within("the access lists", client.access()),
-                within("the autopilot flag", client.autopilot()),
-                within("the repos", client.repos()),
-            )
-        }),
-        when(
-            watch.policy,
-            within("the policy sets", client.policy_sets()),
-        ),
-        issues,
-        issue,
-        when(
-            watch.about,
-            within("the version", client.version::<dto::Version>()),
-        ),
-    );
-    Read {
-        decisions: decisions.map(|queue| queue.open),
-        approvals,
-        schedules,
-        secrets,
-        secret,
-        shares,
-        decision,
-        keys,
-        mcp,
-        teams,
-        team_audit,
-        webhooks,
-        deliveries,
-        webhook_schema,
-        presets,
-        providers,
-        blueprints,
-        events,
-        admin,
-        policy_sets,
-        issues,
-        issue,
-        version,
-    }
-}
-
-async fn act(c: &Connection, action: &Action, view: &mut AdminView) -> Result<(), String> {
-    let client = &c.client;
-    match action {
-        Action::Enable { schedule, on } => within(
-            "saving the schedule",
-            client.update_schedule::<serde_json::Value>(&schedule.id, &schedule.body(*on)),
-        )
-        .await
-        .map(drop),
-        Action::Grant {
-            of,
-            grantee,
-            role,
-            not_after,
-        } => within(
-            "the share",
-            client.grant_share(of, grantee, role, not_after.as_deref()),
-        )
-        .await
-        .map(drop),
-        Action::Revoke { of, grantee } => {
-            within("the share", client.revoke_share(of, grantee)).await
-        }
-        Action::Rotate { secret, value } => {
-            within("the rotation", client.rotate_secret(secret, value))
-                .await
-                .map(drop)
-        }
-        Action::Unbind { secret, binding } => {
-            within("the binding", client.unbind_secret(secret, binding)).await
-        }
-        Action::Answer {
-            id,
-            labels,
-            digest,
-            note,
-        } => within(
-            "the answer",
-            client.answer_decision(id, labels, digest, note.as_deref()),
-        )
-        .await
-        .map(drop),
-        Action::CreateSecret { body } => within(
-            "the new secret",
-            client.create_secret::<serde_json::Value>(body),
-        )
-        .await
-        .map(drop),
-        Action::MoveSecret { secret, owner } => {
-            within("the owner change", client.transfer_secret(secret, owner))
-                .await
-                .map(drop)
-        }
-        Action::SaveSchedule { id: None, body } => within(
-            "the new schedule",
-            client.create_schedule::<serde_json::Value>(body),
-        )
-        .await
-        .map(drop),
-        Action::SaveSchedule { id: Some(id), body } => within(
-            "the schedule",
-            client.update_schedule::<serde_json::Value>(id, body),
-        )
-        .await
-        .map(drop),
-        Action::RegisterImport {
-            import,
-            id,
-            description,
-        } => within(
-            "the registration",
-            client.register_import(import, &dto::RegisterImport { id, description }),
-        )
-        .await
-        .map(drop),
-        Action::DiscardImport { import } => within("the discard", client.discard_import(import))
-            .await
-            .map(drop),
-        Action::CancelLaunch { key } => within("the cancel", client.cancel_launch(key))
-            .await
-            .map(drop),
-        Action::MintKey { name, days } => within("the new key", client.mint_api_key(name, *days))
-            .await
-            .map(|key| view.minted = Some(key)),
-        Action::RevokeKey { id } => within("the revoke", client.revoke_api_key(id)).await,
-        Action::SignOutMcp { client: one } => {
-            within("the sign-out", client.sign_out_mcp(one.as_deref()))
-                .await
-                .map(drop)
-        }
-        Action::CreateTeam { slug, name } => within("the new team", client.create_team(slug, name))
-            .await
-            .map(drop),
-        Action::RenameTeam { slug, name } => within("the rename", client.rename_team(slug, name))
-            .await
-            .map(drop),
-        Action::DeleteTeam { slug } => within("the delete", client.delete_team(slug)).await,
-        Action::PutMembers { slug, members } => {
-            within("the members", client.put_team_members(slug, members))
-                .await
-                .map(drop)
-        }
-        Action::EnableWebhook { id, on } => {
-            within("the webhook", client.set_webhook_enabled(id, *on))
-                .await
-                .map(drop)
-        }
-        Action::RotateWebhook { id } => within("the rotation", client.rotate_webhook_secret(id))
-            .await
-            .map(|rotated| view.rotated = Some(rotated)),
-        Action::DeleteWebhook { id } => within("the delete", client.delete_webhook(id)).await,
-        Action::SaveWebhook { id: None, body } => {
-            within("the new webhook", client.create_webhook(body))
-                .await
-                .map(|created| view.rotated = Some(created))
-        }
-        Action::SaveWebhook { id: Some(id), body } => {
-            within("the webhook", client.update_webhook(id, body))
-                .await
-                .map(drop)
-        }
-        Action::SaveProvider { id: None, register } => {
-            within("the registration", client.register_provider(register))
-                .await
-                .map(drop)
-        }
-        Action::SaveProvider {
-            id: Some(id),
-            register,
-        } => within(
-            "the provider",
-            client.update_provider(id, &register.provider),
-        )
-        .await
-        .map(drop),
-        Action::DeleteProvider { id } => within("the delete", client.delete_provider(id)).await,
-        Action::CreatePolicy { text } => within("the policy set", client.create_policy_set(text))
-            .await
-            .map(|stored| view.stored_policy = Some(stored.digest)),
-        Action::ParkIssue { key, reason } => {
-            within("the park", client.park::<serde_json::Value>(key, reason))
-                .await
-                .map(drop)
-        }
-        Action::UnparkIssue { key } => {
-            within("the unpark", client.unpark::<serde_json::Value>(key, None))
-                .await
-                .map(drop)
-        }
-        Action::ActivatePolicy { digest } => {
-            within("the activation", client.activate_policy_set(digest)).await
-        }
-        Action::Explain {
-            login,
-            action,
-            resource,
-        } => {
-            view.explained = None;
-            within(
-                "the explanation",
-                client.explain(login, action, resource.as_deref()),
-            )
-            .await
-            .map(|explained| view.explained = Some(explained))
-        }
-        Action::SetOverrides {
-            overrides,
-            justification,
-        } => within(
-            "the overrides",
-            client.set_overrides(overrides, justification),
-        )
-        .await
-        .map(drop),
-        Action::SetAutopilot { enabled, reason } => {
-            within("the autopilot flag", client.set_autopilot(*enabled, reason))
-                .await
-                .map(drop)
-        }
-        Action::Reconcile => within("the reconcile", client.reconcile::<serde_json::Value>())
-            .await
-            .map(drop),
-        Action::AddRepo {
-            repo,
-            justification,
-        } => within("the new repo", client.add_repo(repo, justification)).await,
-        Action::PauseRepo { repo, paused } => {
-            within("the repo", client.pause_repo(repo, *paused)).await
-        }
-        Action::UnwatchRepo { repo } => within("the repo", client.unwatch_repo(repo)).await,
-        Action::UseBlueprint {
-            id,
-            to,
-            description,
-        } => within(
-            "the new draft",
-            client.use_blueprint(id, to, description.as_deref()),
-        )
-        .await
-        .map(|used| view.used = Some(used)),
-        Action::CheckWebhook { body } => within("the check", client.check_webhook(body))
-            .await
-            .map(|check| view.webhook_check = Some(check)),
-        Action::PreviewWebhook {
-            body,
-            sample,
-            headers,
-        } => within("the preview", client.preview_webhook(body, sample, headers))
-            .await
-            .map(|preview| view.webhook_preview = Some(preview)),
-    }
-}
-
-async fn run(connector: Connector, mut rx: UnboundedReceiver<Msg>, shared: Arc<Mutex<Published>>) {
-    let mut worker = Worker {
-        connector,
-        view: AdminView::default(),
-        acted: 0,
-    };
-    let mut watch = Watch::default();
-    let mut next = Instant::now();
-    loop {
-        let wait = next
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(500));
-        match crate::net::timeout(wait, rx.recv()).await {
-            Ok(Some(Msg::Watch(now))) => {
-                if now != watch {
-                    watch = now;
-                    next = Instant::now();
-                }
-            }
-            Ok(Some(Msg::Act(action))) => {
-                worker.act(action).await;
-                next = Instant::now();
-            }
-            Ok(Some(Msg::Reconnect)) => {
-                worker.connector.reset();
-                worker.view = AdminView {
-                    acted: worker.view.acted.take(),
-                    ..AdminView::default()
-                };
-                next = Instant::now();
-            }
-            Ok(None) => return,
-            Err(_) => {}
-        }
-        if Instant::now() < next {
-            continue;
-        }
-        if !watch.controller {
-            next = Instant::now() + QUEUE;
-            continue;
-        }
-        worker.refresh(&watch).await;
-        publish(&shared, worker.view.clone());
-        let shown = watch.schedules
-            || watch.secrets
-            || watch.secret.is_some()
-            || watch.shares.is_some()
-            || watch.decision.is_some()
-            || watch.keys
-            || watch.teams
-            || watch.webhooks
-            || watch.webhook_form.is_some()
-            || watch.providers
-            || watch.blueprints
-            || watch.activity
-            || watch.admin
-            || watch.policy
-            || watch.issues.is_some();
-        next = Instant::now() + if shown { SHOWN } else { QUEUE };
-    }
-}
-
-/// The share roles, least first.
-pub const ROLES: [&str; 3] = ["viewer", "launcher", "editor"];
-
-/// The management pages' picks and half-filled forms.
-pub struct Desk {
-    /// The secret the Secrets page shows.
-    pub secret: Option<String>,
-    /// The next value of that secret, while its rotate form is open.
-    pub rotate: Option<TextEdit>,
-    /// The decision request the Decisions page shows, and the labels picked for each question.
-    pub decision: Option<String>,
-    pub picks: BTreeMap<String, Vec<String>>,
-    pub note: TextEdit,
-    /// Whether the share form is open.
-    pub sharing: bool,
-    pub grantee: TextEdit,
-    pub role: usize,
-    /// `YYYY-MM-DD`, or blank for no end.
-    pub until: TextEdit,
-    /// Set while an action is on its way: replies up to this one predate it.
-    pub sent: Option<u64>,
-    /// What the newest action came to.
-    pub outcome: Option<Result<String, String>>,
-    /// The removal armed by a first click, which a second click on it carries out.
-    pub armed: Option<String>,
-    /// The new-secret form, while open.
-    pub new_secret: Option<SecretForm>,
-    /// The owner picked to move the shown secret to.
-    pub move_to: Option<String>,
-    /// The import being registered: its id, and the registry id and description typed.
-    pub register: Option<(String, TextEdit, TextEdit)>,
-    /// The webhook the Triggers page shows in full.
-    pub webhook: Option<String>,
-    /// Whether the Admin page shows its policy tab.
-    pub policy_tab: bool,
-    /// The policy set shown, by digest; the active one when none is picked.
-    pub policy: Option<String>,
-    /// A new policy set's text, while its editor is open.
-    pub policy_draft: Option<TextEdit>,
-    /// The status the Issues page lists; none lists every one.
-    pub issue_status: InStatus,
-    /// The issue picked on the Issues page.
-    pub issue: Option<String>,
-    /// The scratch copy of a policy set open in the user's own editor.
-    pub policy_file: Option<std::path::PathBuf>,
-    /// The login, action and resource to explain a decision for.
-    pub explain: (TextEdit, TextEdit, TextEdit),
-    /// The setting being overridden on the Admin page, and the value typed for it.
-    pub knob: Option<(String, TextEdit)>,
-    /// Why an admin change is made, which the controller records.
-    pub why: TextEdit,
-    /// The repo typed to start watching.
-    pub new_repo: TextEdit,
-    /// The blueprint being used, with the new draft's id and description, while its form is open.
-    pub use_blueprint: Option<(String, TextEdit, TextEdit)>,
-    /// The provider the Providers page shows, and its form while open.
-    pub provider: Option<String>,
-    pub provider_form: Option<crate::provider::ProviderForm>,
-    /// The webhook form, while open.
-    pub webhook_form: Option<crate::webhook::WebhookForm>,
-    /// The team the Teams page shows.
-    pub team: Option<String>,
-    /// The new-team form, while open.
-    pub new_team: Option<crate::teams::TeamForm>,
-    pub add_member: crate::teams::MemberForm,
-    /// The team's next display name, while its rename form is open.
-    pub rename_team: Option<TextEdit>,
-    /// The mint form on the API keys page.
-    pub new_key: crate::apikeys::KeyForm,
-    /// The decision requests already announced; `None` until the first queue lands.
-    seen: Option<HashSet<String>>,
-}
-
-impl Default for Desk {
-    fn default() -> Self {
-        Desk {
-            secret: None,
-            rotate: None,
-            decision: None,
-            picks: BTreeMap::new(),
-            note: TextEdit::new(""),
-            sharing: false,
-            grantee: TextEdit::new(""),
-            role: 0,
-            until: TextEdit::new(""),
-            sent: None,
-            outcome: None,
-            armed: None,
-            new_secret: None,
-            move_to: None,
-            register: None,
-            new_key: crate::apikeys::KeyForm::default(),
-            policy_tab: false,
-            policy: None,
-            policy_draft: None,
-            policy_file: None,
-            issue_status: Some(crate::issues::FIRST.to_string()),
-            issue: None,
-            explain: (TextEdit::new(""), TextEdit::new(""), TextEdit::new("")),
-            knob: None,
-            why: TextEdit::new(""),
-            new_repo: TextEdit::new(""),
-            use_blueprint: None,
-            provider: None,
-            provider_form: None,
-            webhook: None,
-            webhook_form: None,
-            team: None,
-            new_team: None,
-            add_member: crate::teams::MemberForm::default(),
-            rename_team: None,
-            seen: None,
-        }
-    }
-}
-
-impl Desk {
-    pub fn pick_decision(&mut self, id: &str) {
-        if self.decision.as_deref() != Some(id) {
-            self.picks.clear();
-            self.note = TextEdit::new("");
-        }
-        self.decision = Some(id.to_string());
-    }
-
-    pub fn pick_secret(&mut self, id: &str) {
-        if self.secret.as_deref() != Some(id) {
-            self.rotate = None;
-        }
-        self.secret = Some(id.to_string());
-    }
-
-    pub fn pick_team(&mut self, slug: &str) {
-        if self.team.as_deref() != Some(slug) {
-            self.add_member = crate::teams::MemberForm::default();
-            self.rename_team = None;
-        }
-        self.new_team = None;
-        self.team = Some(slug.to_string());
-    }
-
-    pub fn busy(&self) -> bool {
-        self.sent.is_some()
-    }
-
-    /// Pick `label` for `question`; a question taking one answer drops the one it had.
-    pub fn toggle_pick(&mut self, question: &str, label: &str, multiple: bool) {
-        let picked = self.picks.entry(question.to_string()).or_default();
-        if let Some(at) = picked.iter().position(|l| l == label) {
-            picked.remove(at);
-        } else if multiple {
-            picked.push(label.to_string());
-        } else {
-            *picked = vec![label.to_string()];
-        }
-    }
-
-    /// The questions of `decision` still without an answer.
-    pub fn unanswered<'a>(&self, decision: &'a dto::Decision) -> Vec<&'a str> {
-        decision
-            .questions
-            .iter()
-            .filter(|q| self.picks.get(&q.id).is_none_or(Vec::is_empty))
-            .map(|q| q.id.as_str())
-            .collect()
-    }
-
-    /// The decision requests in `open` not announced before. The first queue only marks what is
-    /// already waiting.
-    fn arrived<'a>(&mut self, open: &'a [dto::DecisionSummary]) -> Vec<&'a dto::DecisionSummary> {
-        let ids: HashSet<String> = open.iter().map(|d| d.id.clone()).collect();
-        let new = match &self.seen {
-            Some(seen) => open.iter().filter(|d| !seen.contains(&d.id)).collect(),
-            None => Vec::new(),
-        };
-        self.seen = Some(ids);
-        new
-    }
-}
-
-/// The launch sheet's schedule half: when it fires, in which zone, owned by whom, and the
-/// schedule it edits.
-pub struct ScheduleForm {
-    pub stored: Option<Box<dto::Schedule>>,
-    pub cron: TextEdit,
-    pub tz: TextEdit,
-    pub owner: String,
-}
-
-impl ScheduleForm {
-    pub fn new(owner: &str) -> ScheduleForm {
-        let tz = jiff::tz::TimeZone::system()
-            .iana_name()
-            .unwrap_or("UTC")
-            .to_string();
-        ScheduleForm {
-            stored: None,
-            cron: TextEdit::new("0 9 * * MON-FRI"),
-            tz: TextEdit::new(tz),
-            owner: owner.to_string(),
-        }
-    }
-
-    pub fn editing(schedule: &dto::Schedule) -> ScheduleForm {
-        ScheduleForm {
-            cron: TextEdit::new(&schedule.cron_expr),
-            tz: TextEdit::new(if schedule.tz.is_empty() {
-                "UTC"
-            } else {
-                &schedule.tz
-            }),
-            owner: schedule.owner_principal.clone().unwrap_or_default(),
-            stored: Some(Box::new(schedule.clone())),
-        }
-    }
-
-    /// The body that creates the schedule, or replaces the stored one keeping what the form
-    /// does not show.
-    pub fn body(
-        &self,
-        target: &crate::live::Target,
-        params: &serde_json::Value,
-        max_cost: f64,
-        max_time: &str,
-        digest: Option<&str>,
-    ) -> Result<serde_json::Value, String> {
-        let cron = self.cron.text.split_whitespace().collect::<Vec<_>>();
-        if cron.len() != 5 {
-            return Err("A cron expression has five fields, like 0 9 * * MON-FRI".to_string());
-        }
-        let tz = self.tz.text.trim();
-        if tz.is_empty() {
-            return Err("A time zone, like UTC or America/New_York".to_string());
-        }
-        let params = params
-            .as_object()
-            .map(dto::string_params)
-            .unwrap_or_default();
-        let mut body = match &self.stored {
-            Some(stored) => stored.body(stored.enabled),
-            None => serde_json::json!({"advance_dedupe": true, "enabled": true}),
-        };
-        let target_kind = match target {
-            crate::live::Target::Playbook(_) => "adopted",
-            crate::live::Target::Draft(_) => "draft_head",
-        };
-        let fields = [
-            ("owner", serde_json::json!(self.owner)),
-            ("playbook", serde_json::json!(target.id())),
-            ("target_kind", serde_json::json!(target_kind)),
-            ("params", serde_json::Value::Object(params)),
-            ("max_cost", serde_json::json!(max_cost)),
-            ("max_time", serde_json::json!(max_time)),
-            ("cron_expr", serde_json::json!(cron.join(" "))),
-            ("tz", serde_json::json!(tz)),
-        ];
-        for (name, value) in fields {
-            body[name] = value;
-        }
-        if let Some(digest) = digest {
-            body["schema_digest"] = serde_json::json!(digest);
-        }
-        Ok(body)
-    }
-}
-
-/// The secret kinds a value can be typed in for, with what the form calls them.
-pub const SECRET_KINDS: [(&str, &str); 6] = [
-    ("opaque", "Token"),
-    ("github_token", "GitHub token"),
-    ("inference_api_key", "Model API key"),
-    ("file", "File"),
-    ("registry_authfile", "Registry auth"),
-    ("kubeconfig", "Kubeconfig"),
-];
-
-/// A secret being registered from a typed value.
-pub struct SecretForm {
-    pub name: TextEdit,
-    pub owner: String,
-    pub kind: usize,
-    pub agent_visible: bool,
-    pub value: TextEdit,
-    /// The environment variable a model API key lands in.
-    pub variable: TextEdit,
-}
-
-impl SecretForm {
-    pub fn new(owner: &str) -> SecretForm {
-        SecretForm {
-            name: TextEdit::new(""),
-            owner: owner.to_string(),
-            kind: 0,
-            agent_visible: false,
-            value: TextEdit::new(""),
-            variable: TextEdit::new("OPENAI_API_KEY"),
-        }
-    }
-
-    pub fn kind(&self) -> &'static str {
-        SECRET_KINDS[self.kind.min(SECRET_KINDS.len() - 1)].0
-    }
-
-    /// Whether the value is a document rather than one line.
-    pub fn multiline(&self) -> bool {
-        matches!(self.kind(), "file" | "registry_authfile" | "kubeconfig")
-    }
-
-    /// The registration body, or what is wrong with the form.
-    pub fn body(&self) -> Result<serde_json::Value, String> {
-        let name = self.name.text.trim();
-        if name.is_empty() || name.len() > 96 {
-            return Err("A name of 1 to 96 characters".to_string());
-        }
-        if !name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
-        {
-            return Err("Names are lowercase letters, digits, '.', '_' and '-'".to_string());
-        }
-        if self.value.text.is_empty() {
-            return Err("No value".to_string());
-        }
-        let value = match self.kind() {
-            "inference_api_key" => {
-                let variable = self.variable.text.trim();
-                let valid = variable
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_uppercase() || c == '_')
-                    && variable
-                        .chars()
-                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-                if !valid {
-                    return Err(format!("{variable:?} is not an environment variable name"));
-                }
-                serde_json::json!({ variable: self.value.text.trim() }).to_string()
-            }
-            "opaque" | "github_token" => self.value.text.trim().to_string(),
-            _ => self.value.text.clone(),
-        };
-        let visible = self.agent_visible && self.kind() == "opaque";
-        Ok(serde_json::json!({
-            "name": name,
-            "owner": self.owner,
-            "kind": self.kind(),
-            "visibility": if visible { "agent_visible" } else { "broker_only" },
-            "value": value,
-        }))
-    }
-}
-
-/// What a share form's `until` sends: the end of that day in UTC, blank for no end, or why it is
-/// not a date.
-pub fn not_after(until: &str) -> Result<Option<String>, String> {
-    let day = until.trim();
-    if day.is_empty() {
-        return Ok(None);
-    }
-    day.parse::<jiff::civil::Date>()
-        .map(|date| Some(format!("{date}T23:59:59Z")))
-        .map_err(|_| format!("{day} is not a date like 2026-12-31"))
-}
-
-/// Whether `grantee` names a principal a share can go to.
-pub fn valid_grantee(grantee: &str) -> bool {
-    match grantee.trim().split_once(':') {
-        Some(("user" | "team", name)) => {
-            !name.is_empty() && !name.contains(':') && !name.chars().any(char::is_whitespace)
-        }
-        _ => false,
-    }
-}
 
 /// `in 3h`, `in 12m` or `5d ago` from Unix seconds `now` to the RFC 3339 `stamp`; empty when it
 /// does not parse.
@@ -1532,321 +470,19 @@ pub fn relative(stamp: &str, now: i64) -> String {
     }
 }
 
-/// What a decision request that just opened is announced with.
-fn note(decision: &dto::DecisionSummary) -> crate::notify::Note {
-    let mut body = decision.questions.join(", ");
-    if let Some(key) = &decision.launch_key {
-        body = format!("{body} \u{b7} {key}");
-    }
-    crate::notify::Note {
-        id: decision.id.clone(),
-        title: format!("Waiting on you \u{b7} {}", decision.task),
-        body,
-        link: crate::link::Link::Decision {
-            id: decision.id.clone(),
-        }
-        .url(),
-    }
-}
-
-impl crate::App {
-    /// Tell the worker what the window shows.
-    pub fn sync_admin(&mut self) {
-        let controller = self.backend == crate::Backend::Controller;
-        let on = |page: crate::Page| controller && self.page == page;
-        let watch = Watch {
-            controller,
-            schedules: on(crate::Page::Triggers),
-            secrets: on(crate::Page::Secrets),
-            secret: self
-                .remote
-                .desk
-                .secret
-                .clone()
-                .filter(|_| on(crate::Page::Secrets)),
-            shares: self.shared_here().filter(|_| on(crate::Page::Runs)),
-            decision: self
-                .remote
-                .desk
-                .decision
-                .clone()
-                .filter(|_| on(crate::Page::Decisions)),
-            keys: on(crate::Page::Keys),
-            webhooks: on(crate::Page::Triggers),
-            webhook: self
-                .remote
-                .desk
-                .webhook
-                .clone()
-                .filter(|_| on(crate::Page::Triggers)),
-            webhook_form: self
-                .remote
-                .desk
-                .webhook_form
-                .as_ref()
-                .filter(|_| on(crate::Page::Triggers))
-                .map(|form| form.playbook.clone()),
-            providers: on(crate::Page::Providers),
-            blueprints: on(crate::Page::Blueprints),
-            activity: on(crate::Page::Activity),
-            admin: on(crate::Page::Admin) && !self.remote.desk.policy_tab,
-            policy: on(crate::Page::Admin) && self.remote.desk.policy_tab,
-            issues: on(crate::Page::Issues).then(|| self.remote.desk.issue_status.clone()),
-            issue: self
-                .remote
-                .desk
-                .issue
-                .clone()
-                .filter(|_| on(crate::Page::Issues)),
-            about: on(crate::Page::Settings),
-            teams: controller,
-            team_audit: self.owned_team().filter(|_| on(crate::Page::Teams)),
-        };
-        if self.remote.admin_sent.as_ref() != Some(&watch) {
-            self.remote.admin_client.watch(watch.clone());
-            self.remote.admin_sent = Some(watch);
-        }
-    }
-
-    /// Start a new policy set from `text`: in the user's own editor on a scratch copy, or in the
-    /// page where there is no editor to hand it to.
-    pub fn edit_policy(&mut self, digest: &str, text: &str) {
-        if cfg!(target_arch = "wasm32") {
-            self.remote.desk.policy_draft = Some(TextEdit::new(text));
-            return;
-        }
-        let name = format!("policy-{}.cedar", digest.get(..12).unwrap_or(digest));
-        match crate::editor::scratch(&name, text) {
-            Ok(path) => {
-                self.open_path_in_editor(&path, 1);
-                self.remote.desk.policy_file = Some(path);
-                self.remote.desk.outcome = self.editor_error.clone().map(Err);
-            }
-            Err(why) => self.remote.desk.outcome = Some(Err(why)),
-        }
-    }
-
-    /// Store the scratch copy as it is on disk now.
-    pub fn store_policy_file(&mut self) {
-        let Some(path) = &self.remote.desk.policy_file else {
-            return;
-        };
-        match std::fs::read_to_string(path) {
-            Ok(text) => self.act(Action::CreatePolicy { text }),
-            Err(why) => {
-                self.remote.desk.outcome = Some(Err(format!("reading {}: {why}", path.display())));
-            }
-        }
-    }
-
-    /// The picked team's slug, when the caller owns it and so may read its audit trail.
-    fn owned_team(&self) -> Option<String> {
-        let slug = self.remote.desk.team.as_ref()?;
-        let teams = self.remote.admin.teams.as_ref()?.as_ref().ok()?;
-        teams
-            .iter()
-            .find(|team| &team.slug == slug && team.my_role == Some(dto::TeamRole::Owner))
-            .map(|team| team.slug.clone())
-    }
-
-    /// What the runs page on screen can share: the selected playbook, or the draft it launched
-    /// from.
-    pub fn shared_here(&self) -> Option<Shared> {
-        let Some(crate::Selection::Live {
-            playbook,
-            launch: None,
-        }) = &self.selection
-        else {
-            return None;
-        };
-        Some(if self.remote.registered.contains(playbook) {
-            Shared::Playbook(playbook.clone())
-        } else {
-            Shared::Draft(playbook.clone())
-        })
-    }
-
-    pub fn act(&mut self, action: Action) {
-        self.remote.desk.armed = None;
-        self.remote.desk.sent = Some(
-            self.remote
-                .admin
-                .acted
-                .as_ref()
-                .map_or(0, |acted| acted.seq),
-        );
-        self.remote.desk.outcome = None;
-        self.remote.admin_client.act(action);
-    }
-
-    pub fn apply_admin(&mut self, view: AdminView) {
-        if let (Some(sent), Some(acted)) = (self.remote.desk.sent, &view.acted)
-            && acted.seq > sent
-        {
-            self.remote.desk.sent = None;
-            if acted.result.is_ok() {
-                match acted.did {
-                    Did::Rotate => self.remote.desk.rotate = None,
-                    Did::Answer => {
-                        self.remote.desk.picks.clear();
-                        self.remote.desk.note = TextEdit::new("");
-                    }
-                    Did::Grant => {
-                        self.remote.desk.sharing = false;
-                        self.remote.desk.grantee = TextEdit::new("");
-                        self.remote.desk.until = TextEdit::new("");
-                    }
-                    Did::CreateSecret => self.remote.desk.new_secret = None,
-                    Did::MoveSecret => self.remote.desk.move_to = None,
-                    Did::MintKey => {
-                        self.remote.desk.new_key = crate::apikeys::KeyForm::default();
-                    }
-                    Did::CreateTeam => {
-                        if let Some(Ok((slug, _))) =
-                            self.remote.desk.new_team.as_ref().map(|form| form.ask())
-                        {
-                            self.remote.desk.pick_team(&slug);
-                        }
-                        self.remote.desk.new_team = None;
-                    }
-                    Did::RenameTeam => self.remote.desk.rename_team = None,
-                    Did::DeleteTeam => self.remote.desk.team = None,
-                    Did::DeleteWebhook => self.remote.desk.webhook = None,
-                    Did::SaveProvider => {
-                        if let Some(form) = self.remote.desk.provider_form.take() {
-                            self.remote.desk.provider = Some(form.id.text.trim().to_string());
-                        }
-                    }
-                    Did::UseBlueprint => self.remote.desk.use_blueprint = None,
-                    Did::ParkIssue => self.remote.desk.why = TextEdit::new(""),
-                    Did::CreatePolicy => {
-                        self.remote.desk.policy_draft = None;
-                        self.remote.desk.policy_file = None;
-                        self.remote.desk.policy = view.stored_policy.clone();
-                    }
-                    Did::SetOverrides => {
-                        self.remote.desk.knob = None;
-                        self.remote.desk.why = TextEdit::new("");
-                    }
-                    Did::SetAutopilot => self.remote.desk.why = TextEdit::new(""),
-                    Did::AddRepo => {
-                        self.remote.desk.new_repo = TextEdit::new("");
-                        self.remote.desk.why = TextEdit::new("");
-                    }
-                    Did::DeleteProvider => {
-                        self.remote.desk.provider = None;
-                        self.remote.desk.provider_form = None;
-                    }
-                    Did::SaveWebhook => {
-                        let saved = self
-                            .remote
-                            .desk
-                            .webhook_form
-                            .take()
-                            .and_then(|form| form.editing);
-                        let created = view.rotated.as_ref().map(|r| r.webhook.id.clone());
-                        self.remote.desk.webhook = saved.or(created);
-                    }
-                    Did::PutMembers => {
-                        self.remote.desk.add_member = crate::teams::MemberForm::default();
-                    }
-                    Did::SaveSchedule => {
-                        self.remote.launcher = None;
-                        self.page = crate::Page::Triggers;
-                    }
-                    Did::Enable
-                    | Did::Revoke
-                    | Did::Unbind
-                    | Did::RegisterImport
-                    | Did::DiscardImport
-                    | Did::CancelLaunch
-                    | Did::RevokeKey
-                    | Did::SignOutMcp
-                    | Did::EnableWebhook
-                    | Did::RotateWebhook
-                    | Did::CheckWebhook
-                    | Did::PreviewWebhook
-                    | Did::Reconcile
-                    | Did::UnparkIssue
-                    | Did::PauseRepo
-                    | Did::UnwatchRepo
-                    | Did::ActivatePolicy
-                    | Did::Explain => {}
-                }
-            }
-            if let (Did::SaveSchedule, Err(why), Some(launcher)) =
-                (acted.did, &acted.result, self.remote.launcher.as_mut())
-            {
-                launcher.stage = crate::Stage::Ready;
-                launcher.refusal = Some(why.clone());
-            }
-            self.remote.desk.outcome = Some(acted.result.clone());
-        }
-        if let Some(Ok(open)) = &view.decisions {
-            let looking = crate::notify::app_focused() && self.page == crate::Page::Decisions;
-            for decision in self.remote.desk.arrived(open) {
-                if self.settings.ask
-                    && !looking
-                    && let Some(notifier) = &self.notifier
-                {
-                    notifier.post(&note(decision));
-                }
-            }
-        }
-        if let (Some(form), Some((playbook, Some(Ok(schema))))) =
-            (&mut self.remote.desk.webhook_form, &view.webhook_schema)
-        {
-            form.lay_out(playbook, &crate::form::fields(schema));
-        }
-        self.remote.admin = view;
-    }
-
-    /// How many decision requests wait on the signed-in user.
-    pub fn waiting(&self) -> usize {
-        match &self.remote.admin.decisions {
-            Some(Ok(open)) => open.len(),
-            _ => 0,
-        }
-    }
-
-    /// Scope packs to approve and imports to settle.
-    pub fn approvals_waiting(&self) -> usize {
-        match &self.remote.admin.approvals {
-            Some(Ok(queue)) => queue.waiting(),
-            _ => 0,
-        }
-    }
-}
-
-/// An open decision request to lay the Decisions page out against.
-fn fixture() -> Result<dto::Decision, String> {
-    serde_json::from_str(include_str!("../fixtures/decision.json"))
-        .map_err(|error| format!("the decision fixture: {error}"))
-}
-
-/// Shows the fixture request on the Decisions page, queued and picked.
-pub fn show_fixture(app: &mut crate::App) {
-    let decision = fixture();
-    if let Ok(d) = &decision {
-        app.remote.admin.decisions = Some(Ok(vec![dto::DecisionSummary {
-            id: d.id.clone(),
-            run_id: d.run_id.clone(),
-            task: d.task.clone(),
-            launch_key: d.launch_key.clone(),
-            questions: d.questions.iter().map(|q| q.id.clone()).collect(),
-            opened_at: d.opened_at.clone(),
-            expires_at: d.expires_at.clone(),
-        }]));
-        app.remote.desk.pick_decision(&d.id);
-        app.remote.admin.decision = Some((d.id.clone(), Some(Ok(d.clone()))));
-    } else {
-        app.remote.admin.decisions = Some(decision.map(|_| Vec::new()));
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::admin::app::fixture;
+    use crate::admin::client::Client;
+    use crate::admin::desk::Desk;
     use crate::admin::*;
+    use rune::TextEdit;
+    use rune::time::Instant;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use crate::admin::forms::*;
 
     #[test]
     fn the_decision_fixture_reads_as_an_open_answerable_request() {
@@ -2926,6 +1562,24 @@ mod tests {
     }
 
     #[test]
+    fn a_test_fire_form_sends_the_cursor_it_shows_and_waits_for_a_typed_value() {
+        let mut form = TestFireForm::on("sch-1");
+        assert_eq!(form.ask(), Some(dto::TestCursor::Stored));
+        form.from = CursorFrom::None;
+        assert_eq!(form.ask(), Some(dto::TestCursor::None));
+        form.from = CursorFrom::Value;
+        assert_eq!(form.ask(), None);
+        form.value = TextEdit::new(" {\"seen\": []}\n");
+        assert_eq!(
+            form.ask(),
+            Some(dto::TestCursor::Value {
+                value: " {\"seen\": []}\n".to_string()
+            }),
+            "a file body goes as typed"
+        );
+    }
+
+    #[test]
     fn a_schedule_form_refuses_a_bad_cron_or_no_zone() {
         let target = crate::live::Target::Playbook("p".into());
         let params = serde_json::json!({});
@@ -2968,5 +1622,260 @@ mod tests {
         assert_eq!(relative("2026-11-03T12:00:00Z", now), "5d ago");
         assert_eq!(relative("2026-11-08T12:00:30Z", now), "now");
         assert_eq!(relative("soon", now), "");
+    }
+
+    /// The fixture request as `id`, asking only its first question.
+    fn asking_one(id: &str) -> dto::Decision {
+        let mut decision = fixture().expect("fixture");
+        decision.id = id.into();
+        decision.questions.truncate(1);
+        decision
+    }
+
+    /// [`asking_one`] as the controller sends it.
+    fn asking_one_json(id: &str) -> String {
+        let mut decision: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/decision.json")).unwrap();
+        decision["id"] = id.into();
+        decision["questions"].as_array_mut().unwrap().truncate(1);
+        decision.to_string()
+    }
+
+    fn queue_json(ids: &[&str]) -> String {
+        let open: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({
+                    "id": id,
+                    "run_id": "run-1",
+                    "task": "review_bumps",
+                    "questions": ["ship"],
+                    "opened_at": "2026-11-08T10:00:00Z",
+                    "expires_at": "2026-11-09T10:00:00Z",
+                })
+            })
+            .collect();
+        serde_json::json!({ "open": open }).to_string()
+    }
+
+    #[test]
+    fn a_request_asking_one_single_answer_question_gets_a_button_for_each_label() {
+        let decision = asking_one("d1");
+        assert_eq!(
+            app::answers(&decision, "mpp"),
+            Some(crate::notify::Answers {
+                profile: "mpp".into(),
+                decision: "d1".into(),
+                question: "ship".into(),
+                digest: "sha256:fixture".into(),
+                options: vec!["yes".into(), "no".into()],
+            })
+        );
+        let with = |change: fn(&mut dto::Decision)| {
+            let mut changed = asking_one("d1");
+            change(&mut changed);
+            app::answers(&changed, "mpp")
+        };
+        assert_eq!(app::answers(&fixture().expect("fixture"), "mpp"), None);
+        assert_eq!(with(|d| d.questions[0].multiple = true), None);
+        assert_eq!(with(|d| d.questions[0].options.clear()), None);
+        assert_eq!(with(|d| d.can_answer = false), None);
+        assert_eq!(with(|d| d.state = "answered".into()), None);
+        assert_eq!(
+            with(|d| d.questions[0].options = (0..=app::BUTTONS).map(|n| n.to_string()).collect()),
+            None
+        );
+        assert_eq!(
+            with(|d| d.questions[0].options = (0..app::BUTTONS).map(|n| n.to_string()).collect())
+                .map(|answers| answers.options.len()),
+            Some(app::BUTTONS)
+        );
+    }
+
+    #[test]
+    fn a_request_is_announced_with_buttons_once_it_was_read_in_full() {
+        let decision = asking_one("d1");
+        let plain = app::note(&summary("d1"), None, "mpp");
+        assert_eq!(plain.buttons, crate::notify::Buttons::None);
+        assert_eq!(plain.id, "d1");
+        let asking = app::note(&summary("d1"), Some(&decision), "mpp");
+        assert_eq!(
+            Some(asking.buttons),
+            app::answers(&decision, "mpp").map(crate::notify::Buttons::Answers)
+        );
+        assert_eq!(
+            (asking.title, asking.body, asking.link),
+            (plain.title, plain.body, plain.link)
+        );
+    }
+
+    #[test]
+    fn a_pass_reads_the_first_few_requests_it_has_not_read() {
+        let open: Vec<dto::DecisionSummary> = ["a", "b", "c", "d", "e", "f"]
+            .map(summary)
+            .into_iter()
+            .collect();
+        let read = BTreeMap::from([("b".to_string(), asking_one("b"))]);
+        assert_eq!(client::unread(&open, &read), ["a", "c", "d", "e"]);
+        assert_eq!(client::unread(&open, &read).len(), client::DETAILS);
+        assert!(client::unread(&open[1..2], &read).is_empty());
+    }
+
+    #[test]
+    fn an_answer_sent_from_the_page_drops_its_picks_and_a_refused_one_keeps_them() {
+        let mut desk = Desk::default();
+        desk.pick_decision("a");
+        desk.toggle_pick("ship", "yes", false);
+        assert_eq!(desk.answered(&Err("expired".into())), None);
+        assert_eq!(desk.picks["ship"], ["yes"]);
+        assert_eq!(desk.answered(&Ok("Answered".into())), None);
+        assert!(desk.picks.is_empty());
+    }
+
+    #[test]
+    fn a_notification_answer_leaves_another_requests_picks_and_reports_a_refusal() {
+        let mut desk = Desk::default();
+        desk.pick_decision("a");
+        desk.toggle_pick("ship", "yes", false);
+        desk.quick = Some("b".into());
+        assert_eq!(desk.answered(&Ok("Answered".into())), None);
+        assert_eq!(desk.picks["ship"], ["yes"], "they are for request a");
+        assert_eq!(desk.quick, None);
+
+        desk.quick = Some("b".into());
+        assert_eq!(
+            desk.answered(&Err("expired".into())),
+            Some(("b".to_string(), "expired".to_string()))
+        );
+        assert_eq!(desk.picks["ship"], ["yes"]);
+        assert_eq!(desk.quick, None);
+
+        desk.quick = Some("a".into());
+        assert_eq!(desk.answered(&Ok("Answered".into())), None);
+        assert!(desk.picks.is_empty(), "the request shown was answered");
+    }
+
+    #[test]
+    fn open_requests_are_read_in_full_once_and_forgotten_when_they_close() {
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closing = Arc::clone(&closed);
+        let (client, requests, _keys) = worker(move |line| match line {
+            ["GET", "/api/decisions"] => {
+                if closing.load(std::sync::atomic::Ordering::SeqCst) {
+                    queue_json(&[])
+                } else {
+                    queue_json(&["d1"])
+                }
+            }
+            ["GET", "/api/decisions/d1"] => asking_one_json("d1"),
+            ["GET", "/api/approvals"] => "{}".into(),
+            _ => "[]".into(),
+        });
+        let watch = Watch {
+            controller: true,
+            ..Watch::default()
+        };
+        client.watch(watch.clone());
+        let view = until(&client, |view| view.details.contains_key("d1"));
+        assert_eq!(view.details["d1"], asking_one("d1"));
+        assert_eq!(
+            view.decisions.map(|open| open.map(|open| open.len())),
+            Some(Ok(1)),
+            "the queue and the request arrive in one view"
+        );
+
+        client.watch(Watch {
+            schedules: true,
+            ..watch.clone()
+        });
+        let again = until(&client, |view| view.schedules.is_some());
+        assert!(again.details.contains_key("d1"));
+        let reads = |requests: &Mutex<Vec<String>>| {
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| *line == "GET /api/decisions/d1")
+                .count()
+        };
+        assert_eq!(reads(&requests), 1, "a later pass does not read it again");
+
+        closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        client.watch(watch);
+        until(&client, |view| {
+            view.details.is_empty() && view.decisions == Some(Ok(Vec::new()))
+        });
+    }
+
+    #[test]
+    fn a_notification_button_answers_its_request_over_the_wire() {
+        use crate::notify::{Answer, Clicked};
+
+        let sent = Arc::new(Mutex::new(Vec::<String>::new()));
+        let took = Arc::clone(&sent);
+        let (url, _) = crate::testserver::serve_replies(move |asked| {
+            let line: Vec<&str> = asked.line.split_whitespace().take(2).collect();
+            crate::testserver::Reply::ok(match line.as_slice() {
+                ["GET", "/api/decisions"] => queue_json(&["d1"]),
+                ["GET", "/api/decisions/d1"] => asking_one_json("d1"),
+                ["POST", "/api/decisions/d1/answer"] => {
+                    took.lock().unwrap().push(asked.body.clone());
+                    asking_one_json("d1")
+                }
+                ["GET", "/api/approvals"] => "{}".into(),
+                _ => "[]".into(),
+            })
+        });
+        let keys = tempfile::tempdir().unwrap();
+        let net = crate::net::Net::uncached_for_tests();
+        let target = crate::testserver::target("t", &url, keys.path());
+        let mut remote = crate::remote::Remote::new(target, &net, None, None);
+        remote.admin_client.watch(Watch {
+            controller: true,
+            ..Watch::default()
+        });
+        let view = until(&remote.admin_client, |view| view.details.contains_key("d1"));
+        let open = view.decisions.clone().unwrap().unwrap();
+        let note = app::note(&open[0], view.details.get("d1"), "t");
+        remote.admin = view;
+        let Some(Clicked::Answer(answer)) = crate::notify::freedesktop::asked(&note, "answer:yes")
+        else {
+            panic!("the note has no yes button: {note:?}");
+        };
+
+        let elsewhere = Answer {
+            profile: "another".into(),
+            ..answer.clone()
+        };
+        assert!(
+            !remote.answer(&elsewhere),
+            "it was asked on another profile"
+        );
+        let gone = Answer {
+            decision: "d0".into(),
+            ..answer.clone()
+        };
+        assert!(!remote.answer(&gone), "that request no longer waits");
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(remote.desk.quick, None);
+
+        assert!(remote.answer(&answer));
+        assert_eq!(remote.desk.quick.as_deref(), Some("d1"));
+        assert!(!remote.answer(&answer), "one action at a time");
+        let done = until(&remote.admin_client, |view| view.acted.is_some());
+        assert_eq!(
+            done.acted.map(|acted| (acted.did, acted.result)),
+            Some((Did::Answer, Ok("Answered".to_string())))
+        );
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&sent[0]).unwrap(),
+            serde_json::json!({
+                "labels": { "ship": ["yes"] },
+                "evidence_digest": "sha256:fixture",
+                "note": null,
+            })
+        );
     }
 }

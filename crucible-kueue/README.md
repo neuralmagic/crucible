@@ -7,17 +7,29 @@ configuration it is crucible's server; [Generic Kueue MCP](#generic-kueue-mcp) r
 cluster with a stock OIDC provider and plain RBAC.
 
 Tools: `whoami`, `queues_list`, `queue_describe`, `hardware_describe`, `workload_plan`,
-`workload_submit`, `workload_status`, `workload_list`, `workload_logs`, `workload_stop`,
-`workload_resume`, `workload_scale`, `workload_delete`.
+`workload_submit`, `workload_status`, `workload_list`, `workload_logs`, `workload_results`,
+`workload_stop`, `workload_resume`, `workload_scale`, `workload_delete`.
 
 Submittable kinds: batch/v1 Job, ray.io/v1 RayJob, leaderworkerset.x-k8s.io/v1 LeaderWorkerSet,
 apps/v1 Deployment, apps/v1 StatefulSet, jobset.x-k8s.io/v1alpha2 JobSet, kubeflow.org/v1
-PyTorchJob; `whoami` lists those the cluster installs. An object's pods are found through its own
+PyTorchJob, serving.kserve.io/v1alpha2 LLMInferenceService; `whoami` lists those the cluster installs. An object's pods are found through its own
 selector or its controller's pod labels, so a workload made by kubectl or a pipeline reads the
 same as one this server made. Kueue admits a Deployment pod by pod (it can run
 partially admitted and scale freely) and everything else all or nothing; a StatefulSet scales only
 to or from zero. Stop/resume deactivates the Kueue Workload for batch kinds and scales
-Deployments and StatefulSets to zero and back. A batch workload that sets no
+Deployments and StatefulSets to zero and back.
+
+An LLMInferenceService (KServe's llm-d serving, prefill/decode included) has no Kueue
+integration: the server puts the queue label on its decode (`spec.labels`) and prefill
+(`spec.prefill.labels`) pods, and Kueue's pod integration admits each pod. Its router is the
+cluster's preset (`scheduler`, `route` and `gateway` empty), its model is `hf://` or `pvc://`
+(the caller must be able to read the claim), it takes no worker (multi-node) or scaling block, and
+labels and annotations in the KServe, llm-d and OpenDataHub domains are refused. Its pods keep the
+service account token mounted: they run as the account KServe creates for the object, whose role reads
+only pods and InferencePools, and KServe's routing sidecar needs it. It serves through
+its Gateway route, so `expose` is refused; `workload_status` reports it `ready` once KServe's
+`Ready` condition holds and every decode and prefill replica is ready and admitted. It cannot be
+stopped, only deleted. A batch workload that sets no
 `activeDeadlineSeconds` gets 24 hours, and one that sets no `ttlSecondsAfterFinished` is deleted an
 hour after it finishes (a RayJob only when `shutdownAfterJobFinishes` is true, the only case
 KubeRay accepts a TTL; a JobSet's deadline goes on each replicated Job, a PyTorchJob's on its
@@ -28,13 +40,17 @@ Planning or submitting a workload that already exists with the same plan hash an
 first time did (`dry_run: "already submitted with this plan"`, `submitted: false`), so a retried
 caller can run plan then submit again. One of that name with other content is refused.
 
-`workload_plan` and `workload_submit` take `expose`, a list of up to eight ports of a Deployment,
-StatefulSet or LeaderWorkerSet. The server creates a ClusterIP Service of the workload's name for
-them, selecting the pods by the `workload` label it stamps (a LeaderWorkerSet's leaders only) and
-owned by the workload, so deleting the workload deletes it. Plan, submit and `workload_status`
-answer `service`: its `name`, its `host` (`<name>.<namespace>.svc.<cluster domain>`) and `ports`.
-The ports are part of the plan hash. A Service of that name that is not the workload's refuses
-the submit.
+`workload_plan` and `workload_submit` take `expose`, a list of up to eight ports of a Job,
+Deployment, StatefulSet or LeaderWorkerSet. The server creates a ClusterIP Service of the
+workload's name for them, selecting the pods by the `workload` label it stamps (a
+LeaderWorkerSet's leaders only) and owned by the workload, so deleting the workload deletes it.
+Plan, submit and `workload_status` answer `service`: its `name`, its `host`
+(`<name>.<namespace>.svc.<cluster domain>`) and `ports`. The ports are part of the plan hash. A
+Service of that name that is not the workload's refuses the submit. A RayJob, JobSet or
+PyTorchJob is refused: its controller makes its own Services.
+
+A server that must not outlive a time limit is a Job with `expose`: `activeDeadlineSeconds` ends
+it, and `ttlSecondsAfterFinished` deletes it and its Service. A Deployment has neither field.
 
 Every tool answers JSON text with a `status`: `ok`, `refused`, `rejected`, `not_found`, `error`,
 or `failed` (a completed task whose workload failed). Anything but `ok` is a tool result with
@@ -45,7 +61,8 @@ that did not answer). The auth guard answers a refused tool call the same way.
 estimate while pending, pod counts by state, up to five pods with problems (stuck, failed,
 restarted, unschedulable) with their exit code and termination message, recent events of the
 object, its Workloads and those pods, and a `next_action`. `detail: "full"` adds every
-Workload's conditions, the object's full status and every pod. A caller whose Kubernetes user
+Workload's conditions, the object's full status and every pod with its role and the image and
+digest each container runs. A caller whose Kubernetes user
 may not `get` and `list` Kueue Workloads, pods or events in the namespace gets the report
 without that part, and `omitted` says which parts were left out and why. `until`
 (`admitted`/`running`/`ready`/`finished`) waits on the server for up to `timeout_seconds` (max
@@ -59,6 +76,33 @@ it was written. `follow_seconds` (max 50) keeps every selected pod's log open th
 answers what was written by then, so a pod that crashes and is deleted during the call is read to
 its end. A caller that repeats the call with `since_time` set to the last time it saw reads a log
 as it is written.
+
+To read one pod's whole log, name `pod` (and `container`, or its default container is read) and
+pass `offset: 0`; the answer holds `max_bytes` of the log from that byte, `next_offset` to pass
+next, and `eof`, with the log's `size` once it is reached. Pages end on a character boundary.
+`previous`, `since_time` and `timestamps` apply; `grep`, `tail_lines`, `since_seconds` and
+`follow_seconds` are refused with it. The Kubernetes log API reads only from a log's start, so
+each page reads and skips the bytes before `offset`.
+
+`workload_plan` and `workload_submit` take `results`, an absolute directory path in a Job's
+containers. The server mounts an `emptyDir` there in each of them and adds a `crucible-results`
+sidecar (an init container that restarts always, Kubernetes 1.29 and later) running this
+server's image as `crucible-kueue collect`. When the Job's containers exit, passed or failed,
+the kubelet stops the sidecar, which then writes the directory's files to its own log as a
+gzipped tar in base64 with a digest, and exits. Both additions are in the plan's
+`server_changes`, its requests (10m CPU, 32Mi) and its hash. The sidecar runs as the first
+container's `runAsUser` and `runAsGroup` when the manifest sets them. Any other kind is refused.
+
+`workload_results` reads that log with the `pods/log` access `workload_logs` uses. It answers
+`state` (`collected`, `pending` until the Job's containers exit, `withheld`, or `failed`) and,
+once collected, `files` (path and bytes) and `unread` (what the sidecar could not read, and
+why), from the Job's newest pod or the one `pod` names. `paths` or `all` add `contents` within
+`max_bytes` (16 KiB by default): UTF-8 files as `text`, others as `base64`; files past the
+budget are in `omitted`. A directory over `--results-max-bytes` or 4096 files is `withheld`:
+listed, not collected. The files are in the pod's log and are deleted with the pod, so read
+them before `finished_retention_seconds` passes, and before `workload_stop` or
+`workload_delete`. A Job that exceeds its `activeDeadlineSeconds` loses its pods and their
+files. `whoami` answers `results_max_bytes`, or null on a server that collects none.
 
 ## Tasks
 
@@ -160,9 +204,14 @@ crucible-kueue \
 | `--suspend` (`SUSPEND`) | `true` | Create Jobs, JobSets and PyTorchJobs suspended for Kueue |
 | `--namespace` (`NAMESPACES`) | discovered | Namespaces the server is installed in; empty lists LocalQueues cluster-wide to find them |
 | `--pull-secret` (`PULL_SECRETS`) | none | Image pull secrets pod templates may name, as `name` or `name=registry` (host or host/path prefix; repeat for more registries). The server adds a secret to any pod whose image is on its registry and lists it in the plan's `server_changes`. With none, `imagePullSecrets` is refused |
+| `--run-pull-secrets-namespace` (`RUN_PULL_SECRETS_NAMESPACE`) | unset | The namespace a run issuer's tokens name their run's own pull secrets in, with a `pull_secrets` claim of `name=registry` entries. For a workload whose image is on such a registry the server reads that Secret (it must be a `kubernetes.io/dockerconfigjson` one) and creates a copy named `<workload>-pull-<n>` beside the workload, owned by it. The server's account needs `secrets` get in this namespace and `secrets` create in the served ones. Unset, the claim is ignored. It is always ignored on a person's token |
+| `--storage-class` (`STORAGE_CLASSES`) | none | StorageClasses a volume claim template may name (repeat for more). With none, `storageClassName` is refused and every claim takes the cluster's default class |
 | `--cluster-domain` (`CLUSTER_DOMAIN`) | `cluster.local` | The cluster's DNS domain, for the host of an exposed workload's Service |
+| `--results-image` (`RESULTS_IMAGE`) | unset | An image holding this binary, run as the collector beside a Job planned with `results`. Workload namespaces must be able to pull it; name its pull secret with `--pull-secret name=registry`. Unset, or on a cluster older than Kubernetes 1.29, `results` is refused |
+| `--results-max-bytes` (`RESULTS_MAX_BYTES`) | `16777216` | The most bytes of files collected from one pod. Past it they are listed and not collected |
 | `--accelerator-resource` (`ACCELERATOR_RESOURCES`) | `nvidia.com/gpu`, `nvidia.com/mig-*`, `amd.com/gpu`, `habana.ai/gaudi`, `google.com/tpu` | Resources `hardware_describe` counts; `*` matches a prefix |
 | `--accelerator-product-label` (`ACCELERATOR_PRODUCT_LABELS`) | `nvidia.com/gpu.product`, `amd.com/gpu.product-name`, `habana.ai/gaudi.product`, `cloud.google.com/gke-tpu-accelerator` | Node labels naming the product |
+| `--accelerator-driver-label` (`ACCELERATOR_DRIVER_LABELS`) | `nvidia.com/cuda.driver-version.full` | Node labels naming the driver version; `hardware_describe` reports each product's `driver_versions` |
 
 The issuer, resource, JWKS, `--kube-authz` and `--tool-policy` flags are described under
 [Tokens](#tokens).
@@ -213,7 +262,8 @@ events (discovery of the kinds needs no grant); cluster-wide it may also create 
 list `groups.user.openshift.io`. The server trusts runs' tokens from `--issuer` (the controller's
 `CONTROLLER_AGENT_ISSUER`) with keys from `run_jwks_uri` (default the issuer's
 `/.well-known/jwks.json`; a plain-http URI adds `--insecure-jwks-http`), and its `--resource` is
-its Service URL. `--allowed-host` is set to the Service DNS name. The image is `docker/Containerfile.kueue`.
+its Service URL. `--allowed-host` is set to the Service DNS name. The image is `docker/Containerfile.kueue`,
+and the render names it as `--results-image` too.
 
 ## Test
 
@@ -231,6 +281,9 @@ CRUCIBLE_KUEUE_E2E_QUEUE=crucible-e2e CRUCIBLE_KUEUE_E2E_KUBE_USER=<user> \
 CRUCIBLE_KUEUE_E2E_KUBE_GROUPS=<groups> CRUCIBLE_KUEUE_E2E_MODE=crucible|tenant \
 cargo test -p crucible-kueue --test cluster_e2e -- --ignored --nocapture
 ```
+
+The results tests also need `CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE`, an image of this checkout's
+`crucible-kueue` the cluster can pull.
 
 The crucible suites that drive the controller's agent token endpoint live in crucible-controller
 (`cargo test -p crucible-controller --test kueue_oidc_e2e` and `--test kueue_gateway_e2e`), so

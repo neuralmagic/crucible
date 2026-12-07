@@ -454,19 +454,22 @@ impl Cimd {
 
 #[cfg(test)]
 pub(crate) mod testing {
+    use crucible_crypto::x509::{OpenSslP256KeyPair, random_serial_number};
+    use openssl::ssl::{Ssl, SslAcceptor, SslMethod};
+    use openssl::x509::X509;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::pin::Pin;
     use std::sync::Arc;
     use tokio::net::{TcpListener, TcpStream};
-    use tokio_rustls::TlsAcceptor;
-    use tokio_rustls::server::TlsStream;
+    use tokio_openssl::SslStream;
 
     /// The host test documents are published on.
     pub const DOC_HOST: &str = "client.example";
     /// Another host the same server answers for, which no test allowlists.
     pub const OTHER_HOST: &str = "elsewhere.example";
 
-    /// An HTTPS server for `DOC_HOST` and `OTHER_HOST` on 127.0.0.1, with its own self-signed
-    /// certificate.
+    /// An HTTPS server for `DOC_HOST`, `OTHER_HOST` and its own address on 127.0.0.1, with its own
+    /// self-signed certificate.
     pub struct DocServer {
         pub addr: SocketAddr,
         root: Vec<u8>,
@@ -476,11 +479,11 @@ pub(crate) mod testing {
     /// all a test needs; a failed handshake is dropped and the next connection accepted.
     struct TlsListener {
         tcp: TcpListener,
-        acceptor: TlsAcceptor,
+        acceptor: Arc<SslAcceptor>,
     }
 
     impl axum::serve::Listener for TlsListener {
-        type Io = TlsStream<TcpStream>;
+        type Io = SslStream<TcpStream>;
         type Addr = SocketAddr;
 
         async fn accept(&mut self) -> (Self::Io, Self::Addr) {
@@ -488,7 +491,13 @@ pub(crate) mod testing {
                 let Ok((stream, peer)) = self.tcp.accept().await else {
                     continue;
                 };
-                if let Ok(tls) = self.acceptor.accept(stream).await {
+                let Ok(ssl) = Ssl::new(self.acceptor.context()) else {
+                    continue;
+                };
+                let Ok(mut tls) = SslStream::new(ssl, stream) else {
+                    continue;
+                };
+                if Pin::new(&mut tls).accept().await.is_ok() {
                     return (tls, peer);
                 }
             }
@@ -502,37 +511,48 @@ pub(crate) mod testing {
     impl DocServer {
         pub async fn start(app: axum::Router) -> Self {
             crate::install_crypto_provider();
-            let issued =
-                rcgen::generate_simple_self_signed(vec![DOC_HOST.into(), OTHER_HOST.into()])
-                    .unwrap();
-            let key =
-                rustls::pki_types::PrivateKeyDer::try_from(issued.signing_key.serialize_der())
-                    .unwrap();
-            let mut config = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(vec![issued.cert.der().clone()], key)
-                .unwrap();
-            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let mut params = rcgen::CertificateParams::new(vec![
+                DOC_HOST.into(),
+                OTHER_HOST.into(),
+                Ipv4Addr::LOCALHOST.to_string(),
+            ])
+            .unwrap();
+            params.serial_number = Some(random_serial_number().unwrap());
+            let key = OpenSslP256KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            let x509 = X509::from_der(cert.der()).unwrap();
+            let mut builder =
+                SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+            builder.set_certificate(&x509).unwrap();
+            builder.set_private_key(key.as_pkey()).unwrap();
+            builder.set_alpn_select_callback(|_, client| {
+                openssl::ssl::select_next_proto(b"\x08http/1.1", client)
+                    .ok_or(openssl::ssl::AlpnError::NOACK)
+            });
             let tcp = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
                 .await
                 .unwrap();
             let addr = tcp.local_addr().unwrap();
             let listener = TlsListener {
                 tcp,
-                acceptor: TlsAcceptor::from(Arc::new(config)),
+                acceptor: Arc::new(builder.build()),
             };
             tokio::spawn(async move {
                 let _ = axum::serve(listener, app).await;
             });
             Self {
                 addr,
-                root: issued.cert.pem().into_bytes(),
+                root: cert.pem().into_bytes(),
             }
         }
 
         /// `https://<host>:<port><path>`.
         pub fn url(&self, host: &str, path: &str) -> String {
             format!("https://{host}:{}{path}", self.addr.port())
+        }
+
+        pub fn root_pem(&self) -> &[u8] {
+            &self.root
         }
 
         /// A client builder that trusts this server and finds both hosts on it.

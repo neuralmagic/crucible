@@ -102,6 +102,13 @@ pub enum Refusal {
         path: String,
         error: String,
     },
+    #[error("tool {tool} refused by {rule}: {message}")]
+    Hook {
+        tool: String,
+        rule: String,
+        message: String,
+        retryable: bool,
+    },
 }
 
 impl From<crucible_contract::mcp_message::BadToolCall> for Refusal {
@@ -118,7 +125,14 @@ impl Refusal {
     /// Whether the same call can succeed later: only an access review the reviewer could not
     /// complete.
     pub fn retryable(&self) -> bool {
-        matches!(self, Self::ReviewFailed { .. })
+        matches!(
+            self,
+            Self::ReviewFailed { .. }
+                | Self::Hook {
+                    retryable: true,
+                    ..
+                }
+        )
     }
 }
 

@@ -7,9 +7,11 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Menu, MenuItem, Placement};
 use rune_theme_opencode::icons as oc;
 
 use crate::keymap::Command;
+use crate::ui::detail::empty_run;
+use crate::ui::sidebar::tube;
 use crate::ui::{
-    Paint, Pane, agent, compare, data, empty_run, files, fx, graph, launch, log, pack, revisions,
-    tasks, timeline, transcript, tube,
+    Paint, Pane, agent, compare, data, files, fx, graph, launch, log, pack, report, revisions,
+    tasks, terminal, timeline, transcript,
 };
 use crate::workspace::{At, Divider, Dock, Edge, Group, PaneDrag, PaneKind, hit};
 use crate::{App, gfx};
@@ -18,7 +20,7 @@ const TAB_BAR: f32 = 36.0;
 const GUTTER: f32 = 8.0;
 const DRAG_START: f32 = 4.0;
 
-pub(crate) fn workspace(pane: &Pane, app: &App, p: &Paint) -> El {
+pub(crate) fn workspace(pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
     let ws = app.workspace();
     let mut area = row()
         .key("workspace")
@@ -47,7 +49,7 @@ pub(crate) fn workspace(pane: &Pane, app: &App, p: &Paint) -> El {
             if g > 0 {
                 stack = stack.child(divider(Divider::Groups(c, g - 1), app, p));
             }
-            stack = stack.child(group_view((c, g), group, pane, app, p));
+            stack = stack.child(group_view((c, g), group, pane, app, p, layer));
         }
         area = area.child(stack);
     }
@@ -72,6 +74,7 @@ pub(crate) fn tools(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
     for kind in PaneKind::ALL
         .into_iter()
         .filter(|kind| *kind != PaneKind::Agent || app.agent_available())
+        .filter(|kind| *kind != PaneKind::Report || app.views_on())
     {
         let mut item = MenuItem::new(kind.label())
             .icon(glyph(kind))
@@ -116,15 +119,18 @@ pub(crate) fn glyph(kind: PaneKind) -> &'static Icon {
         PaneKind::Log => &oc::CONSOLE,
         PaneKind::Agent => &oc::SPEECH_BUBBLE,
         PaneKind::History => &oc::OUTLINE_LIST_CHANGELOG,
+        PaneKind::Report => &oc::FILE_DOCUMENT,
+        PaneKind::Terminal => &oc::CONSOLE,
     }
 }
 
-fn group_view(at: At, group: &Group, pane: &Pane, app: &App, p: &Paint) -> El {
+fn group_view(at: At, group: &Group, pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
     let closable = app.workspace().closed().count() + 1 < PaneKind::ALL.len();
+    let tab_bar = TAB_BAR * p.text;
     let mut bar = row()
         .key("tabs")
         .w_full()
-        .h(TAB_BAR)
+        .h(tab_bar)
         .px(5.0)
         .gap(2.0)
         .center_y()
@@ -172,7 +178,7 @@ fn group_view(at: At, group: &Group, pane: &Pane, app: &App, p: &Paint) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .padding(10.0)
-                .child(content(group.active, pane, app, p)),
+                .child(content(group.active, pane, app, p, layer)),
         );
     if let Some(preview) = drop_preview(at, group, app, p) {
         frame = frame.child(preview);
@@ -180,11 +186,12 @@ fn group_view(at: At, group: &Group, pane: &Pane, app: &App, p: &Paint) -> El {
     frame
 }
 
-fn content(kind: PaneKind, pane: &Pane, app: &App, p: &Paint) -> El {
+fn content(kind: PaneKind, pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
     match kind {
         PaneKind::Tasks => tasks::task_list(
             app,
             pane.tasks,
+            pane.calls,
             pane.agent_lines(),
             pane.verdict == crate::model::Verdict::Running,
             empty_run(pane, p),
@@ -227,11 +234,11 @@ fn content(kind: PaneKind, pane: &Pane, app: &App, p: &Paint) -> El {
                     .color(p.c.text_muted),
             ),
         PaneKind::Launch => launch::launch_view(pane.launch, p),
-        PaneKind::Log => {
-            log::log_pane(pane.transcript, pane.log, pane.tasks, pane.log_font, app, p)
-        }
+        PaneKind::Log => log::log_pane(pane, app, p),
         PaneKind::Agent => agent::panel(pane.log_font, app, p),
         PaneKind::History => revisions::history_view(app, p),
+        PaneKind::Report => report::report_view(app, p, layer),
+        PaneKind::Terminal => terminal::terminal_pane(pane, app, p),
     }
 }
 
@@ -251,7 +258,7 @@ fn tab(kind: PaneKind, active: bool, closable: bool, folded: bool, app: &App, p:
         .role("tab")
         .label(kind.label())
         .checked(active)
-        .h(26.0)
+        .h(26.0 * p.text)
         .pl(9.0)
         .pr(if closable && !folded { 3.0 } else { 9.0 })
         .gap(6.0)
@@ -268,7 +275,7 @@ fn tab(kind: PaneKind, active: bool, closable: bool, folded: bool, app: &App, p:
         .cursor(if dragging {
             Cursor::Grabbing
         } else {
-            Cursor::Default
+            Cursor::Pointer
         })
         .on_layout_tx(move |app: &mut App, rect, tx: &mut Tx| {
             app.geometry.tabs.insert(kind, rect);
@@ -340,7 +347,12 @@ fn drag_tab(app: &mut App, kind: PaneKind, d: &mut Drag, tx: &mut Tx) {
             drag.moved |= d.dx.hypot(d.dy) > DRAG_START;
             if drag.moved {
                 tx.instant();
-                drag.dock = hit(&ws, &groups, TAB_BAR, drag.pointer);
+                drag.dock = hit(
+                    &ws,
+                    &groups,
+                    TAB_BAR * app.settings.text_size.factor(),
+                    drag.pointer,
+                );
             }
         }
         Phase::Up => {
@@ -373,13 +385,14 @@ fn drop_preview(at: At, group: &Group, app: &App, p: &Paint) -> Option<El> {
         return None;
     }
     let [_, _, w, h] = app.geometry.groups.get(&at).copied()?;
-    let body = h - TAB_BAR;
+    let tab_bar = TAB_BAR * p.text;
+    let body = h - tab_bar;
     let [x, y, w, h] = match edge {
         None => [0.0, 0.0, w, h],
-        Some(Edge::Left) => [0.0, TAB_BAR, w / 2.0, body],
-        Some(Edge::Right) => [w / 2.0, TAB_BAR, w / 2.0, body],
-        Some(Edge::Top) => [0.0, TAB_BAR, w, body / 2.0],
-        Some(Edge::Bottom) => [0.0, TAB_BAR + body / 2.0, w, body / 2.0],
+        Some(Edge::Left) => [0.0, tab_bar, w / 2.0, body],
+        Some(Edge::Right) => [w / 2.0, tab_bar, w / 2.0, body],
+        Some(Edge::Top) => [0.0, tab_bar, w, body / 2.0],
+        Some(Edge::Bottom) => [0.0, tab_bar + body / 2.0, w, body / 2.0],
     };
     let inset = 4.0;
     Some(

@@ -48,6 +48,19 @@ pub trait Transport: Send + Sync {
         Ok((status, text.into_bytes()))
     }
 
+    async fn put_bytes(&self, path: &str, _body: Vec<u8>) -> Result<(reqwest::StatusCode, String)> {
+        bail!("{path} takes raw bytes, and this transport cannot send them")
+    }
+
+    async fn get_since(&self, path: &str, _etag: Option<&str>) -> Result<Fetched> {
+        let (status, body) = self.get_bytes(path).await?;
+        Ok(Fetched::Body {
+            status,
+            body,
+            etag: None,
+        })
+    }
+
     /// GET a server-sent event stream, handing each event to `on_event` as it arrives, until the
     /// server closes it. A non-2xx comes back as its status and body, with no events.
     async fn events(
@@ -75,6 +88,17 @@ pub trait Transport: Send + Sync {
     fn credential(&self) -> Credential {
         Credential::EdgeApiKey
     }
+}
+
+/// A conditional GET's answer: unchanged since the `ETag` sent, or a body and the tag it carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fetched {
+    Unchanged,
+    Body {
+        status: reqwest::StatusCode,
+        body: Vec<u8>,
+        etag: Option<String>,
+    },
 }
 
 /// Which endpoint a [`Client`] is talking to.
@@ -162,6 +186,38 @@ pub struct PackImportSource<'a> {
     pub variant: Option<&'a str>,
 }
 
+/// A controller answer outside 2xx: the status and the body as written.
+#[derive(Debug)]
+pub struct HttpStatus {
+    pub path: String,
+    pub status: reqwest::StatusCode,
+    pub body: String,
+    hint: String,
+}
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} -> HTTP {}: {}{}",
+            self.path, self.status, self.body, self.hint
+        )
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
+impl HttpStatus {
+    pub fn new(path: &str, status: reqwest::StatusCode, body: &str) -> Self {
+        HttpStatus {
+            path: path.to_owned(),
+            status,
+            body: body.to_owned(),
+            hint: String::new(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     transport: std::sync::Arc<dyn Transport>,
@@ -176,7 +232,9 @@ impl HttpTransport {
     /// resolver overrides before handing it to [`HttpTransport::with_client`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn builder() -> reqwest::ClientBuilder {
-        reqwest::Client::builder().timeout(Duration::from_secs(120))
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .user_agent(concat!("crux/", env!("CARGO_PKG_VERSION")))
     }
 
     /// The browser's fetch has no client-wide timeout.
@@ -268,6 +326,56 @@ impl Transport for HttpTransport {
             act_as.note_refusal(&body);
         }
         Ok((status, body))
+    }
+
+    async fn put_bytes(&self, path: &str, body: Vec<u8>) -> Result<(reqwest::StatusCode, String)> {
+        let resp = self
+            .req(reqwest::Method::PUT, path)
+            .header("content-type", "application/octet-stream")
+            .body(body)
+            .send()
+            .await
+            .with_context(|| format!("requesting {path}"))?;
+        let status = resp.status();
+        let refused = self.refused_by(&resp);
+        let text = resp.text().await.unwrap_or_default();
+        if let Some(act_as) = refused {
+            act_as.note_refusal(&text);
+        }
+        Ok((status, text))
+    }
+
+    async fn get_since(&self, path: &str, etag: Option<&str>) -> Result<Fetched> {
+        let mut req = self.req(reqwest::Method::GET, path);
+        if let Some(etag) = etag {
+            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("requesting {path}"))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok(Fetched::Unchanged);
+        }
+        let refused = self.refused_by(&resp);
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let body = resp
+            .bytes()
+            .await
+            .with_context(|| format!("reading the body of {path}"))?;
+        if let Some(act_as) = refused {
+            act_as.note_refusal(&String::from_utf8_lossy(&body));
+        }
+        Ok(Fetched::Body {
+            status,
+            body: body.to_vec(),
+            etag,
+        })
     }
 
     async fn get_bytes(&self, path: &str) -> Result<(reqwest::StatusCode, Vec<u8>)> {
@@ -440,11 +548,13 @@ impl Client {
         if status.is_success() {
             return Ok(text);
         }
-        bail!(
-            "{path} -> HTTP {status}: {}{}",
-            text.trim(),
-            self.hint_for(status)
-        );
+        Err(HttpStatus {
+            path: path.to_owned(),
+            status,
+            body: text.trim().to_owned(),
+            hint: self.hint_for(status),
+        }
+        .into())
     }
 
     /// The failures whose raw body does not say what to do about it.
@@ -524,6 +634,27 @@ impl Client {
 
     pub async fn run_log<T: DeserializeOwned>(&self, run_id: &str) -> Result<T> {
         self.get(&format!("/api/runs/{}/log", encode(run_id))).await
+    }
+
+    /// The window of a run's log starting at byte `from`, within `lines` lines and `bytes` bytes
+    /// where given.
+    pub async fn run_log_from<T: DeserializeOwned>(
+        &self,
+        run_id: &str,
+        from: u64,
+        lines: Option<usize>,
+        bytes: Option<usize>,
+    ) -> Result<T> {
+        let mut query = Query::new();
+        query.push("from", Some(&from.to_string()));
+        query.push("lines", lines.map(|n| n.to_string()).as_deref());
+        query.push("bytes", bytes.map(|n| n.to_string()).as_deref());
+        self.get(&format!(
+            "/api/runs/{}/log{}",
+            encode(run_id),
+            query.finish()
+        ))
+        .await
     }
 
     pub async fn run_files<T: DeserializeOwned>(&self, run_id: &str) -> Result<T> {
@@ -955,6 +1086,23 @@ impl Client {
             .await
     }
 
+    pub async fn put_param_file<T: DeserializeOwned>(
+        &self,
+        digest: &str,
+        bytes: Vec<u8>,
+    ) -> Result<T> {
+        let path = format!("/api/param-files/{}", encode(digest));
+        let (status, text) = self.transport.put_bytes(&path, bytes).await?;
+        if !status.is_success() {
+            bail!(
+                "{path} -> HTTP {status}: {}{}",
+                text.trim(),
+                self.hint_for(status)
+            );
+        }
+        parse(text, &path)
+    }
+
     /// What rerunning finished run `run_id` from `from` would reuse and dispatch again. An empty
     /// `from` reruns only what did not pass.
     pub async fn rerun_preview<T: DeserializeOwned>(
@@ -1028,6 +1176,28 @@ impl Client {
     ) -> Result<T> {
         self.put(&format!("/api/schedules/{}", encode(id)), body)
             .await
+    }
+
+    /// Make schedule `id` due now; the controller fires it as it does a cron window.
+    pub async fn fire_schedule<T: DeserializeOwned>(&self, id: &str) -> Result<T> {
+        self.post(
+            &format!("/api/schedules/{}/fire", encode(id)),
+            None::<&serde_json::Value>,
+        )
+        .await
+    }
+
+    /// Launch schedule `id` once with `cursor`, leaving the schedule and its cursor as they are.
+    pub async fn test_fire_schedule(
+        &self,
+        id: &str,
+        cursor: &dto::TestCursor,
+    ) -> Result<dto::TestFire> {
+        self.post(
+            &format!("/api/schedules/{}/test-fire", encode(id)),
+            Some(&serde_json::json!({ "cursor": cursor })),
+        )
+        .await
     }
 
     pub async fn watches<T: DeserializeOwned>(&self) -> Result<T> {
@@ -1214,6 +1384,11 @@ impl Client {
         let body =
             serde_json::json!({ "id": id, "description": description, "template": template });
         self.post("/api/playbook-drafts", Some(&body)).await
+    }
+
+    /// Every draft the caller may read.
+    pub async fn playbook_drafts<T: DeserializeOwned>(&self) -> Result<T> {
+        self.get("/api/playbook-drafts").await
     }
 
     pub async fn draft_files<T: DeserializeOwned>(
@@ -2685,6 +2860,9 @@ mod tests {
             harness: None,
             secret_name: None,
             secret_owner: None,
+            price: None,
+            model_prices: Default::default(),
+            model_limits: Default::default(),
             enabled: true,
         };
         client
@@ -2705,6 +2883,30 @@ mod tests {
             harness: Some("opencode".into()),
             secret_name: Some("lab-key".into()),
             secret_owner: Some("team:infra".into()),
+            price: Some(dto::ProviderPrice {
+                input: 0.6,
+                output: 2.2,
+                cache_read: 0.11,
+                cache_write: 0.6,
+            }),
+            model_prices: [(
+                "glm-5-2".to_string(),
+                dto::ProviderPrice {
+                    input: 0.3,
+                    output: 1.1,
+                    cache_read: 0.05,
+                    cache_write: 0.3,
+                },
+            )]
+            .into(),
+            model_limits: [(
+                "glm-5-3".to_string(),
+                dto::ModelLimits {
+                    context_window: 200_000,
+                    max_output_tokens: 64_000,
+                },
+            )]
+            .into(),
             enabled: false,
         };
         client
@@ -2730,6 +2932,12 @@ mod tests {
                         "default_model": "glm-5-3", "endpoint": "https://vllm.example/v1",
                         "protocol": "system_one", "harness": "opencode",
                         "secret_name": "lab-key", "secret_owner": "team:infra",
+                        "price": {"input": 0.6, "output": 2.2, "cache_read": 0.11,
+                                  "cache_write": 0.6},
+                        "model_prices": {"glm-5-2": {"input": 0.3, "output": 1.1,
+                                                     "cache_read": 0.05, "cache_write": 0.3}},
+                        "model_limits": {"glm-5-3": {"context_window": 200000,
+                                                     "max_output_tokens": 64000}},
                         "enabled": false,
                     })
                 ),

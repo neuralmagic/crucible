@@ -78,11 +78,17 @@ impl Navigator<'_> {
                 .iter()
                 .any(|slot| slot.key.as_ref().is_some_and(|key| key.span == word))
             && let Some(callee) = frame.callee.as_deref()
-            && index.is_none_or(|index| index.resolve(callee, offset).is_none())
-            && let Some(function) = self.reference.function(callee)
+            && let Some(function) = self.reference.resolve(index, callee, offset)
             && let Some(kwarg) = function.kwargs.iter().find(|k| k.name == name)
         {
             return Some((docs::kwarg_markdown(function, kwarg), word));
+        }
+        if let Some(function) = binding
+            .is_some()
+            .then(|| self.reference.resolve(index, name, offset))
+            .flatten()
+        {
+            return Some((docs::function_markdown(function), word));
         }
         if let (Some(binding), Some(index)) = (binding, index) {
             return Some((self.hover_binding(index, binding), word));
@@ -222,7 +228,7 @@ impl Navigator<'_> {
                 return self.in_module(module, raw);
             }
             let task = index?.task_named(raw)?;
-            let at = task.kwarg("name")?.span.clone();
+            let at = task.name_value()?.span.clone();
             return Some(Target {
                 path: here,
                 bytes: at,
@@ -338,7 +344,8 @@ pub fn symbols(index: &Index, text: &Text) -> Vec<DocumentSymbol> {
             }
             _ => continue,
         };
-        if let (Some(name), Some(value)) = (call.declared_name(), call.kwarg("name")) {
+        let name = call.declared_name().filter(|name| !name.trim().is_empty());
+        if let (Some(name), Some(value)) = (name, call.name_value()) {
             found.push(symbol(&call.span, &value.span, name, &call.callee, kind));
         }
     }
@@ -355,7 +362,7 @@ pub fn symbols(index: &Index, text: &Text) -> Vec<DocumentSymbol> {
             SymbolKind::FUNCTION,
         ));
     }
-    for param in &index.params {
+    for param in index.params.iter().filter(|p| !p.name.trim().is_empty()) {
         found.push(symbol(
             &param.span,
             &param.span,
@@ -577,5 +584,16 @@ workflow(type = \"playbook\", tasks = [review, gate, make(param(\"repo\"))])\n";
         .map(|(n, d)| (n.to_owned(), d.map(str::to_owned)))
         .collect();
         assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn the_outline_skips_tasks_and_params_whose_name_is_still_blank() {
+        let source = "params = {\"\": {\"type\": \"string\"}}\ncount = command(name = \"\", run = \"x\")\nspace = command(name = \"  \", run = \"z\")\nkeep = command(name = \"keep\", run = \"y\")\n";
+        let index = Index::build(&parse(source, Path::new("workflow.star")).expect("parses"));
+        let names: Vec<String> = symbols(&index, &Text::new(source.to_owned()))
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, ["keep"]);
     }
 }

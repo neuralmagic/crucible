@@ -3,7 +3,7 @@
 //! The sans is the theme's Inter. The mono slot and the log fonts are the theme's IBM Plex Mono (OFL)
 //! or a font read from this machine's font store at startup; no proprietary font is ever bundled.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -166,6 +166,7 @@ impl LogFont {
 #[derive(Clone)]
 pub struct Settings {
     pub log_font: LogFont,
+    pub log_pager: bool,
     /// The TX-02 face found on this machine, when there is one.
     pub tx02: Option<PathBuf>,
     /// The run workspace as the user last arranged it; `None` lays each run out by its graph.
@@ -174,6 +175,8 @@ pub struct Settings {
     pub theme: Theme,
     pub appearance: Appearance,
     pub text_size: TextSize,
+    /// The sidebar's owner, origin and landed switches.
+    pub filters: crate::filter::Filters,
     /// Display points per layout point: below 1 fits more on screen.
     pub zoom: f32,
     /// Draw charts through the CRT pass.
@@ -194,10 +197,15 @@ pub struct Settings {
     pub editor_custom: bool,
     /// A shell command with `{file}` and `{line}`, for editors that are not apps.
     pub editor_command: String,
+    pub github_client_id: String,
+    pub gitlab_apps: BTreeMap<String, String>,
+    pub forge_links: BTreeMap<String, BTreeSet<String>>,
     /// Keys bound by hand, by command id; a command left out keeps its defaults.
     pub keys: BTreeMap<String, Vec<String>>,
     /// Check the shown pack file with crucible-lsp.
     pub checks: bool,
+    /// Draw the views packs ship, which runs their plugins.
+    pub view_plugins: bool,
     /// The profiles as written, each read on its own so one bad profile spoils only itself.
     profiles: BTreeMap<String, toml::Value>,
     /// The profile in use, by name.
@@ -221,12 +229,15 @@ pub struct Settings {
 struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     log_font: Option<LogFont>,
+    log_pager: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tx02_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     layout: Option<Workspace>,
     #[serde(skip_serializing_if = "Rails::is_fitted")]
     rails: Rails,
+    #[serde(skip_serializing_if = "crate::filter::Filters::is_default")]
+    filters: crate::filter::Filters,
     theme: Theme,
     appearance: Appearance,
     text_size: TextSize,
@@ -242,9 +253,16 @@ struct Config {
     editor_custom: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     editor_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    github_client_id: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    gitlab_apps: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    forge_links: BTreeMap<String, BTreeSet<String>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     keys: BTreeMap<String, Vec<String>>,
     checks: Option<bool>,
+    view_plugins: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -274,13 +292,16 @@ impl Settings {
         if unreadable.is_none()
             && config.profiles.is_empty()
             && let Some(dir) = path.parent().and_then(Path::parent)
-            && let Ok(text) = fs::read_to_string(crate::profile::tauri_config(dir))
+            && let Ok(text) = fs::read_to_string(crate::profile::tauri::tauri_config(dir))
         {
             let crux_url = crux::config::ConnectArgs::from_env()
                 .resolve()
                 .map(|c| c.url)
                 .unwrap_or_default();
-            adopt_tauri(&mut config, crate::profile::from_tauri(&text, &crux_url));
+            adopt_tauri(
+                &mut config,
+                crate::profile::tauri::from_tauri(&text, &crux_url),
+            );
         }
         let tx02 = config
             .tx02_path
@@ -294,9 +315,11 @@ impl Settings {
         };
         Settings {
             log_font,
+            log_pager: config.log_pager.unwrap_or(false),
             tx02,
             layout: config.layout.and_then(Workspace::repaired),
             rails: config.rails,
+            filters: config.filters,
             theme: config.theme,
             appearance: config.appearance,
             text_size: config.text_size,
@@ -304,7 +327,7 @@ impl Settings {
                 .zoom
                 .filter(|z| ZOOMS.iter().any(|known| (known - z).abs() < 0.01))
                 .unwrap_or(1.0),
-            crt: config.crt.unwrap_or(true),
+            crt: config.crt.unwrap_or(false),
             compact_graph: config.compact_graph.unwrap_or(true),
             keychain: config.keychain.unwrap_or(false),
             updates: config.check_updates.unwrap_or(true),
@@ -313,8 +336,12 @@ impl Settings {
             editor: config.editor,
             editor_custom: config.editor_custom.unwrap_or(false),
             editor_command: config.editor_command.unwrap_or_default(),
+            github_client_id: config.github_client_id.unwrap_or_default(),
+            gitlab_apps: config.gitlab_apps,
+            forge_links: config.forge_links,
             keys: config.keys,
             checks: config.checks.unwrap_or(true),
+            view_plugins: config.view_plugins.unwrap_or(false),
             profiles: config.profiles,
             profile: config.profile,
             act_as: config.act_as,
@@ -358,6 +385,7 @@ impl Settings {
     }
 
     pub fn remove_profile(&mut self, name: &str) {
+        self.forge_links.remove(name);
         if self.profiles.remove(name).is_some() {
             if self.profile.as_deref() == Some(name) {
                 self.profile = None;
@@ -504,6 +532,16 @@ impl Settings {
         self.save();
     }
 
+    pub fn set_view_plugins(&mut self, on: bool) {
+        self.view_plugins = on;
+        self.save();
+    }
+
+    pub fn set_filters(&mut self, filters: crate::filter::Filters) {
+        self.filters = filters;
+        self.save();
+    }
+
     pub fn set_updates(&mut self, on: bool) {
         self.updates = on;
         self.save();
@@ -523,6 +561,82 @@ impl Settings {
         self.editor_custom = custom;
         self.editor_command = command.to_string();
         self.save();
+    }
+
+    pub fn set_github_client_id(&mut self, id: &str) {
+        self.github_client_id = id.trim().to_string();
+        self.save();
+    }
+
+    pub fn set_gitlab_app(&mut self, host: &str, client_id: &str) {
+        self.gitlab_apps
+            .insert(host.to_string(), client_id.trim().to_string());
+        self.save();
+    }
+
+    pub fn remove_gitlab_app(&mut self, host: &str) {
+        self.gitlab_apps.remove(host);
+        self.save();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn forge_accounts(&self) -> Vec<crate::forge::Account> {
+        std::iter::once(crate::forge::Account::Github)
+            .chain(
+                self.gitlab_apps
+                    .keys()
+                    .map(|host| crate::forge::Account::Gitlab(host.clone())),
+            )
+            .collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn forge_linked(&self, profile: &str, account: &crate::forge::Account) -> bool {
+        self.forge_links
+            .get(profile)
+            .is_some_and(|accounts| accounts.contains(&account.store_key()))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn forge_profiles(&self, account: &crate::forge::Account) -> Vec<String> {
+        let key = account.store_key();
+        self.forge_links
+            .iter()
+            .filter(|(_, accounts)| accounts.contains(&key))
+            .map(|(profile, _)| profile.clone())
+            .collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_forge_linked(&mut self, profile: &str, account: &crate::forge::Account, on: bool) {
+        let key = account.store_key();
+        match on {
+            true => {
+                self.forge_links
+                    .entry(profile.to_string())
+                    .or_default()
+                    .insert(key);
+            }
+            false => {
+                if let Some(accounts) = self.forge_links.get_mut(profile) {
+                    accounts.remove(&key);
+                    if accounts.is_empty() {
+                        self.forge_links.remove(profile);
+                    }
+                }
+            }
+        }
+        self.save();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn client_id(&self, account: &crate::forge::Account) -> String {
+        match account {
+            crate::forge::Account::Github => self.github_client_id.clone(),
+            crate::forge::Account::Gitlab(host) => {
+                self.gitlab_apps.get(host).cloned().unwrap_or_default()
+            }
+        }
     }
 
     pub fn set_editor(&mut self, editor: Option<Editor>) {
@@ -555,15 +669,22 @@ impl Settings {
         self.save();
     }
 
+    pub fn set_log_pager(&mut self, on: bool) {
+        self.log_pager = on;
+        self.save();
+    }
+
     fn save(&self) {
         if self.unreadable.is_some() {
             return;
         }
         let config = Config {
             log_font: Some(self.log_font),
+            log_pager: Some(self.log_pager),
             tx02_path: None,
             layout: self.layout.clone(),
             rails: self.rails,
+            filters: self.filters,
             theme: self.theme,
             appearance: self.appearance,
             text_size: self.text_size,
@@ -577,8 +698,13 @@ impl Settings {
             editor: self.editor,
             editor_custom: Some(self.editor_custom),
             editor_command: (!self.editor_command.is_empty()).then(|| self.editor_command.clone()),
+            github_client_id: (!self.github_client_id.is_empty())
+                .then(|| self.github_client_id.clone()),
+            gitlab_apps: self.gitlab_apps.clone(),
+            forge_links: self.forge_links.clone(),
             keys: self.keys.clone(),
             checks: Some(self.checks),
+            view_plugins: Some(self.view_plugins),
             profile: self.profile.clone(),
             act_as: self.act_as.clone(),
             profiles: self.profiles.clone(),
@@ -634,7 +760,7 @@ pub fn families() -> (&'static str, &'static str) {
 
 /// Take the retired Tauri app's profiles, the one it opened by default and its drop ceilings,
 /// where `config` sets none of its own.
-fn adopt_tauri(config: &mut Config, old: crate::profile::Tauri) {
+fn adopt_tauri(config: &mut Config, old: crate::profile::tauri::Tauri) {
     config.profiles = old
         .profiles
         .iter()
@@ -760,6 +886,23 @@ mod tests {
     }
 
     #[test]
+    fn pack_views_are_off_until_turned_on_and_stay_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crucible-playbooks").join("config.toml");
+        let mut settings = Settings::load_from(path.clone());
+        assert!(!settings.view_plugins);
+        settings.set_theme(Theme::Moss);
+        assert!(!Settings::load_from(path.clone()).view_plugins);
+        settings.set_view_plugins(true);
+        assert!(Settings::load_from(path.clone()).view_plugins);
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("view_plugins = true")
+        );
+    }
+
+    #[test]
     fn graphs_draw_compact_until_turned_roomy_and_stay_roomy() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("crucible-playbooks").join("config.toml");
@@ -778,7 +921,7 @@ mod tests {
     fn with_no_profiles_of_its_own_the_app_takes_the_tauri_apps() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("crucible-playbooks").join("config.toml");
-        let tauri = crate::profile::tauri_config(dir.path());
+        let tauri = crate::profile::tauri::tauri_config(dir.path());
         fs::create_dir_all(tauri.parent().unwrap()).unwrap();
         fs::write(
             &tauri,
@@ -893,7 +1036,7 @@ proxxy = "socks5://127.0.0.1:1080"
     fn a_file_that_does_not_read_is_reported_and_never_saved_over() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("crucible-playbooks").join("config.toml");
-        let tauri = crate::profile::tauri_config(dir.path());
+        let tauri = crate::profile::tauri::tauri_config(dir.path());
         fs::create_dir_all(tauri.parent().unwrap()).unwrap();
         fs::write(&tauri, "[profiles.old]\nurl = \"http://127.0.0.1:8870\"\n").unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -938,6 +1081,38 @@ proxxy = "socks5://127.0.0.1:1080"
         let again = Settings::load_from(path);
         assert_eq!(again.theme, Theme::Ember);
         assert!(again.profiles()["mine"].is_ok());
+    }
+
+    #[test]
+    fn the_sidebar_switches_are_kept_once_they_leave_their_defaults() {
+        use crate::filter::{Filters, LandedFilter, OriginFilter, OwnerFilter};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crucible-playbooks").join("config.toml");
+        let mut settings = Settings::load_from(path.clone());
+        assert_eq!(settings.filters, Filters::default());
+        settings.set_theme(Theme::Moss);
+        assert!(!fs::read_to_string(&path).unwrap().contains("filters"));
+
+        let picked = Filters {
+            owner: OwnerFilter::All,
+            origin: OriginFilter::Drafts,
+            landed: LandedFilter::Week,
+        };
+        settings.set_filters(picked);
+        assert_eq!(Settings::load_from(path.clone()).filters, picked);
+
+        fs::write(&path, "[filters]\norigin = \"schedules\"\n").unwrap();
+        assert_eq!(
+            Settings::load_from(path.clone()).filters,
+            Filters {
+                origin: OriginFilter::Schedules,
+                ..Filters::default()
+            },
+            "a switch the file leaves out keeps its default"
+        );
+
+        settings.set_filters(Filters::default());
+        assert!(!fs::read_to_string(&path).unwrap().contains("filters"));
     }
 
     #[test]
