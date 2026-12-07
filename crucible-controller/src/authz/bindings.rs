@@ -291,6 +291,8 @@ pub static BINDINGS: &[Binding] = &[
         Route,
     ),
     bind("GET", "/api/runs/{run_id}/live", R::Run, V::Read, Route),
+    bind("GET", "/api/runs/{run_id}/rex", R::Run, V::Attach, Route),
+    bind("GET", "/api/runs/{run_id}/attach", R::Run, V::Attach, Route),
     bind(
         "PUT",
         "/api/runs/{run_id}/session",

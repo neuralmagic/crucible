@@ -106,6 +106,7 @@ impl RunPodRender {
         }
         crate::secrets::deliver::stamp(&mut pod, &self.secret_name, &self.delivery);
         crate::runs::workpod::git_sidecar::add(&mut pod, &self.secret_name, &self.delivery)?;
+        crate::runs::workpod::jira_sidecar::add(&mut pod, &self.secret_name, &self.delivery)?;
         Ok(RunDocs {
             pod,
             pack,
@@ -146,6 +147,7 @@ pub enum RunRenderOpts {
         rerun: Option<crate::launches::model::RerunOf>,
         /// The manifest variant the run reads.
         variant: Option<crucible::manifest::variant::VariantName>,
+        interactive_mux: Option<crucible::deploy::InteractiveMux>,
     },
 }
 
@@ -228,6 +230,7 @@ impl RunRenderOpts {
                 max_time,
                 rerun,
                 variant,
+                interactive_mux,
                 ..
             } => RenderOpts {
                 max_cost: *max_cost,
@@ -242,6 +245,7 @@ impl RunRenderOpts {
                         from: r.from.clone(),
                     }),
                     variant: variant.clone(),
+                    interactive_mux: *interactive_mux,
                 }),
                 harness: agent.harness,
                 model: agent.model.clone(),
@@ -724,6 +728,15 @@ pub(crate) async fn dispatch_run(
     };
 
     let cluster = crate::runs::workpod::issue_dispatch_cluster(db, cfg, issue_key).await?;
+    let jira_scopes = crate::runs::workpod::jira_sidecar::of_pack(pack.path(), variant.as_ref())?;
+    let agent_servers = match crucible::deploy::servers::narrow_jira_scopes(
+        agent_servers,
+        &cluster,
+        jira_scopes.as_deref(),
+    ) {
+        Ok(servers) => servers,
+        Err(refusal) => return Ok(secrets_refused(db, refusal.to_string())),
+    };
     let tokens = crate::runs::workpod::agent_servers::AgentTokens::from_cfg(cfg)?;
     let granted = match &tokens {
         Some(tokens) => {
@@ -928,6 +941,15 @@ pub(crate) async fn dispatch_run(
                     %issue_key,
                     variable = %var,
                     "an agent-visible GitHub token reaches the sandbox as bound, outside crucible-git"
+                );
+            }
+        }
+        if crate::runs::workpod::jira_sidecar::granted(&delivery)?.is_some() {
+            for var in delivery.absorb_jira()? {
+                tracing::warn!(
+                    %issue_key,
+                    variable = %var,
+                    "an agent-visible Jira credential reaches the sandbox as bound, outside crucible-jira"
                 );
             }
         }
@@ -1221,6 +1243,7 @@ pub async fn collect_run_pod(
     if let Some(ns) = ns.as_deref() {
         teardown_run_gateway(dispatcher, &row.cluster, profile, pod_name, ns).await;
     }
+    teardown_run_buildit(dispatcher, &row.cluster, profile, pod_name).await;
     crate::runs::workpod::registries::remove_logged(db.pool(), dispatcher, pod_name).await;
     Ok(())
 }
@@ -1248,6 +1271,25 @@ pub(crate) async fn teardown_run_gateway(
             error = format!("{e:#}"),
             pod_name,
             "deleting the run's gateway failed; the gateway sweep removes it"
+        );
+    }
+}
+
+pub(crate) async fn teardown_run_buildit(
+    dispatcher: &dyn PodDispatcher,
+    cluster: &str,
+    profile: Option<&crucible::deploy::DeployProfile>,
+    pod_name: &str,
+) {
+    if let Some(profile) = profile
+        && let Err(e) =
+            crate::runs::workpod::buildit::teardown(dispatcher, cluster, profile, pod_name).await
+    {
+        tracing::warn!(
+            error = format!("{e:#}"),
+            cluster,
+            pod_name,
+            "deleting the run's active buildit Jobs failed; the buildit sweep removes them"
         );
     }
 }

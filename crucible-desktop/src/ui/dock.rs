@@ -11,7 +11,7 @@ use crate::ui::detail::empty_run;
 use crate::ui::sidebar::tube;
 use crate::ui::{
     Paint, Pane, agent, compare, data, files, fx, graph, launch, log, pack, report, revisions,
-    tasks, timeline, transcript,
+    tasks, terminal, timeline, transcript,
 };
 use crate::workspace::{At, Divider, Dock, Edge, Group, PaneDrag, PaneKind, hit};
 use crate::{App, gfx};
@@ -120,6 +120,7 @@ pub(crate) fn glyph(kind: PaneKind) -> &'static Icon {
         PaneKind::Agent => &oc::SPEECH_BUBBLE,
         PaneKind::History => &oc::OUTLINE_LIST_CHANGELOG,
         PaneKind::Report => &oc::FILE_DOCUMENT,
+        PaneKind::Terminal => &oc::CONSOLE,
     }
 }
 
@@ -237,6 +238,7 @@ fn content(kind: PaneKind, pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El
         PaneKind::Agent => agent::panel(pane.log_font, app, p),
         PaneKind::History => revisions::history_view(app, p),
         PaneKind::Report => report::report_view(app, p, layer),
+        PaneKind::Terminal => terminal::terminal_pane(pane, app, p),
     }
 }
 

@@ -42,6 +42,7 @@ mod sidebar;
 mod slider;
 mod tasks;
 mod teams;
+mod terminal;
 mod theme;
 mod timeline;
 mod transcript;
@@ -355,6 +356,14 @@ impl<'a> Pane<'a> {
         } else {
             self.transcript
         }
+    }
+}
+
+pub(crate) fn ansi_palette(dark: bool) -> [u32; 16] {
+    if dark {
+        log::ink::DARK
+    } else {
+        log::ink::LIGHT
     }
 }
 

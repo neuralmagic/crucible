@@ -193,4 +193,3 @@ deploy targets for each component if the domains rebuild images.
 - [The loop in one read](./crucible.md): the concepts and the contract table.
 - [Implementation contract](./crucible-contract.md): the normative manifest and command
   specification.
-- [JIRA tools (mediated)](./jira-proxy.md): take a goal from an issue.

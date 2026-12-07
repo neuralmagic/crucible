@@ -92,9 +92,13 @@
 #      server reports from itself and from a Job, and the Service is deleted with the Deployment;
 #      a Job planned with results leaves files the task fetches and declares, a later task reads
 #      them as that task's output, and a Job that fails still hands back what it wrote
+#   BC a [buildit] profile grants sandbox_readers list/delete on batch/jobs in the build namespace;
+#      cancelling a running launch deletes its active buildit Jobs while preserving Complete Jobs;
+#      BuilditSweep reaps orphaned active buildit Jobs while preserving Complete Jobs; and buildit
+#      mcp deletes its run's active Jobs on SIGTERM while preserving Complete Jobs
 # The scenarios run in three shards at once, each on its own kind cluster, database, and controller
 # ports, sharing one registry and loop image: store (A P U F C B D L T I W E X Q V M), pods
-# (H R S K Y JP JT), and lease (O J N), in scripts/kind-e2e/<shard>.sh. Arguments name the shards to run.
+# (H R S K Y JP JT BC), and lease (O J N), in scripts/kind-e2e/<shard>.sh. Arguments name the shards to run.
 # The kueue shard (KQ) runs only when named: it installs Kueue KUEUE_VERSION on its cluster and
 # builds crucible-kueue and the crucible_kueue Python extension from this checkout.
 # Needs docker, kind, kubectl, jq, curl, git, shasum, openssl. Uses $DATABASE_URL and $PG_CONTAINER when
@@ -902,8 +906,8 @@ NODE_ARCH=$(docker info -f '{{.Architecture}}')
 case "$NODE_ARCH" in x86_64 | amd64) NODE_ARCH=amd64 ;; aarch64 | arm64) NODE_ARCH=arm64 ;; esac
 
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
-    log "building the controller, crux, and crucible for the host, beside both with the autoresearch lane"
-    (cd "$ROOT" && SQLX_OFFLINE=true cargo build --locked -q -p crucible -p crucible-controller -p crux --bins) &
+    log "building the controller, crux, buildit, and crucible for the host, beside both with the autoresearch lane"
+    (cd "$ROOT" && SQLX_OFFLINE=true cargo build --locked -q -p crucible -p crucible-controller -p crux -p buildit --bins) &
     BUILD_PIDS+=($!)
     (cd "$ROOT" && SQLX_OFFLINE=true cargo build --locked -q -p crucible --features autoresearch \
         --bin crucible --target-dir "$ROOT/target/autoresearch")

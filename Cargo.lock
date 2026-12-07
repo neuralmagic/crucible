@@ -806,6 +806,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
+ "base64 0.22.1",
  "bytes",
  "form_urlencoded",
  "futures-util",
@@ -824,8 +825,10 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_urlencoded",
+ "sha1 0.10.7",
  "sync_wrapper",
  "tokio",
+ "tokio-tungstenite 0.29.0",
  "tower",
  "tower-layer",
  "tower-service",
@@ -1107,6 +1110,7 @@ dependencies = [
  "cel",
  "clap",
  "crucible-mcp-auth",
+ "crucible-mcp-skills",
  "flate2",
  "futures-util",
  "ignore",
@@ -1755,7 +1759,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crucible"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "allocative",
  "anyhow",
@@ -1820,7 +1824,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-broker"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -1845,12 +1849,11 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
- "ujira",
 ]
 
 [[package]]
 name = "crucible-capability"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "semver",
  "serde",
@@ -1860,7 +1863,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-ci"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "base64 0.23.1",
  "crucible-contract",
@@ -1880,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-contract"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "flate2",
  "jsonschema",
@@ -1897,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-controller"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1983,7 +1986,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-crypto"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "base64 0.23.1",
  "foreign-types 0.3.2",
@@ -2009,7 +2012,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-git"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "apollo-parser",
@@ -2041,7 +2044,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-harness"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "axum",
  "crucible-contract",
@@ -2056,8 +2059,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "crucible-jira"
+version = "0.9.5"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "crucible-crypto",
+ "crucible-mcp-auth",
+ "reqwest",
+ "rmcp",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "ujira",
+ "url",
+]
+
+[[package]]
 name = "crucible-kueue"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -2066,6 +2088,7 @@ dependencies = [
  "crucible-crypto",
  "crucible-kueue-client",
  "crucible-mcp-auth",
+ "crucible-mcp-skills",
  "flate2",
  "futures-util",
  "hex",
@@ -2093,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-kueue-client"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2111,7 +2134,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-lsp"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "crucible",
  "crucible-contract",
@@ -2126,7 +2149,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-mcp-auth"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2154,8 +2177,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "crucible-mcp-skills"
+version = "0.9.5"
+dependencies = [
+ "minijinja",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "crucible-runner"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -2168,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-task"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -2178,7 +2212,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-vcs"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "duct",
@@ -2188,7 +2222,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-view"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -2203,7 +2237,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "crux"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2212,12 +2246,15 @@ dependencies = [
  "crucible-contract",
  "futures-util",
  "gloo-timers",
+ "libc",
  "reqwest",
  "rmcp",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "toml 1.1.8+spec-1.1.0",
 ]
 
@@ -3108,7 +3145,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "forge"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -5453,7 +5490,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "tokio-tungstenite",
+ "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tower",
  "tower-http 0.7.1",
@@ -9751,14 +9788,28 @@ dependencies = [
 
 [[package]]
 name = "tokio-tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
+dependencies = [
+ "futures-util",
+ "log",
+ "tokio",
+ "tungstenite 0.29.0",
+]
+
+[[package]]
+name = "tokio-tungstenite"
 version = "0.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
 dependencies = [
  "futures-util",
  "log",
+ "native-tls",
  "tokio",
- "tungstenite",
+ "tokio-native-tls",
+ "tungstenite 0.30.0",
 ]
 
 [[package]]
@@ -10215,6 +10266,22 @@ dependencies = [
 
 [[package]]
 name = "tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand 0.9.5",
+ "sha1 0.10.7",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tungstenite"
 version = "0.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e48ac77174b19c110a50ab2128b24215ac9cb40e0e12e093fb602d175c569d22"
@@ -10224,6 +10291,7 @@ dependencies = [
  "http",
  "httparse",
  "log",
+ "native-tls",
  "rand 0.10.3",
  "sha1 0.11.0",
  "thiserror 2.0.21",
@@ -10261,11 +10329,13 @@ checksum = "2896d95c02a80c6d6a5d6e953d479f5ddf2dfdb6a244441010e373ac0fb88971"
 
 [[package]]
 name = "ujira"
-version = "0.11.1"
-source = "git+https://github.com/wseaton/ujira?tag=v0.11.1#3ff94f4fa4504ebc64c7146c57f5769c95f9b7b1"
+version = "0.12.0"
+source = "git+https://github.com/wseaton/ujira?tag=v0.12.0#6633e0ff6e01b77d2a98b961256b43445f61b38c"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "reqwest",
+ "rmcp",
  "serde",
  "serde_json",
  "toml 1.1.8+spec-1.1.0",
@@ -11065,7 +11135,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "clap",

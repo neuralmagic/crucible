@@ -569,9 +569,10 @@ mod tests {
         assert!(ids.contains(&"operators-access-autoresearch".to_string()));
         assert!(ids.contains(&"team-maintainer-approve-run".to_string()));
         assert!(ids.contains(&"runs-never-approve".to_string()));
+        assert!(ids.contains(&"runs-never-attach".to_string()));
         assert!(ids.contains(&"everyone-read-public-blueprints".to_string()));
         assert!(ids.contains(&"team-member-bind-carried".to_string()));
-        assert_eq!(ids.len(), 29);
+        assert_eq!(ids.len(), 30);
     }
 
     #[test]
@@ -1398,11 +1399,15 @@ mod tests {
     /// Administration reaches every action but spending someone else's secret: an administrator
     /// uses a secret only as its owner, a member of its owning team, or a share grantee.
     #[test]
-    fn a_platform_admin_holds_every_action_but_using_others_secrets() {
+    fn a_platform_admin_holds_every_action_but_using_others_secrets_and_attaching_runs() {
         let engine = Engine::load(DEFAULT_POLICY).expect("default");
         let admin = Subject::probe_platform_admin();
         let secret_use = act(ResourceType::Secret, Verb::Use);
-        for action in Action::all().into_iter().filter(|a| *a != secret_use) {
+        let run_attach = act(ResourceType::Run, Verb::Attach);
+        for action in Action::all()
+            .into_iter()
+            .filter(|a| *a != secret_use && *a != run_attach)
+        {
             for build in [acme, alices, platforms] {
                 let d = engine.authorize(&admin, action, &build(action.resource), 0);
                 assert!(d.allowed, "{action}: {}", d.reason());
@@ -1410,6 +1415,8 @@ mod tests {
         }
         for build in [acme, alices] {
             let d = engine.authorize(&admin, secret_use, &build(ResourceType::Secret), 0);
+            assert!(!d.allowed, "{}", d.reason());
+            let d = engine.authorize(&admin, run_attach, &build(ResourceType::Run), 0);
             assert!(!d.allowed, "{}", d.reason());
         }
         let d = engine.authorize(&admin, secret_use, &platforms(ResourceType::Secret), 0);
@@ -1427,6 +1434,20 @@ mod tests {
             d.reason()
         );
         assert_eq!(d.rules, vec!["user-owner-all"]);
+        let own_run = Resource::new(ResourceType::Run, "r", Principal::User("probe".into()));
+        let d = engine.authorize(&admin, run_attach, &own_run, 0);
+        assert!(
+            d.allowed,
+            "an administrator attaches to their own run: {}",
+            d.reason()
+        );
+        assert_eq!(d.rules, vec!["user-owner-all"]);
+        let run_principal = Subject::run("run-1");
+        let mut own_tree =
+            Resource::new(ResourceType::Run, "run-1", Principal::User("alice".into()));
+        own_tree.run = Some("run-1".to_string());
+        let d = engine.authorize(&run_principal, run_attach, &own_tree, 0);
+        assert!(!d.allowed, "runs never attach: {}", d.reason());
         let member = Subject::user(
             "root",
             true,

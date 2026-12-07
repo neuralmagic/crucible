@@ -35,6 +35,7 @@ run:transfer: team-owner group-member user-owner
 run:share: team-owner group-member user-owner
 run:publish: team-owner group-member user-owner run-own-tree
 run:approve: team-maintainer team-owner team-firing group-member user-owner
+run:attach: team-owner group-member user-owner
 playbook:read: team-member team-maintainer team-owner team-firing public-blueprint group-member user-owner share-viewer platform-user run-own-tree
 playbook:create: team-maintainer team-owner team-firing group-member user-owner
 playbook:update: team-maintainer team-owner team-firing group-member user-owner share-editor

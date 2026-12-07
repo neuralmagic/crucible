@@ -1,0 +1,46 @@
+# crucible_kueue Python SDK Reference
+
+`AsyncClient` (asyncio) and `Client` (blocking) read `CRUCIBLE_TASK_SERVERS` when `servers = ["kueue"]` is declared under `[workflow]`.
+
+## Recipes
+
+### Run a batch Job
+
+```python
+from crucible_kueue import AsyncClient
+
+kueue = AsyncClient()
+{%- if results_max_bytes is not none %}
+job = await kueue.submit("gpu", job_manifest, results="/out")
+await kueue.wait("Job", job["name"], "finished")
+files = await kueue.results("Job", job["name"], "./results")
+{%- else %}
+log = await kueue.run("gpu", job_manifest)
+{%- endif %}
+```
+{%- if serving_kinds %}
+
+### Serve a workload and capture logs ({{ serving_kinds | join(", ") }})
+
+```python
+from crucible_kueue import AsyncClient
+
+kueue = AsyncClient()
+async with kueue.serving("gpu", manifest, 8000, log_file="server.log") as url:
+    ...  # url is http://<host>:8000
+```
+{%- endif %}
+
+### Stream or capture logs directly
+
+```python
+async for pod, line in kueue.follow_logs("Deployment", name):
+    print(pod, line)
+
+async with kueue.capture_logs("Deployment", name) as lines:
+    ...  # list of (pod, line) pairs
+```
+
+## Generated API Reference
+
+{{ api_reference }}

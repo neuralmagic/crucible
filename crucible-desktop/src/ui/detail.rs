@@ -17,7 +17,8 @@ use crate::{App, Backend, MAX_TIME, Selection};
 use crucible_contract::session::TaskStatus;
 use rune::{Color, El, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, RollingText, Spinner,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Menu, MenuItem, Placement,
+    RollingText, Spinner,
 };
 use rune_theme_opencode::icons as oc;
 
@@ -305,6 +306,10 @@ pub(crate) fn detail(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
             );
     };
 
+    if app.terminal_expanded && app.terminal.is_some() {
+        return crate::ui::terminal::terminal_fullscreen(&pane, app, p);
+    }
+
     let mut body = col()
         .key("detail")
         .grow(1.0)
@@ -472,6 +477,53 @@ fn link_button(app: &App, p: &Paint) -> Option<El> {
     )
 }
 
+fn follow_button(app: &App, p: &Paint, layer: &mut Vec<El>) -> Option<El> {
+    app.active_run_id()?;
+    if !app.rex_available {
+        return Some(
+            Button::new("Follow")
+                .icon(&oc::CONSOLE)
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(|app: &mut App| app.follow_active_run())
+                .build(p.k)
+                .key("follow-terminal"),
+        );
+    }
+    let trigger = Button::new("Follow")
+        .icon(&oc::CONSOLE)
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .on_press(|app: &mut App| app.follow_menu = !app.follow_menu)
+        .build(p.k)
+        .key("follow-terminal");
+    Some(
+        Menu::new("follow-menu")
+            .trigger(trigger)
+            .placement(Placement::BottomEnd)
+            .min_width(160.0)
+            .item(
+                MenuItem::new("Here")
+                    .icon(&oc::CONSOLE)
+                    .on_select(|app: &mut App| {
+                        app.follow_menu = false;
+                        app.follow_active_run();
+                    }),
+            )
+            .item(
+                MenuItem::new("In Rex")
+                    .icon(&oc::ARROW_UP_RIGHT)
+                    .on_select(|app: &mut App| {
+                        app.follow_menu = false;
+                        app.open_active_run_in_rex();
+                    }),
+            )
+            .open(app.follow_menu)
+            .on_close(|app: &mut App| app.follow_menu = false)
+            .build(p.k, layer),
+    )
+}
+
 fn header(pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
     let about = match &pane.meta {
         Some(meta) => format!("{}\n{meta}", pane.path),
@@ -510,6 +562,7 @@ fn header(pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                     .help("Streaming")
                 }))
                 .child(el().grow(1.0))
+                .children(follow_button(app, p, layer))
                 .child(dock::tools(app, p, layer))
                 .children(link_button(app, p))
                 .children(cancel_button(app, p))

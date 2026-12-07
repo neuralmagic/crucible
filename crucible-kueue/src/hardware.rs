@@ -10,6 +10,165 @@ use kube_quantity::ParsedQuantity;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClusterAccelerator {
+    pub product: String,
+    pub resources: Vec<String>,
+    pub schedulable_nodes: usize,
+    pub total_nodes: usize,
+    pub schedulable_gpus: String,
+    pub max_per_node: String,
+    pub driver_versions: Vec<String>,
+    pub architectures: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StorageClassInfo {
+    pub name: String,
+    pub provisioner: Option<String>,
+    pub is_default: bool,
+    pub binding_mode: Option<String>,
+    pub description: Option<String>,
+}
+
+pub async fn discover_storage_classes(
+    client: &kube::Client,
+    allowed: &BTreeSet<String>,
+) -> Vec<StorageClassInfo> {
+    if allowed.is_empty() {
+        return Vec::new();
+    }
+    let api: kube::Api<k8s_openapi::api::storage::v1::StorageClass> =
+        kube::Api::all(client.clone());
+    let mut found: BTreeMap<String, StorageClassInfo> = match api
+        .list(&kube::api::ListParams::default())
+        .await
+    {
+        Ok(list) => list
+            .items
+            .into_iter()
+            .filter_map(|sc| {
+                let name = sc.metadata.name?;
+                if !allowed.contains(&name) {
+                    return None;
+                }
+                let annotations = sc.metadata.annotations.as_ref();
+                let is_default = annotations
+                    .and_then(|a| a.get("storageclass.kubernetes.io/is-default-class"))
+                    .is_some_and(|v| v == "true");
+                let description = annotations
+                    .and_then(|a| a.get("description"))
+                    .filter(|v| !v.is_empty())
+                    .cloned();
+                Some((
+                    name.clone(),
+                    StorageClassInfo {
+                        name,
+                        provisioner: (!sc.provisioner.is_empty()).then_some(sc.provisioner),
+                        is_default,
+                        binding_mode: sc.volume_binding_mode,
+                        description,
+                    },
+                ))
+            })
+            .collect(),
+        Err(error) => {
+            tracing::warn!(error = %error, "discovering StorageClass metadata for skill failed");
+            BTreeMap::new()
+        }
+    };
+    allowed
+        .iter()
+        .map(|name| {
+            found.remove(name).unwrap_or_else(|| StorageClassInfo {
+                name: name.clone(),
+                provisioner: None,
+                is_default: false,
+                binding_mode: None,
+                description: None,
+            })
+        })
+        .collect()
+}
+
+pub fn summarize_nodes(nodes: &[Node], hw: &Hardware) -> Vec<ClusterAccelerator> {
+    struct Acc {
+        resources: BTreeSet<String>,
+        total: usize,
+        schedulable: usize,
+        gpus: ParsedQuantity,
+        max_per_node: ParsedQuantity,
+        drivers: BTreeSet<String>,
+        arches: BTreeSet<String>,
+    }
+    let mut by_product: BTreeMap<String, Acc> = BTreeMap::new();
+    for node in nodes {
+        let count = gpus(node, &[], hw);
+        if count == crate::quantity::zero() {
+            continue;
+        }
+        let name = product(node, hw);
+        let entry = by_product.entry(name).or_insert_with(|| Acc {
+            resources: BTreeSet::new(),
+            total: 0,
+            schedulable: 0,
+            gpus: crate::quantity::zero(),
+            max_per_node: crate::quantity::zero(),
+            drivers: BTreeSet::new(),
+            arches: BTreeSet::new(),
+        });
+        if let Some(alloc) = node.status.as_ref().and_then(|s| s.allocatable.as_ref()) {
+            for r in alloc.keys().filter(|r| hw.is_accelerator(r)) {
+                entry.resources.insert(r.clone());
+            }
+        }
+        entry.total += 1;
+        if schedulable(node) {
+            entry.schedulable += 1;
+            entry.gpus = entry.gpus.clone() + count.clone();
+        }
+        if count > entry.max_per_node {
+            entry.max_per_node = count;
+        }
+        let labels = node.metadata.labels.as_ref();
+        if let Some(d) = hw.driver_labels.iter().find_map(|k| {
+            labels
+                .and_then(|l| l.get(k))
+                .filter(|v| !v.is_empty())
+                .cloned()
+        }) {
+            entry.drivers.insert(d);
+        }
+        if let Some(arch) = labels.and_then(|l| l.get("kubernetes.io/arch")) {
+            entry.arches.insert(arch.clone());
+        }
+    }
+    by_product
+        .into_iter()
+        .map(|(product, acc)| ClusterAccelerator {
+            product,
+            resources: acc.resources.into_iter().collect(),
+            schedulable_nodes: acc.schedulable,
+            total_nodes: acc.total,
+            schedulable_gpus: acc.gpus.to_string(),
+            max_per_node: acc.max_per_node.to_string(),
+            driver_versions: acc.drivers.into_iter().collect(),
+            architectures: acc.arches.into_iter().collect(),
+        })
+        .collect()
+}
+
+pub async fn discover(client: &kube::Client, hw: &Hardware) -> Vec<ClusterAccelerator> {
+    let api: kube::Api<Node> = kube::Api::all(client.clone());
+    match api.list(&kube::api::ListParams::default()).await {
+        Ok(list) => summarize_nodes(&list.items, hw),
+        Err(error) => {
+            tracing::warn!(error = %error, "discovering cluster hardware for skill failed");
+            Vec::new()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ProductCount {
     pub product: String,

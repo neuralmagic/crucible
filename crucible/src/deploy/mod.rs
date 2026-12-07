@@ -20,9 +20,9 @@ pub mod spire;
 
 pub use profile::DeployProfile;
 pub use render::{
-    DigestResolver, MANAGED_BY_LABEL, PACK_TARBALL_KEY, PackDelivery, PackPath, PackPathError,
-    PlaybookLaunch, RUN_INPUTS_KEY, RegistryDigests, RenderOpts, RerunLaunch, TurnKind, TurnOpts,
-    render_turn,
+    DigestResolver, InteractiveMux, MANAGED_BY_LABEL, PACK_TARBALL_KEY, PackDelivery, PackPath,
+    PackPathError, PlaybookLaunch, RUN_INPUTS_KEY, RegistryDigests, RenderOpts, RerunLaunch,
+    TurnKind, TurnOpts, render_turn,
 };
 
 use crate::manifest::{self, CompositeManifest, Manifest};

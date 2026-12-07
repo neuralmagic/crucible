@@ -3444,6 +3444,8 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/export/runs.parquet",
         "/api/export/iterations.parquet",
         "/api/runs/{run_id}/live",
+        "/api/runs/{run_id}/rex",
+        "/api/runs/{run_id}/attach",
         "/api/ledger/summary",
         "/api/ledger/by-tag",
         "/api/events",
@@ -16259,5 +16261,137 @@ async fn a_superseded_template_pin_names_its_replacement_only_to_a_reader(
         !String::from_utf8_lossy(&outsider.1).contains("tree1:"),
         "{outsider:?}"
     );
+    Ok(())
+}
+
+#[cfg(feature = "autoresearch")]
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn rex_endpoints_enforce_cedar_ownership_and_refuse_anonymous(pool: PgPool) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (db, dir) = db_with(pool);
+    let sink = test_sink(&db);
+    let app = app_with_sink(
+        db.clone(),
+        sink,
+        vec!["wren".to_string()],
+        vec!["olive".to_string()],
+    );
+    register_survey(&app, dir.path(), LAUNCH_WORKFLOW).await;
+    let (status, ack) = post_launch(
+        &app,
+        "survey",
+        serde_json::json!({"params": {"topic": "t", "depth": "deep"}, "max_cost": 1.0, "max_time": "30m"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ack}");
+    let key = ack["key"].as_str().expect("key").to_string();
+    sqlx::query(
+        "UPDATE playbook_launches SET created_by = 'alice', owner = 'user:alice' WHERE key = $1",
+    )
+    .bind(&key)
+    .execute(db.pool())
+    .await?;
+
+    crate::runs::store::insert_run(
+        db.pool(),
+        &NewRun {
+            run_id: "run-rex-owned".to_string(),
+            scope: None,
+            issue: Some(key.clone()),
+            identity_digest: None,
+            status: "completed".to_string(),
+            pod: Some("loop-rex-1".to_string()),
+            session_uri: None,
+            best_score: None,
+            cost_usd: None,
+        },
+    )
+    .await?;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    async fn ws_upgrade_status(
+        addr: std::net::SocketAddr,
+        path: &str,
+        user: Option<&str>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(u16, String)> {
+        let mut stream = tokio::net::TcpStream::connect(addr).await?;
+        let mut req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+        );
+        if let Some(u) = user {
+            req.push_str(&format!("X-Auth-Request-User: {u}\r\n"));
+        }
+        for (name, val) in extra_headers {
+            req.push_str(&format!("{name}: {val}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await?;
+        let mut buf = [0u8; 512];
+        let n = stream.read(&mut buf).await?;
+        let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let code: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .expect("http status line");
+        Ok((code, head))
+    }
+
+    let (code, body) = ws_upgrade_status(addr, "/api/rex", Some("wren"), &[]).await?;
+    assert_eq!(code, 404, "/api/rex must not be exposed: {body}");
+
+    for path in [
+        "/api/runs/run-rex-owned/rex",
+        "/api/runs/run-rex-owned/attach",
+    ] {
+        for (user, expected) in [
+            (None, 403),
+            (Some("mallory"), 404),
+            (Some("olive"), 404),
+            (Some("wren"), 403),
+            (Some("alice"), 409),
+        ] {
+            let (code, body) = ws_upgrade_status(addr, path, user, &[]).await?;
+            assert_eq!(code, expected, "path={path} user={user:?}: {body}");
+        }
+
+        let (code, body) = ws_upgrade_status(
+            addr,
+            path,
+            Some("alice"),
+            &[("Origin", "https://evil.example")],
+        )
+        .await?;
+        assert_eq!(code, 403, "cross-origin must be refused: {body}");
+
+        let (code, body) = ws_upgrade_status(
+            addr,
+            path,
+            Some("alice"),
+            &[("Cookie", "crucible_session=abc")],
+        )
+        .await?;
+        assert_eq!(code, 403, "cookie without Origin must be refused: {body}");
+
+        let same_origin = format!("http://{addr}");
+        let (code, body) = ws_upgrade_status(
+            addr,
+            path,
+            Some("alice"),
+            &[("Origin", same_origin.as_str())],
+        )
+        .await?;
+        assert_eq!(code, 409, "same-origin must pass Origin check: {body}");
+    }
+
+    server.abort();
     Ok(())
 }

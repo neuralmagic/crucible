@@ -5,7 +5,7 @@
 @id("platform-admin-all")
 permit(principal, action, resource)
 when { principal.platform_admin }
-unless { action == Action::"secret:use" };
+unless { action in [Action::"secret:use", Action::"run:attach"] };
 
 @id("user-owner-all")
 permit(principal, action, resource)
@@ -137,3 +137,6 @@ when {
 
 @id("runs-never-approve")
 forbid(principal is RunPrincipal, action == Action::"run:approve", resource);
+
+@id("runs-never-attach")
+forbid(principal is RunPrincipal, action == Action::"run:attach", resource);

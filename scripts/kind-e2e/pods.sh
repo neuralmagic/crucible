@@ -488,3 +488,117 @@ pass "[JT] the turn's token writes only its own pod's pack and transcript, and n
 stop_controller
 unset CONTROLLER_API_TOKEN
 CONTROLLER_ENV=()
+
+# ---- scenario BC ----------------------------------------------------------------------------
+log "[BC] verifying buildit defer-on-cancel RBAC, cancel teardown, orphan sweep, and SIGTERM cleanup"
+BC_NS=crucible-builds
+kubectl create namespace "$BC_NS" >/dev/null
+awk -v ns="$NS" -v bns="$BC_NS" '
+    { print }
+    /^\[cluster\]$/ { print "sandbox_readers = [\"" ns "/crucible-controller\"]" }
+    END { print ""; print "[buildit]"; print "namespace = \"" bns "\"" }
+' "$WORK/profile.toml" >"$WORK/profile-buildit.toml"
+
+"$BIN/crucible" deploy render --manifest "$GW_PACK/crucible.toml" --profile "$WORK/profile-buildit.toml" \
+    --no-pin --playbook --max-cost 1 --max-time 5m >"$WORK/render-BC.yaml"
+kubectl create --dry-run=client -o json -f "$WORK/render-BC.yaml" |
+    jq -s '{apiVersion: "v1", kind: "List", items: [.[] | if .kind == "List" then .items[] else . end
+        | select((.kind == "Role" or .kind == "RoleBinding") and .metadata.name == "crucible-buildit-reaper")]}' |
+    kubectl apply -f - >/dev/null
+BC_CTRL_SA="system:serviceaccount:$NS:crucible-controller"
+for verb in list delete; do
+    [ "$(kubectl auth can-i "$verb" jobs.batch -n "$BC_NS" --as "$BC_CTRL_SA")" = yes ] ||
+        fail "[BC] controller SA cannot $verb jobs.batch in $BC_NS"
+done
+for verb in create patch; do
+    [ "$(kubectl auth can-i "$verb" jobs.batch -n "$BC_NS" --as "$BC_CTRL_SA" 2>/dev/null)" = no ] ||
+        fail "[BC] controller SA should not be able to $verb jobs.batch in $BC_NS"
+done
+[ "$(kubectl auth can-i get secrets -n "$BC_NS" --as "$BC_CTRL_SA" 2>/dev/null)" = no ] ||
+    fail "[BC] controller SA should not be able to get secrets in $BC_NS"
+pass "[BC] crucible-buildit-reaper grants list/delete on batch/jobs in $BC_NS alone"
+
+bc_apply_job() {
+    local name="$1" run_pod="$2" cmd="$3"
+    kubectl -n "$BC_NS" apply -f - >/dev/null <<YAML
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: $name
+  labels:
+    buildit.dev/managed-by: mcp
+    crucible.dev/run-pod: $run_pod
+  annotations:
+    crucible.dev/run-id: $run_pod
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: worker
+        image: $LOOP_IMAGE
+        command: [sh, -c, "$cmd"]
+YAML
+}
+
+bc_job_gone() { ! kubectl -n "$BC_NS" get job "$1" >/dev/null 2>&1; }
+
+start_controller "$WORK/profile-buildit.toml"
+
+small_pack "$WORK/bc-slow" "sleep 300
+$OK_JSON"
+new_draft "$DRAFT-bc" "$WORK/bc-slow"
+launch BC draft-launch "$DRAFT-bc"
+BC_LABEL=$(label "$KEY")
+wait_for 120 "the BC run pod to start" pods_in ".metadata.labels[\"crucible.dev/issue-key\"] == \"$BC_LABEL\" and .status.phase == \"Running\"" 1
+BC_POD=$(kubectl -n "$NS" get pods -l "crucible.dev/issue-key=$BC_LABEL" -o jsonpath='{.items[0].metadata.name}')
+[ -n "$BC_POD" ] || fail "[BC] could not resolve the running pod name for $KEY"
+
+bc_apply_job bc-cancel-active "$BC_POD" "sleep 300"
+bc_apply_job bc-cancel-done "$BC_POD" "true"
+kubectl -n "$BC_NS" wait --for=condition=complete job/bc-cancel-done --timeout=90s >/dev/null
+
+BC_KEY_URI=$(jq -rn --arg s "$KEY" '$s | @uri')
+curl -sf -X POST "$CONTROLLER_URL/api/playbook-runs/$BC_KEY_URI/cancel" >/dev/null
+wait_for 90 "cancel to delete the active buildit Job" bc_job_gone bc-cancel-active
+kubectl -n "$BC_NS" get job bc-cancel-done >/dev/null 2>&1 ||
+    fail "[BC] cancel deleted the completed buildit Job bc-cancel-done"
+wait_for 90 "the cancelled run pod to disappear" no_run_objects
+pass "[BC] cancelling a run deletes its active buildit Job and preserves its completed Job"
+
+bc_apply_job bc-orphan-active crucible-run-bc-orphan "sleep 300"
+bc_apply_job bc-orphan-done crucible-run-bc-orphan "true"
+kubectl -n "$BC_NS" wait --for=condition=complete job/bc-orphan-done --timeout=90s >/dev/null
+wait_for 90 "BuilditSweep to reap the orphaned active buildit Job" bc_job_gone bc-orphan-active
+kubectl -n "$BC_NS" get job bc-orphan-done >/dev/null 2>&1 ||
+    fail "[BC] BuilditSweep deleted the completed buildit Job bc-orphan-done"
+pass "[BC] BuilditSweep reaps orphaned active buildit Jobs and preserves completed Jobs"
+stop_controller
+
+bc_apply_job bc-sigterm-active crucible-run-bc-sigterm "sleep 300"
+bc_apply_job bc-sigterm-done crucible-run-bc-sigterm "true"
+kubectl -n "$BC_NS" wait --for=condition=complete job/bc-sigterm-done --timeout=90s >/dev/null
+
+BC_MCP_PORT=$((PORT + 100))
+printf 'tok-bc sb-bc\n' >"$WORK/bc-tokens"
+"$BIN/buildit" mcp \
+    --bind "127.0.0.1:$BC_MCP_PORT" \
+    --tokens-file "$WORK/bc-tokens" \
+    --run-issuer "https://issuer.invalid=http://127.0.0.1:1/jwks.json" \
+    --resource "http://127.0.0.1:$BC_MCP_PORT/mcp" \
+    --insecure-jwks-http \
+    --tool-policy "$ROOT/buildit/deploy/buildit-policy.toml" \
+    --namespace "$BC_NS" \
+    --run-id crucible-run-bc-sigterm \
+    >"$WORK/buildit-mcp-BC.log" 2>&1 &
+BC_MCP_PID=$!
+BG_PIDS+=("$BC_MCP_PID")
+wait_for 30 "buildit mcp to bind 127.0.0.1:$BC_MCP_PORT" bash -c "exec 3<>/dev/tcp/127.0.0.1/$BC_MCP_PORT"
+kill -TERM "$BC_MCP_PID"
+wait "$BC_MCP_PID" || fail "[BC] buildit mcp did not exit cleanly on SIGTERM; log: $(cat "$WORK/buildit-mcp-BC.log")"
+wait_for 30 "SIGTERM cleanup to delete bc-sigterm-active" bc_job_gone bc-sigterm-active
+kubectl -n "$BC_NS" get job bc-sigterm-done >/dev/null 2>&1 ||
+    fail "[BC] buildit mcp SIGTERM deleted the completed Job bc-sigterm-done"
+kubectl delete namespace "$BC_NS" --wait=false >/dev/null
+pass "[BC] buildit mcp SIGTERM deletes its run's active Job and preserves its completed Job"

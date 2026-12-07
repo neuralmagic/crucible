@@ -140,6 +140,8 @@ pub trait Engine {
         None
     }
 
+    fn configure_dispatch(&mut self, _dispatch: &mut Self::Dispatch, _plan: &ValidPlan) {}
+
     /// Start rendering the run's progress, if this engine renders it.
     fn progress_start(
         &mut self,
@@ -322,7 +324,6 @@ pub fn run<E: Engine>(
                 };
                 let (mut prepared, loaded) = engine.prepare(m, variant.as_ref(), params, start)?;
                 let session_log = prepared.paths.session_log.clone();
-                reporter = Some(prepared.dispatch.clone());
                 evidence = Some(prepared.paths.clone());
                 playbook = loaded
                     .workflow
@@ -376,6 +377,8 @@ pub fn run<E: Engine>(
                 if let Some(usd) = ceilings.usd {
                     plan = plan.with_budget(usd)?;
                 }
+                engine.configure_dispatch(&mut prepared.dispatch, &plan);
+                reporter = Some(prepared.dispatch.clone());
                 match (resumed, &rerun) {
                     (Some(resumed), _) => {
                         resumed.continues(run, &plan, variant.as_ref())?;

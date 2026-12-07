@@ -567,6 +567,21 @@ impl WorkflowCfg {
         Ok(())
     }
 
+    pub fn has_interactive_tasks(&self) -> bool {
+        self.tasks.iter().any(|t| {
+            matches!(
+                t.task,
+                TaskKind::Agent {
+                    interactive: true,
+                    ..
+                } | TaskKind::Agent {
+                    keep_open: true,
+                    ..
+                }
+            )
+        })
+    }
+
     /// The graph one playbook run executes: these tasks and params, admitted under the playbook
     /// lane, with no budget of its own because the launcher's ceiling replaces it.
     pub fn playbook_plan(&self) -> anyhow::Result<crate::plan::ir::ValidPlan> {

@@ -273,6 +273,22 @@ enum Command {
 
     /// Graduate a draft: push its newest compiling version and open the export PR.
     DraftGraduate(ops::drafts::DraftGraduate),
+    #[command(
+        about = "Tunnel a running runner pod's loopback Rex server to localhost through the controller."
+    )]
+    RexAttach(crate::rex_attach::RexAttachArgs),
+    #[command(
+        about = "Install Crucible's Rex command-palette actions into `~/.config/rex` and reload Rex."
+    )]
+    RexSetup(crate::rex_setup::RexSetupArgs),
+    #[command(
+        about = "Watch running runs and dynamically register per-run Rex host tunnels in Rex."
+    )]
+    RexWatch(crate::rex_watch::RexWatchArgs),
+    #[command(
+        about = "Attach the current terminal directly to a running runner pod's tmux session."
+    )]
+    Attach(crate::attach::AttachArgs),
 }
 
 /// The flags of `adopt`. The body comes from a file or stdin rather than an argument by default:
@@ -563,6 +579,22 @@ pub async fn run() -> Result<()> {
         Command::BlueprintPrivate(op) => op.run(&c).await?,
         Command::DraftPublish(op) => op.run(&c).await?,
         Command::DraftGraduate(op) => op.run(&c).await?,
+        Command::RexAttach(args) => {
+            crate::rex_attach::run(&cfg, &args).await?;
+            return Ok(());
+        }
+        Command::RexSetup(args) => {
+            crate::rex_setup::run(&args)?;
+            return Ok(());
+        }
+        Command::RexWatch(args) => {
+            crate::rex_watch::run(&cfg, &c, &args).await?;
+            return Ok(());
+        }
+        Command::Attach(args) => {
+            crate::attach::run(&cfg, &args).await?;
+            return Ok(());
+        }
     };
     println!("{}", out.trim_end());
     Ok(())

@@ -724,7 +724,9 @@ pub struct InteractiveOpts {
     pub mux: crate::openshell::interactive::MultiplexerKind,
     pub session: Option<String>,
     pub keep_open: bool,
+    pub keep_open_tasks: Vec<String>,
     pub tasks: Vec<String>,
+    pub rex_port: Option<u16>,
 }
 
 /// The full engine: agent turns through the harness, model-decided routes, and a decision desk
@@ -795,7 +797,9 @@ impl crate::plan::run::Engine for FullEngine {
                 session,
                 task_name: String::new(),
                 keep_open: opts.keep_open,
+                keep_open_tasks: opts.keep_open_tasks,
                 tasks: opts.tasks,
+                rex_port: opts.rex_port,
                 state: crate::openshell::interactive::InteractiveState::default(),
             };
             crate::openshell::interactive::install_tracing(
@@ -835,6 +839,20 @@ impl crate::plan::run::Engine for FullEngine {
         Some(crate::process::flush_all_before_exit)
     }
 
+    fn configure_dispatch(&mut self, dispatch: &mut Self::Dispatch, plan: &ValidPlan) {
+        if let Some(ref mut cfg) = dispatch.interactive {
+            let plan_interactive = plan.plan().interactive_task_names();
+            if cfg.tasks.is_empty() && !plan_interactive.is_empty() {
+                cfg.tasks = plan_interactive;
+            }
+            for name in plan.plan().keep_open_task_names() {
+                if !cfg.keep_open_tasks.contains(&name) {
+                    cfg.keep_open_tasks.push(name);
+                }
+            }
+        }
+    }
+
     fn progress_start(&mut self, plan: &ValidPlan, caps: &BTreeSet<String>, state: Option<&Path>) {
         let (Some(cfg), Some(state)) = (self.graph_cfg.as_ref(), state) else {
             return;
@@ -847,19 +865,19 @@ impl crate::plan::run::Engine for FullEngine {
             crate::openshell::interactive::MultiplexerKind::Tmux => crate::plan::term_img::detect(),
         };
         let width_pct = match mux {
-            crate::openshell::interactive::MultiplexerKind::Rex => 22,
+            crate::openshell::interactive::MultiplexerKind::Rex => 32,
             crate::openshell::interactive::MultiplexerKind::Tmux => 34,
         };
         let viewport = crate::plan::term_img::geometry()
             .map(|g| GraphViewport {
-                max_cols: u16::try_from(((u32::from(g.cols) * width_pct) / 100).clamp(20, 56))
-                    .unwrap_or(32),
-                max_rows: u16::try_from(((u32::from(g.rows) * 62) / 100).clamp(16, 40))
-                    .unwrap_or(24),
+                max_cols: u16::try_from(((u32::from(g.cols) * width_pct) / 100).clamp(20, 80))
+                    .unwrap_or(64),
+                max_rows: u16::try_from(((u32::from(g.rows) * 70) / 100).clamp(20, 56))
+                    .unwrap_or(40),
             })
             .unwrap_or(GraphViewport {
-                max_cols: 32,
-                max_rows: 24,
+                max_cols: 80,
+                max_rows: 48,
             });
         let initial = render_live_graph_frame(plan, caps, &BTreeMap::new(), mux, proto, viewport);
         match crate::openshell::interactive::GraphPane::start(
@@ -868,6 +886,7 @@ impl crate::plan::run::Engine for FullEngine {
             state,
             cfg.state.clone(),
             &initial,
+            cfg.rex_port,
         ) {
             Ok(pane) => {
                 self.graph = Some(LiveGraph {

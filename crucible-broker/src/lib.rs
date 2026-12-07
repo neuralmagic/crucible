@@ -33,7 +33,6 @@ pub mod distress;
 pub mod draft_pr;
 pub(crate) mod gateway;
 pub mod gpu_check;
-pub mod jira;
 pub(crate) mod measure;
 pub mod profile;
 pub mod report;

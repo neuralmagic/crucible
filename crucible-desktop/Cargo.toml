@@ -1,6 +1,6 @@
 [package]
 name = "crucible-playbooks"
-version = "0.9.4"
+version = "0.9.5"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
@@ -42,6 +42,8 @@ thiserror = "2"
 crucible = { path = "../crucible", default-features = false }
 crucible-harness = { path = "../crucible-harness" }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+ghostty-vt = { version = "0.9", default-features = false }
 tokio-util = "0.7"
 reqwest = { version = "0.13", default-features = false, features = ["socks"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
@@ -57,7 +59,9 @@ rand = "0.10"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 gloo-timers = { version = "0.3", features = ["futures"] }
-web-sys = { version = "0.3", features = ["Window", "Location"] }
+web-sys = { version = "0.3", features = ["Window", "Location", "WebSocket", "BinaryType", "MessageEvent", "CloseEvent", "ErrorEvent"] }
+js-sys = "0.3"
+vt100 = "0.15"
 jiff = { version = "0.2", features = ["js"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

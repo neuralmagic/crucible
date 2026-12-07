@@ -118,6 +118,18 @@ pub trait PodDispatcher: Send + Sync {
     ) -> Result<()> {
         Ok(())
     }
+    async fn delete_jobs(&self, _cluster: &str, _namespace: &str, _selector: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn active_job_label_values(
+        &self,
+        _cluster: &str,
+        _namespace: &str,
+        _selector: &str,
+        _label: &str,
+    ) -> Result<BTreeSet<String>> {
+        Ok(BTreeSet::new())
+    }
     /// The values of `label` on the Pods, Services, Secrets, and NetworkPolicies in `namespace`
     /// that match the label `selector`. The default finds none.
     async fn selected_label_values(

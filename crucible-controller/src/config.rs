@@ -213,6 +213,40 @@ fn default_control_port() -> u16 {
     7777
 }
 
+fn default_rex_port() -> u16 {
+    7297
+}
+
+/// Interactive multiplexer policy for playbook runner pods.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum InteractiveMuxMode {
+    #[default]
+    Auto,
+    Tmux,
+    Rex,
+}
+
+impl InteractiveMuxMode {
+    pub fn resolve(self, rex_port: u16) -> Option<crucible::deploy::InteractiveMux> {
+        let in_rex = std::env::var_os("REX_BLOCK").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("REX_SERVER").is_some_and(|v| !v.is_empty());
+        self.resolve_with(in_rex, rex_port)
+    }
+
+    pub fn resolve_with(
+        self,
+        in_rex: bool,
+        rex_port: u16,
+    ) -> Option<crucible::deploy::InteractiveMux> {
+        match self {
+            Self::Auto if in_rex => Some(crucible::deploy::InteractiveMux::Rex { port: rex_port }),
+            Self::Auto => None,
+            Self::Tmux => Some(crucible::deploy::InteractiveMux::Tmux),
+            Self::Rex => Some(crucible::deploy::InteractiveMux::Rex { port: rex_port }),
+        }
+    }
+}
+
 impl Default for Profile {
     fn default() -> Self {
         Profile {
@@ -348,6 +382,21 @@ pub struct ControllerCfg {
         default_value_t = default_control_port()
     )]
     pub control_port: u16,
+    #[arg(
+        long = "rex-port",
+        env = "CONTROLLER_REX_PORT",
+        default_value_t = default_rex_port(),
+        help = "Runner-pod loopback Rex server port tunneled by `GET /api/runs/{id}/rex`."
+    )]
+    pub rex_port: u16,
+    #[arg(
+        long = "interactive-mux",
+        env = "CONTROLLER_INTERACTIVE_MUX",
+        value_enum,
+        default_value_t = InteractiveMuxMode::Auto,
+        help = "Interactive multiplexer for playbook runner pods (`auto`, `tmux`, or `rex`)."
+    )]
+    pub interactive_mux: InteractiveMuxMode,
     /// DEPRECATED alias for `allowed_tiers`: `true` behaves exactly like adding `t3` to
     /// `allowed_tiers` (a union, not a replacement) — kept working this release so an existing
     /// `CONTROLLER_ALLOW_T3=true` deploy doesn't silently regress, but new deploys should set

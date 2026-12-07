@@ -1659,9 +1659,9 @@ mod tests {
             format!("packages={forge_packages} doc_packages={forge} {engine_jobs}");
         let contract = "packages=-p buildit -p crucible -p crucible-broker -p crucible-ci \
                         -p crucible-contract -p crucible-controller -p crucible-git -p crucible-harness \
-                        -p crucible-kueue -p crucible-kueue-client -p crucible-lsp -p crucible-mcp-auth \
+                        -p crucible-jira -p crucible-kueue -p crucible-kueue-client -p crucible-lsp -p crucible-mcp-auth \
                         -p crucible-runner -p crux doc_packages=-p crucible -p crucible-broker -p crucible-ci -p crucible-contract \
-                        -p crucible-controller -p crucible-harness -p crucible-kueue \
+                        -p crucible-controller -p crucible-harness -p crucible-jira -p crucible-kueue \
                         -p crucible-kueue-client -p crucible-lsp -p crucible-mcp-auth -p crux \
                         default_packages=-p crucible -p crucible-controller -p crux \
                         controller plan_model_tests generated_docs lint kind_e2e ui kueue_python";

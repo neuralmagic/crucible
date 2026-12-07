@@ -906,6 +906,86 @@ async fn try_turn(
             )
             .await?;
         }
+        let skills_dir = harness.spec().skills_dir;
+        let mut uploaded_skill_files = 0usize;
+        let run_servers = std::env::var(crucible_contract::task_servers::ENV_RUN_SERVERS)
+            .ok()
+            .and_then(|raw| crucible_contract::task_servers::decode_run_servers(&raw).ok())
+            .unwrap_or_default();
+        for server in &servers {
+            let exchanged = match server.token {
+                Some(_) => None,
+                None => {
+                    let matched = run_servers
+                        .iter()
+                        .find(|s| s.name.as_str() == server.name)
+                        .cloned();
+                    match matched {
+                        Some(run_server) => {
+                            match tokio::task::spawn_blocking(move || {
+                                crate::plan::task_tokens::TokenEndpoint::from_env()
+                                    .and_then(|ep| ep.exchange_one(&run_server, "mcp-skills"))
+                            })
+                            .await
+                            {
+                                Ok(Ok(tok)) => {
+                                    redactor.add(&tok);
+                                    Some(tok)
+                                }
+                                Ok(Err(e)) => {
+                                    tracing::warn!(
+                                        server = server.name,
+                                        error = %e,
+                                        "exchanging loop-pod token for MCP skills failed"
+                                    );
+                                    None
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        server = server.name,
+                                        error = %e,
+                                        "loop-pod token exchange task panicked"
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                        None => None,
+                    }
+                }
+            };
+            let skill_token = server.token.or(exchanged.as_deref());
+            let skill_files = crate::openshell::mcp_skills::fetch_server_skills(
+                server.name,
+                server.url,
+                skill_token,
+                skills_dir,
+            )
+            .await;
+            for file in &skill_files {
+                let tmp = write_temp("mcp-skill", &file.content).await?;
+                run_os(
+                    &sandbox::file_upload_args(&name, &tmp.path().to_string_lossy(), &file.dest),
+                    &format!("skill upload {}", file.dest),
+                    &cancel,
+                )
+                .await?;
+                uploaded_skill_files += 1;
+            }
+        }
+        if uploaded_skill_files > 0 {
+            stage(
+                redactor,
+                sink,
+                &format!("materialized {uploaded_skill_files} MCP skill file(s) into {skills_dir}"),
+            );
+            tracing::info!(
+                sandbox = %name,
+                files = uploaded_skill_files,
+                skills_dir,
+                "uploaded materialized MCP skills into sandbox"
+            );
+        }
 
         // The sandbox itself is intentionally per-turn-fresh. A continuing solver gets
         // only its private native transcript restored outside the uploaded workspace; world state
@@ -984,7 +1064,7 @@ async fn try_turn(
                 &name,
                 harness.as_str(),
                 &interactive_argv,
-                !interactive.keep_open,
+                !interactive.should_keep_open(&interactive.task_name),
             );
             let script_tmp = write_temp("interactive", &remote_script).await?;
             run_os(

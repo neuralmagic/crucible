@@ -125,7 +125,7 @@ impl ResourceType {
             ResourceType::PackImport | ResourceType::Scope => &[Verb::Approve],
             ResourceType::Secret => &[Verb::Bind, Verb::Rotate, Verb::Use],
             ResourceType::DispatchTarget => &[Verb::Dispatch],
-            ResourceType::Run => &[Verb::Publish, Verb::Approve],
+            ResourceType::Run => &[Verb::Publish, Verb::Approve, Verb::Attach],
             ResourceType::PolicySet => &[Verb::Activate],
             ResourceType::Team => &[Verb::ManageMembers],
             ResourceType::Platform => &[Verb::Impersonate],
@@ -162,6 +162,7 @@ pub enum Verb {
     Impersonate,
     Access,
     Use,
+    Attach,
 }
 
 wire_enum!(Verb, "action verb", both, {
@@ -182,6 +183,7 @@ wire_enum!(Verb, "action verb", both, {
     Verb::Impersonate => "impersonate",
     Verb::Access => "access",
     Verb::Use => "use",
+    Verb::Attach => "attach",
 });
 
 /// One entry of the vocabulary: a verb the resource type defines.
@@ -283,6 +285,7 @@ mod tests {
         assert!(ResourceType::Secret.defines(Verb::Rotate));
         assert!(ResourceType::DispatchTarget.defines(Verb::Dispatch));
         assert!(ResourceType::Run.defines(Verb::Publish));
+        assert!(ResourceType::Run.defines(Verb::Attach));
         assert!(ResourceType::PolicySet.defines(Verb::Activate));
         assert!(ResourceType::Team.defines(Verb::ManageMembers));
         assert!(ResourceType::Platform.defines(Verb::Impersonate));
@@ -314,7 +317,7 @@ mod tests {
             Err(ActionError::Malformed { .. })
         ));
         let all = Action::all();
-        assert_eq!(all.len(), 18 * 6 + 18 + 1);
+        assert_eq!(all.len(), 18 * 6 + 19 + 1);
         let mut sorted = all.clone();
         sorted.dedup();
         assert_eq!(sorted.len(), all.len());

@@ -53,6 +53,8 @@ pub struct Config {
     pub results: Option<Collector>,
     pub expose_mode: ExposeMode,
     pub tunnel: Option<TunnelConfig>,
+    pub cluster_hardware: Vec<crate::hardware::ClusterAccelerator>,
+    pub storage_class_details: Vec<crate::hardware::StorageClassInfo>,
 }
 
 /// The DNS domain of a cluster that names none.
@@ -175,6 +177,8 @@ impl Default for Config {
             results: None,
             expose_mode: ExposeMode::Tunnel,
             tunnel: None,
+            cluster_hardware: Vec::new(),
+            storage_class_details: Vec::new(),
         }
     }
 }

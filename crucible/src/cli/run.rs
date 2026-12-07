@@ -19,6 +19,8 @@ pub(crate) enum RunError {
         "a playbook needs a positive --max-cost; its source may not declare a limit its operator set"
     )]
     PlaybookNeedsBudget,
+    #[error("--rex-port requires --mux rex, got --mux {mux}")]
+    RexPortRequiresRexMux { mux: &'static str },
     #[cfg(not(feature = "autoresearch"))]
     #[error(
         "this crucible was built without the scored loop; rebuild with `--features autoresearch`, \
@@ -248,8 +250,16 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
                     mux,
                     mux_session,
                     keep_open,
+                    keep_open_tasks,
                     interactive_tasks,
+                    rex_port,
                 } = run_args.as_ref();
+                let resolved_mux = mux
+                    .resolve_with(
+                        crate::openshell::interactive::MuxSelection::in_rex_env(),
+                        *rex_port,
+                    )
+                    .ok_or(RunError::RexPortRequiresRexMux { mux: "tmux" })?;
                 let engine = crate::agent::engine::EngineCtx::new()?;
                 crate::plan::cli::run(
                     file.as_deref(),
@@ -282,10 +292,12 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
                                 .collect(),
                         }),
                         interactive: interactive.then(|| crate::plan::cli::InteractiveOpts {
-                            mux: *mux,
+                            mux: resolved_mux,
                             session: mux_session.clone(),
                             keep_open: *keep_open,
+                            keep_open_tasks: keep_open_tasks.clone(),
                             tasks: interactive_tasks.clone(),
+                            rex_port: *rex_port,
                         }),
                     },
                 )
@@ -501,6 +513,7 @@ fn playbook_launch(args: &crate::cli::DeployArgs) -> Result<Option<deploy::Playb
             parent,
             from: args.from.clone(),
         }),
+        interactive_mux: None,
     }))
 }
 
@@ -658,9 +671,27 @@ mod tests {
             "--mux-session",
             "my-playbook",
             "--keep-open",
+            "--keep-open-task",
+            "refine",
             "--interactive-task",
             "refine",
+            "--rex-port",
+            "7297",
         ];
         assert!(<crate::cli::Cli as clap::Parser>::try_parse_from(valid_rex).is_ok());
+
+        let rex_port_without_interactive = [
+            "crucible",
+            "plan",
+            "run",
+            "--manifest",
+            "crucible.toml",
+            "--rex-port",
+            "7297",
+        ];
+        assert!(
+            <crate::cli::Cli as clap::Parser>::try_parse_from(rex_port_without_interactive)
+                .is_err()
+        );
     }
 }

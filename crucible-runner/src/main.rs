@@ -142,6 +142,7 @@ impl Dispatch for Commands {
             github: false,
             task_servers: Vec::new(),
             model_route: None,
+            kueue_tunnel_proxy: None,
         };
         if task.isolation == Some(Isolation::Worktree) {
             shell.run_in_prepared_worktree(task, job.inputs, job.deadline, job.lane)

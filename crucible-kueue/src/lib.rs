@@ -18,6 +18,7 @@ pub mod quantity;
 pub mod report;
 pub mod results;
 pub mod server;
+pub mod skill;
 pub mod status;
 pub mod task;
 pub mod tunnel;
