@@ -35,7 +35,17 @@ class Served:
 @pytest.fixture(scope="session")
 def served() -> Iterator[Served]:
     process = subprocess.Popen(
-        ["cargo", "run", "-q", "-p", "crucible-kueue-client", "--example", "serve"],
+        [
+            "cargo",
+            "run",
+            "-q",
+            "-p",
+            "crucible-kueue-client",
+            "--features",
+            "environments",
+            "--example",
+            "serve",
+        ],
         cwd=REPO,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -256,6 +266,22 @@ def test_results_from_a_server_that_collects_none_are_refused(
 
     assert asyncio.run(task()).status == "refused"
     assert not dest.exists()
+
+
+def test_environment_arguments_reach_the_server(served: Served) -> None:
+    client = Client(url=served.url, token=served.token)
+    with pytest.raises(ToolError) as short:
+        client.environment_create("kserve", "gpu", duration_seconds=60)
+    assert short.value.status == "refused"
+    policy = {
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "MutatingAdmissionPolicy",
+        "metadata": {"name": "crucible-kueue-host-ids"},
+    }
+    with pytest.raises(ToolError) as reserved:
+        client.environment_apply("kserve", [policy])
+    assert reserved.value.status == "refused"
+    assert "crucible-kueue-host-ids" in reserved.value.body["error"]
 
 
 @contextlib.contextmanager

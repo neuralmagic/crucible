@@ -441,6 +441,8 @@ const KUEUE_GROUP: &str = "kueue.x-k8s.io";
 /// The label the Red Hat build of Kueue manages a namespace's workloads under.
 const KUEUE_MANAGED_LABEL: &str = "kueue.openshift.io/managed";
 const VISIBILITY_GROUP: &str = "visibility.kueue.x-k8s.io";
+const ENVIRONMENT_GROUP: &str = "llm.redhat.com";
+const ENVIRONMENTS: &str = "llmworkloadenvironments";
 const WORKLOAD_VERBS: &[&str] = &["create", "get", "list", "patch", "delete"];
 
 /// Cluster-scoped reads (queue capacity and hardware are cluster facts) and the reviews that
@@ -459,6 +461,18 @@ fn cluster_role(authz: KubeAuthz) -> rbac::ClusterRole {
             &["create"],
         ),
     ];
+    if cfg!(feature = "kueue-environments") {
+        rules.push(rule(
+            &[KUEUE_GROUP],
+            &["localqueues", "workloads"],
+            &["get", "list"],
+        ));
+        rules.push(rule(
+            &[VISIBILITY_GROUP],
+            &["localqueues/pendingworkloads"],
+            &["get", "list"],
+        ));
+    }
     if authz == KubeAuthz::Openshift {
         rules.push(rule(&["user.openshift.io"], &["groups"], &["list"]));
     }
@@ -513,6 +527,10 @@ fn workload_cluster_role(cfg: &KueueCfg) -> rbac::ClusterRole {
                 rule(&[""], &["services"], &["get", "create"]),
             ]
             .into_iter()
+            .chain(environment_rule(&["create", "get", "list", "delete"]))
+            .chain(
+                cfg!(feature = "kueue-environments").then(|| rule(&[""], &["secrets"], &["get"])),
+            )
             .chain(copies)
             .collect(),
         ),
@@ -529,6 +547,11 @@ fn workload_binding(cfg: &KueueCfg, namespace: &KubeName) -> rbac::RoleBinding {
 }
 
 /// The group every run's token carries.
+/// Access to environments, in a build that serves them.
+fn environment_rule(verbs: &[&str]) -> Option<rbac::PolicyRule> {
+    cfg!(feature = "kueue-environments").then(|| rule(&[ENVIRONMENT_GROUP], &[ENVIRONMENTS], verbs))
+}
+
 const RUNS_GROUP: &str = "crucible:runs";
 
 /// Every verb crucible-kueue's access checks can ask of a caller, with Secret reads limited to
@@ -540,6 +563,9 @@ fn caller_cluster_role(cfg: &KueueCfg) -> rbac::ClusterRole {
         rule(&[""], &["pods", "pods/log", "events"], &["get", "list"]),
         rule(&[""], &["services"], &["create"]),
     ];
+    rules.extend(environment_rule(&[
+        "create", "get", "list", "update", "delete",
+    ]));
     if cfg.allowlist_profile == crate::deploy::profile::KueueAllowlist::Tenant {
         rules.push(rule(&[""], &["persistentvolumeclaims"], &["get"]));
     }
@@ -1157,6 +1183,54 @@ mod tests {
     }
 
     #[test]
+    fn environments_are_granted_only_by_a_build_with_the_feature() {
+        let rendered = docs(PROFILE);
+        let grants = |role: &str, group: &str, resource: &str, verb: &str| {
+            find(&rendered, "ClusterRole", role)["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| {
+                    let has = |key: &str, want: &str| {
+                        r[key]
+                            .as_array()
+                            .is_some_and(|v| v.iter().any(|v| v == want))
+                    };
+                    has("apiGroups", group) && has("resources", resource) && has("verbs", verb)
+                })
+        };
+        let on = cfg!(feature = "kueue-environments");
+        for (role, group, resource, verb) in [
+            (
+                "crucible-kueue-workloads",
+                ENVIRONMENT_GROUP,
+                ENVIRONMENTS,
+                "create",
+            ),
+            ("crucible-kueue-workloads", "", "secrets", "get"),
+            (
+                "crucible-kueue-caller",
+                ENVIRONMENT_GROUP,
+                ENVIRONMENTS,
+                "update",
+            ),
+            ("crucible-kueue-cluster", KUEUE_GROUP, "workloads", "list"),
+            (
+                "crucible-kueue-cluster",
+                VISIBILITY_GROUP,
+                "localqueues/pendingworkloads",
+                "get",
+            ),
+        ] {
+            assert_eq!(
+                grants(role, group, resource, verb),
+                on,
+                "{role} {resource} {verb}"
+            );
+        }
+    }
+
+    #[test]
     fn run_pull_secrets_has_the_controller_write_them_and_the_server_copy_them() {
         let plain = docs(PROFILE);
         assert!(!plain.iter().any(|d| {
@@ -1170,7 +1244,12 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|r| r["resources"] == serde_json::json!(["secrets"]))
+                .any(|r| {
+                    r["resources"] == serde_json::json!(["secrets"])
+                        && r["verbs"]
+                            .as_array()
+                            .is_some_and(|v| v.iter().any(|v| v == "create"))
+                })
         };
         assert!(!creates_secrets(&plain));
 
@@ -1501,6 +1580,9 @@ mod tests {
         let mut expected: Vec<(String, String)> = crucible_kueue_kinds()
             .into_iter()
             .chain([("", "services")])
+            .chain(
+                cfg!(feature = "kueue-environments").then_some((ENVIRONMENT_GROUP, ENVIRONMENTS)),
+            )
             .map(|(g, r)| (g.to_string(), r.to_string()))
             .collect();
         let mut granted_sorted = granted.clone();

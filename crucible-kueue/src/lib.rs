@@ -8,6 +8,8 @@ pub mod caller;
 pub mod collector;
 pub mod concurrency;
 pub mod config;
+#[cfg(feature = "environments")]
+pub mod environment;
 pub mod hardware;
 pub mod kinds;
 pub mod kueue;

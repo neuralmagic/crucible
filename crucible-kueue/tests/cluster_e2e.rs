@@ -19,6 +19,11 @@
 //! delete Secrets in the namespace, which stands in for the server's source namespace.
 //! The results test also needs CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE=<an image of this checkout's
 //! crucible-kueue the cluster can pull>, which it runs as the collector.
+//! The environment test needs the LLMWorkloadEnvironment operator with its Kueue integration on,
+//! and the e2e user able to create, update and delete llmworkloadenvironments in the namespace.
+//! The server reaches a guest at its in-cluster Service, so from outside the cluster set
+//! HTTPS_PROXY to a CONNECT proxy inside it (NO_PROXY the host API) and add
+//! `--features kube/http-proxy`.
 
 use crucible_mcp_auth::testing::{self, JwksServer};
 use rmcp::ServiceExt;
@@ -2339,4 +2344,130 @@ async fn files_over_the_servers_limit_are_listed_and_withheld() {
     )
     .await;
     assert_eq!(deleted["status"], "ok", "{deleted:#}");
+}
+
+#[cfg(feature = "environments")]
+#[tokio::test]
+#[ignore = "needs a cluster with Kueue and the LLMWorkloadEnvironment operator; see the module docs"]
+async fn a_job_in_an_environment_runs_in_its_guest_and_queues_on_the_host() {
+    let env = env();
+    let run = unique("e2e");
+    let url = serve(&env).await;
+    let agent = connect(&url, &submitter(&env, &run)).await.unwrap();
+    let name = unique("env");
+
+    let created = call(
+        &agent,
+        "environment_create",
+        json!({"name": name, "queue": env.queue, "duration_seconds": 1800}),
+    )
+    .await;
+    assert_eq!(created["status"], "ok", "{created:#}");
+
+    let start = Instant::now();
+    let ready = loop {
+        let s = call(&agent, "environment_status", json!({"name": name})).await;
+        assert_eq!(s["status"], "ok", "{s:#}");
+        eprintln!(
+            "  environment {name}: ready={} {}",
+            s["ready"], s["problems"]
+        );
+        if s["ready"] == true {
+            break s;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(600),
+            "environment {name} never became ready: {s:#}"
+        );
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    };
+    let backing = ready["backing_namespace"].as_str().unwrap().to_string();
+
+    let applied = call(
+        &agent,
+        "environment_apply",
+        json!({"name": name, "objects": [
+            {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "e2e"}, "data": {"k": "v"}}
+        ]}),
+    )
+    .await;
+    assert_eq!(applied["status"], "ok", "{applied:#}");
+    assert_eq!(applied["applied"][0]["namespace"], "default", "{applied:#}");
+    let reserved = call(
+        &agent,
+        "environment_apply",
+        json!({"name": name, "objects": [{
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingAdmissionPolicy",
+            "metadata": {"name": "crucible-kueue-host-ids"}
+        }]}),
+    )
+    .await;
+    assert_eq!(reserved["status"], "refused", "{reserved:#}");
+
+    let job = job("guest", "echo from-the-guest; id -u");
+    let plan = call(
+        &agent,
+        "workload_plan",
+        json!({"environment": name, "manifest": job}),
+    )
+    .await;
+    assert_eq!(plan["status"], "ok", "{plan:#}");
+    let submitted = call(
+        &agent,
+        "workload_submit",
+        json!({"environment": name, "manifest": job, "plan_hash": plan["plan_hash"]}),
+    )
+    .await;
+    assert_eq!(submitted["status"], "ok", "{submitted:#}");
+    assert!(
+        submitted.get("task_id").is_none_or(Value::is_null),
+        "{submitted:#}"
+    );
+
+    let start = Instant::now();
+    let finished = loop {
+        let s = call(
+            &agent,
+            "workload_status",
+            json!({"environment": name, "kind": "Job", "name": "guest"}),
+        )
+        .await;
+        assert_eq!(s["status"], "ok", "{s:#}");
+        eprintln!(
+            "  guest Job: {} {} {}",
+            s["phase"], s["workload_counts"], s["message"]
+        );
+        if s["phase"] == "finished" {
+            break s;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(600),
+            "the guest Job never finished: {s:#}"
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+    assert!(
+        workloads_total(&finished) > 0,
+        "the host's Kueue must have managed the guest's pod in {backing}: {finished:#}"
+    );
+
+    let logs = call(
+        &agent,
+        "workload_logs",
+        json!({"environment": name, "kind": "Job", "name": "guest"}),
+    )
+    .await;
+    assert_eq!(logs["status"], "ok", "{logs:#}");
+    assert!(logs.to_string().contains("from-the-guest"), "{logs:#}");
+
+    let deleted = call(
+        &agent,
+        "workload_delete",
+        json!({"environment": name, "kind": "Job", "name": "guest"}),
+    )
+    .await;
+    assert_eq!(deleted["status"], "ok", "{deleted:#}");
+    let gone = call(&agent, "environment_delete", json!({"name": name})).await;
+    assert_eq!(gone["status"], "ok", "{gone:#}");
 }

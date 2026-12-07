@@ -22,13 +22,14 @@ fn main() {
         }
     };
 
-    let generated = render_reference(&source);
+    let environments = env::var_os("CARGO_FEATURE_ENVIRONMENTS").is_some();
+    let generated = render_reference(&source, environments);
     if let Err(err) = fs::write(&out_path, generated) {
         panic!("writing {}: {err}", out_path.display());
     }
 }
 
-fn render_reference(source: &str) -> String {
+fn render_reference(source: &str, environments: bool) -> String {
     let lines: Vec<&str> = source.lines().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -75,7 +76,8 @@ fn render_reference(source: &str) -> String {
                         .trim();
                     let (doc, after_doc) = parse_docstring(&lines, i, 8);
                     i = after_doc;
-                    if !method_name.starts_with('_') || method_name == "__init__" {
+                    let public = !method_name.starts_with('_') || method_name == "__init__";
+                    if public && (environments || !method_name.starts_with("environment_")) {
                         methods.push((sig, doc));
                     }
                 } else {

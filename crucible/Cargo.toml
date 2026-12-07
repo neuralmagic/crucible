@@ -22,6 +22,9 @@ publish = ["dep:aws-config", "dep:aws-sdk-s3", "dep:aws-smithy-runtime-api", "de
 # The scored optimization loop (keep/discard over a judge), scoping, grounded ranking and PR
 # watching. Off by default: without it the binary is the playbook workflow engine.
 autoresearch = ["publish"]
+# `deploy kueue` grants the server and its callers what crucible-kueue's `environments` feature
+# needs: LLMWorkloadEnvironments, and cluster-wide reads of the queues in their backing namespaces.
+kueue-environments = ["crucible-kueue/environments"]
 
 [dependencies]
 anyhow.workspace = true

@@ -325,11 +325,12 @@ class _Tools(Generic[R]):
 
     def workload_plan(
         self,
-        queue: str,
+        queue: Optional[str],
         manifest: Json,
         namespace: Optional[str] = None,
         expose: Optional[list[int]] = None,
         results: Optional[str] = None,
+        environment: Optional[str] = None,
     ) -> R:
         return self.call(
             "workload_plan",
@@ -338,16 +339,18 @@ class _Tools(Generic[R]):
             namespace=namespace,
             expose=expose,
             results=results,
+            environment=environment,
         )
 
     def workload_submit(
         self,
-        queue: str,
+        queue: Optional[str],
         manifest: Json,
         plan_hash: str,
         namespace: Optional[str] = None,
         expose: Optional[list[int]] = None,
         results: Optional[str] = None,
+        environment: Optional[str] = None,
     ) -> R:
         return self.call(
             "workload_submit",
@@ -357,6 +360,7 @@ class _Tools(Generic[R]):
             namespace=namespace,
             expose=expose,
             results=results,
+            environment=environment,
         )
 
     def workload_status(
@@ -365,6 +369,7 @@ class _Tools(Generic[R]):
         name: str,
         *,
         namespace: Optional[str] = None,
+        environment: Optional[str] = None,
         detail: Optional[Detail] = None,
         until: Optional[Until] = None,
         timeout_seconds: Optional[int] = None,
@@ -374,6 +379,7 @@ class _Tools(Generic[R]):
             kind=kind,
             name=name,
             namespace=namespace,
+            environment=environment,
             detail=detail,
             until=until,
             timeout_seconds=timeout_seconds,
@@ -390,6 +396,7 @@ class _Tools(Generic[R]):
         name: str,
         *,
         namespace: Optional[str] = None,
+        environment: Optional[str] = None,
         pod: Optional[str] = None,
         container: Optional[str] = None,
         tail_lines: Optional[int] = None,
@@ -406,6 +413,7 @@ class _Tools(Generic[R]):
             kind=kind,
             name=name,
             namespace=namespace,
+            environment=environment,
             pod=pod,
             container=container,
             tail_lines=tail_lines,
@@ -441,7 +449,12 @@ class _Tools(Generic[R]):
         )
 
     def workload_scale(
-        self, kind: Kind, name: str, replicas: int, namespace: Optional[str] = None
+        self,
+        kind: Kind,
+        name: str,
+        replicas: int,
+        namespace: Optional[str] = None,
+        environment: Optional[str] = None,
     ) -> R:
         return self.call(
             "workload_scale",
@@ -449,22 +462,69 @@ class _Tools(Generic[R]):
             name=name,
             replicas=replicas,
             namespace=namespace,
+            environment=environment,
         )
 
     def workload_stop(
-        self, kind: Kind, name: str, namespace: Optional[str] = None
+        self,
+        kind: Kind,
+        name: str,
+        namespace: Optional[str] = None,
+        environment: Optional[str] = None,
     ) -> R:
-        return self.call("workload_stop", kind=kind, name=name, namespace=namespace)
+        return self.call(
+            "workload_stop", kind=kind, name=name, namespace=namespace, environment=environment
+        )
 
     def workload_resume(
-        self, kind: Kind, name: str, namespace: Optional[str] = None
+        self,
+        kind: Kind,
+        name: str,
+        namespace: Optional[str] = None,
+        environment: Optional[str] = None,
     ) -> R:
-        return self.call("workload_resume", kind=kind, name=name, namespace=namespace)
+        return self.call(
+            "workload_resume", kind=kind, name=name, namespace=namespace, environment=environment
+        )
 
     def workload_delete(
-        self, kind: Kind, name: str, namespace: Optional[str] = None
+        self,
+        kind: Kind,
+        name: str,
+        namespace: Optional[str] = None,
+        environment: Optional[str] = None,
     ) -> R:
-        return self.call("workload_delete", kind=kind, name=name, namespace=namespace)
+        return self.call(
+            "workload_delete", kind=kind, name=name, namespace=namespace, environment=environment
+        )
+
+    def environment_create(
+        self,
+        name: str,
+        queue: str,
+        duration_seconds: Optional[int] = None,
+        namespace: Optional[str] = None,
+    ) -> R:
+        return self.call(
+            "environment_create",
+            name=name,
+            queue=queue,
+            duration_seconds=duration_seconds,
+            namespace=namespace,
+        )
+
+    def environment_status(self, name: str, namespace: Optional[str] = None) -> R:
+        return self.call("environment_status", name=name, namespace=namespace)
+
+    def environment_apply(
+        self, name: str, objects: list[Json], namespace: Optional[str] = None
+    ) -> R:
+        return self.call(
+            "environment_apply", name=name, objects=objects, namespace=namespace
+        )
+
+    def environment_delete(self, name: str, namespace: Optional[str] = None) -> R:
+        return self.call("environment_delete", name=name, namespace=namespace)
 
 
 class AsyncClient(_Tools[Awaitable[Json]]):
@@ -549,6 +609,7 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         until: Until = "finished",
         *,
         namespace: Optional[str] = None,
+        environment: Optional[str] = None,
         timeout: float = 3600.0,
     ) -> Json:
         """Wait up to ``timeout`` seconds for the workload to reach ``until``.
@@ -560,7 +621,9 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         """
         try:
             return json.loads(
-                await self._native.wait(kind, name, until, namespace, timeout)
+                await self._native.wait(
+                    kind, name, until, namespace, environment, timeout
+                )
             )
         except NativeError as error:
             raise _raised(error) from None
@@ -855,6 +918,7 @@ class Client(_Tools[Json]):
         until: Until = "finished",
         *,
         namespace: Optional[str] = None,
+        environment: Optional[str] = None,
         timeout: float = 3600.0,
     ) -> Json:
         """Wait up to ``timeout`` seconds for the workload to reach ``until``.
@@ -865,7 +929,9 @@ class Client(_Tools[Json]):
         """
         try:
             return json.loads(
-                self._native.wait_blocking(kind, name, until, namespace, timeout)
+                self._native.wait_blocking(
+                    kind, name, until, namespace, environment, timeout
+                )
             )
         except NativeError as error:
             raise _raised(error) from None

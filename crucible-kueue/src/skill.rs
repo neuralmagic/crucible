@@ -54,6 +54,8 @@ struct Context<'a> {
     tolerations_allowed: bool,
     priority_class_allowed: bool,
     hardware: &'a [ClusterAccelerator],
+    environments: bool,
+    max_environments_per_run: usize,
 }
 
 pub fn render(cfg: &Config, kinds: &[WorkloadKind]) -> SkillBundle {
@@ -110,6 +112,8 @@ pub fn render(cfg: &Config, kinds: &[WorkloadKind]) -> SkillBundle {
         tolerations_allowed: lists.pod.contains("tolerations"),
         priority_class_allowed: lists.pod.contains("priorityClassName"),
         hardware: &cfg.cluster_hardware,
+        environments: cfg!(feature = "environments"),
+        max_environments_per_run: cfg.max_environments_per_run,
     };
     SkillBundle::render(&SPEC, &ctx).unwrap_or_else(|e| {
         tracing::error!(error = %e, "embedded crucible-kueue skill template failed to render");
@@ -193,6 +197,14 @@ mod tests {
         assert!(skill_md.contains("Provides RWO and RWOP"));
         assert!(skill_md.contains("NVIDIA-B200** (`nvidia.com/gpu`)"));
         assert!(skill_md.contains("expose: [port, ...]"));
+        assert_eq!(
+            skill_md.contains("## Environments") && skill_md.contains("up to 4 at a time"),
+            cfg!(feature = "environments")
+        );
+        assert_eq!(
+            sdk_md.contains("environment_create"),
+            cfg!(feature = "environments")
+        );
         assert!(!skill_md.contains("habana.ai/gaudi"));
         assert!(sdk_md.contains("results=\"/out\""));
         assert!(sdk_md.contains("log_file=\"server.log\""));

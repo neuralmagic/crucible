@@ -17,7 +17,8 @@ RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-to
     && rustup toolchain install \
     && cargo --version
 COPY . .
-RUN cargo build --release --locked -p crucible-kueue --bin crucible-kueue \
+ARG FEATURES=""
+RUN cargo build --release --locked -p crucible-kueue --bin crucible-kueue --features "$FEATURES" \
     && cp target/release/crucible-kueue /crucible-kueue \
     && scripts/check-fips-binary.sh /crucible-kueue
 

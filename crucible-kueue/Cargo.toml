@@ -13,6 +13,11 @@ path = "src/lib.rs"
 name = "crucible-kueue"
 path = "src/bin/crucible-kueue.rs"
 
+[features]
+# Disposable vcluster environments from the LLMWorkloadEnvironment operator: the `environment_*`
+# tools and the `environment` argument of the workload tools.
+environments = ["kube/derive"]
+
 [dependencies]
 anyhow.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

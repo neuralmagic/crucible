@@ -453,6 +453,7 @@ mod tests {
             kube_user: "crucible:run:crucible-loop-42".into(),
             namespace: Namespace::parse("team-a").unwrap(),
             pull_secrets: Vec::new(),
+            guest: None,
             served: Served::for_test(),
         }
     }

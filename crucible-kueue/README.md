@@ -8,7 +8,8 @@ cluster with a stock OIDC provider and plain RBAC.
 
 Tools: `whoami`, `queues_list`, `queue_describe`, `hardware_describe`, `workload_plan`,
 `workload_submit`, `workload_status`, `workload_list`, `workload_logs`, `workload_results`,
-`workload_stop`, `workload_resume`, `workload_scale`, `workload_delete`.
+`workload_stop`, `workload_resume`, `workload_scale`, `workload_delete`, `environment_create`,
+`environment_status`, `environment_apply`, `environment_delete`.
 
 Submittable kinds: batch/v1 Job, ray.io/v1 RayJob, leaderworkerset.x-k8s.io/v1 LeaderWorkerSet,
 apps/v1 Deployment, apps/v1 StatefulSet, jobset.x-k8s.io/v1alpha2 JobSet, kubeflow.org/v1
@@ -103,6 +104,65 @@ listed, not collected. The files are in the pod's log and are deleted with the p
 them before `finished_retention_seconds` passes, and before `workload_stop` or
 `workload_delete`. A Job that exceeds its `activeDeadlineSeconds` loses its pods and their
 files. `whoami` answers `results_max_bytes`, or null on a server that collects none.
+
+## Environments
+
+An environment is a disposable vcluster for running against a platform
+the cluster does not run: its own API server, CRDs and controllers in one host namespace, its pods
+on the host's nodes. The server provisions it through the LLMWorkloadEnvironment operator
+(`llm.redhat.com/v1alpha1`, mode `VCluster`) and reads the guest's kubeconfig on each call from
+the Secret the operator names in the object's status; it never answers it.
+
+Environments are compiled in only with the `environments` cargo feature (off by default): build
+the image with `--build-arg FEATURES=environments`, and render `crucible deploy kueue` from a
+`crucible` built with `kueue-environments` so the RBAC below is granted. Without the feature the
+`environment_*` tools are not served and the workload tools take no `environment`.
+
+- `environment_create {name, queue, duration_seconds}` creates one in the call's namespace; its
+  pods are admitted through `queue`'s ClusterQueue. With a concurrency policy loaded, `queue` only
+  picks the pool and the ClusterQueue is the run's own bounded one, so an environment's pods
+  count against the same run, workflow and team caps as its other workloads. Lifetimes run from
+  15 minutes to 12 hours (default 4); the operator deletes it at expiry.
+- A run's environment is stored as `<name>-<8 hex digits of its run id's digest>`, and every tool
+  takes the plain `name`. One run may hold several under different names, up to
+  `--max-environments-per-run` (default 4). A person's is stored under the name given.
+- The sandbox's SPIFFE ID is recorded on the object in the actor annotation, as on workloads.
+- `environment_status` answers the operator's conditions and expiry, and `ready` once the guest
+  answers and the backing namespace holds the operator's LocalQueue `default`. Otherwise
+  `problems` says why.
+- `environment_apply {name, objects}` server-side applies objects into the guest, in order, any
+  kind, stopping at the first refusal.
+- `environment_delete` deletes one this run created.
+- `workload_plan`, `workload_submit`, `workload_status`, `workload_logs`, `workload_scale`,
+  `workload_stop`, `workload_resume` and `workload_delete` take `environment`: the object is in the
+  guest's `default` namespace and the queue is the environment's. Queue positions and Kueue
+  Workloads are read in the backing namespace. A submit there creates no task, and `expose` is
+  refused.
+
+The operator labels the backing namespace for the host's Kueue and gives it a LocalQueue `default`,
+which Kueue assigns to every synced pod without a queue label, so the guest's pods are admitted and
+counted like any other with nothing in the guest cooperating. Before any write into a guest the
+server applies one MutatingAdmissionPolicy there, which removes `runAsUser` and `fsGroup` so the
+host assigns them and sets `HOME=/tmp` where a container has none. Objects named `crucible-kueue-*`
+are refused by `environment_apply`.
+
+A call in an environment is checked on the `llmworkloadenvironments` object: `get` to read, `update`
+to act, `create` (and the queue) to create, `delete` to delete. The host needs the operator with its
+Kueue integration on.
+
+What the server's service account needs beyond a build without environments:
+
+| Where | Resource | Verbs | Why |
+| --- | --- | --- | --- |
+| served namespaces | `llmworkloadenvironments.llm.redhat.com` | create, get, list, delete | the environment objects |
+| served namespaces | `secrets` | get | the guest kubeconfig the operator publishes beside the environment |
+| cluster-wide | `localqueues`, `workloads` (`kueue.x-k8s.io`) | get, list | backing namespaces are created per environment |
+| cluster-wide | `localqueues/pendingworkloads` (`visibility.kueue.x-k8s.io`) | get, list | queue position in a backing namespace |
+
+It creates no namespaces: the operator creates and deletes the backing namespace `env-<object
+name>`. Callers need `create`, `get`, `update` and `delete` on `llmworkloadenvironments` in the
+namespace. The operator admits only a ClusterQueue named in the landing namespace's
+`llm.redhat.com/allowed-cluster-queues` annotation.
 
 ## Tasks
 
