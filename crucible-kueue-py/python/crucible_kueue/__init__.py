@@ -45,6 +45,8 @@ __all__ = [
 ]
 
 ENV_TUNNEL_PROXY = "CRUCIBLE_KUEUE_TUNNEL_PROXY"
+ENV_CA_CERT = "CRUCIBLE_KUEUE_CA_CERT"
+_SERVICE_CA_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt"
 
 
 def _connect_request(target_host: str, target_port: int, parsed: urllib.parse.ParseResult) -> bytes:
@@ -323,12 +325,35 @@ def _environment_proxy_url(
     )
 
 
+def _resolve_ca_cert(
+    server: str, ca_cert: Optional[os.PathLike[str] | str]
+) -> Optional[str]:
+    if ca_cert is not None:
+        return os.fspath(ca_cert)
+    env_ca = os.environ.get(ENV_CA_CERT, "").strip()
+    if env_ca:
+        return env_ca
+    parsed = urllib.parse.urlsplit(server)
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme == "https"
+        and (host.endswith(".svc") or host.endswith(".svc.cluster.local"))
+        and os.path.isfile(_SERVICE_CA_PATH)
+    ):
+        return _SERVICE_CA_PATH
+    return None
+
+
 def _kubeconfig_payload(
     server: str,
     *,
     token: Optional[str],
     token_file: Optional[str],
+    ca_cert: Optional[str] = None,
 ) -> str:
+    cluster: dict[str, Any] = {"server": server}
+    if ca_cert is not None:
+        cluster["certificate-authority"] = ca_cert
     user: dict[str, Any] = {}
     if token_file is not None:
         user["tokenFile"] = token_file
@@ -338,7 +363,7 @@ def _kubeconfig_payload(
         "apiVersion": "v1",
         "kind": "Config",
         "current-context": "environment",
-        "clusters": [{"name": "environment", "cluster": {"server": server}}],
+        "clusters": [{"name": "environment", "cluster": cluster}],
         "users": [{"name": "crucible", "user": user}],
         "contexts": [
             {
@@ -357,12 +382,14 @@ def _environment_kubeconfig(
     namespace: Optional[str] = None,
     *,
     set_env: bool = True,
+    ca_cert: Optional[os.PathLike[str] | str] = None,
 ) -> Iterator[str]:
     server = _environment_proxy_url(native.url(), name, namespace)
     payload = _kubeconfig_payload(
         server,
         token=native.static_token(),
         token_file=native.token_file(),
+        ca_cert=_resolve_ca_cert(server, ca_cert),
     )
     fd, path = tempfile.mkstemp(prefix="crucible-env-", suffix=".kubeconfig")
     try:
@@ -941,6 +968,7 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         namespace: Optional[str] = None,
         *,
         set_env: bool = True,
+        ca_cert: Optional[os.PathLike[str] | str] = None,
     ) -> Iterator[str]:
         """Write a temporary kubeconfig pointing ``kubectl`` and ``helm`` at the
         authenticated Kubernetes API proxy for environment ``name``.
@@ -949,7 +977,7 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         is true, then restores it and deletes the temporary file on exit.
         """
         with _environment_kubeconfig(
-            self._native, name, namespace, set_env=set_env
+            self._native, name, namespace, set_env=set_env, ca_cert=ca_cert
         ) as path:
             yield path
 
@@ -1278,6 +1306,7 @@ class Client(_Tools[Json]):
         namespace: Optional[str] = None,
         *,
         set_env: bool = True,
+        ca_cert: Optional[os.PathLike[str] | str] = None,
     ) -> Iterator[str]:
         """Write a temporary kubeconfig pointing ``kubectl`` and ``helm`` at the
         authenticated Kubernetes API proxy for environment ``name``.
@@ -1286,6 +1315,6 @@ class Client(_Tools[Json]):
         is true, then restores it and deletes the temporary file on exit.
         """
         with _environment_kubeconfig(
-            self._native, name, namespace, set_env=set_env
+            self._native, name, namespace, set_env=set_env, ca_cert=ca_cert
         ) as path:
             yield path

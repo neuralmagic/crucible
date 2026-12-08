@@ -106,6 +106,11 @@ pub fn render(profile: &DeployProfile, opts: &RenderOpts, target: &KueueTarget) 
         )?;
     }
     push("ServiceAccount", yaml(&service_account(cfg)))?;
+    if cfg.tls {
+        for (what, obj) in cert_manager_objects(cfg) {
+            push(what, yaml(&obj))?;
+        }
+    }
     push(
         "Deployment",
         yaml(&deployment(
@@ -320,6 +325,14 @@ fn args(
             cfg.allowlist_profile.as_str().to_string(),
         ]);
     }
+    if cfg.tls {
+        args.extend([
+            "--tls-cert".to_string(),
+            format!("{}/tls.crt", KueueCfg::TLS_MOUNT_DIR),
+            "--tls-key".to_string(),
+            format!("{}/tls.key", KueueCfg::TLS_MOUNT_DIR),
+        ]);
+    }
     if jwks.scheme() == "http" {
         args.push("--insecure-jwks-http".to_string());
     }
@@ -339,6 +352,7 @@ fn deployment(
         http_get: Some(core::HTTPGetAction {
             path: Some("/healthz".to_string()),
             port: IntOrString::String(PORT_NAME.to_string()),
+            scheme: cfg.tls.then(|| "HTTPS".to_string()),
             ..Default::default()
         }),
         initial_delay_seconds: Some(initial),
@@ -388,6 +402,14 @@ fn deployment(
             }),
             ..Default::default()
         }),
+        volume_mounts: cfg.tls.then(|| {
+            vec![core::VolumeMount {
+                name: "tls".to_string(),
+                mount_path: KueueCfg::TLS_MOUNT_DIR.to_string(),
+                read_only: Some(true),
+                ..Default::default()
+            }]
+        }),
         ..Default::default()
     };
     Ok(apps::Deployment {
@@ -409,6 +431,16 @@ fn deployment(
                         name: pull_secret.to_string(),
                     }]),
                     containers: vec![container],
+                    volumes: cfg.tls.then(|| {
+                        vec![core::Volume {
+                            name: "tls".to_string(),
+                            secret: Some(core::SecretVolumeSource {
+                                secret_name: Some(KueueCfg::TLS_SECRET_NAME.to_string()),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }]
+                    }),
                     affinity,
                     ..Default::default()
                 }),
@@ -417,6 +449,87 @@ fn deployment(
         }),
         ..Default::default()
     })
+}
+
+fn cert_manager_objects(cfg: &KueueCfg) -> Vec<(&'static str, serde_json::Value)> {
+    let ns = cfg.namespace.as_str();
+    let short_host = format!("{}.{}.svc", KueueCfg::SERVICE_NAME, ns);
+    let full_host = cfg.service_host();
+    vec![
+        (
+            "self-signed Issuer",
+            serde_json::json!({
+                "apiVersion": "cert-manager.io/v1",
+                "kind": "Issuer",
+                "metadata": {
+                    "name": "crucible-kueue-selfsigned",
+                    "namespace": ns,
+                    "labels": labels(),
+                },
+                "spec": { "selfSigned": {} },
+            }),
+        ),
+        (
+            "CA Certificate",
+            serde_json::json!({
+                "apiVersion": "cert-manager.io/v1",
+                "kind": "Certificate",
+                "metadata": {
+                    "name": KueueCfg::TLS_CA_SECRET_NAME,
+                    "namespace": ns,
+                    "labels": labels(),
+                },
+                "spec": {
+                    "isCA": true,
+                    "commonName": KueueCfg::TLS_CA_SECRET_NAME,
+                    "secretName": KueueCfg::TLS_CA_SECRET_NAME,
+                    "privateKey": { "algorithm": "ECDSA", "size": 256 },
+                    "issuerRef": {
+                        "name": "crucible-kueue-selfsigned",
+                        "kind": "Issuer",
+                        "group": "cert-manager.io",
+                    },
+                },
+            }),
+        ),
+        (
+            "CA Issuer",
+            serde_json::json!({
+                "apiVersion": "cert-manager.io/v1",
+                "kind": "Issuer",
+                "metadata": {
+                    "name": KueueCfg::TLS_CA_SECRET_NAME,
+                    "namespace": ns,
+                    "labels": labels(),
+                },
+                "spec": {
+                    "ca": { "secretName": KueueCfg::TLS_CA_SECRET_NAME },
+                },
+            }),
+        ),
+        (
+            "TLS Certificate",
+            serde_json::json!({
+                "apiVersion": "cert-manager.io/v1",
+                "kind": "Certificate",
+                "metadata": {
+                    "name": KueueCfg::TLS_SECRET_NAME,
+                    "namespace": ns,
+                    "labels": labels(),
+                },
+                "spec": {
+                    "secretName": KueueCfg::TLS_SECRET_NAME,
+                    "dnsNames": [short_host, full_host],
+                    "privateKey": { "algorithm": "ECDSA", "size": 256 },
+                    "issuerRef": {
+                        "name": KueueCfg::TLS_CA_SECRET_NAME,
+                        "kind": "Issuer",
+                        "group": "cert-manager.io",
+                    },
+                },
+            }),
+        ),
+    ]
 }
 
 fn service(cfg: &KueueCfg) -> core::Service {
@@ -1684,5 +1797,31 @@ mod tests {
             cfg.service_host(),
             "crucible-kueue.crucible-system.svc.corp.example"
         );
+    }
+
+    #[test]
+    fn tls_renders_cert_manager_objects_and_https_url() {
+        let text = PROFILE.replace("kube_authz", "tls = true\n        kube_authz");
+        let prof = profile(&text);
+        let cfg = prof.kueue.as_ref().unwrap();
+        assert_eq!(
+            cfg.url(),
+            "https://crucible-kueue.crucible-system.svc.cluster.local:8850/mcp"
+        );
+        let yaml = render(
+            &prof,
+            &crate::deploy::RenderOpts::default(),
+            &KueueTarget {
+                cluster: Some("ocp"),
+                issuer: "https://controller.example",
+                platform: Some(Platform::Openshift),
+            },
+        )
+        .unwrap();
+        assert!(yaml.contains("kind: Issuer"));
+        assert!(yaml.contains("kind: Certificate"));
+        assert!(yaml.contains("crucible-kueue-tls"));
+        assert!(yaml.contains("--tls-cert"));
+        assert!(yaml.contains("scheme: HTTPS"));
     }
 }

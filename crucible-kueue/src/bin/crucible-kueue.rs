@@ -23,6 +23,20 @@ struct Cli {
     /// Listen address.
     #[arg(long, env = "CRUCIBLE_KUEUE_BIND", default_value = "0.0.0.0:8850")]
     bind: String,
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_TLS_CERT",
+        requires = "tls_key",
+        help = "PEM certificate chain for serving HTTPS."
+    )]
+    tls_cert: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_TLS_KEY",
+        requires = "tls_cert",
+        help = "PEM private key for serving HTTPS."
+    )]
+    tls_key: Option<PathBuf>,
     /// Kubeconfig context; unset uses in-cluster config or the current context.
     #[arg(long, env = "CRUCIBLE_KUEUE_CONTEXT")]
     context: Option<String>,
@@ -582,13 +596,40 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&cli.bind)
         .await
         .with_context(|| format!("binding {}", cli.bind))?;
-    tracing::info!(bind = %cli.bind, path = crucible_kueue::MCP_PATH, "serving");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .context("serving http")
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    match (cli.tls_cert, cli.tls_key) {
+        (Some(cert), Some(key)) => {
+            let tls_listener = crucible_kueue::tls::TlsListener::bind(
+                listener,
+                crucible_kueue::tls::TlsFiles { cert, key },
+            )
+            .context("configuring tls listener")?;
+            tracing::info!(
+                bind = %cli.bind,
+                path = crucible_kueue::MCP_PATH,
+                tls = true,
+                "serving"
+            );
+            axum::serve(tls_listener, app)
+                .with_graceful_shutdown(shutdown)
+                .await
+                .context("serving https")
+        }
+        _ => {
+            tracing::info!(
+                bind = %cli.bind,
+                path = crucible_kueue::MCP_PATH,
+                tls = false,
+                "serving"
+            );
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown)
+                .await
+                .context("serving http")
+        }
+    }
 }
 
 #[cfg(test)]

@@ -34,6 +34,7 @@ http = "1"
 k8s-openapi.workspace = true
 kube = { workspace = true, features = ["client", "openssl-tls"] }
 kube_quantity = "0.9"
+openssl = "0.10"
 rmcp = { workspace = true, features = ["server", "macros", "transport-streamable-http-server"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -42,6 +43,7 @@ tar = "0.4"
 toml = "0.8"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "signal"] }
+tokio-openssl = "0.6"
 moka = { workspace = true, features = ["future"] }
 url.workspace = true
 tracing = "0.1"

@@ -273,6 +273,8 @@ pub struct KueueCfg {
     pub tunnel_image: Option<String>,
     #[serde(default)]
     pub tunnel_port: Option<u16>,
+    #[serde(default)]
+    pub tls: bool,
 }
 
 impl KueueCfg {
@@ -332,6 +334,12 @@ fn default_cluster_domain() -> String {
 impl KueueCfg {
     pub const SERVICE_NAME: &str = "crucible-kueue";
     pub const PORT: u16 = 8850;
+    pub const TLS_SECRET_NAME: &str = "crucible-kueue-tls";
+    pub const TLS_CA_SECRET_NAME: &str = "crucible-kueue-ca";
+    pub const TLS_MOUNT_DIR: &str = "/etc/crucible-kueue/tls";
+    pub const TLS_CA_MOUNT_DIR: &str = "/etc/crucible-kueue/ca";
+    pub const TLS_CA_CERT_PATH: &str = "/etc/crucible-kueue/ca/ca.crt";
+    pub const ENV_CA_CERT: &str = "CRUCIBLE_KUEUE_CA_CERT";
 
     /// Whether a server runs on dispatch cluster `cluster`.
     pub fn serves(&self, cluster: &str) -> bool {
@@ -358,7 +366,8 @@ impl KueueCfg {
 
     /// The MCP endpoint URL handed to the loop pod.
     pub fn url(&self) -> String {
-        format!("http://{}:{}/mcp", self.service_host(), Self::PORT)
+        let scheme = if self.tls { "https" } else { "http" };
+        format!("{scheme}://{}:{}/mcp", self.service_host(), Self::PORT)
     }
 
     /// Where people's MCP clients reach the server on `cluster`: its `people_urls` entry, else
