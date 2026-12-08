@@ -3,7 +3,9 @@
 use crate::captured::{Captured, Opened};
 use crate::draft::Working;
 use crate::live::client::Dirs;
-use crate::live::reports::{build_report, build_runs_report, captured_file, file_on_disk};
+use crate::live::reports::{
+    build_report, build_runs_report, captured_file, download, file_on_disk,
+};
 use crate::live::shape::{epoch, landed_label};
 use crate::live::{DropOutcome, Form, Target, draft_id};
 use crate::net::{Connection, within};
@@ -71,6 +73,12 @@ pub(in crate::live) enum Action {
         size: u64,
         settled: bool,
     },
+    /// Fetch one file a run captured and save it into `dir`.
+    Download {
+        run: String,
+        key: String,
+        dir: PathBuf,
+    },
     Revisions(Wanted),
     /// Build a run's report from its pack's plugin, as the text the pack holds, and the files it
     /// captured.
@@ -112,6 +120,7 @@ pub(in crate::live) enum Reply {
         result: Result<DropOutcome, String>,
     },
     File(Opened),
+    Downloaded(Result<PathBuf, String>),
     Revisions(Revisions),
     Report(Built<crate::report::Wanted>),
     RunsReport(Built<WantedRuns>),
@@ -192,6 +201,9 @@ impl Action {
             } => {
                 Reply::File(captured_file(&c, dirs.files.as_deref(), run, key, size, settled).await)
             }
+            Action::Download { run, key, dir } => {
+                Reply::Downloaded(download(&c, &run, &key, &dir).await)
+            }
             Action::Revisions(wanted) => Reply::Revisions(Revisions {
                 result: read_revisions(&c, &wanted).await,
                 wanted,
@@ -254,6 +266,7 @@ impl Action {
                     },
                 })
             }
+            Action::Download { .. } => Reply::Downloaded(Err(why)),
             Action::Revisions(wanted) => Reply::Revisions(Revisions {
                 wanted,
                 result: Err(why),

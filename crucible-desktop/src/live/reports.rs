@@ -7,7 +7,7 @@ use crate::live::shape::captured_files;
 use crate::net::{Connection, within};
 use crate::report::{Gathered, Ready, WantedRuns};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 
 /// The plugin at `path` in a pack, from its `text`, loaded through what `reporting` keeps.
@@ -320,6 +320,18 @@ pub(in crate::live) fn file_on_disk(
         disk: Some(disk),
     };
     Some((opened, length))
+}
+
+/// Fetch one captured file and save it into `dir`, beside whatever is there.
+pub(in crate::live) async fn download(
+    c: &Connection,
+    run: &str,
+    key: &str,
+    dir: &Path,
+) -> Result<PathBuf, String> {
+    let bytes = within("the file", c.client.run_file(run, key)).await?;
+    crate::captured::save_new(dir, key, &bytes)
+        .map_err(|error| format!("saving {key} into {}: {error}", dir.display()))
 }
 
 /// Fetch one captured file and keep a copy under `files`.

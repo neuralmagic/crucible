@@ -148,6 +148,7 @@ pub(crate) fn init() -> App {
         opening: None,
         pack_md_source: false,
         run_file: None,
+        files_menu: None,
         files_md_source: false,
         files_html_source: false,
         html_preview_error: None,

@@ -5,8 +5,8 @@ use crate::draft::Working;
 use crate::live::action::{Action, Msg, Reply, Reporting};
 use crate::live::fetcher::Fetcher;
 use crate::live::{
-    Base, DraftPack, Dropped, Finished, Launched, LiveDetail, LiveView, Prepared, Reran, Snapshot,
-    Synced, Target,
+    Base, Downloaded, DraftPack, Dropped, Finished, Launched, LiveDetail, LiveView, Prepared,
+    Reran, Snapshot, Synced, Target,
 };
 use crate::net::{Connector, Down, Task};
 use crate::report::WantedRuns;
@@ -121,6 +121,9 @@ impl Shared {
                 });
             }
             Reply::File(opened) => self.snapshot.file = Some(opened),
+            Reply::Downloaded(result) => {
+                self.snapshot.downloaded = Some(Downloaded { seq, result })
+            }
             Reply::Revisions(revisions) => self.snapshot.revisions = Some(Arc::new(revisions)),
             Reply::Report(built) => self.snapshot.report = Some(Arc::new(built)),
             Reply::RunsReport(built) => self.snapshot.runs_report = Some(Arc::new(built)),
@@ -287,6 +290,15 @@ impl Client {
             key: key.to_string(),
             size,
             settled,
+        });
+    }
+
+    /// Save the file `run` captured under `key` into `dir`.
+    pub fn download(&self, run: &str, key: &str, dir: PathBuf) {
+        self.start(Action::Download {
+            run: run.to_string(),
+            key: key.to_string(),
+            dir,
         });
     }
 

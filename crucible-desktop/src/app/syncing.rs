@@ -32,6 +32,7 @@ impl App {
         self.answer_draft(snapshot.synced);
         self.answer_drop(snapshot.dropped);
         self.answer_file(snapshot.file);
+        self.answer_download(snapshot.downloaded);
         self.answer_report(snapshot.report);
         if let Some(built) = snapshot.runs_report {
             self.remote.runs_ask.answer(built);

@@ -212,7 +212,7 @@ fn content(kind: PaneKind, pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El
             .child(graph::graph_view(pane, app, p))
             .children(tube(app)),
         PaneKind::Data => data::data_view(pane, app, p),
-        PaneKind::Files => files::files_view(pane, app, p),
+        PaneKind::Files => files::files_view(pane, app, p, layer),
         PaneKind::Transcript => transcript::transcript_view(pane, app, p),
         PaneKind::Compare => compare::compare_view(pane, app, p),
         PaneKind::Pack => pack::pack_view(

@@ -133,6 +133,46 @@ pub fn cache_path(dir: &Path, run: &str, key: &str) -> PathBuf {
     path
 }
 
+/// Where downloaded files go: the user's Downloads folder.
+pub fn downloads_dir() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("HOME")?).join("Downloads"))
+}
+
+/// Write `bytes` into `dir` under the last segment of `key`, or under the first numbered name
+/// (`report (1).md`) no file there holds. Never overwrites a file.
+pub fn save_new(dir: &Path, key: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind, Write};
+    const TRIES: u32 = 1000;
+    let name = Path::new(key)
+        .file_name()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, format!("{key} names no file")))?;
+    std::fs::create_dir_all(dir)?;
+    for n in 0..TRIES {
+        let path = dir.join(numbered(Path::new(name), n));
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => return file.write_all(bytes).map(|()| path),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(Error::new(
+        ErrorKind::AlreadyExists,
+        format!("{} and {TRIES} numbered names are taken", name.display()),
+    ))
+}
+
+/// The `n`th name to try for `name`: `report.md`, then `report (1).md`, `report (2).md`.
+fn numbered(name: &Path, n: u32) -> PathBuf {
+    let Some(stem) = name.file_stem().filter(|_| n > 0) else {
+        return name.to_path_buf();
+    };
+    let stem = stem.to_string_lossy();
+    PathBuf::from(match name.extension() {
+        Some(ext) => format!("{stem} ({n}).{}", ext.to_string_lossy()),
+        None => format!("{stem} ({n})"),
+    })
+}
+
 fn safe(segment: &str) -> String {
     segment
         .chars()
@@ -234,7 +274,9 @@ fn indent(json: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use crate::captured::{Body, Captured, Kind, by_owner, cache_path, display, size_label};
+    use crate::captured::{
+        Body, Captured, Kind, by_owner, cache_path, display, save_new, size_label,
+    };
 
     const LISTING: &str = include_str!("../fixtures/run-files/listing.json");
     const REPORT: &str = include_str!("../fixtures/run-files/climb/report.json");
@@ -373,5 +415,20 @@ mod tests {
         assert_eq!(path, root.join("run_1").join("etc").join("passwd"));
         let path = cache_path(root, "r", "climb[kern1]/best.patch");
         assert!(path.ends_with("r/climb[kern1]/best.patch"));
+    }
+
+    #[test]
+    fn a_download_takes_the_next_free_name_and_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved: Vec<_> = ["one", "two", "three"]
+            .iter()
+            .map(|body| save_new(dir.path(), "report/results/report.md", body.as_bytes()).unwrap())
+            .collect();
+        let names: Vec<_> = saved.iter().map(|p| p.file_name().unwrap()).collect();
+        assert_eq!(names, ["report.md", "report (1).md", "report (2).md"]);
+        assert_eq!(std::fs::read_to_string(&saved[0]).unwrap(), "one");
+        let bare = save_new(dir.path(), "task/LICENSE", b"x").unwrap();
+        assert_eq!(bare, dir.path().join("LICENSE"));
+        assert!(save_new(dir.path(), "task/..", b"x").is_err());
     }
 }

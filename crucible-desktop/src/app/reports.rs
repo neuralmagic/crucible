@@ -321,6 +321,7 @@ impl App {
     pub fn pick_file(&mut self, key: &str) {
         self.run_file = Some(key.to_string());
         self.remote.file_sent = None;
+        self.remote.downloaded = None;
     }
 
     pub(crate) fn answer_file(&mut self, file: Option<captured::Opened>) {
@@ -337,6 +338,27 @@ impl App {
             self.remote.file_diff.set_files(rune_kit::diff::parse(text));
         }
         self.remote.opened_file = file;
+    }
+
+    /// Save the file `run` captured under `key` into the user's Downloads folder.
+    pub fn download_file(&mut self, run: &str, key: &str) {
+        self.files_menu = None;
+        match captured::downloads_dir() {
+            Some(dir) => self.remote.live_client.download(run, key, dir),
+            None => {
+                self.remote.downloaded = Some(Err(
+                    "HOME is not set, so there is no Downloads folder".into(),
+                ));
+            }
+        }
+    }
+
+    pub(crate) fn answer_download(&mut self, downloaded: Option<crate::live::Downloaded>) {
+        let Some(downloaded) = downloaded.filter(|d| d.seq > self.remote.downloaded_seen) else {
+            return;
+        };
+        self.remote.downloaded_seen = downloaded.seq;
+        self.remote.downloaded = Some(downloaded.result);
     }
 
     /// Open the fetched captured file's copy on disk in the user's editor.
