@@ -45,7 +45,10 @@ each output kind. The vocabulary is closed, and the engine version defines it: `
 `gpu-capture`. These are manifest errors: a kind outside the vocabulary, a declaration
 without a count, an unlimited target (`*` or `**`, fixed or open), and a scope for any
 target. An open target names a scope and can bind to a workflow parameter. In that case, the
-target of the write must be equal to the run value of that parameter. Undeclared kinds get
+target of the write must be equal to the run value of that parameter. A count can also bind
+to an int workflow parameter that declares a `max` (`count = { param = "batch_size" }`). The
+run's count is then the value of that parameter for the run, and the `max` is the count that
+`crucible check` and the exposure show before launch. Undeclared kinds get
 their values from a documented default table in the engine. Every default has a count, and
 no default has an open target.
 

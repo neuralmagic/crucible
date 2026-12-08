@@ -25,14 +25,23 @@ pub(crate) struct FrozenProjection {
     pub(crate) bounds: Option<crate::outputs::RunBounds>,
 }
 
-/// Resolve the frozen manifest's output bounds and capability disclosure for a run.
+/// Resolve the frozen manifest's output bounds and capability disclosure for a run whose workflow
+/// is resolved, so a parameter-bound count reads the value the run bound.
 pub(crate) fn frozen_projection(
     m: &manifest::Manifest,
+    manifest_dir: &Path,
     pr_repo: Option<&str>,
     params: &std::collections::BTreeMap<String, String>,
     session_log: &Path,
 ) -> Result<FrozenProjection> {
-    let bounds = run_bounds(&m.outputs, &m.build, pr_repo, params);
+    let declared =
+        manifest::outputs::declared_params(&m.outputs, m.workflow.as_ref(), manifest_dir)?;
+    let unbound = std::collections::BTreeMap::new();
+    let counts = manifest::outputs::CountParams {
+        declared: &declared,
+        run: Some(m.workflow.as_ref().map_or(&unbound, |w| &w.params)),
+    };
+    let bounds = run_bounds(&m.outputs, &m.build, pr_repo, params, counts)?;
     crate::openshell::git::write_bounds(&bounds)?;
     Ok(FrozenProjection {
         broker_env: broker_bounds_env(&bounds, session_log)?,
@@ -47,12 +56,14 @@ pub(crate) fn run_bounds(
     builds: &std::collections::BTreeMap<String, forge::spec::BuildSpec>,
     pr_repo: Option<&str>,
     params: &std::collections::BTreeMap<String, String>,
-) -> crate::outputs::RunBounds {
+    counts: manifest::outputs::CountParams<'_>,
+) -> Result<crate::outputs::RunBounds> {
     let defaults = manifest::outputs::default_targets(pr_repo, builds);
-    crate::outputs::RunBounds::new(
-        manifest::outputs::resolve(outputs, &defaults),
+    Ok(crate::outputs::RunBounds::new(
+        manifest::outputs::resolve(outputs, &defaults, counts)
+            .context("resolving the run's [outputs] bounds")?,
         params.clone(),
-    )
+    ))
 }
 
 /// Project the run's resolved output bounds into the environment the broker child reads.
@@ -367,6 +378,7 @@ pub(crate) fn prep_plan_runner_with_params(
     // Before the workspace clone: crucible-git reads the draft-pr bound to authorize it.
     let frozen = frozen_projection(
         m,
+        &loaded.manifest_dir,
         m.publish.as_ref().and_then(|p| p.pr_repo.as_deref()),
         &manifest::launch::split(params).0,
         &p.session_log,
@@ -971,7 +983,12 @@ mod tests {
         .expect("manifest parses");
         let params =
             std::collections::BTreeMap::from([("issue_key".to_string(), "PROJ-9".to_string())]);
-        let bounds = run_bounds(&m.outputs, &m.build, None, &params);
+        let declared = crate::plan::starlark::params::Params::default();
+        let counts = manifest::outputs::CountParams {
+            declared: &declared,
+            run: None,
+        };
+        let bounds = run_bounds(&m.outputs, &m.build, None, &params, counts).expect("resolves");
         let env =
             broker_bounds_env(&bounds, Path::new("/run/state/session.jsonl")).expect("projects");
         let get = |k: &str| {
@@ -1000,6 +1017,81 @@ mod tests {
             get(crucible_contract::outputs::ENV_SESSION_LOG),
             "/run/state/session.jsonl"
         );
+    }
+
+    #[test]
+    fn a_param_bound_count_projects_the_launchs_value_to_every_mediation_point() {
+        let dir = tempdir("param-bound-count");
+        fs::write(
+            dir.join("workflow.star"),
+            "params = {\"batch_size\": {\"type\": \"int\", \"default\": 2, \"min\": 1, \"max\": 8}}\n\
+             t = command(name = \"t\", run = \"true\")\nworkflow(type = \"playbook\", tasks = [t])\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("crucible.toml"),
+            r#"
+            [agent]
+            backend = "command"
+            agent_cmd = "true"
+            goal = "g"
+            [workflow]
+            type = "playbook"
+            file = "workflow.star"
+            [outputs.draft-pr]
+            count = { param = "batch_size" }
+            target = { fixed = "o/r" }
+            "#,
+        )
+        .unwrap();
+        let manifest_path = dir.join("crucible.toml");
+        let draft_pr_count = |supplied: &[(&str, &str)]| {
+            let supplied: std::collections::BTreeMap<String, String> = supplied
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let loaded = crate::plan::setup::load(&manifest_path, None, &supplied)?;
+            let frozen = frozen_projection(
+                &loaded.manifest,
+                &loaded.manifest_dir,
+                None,
+                &supplied,
+                &dir.join("session.jsonl"),
+            )?;
+            let (_, outputs) = frozen
+                .broker_env
+                .iter()
+                .find(|(name, _)| name == crucible_contract::outputs::ENV_OUTPUTS)
+                .expect("projected");
+            let resolved: crucible_contract::outputs::ResolvedOutputs =
+                serde_json::from_str(outputs).expect("the broker reads what the engine wrote");
+            let projected = resolved
+                .get(crucible_contract::outputs::OutputKind::DraftPr)
+                .expect("declared")
+                .count;
+            let mut tally = crate::outputs::OutputTally::new(frozen.bounds.expect("bounds"), None);
+            let admitted = std::iter::repeat_with(|| {
+                tally.admit(
+                    "test",
+                    crucible_contract::outputs::OutputKind::DraftPr,
+                    Some("o/r"),
+                )
+            })
+            .take(10)
+            .take_while(Result::is_ok)
+            .count();
+            assert_eq!(admitted, usize::try_from(projected).expect("fits"));
+            anyhow::Ok(projected)
+        };
+        assert_eq!(draft_pr_count(&[("batch_size", "3")]).expect("resolves"), 3);
+        assert_eq!(
+            draft_pr_count(&[]).expect("resolves"),
+            2,
+            "the declared default"
+        );
+        let err = draft_pr_count(&[("batch_size", "9")]).expect_err("over the max");
+        assert!(format!("{err:#}").contains("batch_size"), "{err:#}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A playbook with no upstream repository: the engine creates the workspace, lands the injects,

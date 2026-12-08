@@ -546,7 +546,11 @@ fn outputs_mermaid(g: &dto::RunGraph) -> String {
             .as_ref()
             .map(|t| format!("<br/>{}", t.render()))
             .unwrap_or_default();
-        out.push_str(&format!("  {id}([\"{} x{}{target}\"])\n", o.kind, o.count));
+        out.push_str(&format!(
+            "  {id}([\"{} x{}{target}\"])\n",
+            o.kind,
+            o.count_label().replace('<', "#lt;").replace('>', "#gt;")
+        ));
         match o.attached_to.as_deref() {
             Some(task) => out.push_str(&format!("  {} --> {id}\n", node_id(task))),
             None => {
@@ -596,7 +600,7 @@ fn output_line(o: &dto::GraphOutput) -> String {
         .as_deref()
         .map(|t| format!("  (from {t})"))
         .unwrap_or_else(|| "  (sink)".to_string());
-    format!("  {} x{}{target}{from}\n", o.kind, o.count)
+    format!("  {} x{}{target}{from}\n", o.kind, o.count_label())
 }
 
 /// Mermaid node ids can't carry the punctuation a task name can, so they're sanitized. The label
@@ -2353,11 +2357,17 @@ mod tests {
             serde_json::from_str(
                 r#"[{"kind":"draft-pr","count":1,
                      "target":{"kind":"address","address":"owner/repo"},"attached_to":"publish"},
-                    {"kind":"gpu-capture","count":2,"target":null,"attached_to":null}]"#,
+                    {"kind":"gpu-capture","count":2,"target":null,"attached_to":null},
+                    {"kind":"tracker-comment","count":8,"count_param":"batch_size","target":null,
+                     "attached_to":"publish"}]"#,
             )
             .expect("outputs parse"),
         );
         let out = graph("0192run", &g);
+        assert!(
+            out.contains("tracker-comment x<batch_size, max 8>  (from publish)"),
+            "{out}"
+        );
         assert!(
             out.contains("draft-pr x1 -> owner/repo  (from publish)"),
             "{out}"
@@ -2373,6 +2383,10 @@ mod tests {
         assert!(
             mermaid.contains("t_publish --> o_1"),
             "an unattached bound hangs off the plan's sink: {mermaid}"
+        );
+        assert!(
+            mermaid.contains("o_2([\"tracker-comment x#lt;batch_size, max 8#gt;\"])"),
+            "{mermaid}"
         );
     }
 

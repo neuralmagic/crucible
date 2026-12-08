@@ -7,6 +7,7 @@
 
 use crate::manifest::{CompositeManifest, Manifest, OutputsCfg, is_composite};
 use crate::outputs::{OutputTally, RunBounds};
+use crate::plan::starlark::params::Params;
 use anyhow::{Context, Result};
 use crucible_contract::outputs::{ENV_SESSION_LOG, OutputKind};
 
@@ -85,7 +86,7 @@ pub fn run(args: BuildArgs) -> Result<()> {
         let gh = spec.github.as_ref().context(
             "github-actions build has no [github] table (should have failed manifest validation)",
         )?;
-        let mut tally = dispatch_tally(&loaded);
+        let mut tally = dispatch_tally(&loaded)?;
         return run_github(&args, spec, gh, &provided, &mut tally);
     }
 
@@ -343,15 +344,22 @@ struct LoadedBuilds {
     builds: BTreeMap<String, BuildSpec>,
     default_repo: DefaultRepo,
     outputs: OutputsCfg,
+    declared_params: Params,
 }
 
 fn load_builds(path: &Path) -> Result<LoadedBuilds> {
     if is_composite(path) {
         let m = CompositeManifest::load(path)?;
+        let declared_params = crate::manifest::outputs::declared_params(
+            &m.outputs,
+            m.workflow.as_ref(),
+            &crate::manifest::manifest_dir(path),
+        )?;
         Ok(LoadedBuilds {
             builds: m.build,
             default_repo: None,
             outputs: m.outputs,
+            declared_params,
         })
     } else {
         let m = Manifest::load(path)?;
@@ -364,10 +372,16 @@ fn load_builds(path: &Path) -> Result<LoadedBuilds> {
                     .map_or_else(|| "main".to_string(), ToString::to_string),
             )
         });
+        let declared_params = crate::manifest::outputs::declared_params(
+            &m.outputs,
+            m.workflow.as_ref(),
+            &crate::manifest::manifest_dir(path),
+        )?;
         Ok(LoadedBuilds {
             builds: m.build,
             default_repo,
             outputs: m.outputs,
+            declared_params,
         })
     }
 }
@@ -375,24 +389,30 @@ fn load_builds(path: &Path) -> Result<LoadedBuilds> {
 /// The mediation point a refused dispatch is recorded against on the session log.
 const TOOL: &str = "crucible build";
 
-/// The pack's `[outputs]` folded onto the engine default table.
-fn dispatch_bounds(loaded: &LoadedBuilds) -> RunBounds {
+/// The pack's `[outputs]` folded onto the engine default table. A dispatch has no run values, so a
+/// parameter-bound count is its parameter's declared max.
+fn dispatch_bounds(loaded: &LoadedBuilds) -> Result<RunBounds> {
     let defaults = crate::manifest::outputs::default_targets(None, &loaded.builds);
-    RunBounds::new(
-        crate::manifest::outputs::resolve(&loaded.outputs, &defaults),
+    let counts = crate::manifest::outputs::CountParams {
+        declared: &loaded.declared_params,
+        run: None,
+    };
+    Ok(RunBounds::new(
+        crate::manifest::outputs::resolve(&loaded.outputs, &defaults, counts)
+            .context("resolving the dispatch's [outputs] bounds")?,
         BTreeMap::new(),
-    )
+    ))
 }
 
 /// This dispatch's tally, recording onto the session log the run projected
 /// (`BROKER_SESSION_LOG`); a dispatch outside a run has none.
-fn dispatch_tally(loaded: &LoadedBuilds) -> OutputTally {
+fn dispatch_tally(loaded: &LoadedBuilds) -> Result<OutputTally> {
     let session_log = std::env::var(ENV_SESSION_LOG)
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    OutputTally::new(dispatch_bounds(loaded), session_log)
+    Ok(OutputTally::new(dispatch_bounds(loaded)?, session_log))
 }
 
 /// `--dep name=digest_ref` pairs into a map; errors on a malformed entry.
@@ -594,6 +614,7 @@ mod tests {
             builds: m.build,
             default_repo: None,
             outputs: m.outputs,
+            declared_params: Params::default(),
         }
     }
 
@@ -601,7 +622,7 @@ mod tests {
     fn a_dispatch_beyond_the_declared_count_is_refused() {
         let loaded =
             loaded("[outputs.workflow-dispatch]\ncount = 1\ntarget = { fixed = \"o/r\" }\n");
-        let mut tally = OutputTally::new(dispatch_bounds(&loaded), None);
+        let mut tally = OutputTally::new(dispatch_bounds(&loaded).expect("resolves"), None);
         assert!(
             tally
                 .admit(TOOL, OutputKind::WorkflowDispatch, Some("o/r"))
@@ -616,7 +637,7 @@ mod tests {
     #[test]
     fn a_dispatch_outside_the_resolved_target_is_refused_naming_both() {
         let loaded = loaded("");
-        let mut tally = OutputTally::new(dispatch_bounds(&loaded), None);
+        let mut tally = OutputTally::new(dispatch_bounds(&loaded).expect("resolves"), None);
         let err = tally
             .admit(TOOL, OutputKind::WorkflowDispatch, Some("evil/r"))
             .expect_err("a repo outside the resolved target");
@@ -640,7 +661,10 @@ mod tests {
         let _ = std::fs::remove_file(&log);
         let loaded =
             loaded("[outputs.workflow-dispatch]\ncount = 0\ntarget = { fixed = \"o/r\" }\n");
-        let mut tally = OutputTally::new(dispatch_bounds(&loaded), Some(log.clone()));
+        let mut tally = OutputTally::new(
+            dispatch_bounds(&loaded).expect("resolves"),
+            Some(log.clone()),
+        );
         assert!(
             tally
                 .admit(TOOL, OutputKind::WorkflowDispatch, Some("o/r"))

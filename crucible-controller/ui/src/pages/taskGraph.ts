@@ -76,6 +76,8 @@ export type OutputSource = 'manifest' | 'engine-default' | 'unknown';
 export interface OutputNode {
   kind: string;
   count: number;
+  /// The workflow param whose run value is the count; `count` is then its declared max.
+  countParam: string | null;
   target: OutputTarget | null;
   attachedTo: string | null;
   undeclared: boolean;
@@ -545,6 +547,7 @@ export function runGraphView(source: RunGraphSource): RunGraphView {
     outputs.set(UNDECLARED_OUTPUTS, {
       kind: 'outputs undeclared',
       count: 0,
+      countParam: null,
       target: null,
       attachedTo: null,
       undeclared: true,
@@ -557,6 +560,7 @@ export function runGraphView(source: RunGraphSource): RunGraphView {
     const node: OutputNode = {
       kind: output.kind,
       count: output.count,
+      countParam: output.count_param ?? null,
       target: output.target ?? null,
       attachedTo: output.attached_to ?? null,
       undeclared: false,

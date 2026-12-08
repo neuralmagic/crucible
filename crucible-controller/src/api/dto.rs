@@ -586,7 +586,10 @@ impl OutputSourceDto {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct GraphOutputDto {
     pub kind: String,
+    /// The most writes a run may spend: the declared count, or `count_param`'s declared max.
     pub count: u32,
+    /// The workflow param whose run value is the count, when the pack bound one.
+    pub count_param: Option<String>,
     /// Null for a kind that addresses nothing.
     pub target: Option<OutputTargetDto>,
     /// The task that spends this bound. Null attaches it to the graph's sink.
@@ -631,6 +634,7 @@ impl From<(&crate::playbooks::exposure::ExposureOutput, &[TaskName])> for GraphO
         GraphOutputDto {
             kind: output.kind.clone(),
             count: output.count,
+            count_param: output.count_param.clone(),
             target: output.target.as_ref().map(OutputTargetDto::from),
             attached_to: crate::runs::model::producing_task(&output.kind, tasks).cloned(),
             source: OutputSourceDto::parse(output.source.as_deref()),

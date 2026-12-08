@@ -213,7 +213,11 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
                 variant,
             } => {
                 let m = manifest::Manifest::load_frozen_variant(manifest, variant.as_ref())?;
-                let exposure = crate::exposure::compute(&m, pr_repo.as_deref());
+                let exposure = crate::exposure::compute(
+                    &m,
+                    &manifest::manifest_dir(manifest),
+                    pr_repo.as_deref(),
+                )?;
                 println!("{}", serde_json::to_string_pretty(&exposure)?);
                 Ok(())
             }

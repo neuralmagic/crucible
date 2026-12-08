@@ -54,7 +54,11 @@ impl OutputTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ExposureOutput {
     pub kind: String,
+    /// The most writes a run may spend: the declared count, or `count_param`'s declared max.
     pub count: u32,
+    /// The workflow param whose run value is the count, when the pack bound one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_param: Option<String>,
     #[serde(default)]
     pub target: Option<OutputTarget>,
     /// Where the bound came from (`manifest`, an engine default). Absent on older documents.
@@ -63,11 +67,16 @@ pub struct ExposureOutput {
 }
 
 impl ExposureOutput {
-    /// The one-line presentation form: `draft-pr x1 -> owner/repo`.
+    /// The one-line presentation form: `draft-pr x1 -> owner/repo`, or `draft-pr x<batch, max 8>`
+    /// for a param-bound count.
     pub fn line(&self) -> String {
+        let count = match &self.count_param {
+            Some(param) => format!("<{param}, max {}>", self.count),
+            None => self.count.to_string(),
+        };
         match &self.target {
-            Some(target) => format!("{} x{} -> {}", self.kind, self.count, target.render()),
-            None => format!("{} x{}", self.kind, self.count),
+            Some(target) => format!("{} x{count} -> {}", self.kind, target.render()),
+            None => format!("{} x{count}", self.kind),
         }
     }
 }
@@ -361,7 +370,9 @@ pub fn extract(
     }
     let loaded = crucible::manifest::Manifest::load_variant(&manifest, variant)
         .map_err(|e| ExtractError::Refused(format!("{e:#}")))?;
-    let computed = crucible::exposure::compute(&loaded, pr_repo.filter(|r| !r.is_empty()));
+    let computed =
+        crucible::exposure::compute(&loaded, pack_root, pr_repo.filter(|r| !r.is_empty()))
+            .map_err(|e| ExtractError::Refused(format!("{e:#}")))?;
     let value = serde_json::to_value(&computed).context("encoding the computed exposure")?;
     Exposure::from_value(value).map_err(ExtractError::Internal)
 }
@@ -558,6 +569,48 @@ mod tests {
     }
 
     #[test]
+    fn a_param_bound_count_presents_its_param_and_a_maxless_one_refuses_registration() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let root = pack(
+            dir.path(),
+            r#"
+            [agent]
+            backend = "command"
+            agent_cmd = "true"
+            goal = "g"
+            [workflow]
+            type = "playbook"
+            file = "workflow.star"
+            [outputs.draft-pr]
+            count = { param = "batch_size" }
+            target = { fixed = "o/r" }
+            "#,
+        );
+        let workflow = |spec: &str| {
+            std::fs::write(
+                root.join("workflow.star"),
+                format!("params = {{\"batch_size\": {spec}}}\n"),
+            )
+            .expect("workflow")
+        };
+        workflow(r#"{"type": "int", "default": 2, "min": 1, "max": 8}"#);
+        let exposure = extract(root, None, None).expect("extracts");
+        assert!(
+            exposure
+                .output_lines()
+                .contains(&"draft-pr x<batch_size, max 8> -> o/r".to_string()),
+            "{:?}",
+            exposure.output_lines()
+        );
+        workflow(r#"{"type": "int", "default": 2}"#);
+        let err = extract(root, None, None).expect_err("no ceiling");
+        assert!(
+            matches!(&err, ExtractError::Refused(m) if m.contains("declares no max")),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn a_pack_the_engine_cannot_load_is_refused() {
         let dir = tempfile::tempdir().expect("scratch");
         let err = extract(dir.path(), None, None).expect_err("no manifest");
@@ -584,6 +637,7 @@ mod tests {
         let output = |kind: &str| ExposureOutput {
             kind: kind.to_string(),
             count: 1,
+            count_param: None,
             target: None,
             source: None,
         };
