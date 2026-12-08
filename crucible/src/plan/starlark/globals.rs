@@ -537,6 +537,9 @@ fn dispatch<'v>(
     match call(function, args, kwargs, state, &at) {
         Ok(value) => Ok(alloc(heap, value)),
         Err(error) => {
+            if let Some(name) = &broken {
+                state.mark_broken(name, error.message());
+            }
             state.record(error);
             Ok(failed(heap))
         }

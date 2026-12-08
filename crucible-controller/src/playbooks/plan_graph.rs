@@ -108,6 +108,10 @@ pub struct GraphNodeDto {
     pub command: Option<String>,
     #[serde(default)]
     pub call: Option<CallDto>,
+    #[serde(default)]
+    pub broken: bool,
+    #[serde(default)]
+    pub errors: Vec<String>,
 }
 
 /// One dependency, from producer to consumer. The join and required flags are the consumer's:
@@ -138,6 +142,8 @@ pub struct WorkflowGraphDto {
     pub result: Option<String>,
     pub nodes: Vec<GraphNodeDto>,
     pub edges: Vec<GraphEdgeDto>,
+    #[serde(default)]
+    pub sketched: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -303,6 +309,8 @@ pub fn graph_from_compiled(compiled: &[u8]) -> Result<WorkflowGraphDto, String> 
                 (TaskKind::Call, Some(alias), Some(target)) => Some(CallDto { alias, target }),
                 _ => None,
             },
+            broken: false,
+            errors: Vec::new(),
         })
         .collect();
 
@@ -311,7 +319,32 @@ pub fn graph_from_compiled(compiled: &[u8]) -> Result<WorkflowGraphDto, String> 
         result: plan.result,
         nodes,
         edges,
+        sketched: false,
     })
+}
+
+pub fn graph_from_sketch(
+    sketch: &crucible::plan::starlark::Sketch,
+) -> Result<WorkflowGraphDto, String> {
+    let encoded = serde_json::to_vec(&serde_json::json!({
+        "type": "playbook",
+        "task": sketch.tasks,
+    }))
+    .map_err(|e| format!("encoding sketched plan as JSON: {e}"))?;
+    let mut graph = graph_from_compiled(&encoded)?;
+    graph.sketched = true;
+    let broken: std::collections::BTreeSet<&str> =
+        sketch.broken.iter().map(|name| name.0.as_str()).collect();
+    for node in &mut graph.nodes {
+        node.broken = broken.contains(node.name.as_str());
+        if let Some(errors) = sketch
+            .task_errors
+            .get(&crucible::plan::ir::TaskName(node.name.clone()))
+        {
+            node.errors = errors.clone();
+        }
+    }
+    Ok(graph)
 }
 
 #[cfg(test)]

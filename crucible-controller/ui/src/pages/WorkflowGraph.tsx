@@ -90,6 +90,7 @@ export interface WorkflowGraphProps {
   links?: ReadonlyMap<string, NodeLinks>;
   /// What each route node or route instance decided, keyed by its name.
   decisions?: ReadonlyMap<string, RouteDecision[]>;
+  onPickTask?: (name: string) => void;
   className?: string;
 }
 
@@ -267,6 +268,9 @@ function TaskCard({ id }: NodeProps) {
   const spread = view.fanoutState.get(node.name) ?? null;
   const links = view.links.get(node.name) ?? null;
   const ran = runtime === null ? null : runtimeLine(runtime);
+  const broken = node.broken === true;
+  const nodeErrors = node.errors ?? [];
+  const brokenTip = nodeErrors.length > 0 ? nodeErrors.join('\n') : broken ? 'does not compile' : undefined;
   const ports = PORTS[view.direction];
 
   return (
@@ -276,6 +280,8 @@ function TaskCard({ id }: NodeProps) {
         type="button"
         data-task={node.name}
         data-status={runtime?.status}
+        data-broken={broken ? 'true' : undefined}
+        title={brokenTip}
         aria-pressed={view.picked === node.name}
         onClick={() => view.onPick(node.name)}
         onFocus={(event) => {
@@ -295,6 +301,7 @@ function TaskCard({ id }: NodeProps) {
           advisory ? 'border border-dashed border-rule-hard' : 'border border-ink-3',
           route && !advisory && 'border-double border-[3px]',
           laid.isResult && 'border-2 border-ink',
+          broken && 'border-red',
           runtime !== null && MARK_BORDER[statusMark(runtime)],
           view.picked === node.name && 'outline-2 outline-offset-2 outline-blue'
         )}
@@ -333,7 +340,20 @@ function TaskCard({ id }: NodeProps) {
             </span>
           )}
           {runtime !== null && <StatusDot runtime={runtime} />}
+          {runtime === null && broken && (
+            <span
+              aria-hidden
+              title={brokenTip}
+              className="inline-block size-2 shrink-0 rounded-full bg-red"
+            />
+          )}
         </span>
+
+        {nodeErrors.length > 0 && (
+          <span title={brokenTip} className="block truncate font-mono text-label text-red">
+            {nodeErrors[0]}
+          </span>
+        )}
 
         {runs !== null && (
           <span title={runs} className="block truncate font-mono text-label text-ink-2">
@@ -464,6 +484,9 @@ function TaskPill({ laid }: { laid: LaidOutNode }) {
   const runtime = view.runtime.get(node.name) ?? null;
   const ran = runtime === null ? null : runtimeLine(runtime);
   const chip = pillChip(view.links.get(node.name) ?? null);
+  const broken = node.broken === true;
+  const nodeErrors = node.errors ?? [];
+  const brokenTip = nodeErrors.length > 0 ? nodeErrors.join('\n') : broken ? 'does not compile' : undefined;
   const ports = PORTS[view.direction];
 
   return (
@@ -473,6 +496,8 @@ function TaskPill({ laid }: { laid: LaidOutNode }) {
         type="button"
         data-task={node.name}
         data-status={runtime?.status}
+        data-broken={broken ? 'true' : undefined}
+        title={brokenTip}
         aria-pressed={view.picked === node.name}
         onClick={() => view.onPick(node.name)}
         onFocus={(event) => {
@@ -489,6 +514,7 @@ function TaskPill({ laid }: { laid: LaidOutNode }) {
           'flex h-full w-full items-center gap-1.5 overflow-hidden bg-raised px-2.5 text-left font-mono leading-none',
           advisory ? 'border border-dashed border-rule-hard' : 'border border-ink-3',
           laid.isResult && 'border-2 border-ink',
+          broken && 'border-red',
           runtime !== null && MARK_BORDER[statusMark(runtime)],
           view.picked === node.name && 'outline-2 outline-offset-2 outline-blue'
         )}
@@ -692,6 +718,7 @@ function TaskPanel({ laid, runtime, spread, decisions, runId, onClose }: TaskPan
           <p className="m-0 font-mono text-micro tracking-label text-ink-3 uppercase">
             {badgeFor(node)}
             {laid.isResult ? ' · result' : ''}
+            {node.broken ? ' · broken' : ''}
             {runtime === null ? '' : ` · ${runtime.status}`}
           </p>
           <p className="m-0 font-mono text-data-lg break-words text-ink">{node.name}</p>
@@ -706,6 +733,18 @@ function TaskPanel({ laid, runtime, spread, decisions, runId, onClose }: TaskPan
       </header>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
+        {(node.errors?.length ?? 0) > 0 && (
+          <div className="mb-3 grid gap-1.5">
+            {(node.errors ?? []).map((message) => (
+              <pre
+                key={message}
+                className="m-0 overflow-x-auto border border-red bg-paper px-2 py-1.5 font-mono text-data whitespace-pre-wrap text-red"
+              >
+                {message}
+              </pre>
+            ))}
+          </div>
+        )}
         <dl className="m-0 grid grid-cols-[104px_1fr] gap-x-3 gap-y-1">
           {rows.map((row) => (
             <div key={row.label} className="contents">
@@ -749,6 +788,7 @@ function GraphCanvas({
   fanoutState,
   links,
   decisions,
+  onPickTask,
   className,
 }: WorkflowGraphProps) {
   const marker = useId().replace(/:/g, '');
@@ -857,7 +897,10 @@ function GraphCanvas({
       lit: traced === null ? null : (layout.ancestry.get(traced) ?? new Set([traced])),
       picked,
       onTrace: setTraced,
-      onPick: setPicked,
+      onPick: (name: string) => {
+        setPicked(name);
+        onPickTask?.(name);
+      },
     };
   }, [
     direction,
@@ -871,6 +914,7 @@ function GraphCanvas({
     hoveredEdge,
     traced,
     picked,
+    onPickTask,
   ]);
 
   // The canvas changes size when a divider is dragged, the rail collapses, or the window resizes;
