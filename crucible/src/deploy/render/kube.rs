@@ -5457,6 +5457,7 @@ mod tests {
                 ),
                 grant("", "persistentvolumeclaims", &[], &["get"]),
                 grant("", "secrets", &[], &["create", "delete"]),
+                grant("", "configmaps", &[], &["create", "delete", "get"]),
             ])
         );
         assert_eq!(
