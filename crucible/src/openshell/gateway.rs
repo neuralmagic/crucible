@@ -1305,7 +1305,9 @@ fn write_config(
             Path::new("/etc/crucible-kueue/ca/ca.crt")
                 .is_file()
                 .then(|| "/etc/crucible-kueue/ca/ca.crt".to_string())
-        });
+        })
+        .map(|src| stage_additional_ca_bundle(Path::new(&src), &dir))
+        .transpose()?;
     let rendered = gateway_toml_with_ca(
         GATEWAY_PORT,
         driver,
@@ -1320,6 +1322,15 @@ fn write_config(
     }
     std::fs::write(&path, rendered).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
+}
+
+fn stage_additional_ca_bundle(src: &Path, dir: &Path) -> Result<String> {
+    let pem = std::fs::read(src)
+        .with_context(|| format!("reading additional CA bundle {}", src.display()))?;
+    let staged = dir.join("additional-ca-bundle.pem");
+    std::fs::write(&staged, pem)
+        .with_context(|| format!("staging additional CA bundle {}", staged.display()))?;
+    Ok(staged.to_string_lossy().into_owned())
 }
 
 /// Poll `cond` every 250ms until true or `timeout` elapses. Returns whether it became true.
@@ -2174,5 +2185,23 @@ mod tests {
         assert!(
             timeout(REMOTE_HEALTH_WAIT).starts_with("gateway did not become healthy within 120s\n")
         );
+    }
+
+    #[test]
+    fn staging_the_additional_ca_bundle_dereferences_symlinks_to_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.pem");
+        let link = dir.path().join("ca.crt");
+        let pem = b"-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n";
+        std::fs::write(&target, pem).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let staged = stage_additional_ca_bundle(&link, &out_dir).unwrap();
+        let meta = std::fs::symlink_metadata(&staged).unwrap();
+        assert!(meta.file_type().is_file());
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(std::fs::read(&staged).unwrap(), pem);
     }
 }
