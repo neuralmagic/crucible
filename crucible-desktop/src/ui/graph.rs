@@ -4,7 +4,8 @@
 
 use std::collections::HashMap;
 
-use rune::{Color, El, Tx, col, el, icon, row, text};
+use rune::{Color, Drag, El, Tx, col, el, icon, row, text};
+use rune_kit::zoom_pan::CanvasBounds;
 use rune_kit::{
     Button, ButtonVariant, Canvas, ControlSize, FindBar, IconButton, IconButtonVariant,
     SegmentedControl,
@@ -75,7 +76,7 @@ pub(crate) fn graph_view(pane: &Pane, app: &App, p: &Paint) -> El {
     style.line = p.c.border_strong;
     style.text = p.c.text_base;
     style.muted = p.c.text_muted;
-    let decorate = |target: &rune_mermaid::Target, spot: El| {
+    let spot_for = |target: &rune_mermaid::Target, spot: El| {
         let pointer = |spot: El, help: String| spot.cursor(rune::Cursor::Pointer).help(help);
         match target {
             rune_mermaid::Target::Node(id) => match graph_node(pane.tasks, id) {
@@ -137,6 +138,10 @@ pub(crate) fn graph_view(pane: &Pane, app: &App, p: &Paint) -> El {
                 None => spot,
             },
         }
+    };
+    let decorate = |target: &rune_mermaid::Target, spot: El| {
+        spot_for(target, spot)
+            .on_drag(|app: &mut App, d: &mut Drag, tx: &mut Tx| app.run.camera.handle_drag(d, tx))
     };
     let model = rune_mermaid::prepare_drawing(
         &source,
@@ -210,6 +215,7 @@ fn canvas(
     .min_scale(0.2)
     .max_scale(4.0)
     .grows(true)
+    .bounds(CanvasBounds::Unbounded)
     .build(&app.run.camera, pane);
     col()
         .key(CANVAS)

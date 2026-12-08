@@ -1,0 +1,71 @@
+diff --git a/crates/rune-kit/src/zoom_pan/canvas.rs b/crates/rune-kit/src/zoom_pan/canvas.rs
+index ecd55e789..58673fb37 100644
+--- a/crates/rune-kit/src/zoom_pan/canvas.rs
++++ b/crates/rune-kit/src/zoom_pan/canvas.rs
+@@ -39,6 +39,7 @@ pub struct Canvas<S> {
+     min_scale: f32,
+     max_scale: f32,
+     grows: bool,
++    bounds: CanvasBounds,
+ }
+ 
+ impl<S: 'static> Canvas<S> {
+@@ -65,6 +66,7 @@ impl<S: 'static> Canvas<S> {
+             min_scale: g.min_scale,
+             max_scale: g.max_scale,
+             grows: g.grows,
++            bounds: g.bounds,
+         }
+     }
+ 
+@@ -107,6 +109,13 @@ impl<S: 'static> Canvas<S> {
+         self
+     }
+ 
++    /// How far a pan may take the content: [`CanvasBounds::Bounded`] by default, which keeps
++    /// content that fits centred; [`CanvasBounds::Unbounded`] lets any content drag anywhere.
++    pub fn bounds(mut self, bounds: CanvasBounds) -> Self {
++        self.bounds = bounds;
++        self
++    }
++
+     /// The pane, `size` points (as the app measured it, e.g. with `Cx::layout_size`). It fills
+     /// its parent's width and grows in a column.
+     pub fn build(self, zoom: &ZoomPan, size: [f32; 2]) -> El {
+@@ -117,7 +126,7 @@ impl<S: 'static> Canvas<S> {
+             min_scale: self.min_scale,
+             max_scale: self.max_scale,
+             grows: self.grows,
+-            bounds: CanvasBounds::Bounded,
++            bounds: self.bounds,
+         });
+         let content = match self.body {
+             Body::El(e) => e,
+diff --git a/crates/rune-kit/src/zoom_pan/tests.rs b/crates/rune-kit/src/zoom_pan/tests.rs
+index 9a7d38331..3d1a06c80 100644
+--- a/crates/rune-kit/src/zoom_pan/tests.rs
++++ b/crates/rune-kit/src/zoom_pan/tests.rs
+@@ -118,3 +118,23 @@ fn touch_wheel_claims_zero_delta_and_clamped_pans_while_mouse_wheel_declines() {
+     assert!(!z.handle_wheel(WheelEvent::new(10.0, 0.0).at(160.0, 240.0), &mut Tx::default()));
+     assert!(z.handle_wheel(WheelEvent::new(10.0, 0.0).at(160.0, 240.0).phase(GesturePhase::Moved).touch(true), &mut Tx::default()));
+ }
++
++#[test]
++fn an_unbounded_canvas_pans_content_that_fits_and_a_bounded_one_keeps_it_centred() {
++    struct App { zoom: ZoomPan }
++    let pan = |bounds| {
++        let mut s = App { zoom: ZoomPan::new() };
++        let _ = super::Canvas::new(|s: &mut App| &mut s.zoom, [100.0, 100.0], rune::el())
++            .bounds(bounds)
++            .build(&s.zoom, [400.0, 400.0]);
++        let before = s.zoom.content_rect();
++        let moved = s.zoom.pan_by([20.0, -10.0], &mut Tx::default());
++        (moved, before, s.zoom.content_rect())
++    };
++    let (moved, before, after) = pan(CanvasBounds::Unbounded);
++    assert!(moved);
++    assert!(close(after[0] - before[0], 20.0) && close(after[1] - before[1], -10.0));
++    let (moved, before, after) = pan(CanvasBounds::Bounded);
++    assert!(!moved);
++    assert_eq!(before, after);
++}
