@@ -72,11 +72,14 @@ fn mount(volume: &str, path: &str, read_only: bool) -> core::VolumeMount {
 }
 
 /// Add the `crucible-git` container when the run is granted the `git` server. The token is mounted
-/// only when the run binds one; without it no call gets a token.
+/// only when the run binds one; without it no call gets a token. `playbook` is the playbook a
+/// launch runs, which only the controller may name: it widens follow-up writes to pull requests
+/// labelled with it.
 pub fn add(
     pod: &mut core::Pod,
     secret: &str,
     delivery: &crate::secrets::deliver::Delivery,
+    playbook: Option<&str>,
 ) -> Result<(), SidecarError> {
     let Some(server) = granted(delivery)? else {
         return Ok(());
@@ -141,6 +144,9 @@ pub fn add(
     ]
     .map(String::from)
     .to_vec();
+    if let Some(playbook) = playbook {
+        args.extend(["--playbook".to_string(), playbook.to_string()]);
+    }
     let mut mounts = vec![
         mount(SHARED_VOLUME, git::SHARED_DIR, true),
         mount(CA_VOLUME, git::CA_DIR, false),
@@ -223,4 +229,59 @@ pub fn add(
             ..Default::default()
         });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::runs::workpod::git_sidecar::add;
+    use crate::secrets::deliver::Delivery;
+    use crucible_contract::agent_servers::{
+        AgentServer, ENV_AGENT_SERVERS, GitSite, LocalServer, ServerName, Transport,
+    };
+    use k8s_openapi::api::core::v1 as core;
+
+    fn sidecar_args(playbook: Option<&str>) -> Vec<String> {
+        let mut pod = core::Pod {
+            metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                name: Some("crucible-run-test".to_string()),
+                ..Default::default()
+            },
+            spec: Some(core::PodSpec {
+                containers: vec![core::Container {
+                    name: "loop".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let servers = vec![AgentServer {
+            name: ServerName::parse("git").unwrap(),
+            url: crucible_contract::git::URL.to_string(),
+            scopes: vec!["git.read".to_string()],
+            transport: Transport::Local(LocalServer::Git(Box::new(GitSite {
+                run_issuer: "https://issuer.test=https://issuer.test/jwks.json".to_string(),
+            }))),
+        }];
+        let delivery = Delivery {
+            plain_env: vec![(
+                ENV_AGENT_SERVERS.to_string(),
+                serde_json::to_string(&servers).unwrap(),
+            )],
+            ..Default::default()
+        };
+        add(&mut pod, "crucible-run-test-secrets", &delivery, playbook).unwrap();
+        let init = pod.spec.unwrap().init_containers.unwrap();
+        init[0].args.clone().unwrap()
+    }
+
+    #[test]
+    fn a_playbook_launch_names_its_playbook_to_crucible_git_and_a_loop_run_names_none() {
+        let args = sidecar_args(Some("kernel-sanitizer"));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--playbook", "kernel-sanitizer"])
+        );
+        assert!(!sidecar_args(None).iter().any(|a| a == "--playbook"));
+    }
 }

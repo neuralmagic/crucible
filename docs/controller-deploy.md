@@ -518,8 +518,13 @@ needs no credential (`http://host.openshell.internal:8853/git/<owner>/<repo>.git
 The credential goes only as far as the run's `[outputs.draft-pr]` bound allows, a personal access
 token included, however much more its owner could reach: reads of a bound or
 public repository; pushes, and opening a pull request (spending the bound's count), on a bound one;
-labels, reviewers and edits on pull requests the run opened. GraphQL is parsed and scoped field by
-field the same way. A task's request carrying a credential of its own, such as the engine's own
+labels, reviewers, comments and edits on a bound repository's pull requests the run opened. A
+playbook launch may also follow up over REST on a pull request an earlier run opened, when GitHub
+shows it labelled both `crucible:<playbook>` (the playbook that opened it) and
+`crucible:bot-editable` (consent); a human removes `crucible:bot-editable` to take the pull request
+over. The controller names the playbook to `crucible-git`; the run cannot. GraphQL is parsed and
+scoped field by field the same way, and its follow-up mutations reach only pull requests the run
+opened. A task's request carrying a credential of its own, such as the engine's own
 clone or publish push, is relayed with it untouched, and one carrying none that the bound does not
 lend the token to goes out anonymously, so public downloads work as they would without
 `crucible-git`. The pod needs the safe sysctl

@@ -35,14 +35,46 @@ struct Loaded {
     params: BTreeMap<String, String>,
 }
 
+/// The playbook a run is a launch of, as the controller names it: a registry id.
+#[derive(Debug, Clone)]
+pub struct Playbook(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "playbook {0:?} is not a registry id: lowercase letters, digits and '-', not starting with '-'"
+)]
+pub struct BadPlaybook(String);
+
+impl std::str::FromStr for Playbook {
+    type Err = BadPlaybook;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let slug = s
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        match slug && !s.is_empty() && !s.starts_with('-') {
+            true => Ok(Self(s.to_string())),
+            false => Err(BadPlaybook(s.to_string())),
+        }
+    }
+}
+
+impl Playbook {
+    /// The label naming this playbook as the one that opened a pull request.
+    pub fn label(&self) -> String {
+        format!("crucible:{}", self.0)
+    }
+}
+
 pub struct Allow {
     file: PathBuf,
+    playbook: Option<Playbook>,
     loaded: OnceCell<Option<Loaded>>,
     opened: AtomicU32,
     created: Mutex<Created>,
 }
 
-/// The pull requests this run opened, the only ones its follow-up writes may touch.
+/// The pull requests this run opened.
 #[derive(Default)]
 struct Created {
     numbers: HashSet<(String, u64)>,
@@ -50,9 +82,10 @@ struct Created {
 }
 
 impl Allow {
-    pub fn new(file: PathBuf) -> Self {
+    pub fn new(file: PathBuf, playbook: Option<Playbook>) -> Self {
         Self {
             file,
+            playbook,
             loaded: OnceCell::new(),
             opened: AtomicU32::new(0),
             created: Mutex::new(Created::default()),
@@ -84,6 +117,11 @@ impl Allow {
             path: self.file.display().to_string(),
             reason,
         }
+    }
+
+    /// The playbook this run is a launch of, from the controller; `None` for any other run.
+    pub fn playbook(&self) -> Option<&Playbook> {
+        self.playbook.as_ref()
     }
 
     /// Whether the run may reach `repo` (`owner/name`).
