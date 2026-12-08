@@ -1,14 +1,15 @@
 //! The Data pane: what reaches the selected task from each dependency, what the pack says it
 //! emits, and what it emitted.
 
-use rune::{El, ScrollSpec, Tx, col, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize};
+use rune::{El, ScrollSpec, col, icon, row, text};
+use rune_kit::ControlSize;
 use rune_theme_opencode::icons as oc;
 use serde_json::Value;
 
 use crate::App;
 use crate::inspect::{self, Check, Flow, Inspect, Pick, Via};
 use crate::session::TaskView;
+use crate::ui::copy;
 use crate::ui::tasks::{label_ink, section, state_label, state_mark};
 use crate::ui::{Paint, Pane, tag};
 
@@ -294,10 +295,11 @@ pub(crate) fn json_box(tree: El, p: &Paint) -> El {
 
 fn copy_button(label: &str, value: &Value, key: &str, p: &Paint) -> El {
     let pretty = serde_json::to_string_pretty(value).unwrap_or_default();
-    Button::new(label)
-        .variant(ButtonVariant::Neutral)
+    copy(pretty, key, p)
+        .show_label(true)
+        .label(label)
+        .copied_label("Copied")
         .control_size(ControlSize::Small)
-        .on_press_tx(move |_: &mut App, tx: &mut Tx| tx.copy(pretty.clone()))
         .build(p.k)
         .key(key.to_string())
 }

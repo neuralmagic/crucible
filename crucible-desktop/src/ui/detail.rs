@@ -6,6 +6,7 @@ use crate::model::{PackView, Verdict};
 use crate::pack::PackFiles;
 use crate::session::TaskState;
 use crate::settings::LogFont;
+use crate::ui::copy;
 use crate::ui::settings::settings_pane;
 use crate::ui::sidebar::{draft_meta, verdict_color, verdict_icon};
 use crate::ui::{
@@ -15,7 +16,7 @@ use crate::ui::{
 };
 use crate::{App, Backend, MAX_TIME, Selection};
 use crucible_contract::session::TaskStatus;
-use rune::{Color, El, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, El, TextStyle, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Menu, MenuItem, Placement,
     RollingText, Spinner,
@@ -467,11 +468,9 @@ fn cancel_note(app: &App, p: &Paint) -> Option<El> {
 fn link_button(app: &App, p: &Paint) -> Option<El> {
     let url = app.link_here(None)?.url();
     Some(
-        IconButton::new(&oc::COPY)
-            .variant(IconButtonVariant::GhostMuted)
+        copy(url.clone(), "copy-link", p)
             .label("Copy link")
-            .help(url.clone())
-            .on_press_tx(move |_: &mut App, tx: &mut Tx| tx.copy(url.clone()))
+            .help(url)
             .build(p.k)
             .key("copy-link"),
     )

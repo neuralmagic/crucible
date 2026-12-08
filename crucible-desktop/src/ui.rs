@@ -50,7 +50,7 @@ mod webhook_form;
 
 use rune::{Color, Cx, El, Icon, TextStyle, Tx, el, icon, row, text};
 
-use rune_kit::{IconButton, IconButtonVariant, Kit, Palette, StateColors};
+use rune_kit::{CopyButton, Kit, Palette, StateColors};
 use rune_theme_opencode::icons as oc;
 
 use crate::logline::LogLine;
@@ -84,6 +84,7 @@ struct Paint {
     tune: crate::tune::Tune,
     /// What app-set text sizes are multiplied by.
     text: f32,
+    copied: std::collections::HashSet<String>,
 }
 
 impl Paint {
@@ -132,7 +133,25 @@ fn palette(app: &App, cx: &Cx<App>) -> Paint {
         inset: cx.titlebar_inset(),
         tune: crate::tune::Tune::read(&app.knobs),
         text: app.settings.text_size.factor(),
+        copied: app
+            .copied
+            .iter()
+            .filter(|(_, state)| state.is_copied())
+            .map(|(key, _)| key.clone())
+            .collect(),
     }
+}
+
+fn copy(value: String, key: &str, p: &Paint) -> CopyButton {
+    let key = key.to_string();
+    CopyButton::new(value)
+        .copied(p.copied.contains(&key))
+        .on_copy(move |app: &mut App, tx: &mut Tx| {
+            app.copied
+                .entry(key.clone())
+                .or_default()
+                .trigger_tx(CopyButton::DEFAULT_DURATION, tx);
+        })
 }
 
 /// An effect slot covering its parent, painted by `crate::gfx` as effect `kind`.
@@ -398,12 +417,10 @@ fn banner(message: &str, p: &Paint) -> El {
                 .max_lines(4)
                 .help(message.to_string()),
         )
-        .child({
-            let full = message.to_string();
-            IconButton::new(&oc::COPY)
-                .variant(IconButtonVariant::GhostMuted)
+        .child(
+            copy(message.to_string(), "banner-copy", p)
                 .label("Copy")
-                .on_press_tx(move |_: &mut App, tx: &mut Tx| tx.copy(full.clone()))
                 .build(p.k)
-        })
+                .key("banner-copy"),
+        )
 }

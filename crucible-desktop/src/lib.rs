@@ -557,6 +557,7 @@ pub struct App {
     fleet_sent: Vec<(String, profile::Profile)>,
     /// The approvals each profile was last seen waiting on, to say when they grow.
     approvals_known: HashMap<String, usize>,
+    copied: HashMap<String, rune_kit::CopyButtonState>,
     /// Ids of the tray menu lines picked, to act on.
     picks: Option<std::sync::mpsc::Receiver<String>>,
     menu_bar: Option<rune::Tray>,

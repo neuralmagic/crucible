@@ -110,6 +110,7 @@ pub(crate) fn init() -> App {
         fleet_seen: 0,
         fleet_sent: Vec::new(),
         approvals_known: HashMap::new(),
+        copied: HashMap::new(),
         picks: None,
         menu_bar: None,
         window: None,
@@ -262,6 +263,10 @@ pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         app.fleet = statuses;
         changed = true;
     }
+    for state in app.copied.values_mut() {
+        changed |= state.poll(clock);
+    }
+    app.copied.retain(|_, state| state.is_copied());
     if let Some(wait) = app.tick_reports(clock) {
         tx.wake_after(std::time::Duration::try_from_secs_f64(wait).unwrap_or_default());
     }

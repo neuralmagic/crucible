@@ -13,6 +13,7 @@ use crate::lsp::{self, Problem, Severity};
 use crate::pack::{PackFile, PackFiles};
 use crate::settings::LogFont;
 use crate::syntax;
+use crate::ui::copy;
 use crate::ui::{Paint, desk, rail};
 use crate::workspace::PaneKind;
 use crate::{App, PackSource};
@@ -597,11 +598,9 @@ fn open_button(file: &str, found: &[Problem], p: &Paint) -> El {
 fn copy_path(app: &App, file: &str, p: &Paint) -> Option<El> {
     let path = app.shown_pack()?.path_of(file)?.display().to_string();
     Some(
-        IconButton::new(&oc::COPY)
-            .variant(IconButtonVariant::GhostMuted)
+        copy(path.clone(), "pack-copy-path", p)
             .label("Copy path")
-            .help(path.clone())
-            .on_press_tx(move |_: &mut App, tx: &mut Tx| tx.copy(path.clone()))
+            .help(path)
             .build(p.k)
             .key("pack-copy-path"),
     )

@@ -9,6 +9,7 @@ use rune_theme_opencode::icons as oc;
 use crate::App;
 use crate::captured::{self, Body, Captured, Kind};
 use crate::syntax;
+use crate::ui::copy;
 use crate::ui::{Paint, Pane, desk, rail};
 use crate::workspace::PaneKind;
 
@@ -186,11 +187,9 @@ fn viewer(file: &Captured, run: Option<&str>, app: &App, p: &Paint) -> El {
         )
         .children(disk.map(|disk| {
             let path = disk.display().to_string();
-            IconButton::new(&oc::COPY)
-                .variant(IconButtonVariant::GhostMuted)
+            copy(path.clone(), "files-copy-path", p)
                 .label("Copy path")
-                .help(path.clone())
-                .on_press_tx(move |_: &mut App, tx: &mut Tx| tx.copy(path.clone()))
+                .help(path)
                 .build(p.k)
                 .key("files-copy-path")
         }))
