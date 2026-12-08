@@ -46,7 +46,10 @@ __all__ = [
 
 ENV_TUNNEL_PROXY = "CRUCIBLE_KUEUE_TUNNEL_PROXY"
 ENV_CA_CERT = "CRUCIBLE_KUEUE_CA_CERT"
-_SERVICE_CA_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt"
+_DEFAULT_CA_PATHS = (
+    "/etc/crucible-kueue/ca/ca.crt",
+    "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt",
+)
 
 
 def _connect_request(target_host: str, target_port: int, parsed: urllib.parse.ParseResult) -> bytes:
@@ -335,12 +338,12 @@ def _resolve_ca_cert(
         return env_ca
     parsed = urllib.parse.urlsplit(server)
     host = (parsed.hostname or "").lower()
-    if (
-        parsed.scheme == "https"
-        and (host.endswith(".svc") or host.endswith(".svc.cluster.local"))
-        and os.path.isfile(_SERVICE_CA_PATH)
+    if parsed.scheme == "https" and (
+        host.endswith(".svc") or host.endswith(".svc.cluster.local")
     ):
-        return _SERVICE_CA_PATH
+        for candidate in _DEFAULT_CA_PATHS:
+            if os.path.isfile(candidate):
+                return candidate
     return None
 
 
