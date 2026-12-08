@@ -1298,13 +1298,13 @@ fn write_config(
         .or_else(|_| std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT"))
         .ok()
         .filter(|s| !s.is_empty());
-    let additional_ca = std::env::var(crate::deploy::profile::KueueCfg::ENV_CA_CERT)
+    let additional_ca = std::env::var("CRUCIBLE_KUEUE_CA_CERT")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
-            Path::new(crate::deploy::profile::KueueCfg::TLS_CA_CERT_PATH)
+            Path::new("/etc/crucible-kueue/ca/ca.crt")
                 .is_file()
-                .then(|| crate::deploy::profile::KueueCfg::TLS_CA_CERT_PATH.to_string())
+                .then(|| "/etc/crucible-kueue/ca/ca.crt".to_string())
         });
     let rendered = gateway_toml_with_ca(
         GATEWAY_PORT,
