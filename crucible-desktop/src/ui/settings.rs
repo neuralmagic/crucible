@@ -5,7 +5,7 @@ use crate::editor::Editor;
 use crate::settings::{Appearance, FontRole, LogFont, TextSize, Theme, UiFont};
 use crate::ui::{Paint, SECTION, TITLE, TITLE_BAND, about, desk, profiles, rule};
 use rune::{El, Family, TextStyle, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, SegmentedControl, Switch, TextInput};
+use rune_kit::{Button, ButtonVariant, Field, SegmentedControl, Switch, TextInput};
 
 pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
     let rows = vec![setting_row(
@@ -570,23 +570,26 @@ fn pack_rows(app: &App, p: &Paint) -> Vec<El> {
     rows.push(rule("drafts-sep", false, p));
     rows.push(setting_row(
         "Drafts folder",
-        TextInput::new(&app.drafts_dir)
-            .placeholder(
-                crate::draft::default_root()
-                    .map(|dir| dir.display().to_string())
-                    .unwrap_or_default(),
+        Field::new()
+            .control(
+                TextInput::new(&app.drafts_dir)
+                    .placeholder(
+                        crate::draft::default_root()
+                            .map(|dir| dir.display().to_string())
+                            .unwrap_or_default(),
+                    )
+                    .width(Some(400.0))
+                    .invalid(app.drafts_error.is_some())
+                    .on_edit(|app: &mut App| &mut app.drafts_dir)
+                    .on_change(|app: &mut App, _: &mut Tx| app.set_drafts_dir())
+                    .build(p.k)
+                    .key("drafts-dir"),
             )
-            .width(Some(400.0))
-            .invalid(app.drafts_error.is_some())
-            .on_edit(|app: &mut App| &mut app.drafts_dir)
-            .on_change(|app: &mut App, _: &mut Tx| app.set_drafts_dir())
+            .error_opt(app.drafts_error.as_deref())
             .build(p.k)
-            .key("drafts-dir"),
+            .w(400.0),
         p,
     ));
-    if let Some(why) = &app.drafts_error {
-        rows.push(text(why.clone()).font(p.k.ty.small).color(p.fail).pb(10.0));
-    }
     rows
 }
 

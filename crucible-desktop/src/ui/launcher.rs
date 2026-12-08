@@ -3,7 +3,7 @@
 
 use rune::{El, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, DescriptionList, Dialog, SegmentedControl,
+    Button, ButtonVariant, Checkbox, ControlSize, DescriptionList, Dialog, Field, SegmentedControl,
     Spinner, Switch, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as oc;
@@ -510,8 +510,7 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
             .w_full()
             .gap(6.0)
             .child(label(&field.name, &about, field.required, p))
-            .child(control)
-            .children(issue.map(|why| text(why).font(p.k.ty.small).color(p.c.danger.fg)));
+            .child(Field::new().control(control).error_opt(issue).build(p.k));
         if gated {
             block = row()
                 .key(format!("gated-{}", field.name))
