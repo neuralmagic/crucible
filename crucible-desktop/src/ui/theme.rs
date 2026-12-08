@@ -3,7 +3,6 @@
 use std::sync::OnceLock;
 
 use rune::Color;
-use rune::TextStyle;
 use rune_kit::{Kit, PaletteSeed};
 
 use crate::settings::{TextSize, Theme};
@@ -49,31 +48,6 @@ pub(crate) fn kit(theme: Theme, dark: bool, size: TextSize) -> &'static Kit {
             })
             .c;
         }
-        let k = size.factor();
-        let ty = &mut kit.ty;
-        for style in [
-            &mut ty.ui,
-            &mut ty.ui_medium,
-            &mut ty.ui_compact,
-            &mut ty.small,
-            &mut ty.small_medium,
-            &mut ty.body,
-            &mut ty.body_medium,
-            &mut ty.text_small,
-            &mut ty.text_small_medium,
-            &mut ty.text_xsmall,
-            &mut ty.text_xsmall_medium,
-            &mut ty.mono,
-        ] {
-            *style = scaled(*style, k);
-        }
-        kit
+        kit.with_text_scale(size.factor())
     })
-}
-
-/// `style` at `k` times its size and line height.
-pub(crate) fn scaled(mut style: TextStyle, k: f32) -> TextStyle {
-    style.size *= k;
-    style.line_height *= k;
-    style
 }

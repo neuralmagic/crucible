@@ -249,7 +249,7 @@ fn pick_chips(task: &TaskView, shown: Option<&Pick>, p: &Paint) -> El {
             .key(format!("pick-{label}"))
             .role("button")
             .label(format!("Show {label}"))
-            .h(22.0 * p.text)
+            .h(22.0 * p.k.text_scale())
             .px(9.0)
             .center_y()
             .radius(999.0)

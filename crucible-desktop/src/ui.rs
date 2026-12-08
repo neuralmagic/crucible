@@ -82,15 +82,13 @@ struct Paint {
     /// Points the window buttons take at the leading edge; 0 in full screen.
     inset: f32,
     tune: crate::tune::Tune,
-    /// What app-set text sizes are multiplied by.
-    text: f32,
     copied: std::collections::HashSet<String>,
 }
 
 impl Paint {
     /// `style` at the text size the user picked.
     fn sized(&self, style: TextStyle) -> TextStyle {
-        theme::scaled(style, self.text)
+        self.k.text(style)
     }
 
     /// A monospaced style at `size` points, scaled to the picked text size.
@@ -132,7 +130,6 @@ fn palette(app: &App, cx: &Cx<App>) -> Paint {
         hair: 1.0 / cx.env().scale,
         inset: cx.titlebar_inset(),
         tune: crate::tune::Tune::read(&app.knobs),
-        text: app.settings.text_size.factor(),
         copied: app
             .copied
             .iter()
@@ -220,7 +217,7 @@ fn tag(label: &str, p: &Paint) -> El {
     row()
         .role("status")
         .label(label.to_string())
-        .h(18.0 * p.text)
+        .h(18.0 * p.k.text_scale())
         .px(7.0)
         .center_y()
         .radius(999.0)
@@ -239,7 +236,7 @@ fn flag(label: &str, tone: Tone, glyph: Option<&'static Icon>, p: &Paint) -> El 
     row()
         .role("status")
         .label(label.to_string())
-        .h(20.0 * p.text)
+        .h(20.0 * p.k.text_scale())
         .px(8.0)
         .gap(4.0)
         .center_y()

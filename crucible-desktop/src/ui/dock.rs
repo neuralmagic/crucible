@@ -169,7 +169,7 @@ fn group_view(
     layer: &mut Vec<El>,
 ) -> El {
     let id = group.id;
-    let tab_bar = TAB_BAR * p.text;
+    let tab_bar = TAB_BAR * p.k.text_scale();
     let mut bar = row()
         .key("tabs")
         .w_full()
@@ -299,7 +299,7 @@ fn content(kind: PaneKind, pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El
 
 /// What a tab takes with its label and close button, near enough to tell when a bar overflows.
 fn tab_width(kind: PaneKind, closable: bool, p: &Paint) -> f32 {
-    let label = kind.label().len() as f32 * 7.6 * p.text;
+    let label = kind.label().len() as f32 * 7.6 * p.k.text_scale();
     9.0 + 14.0 + 6.0 + label + if closable { 6.0 + 18.0 + 3.0 } else { 9.0 }
 }
 
@@ -310,7 +310,7 @@ fn tab(kind: PaneKind, active: bool, closable: bool, folded: bool, p: &Paint) ->
         .role("tab")
         .label(kind.label())
         .checked(active)
-        .h(26.0 * p.text)
+        .h(26.0 * p.k.text_scale())
         .pl(9.0)
         .pr(if closable && !folded { 3.0 } else { 9.0 })
         .gap(6.0)

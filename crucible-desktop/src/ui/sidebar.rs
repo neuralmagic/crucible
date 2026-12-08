@@ -195,7 +195,7 @@ fn pages_nav(app: &App, p: &Paint) -> El {
     let row_ = |key: &str, title: &str, glyph: &'static Icon, on: bool, badge: usize| {
         let mut entry = SidebarRow::new(title)
             .icon(glyph)
-            .height(28.0 * p.text)
+            .height(28.0 * p.k.text_scale())
             .selected(on);
         if badge > 0 {
             entry = entry.badge(badge.to_string());
@@ -387,7 +387,7 @@ fn filter_row(
     pick: impl Fn(&mut App, usize, &mut Tx) + Clone + 'static,
     p: &Paint,
 ) -> El {
-    let label_w = FILTER_LABEL * p.text;
+    let label_w = FILTER_LABEL * p.k.text_scale();
     row()
         .key(format!("filter-{}", slug(label)))
         .w_full()
@@ -688,7 +688,7 @@ fn live_rows(app: &App, rows: &[Row], now: i64, p: &Paint) -> Vec<El> {
             };
             let mut item = SidebarRow::new(playbook.id.clone())
                 .subtitle(row_meta(playbook))
-                .height(ROW * p.text)
+                .height(ROW * p.k.text_scale())
                 .status(status)
                 .selected(current == Some(playbook.id.as_str()))
                 .on_select(move |app: &mut App, _: &mut Tx| app.select(Selection::playbook(&id)));
@@ -720,7 +720,7 @@ fn draft_row(draft: &LiveDraft, current: Option<&str>, now: i64, p: &Paint) -> E
     let id = draft.id.clone();
     let mut item = SidebarRow::new(draft.id.clone())
         .subtitle(draft_meta(draft))
-        .height(ROW * p.text)
+        .height(ROW * p.k.text_scale())
         .status(verdict_status(Verdict::NotRun, p))
         .selected(current == Some(draft.id.as_str()))
         .on_select(move |app: &mut App, _: &mut Tx| app.select(Selection::playbook(&id)));
@@ -740,7 +740,7 @@ fn pack_row(app: &App, pack: &PackView, p: &Paint) -> El {
     };
     SidebarRow::new(pack.name.clone())
         .subtitle(subtitle)
-        .height(ROW * p.text)
+        .height(ROW * p.k.text_scale())
         .status(verdict_status(pack.verdict, p))
         .selected(selected)
         .on_select(move |app: &mut App, _: &mut Tx| app.select(Selection::Local(name.clone())))

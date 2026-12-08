@@ -435,7 +435,7 @@ fn end(label: &'static str, on: bool, range: Range, version: i64, p: &Paint) -> 
         .key(format!("history-{label}-{version}"))
         .role("button")
         .label(format!("Compare {label} v{version}"))
-        .h(18.0 * p.text)
+        .h(18.0 * p.k.text_scale())
         .px(7.0)
         .center_y()
         .radius(999.0)

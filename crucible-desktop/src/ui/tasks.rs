@@ -500,7 +500,7 @@ fn link_chip(link: &LinkView, p: &Paint) -> El {
     row()
         .role("link")
         .label(format!("Open {}", link.url))
-        .h(20.0 * p.text)
+        .h(20.0 * p.k.text_scale())
         .px(8.0)
         .gap(5.0)
         .center_y()
