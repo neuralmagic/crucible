@@ -2,34 +2,25 @@
 
 use crate::App;
 use crate::editor::Editor;
-use crate::settings::{Appearance, LogFont, TextSize, Theme};
+use crate::settings::{Appearance, LogFont, TextSize, Theme, UiFont};
 use crate::ui::{Paint, SECTION, TITLE, TITLE_BAND, about, desk, profiles, rule};
-use rune::{El, TextStyle, Tx, col, el, row, text};
+use rune::{El, Family, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, SegmentedControl, Switch, TextInput};
 
 pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
-    let mut rows = vec![
-        setting_row(
-            "VT log pager (libghostty-vt)",
-            Switch::new(app.settings.log_pager)
-                .label("VT log pager (libghostty-vt)")
-                .hide_label()
-                .on_toggle(|app: &mut App| {
-                    let on = !app.settings.log_pager;
-                    app.settings.set_log_pager(on);
-                })
-                .build(p.k)
-                .key("log-pager-switch"),
-            p,
-        ),
-        rule("log-pager-sep", false, p),
-    ];
-    for (i, font) in LogFont::ALL.into_iter().enumerate() {
-        if i > 0 {
-            rows.push(rule(&format!("font-sep-{i}"), false, p));
-        }
-        rows.push(font_option(font, app, p));
-    }
+    let rows = vec![setting_row(
+        "VT log pager (libghostty-vt)",
+        Switch::new(app.settings.log_pager)
+            .label("VT log pager (libghostty-vt)")
+            .hide_label()
+            .on_toggle(|app: &mut App| {
+                let on = !app.settings.log_pager;
+                app.settings.set_log_pager(on);
+            })
+            .build(p.k)
+            .key("log-pager-switch"),
+        p,
+    )];
 
     let body = col()
         .key("settings-body")
@@ -108,24 +99,6 @@ pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
                     .key("zoom"),
                     p,
                 ),
-                rule("text-size-sep", false, p),
-                setting_row(
-                    "Text size",
-                    SegmentedControl::new(
-                        &TextSize::ALL.map(|s| s.label()),
-                        TextSize::ALL
-                            .iter()
-                            .position(|s| *s == app.settings.text_size),
-                    )
-                    .label("Text size")
-                    .width(Some(360.0))
-                    .on_pick(|app: &mut App, i: usize, _: &mut Tx| {
-                        app.settings.set_text_size(TextSize::ALL[i]);
-                    })
-                    .build(p.k)
-                    .key("text-size"),
-                    p,
-                ),
                 rule("compact-graph-sep", false, p),
                 setting_row(
                     "Compact graph",
@@ -197,6 +170,7 @@ pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
             )],
             p,
         ))
+        .child(settings_section("fonts", "Fonts", font_rows(app, p), p))
         .child(settings_section(
             "notifications",
             "Notifications",
@@ -710,53 +684,131 @@ pub(crate) fn setting_row(label: &str, control: El, p: &Paint) -> El {
         .child(control)
 }
 
-fn font_option(font: LogFont, app: &App, p: &Paint) -> El {
-    let available = font != LogFont::Tx02 || app.settings.tx02.is_some();
-    let selected = app.settings.log_font == font;
+fn font_rows(app: &App, p: &Paint) -> Vec<El> {
+    let mut rows = vec![
+        setting_row(
+            "Text size",
+            SegmentedControl::new(
+                &TextSize::ALL.map(|s| s.label()),
+                TextSize::ALL
+                    .iter()
+                    .position(|s| *s == app.settings.text_size),
+            )
+            .label("Text size")
+            .width(Some(360.0))
+            .on_pick(|app: &mut App, i: usize, _: &mut Tx| {
+                app.settings.set_text_size(TextSize::ALL[i]);
+            })
+            .build(p.k)
+            .key("text-size"),
+            p,
+        ),
+        rule("ui-font-sep", false, p),
+        font_heading("Interface", p),
+    ];
+    for font in UiFont::ALL {
+        let available = app.settings.ui_fonts.contains(&font);
+        rows.push(font_option(
+            FontOption {
+                key: format!("ui-font-{}", slug(font.label())),
+                label: font.label(),
+                about: if available {
+                    font.detail().to_string()
+                } else {
+                    "Not installed on this machine.".to_string()
+                },
+                sample: "Run playbook",
+                family: Family::Named(font.family()),
+                selected: app.settings.ui_font == font,
+                available,
+            },
+            move |app: &mut App, tx: &mut Tx| app.set_ui_font(font, tx),
+            p,
+        ));
+    }
+    rows.push(rule("log-font-sep", false, p));
+    rows.push(font_heading("Logs and transcripts", p));
+    for font in LogFont::ALL {
+        let available = font != LogFont::Tx02 || app.settings.tx02.is_some();
+        let about = match (&app.settings.tx02, font, available) {
+            (_, _, false) => "Not installed on this machine.".to_string(),
+            (Some(path), LogFont::Tx02, true) => format!("{}\n{}", font.detail(), path.display()),
+            _ => font.detail().to_string(),
+        };
+        rows.push(font_option(
+            FontOption {
+                key: format!("font-{}", slug(font.label())),
+                label: font.label(),
+                about,
+                sample: "Aa 0O 1lI {}",
+                family: font.family(),
+                selected: app.settings.log_font == font,
+                available,
+            },
+            move |app: &mut App, _: &mut Tx| app.set_log_font(font),
+            p,
+        ));
+    }
+    rows
+}
+
+fn slug(label: &str) -> String {
+    label.to_lowercase().replace(' ', "-")
+}
+
+fn font_heading(label: &str, p: &Paint) -> El {
+    text(label.to_string())
+        .font(p.k.ty.small_medium)
+        .color(p.c.text_muted)
+        .pt(12.0)
+}
+
+/// One radio row in a font list.
+struct FontOption {
+    key: String,
+    label: &'static str,
+    about: String,
+    sample: &'static str,
+    family: Family,
+    selected: bool,
+    available: bool,
+}
+
+fn font_option(font: FontOption, pick: impl Fn(&mut App, &mut Tx) + 'static, p: &Paint) -> El {
     let mut option = row()
-        .key(format!(
-            "font-{}",
-            font.label().to_lowercase().replace(' ', "-")
-        ))
+        .key(font.key)
         .role("radio")
-        .label(font.label())
-        .checked(selected)
+        .label(font.label)
+        .checked(font.selected)
         .w_full()
         .py(12.0)
         .gap(12.0)
         .center_y();
-    if available {
-        option = option
-            .focusable(true)
-            .on_press(move |app: &mut App| app.set_log_font(font));
+    if font.available {
+        option = option.focusable(true).on_press_tx(pick);
     }
 
     let mut radio = el().size(16.0, 16.0).radius(8.0).center().border(
         1.0,
-        if selected {
+        if font.selected {
             p.c.bg_accent
         } else {
             p.c.border_strong
         },
     );
-    if selected {
+    if font.selected {
         radio = radio
             .fill(p.c.bg_accent)
             .child(el().size(6.0, 6.0).radius(3.0).fill(p.c.text_contrast));
     }
 
-    let about = match (&app.settings.tx02, font, available) {
-        (_, _, false) => "Not installed on this machine.".to_string(),
-        (Some(path), LogFont::Tx02, true) => format!("{}\n{}", font.detail(), path.display()),
-        _ => font.detail().to_string(),
-    };
     option
-        .help(about)
+        .help(font.about)
         .child(radio)
         .child(
-            text(font.label())
+            text(font.label)
                 .font(p.k.ty.ui_medium)
-                .color(if available {
+                .color(if font.available {
                     p.c.text_base
                 } else {
                     p.c.text_faint
@@ -765,9 +817,9 @@ fn font_option(font: LogFont, app: &App, p: &Paint) -> El {
                 .min_w(0.0),
         )
         .child(
-            text("Aa 0O 1lI {}")
-                .font(TextStyle::new(13.0, 400.0).family(font.family()))
-                .color(if available {
+            text(font.sample)
+                .font(p.k.text(TextStyle::new(13.0, 400.0).family(font.family)))
+                .color(if font.available {
                     p.c.text_muted
                 } else {
                     p.c.text_faint

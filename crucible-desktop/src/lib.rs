@@ -630,10 +630,11 @@ pub fn run() {
     rune::set_app_id(APP_ID);
     let settings = Settings::load();
     let fonts = settings::fonts(&settings);
+    let families = settings::families(&settings);
     let _ = SETTINGS.set(settings);
     let spec = AppSpec {
         fonts,
-        families: settings::families(),
+        families,
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(commands::on_key),

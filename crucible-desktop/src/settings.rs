@@ -123,6 +123,51 @@ impl TextSize {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiFont {
+    /// Inter, bundled with the app.
+    #[default]
+    Inter,
+    /// Red Hat Text, read from the local font store when it is installed.
+    RedHatText,
+    /// Red Hat Display, read from the local font store when it is installed.
+    RedHatDisplay,
+}
+
+impl UiFont {
+    pub const ALL: [UiFont; 3] = [UiFont::Inter, UiFont::RedHatText, UiFont::RedHatDisplay];
+
+    pub fn label(self) -> &'static str {
+        self.family()
+    }
+
+    pub fn family(self) -> &'static str {
+        match self {
+            UiFont::Inter => rune_theme_opencode::FAMILIES.0,
+            UiFont::RedHatText => "Red Hat Text",
+            UiFont::RedHatDisplay => "Red Hat Display",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            UiFont::Inter => "Bundled with the app (OFL), so it looks the same everywhere.",
+            UiFont::RedHatText | UiFont::RedHatDisplay => {
+                "Read from this machine's font store; never bundled."
+            }
+        }
+    }
+
+    fn file_names(self) -> &'static [&'static str] {
+        match self {
+            UiFont::Inter => &[],
+            UiFont::RedHatText => &["redhattext", "red-hat-text", "red_hat_text"],
+            UiFont::RedHatDisplay => &["redhatdisplay", "red-hat-display", "red_hat_display"],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LogFont {
@@ -165,6 +210,9 @@ impl LogFont {
 
 #[derive(Clone)]
 pub struct Settings {
+    pub ui_font: UiFont,
+    /// The UI fonts this machine can draw: the bundled one and those installed.
+    pub ui_fonts: Vec<UiFont>,
     pub log_font: LogFont,
     pub log_pager: bool,
     /// The TX-02 face found on this machine, when there is one.
@@ -229,6 +277,8 @@ pub struct Settings {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Config {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ui_font: Option<UiFont>,
     #[serde(skip_serializing_if = "Option::is_none")]
     log_font: Option<LogFont>,
     log_pager: Option<bool>,
@@ -317,7 +367,17 @@ impl Settings {
             None if tx02.is_some() => LogFont::Tx02,
             None => LogFont::Plex,
         };
+        let ui_fonts: Vec<UiFont> = UiFont::ALL
+            .into_iter()
+            .filter(|font| font.file_names().is_empty() || installed(font.file_names()))
+            .collect();
+        let ui_font = config
+            .ui_font
+            .filter(|font| ui_fonts.contains(font))
+            .unwrap_or_default();
         Settings {
+            ui_font,
+            ui_fonts,
             log_font,
             log_pager: config.log_pager.unwrap_or(false),
             tx02,
@@ -494,6 +554,15 @@ impl Settings {
 
     pub fn config_path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn set_ui_font(&mut self, font: UiFont) -> bool {
+        if !self.ui_fonts.contains(&font) || self.ui_font == font {
+            return false;
+        }
+        self.ui_font = font;
+        self.save();
+        true
     }
 
     pub fn set_log_font(&mut self, font: LogFont) {
@@ -693,6 +762,7 @@ impl Settings {
             return;
         }
         let config = Config {
+            ui_font: (self.ui_font != UiFont::Inter).then_some(self.ui_font),
             log_font: Some(self.log_font),
             log_pager: Some(self.log_pager),
             tx02_path: None,
@@ -769,8 +839,8 @@ pub fn fonts(settings: &Settings) -> &'static [&'static [u8]] {
     Box::leak(fonts.into_boxed_slice())
 }
 
-pub fn families() -> (&'static str, &'static str) {
-    rune_theme_opencode::FAMILIES
+pub fn families(settings: &Settings) -> (&'static str, &'static str) {
+    (settings.ui_font.family(), rune_theme_opencode::FAMILIES.1)
 }
 
 /// Take the retired Tauri app's profiles, the one it opened by default and its drop ceilings,
@@ -807,7 +877,13 @@ fn find_tx02() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    font_dirs().iter().find_map(|dir| scan(dir, 0))
+    font_dirs()
+        .iter()
+        .find_map(|dir| scan(dir, 0, &["tx-02", "tx02"]))
+}
+
+fn installed(names: &[&str]) -> bool {
+    font_dirs().iter().any(|dir| scan(dir, 0, names).is_some())
 }
 
 fn font_dirs() -> Vec<PathBuf> {
@@ -830,7 +906,7 @@ fn font_dirs() -> Vec<PathBuf> {
 }
 
 /// Depth-bounded so a font tree with a symlink loop cannot hang the app at startup.
-fn scan(dir: &Path, depth: usize) -> Option<PathBuf> {
+fn scan(dir: &Path, depth: usize, names: &[&str]) -> Option<PathBuf> {
     if depth > 3 {
         return None;
     }
@@ -839,7 +915,7 @@ fn scan(dir: &Path, depth: usize) -> Option<PathBuf> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if let Some(found) = scan(&path, depth + 1) {
+            if let Some(found) = scan(&path, depth + 1, names) {
                 return Some(found);
             }
             continue;
@@ -849,7 +925,7 @@ fn scan(dir: &Path, depth: usize) -> Option<PathBuf> {
         if extension != "ttf" && extension != "otf" {
             continue;
         }
-        if !(name.contains("tx-02") || name.contains("tx02")) {
+        if !names.iter().any(|wanted| name.contains(wanted)) {
             continue;
         }
         if ["italic", "oblique", "bold", "semicondensed"]
@@ -1209,6 +1285,63 @@ proxxy = "socks5://127.0.0.1:1080"
     }
 
     #[test]
+    fn a_ui_font_is_kept_only_while_this_machine_can_draw_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crucible-playbooks").join("config.toml");
+        let mut settings = Settings::load_from(path.clone());
+        assert_eq!(settings.ui_font, UiFont::Inter);
+        assert!(settings.ui_fonts.contains(&UiFont::Inter));
+
+        settings.ui_fonts = vec![UiFont::Inter];
+        assert!(
+            !settings.set_ui_font(UiFont::RedHatText),
+            "a missing font is refused"
+        );
+        assert_eq!(settings.ui_font, UiFont::Inter);
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap_or_default()
+                .contains("ui_font")
+        );
+
+        settings.ui_fonts = UiFont::ALL.to_vec();
+        assert!(settings.set_ui_font(UiFont::RedHatDisplay));
+        assert!(
+            !settings.set_ui_font(UiFont::RedHatDisplay),
+            "picking it again is a no-op"
+        );
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("ui_font = \"red-hat-display\"")
+        );
+        assert_eq!(families(&settings).0, "Red Hat Display");
+
+        let reloaded = Settings::load_from(path.clone());
+        let expected = if reloaded.ui_fonts.contains(&UiFont::RedHatDisplay) {
+            UiFont::RedHatDisplay
+        } else {
+            UiFont::Inter
+        };
+        assert_eq!(
+            reloaded.ui_font, expected,
+            "an uninstalled font falls back to Inter"
+        );
+
+        assert!(settings.set_ui_font(UiFont::Inter));
+        assert!(!fs::read_to_string(&path).unwrap().contains("ui_font"));
+    }
+
+    #[test]
+    fn the_font_scan_finds_red_hat_faces_by_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("redhat")).unwrap();
+        fs::write(dir.path().join("redhat/RedHatText-Regular.otf"), b"").unwrap();
+        assert!(scan(dir.path(), 0, UiFont::RedHatText.file_names()).is_some());
+        assert!(scan(dir.path(), 0, UiFont::RedHatDisplay.file_names()).is_none());
+    }
+
+    #[test]
     fn the_tx02_scan_ignores_italic_and_condensed_faces() {
         let dir = tempfile::tempdir().unwrap();
         for name in [
@@ -1219,7 +1352,10 @@ proxxy = "socks5://127.0.0.1:1080"
             fs::write(dir.path().join(name), b"").unwrap();
         }
         assert_eq!(
-            scan(dir.path(), 0).unwrap().file_name().unwrap(),
+            scan(dir.path(), 0, &["tx-02", "tx02"])
+                .unwrap()
+                .file_name()
+                .unwrap(),
             "TX-02-Regular.otf"
         );
     }
