@@ -3,7 +3,8 @@
 
 use rune::{El, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, Dialog, SegmentedControl, Spinner, Switch, TextArea, TextInput,
+    Button, ButtonVariant, Checkbox, ControlSize, DescriptionList, Dialog, SegmentedControl,
+    Spinner, Switch, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as oc;
 
@@ -254,12 +255,12 @@ fn rerun_summary(rerun: &crate::studio::Rerun, p: &Paint) -> El {
     } else {
         rerun.from.join(", ")
     };
-    let mut summary = col()
-        .w_full()
-        .gap(10.0)
-        .key("rerun-summary")
-        .child(fact("Run", rerun.run.clone(), p))
-        .child(fact("From", from, p));
+    let mut summary = col().w_full().gap(10.0).key("rerun-summary").child(
+        facts("rerun-what", "Rerun", p)
+            .item("Run", rerun.run.clone())
+            .item("From", from)
+            .build(p.k),
+    );
     match &rerun.preview {
         None => {
             summary = summary.child(
@@ -282,17 +283,19 @@ fn rerun_summary(rerun: &crate::studio::Rerun, p: &Paint) -> El {
                 .map(|task| task.task.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            summary = summary
-                .child(fact(
-                    "Reuses",
-                    if reused.is_empty() {
-                        "nothing".to_string()
-                    } else {
-                        format!("{reused} (${:.2})", preview.reused_usd)
-                    },
-                    p,
-                ))
-                .child(fact("Runs", preview.rerun.join(", "), p));
+            summary = summary.child(
+                facts("rerun-plan", "What the rerun does", p)
+                    .item(
+                        "Reuses",
+                        if reused.is_empty() {
+                            "nothing".to_string()
+                        } else {
+                            format!("{reused} (${:.2})", preview.reused_usd)
+                        },
+                    )
+                    .item("Runs", preview.rerun.join(", "))
+                    .build(p.k),
+            );
             if !preview.changed.is_empty() {
                 summary = summary
                     .child(problem(
@@ -317,26 +320,12 @@ fn rerun_summary(rerun: &crate::studio::Rerun, p: &Paint) -> El {
     summary
 }
 
-fn fact(name: &str, value: String, p: &Paint) -> El {
-    row()
-        .w_full()
-        .gap(10.0)
-        .child(
-            text(name.to_string())
-                .font(p.k.ty.ui)
-                .color(p.c.text_muted)
-                .w(70.0),
-        )
-        .child(
-            text(value)
-                .font(p.k.ty.ui)
-                .color(p.c.text_base)
-                .grow(1.0)
-                .min_w(0.0)
-                .selectable(true)
-                .selection_color(p.k.selection())
-                .wrap(),
-        )
+fn facts(key: &str, label: &str, p: &Paint) -> DescriptionList {
+    DescriptionList::new()
+        .key(key)
+        .label(label)
+        .control_size(ControlSize::Regular)
+        .label_width(p.k.text_size(70.0))
 }
 
 /// The form's answer to field `i`.

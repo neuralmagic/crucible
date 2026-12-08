@@ -533,29 +533,6 @@ fn provider_mark(provider: &str) -> String {
     }
 }
 
-pub(crate) fn fact_row(label: &str, value: String, p: &Paint) -> El {
-    row()
-        .w_full()
-        .gap(8.0)
-        .child(
-            text(label.to_string())
-                .font(p.k.ty.small)
-                .color(p.c.text_faint)
-                .w(58.0)
-                .pt(1.0),
-        )
-        .child(
-            text(value)
-                .font(p.mono(10.5, 400.0))
-                .color(p.c.text_base)
-                .grow(1.0)
-                .min_w(0.0)
-                .selectable(true)
-                .selection_color(p.k.selection())
-                .wrap(),
-        )
-}
-
 pub(crate) fn section(label: &str, p: &Paint) -> El {
     text(label.to_string())
         .font(p.k.ty.small_medium)
