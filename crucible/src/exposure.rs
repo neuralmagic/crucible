@@ -9,10 +9,8 @@ use crate::host_env::DeclaredEnv;
 use crate::manifest::edition::Edition;
 use crate::manifest::{CapabilitiesCfg, CredentialContext, Manifest};
 use crate::openshell::gateway::ComputeDriver;
-use anyhow::Result;
 use crucible_contract::outputs::{BoundSource, ResolvedOutput, ResolvedTarget};
 use serde::Serialize;
-use std::path::Path;
 
 /// The exposure document's wire version.
 pub const EXPOSURE_VERSION: u8 = 1;
@@ -117,7 +115,7 @@ pub fn builtin_agent_credentials() -> Vec<&'static str> {
 ///
 /// `pr_repo` is the publish target the caller resolved (the manifest's `[publish].pr_repo` or the
 /// launcher's), used only for the `draft-pr` engine default.
-pub fn compute(m: &Manifest, manifest_dir: &Path, pr_repo: Option<&str>) -> Result<Exposure> {
+pub fn compute(m: &Manifest, pr_repo: Option<&str>) -> Exposure {
     let defaults = crate::manifest::outputs::default_targets(
         m.publish
             .as_ref()
@@ -125,26 +123,19 @@ pub fn compute(m: &Manifest, manifest_dir: &Path, pr_repo: Option<&str>) -> Resu
             .or(pr_repo),
         &m.build,
     );
-    Ok(Exposure {
+    Exposure {
         version: EXPOSURE_VERSION,
-        outputs: exposed_outputs(&m.outputs, m.workflow.as_ref(), manifest_dir, &defaults)?,
+        outputs: exposed_outputs(&m.outputs, &defaults),
         capabilities: capabilities(m),
-    })
+    }
 }
 
-/// The output bounds before launch: each parameter-bound count at its declared max.
+/// The output bounds before launch: each parameter-bound count at its declared `max`.
 fn exposed_outputs(
     cfg: &crate::manifest::OutputsCfg,
-    workflow: Option<&crate::plan::workflow::WorkflowCfg>,
-    manifest_dir: &Path,
     defaults: &crucible_contract::outputs::DefaultTargets,
-) -> Result<Vec<ExposedOutput>> {
-    let declared = crate::manifest::outputs::declared_params(cfg, workflow, manifest_dir)?;
-    let counts = crate::manifest::outputs::CountParams {
-        declared: &declared,
-        run: None,
-    };
-    Ok(crate::manifest::outputs::resolve(cfg, defaults, counts)?
+) -> Vec<ExposedOutput> {
+    crate::manifest::outputs::resolve(cfg, defaults)
         .outputs
         .into_iter()
         .map(|bound| ExposedOutput {
@@ -154,7 +145,7 @@ fn exposed_outputs(
                 .map(str::to_owned),
             bound,
         })
-        .collect())
+        .collect()
 }
 
 /// Every disclosed capability, in a stable order: egress, credentials, relays, broker
@@ -233,16 +224,13 @@ pub fn composite_capabilities(
 /// The exposure of a composite pack. Its output bounds resolve the same way; its disclosure names
 /// only what the composite itself grants, since the egress and broker reach belong to the
 /// components.
-pub fn compute_composite(
-    m: &crate::manifest::CompositeManifest,
-    manifest_dir: &Path,
-) -> Result<Exposure> {
+pub fn compute_composite(m: &crate::manifest::CompositeManifest) -> Exposure {
     let defaults = crate::manifest::outputs::default_targets(None, &m.build);
-    Ok(Exposure {
+    Exposure {
         version: EXPOSURE_VERSION,
-        outputs: exposed_outputs(&m.outputs, m.workflow.as_ref(), manifest_dir, &defaults)?,
+        outputs: exposed_outputs(&m.outputs, &defaults),
         capabilities: composite_capabilities(&m.agent, &m.capabilities, &m.mcp),
-    })
+    }
 }
 
 /// The resolved egress allowlist, each entry classified as built-in or manifest reach. With
@@ -679,8 +667,7 @@ mod tests {
     #[test]
     fn the_exposure_json_carries_exactly_the_declared_top_level_shape() {
         let m = manifest(OPENSHELL);
-        let json = serde_json::to_value(compute(&m, Path::new("."), None).expect("computes"))
-            .expect("serializes");
+        let json = serde_json::to_value(compute(&m, None)).expect("serializes");
         let obj = json.as_object().expect("object");
         let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
         keys.sort_unstable();
@@ -1099,7 +1086,7 @@ mod tests {
     #[test]
     fn the_rendering_names_every_kind_and_every_capability() {
         let m = manifest(OPENSHELL);
-        let text = render(&compute(&m, Path::new("."), None).expect("computes")).join("\n");
+        let text = render(&compute(&m, None)).join("\n");
         for kind in crucible_contract::outputs::OutputKind::ALL {
             assert!(text.contains(kind.as_str()), "{kind} missing from {text}");
         }
@@ -1108,23 +1095,15 @@ mod tests {
     }
 
     #[test]
-    fn a_param_bound_count_is_disclosed_at_its_params_max_and_names_the_param() {
-        let dir = tempfile::tempdir().expect("scratch");
-        std::fs::write(
-            dir.path().join("workflow.star"),
-            "params = {\"batch_size\": {\"type\": \"int\", \"default\": 2, \"min\": 1, \"max\": 8}}\n",
-        )
-        .expect("workflow");
+    fn a_param_bound_count_is_disclosed_at_its_max_and_names_the_param() {
         let m = manifest(&format!(
             "{OPENSHELL}
             [outputs.draft-pr]
-            count = {{ param = \"batch_size\" }}
+            count = {{ max = 8, param = \"batch_size\" }}
             target = {{ fixed = \"o/r\" }}
-            [workflow]
-            file = \"workflow.star\"
             "
         ));
-        let exposure = compute(&m, dir.path(), None).expect("computes");
+        let exposure = compute(&m, None);
         let json = serde_json::to_value(&exposure).expect("serializes");
         let draft_pr = json["outputs"]
             .as_array()
@@ -1136,9 +1115,5 @@ mod tests {
         assert_eq!(draft_pr["count_param"], "batch_size");
         let text = render(&exposure).join("\n");
         assert!(text.contains("count <batch_size, max 8>"), "{text}");
-
-        std::fs::write(dir.path().join("workflow.star"), "params = {}\n").expect("workflow");
-        let err = compute(&m, dir.path(), None).expect_err("an undeclared param");
-        assert!(format!("{err:#}").contains("batch_size"), "{err:#}");
     }
 }

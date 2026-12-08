@@ -76,7 +76,7 @@ export type OutputSource = 'manifest' | 'engine-default' | 'unknown';
 export interface OutputNode {
   kind: string;
   count: number;
-  /// The workflow param whose run value is the count; `count` is then its declared max.
+  /// The workflow param whose run value is the count; `count` is then its declared `max`.
   countParam: string | null;
   target: OutputTarget | null;
   attachedTo: string | null;

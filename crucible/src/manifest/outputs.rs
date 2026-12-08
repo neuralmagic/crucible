@@ -21,16 +21,13 @@
 //! | `gpu-capture`      | 100   | addresses nothing                                   |
 
 use crate::plan::param::ParamValue;
-use crate::plan::starlark::params::{ParamType, Params};
-use crate::plan::workflow::WorkflowCfg;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use crucible_contract::outputs::{
     BoundSource, DefaultTargets, OUTPUTS_WIRE_VERSION, OpenScope, OutputKind, ResolvedOutput,
     ResolvedOutputs, ResolvedTarget, default_count, scope_is_unbounded,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::path::Path;
 
 /// The `[outputs]` table: a declaration per kind. An unknown kind is a parse error (the map is
 /// keyed by the closed vocabulary), and so is a malformed bound.
@@ -47,12 +44,12 @@ pub struct OutputDecl {
     pub target: Option<TargetDecl>,
 }
 
-/// `count = N`, or `count = { param = "…" }`: the run's value of an int workflow parameter, whose
-/// declared `max` is the ceiling before launch.
+/// `count = N`, or `count = { max = N, param = "…" }`: the run's value of an int workflow
+/// parameter, at most `max`, which is the count before launch.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(
     untagged,
-    expecting = "a whole number or { param = \"<int workflow parameter>\" }"
+    expecting = "a whole number or { max = <whole number>, param = \"<int workflow parameter>\" }"
 )]
 pub enum CountDecl {
     Fixed(u32),
@@ -62,6 +59,7 @@ pub enum CountDecl {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParamCount {
+    pub max: u32,
     pub param: String,
 }
 
@@ -70,6 +68,14 @@ impl CountDecl {
         match self {
             CountDecl::Fixed(_) => None,
             CountDecl::Param(p) => Some(&p.param),
+        }
+    }
+
+    /// The most writes any run may make: the fixed count, or the declared `max`.
+    pub fn ceiling(&self) -> u32 {
+        match self {
+            CountDecl::Fixed(n) => *n,
+            CountDecl::Param(p) => p.max,
         }
     }
 }
@@ -111,53 +117,19 @@ pub enum OutputsError {
     EmptyFixedTarget { kind: OutputKind },
     #[error("[outputs.{kind}].target.open.param must not be empty")]
     EmptyParam { kind: OutputKind },
-    #[error("[outputs.{kind}].count.param must not be empty")]
-    EmptyCountParam { kind: OutputKind },
     #[error(
-        "[outputs.{kind}].count binds parameter {param:?}, which the workflow's params do not \
-         declare{}",
-        suggestion.as_ref().map(|s| format!("; did you mean {s:?}?")).unwrap_or_default()
+        "[outputs.{kind}].count binds parameter {param:?}, which the workflow does not declare"
     )]
-    UnknownCountParam {
-        kind: OutputKind,
-        param: String,
-        suggestion: Option<String>,
-    },
+    UnknownCountParam { kind: OutputKind, param: String },
     #[error(
-        "[outputs.{kind}].count binds parameter {param:?}, which is {ty}; a count binds an int \
-         parameter"
-    )]
-    CountParamNotInt {
-        kind: OutputKind,
-        param: String,
-        ty: &'static str,
-    },
-    #[error(
-        "[outputs.{kind}].count binds parameter {param:?}, which declares no max; declare one so \
-         the count has a ceiling before launch"
-    )]
-    CountParamUnbounded { kind: OutputKind, param: String },
-    #[error(
-        "[outputs.{kind}].count binds parameter {param:?}, whose max {max} is not a whole number \
-         from 0 to {}",
-        u32::MAX
-    )]
-    CountCeilingInvalid {
-        kind: OutputKind,
-        param: String,
-        max: f64,
-    },
-    #[error("[outputs.{kind}].count binds parameter {param:?}, which this run did not bind")]
-    CountParamUnbound { kind: OutputKind, param: String },
-    #[error(
-        "[outputs.{kind}].count binds parameter {param:?}, whose run value {value} is not a \
-         whole number from 0 to its max {ceiling}"
+        "[outputs.{kind}].count binds parameter {param:?}, whose value {value} is not a whole \
+         number from 0 to [outputs.{kind}].count.max = {max}"
     )]
     CountParamValueInvalid {
         kind: OutputKind,
         param: String,
         value: String,
-        ceiling: u32,
+        max: u32,
     },
 }
 
@@ -165,9 +137,6 @@ pub enum OutputsError {
 pub fn validate_outputs(cfg: &OutputsCfg) -> Result<()> {
     for (kind, decl) in cfg {
         let kind = *kind;
-        if decl.count.param().is_some_and(|p| p.trim().is_empty()) {
-            return Err(OutputsError::EmptyCountParam { kind }.into());
-        }
         match (&decl.target, kind.addresses_target()) {
             (None, true) => return Err(OutputsError::TargetRequired { kind }.into()),
             (Some(_), false) => return Err(OutputsError::TargetRejected { kind }.into()),
@@ -241,125 +210,83 @@ pub fn default_targets(
     }
 }
 
-/// What a parameter-bound count resolves against: the workflow's declared params, and the run's
-/// bound values. Without a run each such count resolves to its parameter's declared `max`.
-#[derive(Debug, Clone, Copy)]
-pub struct CountParams<'a> {
-    pub declared: &'a Params,
-    pub run: Option<&'a BTreeMap<String, ParamValue>>,
+/// Fold the pack's declarations onto the engine default table, producing one resolved bound per
+/// vocabulary kind. A parameter-bound count resolves to its `max`, the most any launch can ask for.
+pub fn resolve(cfg: &OutputsCfg, defaults: &DefaultTargets) -> ResolvedOutputs {
+    let outputs = OutputKind::ALL
+        .iter()
+        .map(|kind| match cfg.get(kind) {
+            Some(decl) => ResolvedOutput {
+                kind: *kind,
+                count: decl.count.ceiling(),
+                target: decl.target.as_ref().and_then(declared_target),
+                source: BoundSource::Manifest,
+            },
+            None => ResolvedOutput {
+                kind: *kind,
+                count: default_count(*kind),
+                target: defaults
+                    .for_kind(*kind)
+                    .map(|fixed| ResolvedTarget::Fixed { fixed }),
+                source: BoundSource::EngineDefault,
+            },
+        })
+        .collect();
+    ResolvedOutputs {
+        version: OUTPUTS_WIRE_VERSION,
+        outputs,
+    }
 }
 
-/// The params `[workflow]` declares, read from its source without evaluating it. Read only when a
-/// count binds a parameter, so a pack that binds none never touches its workflow source here.
-pub fn declared_params(
+/// [`resolve`] for a run: each parameter-bound count becomes the run's bound value of its
+/// parameter, which must be a whole number from 0 to the declared `max`.
+pub fn resolve_run(
     cfg: &OutputsCfg,
-    workflow: Option<&WorkflowCfg>,
-    manifest_dir: &Path,
-) -> Result<Params> {
-    if cfg.values().all(|decl| decl.count.param().is_none()) {
-        return Ok(Params::default());
+    defaults: &DefaultTargets,
+    params: &BTreeMap<String, ParamValue>,
+) -> Result<ResolvedOutputs, OutputsError> {
+    let mut resolved = resolve(cfg, defaults);
+    for out in &mut resolved.outputs {
+        if let Some(CountDecl::Param(count)) = cfg.get(&out.kind).map(|decl| &decl.count) {
+            out.count = run_count(out.kind, count, params)?;
+        }
     }
-    let Some(file) = workflow.and_then(|w| w.file.as_ref().or(w.resolved_from.as_ref())) else {
-        return Ok(Params::default());
-    };
-    let path = manifest_dir.join(file);
-    let source = std::fs::read_to_string(&path)
-        .with_context(|| format!("reading [workflow].file {} for its params", path.display()))?;
-    crate::plan::starlark::read_params(&source, &path)
-        .with_context(|| format!("reading the params of [workflow].file = {file:?}"))
+    Ok(resolved)
 }
 
-fn resolve_count(
-    kind: OutputKind,
-    count: &CountDecl,
-    params: CountParams<'_>,
-) -> Result<u32, OutputsError> {
-    let param = match count {
-        CountDecl::Fixed(n) => return Ok(*n),
-        CountDecl::Param(p) => &p.param,
-    };
-    let specs = params.declared.specs();
-    let Some(spec) = specs.iter().find(|s| &s.name == param) else {
-        return Err(OutputsError::UnknownCountParam {
-            kind,
-            param: param.clone(),
-            suggestion: crate::plan::diag::suggest(param, specs.iter().map(|s| s.name.as_str()))
-                .map(str::to_owned),
-        });
-    };
-    if spec.ty != ParamType::Int {
-        return Err(OutputsError::CountParamNotInt {
-            kind,
-            param: param.clone(),
-            ty: spec.ty.as_str(),
-        });
+/// Check every parameter-bound count against a compiled workflow's bound params.
+pub fn validate_count_params(
+    cfg: &OutputsCfg,
+    params: &BTreeMap<String, ParamValue>,
+) -> Result<(), OutputsError> {
+    for (kind, decl) in cfg {
+        if let CountDecl::Param(count) = &decl.count {
+            run_count(*kind, count, params)?;
+        }
     }
-    let Some(max) = spec.max else {
-        return Err(OutputsError::CountParamUnbounded {
+    Ok(())
+}
+
+fn run_count(
+    kind: OutputKind,
+    count: &ParamCount,
+    params: &BTreeMap<String, ParamValue>,
+) -> Result<u32, OutputsError> {
+    let value = params
+        .get(&count.param)
+        .ok_or_else(|| OutputsError::UnknownCountParam {
             kind,
-            param: param.clone(),
-        });
-    };
-    let ceiling =
-        max.to_string()
-            .parse::<u32>()
-            .map_err(|_| OutputsError::CountCeilingInvalid {
-                kind,
-                param: param.clone(),
-                max,
-            })?;
-    let Some(run) = params.run else {
-        return Ok(ceiling);
-    };
-    let value = run
-        .get(param)
-        .ok_or_else(|| OutputsError::CountParamUnbound {
-            kind,
-            param: param.clone(),
+            param: count.param.clone(),
         })?;
     match value {
-        ParamValue::Int(n) => u32::try_from(*n).ok().filter(|n| *n <= ceiling),
+        ParamValue::Int(n) => u32::try_from(*n).ok().filter(|n| *n <= count.max),
         _ => None,
     }
     .ok_or_else(|| OutputsError::CountParamValueInvalid {
         kind,
-        param: param.clone(),
+        param: count.param.clone(),
         value: value.json().to_string(),
-        ceiling,
-    })
-}
-
-/// Fold the pack's declarations onto the engine default table, producing one resolved bound per
-/// vocabulary kind.
-pub fn resolve(
-    cfg: &OutputsCfg,
-    defaults: &DefaultTargets,
-    params: CountParams<'_>,
-) -> Result<ResolvedOutputs, OutputsError> {
-    let outputs = OutputKind::ALL
-        .iter()
-        .map(|kind| {
-            Ok(match cfg.get(kind) {
-                Some(decl) => ResolvedOutput {
-                    kind: *kind,
-                    count: resolve_count(*kind, &decl.count, params)?,
-                    target: decl.target.as_ref().and_then(declared_target),
-                    source: BoundSource::Manifest,
-                },
-                None => ResolvedOutput {
-                    kind: *kind,
-                    count: default_count(*kind),
-                    target: defaults
-                        .for_kind(*kind)
-                        .map(|fixed| ResolvedTarget::Fixed { fixed }),
-                    source: BoundSource::EngineDefault,
-                },
-            })
-        })
-        .collect::<Result<_, OutputsError>>()?;
-    Ok(ResolvedOutputs {
-        version: OUTPUTS_WIRE_VERSION,
-        outputs,
+        max: count.max,
     })
 }
 
@@ -420,12 +347,7 @@ mod tests {
     fn a_manifest_with_no_outputs_section_resolves_every_kind_from_the_default_table() {
         let m = parse("");
         assert!(m.outputs.is_empty());
-        let declared = Params::default();
-        let params = CountParams {
-            declared: &declared,
-            run: None,
-        };
-        let resolved = resolve(&m.outputs, &DefaultTargets::default(), params).expect("resolves");
+        let resolved = resolve(&m.outputs, &DefaultTargets::default());
         assert_eq!(resolved.outputs.len(), OutputKind::ALL.len());
         for out in &resolved.outputs {
             assert_eq!(out.source, BoundSource::EngineDefault);
@@ -450,12 +372,7 @@ mod tests {
             target = { fixed = "quay.io/aipcc" }
         "#,
         );
-        let declared = Params::default();
-        let params = CountParams {
-            declared: &declared,
-            run: None,
-        };
-        let resolved = resolve(&m.outputs, &DefaultTargets::default(), params).expect("resolves");
+        let resolved = resolve(&m.outputs, &DefaultTargets::default());
         let tracker = resolved.get(OutputKind::TrackerComment).expect("present");
         assert_eq!(tracker.count, 3);
         assert_eq!(tracker.source, BoundSource::Manifest);
@@ -572,113 +489,75 @@ mod tests {
         parse("[outputs.image-push]\ncount = 1\ntarget = { fixed = \"quay.io/org/*\" }\n");
     }
 
-    const BATCH_PARAMS: &str = r#"
-params = {
-    "batch_size": {"type": "int", "default": 2, "min": 1, "max": 8},
-    "unbounded": {"type": "int", "default": 2},
-    "repo": {"type": "string", "default": "o/r"},
-    "fraction": {"type": "int", "default": 1, "max": 7.5},
-}
-"#;
-
-    const BATCH_DRAFT_PR: &str =
-        "[outputs.draft-pr]\ncount = { param = \"batch_size\" }\ntarget = { fixed = \"o/r\" }\n";
-
-    fn declared() -> Params {
-        crate::plan::starlark::read_params(BATCH_PARAMS, Path::new("workflow.star"))
-            .expect("params read")
+    fn draft_pr(count: &str) -> OutputsCfg {
+        toml::from_str(&format!(
+            "[draft-pr]\ncount = {count}\ntarget = {{ fixed = \"o/r\" }}\n"
+        ))
+        .expect("outputs parse")
     }
 
-    fn draft_pr_count(
-        outputs: &str,
-        run: Option<&BTreeMap<String, ParamValue>>,
-    ) -> Result<u32, OutputsError> {
-        let m = parse(outputs);
-        let declared = declared();
-        let params = CountParams {
-            declared: &declared,
-            run,
-        };
-        let resolved = resolve(&m.outputs, &DefaultTargets::default(), params)?;
+    const BATCH: &str = "{ max = 8, param = \"batch_size\" }";
+
+    fn run_count(cfg: &OutputsCfg, value: Option<ParamValue>) -> Result<u32, OutputsError> {
+        let params: BTreeMap<String, ParamValue> = value
+            .into_iter()
+            .map(|v| ("batch_size".to_string(), v))
+            .collect();
+        let resolved = resolve_run(cfg, &DefaultTargets::default(), &params)?;
         Ok(resolved.get(OutputKind::DraftPr).expect("present").count)
     }
 
-    fn run(value: ParamValue) -> BTreeMap<String, ParamValue> {
-        BTreeMap::from([("batch_size".to_string(), value)])
-    }
-
     #[test]
-    fn a_param_bound_count_resolves_to_the_runs_value_and_to_its_max_before_launch() {
+    fn a_param_bound_count_is_its_max_before_launch_and_the_runs_value_in_a_run() {
+        let cfg = draft_pr(BATCH);
+        let before = resolve(&cfg, &DefaultTargets::default());
+        assert_eq!(before.get(OutputKind::DraftPr).expect("present").count, 8);
         assert_eq!(
-            draft_pr_count(BATCH_DRAFT_PR, Some(&run(ParamValue::Int(3)))).expect("resolves"),
+            run_count(&cfg, Some(ParamValue::Int(3))).expect("resolves"),
             3
         );
-        assert_eq!(draft_pr_count(BATCH_DRAFT_PR, None).expect("resolves"), 8);
+        assert_eq!(
+            run_count(&cfg, Some(ParamValue::Int(8))).expect("resolves"),
+            8
+        );
     }
 
     #[test]
     fn a_fixed_count_ignores_the_runs_params() {
-        let fixed = "[outputs.draft-pr]\ncount = 5\ntarget = { fixed = \"o/r\" }\n";
         assert_eq!(
-            draft_pr_count(fixed, Some(&run(ParamValue::Int(3)))).expect("resolves"),
+            run_count(&draft_pr("5"), Some(ParamValue::Int(3))).expect("resolves"),
             5
         );
     }
 
     #[test]
-    fn a_count_binding_an_undeclared_non_int_or_maxless_param_is_refused() {
-        let with = |param: &str| {
-            format!(
-                "[outputs.draft-pr]\ncount = {{ param = \"{param}\" }}\ntarget = {{ fixed = \"o/r\" }}\n"
-            )
-        };
-        let err = draft_pr_count(&with("batch_sise"), None).expect_err("undeclared");
+    fn a_run_value_that_is_missing_negative_over_the_max_or_not_an_int_is_refused() {
+        let cfg = draft_pr(BATCH);
+        let err = run_count(&cfg, None).expect_err("undeclared");
         assert!(
             matches!(err, OutputsError::UnknownCountParam { .. }),
             "{err}"
         );
-        assert!(
-            err.to_string().contains("did you mean \"batch_size\""),
-            "{err}"
-        );
-        let err = draft_pr_count(&with("repo"), None).expect_err("a string param");
-        assert!(
-            matches!(err, OutputsError::CountParamNotInt { .. }),
-            "{err}"
-        );
-        let err = draft_pr_count(&with("unbounded"), None).expect_err("no max");
-        assert!(
-            matches!(err, OutputsError::CountParamUnbounded { .. }),
-            "{err}"
-        );
-        let err = draft_pr_count(&with("fraction"), None).expect_err("a fractional max");
-        assert!(
-            matches!(err, OutputsError::CountCeilingInvalid { .. }),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn a_run_value_that_is_missing_negative_or_over_the_max_is_refused() {
-        let err = draft_pr_count(BATCH_DRAFT_PR, Some(&BTreeMap::new())).expect_err("unbound");
-        assert!(
-            matches!(err, OutputsError::CountParamUnbound { .. }),
-            "{err}"
-        );
-        for value in [ParamValue::Int(-1), ParamValue::Int(9)] {
-            let err = draft_pr_count(BATCH_DRAFT_PR, Some(&run(value))).expect_err("out of range");
+        for value in [
+            ParamValue::Int(-1),
+            ParamValue::Int(9),
+            ParamValue::String("3".into()),
+        ] {
+            let err = run_count(&cfg, Some(value)).expect_err("out of range");
             assert!(
-                matches!(err, OutputsError::CountParamValueInvalid { ceiling: 8, .. }),
+                matches!(err, OutputsError::CountParamValueInvalid { max: 8, .. }),
                 "{err}"
             );
         }
     }
 
     #[test]
-    fn a_count_that_is_neither_a_number_nor_a_param_binding_is_a_manifest_error() {
+    fn a_param_bound_count_needs_a_max_and_a_workflow_that_declares_the_param() {
+        let err = refusal("[outputs.gpu-capture]\ncount = { param = \"batch_size\" }\n");
+        assert!(err.contains("{ max = <whole number>, param"), "{err}");
         let err = refusal("[outputs.gpu-capture]\ncount = \"8\"\n");
-        assert!(err.contains("a whole number or { param"), "{err}");
-        let err = refusal("[outputs.gpu-capture]\ncount = { param = \"\" }\n");
-        assert!(err.contains("count.param must not be empty"), "{err}");
+        assert!(err.contains("a whole number or { max"), "{err}");
+        let err = refusal("[outputs.gpu-capture]\ncount = { max = 8, param = \"batch_size\" }\n");
+        assert!(err.contains("which the workflow does not declare"), "{err}");
     }
 }

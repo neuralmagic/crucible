@@ -100,7 +100,6 @@ pub(crate) fn run_from_manifest(mut args: Args) -> Result<()> {
     // Before the workspace clone: crucible-git reads the draft-pr bound to authorize it.
     let frozen = crate::cli::setup::frozen_projection(
         &m,
-        &manifest_dir,
         m.publish
             .as_ref()
             .and_then(|p| p.pr_repo.as_deref())
@@ -284,18 +283,13 @@ fn run_composite(mut args: Args, manifest_path: PathBuf) -> Result<()> {
     )?;
 
     // A composite has no single-repo [publish]; its forks are per component.
-    let declared =
-        crate::manifest::outputs::declared_params(&m.outputs, m.workflow.as_ref(), &manifest_dir)?;
     let unbound = std::collections::BTreeMap::new();
     let bounds = crate::cli::setup::run_bounds(
         &m.outputs,
         &m.build,
         Some(args.pr_repo.as_str()),
         &std::collections::BTreeMap::new(),
-        crate::manifest::outputs::CountParams {
-            declared: &declared,
-            run: Some(m.workflow.as_ref().map_or(&unbound, |w| &w.params)),
-        },
+        m.workflow.as_ref().map_or(&unbound, |w| &w.params),
     )?;
     let frozen = crate::cli::setup::FrozenProjection {
         broker_env: crate::cli::setup::broker_bounds_env(&bounds, &p.session_log)?,

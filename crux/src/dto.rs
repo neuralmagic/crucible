@@ -396,7 +396,7 @@ pub struct GraphOutput {
     pub kind: String,
     #[serde(default)]
     pub count: u32,
-    /// The workflow param whose run value is the count; `count` is then its declared max.
+    /// The workflow param whose run value is the count; `count` is then its declared `max`.
     #[serde(default)]
     pub count_param: Option<String>,
     #[serde(default)]

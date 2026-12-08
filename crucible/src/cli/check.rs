@@ -109,30 +109,17 @@ pub fn run_parse_only(manifest_path: &Path, variant: Option<&VariantName>) -> Re
         Err(composite_variant(variant))
     } else if manifest::is_composite(manifest_path) {
         CompositeManifest::load(manifest_path)
-            .map_err(|e| format!("composite manifest parse failed: {e:#}"))
-            .and_then(|m| {
-                let exposure = crate::exposure::compute_composite(
-                    &m,
-                    &crate::manifest::manifest_dir(manifest_path),
-                )
-                .map_err(|e| format!("{e:#}"))?;
-                Ok(CheckOutcome {
-                    exposure: crate::exposure::render(&exposure),
-                    warnings: composite_inherited_env_warning(&m).into_iter().collect(),
-                    ..CheckOutcome::default()
-                })
+            .map(|m| CheckOutcome {
+                exposure: crate::exposure::render(&crate::exposure::compute_composite(&m)),
+                warnings: composite_inherited_env_warning(&m).into_iter().collect(),
+                ..CheckOutcome::default()
             })
+            .map_err(|e| format!("composite manifest parse failed: {e:#}"))
     } else {
         Manifest::load_variant(manifest_path, variant)
             .map_err(|e| format!("manifest parse failed: {e:#}"))
             .and_then(|m| {
-                let computed = crate::exposure::compute(
-                    &m,
-                    &crate::manifest::manifest_dir(manifest_path),
-                    None,
-                )
-                .map_err(|e| format!("{e:#}"))?;
-                let mut exposure = crate::exposure::render(&computed);
+                let mut exposure = crate::exposure::render(&crate::exposure::compute(&m, None));
                 exposure.extend(history_limit_line(&m, operator_history_limit().as_deref())?);
                 Ok(CheckOutcome {
                     exposure,
@@ -300,12 +287,8 @@ fn check_single(
     let manifest_dir = crate::manifest::manifest_dir(manifest_path);
     let workspace = manifest_dir.join(&m.workspace.dir);
 
-    let exposure = match crate::exposure::compute(&m, &manifest_dir, None) {
-        Ok(exposure) => exposure,
-        Err(e) => return Ok(CheckOutcome::fail(format!("{e:#}"))),
-    };
     let mut out = CheckOutcome {
-        exposure: crate::exposure::render(&exposure),
+        exposure: crate::exposure::render(&crate::exposure::compute(&m, None)),
         ..CheckOutcome::default()
     };
     match history_limit_line(&m, operator_history_limit().as_deref()) {
@@ -507,12 +490,8 @@ fn check_composite(manifest_path: &Path) -> Result<CheckOutcome> {
     };
     let manifest_dir = crate::manifest::manifest_dir(manifest_path);
 
-    let exposure = match crate::exposure::compute_composite(&m, &manifest_dir) {
-        Ok(exposure) => exposure,
-        Err(e) => return Ok(CheckOutcome::fail(format!("{e:#}"))),
-    };
     let mut out = CheckOutcome {
-        exposure: crate::exposure::render(&exposure),
+        exposure: crate::exposure::render(&crate::exposure::compute_composite(&m)),
         ..CheckOutcome::default()
     };
     out.warnings.extend(composite_inherited_env_warning(&m));

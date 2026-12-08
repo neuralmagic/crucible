@@ -507,22 +507,19 @@ target = { fixed = "quay.io/aipcc" }
 count = 3
 target = { open = { scope = "PROJ-*", param = "issue_key" } }
 
-# A count may bind an int workflow parameter that declares a max: the run's count is that
-# parameter's value for the run, and the max is the count before launch.
+# A count may bind an int workflow parameter, with a ceiling: the run's count is that
+# parameter's value for the run, and `max` is the count before launch.
 [outputs.draft-pr]
-count = { param = "batch_size" }
+count = { max = 8, param = "batch_size" }
 target = { fixed = "neuralmagic/vllm" }
 ```
 
-A parameter-bound count must name a parameter the workflow's `params` declares, of type `int`,
-with a `max` that is a whole number from 0 to 4294967295; anything else is refused when the bounds
-resolve (`crucible check`, `crucible plan exposure`, registration, and run start). The max is the
-pack's static upper bound: `crucible check` prints `count <batch_size, max 8>` and the exposure
-JSON carries `"count": 8, "count_param": "batch_size"`. At run start the engine resolves the count
-from the value the launch bound (its `--params`, a schedule's params, or the declared default), and
-refuses a run whose value is missing, negative, or over the max. The broker, `crucible-git`, and
-the engine's own tally then see that plain number. A dispatch outside a run (`crucible build`)
-resolves it to the max.
+A parameter-bound count must name a parameter the workflow declares, and its value for the run
+(what the launch's `--params` or a schedule's params set, else the declared default) must be a
+whole number from 0 to `max`; otherwise the run is refused before it starts. `crucible check`
+checks the default the same way, prints `count <batch_size, max 8>`, and the exposure JSON carries
+`"count": 8, "count_param": "batch_size"`. The broker, `crucible-git`, and the engine's own tally
+see the run's number. A dispatch outside a run (`crucible build`) uses `max`.
 
 A scope that admits any target (`"*"`, `"**"`, `""`) is rejected at validation. `gpu-capture`
 addresses nothing, so it takes a count and no target; every other kind requires one.

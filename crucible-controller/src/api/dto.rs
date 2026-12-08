@@ -586,7 +586,7 @@ impl OutputSourceDto {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct GraphOutputDto {
     pub kind: String,
-    /// The most writes a run may spend: the declared count, or `count_param`'s declared max.
+    /// The most writes a run may spend: the declared count, or the `max` a param-bound count declares.
     pub count: u32,
     /// The workflow param whose run value is the count, when the pack bound one.
     pub count_param: Option<String>,
