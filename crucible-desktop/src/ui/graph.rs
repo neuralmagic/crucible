@@ -1,18 +1,16 @@
 //! The Graph pane: the run's tasks as a mermaid flowchart, shaped and labelled like the web
 //! graph, where a node opens its task and an edge opens what flows along it. The wheel or a
-//! drag moves the flowchart, and a pinch or Cmd with the wheel zooms it.
+//! drag moves the flowchart, a pinch or Cmd with the wheel zooms it, and a double-click fits it.
 
 use std::collections::HashMap;
 
-use rune::{
-    Color, Drag, El, MagnifyEvent, TextHighlight, Tx, WheelEvent, col, el, icon, row, text,
-};
+use rune::{Color, El, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, SegmentedControl, TextInput,
+    Button, ButtonVariant, Canvas, ControlSize, FindBar, IconButton, IconButtonVariant,
+    SegmentedControl,
 };
 use rune_theme_opencode::icons as oc;
 
-use crate::camera;
 use crate::session::TaskView;
 use crate::ui::detail::empty_run;
 use crate::ui::graph_call::{self, Targets};
@@ -157,15 +155,10 @@ pub(crate) fn graph_view(pane: &Pane, app: &App, p: &Paint) -> El {
                     .enumerate()
                     .filter(|(_, label)| label.key == key)
                     .flat_map(|(n, label)| {
-                        label.ranges.iter().map(move |range| {
-                            let mark =
-                                TextHighlight::new(range.clone(), p.c.warning.icon.alpha(0.35));
-                            if at == Some(n) {
-                                mark.ring(p.c.warning.icon, 1.0)
-                            } else {
-                                mark
-                            }
-                        })
+                        label
+                            .ranges
+                            .iter()
+                            .map(move |range| p.k.find_highlight(range.clone(), at == Some(n)))
                     })
                     .collect()
             };
@@ -195,15 +188,7 @@ fn compact(app: &App) -> bool {
 
 const CANVAS: &str = "graph-canvas";
 
-const FIT: (f32, f32) = (0.2, 1.5);
-
-const MARGIN: f32 = 16.0;
-
-fn fit([across, down]: [f32; 2], [w, h]: [f32; 2]) -> (f32, f32) {
-    let room = |pane: f32, length: f32| (pane - 2.0 * MARGIN).max(1.0) / length.max(1.0);
-    let scale = room(across, w).min(room(down, h)).clamp(FIT.0, FIT.1);
-    (scale, ((down - h * scale) / 2.0).max(MARGIN))
-}
+const STEP: f32 = 1.25;
 
 fn canvas(
     drawing: rune_mermaid::Drawing,
@@ -212,65 +197,32 @@ fn canvas(
     app: &App,
     p: &Paint,
 ) -> El {
-    let [w, h] = drawing.size;
-    let pane = rune::memo::layout_size(CANVAS);
-    let (fit, top) = pane.map_or((1.0, MARGIN), |pane| fit(pane, [w, h]));
-    let half = pane.map_or(0.0, |[across, _]| across / 2.0);
-    let middle = [0.0, pane.map_or(0.0, |[_, down]| down / 2.0 - top)];
-    let matches = found
-        .iter()
-        .map(|label| [(label.middle[0] - w / 2.0) * fit, label.middle[1] * fit])
-        .collect();
-    let camera = &app.run.camera;
-    let fitted = el()
-        .key("graph-fit")
-        .size(w, h)
-        .origin(0.5, 0.0)
-        .scale(fit)
-        .instant_changes()
-        .child(drawing.el);
-    let world = el()
-        .key("graph-world")
-        .size(w, h)
-        .origin(0.5, 0.0)
-        .live_offset(camera.pan())
-        .live_scale(camera.zoom())
-        .child(fitted);
+    let pane = rune::memo::layout_size(CANVAS).unwrap_or([1.0, 1.0]);
+    let matches = found.iter().map(|label| label.middle).collect();
+    let canvas = Canvas::new(
+        |app: &mut App| &mut app.run.camera,
+        drawing.size,
+        drawing.el,
+    )
+    .key("graph-zoom-pan")
+    .label("Graph")
+    .padding(16.0)
+    .min_scale(0.2)
+    .max_scale(4.0)
+    .grows(true)
+    .build(&app.run.camera, pane);
     col()
         .key(CANVAS)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .items_center()
         .clip_soft(0.0)
-        .on_wheel(move |app: &mut App, e: WheelEvent, tx: &mut Tx| {
-            let camera = &mut app.run.camera;
-            if e.mods.cmd || e.mods.ctrl {
-                camera.zoom_by((e.dy / 100.0).exp(), [e.x - half, e.y - top]);
-            } else {
-                camera.pan_by([e.dx, e.dy]);
-            }
-            tx.live_only();
-            true
-        })
-        .on_magnify(move |app: &mut App, e: MagnifyEvent, tx: &mut Tx| {
-            app.run
-                .camera
-                .zoom_by(1.0 + e.delta, [e.x - half, e.y - top]);
-            tx.live_only();
-            true
-        })
-        .on_drag(|app: &mut App, drag: &mut Drag, tx: &mut Tx| {
-            app.run.camera.drag(drag);
-            tx.live_only();
-        })
-        .child(el().key("graph-top").h(top).w(1.0))
-        .child(world)
-        .child(controls(tasks, app, middle, matches, p))
+        .child(canvas)
+        .children(app.run.graph_finding.then(|| find_bar(app, matches, p)))
+        .child(controls(tasks, app, p))
 }
 
-/// How wide the find field is.
-const FIND: f32 = 150.0;
+const FIND: f32 = 300.0;
 
 const FIND_FIELD: &str = "graph-find";
 
@@ -281,45 +233,36 @@ fn close_find(app: &mut App) {
     app.run.graph_found = None;
 }
 
-/// The find field while it is open and the button that opens it, then zoom out, zoom in and the
-/// first view again, then every fan-out folded or shown. `matches` are the labels the find
-/// field's text is in, as the camera's points.
-fn controls(
-    tasks: &[TaskView],
-    app: &App,
-    middle: [f32; 2],
-    matches: Vec<[f32; 2]>,
-    p: &Paint,
-) -> El {
-    let find = app.run.graph_finding.then(|| {
-        let mut find = TextInput::new(&app.run.graph_find)
-            .placeholder("Find")
-            .width(Some(FIND))
-            .on_edit(|app: &mut App| &mut app.run.graph_find)
-            .on_change(|app: &mut App, _: &mut Tx| app.run.graph_found = None)
-            .on_key(|app: &mut App, key: &rune::KeyEvent, _: &mut Tx| {
-                let closes = key.key == rune::Key::Escape;
-                if closes {
-                    close_find(app);
-                }
-                closes
-            });
-        if !app.run.graph_find.text.trim().is_empty() {
-            let count = match app.run.graph_found.filter(|at| *at < matches.len()) {
-                Some(at) => format!("{}/{}", at + 1, matches.len()),
-                None => matches.len().to_string(),
-            };
-            find = find.trailing(text(count).font(p.mono(11.0, 400.0)).color(p.c.text_muted));
-        }
-        find.on_submit(move |app: &mut App, _: &mut Tx| {
-            app.run.graph_found = graph_find::next(app.run.graph_found, matches.len());
-            if let Some(shown) = app.run.graph_found.and_then(|at| matches.get(at)) {
-                app.run.camera.show_at(*shown, middle);
-            }
-        })
-        .build(p.k)
-        .key(FIND_FIELD)
-    });
+fn find_bar(app: &App, matches: Vec<[f32; 2]>, p: &Paint) -> El {
+    let total = matches.len();
+    let active = app.run.graph_found.filter(|at| *at < total);
+    el().key("graph-find-bar")
+        .pin(Some(8.0), Some(8.0), None, None)
+        .child(
+            FindBar::new(&app.run.graph_find)
+                .width(Some(FIND))
+                .placeholder("Find")
+                .input_key(FIND_FIELD)
+                .matches(active, total)
+                .on_edit(|app: &mut App| &mut app.run.graph_find)
+                .on_change(|app: &mut App, _: &mut Tx| app.run.graph_found = None)
+                .on_step(move |app: &mut App, forward, tx: &mut Tx| {
+                    app.run.graph_found = graph_find::step(app.run.graph_found, total, forward);
+                    if let Some(shown) = app.run.graph_found.and_then(|at| matches.get(at)) {
+                        let camera = &mut app.run.camera;
+                        let [w, h] = camera.geom().viewport;
+                        let [x, y] = camera.to_viewport(*shown);
+                        camera.pan_by([w / 2.0 - x, h / 2.0 - y], tx);
+                    }
+                })
+                .on_close(|app: &mut App, _: &mut Tx| close_find(app))
+                .build(p.k),
+        )
+}
+
+/// The button that opens the find bar, then zoom out, zoom in and the first view again, then
+/// every fan-out folded or shown.
+fn controls(tasks: &[TaskView], app: &App, p: &Paint) -> El {
     let button = |icon: &'static rune::Icon, says: &str| {
         IconButton::new(icon)
             .variant(IconButtonVariant::GhostMuted)
@@ -364,7 +307,6 @@ fn controls(
         .radius(8.0)
         .fill(p.c.layer_02)
         .border(0.5, p.c.border_base)
-        .children(find)
         .child(
             button(&oc::MAGNIFYING_GLASS, "Find")
                 .on_press_tx(|app: &mut App, tx: &mut Tx| {
@@ -380,19 +322,19 @@ fn controls(
         )
         .child(
             button(&oc::OUTLINE_MAGNIFIER_MINUS, "Zoom out")
-                .on_press(move |app: &mut App| app.run.camera.zoom_by(1.0 / camera::STEP, middle))
+                .on_press_tx(|app: &mut App, tx: &mut Tx| app.run.camera.zoom_by(1.0 / STEP, tx))
                 .build(p.k)
                 .key("graph-zoom-out"),
         )
         .child(
             button(&oc::OUTLINE_MAGNIFIER_PLUS, "Zoom in")
-                .on_press(move |app: &mut App| app.run.camera.zoom_by(camera::STEP, middle))
+                .on_press_tx(|app: &mut App, tx: &mut Tx| app.run.camera.zoom_by(STEP, tx))
                 .build(p.k)
                 .key("graph-zoom-in"),
         )
         .child(
             button(&oc::RESET, "Reset view")
-                .on_press(|app: &mut App| app.run.camera.reset())
+                .on_press_tx(|app: &mut App, tx: &mut Tx| app.run.camera.fit(tx))
                 .build(p.k)
                 .key("graph-reset"),
         )
@@ -535,20 +477,4 @@ fn preview_head(pane: &Pane, p: &Paint) -> Option<El> {
         head = head.child(line);
     }
     Some(head)
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::ui::graph::{FIT, MARGIN, fit};
-
-    #[test]
-    fn the_graph_fits_whole_in_its_pane_and_sits_in_the_middle() {
-        assert_eq!(fit([1000.0, 800.0], [500.0, 200.0]), (FIT.1, 250.0));
-        let (scale, top) = fit([1000.0, 500.0], [800.0, 1000.0]);
-        assert!((scale - 0.468).abs() < 1e-4, "{scale}");
-        assert!((top - MARGIN).abs() < 1e-3, "{top}");
-        let (scale, top) = fit([400.0, 300.0], [2000.0, 100.0]);
-        assert_eq!(scale, FIT.0);
-        assert!((top - 140.0).abs() < 1e-3, "{top}");
-    }
 }

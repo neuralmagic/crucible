@@ -39,7 +39,6 @@ mod secrets;
 mod settings;
 mod shares;
 mod sidebar;
-mod slider;
 mod tasks;
 mod teams;
 mod terminal;

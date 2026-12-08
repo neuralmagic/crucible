@@ -40,14 +40,19 @@ pub(in crate::ui) fn found<'a>(
         .collect()
 }
 
-/// The match Enter moves to after `last`, out of `count`.
-pub(in crate::ui) fn next(last: Option<usize>, count: usize) -> Option<usize> {
-    (count > 0).then(|| last.map_or(0, |at| (at + 1) % count))
+/// The match Next (`forward`) or Previous moves to from `last`, out of `count`.
+pub(in crate::ui) fn step(last: Option<usize>, count: usize, forward: bool) -> Option<usize> {
+    (count > 0).then(|| match (last, forward) {
+        (None, true) => 0,
+        (None, false) => count - 1,
+        (Some(at), true) => (at.min(count - 1) + 1) % count,
+        (Some(at), false) => (at.min(count - 1) + count - 1) % count,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::ui::graph_find::{Found, found, next};
+    use crate::ui::graph_find::{Found, found, step};
 
     const LABELS: [(&str, &str); 4] = [
         ("title", "Release audit"),
@@ -95,12 +100,20 @@ mod tests {
     }
 
     #[test]
-    fn enter_walks_the_matches_and_wraps() {
-        assert_eq!(next(None, 3), Some(0));
-        assert_eq!(next(Some(0), 3), Some(1));
-        assert_eq!(next(Some(2), 3), Some(0));
-        assert_eq!(next(Some(7), 3), Some(2), "fewer matches than before");
-        assert_eq!(next(None, 0), None);
-        assert_eq!(next(Some(1), 0), None);
+    fn next_and_previous_walk_the_matches_and_wrap() {
+        assert_eq!(step(None, 3, true), Some(0));
+        assert_eq!(step(Some(0), 3, true), Some(1));
+        assert_eq!(step(Some(2), 3, true), Some(0));
+        assert_eq!(step(Some(7), 3, true), Some(0), "fewer matches than before");
+        assert_eq!(step(None, 3, false), Some(2));
+        assert_eq!(step(Some(0), 3, false), Some(2));
+        assert_eq!(step(Some(2), 3, false), Some(1));
+        assert_eq!(
+            step(Some(7), 3, false),
+            Some(1),
+            "fewer matches than before"
+        );
+        assert_eq!(step(None, 0, true), None);
+        assert_eq!(step(Some(1), 0, false), None);
     }
 }

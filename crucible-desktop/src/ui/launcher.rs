@@ -10,7 +10,6 @@ use rune_theme_opencode::icons as oc;
 use crate::form::{Answer, Confirmation, Kind, Scale, duration, minutes};
 use crate::live::Target;
 use crate::ui::desk::{field, pills};
-use crate::ui::slider::Slider;
 use crate::ui::{Paint, Tone};
 use crate::{App, Stage};
 
@@ -853,14 +852,14 @@ fn ceilings(app: &App, p: &Paint) -> El {
                         .parse()
                         .unwrap_or(0.0);
                     capped(
-                        Slider {
-                            key: "launch-cost-slider".into(),
-                            label: "Max cost".into(),
-                            frac: scale.frac(asked),
-                            steps: scale.steps(),
-                            set: set_cost,
-                        }
-                        .build(p),
+                        slider(
+                            "launch-cost-slider",
+                            "Max cost",
+                            scale.frac(asked),
+                            scale.steps(),
+                            set_cost,
+                            p,
+                        ),
                         format!("${cap_cost:.2}"),
                         p,
                     )
@@ -882,14 +881,14 @@ fn ceilings(app: &App, p: &Paint) -> El {
                     let scale = Scale::minutes(cap);
                     let asked = minutes(&launcher.time.text).unwrap_or(0) as f64;
                     capped(
-                        Slider {
-                            key: "launch-time-slider".into(),
-                            label: "Max time".into(),
-                            frac: scale.frac(asked),
-                            steps: scale.steps(),
-                            set: set_time,
-                        }
-                        .build(p),
+                        slider(
+                            "launch-time-slider",
+                            "Max time",
+                            scale.frac(asked),
+                            scale.steps(),
+                            set_time,
+                            p,
+                        ),
                         cap_time.clone(),
                         p,
                     )
@@ -905,6 +904,16 @@ fn capped(slider: El, cap: String, p: &Paint) -> El {
         .center_y()
         .child(row().grow(1.0).min_w(0.0).child(slider))
         .child(text(cap).font(p.k.ty.small).color(p.c.text_faint))
+}
+
+fn slider(key: &str, label: &str, frac: f32, steps: u32, set: fn(&mut App, f32), p: &Paint) -> El {
+    rune_kit::Slider::new(key, frac.clamp(0.0, 1.0))
+        .step(1.0 / steps.max(1) as f32)
+        .label(label)
+        .hide_label()
+        .fill()
+        .on_change(move |app: &mut App, frac, _| set(app, frac))
+        .build(p.k)
 }
 
 fn set_cost(app: &mut App, frac: f32) {

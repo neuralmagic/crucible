@@ -10,7 +10,6 @@ mod apikeys;
 mod app;
 #[cfg(test)]
 mod budget;
-mod camera;
 mod captured;
 mod commands;
 mod cron;
@@ -422,7 +421,7 @@ pub struct RunView {
     pub frame_info: Option<String>,
     pub call_node: Option<crate::live::calls::CallNode>,
     /// How far the graph is zoomed and moved.
-    pub camera: camera::Camera,
+    pub camera: rune_kit::ZoomPan,
     /// Whether the graph is drawn compact; `None` takes the setting.
     pub compact_graph: Option<bool>,
     /// Whether the Graph pane shows its find field.
