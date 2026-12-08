@@ -339,14 +339,18 @@ mod tests {
                 .body(Body::from(json!({"name": "ci"}).to_string()))
                 .unwrap(),
         ] {
-            let (status, bytes) = crate::testing::oneshot_bytes(&app, req).await;
+            let (status, headers, bytes) = crate::testing::oneshot_parts(&app, req).await;
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
             let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
             let message = body["error"].as_str().expect("error message");
-            assert!(
-                message.starts_with("internal error (request id ")
-                    && message.ends_with("; see the controller log)"),
-                "{message}"
+            let request_id = message
+                .strip_prefix("internal error (request id ")
+                .and_then(|rest| rest.strip_suffix("; see the controller log)"))
+                .expect("request id");
+            assert_eq!(
+                headers.get("x-request-id").and_then(|v| v.to_str().ok()),
+                Some(request_id),
+                "the response header and the error body name the same request"
             );
         }
     }

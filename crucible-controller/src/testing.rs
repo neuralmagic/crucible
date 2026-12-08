@@ -164,13 +164,28 @@ pub(crate) async fn oneshot_bytes(
     app: &axum::Router,
     req: axum::http::Request<axum::body::Body>,
 ) -> (axum::http::StatusCode, axum::body::Bytes) {
+    let (status, _, bytes) = oneshot_parts(app, req).await;
+    (status, bytes)
+}
+
+/// One request through `app`: the status, response headers, and raw body.
+#[cfg(test)]
+pub(crate) async fn oneshot_parts(
+    app: &axum::Router,
+    req: axum::http::Request<axum::body::Body>,
+) -> (
+    axum::http::StatusCode,
+    axum::http::HeaderMap,
+    axum::body::Bytes,
+) {
     use tower::ServiceExt as _;
     let res = app.clone().oneshot(req).await.expect("infallible");
     let status = res.status();
+    let headers = res.headers().clone();
     let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
         .await
         .expect("body");
-    (status, bytes)
+    (status, headers, bytes)
 }
 
 /// [`oneshot_bytes`] with the body decoded as JSON, `Null` when it is not JSON.

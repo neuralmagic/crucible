@@ -10,8 +10,23 @@ use axum::extract::{FromRequest, Request};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
+use std::future::Future;
 use std::sync::Arc;
 use utoipa::ToSchema;
+
+tokio::task_local! {
+    static REQUEST_ID: String;
+}
+
+/// Run `future` with the request id the HTTP middleware minted, so every error and log line in
+/// the request names the same value.
+pub(crate) async fn with_request_id<F: Future>(request_id: String, future: F) -> F::Output {
+    REQUEST_ID.scope(request_id, future).await
+}
+
+pub(crate) fn current_request_id() -> Option<String> {
+    REQUEST_ID.try_with(Clone::clone).ok()
+}
 
 /// JSON request bodies and responses. Decoding goes through `serde_json::Value`, which is the
 /// only reader that carries the engine's arbitrary-precision numbers through tagged enums and
@@ -479,8 +494,8 @@ pub enum ApiError {
         action: crate::authz::action::Action,
         decision: crate::authz::decision::Decision,
     },
-    /// Something unplanned went wrong: a 500 that logs the error chain under a request id and
-    /// answers with that id, naming none of the chain.
+    /// Something unplanned went wrong: a 500 that logs the error chain under the request's id and
+    /// answers with it, naming none of the chain.
     Internal(anyhow::Error),
 }
 
@@ -528,7 +543,8 @@ impl IntoResponse for ApiError {
                     .into_response();
             }
             ApiError::Internal(e) => {
-                let request_id = uuid::Uuid::now_v7();
+                let request_id =
+                    current_request_id().unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
                 tracing::error!(
                     request_id = %request_id,
                     error = format!("{e:#}"),
@@ -670,5 +686,19 @@ mod tests {
             logged.contains("listing the api keys: connection reset by peer"),
             "{logged}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_internal_error_uses_the_request_scoped_id() {
+        let response = crate::api::state::with_request_id("req-scoped".to_string(), async {
+            ApiError::Internal(anyhow::Error::new(std::io::Error::other("boom"))).into_response()
+        })
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let message = body["error"].as_str().unwrap();
+        assert!(message.contains("req-scoped"), "{message}");
     }
 }
