@@ -37,11 +37,15 @@ struct Surface {
     metal: Retained<CALayer>,
 }
 
-pub fn install(app: rune::App<crate::App>) -> rune::App<crate::App> {
+pub fn install(
+    app: rune::App<crate::App>,
+    mut on_window: impl FnMut(&rune::WindowHandle) + 'static,
+) -> rune::App<crate::App> {
     let host = Rc::new(RefCell::new(Host::default()));
     let window_host = Rc::clone(&host);
     let handle = app.handle();
     app.on_window(move |window| {
+        on_window(window);
         let mut host = window_host.borrow_mut();
         host.clear();
         host.window = Some(window.clone());

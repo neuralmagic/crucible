@@ -61,7 +61,7 @@ pub(crate) fn graph_view(pane: &Pane, app: &App, p: &Paint) -> El {
             .map(|node| (node.frame.as_str(), node.ask.node.as_str())),
     };
     let source = mermaid_source(pane.tasks, &shown, &Ink::of(p));
-    let mut style = rune_mermaid::DiagramStyle::neutral(p.dark);
+    let mut style = crate::ui::graph_source::diagram_style(p.dark);
     style.font = p.mono(11.5, 400.0);
     style.max_width = f32::MAX;
     if compact(app) {

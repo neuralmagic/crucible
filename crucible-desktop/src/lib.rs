@@ -15,6 +15,7 @@ mod captured;
 mod commands;
 mod cron;
 mod diff;
+mod dock_tile;
 mod draft;
 mod editor;
 mod filter;
@@ -557,11 +558,10 @@ pub struct App {
     fleet_sent: Vec<(String, profile::Profile)>,
     /// The approvals each profile was last seen waiting on, to say when they grow.
     approvals_known: HashMap<String, usize>,
-    /// Ids of the menu bar lines picked, to act on.
+    /// Ids of the tray menu lines picked, to act on.
     picks: Option<std::sync::mpsc::Receiver<String>>,
-    /// Folders the system opened with the app, to launch, and the loop's waker once it runs.
-    opened: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
-    open_wake: std::sync::Arc<std::sync::Mutex<Option<Waker>>>,
+    menu_bar: Option<rune::Tray>,
+    window: Option<rune::WindowHandle>,
     /// The places the window showed, to go back and forward through.
     history: history::History,
     waker: Option<Waker>,
@@ -631,7 +631,6 @@ pub fn run() {
         return;
     }
     rune::set_app_id(APP_ID);
-    rune_mac::files::listen();
     let settings = Settings::load();
     let fonts = settings::fonts(&settings);
     let _ = SETTINGS.set(settings);
@@ -735,14 +734,25 @@ pub fn run() {
     #[cfg(target_arch = "wasm32")]
     rune::App::new(spec).on_open_url(open_link).run();
     #[cfg(not(any(feature = "hot", target_arch = "wasm32")))]
-    html_preview::install(rune::App::new(spec))
+    {
+        let app = rune::App::new(spec);
+        let handle = app.handle();
+        html_preview::install(app, move |window| {
+            let window = window.clone();
+            handle.update(move |app, _| {
+                app.window = Some(window);
+                app.tray = None;
+            });
+        })
         .on_open_url(open_link)
+        .on_open_files(|app, paths, _| app.open_paths(paths.to_vec()))
         .chrome(rune::Chrome {
             traffic_lights: Some(ui::TRAFFIC_LIGHTS),
             ..rune::Chrome::DEFAULT
         })
         .compositor(gfx::Gfx::default())
         .run();
+    }
 }
 
 impl App {

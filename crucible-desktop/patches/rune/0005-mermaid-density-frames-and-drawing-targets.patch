@@ -1,18 +1,18 @@
 diff --git a/crates/rune-mermaid/src/canvas/drawing.rs b/crates/rune-mermaid/src/canvas/drawing.rs
-index db5729f4..1622398b 100644
+index 4f55d370b..31b9922eb 100644
 --- a/crates/rune-mermaid/src/canvas/drawing.rs
 +++ b/crates/rune-mermaid/src/canvas/drawing.rs
-@@ -34,7 +34,7 @@ impl DrawingModel {
+@@ -41,7 +41,7 @@ impl DrawingModel {
      /// Draw with UTF-8 byte ranges local to each label. Keys are the ones returned by
      /// [`Self::labels`]. A hover copy uses the same marks as the label underneath it.
      pub fn draw(&self, marks: impl Fn(&str) -> Vec<TextHighlight>) -> Drawing {
 -        let (el, size) = self.scene.drawing(&self.style, Some(&marks));
 +        let (el, size) = self.scene.drawing(&self.style, Some(&marks), &|_, spot| spot);
-         Drawing { el, size, surface: self.style.surface, surface_border: self.style.surface_border }
+         Drawing::new(el, size, self.scene.clone(), self.style)
      }
- }
+ 
 diff --git a/crates/rune-mermaid/src/canvas/hover.rs b/crates/rune-mermaid/src/canvas/hover.rs
-index 6fd55be7..bc092a00 100644
+index 4ef9fb6dd..fa1228e84 100644
 --- a/crates/rune-mermaid/src/canvas/hover.rs
 +++ b/crates/rune-mermaid/src/canvas/hover.rs
 @@ -25,11 +25,14 @@ pub enum Hover {
@@ -67,10 +67,10 @@ index 6fd55be7..bc092a00 100644
          for (k, t) in self.traces.iter().enumerate() {
              let edge = key(t.part.clone().unwrap_or(Part::Index(Kind::Edge, k)));
 diff --git a/crates/rune-mermaid/src/canvas/hover_tests.rs b/crates/rune-mermaid/src/canvas/hover_tests.rs
-index 39ff0a06..f5e96e96 100644
+index 86614ed30..b2ea1f0d6 100644
 --- a/crates/rune-mermaid/src/canvas/hover_tests.rs
 +++ b/crates/rune-mermaid/src/canvas/hover_tests.rs
-@@ -202,7 +202,7 @@ fn render_with_passes_every_spot_through_decorate() {
+@@ -203,7 +203,7 @@ fn render_with_passes_every_spot_through_decorate() {
      fn view(_: &u32, _: &mut Cx<u32>) -> El {
          let decorate = |t: &Target, spot: El| match t {
              Target::Node(id) => el().key(format!("pick:{id}")).child(spot),
@@ -79,7 +79,7 @@ index 39ff0a06..f5e96e96 100644
          };
          col().w_full().child(crate::render_with("flowchart LR\n  A --> B\n  C", &DiagramStyle::neutral(false), Hover::Edges, LIT, &decorate).expect("draws"))
      }
-@@ -221,16 +221,27 @@ fn a_decorated_node_or_edge_takes_a_press() {
+@@ -222,16 +222,27 @@ fn a_decorated_node_or_edge_takes_a_press() {
              let said = match t {
                  Target::Node(id) => id.clone(),
                  Target::Edge { from, to } => format!("{from}>{to}"),
@@ -112,10 +112,10 @@ index 39ff0a06..f5e96e96 100644
          rt.frame(0.1);
          rt.pointer_down(x, y);
 diff --git a/crates/rune-mermaid/src/canvas/mod.rs b/crates/rune-mermaid/src/canvas/mod.rs
-index d615ba92..e89f9849 100644
+index 303c7a518..ca078c65d 100644
 --- a/crates/rune-mermaid/src/canvas/mod.rs
 +++ b/crates/rune-mermaid/src/canvas/mod.rs
-@@ -121,6 +121,8 @@ pub(crate) struct Canvas {
+@@ -133,6 +133,8 @@ pub(crate) struct Canvas {
      pub(crate) regions: Vec<Vec<[f32; 2]>>,
      /// Per edge: its ends and its drawing in the hover colour.
      pub(crate) traces: Vec<Trace>,
@@ -124,7 +124,7 @@ index d615ba92..e89f9849 100644
      pub(crate) hover: Option<(Hover, Color)>,
      /// Where each node, edge and frame's drawing starts ([`Canvas::part`]), and their names.
      pub(crate) marks: Vec<Mark>,
-@@ -214,6 +216,7 @@ impl Canvas {
+@@ -226,6 +228,7 @@ impl Canvas {
          self.ops.extend(other.ops);
          self.labels.extend(other.labels);
          self.traces.extend(other.traces.into_iter().map(|t| Trace { label: t.label.map(|(i, g)| (i + shift, g)), ..t }));
@@ -132,7 +132,7 @@ index d615ba92..e89f9849 100644
      }
  
      /// The bounding box of everything drawn: `[x0, y0, x1, y1]`.
-@@ -356,7 +359,7 @@ impl Scene {
+@@ -373,7 +376,7 @@ impl Scene {
      }
  
      /// The title and drawing without the card around them, and the size they take.
@@ -141,7 +141,7 @@ index d615ba92..e89f9849 100644
          let mut size = self.size;
          let mut out = col().items_center();
          if let Some(title) = self.title_el(paint, false, marks) {
-@@ -364,7 +367,7 @@ impl Scene {
+@@ -381,7 +384,7 @@ impl Scene {
              size = [size[0].max(t[0] + 2.0), size[1] + t[1] + TITLE_GAP];
              out = out.gap(TITLE_GAP).child(title);
          }
@@ -150,7 +150,7 @@ index d615ba92..e89f9849 100644
      }
  
      fn title_el(&self, paint: &DiagramStyle, streaming: bool, marks: Marks<'_>) -> Option<El> {
-@@ -402,6 +405,12 @@ impl Scene {
+@@ -422,6 +425,12 @@ impl Scene {
          // rebuild drops fades out, unseen, rather than cutting.
          for s in &self.hovers {
              let r = s.rect;
@@ -164,21 +164,21 @@ index d615ba92..e89f9849 100644
                  .absolute(-r[0] * scale, -r[1] * scale)
                  .size(w, h)
 diff --git a/crates/rune-mermaid/src/canvas/shape.rs b/crates/rune-mermaid/src/canvas/shape.rs
-index 42f5f071..66fc20a6 100644
+index 4417ce737..7e3c6413b 100644
 --- a/crates/rune-mermaid/src/canvas/shape.rs
 +++ b/crates/rune-mermaid/src/canvas/shape.rs
 @@ -152,14 +152,20 @@ impl NodeShape {
      }
  }
  
--const PAD: [f32; 2] = [30.0, 22.0];
-+pub(crate) const PAD: [f32; 2] = [30.0, 22.0];
+-const PAD: [f32; 2] = [28.0, 16.0];
++pub(crate) const PAD: [f32; 2] = [28.0, 16.0];
  const GLYPH: f32 = 32.0;
  /// How far a stacked shape's back copies sit up and to the right.
  const STACK: f32 = 5.0;
  
  pub(crate) fn node_size(shape: NodeShape, t: [f32; 2]) -> [f32; 2] {
--    let [w, h] = [t[0] + PAD[0], (t[1] + PAD[1]).max(40.0)];
+-    let [w, h] = [t[0] + PAD[0], (t[1] + PAD[1]).max(36.0)];
 -    let rect = w.max(60.0);
 +    padded_node_size(shape, t, PAD)
 +}
@@ -186,13 +186,13 @@ index 42f5f071..66fc20a6 100644
 +/// [`node_size`] with `pad` around the label, across and down, and the least a node measures
 +/// scaled to match.
 +pub(crate) fn padded_node_size(shape: NodeShape, t: [f32; 2], pad: [f32; 2]) -> [f32; 2] {
-+    let [w, h] = [t[0] + pad[0], (t[1] + pad[1]).max(40.0 * pad[1] / PAD[1])];
++    let [w, h] = [t[0] + pad[0], (t[1] + pad[1]).max(36.0 * pad[1] / PAD[1])];
 +    let rect = w.max(60.0 * pad[0] / PAD[0]);
      match shape {
          S::Rect | S::Round | S::TaggedRect | S::Note => [rect, h],
          S::Stadium | S::Hexagon => [w + h / 2.0, h],
 diff --git a/crates/rune-mermaid/src/graph/flowchart.rs b/crates/rune-mermaid/src/graph/flowchart.rs
-index 2c4333d6..6bfda2d0 100644
+index a8cc01125..1549b07da 100644
 --- a/crates/rune-mermaid/src/graph/flowchart.rs
 +++ b/crates/rune-mermaid/src/graph/flowchart.rs
 @@ -6,7 +6,7 @@ use rune::Color;
@@ -201,10 +201,10 @@ index 2c4333d6..6bfda2d0 100644
  use crate::canvas::{Canvas, Scene, measure_balanced};
 -use crate::layout::draw::{ClusterSpec, Dir, DrawNode, Edge, Head, Line, NodeShape, layered_canvas, node_size};
 +use crate::layout::draw::{ClusterSpec, Dir, DrawNode, Edge, Head, Line, NodeShape, layered_canvas, padded_node_size};
+ use crate::error::{ParseFail, Skipped, SourceLine};
  use crate::layout::layered::{MAX_MINLEN, Spacing};
  use crate::{
-     Cur, DiagramStyle, EdgeStyle, Hover, MAX_DEPTH, MAX_ITEMS, NodeStyle, StyleSheet, clean, clean_quoted,
-@@ -675,7 +675,9 @@ pub(crate) fn link(c: &mut Cur) -> Option<Link> {
+@@ -687,7 +687,9 @@ pub(crate) fn link(c: &mut Cur) -> Option<Link> {
      Some(Link { id, line, start, end, minlen, label })
  }
  
@@ -215,7 +215,7 @@ index 2c4333d6..6bfda2d0 100644
  
  pub(crate) fn draw(f: &Flowchart, paint: &DiagramStyle, hover: Option<(Hover, Color)>) -> Option<Scene> {
      draw_canvas(f, paint, hover)?.finish_fit(paint)
-@@ -688,12 +690,13 @@ pub(crate) fn draw_canvas(f: &Flowchart, paint: &DiagramStyle, hover: Option<(Ho
+@@ -700,12 +702,13 @@ pub(crate) fn draw_canvas(f: &Flowchart, paint: &DiagramStyle, hover: Option<(Ho
          .iter()
          .map(|n| {
              let label = measure_balanced(&n.label, paint.font);
@@ -232,7 +232,7 @@ index 2c4333d6..6bfda2d0 100644
      Some(c)
  }
 diff --git a/crates/rune-mermaid/src/graph/flowchart_tests.rs b/crates/rune-mermaid/src/graph/flowchart_tests.rs
-index 936c12f6..d7d9d58e 100644
+index 936c12f65..d7d9d58ef 100644
 --- a/crates/rune-mermaid/src/graph/flowchart_tests.rs
 +++ b/crates/rune-mermaid/src/graph/flowchart_tests.rs
 @@ -314,3 +314,19 @@ fn boundary_points_sit_on_the_outline() {
@@ -256,7 +256,7 @@ index 936c12f6..d7d9d58e 100644
 +    assert_eq!(padded_node_size(NodeShape::Rect, [80.0, 18.0], [10.0, 4.0]), [90.0, 22.0]);
 +}
 diff --git a/crates/rune-mermaid/src/layout/draw.rs b/crates/rune-mermaid/src/layout/draw.rs
-index ec7a964f..2f5d74b1 100644
+index f5f4d80c6..e9e237855 100644
 --- a/crates/rune-mermaid/src/layout/draw.rs
 +++ b/crates/rune-mermaid/src/layout/draw.rs
 @@ -8,7 +8,7 @@ use super::layered::{GCluster, GEdge, Graph, Spacing, layout};
@@ -266,21 +266,21 @@ index ec7a964f..2f5d74b1 100644
 -pub(crate) use crate::canvas::shape::{NodeShape, boundary, node_size, outline};
 +pub(crate) use crate::canvas::shape::{NodeShape, boundary, node_size, outline, padded_node_size};
  use crate::canvas::{Canvas, Measured, Scene, ellipse, measure_balanced, measure_wrap, over_color, room, rounded_rect};
- use crate::chart::small;
+ use crate::chart::{bold, small};
  use crate::{DiagramStyle, EdgeStyle, Hover, NodeStyle};
-@@ -287,6 +287,7 @@ fn draw_in(dir: Dir, p: &Parts, fonts: Fonts, spacing: &Spacing, paint: &Diagram
+@@ -287,6 +287,7 @@ fn draw_in(dir: Dir, p: &Parts) -> Option<Canvas> {
          }
          let (p0, p1) = (pt([b[0], b[1]]), pt([b[2], b[3]]));
          c.part(Some(Part::Index(Kind::Frame, i)));
 +        c.frame(i, p0, p1);
          c.shape(rounded_rect(p0[0], p0[1], p1[0], p1[1], 6.0), paint.cluster_fill, cluster_border, 1.0);
-         let at = [(p0[0] + p1[0] - titles[i].size[0]) / 2.0, p0[1] + TITLE_INSET[1]];
-         c.label_at(&titles[i], at, fonts.title, paint.muted, Align::Center);
+         // Titles sit at the top left, as a panel's header does, or past the edges through it.
+         let band = p0[1] + TITLE_INSET[1] + titles[i].size[1] / 2.0;
 diff --git a/crates/rune-mermaid/src/lib.rs b/crates/rune-mermaid/src/lib.rs
-index fc288e9f..3cb37eaa 100644
+index 3743b98ad..a3c2b9fa1 100644
 --- a/crates/rune-mermaid/src/lib.rs
 +++ b/crates/rune-mermaid/src/lib.rs
-@@ -137,6 +137,11 @@ pub struct DiagramStyle {
+@@ -143,6 +143,11 @@ pub struct DiagramStyle {
      pub note_border: Color,
      pub font: TextStyle,
      pub max_width: f32,
@@ -291,37 +291,50 @@ index fc288e9f..3cb37eaa 100644
 +    pub flow_gaps: [f32; 3],
      /// Set with [`Self::min_scale`].
      min_scale: f32,
- }
-@@ -159,6 +164,8 @@ impl Hash for DiagramStyle {
+     /// Set with [`Self::max_items`].
+@@ -167,6 +172,8 @@ impl Hash for DiagramStyle {
          self.font.hash(state);
          let bits = if self.max_width == 0.0 { 0 } else if self.max_width.is_nan() { f32::NAN.to_bits() } else { self.max_width.to_bits() };
          bits.hash(state);
 +        self.node_pad.map(f32::to_bits).hash(state);
 +        self.flow_gaps.map(f32::to_bits).hash(state);
          self.min_scale.to_bits().hash(state);
+         self.max_items.hash(state);
      }
- }
-@@ -180,6 +187,8 @@ impl DiagramStyle {
+@@ -189,6 +196,8 @@ impl DiagramStyle {
              note_border: oklch(if dark { 0.4 } else { 0.85 }, 0.08, 80.0),
              font: TextStyle::new(13.0, 400.0).lh(18.0),
              max_width: 680.0,
 +            node_pad: canvas::shape::PAD,
 +            flow_gaps: graph::flowchart::GAPS,
-             min_scale: 0.6,
+             min_scale: 0.75,
+             max_items: MAX_ITEMS,
          }
-     }
-@@ -243,8 +252,13 @@ pub struct Drawing {
+@@ -297,14 +306,25 @@ impl Drawing {
  /// [`render_with_hover`]'s title and drawing alone, laid out and fitted for `style.max_width`
  /// as its card would be.
  pub fn render_drawing(src: &str, style: &DiagramStyle, hover: Hover, color: Color) -> Option<Drawing> {
+-    try_render_drawing(src, style, hover, color).ok()
 +    render_drawing_with(src, style, hover, color, &|_, spot| spot)
 +}
 +
 +/// [`render_drawing`], with every hover group passed through `decorate` as in [`render_with`].
 +pub fn render_drawing_with(src: &str, style: &DiagramStyle, hover: Hover, color: Color, decorate: &dyn Fn(&Target, El) -> El) -> Option<Drawing> {
++    try_render_drawing_with(src, style, hover, color, decorate).ok()
+ }
+ 
+ /// Like [`render_drawing`], returning a [`MermaidError`] explaining why `src` produced no diagram.
+ pub fn try_render_drawing(src: &str, style: &DiagramStyle, hover: Hover, color: Color) -> Result<Drawing, MermaidError> {
++    try_render_drawing_with(src, style, hover, color, &|_, spot| spot)
++}
++
++/// Like [`render_drawing_with`], returning a [`MermaidError`] explaining why `src` produced no
++/// diagram.
++pub fn try_render_drawing_with(src: &str, style: &DiagramStyle, hover: Hover, color: Color, decorate: &dyn Fn(&Target, El) -> El) -> Result<Drawing, MermaidError> {
      let hover = (hover != Hover::Off).then_some((hover, color));
--    let (el, size) = scenes::built(src, style, hover, None).0?.drawing(style, None);
-+    let (el, size) = scenes::built(src, style, hover, None).0?.drawing(style, None, decorate);
-     Some(Drawing { el, size, surface: style.surface, surface_border: style.surface_border })
+     let scene = scenes::built(src, style, hover, None).0?;
+-    let (el, size) = scene.drawing(style, None);
++    let (el, size) = scene.drawing(style, None, decorate);
+     Ok(Drawing::new(el, size, scene, *style))
  }
  

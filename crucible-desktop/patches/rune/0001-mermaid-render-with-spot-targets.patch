@@ -1,5 +1,5 @@
 diff --git a/crates/rune-mermaid/src/canvas/hover.rs b/crates/rune-mermaid/src/canvas/hover.rs
-index 8d9f5abf..6fd55be7 100644
+index 245c42665..4ef9fb6dd 100644
 --- a/crates/rune-mermaid/src/canvas/hover.rs
 +++ b/crates/rune-mermaid/src/canvas/hover.rs
 @@ -25,6 +25,13 @@ pub enum Hover {
@@ -24,7 +24,7 @@ index 8d9f5abf..6fd55be7 100644
  }
  
  impl Canvas {
-@@ -115,27 +123,26 @@ impl Canvas {
+@@ -115,20 +123,22 @@ impl Canvas {
              *n += 1;
              if *n == 1 { base } else { format!("{base}~{}", *n - 1) }
          };
@@ -48,15 +48,18 @@ index 8d9f5abf..6fd55be7 100644
 +                spots.push(Spot { key: format!("{edge}.t"), rect: rect([g[0], g[1]], [g[2], g[3]]), lit: shape, labels, target });
              }
          }
+         let mut by_node: Vec<Vec<usize>> = vec![Vec::new(); self.regions.len()];
+@@ -143,9 +153,6 @@ impl Canvas {
+             }
+         }
          for v in (0..self.regions.len()).filter(|&v| drawn(v)) {
-             let mine: Vec<&Trace> = self.traces.iter().filter(|t| t.ends.0 == v || t.ends.1 == v).collect();
--            if mine.is_empty() {
+-            if by_node[v].is_empty() {
 -                continue;
 -            }
+             let mine: Vec<&Trace> = by_node[v].iter().map(|&ti| &self.traces[ti]).collect();
              let mut shape = mine.iter().flat_map(|t| &t.ops).fold(Shape::new(), &paint);
              if reach == Hover::Neighbours {
-                 let mut near: Vec<usize> = mine.iter().flat_map(|t| [t.ends.0, t.ends.1]).filter(|&u| drawn(u)).collect();
-@@ -145,7 +152,7 @@ impl Canvas {
+@@ -156,7 +163,7 @@ impl Canvas {
              }
              let (lo, hi) = bounds(&self.regions[v]);
              let labels = mine.iter().filter_map(|t| t.label.map(|l| l.0)).collect();
@@ -66,7 +69,7 @@ index 8d9f5abf..6fd55be7 100644
          spots
      }
 diff --git a/crates/rune-mermaid/src/canvas/hover_tests.rs b/crates/rune-mermaid/src/canvas/hover_tests.rs
-index 446ac354..39ff0a06 100644
+index 33d37250b..86614ed30 100644
 --- a/crates/rune-mermaid/src/canvas/hover_tests.rs
 +++ b/crates/rune-mermaid/src/canvas/hover_tests.rs
 @@ -1,4 +1,4 @@
@@ -75,7 +78,7 @@ index 446ac354..39ff0a06 100644
  
  use super::*;
  use crate::canvas::Scene;
-@@ -184,3 +184,60 @@ fn a_still_pointer_keeps_what_it_hovers_or_lets_go_as_a_streaming_diagram_moves(
+@@ -185,3 +185,60 @@ fn a_still_pointer_keeps_what_it_hovers_or_lets_go_as_a_streaming_diagram_moves(
          assert!((y2[1] - y[1]).abs() > 8.0, "{over}: the diagram moved under the pointer: {y:?} → {y2:?}");
      }
  }
@@ -137,10 +140,10 @@ index 446ac354..39ff0a06 100644
 +    }
 +}
 diff --git a/crates/rune-mermaid/src/canvas/mod.rs b/crates/rune-mermaid/src/canvas/mod.rs
-index e27d6ab7..d615ba92 100644
+index c65dc5759..303c7a518 100644
 --- a/crates/rune-mermaid/src/canvas/mod.rs
 +++ b/crates/rune-mermaid/src/canvas/mod.rs
-@@ -10,7 +10,7 @@ pub(crate) mod shape;
+@@ -12,7 +12,7 @@ pub(crate) mod svg;
  use rune::{Align, Color, El, LineCap, Shape, TextHighlight, TextStyle, Transition, canvas, col, el, text};
  
  use crate::DiagramStyle;
@@ -149,7 +152,7 @@ index e27d6ab7..d615ba92 100644
  use parts::{LabelKey, Mark, Names, Piece, pieces};
  
  /// The card's padding on each side.
-@@ -328,6 +328,11 @@ impl Scene {
+@@ -345,6 +345,11 @@ impl Scene {
      /// new since the last build comes in on its own ([`parts::Kind::enter`]); otherwise
      /// everything shows the frame it mounts.
      pub(crate) fn el(&self, paint: &DiagramStyle, streaming: bool) -> El {
@@ -161,7 +164,7 @@ index e27d6ab7..d615ba92 100644
          let still = |t: Transition| if streaming { t } else { Transition::none() };
          let mut card = col()
              .w_full()
-@@ -347,7 +352,7 @@ impl Scene {
+@@ -364,7 +369,7 @@ impl Scene {
          if let Some(title) = self.title_el(paint, streaming, None) {
              card = card.gap(TITLE_GAP).child(title);
          }
@@ -170,7 +173,7 @@ index e27d6ab7..d615ba92 100644
      }
  
      /// The title and drawing without the card around them, and the size they take.
-@@ -359,7 +364,7 @@ impl Scene {
+@@ -376,7 +381,7 @@ impl Scene {
              size = [size[0].max(t[0] + 2.0), size[1] + t[1] + TITLE_GAP];
              out = out.gap(TITLE_GAP).child(title);
          }
@@ -179,7 +182,7 @@ index e27d6ab7..d615ba92 100644
      }
  
      fn title_el(&self, paint: &DiagramStyle, streaming: bool, marks: Marks<'_>) -> Option<El> {
-@@ -367,7 +372,7 @@ impl Scene {
+@@ -384,7 +389,7 @@ impl Scene {
          self.title.as_ref().map(|title| marked(text(title.clone()).key("title").font(title_font(paint)).color(paint.text).transition(still), "title", marks))
      }
  
@@ -188,7 +191,7 @@ index e27d6ab7..d615ba92 100644
          let [w, h] = self.full;
          let still = |t: Transition| if streaming { t } else { Transition::none() };
          // Fit destinations before springing them. Multiplying a springing canvas size by a
-@@ -413,7 +418,8 @@ impl Scene {
+@@ -433,7 +438,8 @@ impl Scene {
                  }
              }
              let exit = if streaming { Transition { insertion: rune::Effect::IDENTITY, ..Transition::opacity() } } else { Transition::none() };
@@ -199,18 +202,18 @@ index e27d6ab7..d615ba92 100644
          el().key("diagram").size(self.size[0], self.size[1]).transition(still(Transition::opacity())).child(body)
      }
 diff --git a/crates/rune-mermaid/src/lib.rs b/crates/rune-mermaid/src/lib.rs
-index 67778d88..fc288e9f 100644
+index fb034a9a0..3743b98ad 100644
 --- a/crates/rune-mermaid/src/lib.rs
 +++ b/crates/rune-mermaid/src/lib.rs
-@@ -120,6 +120,7 @@ use canvas::{Scene, scenes};
- pub use canvas::drawing::DrawingModel;
- pub use canvas::drawing::prepare_drawing;
+@@ -126,6 +126,7 @@ pub use canvas::drawing::prepare_drawing;
+ pub use canvas::drawing::try_prepare_drawing;
  pub use canvas::hover::Hover;
+ pub use error::MermaidError;
 +pub use canvas::hover::Target;
  
  /// Colours and type a diagram draws with.
  #[derive(Clone, Copy, Debug, PartialEq)]
-@@ -204,6 +205,14 @@ pub fn render_with_hover(src: &str, style: &DiagramStyle, hover: Hover, color: C
+@@ -239,6 +240,14 @@ pub fn try_render_with_hover(src: &str, style: &DiagramStyle, hover: Hover, colo
      render_inner(src, style, hover, color, Mode::Still)
  }
  
@@ -219,7 +222,7 @@ index 67778d88..fc288e9f 100644
 +/// hover group too.
 +pub fn render_with(src: &str, style: &DiagramStyle, hover: Hover, color: Color, decorate: &dyn Fn(&Target, El) -> El) -> Option<El> {
 +    let hover = (hover != Hover::Off).then_some((hover, color));
-+    scenes::built(src, style, hover, None).0.map(|s| s.el_with(style, false, decorate))
++    scenes::built(src, style, hover, None).0.ok().map(|s| s.el_with(style, false, decorate))
 +}
 +
  /// [`render_with_hover`] for a source still arriving (pass only its complete lines): each node,
