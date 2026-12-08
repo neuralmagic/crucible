@@ -158,6 +158,12 @@ impl ShellRunner {
                     match crucible_contract::task_servers::encode(&self.task_servers) {
                         Ok(servers) => {
                             cmd.env(crucible_contract::task_servers::ENV_TASK_SERVERS, servers);
+                            if let Ok(ca) =
+                                std::env::var(crate::deploy::profile::KueueCfg::ENV_CA_CERT)
+                                && !ca.trim().is_empty()
+                            {
+                                cmd.env(crate::deploy::profile::KueueCfg::ENV_CA_CERT, ca);
+                            }
                         }
                         Err(e) => {
                             return Attempt::failed(

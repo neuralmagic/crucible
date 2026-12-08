@@ -26,7 +26,10 @@ fn failure(reason: &str) -> String {
 pub const MAX_SERVER_WAIT_SECS: u64 = 50;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(MAX_SERVER_WAIT_SECS + 30);
-const SERVICE_CA_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt";
+const DEFAULT_CA_PATHS: &[&str] = &[
+    "/etc/crucible-kueue/ca/ca.crt",
+    "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt",
+];
 const ENV_CA_CERT: &str = "CRUCIBLE_KUEUE_CA_CERT";
 
 #[derive(Debug, thiserror::Error)]
@@ -239,11 +242,15 @@ impl Client {
             for cert in load_ca_bundle(Path::new(&path))? {
                 builder = builder.add_root_certificate(cert);
             }
-        } else if Path::new(SERVICE_CA_PATH).is_file()
-            && let Ok(certs) = load_ca_bundle(Path::new(SERVICE_CA_PATH))
-        {
-            for cert in certs {
-                builder = builder.add_root_certificate(cert);
+        } else {
+            for path in DEFAULT_CA_PATHS {
+                if Path::new(path).is_file()
+                    && let Ok(certs) = load_ca_bundle(Path::new(path))
+                {
+                    for cert in certs {
+                        builder = builder.add_root_certificate(cert);
+                    }
+                }
             }
         }
         let http = builder.build().map_err(Error::Client)?;
