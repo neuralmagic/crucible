@@ -12,6 +12,7 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons as oc;
 
+use crate::preview::Problem;
 use crate::session::TaskView;
 use crate::ui::detail::empty_run;
 use crate::ui::graph_call::{self, Targets};
@@ -21,7 +22,7 @@ use crate::ui::{Paint, Pane};
 use crate::{App, GraphSource};
 
 pub(crate) fn graph_view(pane: &Pane, app: &App, p: &Paint) -> El {
-    let head = preview_head(pane, p);
+    let head = preview_head(pane, app, p);
     if pane.tasks.is_empty() {
         return col()
             .key("graph-empty")
@@ -229,6 +230,7 @@ fn canvas(
 }
 
 const FIND: f32 = 300.0;
+const NOTES_MAX: f32 = 150.0;
 
 const FIND_FIELD: &str = "graph-find";
 
@@ -383,7 +385,7 @@ fn instance_spot(spot: El, task: &TaskView, key: &str) -> El {
 
 /// Above the graph while there is a compiled pack: which to show, what the edit changed, and
 /// why it does not compile.
-fn preview_head(pane: &Pane, p: &Paint) -> Option<El> {
+fn preview_head(pane: &Pane, app: &App, p: &Paint) -> Option<El> {
     let preview = pane.preview.as_ref()?;
     let has_run =
         pane.previewing && !pane.run_tasks.is_empty() || !pane.previewing && !pane.tasks.is_empty();
@@ -430,57 +432,100 @@ fn preview_head(pane: &Pane, p: &Paint) -> Option<El> {
         );
     }
     head = head.child(bar);
-    for (i, problem) in preview.problems.iter().enumerate() {
+    let notes: Vec<(&Problem, Color)> = preview
+        .problems
+        .iter()
+        .map(|problem| (problem, p.fail))
+        .chain(preview.warnings.iter().map(|w| (w, p.c.warning.icon)))
+        .collect();
+    if notes.is_empty() {
+        return Some(head);
+    }
+    let open = app
+        .remote
+        .notes_open
+        .unwrap_or(!preview.problems.is_empty());
+    let mut said = Vec::new();
+    for (count, one, many) in [
+        (preview.problems.len(), "problem", "problems"),
+        (preview.warnings.len(), "warning", "warnings"),
+    ] {
+        if count > 0 {
+            said.push(format!("{count} {}", if count == 1 { one } else { many }));
+        }
+    }
+    head = head.child(
+        row()
+            .key("preview-notes-toggle")
+            .role("button")
+            .label(if open { "Hide notes" } else { "Show notes" })
+            .expanded(open)
+            .focusable(true)
+            .w_full()
+            .gap(6.0)
+            .py(2.0)
+            .center_y()
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |app: &mut App| app.remote.notes_open = Some(!open))
+            .child(
+                icon(
+                    if open {
+                        &oc::CHEVRON_DOWN
+                    } else {
+                        &oc::CHEVRON_RIGHT
+                    },
+                    12.0,
+                )
+                .color(p.c.icon_muted),
+            )
+            .child(text(said.join(" \u{b7} ")).font(p.k.ty.small_medium).color(
+                if preview.problems.is_empty() {
+                    p.c.warning.icon
+                } else {
+                    p.fail
+                },
+            )),
+    );
+    if !open {
+        return Some(head);
+    }
+    let mut list = col()
+        .key("preview-notes")
+        .w_full()
+        .max_h(NOTES_MAX * p.k.text_scale())
+        .gap(4.0)
+        .pr(6.0)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(8.0);
+    for (i, (note, color)) in notes.into_iter().enumerate() {
         let mut line = row()
-            .key(format!("preview-problem-{i}"))
+            .key(format!("preview-note-{i}"))
             .w_full()
             .gap(8.0)
             .child(
-                text(problem.message.clone())
+                text(note.short.clone())
                     .font(p.mono(10.5, 400.0))
-                    .color(p.fail)
+                    .color(color)
                     .grow(1.0)
                     .min_w(0.0)
                     .max_lines(3)
                     .wrap()
                     .selectable(true),
             );
-        if let Some((path, at)) = problem.at.clone() {
+        if let Some((path, at)) = note.at.clone() {
             line = line.child(
                 Button::new("Open")
                     .variant(ButtonVariant::Neutral)
                     .control_size(ControlSize::Small)
                     .on_press(move |app: &mut App| app.open_path_in_editor(&path, at as usize))
-                    .build(p.k),
+                    .build(p.k)
+                    .key(format!("preview-note-open-{i}")),
             );
         }
-        head = head.child(line);
+        list = list.child(line);
     }
-    for (i, warning) in preview.warnings.iter().enumerate() {
-        let mut line = row()
-            .key(format!("preview-warning-{i}"))
-            .w_full()
-            .gap(8.0)
-            .child(
-                text(warning.message.clone())
-                    .font(p.mono(10.5, 400.0))
-                    .color(p.c.warning.icon)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .max_lines(2)
-                    .wrap()
-                    .selectable(true),
-            );
-        if let Some((path, at)) = warning.at.clone() {
-            line = line.child(
-                Button::new("Open")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |app: &mut App| app.open_path_in_editor(&path, at as usize))
-                    .build(p.k),
-            );
-        }
-        head = head.child(line);
-    }
+    head = head.child(list);
     Some(head)
 }

@@ -83,12 +83,17 @@ fn definition_line(text: &str, task: &str) -> usize {
 pub struct Problem {
     pub message: String,
     pub at: Option<(PathBuf, u32)>,
+    pub short: String,
 }
 
 impl Problem {
     fn new(message: String, pack: &Path) -> Self {
         let at = location(&message, pack);
-        Problem { message, at }
+        let short = match pack.to_str().filter(|root| !root.is_empty()) {
+            Some(root) => message.replace(&format!("{root}/"), ""),
+            None => message.clone(),
+        };
+        Problem { message, at, short }
     }
 }
 
@@ -237,6 +242,20 @@ fn defaults(schema: &Value) -> BTreeMap<String, String> {
 
 /// The first `path:line` in `message` naming a file under `pack`.
 fn location(message: &str, pack: &Path) -> Option<(PathBuf, u32)> {
+    let root = pack.to_str().filter(|root| !root.is_empty());
+    let under_pack = root.and_then(|root| {
+        let rest = &message[message.find(root)?..];
+        let (file, tail) = rest.split_once(':')?;
+        let digits = tail
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(tail.len());
+        let line = tail[..digits].parse().ok()?;
+        Some((PathBuf::from(file), line))
+    });
+    under_pack.or_else(|| relative_location(message, pack))
+}
+
+fn relative_location(message: &str, pack: &Path) -> Option<(PathBuf, u32)> {
     message.split_whitespace().find_map(|word| {
         let word = word.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '`' | '\''));
         let mut parts = word.split(':');
@@ -255,7 +274,35 @@ fn location(message: &str, pack: &Path) -> Option<(PathBuf, u32)> {
 mod tests {
     use std::path::Path;
 
-    use crate::preview::{compile, definition_line};
+    use crate::preview::{compile, definition_line, location};
+
+    #[test]
+    fn a_location_is_read_from_a_pack_whose_path_has_spaces() {
+        let pack =
+            Path::new("/Users/me/Library/Application Support/crucible-playbooks/drafts/triage");
+        let message = format!(
+            "{}/workflow.star:78:5: `max_fanout` is deprecated; write `over = each(producer.field, max = N)`",
+            pack.display()
+        );
+        assert_eq!(
+            location(&message, pack),
+            Some((pack.join("workflow.star"), 78))
+        );
+        assert_eq!(
+            location("error in lib/steps.star:12: bad", pack),
+            Some((pack.join("lib/steps.star"), 12)),
+            "a path relative to the pack still resolves"
+        );
+        assert_eq!(location("/elsewhere/x.star:3: nope", pack), None);
+        assert_eq!(
+            crate::preview::Problem::new(message, pack).short,
+            "workflow.star:78:5: `max_fanout` is deprecated; write `over = each(producer.field, max = N)`"
+        );
+        assert_eq!(
+            location(&format!("{}/x.star: no line", pack.display()), pack),
+            None
+        );
+    }
 
     #[test]
     fn a_task_is_found_where_its_name_is_written() {

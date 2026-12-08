@@ -88,6 +88,7 @@ pub struct Remote {
     /// Whether the run views show the run or the pack as it compiles now; `None` shows the run
     /// when there is one.
     pub graph_source: Option<GraphSource>,
+    pub notes_open: Option<bool>,
     /// A pull or save is on its way, and only replies newer than `draft_after` answer it.
     pub draft_busy: bool,
     pub draft_after: u64,
@@ -159,6 +160,7 @@ impl Remote {
             working_sent: None,
             working_seen: 0,
             graph_source: None,
+            notes_open: None,
             draft_busy: false,
             draft_after: 0,
             agent: crate::agent::Desk::default(),
