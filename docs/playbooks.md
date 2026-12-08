@@ -221,7 +221,9 @@ that settled it. The spend of reused rows does not count against the new limits.
 
 You can edit the tasks that you rerun. If you edit a task that the rerun would reuse, the
 rerun fails and names the task. This prevents a stale result from being reused. Add the task
-to `--from` to run it again. This check compares only what the graph declares. It does not
+to `--from` to run it again. Parameter values count as part of every task's definition, so a
+rerun launched with different values reuses nothing: its results were computed with the
+parent's values. This check compares only what the graph declares. It does not
 compare the scripts in the pack. If you edit only `check.sh`, no task runs again because of
 that edit.
 

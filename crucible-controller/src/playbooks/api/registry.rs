@@ -743,13 +743,18 @@ pub(crate) async fn launch_playbook(
         Ok(v) => v,
         Err(refusal) => return refusal,
     };
-    let rerun =
-        match crate::runs::api::rerun::admit_launch(&state, &pack.id, false, body.rerun.as_ref())
-            .await
-        {
-            Ok(rerun) => rerun,
-            Err(refusal) => return refusal.into_response(),
-        };
+    let rerun = match crate::runs::api::rerun::admit_launch(
+        &state,
+        &pack.id,
+        false,
+        body.rerun.as_ref(),
+        &authorized.params,
+    )
+    .await
+    {
+        Ok(rerun) => rerun,
+        Err(refusal) => return refusal.into_response(),
+    };
     let actor = saver.actor.as_deref();
     let owner = caller.subject_principal().map(|p| p.to_string());
     let dispatch_target = saver.dispatch_target.clone();
