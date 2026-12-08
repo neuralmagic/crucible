@@ -496,6 +496,26 @@ pub fn gateway_toml(
     dial_back: Option<&DialBack>,
     client_tls_secret: &str,
 ) -> Result<String> {
+    gateway_toml_with_ca(
+        port,
+        driver,
+        images,
+        otlp_endpoint,
+        dial_back,
+        client_tls_secret,
+        None,
+    )
+}
+
+pub fn gateway_toml_with_ca(
+    port: u16,
+    driver: ComputeDriver,
+    images: &DriverImages,
+    otlp_endpoint: Option<&str>,
+    dial_back: Option<&DialBack>,
+    client_tls_secret: &str,
+    additional_ca_bundle: Option<&str>,
+) -> Result<String> {
     let mut s = format!(
         "[openshell]\nversion = 2\n\n[openshell.gateway]\nbind_address = \"0.0.0.0:{port}\"\ncompute_driver = \"{}\"\nconfig_delivery_mode = \"push\"\n",
         driver.as_str()
@@ -503,6 +523,12 @@ pub fn gateway_toml(
     if let Some(endpoint) = otlp_endpoint {
         s.push_str(&format!(
             "\n[openshell.gateway.otlp]\nendpoint = \"{endpoint}\"\n"
+        ));
+    }
+    if let Some(ca_bundle) = additional_ca_bundle {
+        let escaped = toml::Value::String(ca_bundle.to_string()).to_string();
+        s.push_str(&format!(
+            "\n[openshell.supervisor.network]\nadditional_ca_bundle = {escaped}\n"
         ));
     }
     match driver {
@@ -1272,13 +1298,22 @@ fn write_config(
         .or_else(|_| std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT"))
         .ok()
         .filter(|s| !s.is_empty());
-    let rendered = gateway_toml(
+    let additional_ca = std::env::var(crate::deploy::profile::KueueCfg::ENV_CA_CERT)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            Path::new(crate::deploy::profile::KueueCfg::TLS_CA_CERT_PATH)
+                .is_file()
+                .then(|| crate::deploy::profile::KueueCfg::TLS_CA_CERT_PATH.to_string())
+        });
+    let rendered = gateway_toml_with_ca(
         GATEWAY_PORT,
         driver,
         images,
         otlp_endpoint.as_deref(),
         dial_back,
         tls_secret_name,
+        additional_ca.as_deref(),
     )?;
     if std::fs::read_to_string(&path).ok().as_deref() == Some(rendered.as_str()) {
         return Ok(());
