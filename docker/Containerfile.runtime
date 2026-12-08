@@ -29,6 +29,10 @@ ARG GH_VERSION=2.94.0
 ARG GH_SHA256=a757f1ba6db18f4de8cbadb244843a5f89bc75b5e7c6fc127d2bd77fbd12ed62
 ARG REX_COMMIT=e48af6d4128c107af629ecf395bd41f43d8d3670
 ARG REX_SHA256=b8914c5c0fb57304c45289417781c1ae152d9d265a34c7f0f9813cc251043c1c
+ARG KUBECTL_VERSION=1.37.3
+ARG KUBECTL_SHA256=9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c
+ARG HELM_VERSION=4.3.3
+ARG HELM_SHA256=6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656
 ARG VERSION=dev
 ARG REVISION=unknown
 # The controller/engine contract version. INJECTED like OPENSHELL_REV: docker.yml reads it from
@@ -116,6 +120,19 @@ RUN curl -fsSL -o /tmp/rex.tar.gz \
     && tar -xzf /tmp/rex.tar.gz -C /usr/local/bin rex \
     && chmod +x /usr/local/bin/rex \
     && rm -f /tmp/rex.tar.gz
+
+# kubectl + helm (pinned + sha-checked): command and evaluate tasks install software into a
+# crucible-kueue environment through `Client.environment_kubeconfig()`.
+RUN curl -fsSL -o /usr/local/bin/kubectl \
+        "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
+    && echo "${KUBECTL_SHA256}  /usr/local/bin/kubectl" | sha256sum -c - \
+    && chmod +x /usr/local/bin/kubectl \
+    && curl -fsSL -o /tmp/helm.tar.gz "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz" \
+    && echo "${HELM_SHA256}  /tmp/helm.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/helm.tar.gz -C /tmp \
+    && mv /tmp/linux-amd64/helm /usr/local/bin/helm \
+    && rm -rf /tmp/helm.tar.gz /tmp/linux-amd64 \
+    && kubectl version --client && helm version
 
 # crucible (engine) + crucible-broker + forge bins on PATH (staged by docker.yml).
 COPY prebuilt/bin/ /usr/local/bin/
