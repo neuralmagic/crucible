@@ -257,6 +257,8 @@ crucible-kueue \
 
 | Flag (env `CRUCIBLE_KUEUE_*`) | Default | Meaning |
 |---|---|---|
+| `--tls-cert` (`TLS_CERT`) | unset | PEM certificate chain for serving HTTPS; must be set with `--tls-key`. Hot-reloaded on file change |
+| `--tls-key` (`TLS_KEY`) | unset | PEM private key for serving HTTPS; must be set with `--tls-cert`. Hot-reloaded on file change |
 | `--label-domain` (`LABEL_DOMAIN`) | `crucible.dev` | Domain of the stamped keys: `managed-by`, `run-id`, `launched-by`, `workload`, `plan-hash`, `stopped-replicas`, `actor`, `task-cancelled` |
 | `--ownership` (`OWNERSHIP`) | `managed` | `managed` or `rbac` |
 | `--allowlist-profile` (`ALLOWLIST_PROFILE`) | `strict` | `strict`, `tenant`, or a TOML file |

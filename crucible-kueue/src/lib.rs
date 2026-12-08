@@ -23,6 +23,7 @@ pub mod server;
 pub mod skill;
 pub mod status;
 pub mod task;
+pub mod tls;
 pub mod tunnel;
 
 use crucible_mcp_auth::access::{AccessReview, CallHook};

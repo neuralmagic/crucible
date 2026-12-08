@@ -576,12 +576,18 @@ def test_environment_kubeconfig_writes_proxy_config_and_cleans_up(
     assert not Path(path).exists()
 
     explicit = AsyncClient(url=served.url, token=served.token)
-    with explicit.environment_kubeconfig("dev", namespace="team-b", set_env=False) as path2:
+    with explicit.environment_kubeconfig(
+        "dev", namespace="team-b", set_env=False, ca_cert="/etc/ssl/custom-ca.crt"
+    ) as path2:
         assert os.environ["KUBECONFIG"] == "/original/kubeconfig"
         parsed2 = json.loads(Path(path2).read_text())
         assert (
             parsed2["clusters"][0]["cluster"]["server"]
             == f"{base}/namespaces/team-b/environments/dev/k8s"
+        )
+        assert (
+            parsed2["clusters"][0]["cluster"]["certificate-authority"]
+            == "/etc/ssl/custom-ca.crt"
         )
         assert parsed2["users"][0]["user"] == {"token": served.token}
     assert not Path(path2).exists()
