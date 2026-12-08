@@ -243,7 +243,7 @@ fn section_card(label: &str, body: El, p: &Paint) -> El {
         .gap(8.0)
         .child(
             text(label.to_string())
-                .font(p.sized(SECTION))
+                .font(p.display(SECTION))
                 .color(p.c.text_base),
         )
         .child(

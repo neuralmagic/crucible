@@ -48,7 +48,7 @@ mod transcript;
 mod triggers;
 mod webhook_form;
 
-use rune::{Color, Cx, El, Icon, TextStyle, Tx, el, icon, row, text};
+use rune::{Color, Cx, El, Family, Icon, TextStyle, Tx, el, icon, row, text};
 
 use rune_kit::{CopyButton, Kit, Palette, StateColors};
 use rune_theme_opencode::icons as oc;
@@ -72,6 +72,7 @@ const TITLE: TextStyle = TextStyle::new(20.0, 640.0).lh(26.0).tracking(-0.2);
 const SECTION: TextStyle = TextStyle::new(13.0, 560.0).lh(16.0);
 struct Paint {
     k: &'static Kit,
+    display: &'static str,
     c: &'static Palette,
     dark: bool,
     accent: Color,
@@ -89,6 +90,11 @@ impl Paint {
     /// `style` at the text size the user picked.
     fn sized(&self, style: TextStyle) -> TextStyle {
         self.k.text(style)
+    }
+
+    /// `style` in the display font, at the text size the user picked.
+    fn display(&self, style: TextStyle) -> TextStyle {
+        self.sized(style.family(Family::Named(self.display)))
     }
 
     /// A monospaced style at `size` points, scaled to the picked text size.
@@ -129,6 +135,7 @@ fn palette(app: &App, cx: &Cx<App>) -> Paint {
         live: c.warning.fg,
         hair: 1.0 / cx.env().scale,
         inset: cx.titlebar_inset(),
+        display: app.settings.display_font.family(),
         tune: crate::tune::Tune::read(&app.knobs),
         copied: app
             .copied

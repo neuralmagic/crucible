@@ -8,7 +8,7 @@ use crate::logline::LogLine;
 use crate::model::PackView;
 use crate::pack::{PackFile, PackFiles};
 use crate::session::TaskView;
-use crate::settings::{LogFont, UiFont};
+use crate::settings::{FontRole, LogFont, UiFont};
 use crate::workspace::PaneKind;
 use crate::{App, Backend, GraphSource, Page, RunView, Selection, inspect, syntax};
 
@@ -375,8 +375,8 @@ impl App {
         self.run.log_task = task.map(ToString::to_string);
     }
 
-    pub fn set_ui_font(&mut self, font: UiFont, tx: &mut rune::Tx) {
-        if self.settings.set_ui_font(font) {
+    pub fn set_font(&mut self, role: FontRole, font: UiFont, tx: &mut rune::Tx) {
+        if self.settings.set_font(role, font) && role == FontRole::Text {
             tx.set_font_families(font.family(), rune_theme_opencode::FAMILIES.1);
         }
     }

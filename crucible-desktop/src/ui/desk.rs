@@ -40,7 +40,7 @@ pub(crate) fn frame(
                             .map_or(title, |group| group.title())
                             .to_string(),
                     )
-                    .font(p.sized(TITLE))
+                    .font(p.display(TITLE))
                     .color(p.c.text_base),
                 )
                 .child(

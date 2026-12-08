@@ -2,7 +2,7 @@
 
 use crate::App;
 use crate::editor::Editor;
-use crate::settings::{Appearance, LogFont, TextSize, Theme, UiFont};
+use crate::settings::{Appearance, FontRole, LogFont, TextSize, Theme, UiFont};
 use crate::ui::{Paint, SECTION, TITLE, TITLE_BAND, about, desk, profiles, rule};
 use rune::{El, Family, TextStyle, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, SegmentedControl, Switch, TextInput};
@@ -237,7 +237,7 @@ pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
                         .window_drag()
                         .child(
                             text("Settings")
-                                .font(p.sized(TITLE))
+                                .font(p.display(TITLE))
                                 .color(p.c.text_base)
                                 .grow(1.0),
                         )
@@ -654,7 +654,7 @@ fn settings_section(key: &str, title: &str, rows: Vec<El>, p: &Paint) -> El {
         .gap(10.0)
         .child(
             text(title.to_string())
-                .font(p.sized(SECTION))
+                .font(p.display(SECTION))
                 .color(p.c.text_base),
         )
         .child(
@@ -685,46 +685,54 @@ pub(crate) fn setting_row(label: &str, control: El, p: &Paint) -> El {
 }
 
 fn font_rows(app: &App, p: &Paint) -> Vec<El> {
-    let mut rows = vec![
-        setting_row(
-            "Text size",
-            SegmentedControl::new(
-                &TextSize::ALL.map(|s| s.label()),
-                TextSize::ALL
-                    .iter()
-                    .position(|s| *s == app.settings.text_size),
-            )
-            .label("Text size")
-            .width(Some(360.0))
-            .on_pick(|app: &mut App, i: usize, _: &mut Tx| {
-                app.settings.set_text_size(TextSize::ALL[i]);
-            })
-            .build(p.k)
-            .key("text-size"),
-            p,
-        ),
-        rule("ui-font-sep", false, p),
-        font_heading("Interface", p),
-    ];
-    for font in UiFont::ALL {
-        let available = app.settings.ui_fonts.contains(&font);
-        rows.push(font_option(
-            FontOption {
-                key: format!("ui-font-{}", slug(font.label())),
-                label: font.label(),
-                about: if available {
-                    font.detail().to_string()
-                } else {
-                    "Not installed on this machine.".to_string()
+    let mut rows = vec![setting_row(
+        "Text size",
+        SegmentedControl::new(
+            &TextSize::ALL.map(|s| s.label()),
+            TextSize::ALL
+                .iter()
+                .position(|s| *s == app.settings.text_size),
+        )
+        .label("Text size")
+        .width(Some(360.0))
+        .on_pick(|app: &mut App, i: usize, _: &mut Tx| {
+            app.settings.set_text_size(TextSize::ALL[i]);
+        })
+        .build(p.k)
+        .key("text-size"),
+        p,
+    )];
+    for role in [FontRole::Display, FontRole::Text] {
+        let key = role.label().to_lowercase();
+        rows.push(rule(&format!("{key}-font-sep"), false, p));
+        rows.push(font_heading(role.label(), p));
+        for font in UiFont::ALL {
+            let available = app.settings.ui_fonts.contains(&font);
+            let sample = match role {
+                FontRole::Display => TextStyle::new(15.0, 640.0),
+                FontRole::Text => TextStyle::new(13.0, 400.0),
+            };
+            rows.push(font_option(
+                FontOption {
+                    key: format!("{key}-font-{}", slug(font.label())),
+                    label: font.label(),
+                    about: if available {
+                        font.detail().to_string()
+                    } else {
+                        "Not installed on this machine.".to_string()
+                    },
+                    sample: match role {
+                        FontRole::Display => "Playbooks",
+                        FontRole::Text => "Run playbook",
+                    },
+                    style: sample.family(Family::Named(font.family())),
+                    selected: app.settings.font(role) == font,
+                    available,
                 },
-                sample: "Run playbook",
-                family: Family::Named(font.family()),
-                selected: app.settings.ui_font == font,
-                available,
-            },
-            move |app: &mut App, tx: &mut Tx| app.set_ui_font(font, tx),
-            p,
-        ));
+                move |app: &mut App, tx: &mut Tx| app.set_font(role, font, tx),
+                p,
+            ));
+        }
     }
     rows.push(rule("log-font-sep", false, p));
     rows.push(font_heading("Logs and transcripts", p));
@@ -741,7 +749,7 @@ fn font_rows(app: &App, p: &Paint) -> Vec<El> {
                 label: font.label(),
                 about,
                 sample: "Aa 0O 1lI {}",
-                family: font.family(),
+                style: TextStyle::new(13.0, 400.0).family(font.family()),
                 selected: app.settings.log_font == font,
                 available,
             },
@@ -769,7 +777,7 @@ struct FontOption {
     label: &'static str,
     about: String,
     sample: &'static str,
-    family: Family,
+    style: TextStyle,
     selected: bool,
     available: bool,
 }
@@ -818,7 +826,7 @@ fn font_option(font: FontOption, pick: impl Fn(&mut App, &mut Tx) + 'static, p: 
         )
         .child(
             text(font.sample)
-                .font(p.k.text(TextStyle::new(13.0, 400.0).family(font.family)))
+                .font(p.k.text(font.style))
                 .color(if font.available {
                     p.c.text_muted
                 } else {

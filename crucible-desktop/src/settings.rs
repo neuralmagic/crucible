@@ -123,6 +123,22 @@ impl TextSize {
     }
 }
 
+/// Where an interface font is used: headings and figures, or everything else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontRole {
+    Display,
+    Text,
+}
+
+impl FontRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            FontRole::Display => "Display",
+            FontRole::Text => "Text",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UiFont {
@@ -210,7 +226,8 @@ impl LogFont {
 
 #[derive(Clone)]
 pub struct Settings {
-    pub ui_font: UiFont,
+    pub display_font: UiFont,
+    pub text_font: UiFont,
     /// The UI fonts this machine can draw: the bundled one and those installed.
     pub ui_fonts: Vec<UiFont>,
     pub log_font: LogFont,
@@ -278,7 +295,9 @@ pub struct Settings {
 #[serde(default)]
 struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
-    ui_font: Option<UiFont>,
+    display_font: Option<UiFont>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_font: Option<UiFont>,
     #[serde(skip_serializing_if = "Option::is_none")]
     log_font: Option<LogFont>,
     log_pager: Option<bool>,
@@ -371,12 +390,15 @@ impl Settings {
             .into_iter()
             .filter(|font| font.file_names().is_empty() || installed(font.file_names()))
             .collect();
-        let ui_font = config
-            .ui_font
-            .filter(|font| ui_fonts.contains(font))
-            .unwrap_or_default();
+        let usable = |font: Option<UiFont>| {
+            font.filter(|font| ui_fonts.contains(font))
+                .unwrap_or_default()
+        };
+        let display_font = usable(config.display_font);
+        let text_font = usable(config.text_font);
         Settings {
-            ui_font,
+            display_font,
+            text_font,
             ui_fonts,
             log_font,
             log_pager: config.log_pager.unwrap_or(false),
@@ -556,11 +578,21 @@ impl Settings {
         &self.path
     }
 
-    pub fn set_ui_font(&mut self, font: UiFont) -> bool {
-        if !self.ui_fonts.contains(&font) || self.ui_font == font {
+    pub fn font(&self, role: FontRole) -> UiFont {
+        match role {
+            FontRole::Display => self.display_font,
+            FontRole::Text => self.text_font,
+        }
+    }
+
+    pub fn set_font(&mut self, role: FontRole, font: UiFont) -> bool {
+        if !self.ui_fonts.contains(&font) || self.font(role) == font {
             return false;
         }
-        self.ui_font = font;
+        match role {
+            FontRole::Display => self.display_font = font,
+            FontRole::Text => self.text_font = font,
+        }
         self.save();
         true
     }
@@ -762,7 +794,8 @@ impl Settings {
             return;
         }
         let config = Config {
-            ui_font: (self.ui_font != UiFont::Inter).then_some(self.ui_font),
+            display_font: (self.display_font != UiFont::Inter).then_some(self.display_font),
+            text_font: (self.text_font != UiFont::Inter).then_some(self.text_font),
             log_font: Some(self.log_font),
             log_pager: Some(self.log_pager),
             tx02_path: None,
@@ -840,7 +873,7 @@ pub fn fonts(settings: &Settings) -> &'static [&'static [u8]] {
 }
 
 pub fn families(settings: &Settings) -> (&'static str, &'static str) {
-    (settings.ui_font.family(), rune_theme_opencode::FAMILIES.1)
+    (settings.text_font.family(), rune_theme_opencode::FAMILIES.1)
 }
 
 /// Take the retired Tauri app's profiles, the one it opened by default and its drop ceilings,
@@ -1285,51 +1318,66 @@ proxxy = "socks5://127.0.0.1:1080"
     }
 
     #[test]
-    fn a_ui_font_is_kept_only_while_this_machine_can_draw_it() {
+    fn display_and_text_fonts_are_kept_apart_while_this_machine_can_draw_them() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("crucible-playbooks").join("config.toml");
         let mut settings = Settings::load_from(path.clone());
-        assert_eq!(settings.ui_font, UiFont::Inter);
+        assert_eq!(settings.font(FontRole::Display), UiFont::Inter);
+        assert_eq!(settings.font(FontRole::Text), UiFont::Inter);
         assert!(settings.ui_fonts.contains(&UiFont::Inter));
 
         settings.ui_fonts = vec![UiFont::Inter];
         assert!(
-            !settings.set_ui_font(UiFont::RedHatText),
+            !settings.set_font(FontRole::Text, UiFont::RedHatText),
             "a missing font is refused"
         );
-        assert_eq!(settings.ui_font, UiFont::Inter);
+        assert_eq!(settings.font(FontRole::Text), UiFont::Inter);
         assert!(
             !fs::read_to_string(&path)
                 .unwrap_or_default()
-                .contains("ui_font")
+                .contains("_font = \"red")
         );
 
         settings.ui_fonts = UiFont::ALL.to_vec();
-        assert!(settings.set_ui_font(UiFont::RedHatDisplay));
+        assert!(settings.set_font(FontRole::Display, UiFont::RedHatDisplay));
+        assert!(settings.set_font(FontRole::Text, UiFont::RedHatText));
         assert!(
-            !settings.set_ui_font(UiFont::RedHatDisplay),
+            !settings.set_font(FontRole::Text, UiFont::RedHatText),
             "picking it again is a no-op"
         );
+        assert_eq!(settings.font(FontRole::Display), UiFont::RedHatDisplay);
+        let text = fs::read_to_string(&path).unwrap();
         assert!(
-            fs::read_to_string(&path)
-                .unwrap()
-                .contains("ui_font = \"red-hat-display\"")
+            text.contains("display_font = \"red-hat-display\""),
+            "{text}"
         );
-        assert_eq!(families(&settings).0, "Red Hat Display");
+        assert!(text.contains("text_font = \"red-hat-text\""), "{text}");
+        assert_eq!(
+            families(&settings).0,
+            "Red Hat Text",
+            "the sans slot is the text font"
+        );
 
         let reloaded = Settings::load_from(path.clone());
-        let expected = if reloaded.ui_fonts.contains(&UiFont::RedHatDisplay) {
-            UiFont::RedHatDisplay
-        } else {
-            UiFont::Inter
-        };
-        assert_eq!(
-            reloaded.ui_font, expected,
-            "an uninstalled font falls back to Inter"
-        );
+        for (role, picked) in [
+            (FontRole::Display, UiFont::RedHatDisplay),
+            (FontRole::Text, UiFont::RedHatText),
+        ] {
+            let expected = if reloaded.ui_fonts.contains(&picked) {
+                picked
+            } else {
+                UiFont::Inter
+            };
+            assert_eq!(
+                reloaded.font(role),
+                expected,
+                "an uninstalled font falls back to Inter"
+            );
+        }
 
-        assert!(settings.set_ui_font(UiFont::Inter));
-        assert!(!fs::read_to_string(&path).unwrap().contains("ui_font"));
+        assert!(settings.set_font(FontRole::Display, UiFont::Inter));
+        assert!(settings.set_font(FontRole::Text, UiFont::Inter));
+        assert!(!fs::read_to_string(&path).unwrap().contains("_font = \"red"));
     }
 
     #[test]

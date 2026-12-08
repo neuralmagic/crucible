@@ -32,7 +32,7 @@ pub(crate) fn terminal_fullscreen(pane: &Pane, app: &App, p: &Paint) -> El {
         .child(icon(&oc::CONSOLE, 14.0).color(status_color))
         .child(
             text(pane.title.clone())
-                .font(p.sized(SECTION))
+                .font(p.display(SECTION))
                 .color(p.c.text_base),
         )
         .child(text(status_label).font(p.k.ty.ui).color(status_color));

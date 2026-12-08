@@ -80,7 +80,7 @@ pub(crate) fn runs_page(
                         .window_drag()
                         .child(
                             text(playbook.to_string())
-                                .font(p.sized(TITLE))
+                                .font(p.display(TITLE))
                                 .color(p.c.text_base)
                                 .matched(crate::ui::title_flight(playbook)),
                         )
@@ -239,7 +239,7 @@ fn card(title: &str, body: El, p: &Paint) -> El {
         .border(p.hair, p.c.border_muted)
         .child(
             text(title.to_string())
-                .font(p.sized(SECTION))
+                .font(p.display(SECTION))
                 .color(p.c.text_base),
         )
         .child(body)

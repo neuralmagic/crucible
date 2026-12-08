@@ -297,7 +297,7 @@ pub(crate) fn detail(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
             .child(icon(&oc::CHECKLIST, 28.0).color(p.c.icon_faint))
             .child(
                 text("No playbook selected")
-                    .font(p.sized(SECTION))
+                    .font(p.display(SECTION))
                     .color(p.c.text_base),
             )
             .child(
@@ -542,7 +542,7 @@ fn header(pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                 .children(breadcrumb(app, p))
                 .child(
                     text(pane.title.clone())
-                        .font(p.sized(TITLE))
+                        .font(p.display(TITLE))
                         .color(p.c.text_base)
                         .selectable(true)
                         .selection_color(p.k.selection())
@@ -740,7 +740,7 @@ fn status_stat(pane: &Pane, p: &Paint) -> El {
             })
             .child(
                 text(pane.verdict.label())
-                    .font(p.sized(VALUE))
+                    .font(p.display(VALUE))
                     .color(if glyph.is_some() { ink } else { p.c.text_muted })
                     .truncate(),
             ),
@@ -773,7 +773,7 @@ pub(crate) fn stat(
                 .child(stat_label(label, p).grow(1.0).min_w(0.0))
                 .child(
                     RollingText::new(format!("stat-{key}-value"), value)
-                        .font(p.sized(VALUE))
+                        .font(p.display(VALUE))
                         .color(ink)
                         .build(p.k),
                 ),
