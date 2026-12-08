@@ -183,7 +183,7 @@ impl Compositor<App> for Gfx {
             .fx
             .get_or_insert_with(|| FxRenderer::new(device, f.format, FxOptions { dither: true }));
         fx.set_srgb_blend(f.srgb_blend());
-        fx.add_format(device, wgpu::TextureFormat::Rgba16Float);
+        fx.add_format(device, f.ui.layer_format());
         fx.prepare_with_slots(
             device,
             queue,
