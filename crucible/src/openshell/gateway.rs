@@ -496,6 +496,26 @@ pub fn gateway_toml(
     dial_back: Option<&DialBack>,
     client_tls_secret: &str,
 ) -> Result<String> {
+    gateway_toml_with_ca(
+        port,
+        driver,
+        images,
+        otlp_endpoint,
+        dial_back,
+        client_tls_secret,
+        None,
+    )
+}
+
+pub fn gateway_toml_with_ca(
+    port: u16,
+    driver: ComputeDriver,
+    images: &DriverImages,
+    otlp_endpoint: Option<&str>,
+    dial_back: Option<&DialBack>,
+    client_tls_secret: &str,
+    additional_ca_bundle: Option<&str>,
+) -> Result<String> {
     let mut s = format!(
         "[openshell]\nversion = 2\n\n[openshell.gateway]\nbind_address = \"0.0.0.0:{port}\"\ncompute_driver = \"{}\"\nconfig_delivery_mode = \"push\"\n",
         driver.as_str()
@@ -503,6 +523,12 @@ pub fn gateway_toml(
     if let Some(endpoint) = otlp_endpoint {
         s.push_str(&format!(
             "\n[openshell.gateway.otlp]\nendpoint = \"{endpoint}\"\n"
+        ));
+    }
+    if let Some(ca_bundle) = additional_ca_bundle {
+        let escaped = toml::Value::String(ca_bundle.to_string()).to_string();
+        s.push_str(&format!(
+            "\n[openshell.supervisor.network]\nadditional_ca_bundle = {escaped}\n"
         ));
     }
     match driver {
@@ -1272,19 +1298,39 @@ fn write_config(
         .or_else(|_| std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT"))
         .ok()
         .filter(|s| !s.is_empty());
-    let rendered = gateway_toml(
+    let additional_ca = std::env::var("CRUCIBLE_KUEUE_CA_CERT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            Path::new("/etc/crucible-kueue/ca/ca.crt")
+                .is_file()
+                .then(|| "/etc/crucible-kueue/ca/ca.crt".to_string())
+        })
+        .map(|src| stage_additional_ca_bundle(Path::new(&src), &dir))
+        .transpose()?;
+    let rendered = gateway_toml_with_ca(
         GATEWAY_PORT,
         driver,
         images,
         otlp_endpoint.as_deref(),
         dial_back,
         tls_secret_name,
+        additional_ca.as_deref(),
     )?;
     if std::fs::read_to_string(&path).ok().as_deref() == Some(rendered.as_str()) {
         return Ok(());
     }
     std::fs::write(&path, rendered).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
+}
+
+fn stage_additional_ca_bundle(src: &Path, dir: &Path) -> Result<String> {
+    let pem = std::fs::read(src)
+        .with_context(|| format!("reading additional CA bundle {}", src.display()))?;
+    let staged = dir.join("additional-ca-bundle.pem");
+    std::fs::write(&staged, pem)
+        .with_context(|| format!("staging additional CA bundle {}", staged.display()))?;
+    Ok(staged.to_string_lossy().into_owned())
 }
 
 /// Poll `cond` every 250ms until true or `timeout` elapses. Returns whether it became true.
@@ -2139,5 +2185,23 @@ mod tests {
         assert!(
             timeout(REMOTE_HEALTH_WAIT).starts_with("gateway did not become healthy within 120s\n")
         );
+    }
+
+    #[test]
+    fn staging_the_additional_ca_bundle_dereferences_symlinks_to_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.pem");
+        let link = dir.path().join("ca.crt");
+        let pem = b"-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n";
+        std::fs::write(&target, pem).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let staged = stage_additional_ca_bundle(&link, &out_dir).unwrap();
+        let meta = std::fs::symlink_metadata(&staged).unwrap();
+        assert!(meta.file_type().is_file());
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(std::fs::read(&staged).unwrap(), pem);
     }
 }

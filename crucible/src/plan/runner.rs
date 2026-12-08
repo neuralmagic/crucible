@@ -44,6 +44,7 @@ pub struct ShellRunner {
     /// The run's buildit socket, exported to command and evaluate tasks as
     /// [`BUILDIT_SOCKET_ENV`].
     pub buildit_socket: Option<PathBuf>,
+    pub kueue_tunnel_proxy: Option<String>,
     /// Whether the run's `crucible-git` serves GitHub to command and evaluate tasks, which then
     /// get [`crucible_contract::git::task_env`], each variable as the loop container holds it when
     /// it does, so an edition-2 task sees what an edition-1 task inherits.
@@ -150,10 +151,19 @@ impl ShellRunner {
                 if let Some(socket) = &self.buildit_socket {
                     cmd.env(BUILDIT_SOCKET_ENV, socket);
                 }
+                if let Some(proxy) = &self.kueue_tunnel_proxy {
+                    cmd.env(crate::openshell::kueue_tunnel::ENV_TUNNEL_PROXY, proxy);
+                }
                 if !self.task_servers.is_empty() {
                     match crucible_contract::task_servers::encode(&self.task_servers) {
                         Ok(servers) => {
                             cmd.env(crucible_contract::task_servers::ENV_TASK_SERVERS, servers);
+                            if let Ok(ca) =
+                                std::env::var(crate::deploy::profile::KueueCfg::ENV_CA_CERT)
+                                && !ca.trim().is_empty()
+                            {
+                                cmd.env(crate::deploy::profile::KueueCfg::ENV_CA_CERT, ca);
+                            }
                         }
                         Err(e) => {
                             return Attempt::failed(
@@ -504,6 +514,7 @@ mod tests {
             agent_cmd: None,
             env: crate::host_env::HostEnv::default(),
             buildit_socket: None,
+            kueue_tunnel_proxy: None,
             github: false,
             task_servers: Vec::new(),
             model_route: Some(crate::plan::route::model_attempt_from_env),
@@ -1401,6 +1412,7 @@ mod tests {
             agent_cmd: Some("true".into()),
             env: crate::host_env::HostEnv::default(),
             buildit_socket: None,
+            kueue_tunnel_proxy: None,
             github: false,
             task_servers: Vec::new(),
             model_route: Some(crate::plan::route::model_attempt_from_env),

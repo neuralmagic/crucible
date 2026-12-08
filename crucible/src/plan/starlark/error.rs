@@ -74,6 +74,17 @@ impl From<&FileSpan> for SourceAnchor {
     }
 }
 
+fn listed(errors: &[CompileError]) -> String {
+    errors
+        .iter()
+        .map(|error| match error {
+            CompileError::At { at, inner } => format!("{at}: {}", inner.message()),
+            other => other.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CompileError {
     /// An error located at its authoring site. The innermost site wins.
@@ -83,6 +94,8 @@ pub enum CompileError {
         #[source]
         inner: Box<CompileError>,
     },
+    #[error("{}", listed(.errors))]
+    Many { errors: Vec<CompileError> },
     #[error(transparent)]
     File(#[from] FileError),
     #[error("prompt files must be UTF-8")]

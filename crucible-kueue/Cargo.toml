@@ -13,12 +13,17 @@ path = "src/lib.rs"
 name = "crucible-kueue"
 path = "src/bin/crucible-kueue.rs"
 
+[features]
+# Disposable vcluster environments from the LLMWorkloadEnvironment operator: the `environment_*`
+# tools and the `environment` argument of the workload tools.
+environments = ["kube/derive"]
+
 [dependencies]
 anyhow.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.23"
 clap.workspace = true
-crucible-crypto = { path = "../crucible-crypto", features = ["jwt"] }
+crucible-crypto = { path = "../crucible-crypto", features = ["jwt", "spiffe-mtls"] }
 crucible-mcp-auth = { path = "../crucible-mcp-auth", features = ["kube"] }
 crucible-mcp-skills = { path = "../crucible-mcp-skills" }
 flate2 = "1"
@@ -29,6 +34,7 @@ http = "1"
 k8s-openapi.workspace = true
 kube = { workspace = true, features = ["client", "openssl-tls"] }
 kube_quantity = "0.9"
+openssl = "0.10"
 rmcp = { workspace = true, features = ["server", "macros", "transport-streamable-http-server"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -37,6 +43,7 @@ tar = "0.4"
 toml = "0.8"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "signal"] }
+tokio-openssl = "0.6"
 moka = { workspace = true, features = ["future"] }
 url.workspace = true
 tracing = "0.1"

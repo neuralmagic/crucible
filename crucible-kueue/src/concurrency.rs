@@ -1091,7 +1091,7 @@ impl CallHook for ConcurrencyHook {
         tool: &'a str,
         args: &'a mut Map<String, Value>,
     ) -> HookFuture<'a> {
-        if !matches!(tool, "workload_plan" | "workload_submit") {
+        if !bounded(tool, args) {
             return Box::pin(async { Ok(()) });
         }
         let policy = self.current();
@@ -1130,6 +1130,26 @@ impl CallHook for ConcurrencyHook {
     }
 }
 
+fn bounded(tool: &str, args: &Map<String, Value>) -> bool {
+    let in_environment = args
+        .get("environment")
+        .and_then(Value::as_str)
+        .is_some_and(|e| !e.is_empty());
+    match tool {
+        "environment_create" => true,
+        "workload_plan" | "workload_submit" => !in_environment,
+        _ => false,
+    }
+}
+
+fn held_elsewhere(queues: &[LocalQueue]) -> HashSet<String> {
+    queues
+        .iter()
+        .filter(|lq| lq.metadata.name != lq.spec.cluster_queue)
+        .map(|lq| lq.spec.cluster_queue.clone())
+        .collect()
+}
+
 fn is_older_than(ts: Option<&str>, grace: Duration) -> bool {
     let Some(created) = ts.and_then(|s| s.parse::<jiff::Timestamp>().ok()) else {
         return false;
@@ -1157,6 +1177,12 @@ async fn gc_once(client: &kube::Client, version: KueueVersion, domain: &str, gra
             }
         }
     }
+    let Ok(every_queue) =
+        kueue::list::<LocalQueue>(client, &lq_ar, None, &ListParams::default()).await
+    else {
+        return;
+    };
+    let held = held_elsewhere(&every_queue);
     let cq_ar = version.cluster_queues();
     if let Ok(queues) = kueue::list::<ClusterQueue>(client, &cq_ar, None, &params).await {
         for cq in queues {
@@ -1164,6 +1190,7 @@ async fn gc_once(client: &kube::Client, version: KueueVersion, domain: &str, gra
                 && cq.status.pending_workloads == 0
                 && cq.status.reserving_workloads == 0;
             if idle
+                && !held.contains(&cq.metadata.name)
                 && is_older_than(cq.metadata.creation_timestamp.as_deref(), grace)
                 && let Err(error) = kueue::delete(client, &cq_ar, None, &cq.metadata.name).await
             {
@@ -1177,8 +1204,9 @@ async fn gc_once(client: &kube::Client, version: KueueVersion, domain: &str, gra
 mod tests {
     use crate::caller::{Manager, Namespace};
     use crate::concurrency::{
-        ConcurrencyPolicy, Decision, cluster_queue_manifest, cohort_manifest,
-        inherited_extra_resources, local_queue_manifest, managed_name, reload_file, sha256_bytes,
+        ConcurrencyPolicy, Decision, bounded, cluster_queue_manifest, cohort_manifest,
+        held_elsewhere, inherited_extra_resources, local_queue_manifest, managed_name, reload_file,
+        sha256_bytes,
     };
     use crate::kueue::ClusterQueue;
     use crate::kueue::KueueVersion;
@@ -1246,6 +1274,35 @@ queue = "smoke-cap-2"
             Value::Object(m) => Principal::from_claims(m, callers).unwrap(),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn an_environment_is_bounded_when_created_and_its_workloads_are_left_alone() {
+        let args = |v: Value| v.as_object().unwrap().clone();
+        assert!(bounded("environment_create", &args(json!({"name": "e"}))));
+        assert!(bounded("workload_submit", &args(json!({}))));
+        assert!(bounded("workload_plan", &args(json!({"environment": ""}))));
+        assert!(!bounded(
+            "workload_submit",
+            &args(json!({"environment": "e"}))
+        ));
+        assert!(!bounded(
+            "workload_plan",
+            &args(json!({"environment": "e"}))
+        ));
+        assert!(!bounded("workload_status", &args(json!({}))));
+    }
+
+    #[test]
+    fn a_cluster_queue_another_local_queue_points_at_is_held() {
+        let queues: Vec<crate::kueue::LocalQueue> = serde_json::from_value(json!([
+            {"metadata": {"name": "run-abc", "namespace": "team-a"}, "spec": {"clusterQueue": "run-abc"}},
+            {"metadata": {"name": "default", "namespace": "env-v1-1234"}, "spec": {"clusterQueue": "run-def"}},
+        ]))
+        .unwrap();
+        let held = held_elsewhere(&queues);
+        assert!(held.contains("run-def"));
+        assert!(!held.contains("run-abc"));
     }
 
     #[test]

@@ -515,7 +515,10 @@ async fn issue_task(
             bindings::ResolveError::Db(_) => OAuthError::Server(format!("{e:#}")),
             e => OAuthError::InvalidGrant(e.to_string()),
         })?;
-    let svid = match (state.profile.cluster.loop_svid, req.actor_token.as_deref()) {
+    let svid = match (
+        state.profile.cluster.loop_svid_for(Some(&run.cluster)),
+        req.actor_token.as_deref(),
+    ) {
         (true, Some(assertion)) => {
             if req.actor_token_type.as_deref() != Some(JWT_TOKEN_TYPE) {
                 return Err(OAuthError::InvalidRequest(format!(

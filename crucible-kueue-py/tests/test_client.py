@@ -35,7 +35,17 @@ class Served:
 @pytest.fixture(scope="session")
 def served() -> Iterator[Served]:
     process = subprocess.Popen(
-        ["cargo", "run", "-q", "-p", "crucible-kueue-client", "--example", "serve"],
+        [
+            "cargo",
+            "run",
+            "-q",
+            "-p",
+            "crucible-kueue-client",
+            "--features",
+            "environments",
+            "--example",
+            "serve",
+        ],
         cwd=REPO,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -256,6 +266,22 @@ def test_results_from_a_server_that_collects_none_are_refused(
 
     assert asyncio.run(task()).status == "refused"
     assert not dest.exists()
+
+
+def test_environment_arguments_reach_the_server(served: Served) -> None:
+    client = Client(url=served.url, token=served.token)
+    with pytest.raises(ToolError) as short:
+        client.environment_create("kserve", "gpu", duration_seconds=60)
+    assert short.value.status == "refused"
+    policy = {
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "kind": "MutatingAdmissionPolicy",
+        "metadata": {"name": "crucible-kueue-host-ids"},
+    }
+    with pytest.raises(ToolError) as reserved:
+        client.environment_apply("kserve", [policy])
+    assert reserved.value.status == "refused"
+    assert "crucible-kueue-host-ids" in reserved.value.body["error"]
 
 
 @contextlib.contextmanager
@@ -525,3 +551,43 @@ def test_serving_with_log_file_captures_logs_and_deletes_on_exit(tmp_path: Path)
             assert endpoint == "http://vllm-1.team.svc.cluster.local:8000"
     assert sync_log.read_text() == "vllm-1-abc 2026-12-04T12:00:01.000000000Z model loaded\n"
     assert "workload_delete" in calls
+
+
+def test_environment_kubeconfig_writes_proxy_config_and_cleans_up(
+    served: Served, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token_file = tmp_path / "kueue"
+    token_file.write_text(served.token)
+    monkeypatch.setenv("CRUCIBLE_TASK_SERVERS", task_env(served, token_file))
+    monkeypatch.setenv("KUBECONFIG", "/original/kubeconfig")
+
+    base = served.url.removesuffix("/mcp")
+    client = Client()
+    with client.environment_kubeconfig("dev") as path:
+        assert os.environ["KUBECONFIG"] == path
+        cfg_path = Path(path)
+        assert cfg_path.exists()
+        assert (cfg_path.stat().st_mode & 0o777) == 0o600
+        parsed = json.loads(cfg_path.read_text())
+        assert parsed["clusters"][0]["cluster"]["server"] == f"{base}/environments/dev/k8s"
+        assert parsed["users"][0]["user"] == {"tokenFile": str(token_file)}
+
+    assert os.environ["KUBECONFIG"] == "/original/kubeconfig"
+    assert not Path(path).exists()
+
+    explicit = AsyncClient(url=served.url, token=served.token)
+    with explicit.environment_kubeconfig(
+        "dev", namespace="team-b", set_env=False, ca_cert="/etc/ssl/custom-ca.crt"
+    ) as path2:
+        assert os.environ["KUBECONFIG"] == "/original/kubeconfig"
+        parsed2 = json.loads(Path(path2).read_text())
+        assert (
+            parsed2["clusters"][0]["cluster"]["server"]
+            == f"{base}/namespaces/team-b/environments/dev/k8s"
+        )
+        assert (
+            parsed2["clusters"][0]["cluster"]["certificate-authority"]
+            == "/etc/ssl/custom-ca.crt"
+        )
+        assert parsed2["users"][0]["user"] == {"token": served.token}
+    assert not Path(path2).exists()

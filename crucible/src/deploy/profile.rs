@@ -263,6 +263,26 @@ pub struct KueueCfg {
     /// distinct one for each.
     #[serde(default)]
     pub people_urls: BTreeMap<String, url::Url>,
+    #[serde(default)]
+    pub expose_mode: Option<String>,
+    #[serde(default)]
+    pub tunnel_trust_domain: Option<String>,
+    #[serde(default)]
+    pub tunnel_trust_domains: BTreeMap<String, String>,
+    #[serde(default)]
+    pub tunnel_image: Option<String>,
+    #[serde(default)]
+    pub tunnel_port: Option<u16>,
+    #[serde(default)]
+    pub tls: bool,
+}
+
+impl KueueCfg {
+    pub fn tunnel_trust_domain_for(&self, cluster: Option<&str>) -> Option<&str> {
+        cluster
+            .and_then(|c| self.tunnel_trust_domains.get(c).map(String::as_str))
+            .or(self.tunnel_trust_domain.as_deref())
+    }
 }
 
 /// The dispatch name of the controller's own cluster.
@@ -314,6 +334,12 @@ fn default_cluster_domain() -> String {
 impl KueueCfg {
     pub const SERVICE_NAME: &str = "crucible-kueue";
     pub const PORT: u16 = 8850;
+    pub const TLS_SECRET_NAME: &str = "crucible-kueue-tls";
+    pub const TLS_CA_SECRET_NAME: &str = "crucible-kueue-ca";
+    pub const TLS_MOUNT_DIR: &str = "/etc/crucible-kueue/tls";
+    pub const TLS_CA_MOUNT_DIR: &str = "/etc/crucible-kueue/ca";
+    pub const TLS_CA_CERT_PATH: &str = "/etc/crucible-kueue/ca/ca.crt";
+    pub const ENV_CA_CERT: &str = "CRUCIBLE_KUEUE_CA_CERT";
 
     /// Whether a server runs on dispatch cluster `cluster`.
     pub fn serves(&self, cluster: &str) -> bool {
@@ -340,7 +366,8 @@ impl KueueCfg {
 
     /// The MCP endpoint URL handed to the loop pod.
     pub fn url(&self) -> String {
-        format!("http://{}:{}/mcp", self.service_host(), Self::PORT)
+        let scheme = if self.tls { "https" } else { "http" };
+        format!("{scheme}://{}:{}/mcp", self.service_host(), Self::PORT)
     }
 
     /// Where people's MCP clients reach the server on `cluster`: its `people_urls` entry, else
@@ -891,6 +918,8 @@ pub struct Cluster {
     /// run's task tokens only with that SVID beside its pod token.
     #[serde(default)]
     pub loop_svid: bool,
+    #[serde(default)]
+    pub loop_svid_clusters: Vec<String>,
     /// The in-cluster kubeconfig configmap mounted at `/etc/kube` (points kubectl at the API server +
     /// the projected token).
     #[serde(default = "default_kubeconfig_configmap")]
@@ -1141,6 +1170,11 @@ impl Cluster {
         self.sandbox_spiffe_socket
             .as_deref()
             .unwrap_or(DEFAULT_SPIFFE_SOCKET)
+    }
+
+    pub fn loop_svid_for(&self, cluster: Option<&str>) -> bool {
+        self.loop_svid
+            || cluster.is_some_and(|c| self.loop_svid_clusters.iter().any(|allowed| allowed == c))
     }
 
     /// The service account sandbox pods run as: `sandbox_service_account`, else

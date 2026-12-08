@@ -10,10 +10,14 @@ is checked by the server against the run's own Kubernetes RBAC.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import os
+import socket
+import tempfile
 import threading
+import urllib.parse
 from typing import (
     Any,
     AsyncIterator,
@@ -39,6 +43,115 @@ __all__ = [
     "Kind",
     "Until",
 ]
+
+ENV_TUNNEL_PROXY = "CRUCIBLE_KUEUE_TUNNEL_PROXY"
+ENV_CA_CERT = "CRUCIBLE_KUEUE_CA_CERT"
+_DEFAULT_CA_PATHS = (
+    "/etc/crucible-kueue/ca/ca.crt",
+    "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt",
+)
+
+
+def _connect_request(target_host: str, target_port: int, parsed: urllib.parse.ParseResult) -> bytes:
+    lines = [
+        f"CONNECT {target_host}:{target_port} HTTP/1.1",
+        f"Host: {target_host}:{target_port}",
+    ]
+    if parsed.username is not None or parsed.password is not None:
+        user = urllib.parse.unquote(parsed.username or "")
+        password = urllib.parse.unquote(parsed.password or "")
+        creds = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+        lines.append(f"Proxy-Authorization: Basic {creds}")
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
+
+
+def _sync_copy(src: socket.socket, dst: socket.socket) -> None:
+    try:
+        while chunk := src.recv(65536):
+            dst.sendall(chunk)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+@contextlib.contextmanager
+def _tunnel_forwarder(
+    target_host: str, target_port: int, proxy_url: str
+) -> Iterator[str]:
+    parsed = urllib.parse.urlparse(proxy_url)
+    proxy_host = parsed.hostname
+    proxy_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if not proxy_host:
+        raise ValueError(f"invalid {ENV_TUNNEL_PROXY} URL: {proxy_url!r}")
+    req_bytes = _connect_request(target_host, target_port, parsed)
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(64)
+    srv.settimeout(0.5)
+    local_port = srv.getsockname()[1]
+    stop = threading.Event()
+
+    def handle_conn(cli: socket.socket) -> None:
+        up: Optional[socket.socket] = None
+        try:
+            up = socket.create_connection((proxy_host, proxy_port), timeout=15)
+            up.settimeout(None)
+            up.sendall(req_bytes)
+            buf = b""
+            while b"\r\n\r\n" not in buf and len(buf) < 8192:
+                chunk = up.recv(4096)
+                if not chunk:
+                    return
+                buf += chunk
+            head, _, rest = buf.partition(b"\r\n\r\n")
+            first = head.split(b"\r\n", 1)[0].split()
+            if len(first) < 2 or first[1] != b"200":
+                return
+            if rest:
+                cli.sendall(rest)
+            t1 = threading.Thread(target=_sync_copy, args=(cli, up), daemon=True)
+            t2 = threading.Thread(target=_sync_copy, args=(up, cli), daemon=True)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+        except OSError:
+            pass
+        finally:
+            for s in (cli, up):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+
+    def accept_loop() -> None:
+        while not stop.is_set():
+            try:
+                cli, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=handle_conn, args=(cli,), daemon=True).start()
+
+    thread = threading.Thread(target=accept_loop, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{local_port}"
+    finally:
+        stop.set()
+        try:
+            srv.close()
+        except OSError:
+            pass
+        thread.join(timeout=2)
+
 
 Kind = Literal[
     "Job",
@@ -197,6 +310,117 @@ def _native(
         raise _raised(error) from None
 
 
+def _environment_proxy_url(
+    base_url: str, name: str, namespace: Optional[str]
+) -> str:
+    parsed = urllib.parse.urlsplit(base_url)
+    path = parsed.path.rstrip("/")
+    if path.endswith("/mcp"):
+        path = path[: -len("/mcp")]
+    quoted_name = urllib.parse.quote(name, safe="")
+    if namespace:
+        quoted_ns = urllib.parse.quote(namespace, safe="")
+        suffix = f"/namespaces/{quoted_ns}/environments/{quoted_name}/k8s"
+    else:
+        suffix = f"/environments/{quoted_name}/k8s"
+    return urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, f"{path}{suffix}", "", "")
+    )
+
+
+def _resolve_ca_cert(
+    server: str, ca_cert: Optional[os.PathLike[str] | str]
+) -> Optional[str]:
+    if ca_cert is not None:
+        return os.fspath(ca_cert)
+    env_ca = os.environ.get(ENV_CA_CERT, "").strip()
+    if env_ca:
+        return env_ca
+    parsed = urllib.parse.urlsplit(server)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https" and (
+        host.endswith(".svc") or host.endswith(".svc.cluster.local")
+    ):
+        for candidate in _DEFAULT_CA_PATHS:
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def _kubeconfig_payload(
+    server: str,
+    *,
+    token: Optional[str],
+    token_file: Optional[str],
+    ca_cert: Optional[str] = None,
+) -> str:
+    cluster: dict[str, Any] = {"server": server}
+    if ca_cert is not None:
+        cluster["certificate-authority"] = ca_cert
+    user: dict[str, Any] = {}
+    if token_file is not None:
+        user["tokenFile"] = token_file
+    elif token is not None:
+        user["token"] = token
+    config = {
+        "apiVersion": "v1",
+        "kind": "Config",
+        "current-context": "environment",
+        "clusters": [{"name": "environment", "cluster": cluster}],
+        "users": [{"name": "crucible", "user": user}],
+        "contexts": [
+            {
+                "name": "environment",
+                "context": {"cluster": "environment", "user": "crucible"},
+            }
+        ],
+    }
+    return json.dumps(config, indent=2) + "\n"
+
+
+@contextlib.contextmanager
+def _environment_kubeconfig(
+    native: NativeClient,
+    name: str,
+    namespace: Optional[str] = None,
+    *,
+    set_env: bool = True,
+    ca_cert: Optional[os.PathLike[str] | str] = None,
+) -> Iterator[str]:
+    server = _environment_proxy_url(native.url(), name, namespace)
+    payload = _kubeconfig_payload(
+        server,
+        token=native.static_token(),
+        token_file=native.token_file(),
+        ca_cert=_resolve_ca_cert(server, ca_cert),
+    )
+    fd, path = tempfile.mkstemp(prefix="crucible-env-", suffix=".kubeconfig")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    previous = os.environ.get("KUBECONFIG")
+    if set_env:
+        os.environ["KUBECONFIG"] = path
+    try:
+        yield path
+    finally:
+        if set_env:
+            if previous is None:
+                os.environ.pop("KUBECONFIG", None)
+            else:
+                os.environ["KUBECONFIG"] = previous
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 class _Tools(Generic[R]):
     """The server's tools, each a call that answers ``R``."""
 
@@ -218,11 +442,12 @@ class _Tools(Generic[R]):
 
     def workload_plan(
         self,
-        queue: str,
+        queue: Optional[str],
         manifest: Json,
         namespace: Optional[str] = None,
         expose: Optional[list[int]] = None,
         results: Optional[str] = None,
+        environment: Optional[str] = None,
     ) -> R:
         return self.call(
             "workload_plan",
@@ -231,16 +456,18 @@ class _Tools(Generic[R]):
             namespace=namespace,
             expose=expose,
             results=results,
+            environment=environment,
         )
 
     def workload_submit(
         self,
-        queue: str,
+        queue: Optional[str],
         manifest: Json,
         plan_hash: str,
         namespace: Optional[str] = None,
         expose: Optional[list[int]] = None,
         results: Optional[str] = None,
+        environment: Optional[str] = None,
     ) -> R:
         return self.call(
             "workload_submit",
@@ -250,6 +477,7 @@ class _Tools(Generic[R]):
             namespace=namespace,
             expose=expose,
             results=results,
+            environment=environment,
         )
 
     def workload_status(
@@ -258,6 +486,7 @@ class _Tools(Generic[R]):
         name: str,
         *,
         namespace: Optional[str] = None,
+        environment: Optional[str] = None,
         detail: Optional[Detail] = None,
         until: Optional[Until] = None,
         timeout_seconds: Optional[int] = None,
@@ -267,6 +496,7 @@ class _Tools(Generic[R]):
             kind=kind,
             name=name,
             namespace=namespace,
+            environment=environment,
             detail=detail,
             until=until,
             timeout_seconds=timeout_seconds,
@@ -283,6 +513,7 @@ class _Tools(Generic[R]):
         name: str,
         *,
         namespace: Optional[str] = None,
+        environment: Optional[str] = None,
         pod: Optional[str] = None,
         container: Optional[str] = None,
         tail_lines: Optional[int] = None,
@@ -299,6 +530,7 @@ class _Tools(Generic[R]):
             kind=kind,
             name=name,
             namespace=namespace,
+            environment=environment,
             pod=pod,
             container=container,
             tail_lines=tail_lines,
@@ -317,6 +549,7 @@ class _Tools(Generic[R]):
         name: str,
         *,
         namespace: Optional[str] = None,
+        environment: Optional[str] = None,
         pod: Optional[str] = None,
         paths: Optional[list[str]] = None,
         all: Optional[bool] = None,
@@ -327,6 +560,7 @@ class _Tools(Generic[R]):
             kind=kind,
             name=name,
             namespace=namespace,
+            environment=environment,
             pod=pod,
             paths=paths,
             all=all,
@@ -334,7 +568,12 @@ class _Tools(Generic[R]):
         )
 
     def workload_scale(
-        self, kind: Kind, name: str, replicas: int, namespace: Optional[str] = None
+        self,
+        kind: Kind,
+        name: str,
+        replicas: int,
+        namespace: Optional[str] = None,
+        environment: Optional[str] = None,
     ) -> R:
         return self.call(
             "workload_scale",
@@ -342,22 +581,69 @@ class _Tools(Generic[R]):
             name=name,
             replicas=replicas,
             namespace=namespace,
+            environment=environment,
         )
 
     def workload_stop(
-        self, kind: Kind, name: str, namespace: Optional[str] = None
+        self,
+        kind: Kind,
+        name: str,
+        namespace: Optional[str] = None,
+        environment: Optional[str] = None,
     ) -> R:
-        return self.call("workload_stop", kind=kind, name=name, namespace=namespace)
+        return self.call(
+            "workload_stop", kind=kind, name=name, namespace=namespace, environment=environment
+        )
 
     def workload_resume(
-        self, kind: Kind, name: str, namespace: Optional[str] = None
+        self,
+        kind: Kind,
+        name: str,
+        namespace: Optional[str] = None,
+        environment: Optional[str] = None,
     ) -> R:
-        return self.call("workload_resume", kind=kind, name=name, namespace=namespace)
+        return self.call(
+            "workload_resume", kind=kind, name=name, namespace=namespace, environment=environment
+        )
 
     def workload_delete(
-        self, kind: Kind, name: str, namespace: Optional[str] = None
+        self,
+        kind: Kind,
+        name: str,
+        namespace: Optional[str] = None,
+        environment: Optional[str] = None,
     ) -> R:
-        return self.call("workload_delete", kind=kind, name=name, namespace=namespace)
+        return self.call(
+            "workload_delete", kind=kind, name=name, namespace=namespace, environment=environment
+        )
+
+    def environment_create(
+        self,
+        name: str,
+        queue: str,
+        duration_seconds: Optional[int] = None,
+        namespace: Optional[str] = None,
+    ) -> R:
+        return self.call(
+            "environment_create",
+            name=name,
+            queue=queue,
+            duration_seconds=duration_seconds,
+            namespace=namespace,
+        )
+
+    def environment_status(self, name: str, namespace: Optional[str] = None) -> R:
+        return self.call("environment_status", name=name, namespace=namespace)
+
+    def environment_apply(
+        self, name: str, objects: list[Json], namespace: Optional[str] = None
+    ) -> R:
+        return self.call(
+            "environment_apply", name=name, objects=objects, namespace=namespace
+        )
+
+    def environment_delete(self, name: str, namespace: Optional[str] = None) -> R:
+        return self.call("environment_delete", name=name, namespace=namespace)
 
 
 class AsyncClient(_Tools[Awaitable[Json]]):
@@ -394,6 +680,7 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         namespace: Optional[str] = None,
         expose: Optional[list[int]] = None,
         results: Optional[str] = None,
+        environment: Optional[str] = None,
     ) -> Json:
         """Plan ``manifest`` and submit it under the hash the plan answered.
 
@@ -404,9 +691,11 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         ``results`` names a directory in a Job's containers whose files
         ``results()`` fetches once the Job has finished.
         """
-        plan = await self.workload_plan(queue, manifest, namespace, expose, results)
+        plan = await self.workload_plan(
+            queue, manifest, namespace, expose, results, environment
+        )
         return await self.workload_submit(
-            queue, manifest, plan["plan_hash"], namespace, expose, results
+            queue, manifest, plan["plan_hash"], namespace, expose, results, environment
         )
 
     async def results(
@@ -416,6 +705,7 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         dest: os.PathLike[str] | str,
         *,
         namespace: Optional[str] = None,
+        environment: Optional[str] = None,
         pod: Optional[str] = None,
     ) -> list[str]:
         """Write the files a Job left in its results directory below ``dest``.
@@ -429,7 +719,7 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         try:
             return json.loads(
                 await self._native.results(
-                    kind, name, os.fspath(dest), namespace, pod
+                    kind, name, os.fspath(dest), namespace, environment, pod
                 )
             )
         except NativeError as error:
@@ -442,6 +732,7 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         until: Until = "finished",
         *,
         namespace: Optional[str] = None,
+        environment: Optional[str] = None,
         timeout: float = 3600.0,
     ) -> Json:
         """Wait up to ``timeout`` seconds for the workload to reach ``until``.
@@ -453,7 +744,9 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         """
         try:
             return json.loads(
-                await self._native.wait(kind, name, until, namespace, timeout)
+                await self._native.wait(
+                    kind, name, until, namespace, environment, timeout
+                )
             )
         except NativeError as error:
             raise _raised(error) from None
@@ -486,6 +779,23 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         return "\n".join(entry.get("log", "") for entry in logs["logs"])
 
     @contextlib.asynccontextmanager
+    async def tunnel(
+        self,
+        host: str,
+        port: int,
+        *,
+        proxy_url: Optional[str] = None,
+    ) -> AsyncIterator[str]:
+        """Open a local loopback forwarder to a SPIRE-tunneled Kueue Service."""
+        proxy = proxy_url or os.environ.get(ENV_TUNNEL_PROXY)
+        if not proxy:
+            raise RuntimeError(
+                f"{ENV_TUNNEL_PROXY} is not set; pass proxy_url or run on a SPIRE-tunneled cluster"
+            )
+        with _tunnel_forwarder(host, port, proxy) as url:
+            yield url
+
+    @contextlib.asynccontextmanager
     async def serving(
         self,
         queue: str,
@@ -499,13 +809,17 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         """Serve a Job, Deployment, StatefulSet or LeaderWorkerSet and yield its URL.
 
         ``async with kueue.serving(queue, manifest, 8000) as url:`` waits until
-        the workload is ready, yields ``http://<host>:<port>`` reachable from
-        tasks and from other workloads, and deletes the workload and its
-        Service on the way out, whatever happened inside. With ``log_file``,
-        captures the workload's logs to that path from submission until exit.
+        the workload is ready, yields a reachable ``http://...`` URL (opening a
+        local loopback forwarder automatically when SPIRE tunneling is active),
+        and deletes the workload and its Service on the way out, whatever
+        happened inside. With ``log_file``, captures the workload's logs to
+        that path from submission until exit.
         """
         served = await self.submit(queue, manifest, namespace, expose=[port])
         kind, name = manifest["kind"], served["name"]
+        service = served["service"]
+        host = service["host"]
+        proxy = os.environ.get(ENV_TUNNEL_PROXY) if service.get("tunnel_port") else None
         try:
             if log_file is not None:
                 async with self.capture_logs(
@@ -514,12 +828,20 @@ class AsyncClient(_Tools[Awaitable[Json]]):
                     await self.wait(
                         kind, name, "ready", namespace=namespace, timeout=timeout
                     )
-                    yield f"http://{served['service']['host']}:{port}"
+                    if proxy:
+                        with _tunnel_forwarder(host, port, proxy) as url:
+                            yield url
+                    else:
+                        yield f"http://{host}:{port}"
             else:
                 await self.wait(
                     kind, name, "ready", namespace=namespace, timeout=timeout
                 )
-                yield f"http://{served['service']['host']}:{port}"
+                if proxy:
+                    with _tunnel_forwarder(host, port, proxy) as url:
+                        yield url
+                else:
+                    yield f"http://{host}:{port}"
         finally:
             await self.workload_delete(kind, name, namespace)
 
@@ -576,19 +898,33 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         """
         captured: list[tuple[str, str]] = []
         handle = _open_log_file(dest) if dest is not None else None
+        cursor = _LogCursor()
 
-        async def pump() -> None:
-            async for pod, line in self.follow_logs(
-                kind,
-                name,
-                namespace=namespace,
-                container=container,
-                window_seconds=window_seconds,
-            ):
+        def emit(reply: Json) -> None:
+            for pod, line in cursor.consume(reply):
                 if handle is not None:
                     handle.write(f"{pod} {line}\n")
                 else:
                     captured.append((pod, line))
+
+        async def pump() -> None:
+            while True:
+                try:
+                    reply = await self.workload_logs(
+                        kind,
+                        name,
+                        namespace=namespace,
+                        container=container,
+                        follow_seconds=window_seconds,
+                        since_time=cursor.since,
+                        timestamps=True,
+                        max_bytes=_MAX_LOG_BYTES,
+                    )
+                except ToolError as error:
+                    if error.status == "not_found":
+                        return
+                    raise
+                emit(reply)
 
         task = asyncio.create_task(pump())
         body_failed = False
@@ -605,10 +941,48 @@ class AsyncClient(_Tools[Awaitable[Json]]):
                 pass
             except Exception:
                 if not body_failed:
+                    if handle is not None:
+                        handle.close()
                     raise
-            finally:
-                if handle is not None:
-                    handle.close()
+            try:
+                reply = await self.workload_logs(
+                    kind,
+                    name,
+                    namespace=namespace,
+                    container=container,
+                    since_time=cursor.since,
+                    timestamps=True,
+                    max_bytes=_MAX_LOG_BYTES,
+                )
+            except ToolError as error:
+                if error.status != "not_found" and not body_failed:
+                    if handle is not None:
+                        handle.close()
+                    raise
+            else:
+                emit(reply)
+            if handle is not None:
+                handle.close()
+
+    @contextlib.contextmanager
+    def environment_kubeconfig(
+        self,
+        name: str,
+        namespace: Optional[str] = None,
+        *,
+        set_env: bool = True,
+        ca_cert: Optional[os.PathLike[str] | str] = None,
+    ) -> Iterator[str]:
+        """Write a temporary kubeconfig pointing ``kubectl`` and ``helm`` at the
+        authenticated Kubernetes API proxy for environment ``name``.
+
+        Sets ``KUBECONFIG`` for the life of the ``with`` block when ``set_env``
+        is true, then restores it and deletes the temporary file on exit.
+        """
+        with _environment_kubeconfig(
+            self._native, name, namespace, set_env=set_env, ca_cert=ca_cert
+        ) as path:
+            yield path
 
 
 class Client(_Tools[Json]):
@@ -639,6 +1013,7 @@ class Client(_Tools[Json]):
         namespace: Optional[str] = None,
         expose: Optional[list[int]] = None,
         results: Optional[str] = None,
+        environment: Optional[str] = None,
     ) -> Json:
         """Plan ``manifest`` and submit it under the hash the plan answered.
 
@@ -649,9 +1024,11 @@ class Client(_Tools[Json]):
         ``results`` names a directory in a Job's containers whose files
         ``results()`` fetches once the Job has finished.
         """
-        plan = self.workload_plan(queue, manifest, namespace, expose, results)
+        plan = self.workload_plan(
+            queue, manifest, namespace, expose, results, environment
+        )
         return self.workload_submit(
-            queue, manifest, plan["plan_hash"], namespace, expose, results
+            queue, manifest, plan["plan_hash"], namespace, expose, results, environment
         )
 
     def results(
@@ -661,6 +1038,7 @@ class Client(_Tools[Json]):
         dest: os.PathLike[str] | str,
         *,
         namespace: Optional[str] = None,
+        environment: Optional[str] = None,
         pod: Optional[str] = None,
     ) -> list[str]:
         """Write the files a Job left in its results directory below ``dest``.
@@ -674,7 +1052,7 @@ class Client(_Tools[Json]):
         try:
             return json.loads(
                 self._native.results_blocking(
-                    kind, name, os.fspath(dest), namespace, pod
+                    kind, name, os.fspath(dest), namespace, environment, pod
                 )
             )
         except NativeError as error:
@@ -687,6 +1065,7 @@ class Client(_Tools[Json]):
         until: Until = "finished",
         *,
         namespace: Optional[str] = None,
+        environment: Optional[str] = None,
         timeout: float = 3600.0,
     ) -> Json:
         """Wait up to ``timeout`` seconds for the workload to reach ``until``.
@@ -697,7 +1076,9 @@ class Client(_Tools[Json]):
         """
         try:
             return json.loads(
-                self._native.wait_blocking(kind, name, until, namespace, timeout)
+                self._native.wait_blocking(
+                    kind, name, until, namespace, environment, timeout
+                )
             )
         except NativeError as error:
             raise _raised(error) from None
@@ -729,6 +1110,23 @@ class Client(_Tools[Json]):
         return "\n".join(entry.get("log", "") for entry in logs["logs"])
 
     @contextlib.contextmanager
+    def tunnel(
+        self,
+        host: str,
+        port: int,
+        *,
+        proxy_url: Optional[str] = None,
+    ) -> Iterator[str]:
+        """Open a local loopback forwarder to a SPIRE-tunneled Kueue Service."""
+        proxy = proxy_url or os.environ.get(ENV_TUNNEL_PROXY)
+        if not proxy:
+            raise RuntimeError(
+                f"{ENV_TUNNEL_PROXY} is not set; pass proxy_url or run on a SPIRE-tunneled cluster"
+            )
+        with _tunnel_forwarder(host, port, proxy) as url:
+            yield url
+
+    @contextlib.contextmanager
     def serving(
         self,
         queue: str,
@@ -742,23 +1140,35 @@ class Client(_Tools[Json]):
         """Serve a Job, Deployment, StatefulSet or LeaderWorkerSet and yield its URL.
 
         ``with kueue.serving(queue, manifest, 8000) as url:`` waits until the
-        workload is ready, yields ``http://<host>:<port>`` reachable from tasks
-        and from other workloads, and deletes the workload and its Service on
-        the way out, whatever happened inside. With ``log_file``, captures the
-        workload's logs to that path from submission until exit.
+        workload is ready, yields a reachable ``http://...`` URL (opening a
+        local loopback forwarder automatically when SPIRE tunneling is active),
+        and deletes the workload and its Service on the way out, whatever
+        happened inside. With ``log_file``, captures the workload's logs to
+        that path from submission until exit.
         """
         served = self.submit(queue, manifest, namespace, expose=[port])
         kind, name = manifest["kind"], served["name"]
+        service = served["service"]
+        host = service["host"]
+        proxy = os.environ.get(ENV_TUNNEL_PROXY) if service.get("tunnel_port") else None
         try:
             if log_file is not None:
                 with self.capture_logs(kind, name, log_file, namespace=namespace):
                     self.wait(
                         kind, name, "ready", namespace=namespace, timeout=timeout
                     )
-                    yield f"http://{served['service']['host']}:{port}"
+                    if proxy:
+                        with _tunnel_forwarder(host, port, proxy) as url:
+                            yield url
+                    else:
+                        yield f"http://{host}:{port}"
             else:
                 self.wait(kind, name, "ready", namespace=namespace, timeout=timeout)
-                yield f"http://{served['service']['host']}:{port}"
+                if proxy:
+                    with _tunnel_forwarder(host, port, proxy) as url:
+                        yield url
+                else:
+                    yield f"http://{host}:{port}"
         finally:
             self.workload_delete(kind, name, namespace)
 
@@ -814,15 +1224,28 @@ class Client(_Tools[Json]):
         """
         captured: list[tuple[str, str]] = []
         handle = _open_log_file(dest) if dest is not None else None
+        cursor = _LogCursor()
         stop = threading.Event()
         lock = threading.Lock()
         closed = False
         failure: list[BaseException] = []
 
+        def emit(reply: Json) -> bool:
+            with lock:
+                if closed:
+                    return False
+                for pod, line in cursor.consume(reply):
+                    if handle is not None:
+                        handle.write(f"{pod} {line}\n")
+                    else:
+                        captured.append((pod, line))
+                return True
+
         def pump() -> None:
-            cursor = _LogCursor()
             try:
                 while not stop.is_set():
+                    with lock:
+                        since = cursor.since
                     try:
                         reply = self.workload_logs(
                             kind,
@@ -830,7 +1253,7 @@ class Client(_Tools[Json]):
                             namespace=namespace,
                             container=container,
                             follow_seconds=window_seconds,
-                            since_time=cursor.since,
+                            since_time=since,
                             timestamps=True,
                             max_bytes=_MAX_LOG_BYTES,
                         )
@@ -838,14 +1261,8 @@ class Client(_Tools[Json]):
                         if error.status == "not_found":
                             return
                         raise
-                    for pod, line in cursor.consume(reply):
-                        with lock:
-                            if closed:
-                                return
-                            if handle is not None:
-                                handle.write(f"{pod} {line}\n")
-                            else:
-                                captured.append((pod, line))
+                    if not emit(reply):
+                        return
             except BaseException as error:
                 if not stop.is_set():
                     failure.append(error)
@@ -862,8 +1279,45 @@ class Client(_Tools[Json]):
             stop.set()
             thread.join(timeout=1.0)
             with lock:
+                since = cursor.since
+            try:
+                reply = self.workload_logs(
+                    kind,
+                    name,
+                    namespace=namespace,
+                    container=container,
+                    since_time=since,
+                    timestamps=True,
+                    max_bytes=_MAX_LOG_BYTES,
+                )
+            except ToolError as error:
+                if error.status != "not_found":
+                    failure.append(error)
+            else:
+                emit(reply)
+            with lock:
                 closed = True
                 if handle is not None:
                     handle.close()
             if not body_failed and failure:
                 raise failure[0]
+
+    @contextlib.contextmanager
+    def environment_kubeconfig(
+        self,
+        name: str,
+        namespace: Optional[str] = None,
+        *,
+        set_env: bool = True,
+        ca_cert: Optional[os.PathLike[str] | str] = None,
+    ) -> Iterator[str]:
+        """Write a temporary kubeconfig pointing ``kubectl`` and ``helm`` at the
+        authenticated Kubernetes API proxy for environment ``name``.
+
+        Sets ``KUBECONFIG`` for the life of the ``with`` block when ``set_env``
+        is true, then restores it and deletes the temporary file on exit.
+        """
+        with _environment_kubeconfig(
+            self._native, name, namespace, set_env=set_env, ca_cert=ca_cert
+        ) as path:
+            yield path

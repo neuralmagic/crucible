@@ -374,7 +374,16 @@ and `buildit.read buildit.build` for buildit. The rendered server trusts runs' t
 `kube_authz` (`openshift` or `token`) is where the server takes a person's groups for its
 SubjectAccessReviews; a run's groups always come from its own token. With `people = true` the rendered server also accepts people's tokens from
 the same issuer (`--person-issuer`), and each cluster's server becomes a resource people's MCP
-clients get tokens for, at its Service URL or the cluster's `people_urls` entry.
+clients get tokens for, at its Service URL or the cluster's `people_urls` entry. With `tls = true`
+under `[kueue]` (requires `cert-manager` `cert-manager.io/v1` in each served cluster), `crucible
+deploy render --kueue` emits a self-signed `Issuer`, CA `Certificate`/`Issuer`
+(`crucible-kueue-ca`), and serving `Certificate` (`crucible-kueue-tls`), serves `crucible-kueue`
+over HTTPS (`--tls-cert`/`--tls-key`), and mounts `crucible-kueue-ca` (`ca.crt`) into loop pods
+with `CRUCIBLE_KUEUE_CA_CERT` (required for `kubectl`/`helm` against the environment API proxy, as
+`client-go` refuses to send bearer tokens over plain `http://`). With isolated OpenShell gateways
+(`sandbox_namespace` set), mirror the public `ca.crt` into `ConfigMap/crucible-kueue-ca` in
+`sandbox_namespace` so gateway pods pass it to `os-supervisor` via `additional_ca_bundle`; see
+[Disposable Kubernetes environments](./kueue-environments.md).
 
 **buildit.** A run dispatched onto one of the `[buildit]` clusters starts `buildit mcp` in its loop
 pod on port 8848, and its sandboxes reach it at `http://host.openshell.internal:8848/mcp` with

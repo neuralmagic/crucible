@@ -1292,15 +1292,9 @@ impl LogPagerState {
         }
     }
 
-    pub(crate) fn render_lines(
-        &self,
-        lines: &[&str],
-        theme: VtTheme,
-    ) -> (TerminalFrame, usize, usize) {
-        let cols = self.cols.max(MIN_COLS);
+    pub(crate) fn window(&self, total: usize) -> (usize, usize) {
         let rows = self.rows.max(MIN_ROWS);
         let visible = usize::from(rows);
-        let total = lines.len();
         let max_offset = total.saturating_sub(visible);
         let offset = if self.follow {
             0
@@ -1309,7 +1303,16 @@ impl LogPagerState {
         };
         let end = total.saturating_sub(offset);
         let start = end.saturating_sub(visible);
+        (start, end)
+    }
 
+    pub(crate) fn render_window<S: AsRef<str>>(
+        &self,
+        visible_lines: &[S],
+        theme: VtTheme,
+    ) -> TerminalFrame {
+        let cols = self.cols.max(MIN_COLS);
+        let rows = self.rows.max(MIN_ROWS);
         let empty = || TerminalFrame {
             cols,
             rows,
@@ -1317,16 +1320,36 @@ impl LogPagerState {
             cursor: None,
         };
         let Ok(mut backend) = VtBackend::new(cols, rows) else {
-            return (empty(), start, end);
+            return empty();
         };
         backend.apply_theme(theme);
-        for (i, line) in lines[start..end].iter().enumerate() {
+        for (i, line) in visible_lines.iter().enumerate() {
             if i > 0 {
                 backend.feed(b"\r\n");
             }
-            backend.feed(line.as_bytes());
+            let text = line.as_ref();
+            if text.contains('\n') {
+                for (j, part) in text.split('\n').enumerate() {
+                    if j > 0 {
+                        backend.feed(b"\r\n");
+                    }
+                    backend.feed(part.trim_end_matches('\r').as_bytes());
+                }
+            } else {
+                backend.feed(text.as_bytes());
+            }
         }
-        let frame = backend.snapshot(cols, rows).unwrap_or_else(empty);
+        backend.snapshot(cols, rows).unwrap_or_else(empty)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn render_lines(
+        &self,
+        lines: &[&str],
+        theme: VtTheme,
+    ) -> (TerminalFrame, usize, usize) {
+        let (start, end) = self.window(lines.len());
+        let frame = self.render_window(&lines[start..end], theme);
         (frame, start, end)
     }
 }

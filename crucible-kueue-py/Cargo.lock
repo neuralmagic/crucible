@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-contract"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "flate2",
  "jsonschema",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-kueue-client"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "base64",
  "crucible-contract",
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "crucible-kueue-py"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "crucible-kueue-client",
  "pyo3",

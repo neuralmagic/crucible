@@ -148,6 +148,7 @@ pub struct RenderOpts {
     /// The platform of the cluster rendered for, over `[cluster] platform`: a render does not ask
     /// the cluster.
     pub platform: Option<forge::fleet::Platform>,
+    pub cluster: Option<String>,
 }
 
 impl Default for RenderOpts {
@@ -163,6 +164,7 @@ impl Default for RenderOpts {
             model: None,
             playbook: None,
             platform: None,
+            cluster: None,
         }
     }
 }
@@ -420,6 +422,11 @@ pub fn render(
     }
     for obj in r.buildit_rbac() {
         let yaml = serde_norway::to_string(&obj).context("serializing buildit RBAC")?;
+        out.push_str(&format!("---\n{yaml}"));
+    }
+    for obj in r.kueue_environments_reaper_rbac() {
+        let yaml =
+            serde_norway::to_string(&obj).context("serializing kueue environments reaper RBAC")?;
         out.push_str(&format!("---\n{yaml}"));
     }
     if let Some(policy) = r.builder_netpol() {
@@ -914,7 +921,11 @@ impl Renderer<'_> {
     /// The directory the loop pod mounts the SPIFFE Workload API at, when the profile says the
     /// cluster gives loop pods an SVID.
     fn loop_spiffe_dir(&self) -> Option<String> {
-        if !self.profile.cluster.loop_svid {
+        if !self
+            .profile
+            .cluster
+            .loop_svid_for(self.opts.cluster.as_deref())
+        {
             return None;
         }
         Path::new(self.profile.cluster.spiffe_socket())
@@ -922,14 +933,79 @@ impl Renderer<'_> {
             .map(|dir| dir.to_string_lossy().into_owned())
     }
 
+    fn kueue_tls_enabled(&self) -> bool {
+        let Some(kueue) = &self.profile.kueue else {
+            return false;
+        };
+        if !kueue.tls {
+            return false;
+        }
+        match self.opts.cluster.as_deref() {
+            Some(cluster) => kueue.serves(cluster),
+            None => kueue.serves(crate::deploy::profile::HUB_CLUSTER),
+        }
+    }
+
     fn env(&self) -> Result<Vec<core::EnvVar>> {
         let mut env = Vec::new();
-        if self.profile.cluster.loop_svid {
+        if self.kueue_tls_enabled() {
+            env.push(core::EnvVar {
+                name: crate::deploy::profile::KueueCfg::ENV_CA_CERT.to_string(),
+                value: Some(crate::deploy::profile::KueueCfg::TLS_CA_CERT_PATH.to_string()),
+                ..Default::default()
+            });
+        }
+        if self
+            .profile
+            .cluster
+            .loop_svid_for(self.opts.cluster.as_deref())
+        {
             env.push(core::EnvVar {
                 name: crucible_contract::task_servers::ENV_LOOP_SPIFFE_SOCKET.to_string(),
                 value: Some(self.profile.cluster.spiffe_socket().to_string()),
                 ..Default::default()
             });
+            if let Some(kueue) = &self.profile.kueue
+                && let Some(td) = kueue.tunnel_trust_domain_for(self.opts.cluster.as_deref())
+            {
+                env.push(core::EnvVar {
+                    name: crate::openshell::kueue_tunnel::ENV_TUNNEL_TRUST_DOMAIN.to_string(),
+                    value: Some(td.to_string()),
+                    ..Default::default()
+                });
+                env.push(core::EnvVar {
+                    name: crate::openshell::kueue_tunnel::ENV_TUNNEL_CLUSTER_DOMAIN.to_string(),
+                    value: Some(kueue.cluster_domain.clone()),
+                    ..Default::default()
+                });
+                let ns_csv = kueue
+                    .workload_namespaces
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                env.push(core::EnvVar {
+                    name: crate::openshell::kueue_tunnel::ENV_TUNNEL_NAMESPACES.to_string(),
+                    value: Some(ns_csv),
+                    ..Default::default()
+                });
+                if let Some(mode) = &kueue.expose_mode
+                    && mode == "ghostunnel"
+                {
+                    env.push(core::EnvVar {
+                        name: crate::openshell::kueue_tunnel::ENV_TUNNEL_BACKEND.to_string(),
+                        value: Some("ghostunnel".to_string()),
+                        ..Default::default()
+                    });
+                }
+                if let Some(port) = kueue.tunnel_port {
+                    env.push(core::EnvVar {
+                        name: crate::openshell::kueue_tunnel::ENV_TUNNEL_PORT.to_string(),
+                        value: Some(port.to_string()),
+                        ..Default::default()
+                    });
+                }
+            }
         }
 
         // Generic pod env from secrets (e.g. the backend's Vertex ADC), names are the profile's.
@@ -1225,6 +1301,13 @@ exit $rc
         if let Some(dir) = self.loop_spiffe_dir() {
             mounts.push(ro(LOOP_SPIFFE_VOLUME, &dir, None));
         }
+        if self.kueue_tls_enabled() {
+            mounts.push(ro(
+                "kueue-ca",
+                crate::deploy::profile::KueueCfg::TLS_CA_MOUNT_DIR,
+                None,
+            ));
+        }
         if self.profile.secrets.push_authfile.is_some() {
             mounts.push(ro("quay-push", PUSH_AUTHFILE_DIR, None));
         }
@@ -1296,6 +1379,23 @@ exit $rc
                 csi: Some(core::CSIVolumeSource {
                     driver: SPIFFE_CSI_DRIVER.to_string(),
                     read_only: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        if self.kueue_tls_enabled() {
+            volumes.push(core::Volume {
+                name: "kueue-ca".to_string(),
+                secret: Some(core::SecretVolumeSource {
+                    secret_name: Some(
+                        crate::deploy::profile::KueueCfg::TLS_CA_SECRET_NAME.to_string(),
+                    ),
+                    items: Some(vec![core::KeyToPath {
+                        key: "ca.crt".to_string(),
+                        path: "ca.crt".to_string(),
+                        ..Default::default()
+                    }]),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1609,6 +1709,27 @@ exit $rc
                                     ..Default::default()
                                 }
                             }))
+                            .chain(
+                                (self
+                                    .profile
+                                    .cluster
+                                    .loop_svid_for(self.opts.cluster.as_deref())
+                                    && self
+                                        .profile
+                                        .kueue
+                                        .as_ref()
+                                        .and_then(|k| {
+                                            k.tunnel_trust_domain_for(self.opts.cluster.as_deref())
+                                        })
+                                        .is_some())
+                                .then_some(networking::NetworkPolicyPort {
+                                    port: Some(IntOrString::Int(
+                                        crate::openshell::kueue_tunnel::DEFAULT_PROXY_PORT.into(),
+                                    )),
+                                    protocol: Some("TCP".to_string()),
+                                    ..Default::default()
+                                }),
+                            )
                             .chain(mcp_ports)
                             .collect(),
                     ),
@@ -1745,6 +1866,16 @@ exit $rc
                     api_groups: Some(vec![String::new()]),
                     resources: Some(vec!["secrets".to_string()]),
                     verbs: vec!["create".to_string(), "delete".to_string()],
+                    ..Default::default()
+                },
+                rbac::PolicyRule {
+                    api_groups: Some(vec![String::new()]),
+                    resources: Some(vec!["configmaps".to_string()]),
+                    verbs: vec![
+                        "create".to_string(),
+                        "get".to_string(),
+                        "delete".to_string(),
+                    ],
                     ..Default::default()
                 },
             ]),
@@ -2064,6 +2195,32 @@ exit $rc
                 "crucible-buildit-reaper",
                 buildit.namespace.as_str(),
                 vec![rule("batch", &["jobs"], &["list", "delete"])],
+            ));
+        }
+        objects
+    }
+
+    fn kueue_environments_reaper_rbac(&self) -> Vec<SandboxRbacObject> {
+        if !cfg!(feature = "kueue-environments") {
+            return Vec::new();
+        }
+        let Some(kueue) = &self.profile.kueue else {
+            return Vec::new();
+        };
+        if self.profile.cluster.sandbox_readers.is_empty() {
+            return Vec::new();
+        }
+        let mut objects = Vec::new();
+        for ns in &kueue.workload_namespaces {
+            objects.extend(self.reader_grant(
+                "crucible-kueue-environments-reaper",
+                ns.as_str(),
+                vec![rbac::PolicyRule {
+                    api_groups: Some(vec!["llm.redhat.com".to_string()]),
+                    resources: Some(vec!["llmworkloadenvironments".to_string()]),
+                    verbs: vec!["list".to_string(), "delete".to_string()],
+                    ..Default::default()
+                }],
             ));
         }
         objects
@@ -2503,6 +2660,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -2663,6 +2821,7 @@ mod tests {
                     model: None,
                     playbook: None,
                     platform: None,
+                    cluster: None,
                 },
             )
             .expect("render")
@@ -2709,6 +2868,7 @@ mod tests {
                     model: model.map(str::to_string),
                     playbook: None,
                     platform: None,
+                    cluster: None,
                 },
             )
             .expect("render")
@@ -2751,6 +2911,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -2867,6 +3028,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -2990,6 +3152,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -3048,6 +3211,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render")
@@ -3241,6 +3405,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -3698,6 +3863,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -3794,6 +3960,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -3905,6 +4072,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -4021,6 +4189,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -4073,6 +4242,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         ) {
             Err(e) => e,
@@ -4182,6 +4352,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render")
@@ -4369,6 +4540,7 @@ mod tests {
                 model: None,
                 playbook: None,
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");
@@ -5285,6 +5457,7 @@ mod tests {
                 ),
                 grant("", "persistentvolumeclaims", &[], &["get"]),
                 grant("", "secrets", &[], &["create", "delete"]),
+                grant("", "configmaps", &[], &["create", "delete", "get"]),
             ])
         );
         assert_eq!(
@@ -5562,6 +5735,52 @@ mod tests {
             named(&container["env"], socket_env).unwrap()["value"],
             "/run/spire/agent.sock"
         );
+    }
+
+    #[test]
+    fn loop_svid_clusters_and_tunnel_trust_domains_apply_only_to_matching_clusters() {
+        let manifest = k8s_manifest();
+        let profile = k8s_profile(
+            "[kueue]\nclusters = [\"pirate\", \"pirate2\"]\nworkload_namespaces = [\"crucible-kueue-e2e\"]\ntunnel_trust_domains = { pirate = \"pirate.crucible\" }\n",
+        );
+        let mut profile = profile;
+        profile.cluster.loop_svid_clusters = vec!["pirate".into()];
+
+        let render_for = |cluster: &str| -> serde_json::Value {
+            let dir = std::path::Path::new("/opt/crucible/domains/alpha");
+            let input = RenderInput::from_manifest(&manifest, "alpha").expect("render input");
+            let opts = RenderOpts {
+                cluster: Some(cluster.into()),
+                ..RenderOpts::default()
+            };
+            let yaml = render(input, dir, "crucible.toml", &profile, &opts).expect("render");
+            let docs: Vec<serde_json::Value> = serde_norway::Deserializer::from_str(&yaml)
+                .map(|d| <serde_json::Value as serde::Deserialize>::deserialize(d).unwrap())
+                .collect();
+            docs.into_iter().find(|d| d["kind"] == "Pod").unwrap()
+        };
+        let named = |arr: &serde_json::Value, name: &str| -> Option<serde_json::Value> {
+            arr.as_array()
+                .and_then(|items| items.iter().find(|i| i["name"] == name).cloned())
+        };
+        let socket_env = crucible_contract::task_servers::ENV_LOOP_SPIFFE_SOCKET;
+        let td_env = crate::openshell::kueue_tunnel::ENV_TUNNEL_TRUST_DOMAIN;
+
+        let pirate = render_for("pirate");
+        assert!(named(&pirate["spec"]["volumes"], "spiffe-workload-api").is_some());
+        assert_eq!(
+            named(&pirate["spec"]["containers"][0]["env"], socket_env).unwrap()["value"],
+            "/spiffe-workload-api/spire-agent.sock"
+        );
+        assert_eq!(
+            named(&pirate["spec"]["containers"][0]["env"], td_env).unwrap()["value"],
+            "pirate.crucible"
+        );
+
+        let pirate2 = render_for("pirate2");
+        assert!(named(&pirate2["spec"]["volumes"], "spiffe-workload-api").is_none());
+        assert!(named(&pirate2["spec"]["containers"][0]["env"], socket_env).is_none());
+        assert!(named(&pirate2["spec"]["containers"][0]["env"], td_env).is_none());
     }
 
     #[test]
@@ -6148,6 +6367,7 @@ mod tests {
                 model: None,
                 playbook: Some(playbook),
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render")
@@ -6189,6 +6409,7 @@ mod tests {
                     model: model.map(str::to_string),
                     playbook: Some(playbook_launch()),
                     platform: None,
+                    cluster: None,
                 },
             )
             .expect("render")
@@ -6480,6 +6701,7 @@ mod tests {
                 model: None,
                 playbook: Some(playbook_launch()),
                 platform: None,
+                cluster: None,
             },
         )
         .expect("render");

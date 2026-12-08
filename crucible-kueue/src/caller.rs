@@ -69,6 +69,8 @@ macro_rules! dns_label_newtype {
 dns_label_newtype!(Namespace, "namespace");
 dns_label_newtype!(QueueName, "local queue");
 dns_label_newtype!(Manager, "manager name");
+#[cfg(feature = "environments")]
+dns_label_newtype!(EnvironmentName, "environment");
 
 impl Default for Manager {
     /// `crucible-kueue`.
@@ -209,6 +211,7 @@ impl Identity {
             launched_by: self.launched_by.clone(),
             kube_user: self.kube_user.clone(),
             pull_secrets: self.pull_secrets.clone(),
+            guest: None,
             served: Served(()),
         })
     }
@@ -234,7 +237,56 @@ pub struct Caller {
     pub launched_by: Launcher,
     pub kube_user: String,
     pub pull_secrets: Vec<PullSecret>,
+    pub guest: Option<Guest>,
     pub served: Served,
+}
+
+/// The host side of an environment a call acts in: the guest cluster, the namespace its pods
+/// land in on the host, and the host LocalQueue they are admitted through.
+#[derive(Clone)]
+pub struct Guest {
+    pub environment: String,
+    pub client: kube::Client,
+    pub backing: Namespace,
+    pub queue: QueueName,
+}
+
+impl fmt::Debug for Guest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Guest")
+            .field("environment", &self.environment)
+            .field("backing", &self.backing)
+            .field("queue", &self.queue)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Guest {
+    pub fn host_name(&self, name: &str, namespace: &str) -> String {
+        use sha2::Digest;
+        let full = format!("{name}-x-{namespace}-x-{}", self.environment);
+        if full.len() <= 63 {
+            return full;
+        }
+        let digest = hex::encode(sha2::Sha256::digest(full.as_bytes()));
+        format!("{}-{}", &full[..52], &digest[..10])
+    }
+}
+
+impl Caller {
+    pub fn in_guest(self, guest: Guest, namespace: Namespace) -> Self {
+        Self {
+            namespace,
+            guest: Some(guest),
+            ..self
+        }
+    }
+
+    pub fn kueue_namespace(&self) -> &str {
+        self.guest
+            .as_ref()
+            .map_or(self.namespace.as_str(), |g| g.backing.as_str())
+    }
 }
 
 #[cfg(test)]
@@ -248,6 +300,7 @@ impl Caller {
             launched_by: Launcher::parse("alice").unwrap(),
             kube_user: "alice-k8s".into(),
             pull_secrets: Vec::new(),
+            guest: None,
             served: Served::for_test(),
         }
     }

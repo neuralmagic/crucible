@@ -22,6 +22,9 @@ publish = ["dep:aws-config", "dep:aws-sdk-s3", "dep:aws-smithy-runtime-api", "de
 # The scored optimization loop (keep/discard over a judge), scoping, grounded ranking and PR
 # watching. Off by default: without it the binary is the playbook workflow engine.
 autoresearch = ["publish"]
+# `deploy kueue` grants the server and its callers what crucible-kueue's `environments` feature
+# needs: LLMWorkloadEnvironments, and cluster-wide reads of the queues in their backing namespaces.
+kueue-environments = ["crucible-kueue/environments"]
 
 [dependencies]
 anyhow.workspace = true
@@ -108,7 +111,7 @@ crucible-broker = { path = "../crucible-broker" }
 # The shared turn-result wire contract: the AgentEvent NDJSON types, the marker literals, the
 # managed-by label, and the kubelet-captured envelope, one source, no cross-crate drift.
 crucible-contract = { path = "../crucible-contract" }
-crucible-crypto = { path = "../crucible-crypto", features = ["tonic-mtls", "gcp"] }
+crucible-crypto = { path = "../crucible-crypto", features = ["tonic-mtls", "spiffe-mtls", "gcp"] }
 # Git-as-memory for the loop workspace (stage/commit/reset/clean via libgit2). git2 stays a direct
 # dep here too, selftest.rs/publish.rs/identity.rs/manifest.rs use it directly for other work.
 crucible-vcs = { path = "../crucible-vcs" }

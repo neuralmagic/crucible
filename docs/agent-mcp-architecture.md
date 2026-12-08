@@ -1338,6 +1338,11 @@ The app is built in `crucible-kueue/src/lib.rs:62`:
 | `workload_scale` | `kueue.submit` | `update` the `scale` subresource |
 | `workload_stop`, `workload_resume`, `tasks/cancel` | `kueue.submit` | `update` the workload, and `patch` Kueue Workloads in the namespace for a kind that does not scale (its Workload's `spec.active` is patched) |
 | `workload_delete` | `kueue.submit` | `delete` the workload |
+| `environment_create` | `kueue.submit` | `use` (or `get`) the LocalQueue, `create` `llmworkloadenvironments` |
+| `environment_status` | `kueue.read` | `get` the environment |
+| `environment_apply` | `kueue.submit` | `update` the environment |
+| `environment_delete` | `kueue.submit` | `delete` the environment |
+| any `workload_*` with `environment` | as the tool | instead of the checks above: `get` the environment for `workload_status`, `workload_logs` and `workload_plan`, `update` it otherwise |
 
 The namespace of each check is the call's `namespace` argument, else the token's `namespace`
 claim. Every tool takes an optional `namespace`. `tasks/get` and `tasks/cancel` take no
@@ -1633,6 +1638,99 @@ with a stock OIDC provider:
 | `--queue-verb` | `use` | `use`, or `get` where roles do not grant Kueue's custom verb |
 | `--ownership` | `managed` | `managed` or `rbac` |
 | `--allowlist-profile` | `strict` | `strict`, `tenant`, or a TOML file |
+
+### 7.13 SPIRE mTLS service tunnels for exposed workloads
+
+When a workload plans `expose` ports, `crucible-kueue` refuses naked plaintext `ClusterIP` Services
+by default (`--expose-mode tunnel`). Instead, it injects a native sidecar (`restartPolicy: Always`,
+Kubernetes 1.29+) that terminates SPIRE mutual TLS on `:8443` and forwards authorized connections
+to `127.0.0.1:<port>` inside the workload pod (`crucible-kueue/src/tunnel.rs`). The SPIFFE CSI
+volume (`csi.spiffe.io`) is mounted exclusively into the sidecar container; user workload containers
+never see the Workload API socket or X.509-SVID.
+
+On the run side, the loop pod runs an HTTP `CONNECT` proxy on `:8854`
+(`crucible/src/openshell/kueue_tunnel.rs`) backed by the loop pod's own X.509-SVID
+(`crucible-crypto/src/spiffe_mtls.rs`). Both loop-pod workflow tasks (`127.0.0.1:8854`) and
+sandboxed agents (`host.openshell.internal:8854`) connect through that single proxy without needing
+SPIFFE credentials or wildcard egress to workload namespaces.
+
+```mermaid
+flowchart LR
+    subgraph SPIRE["SPIRE (spire-server namespace)"]
+        SA["SPIRE Server + Agent<br/>csi.spiffe.io"]
+    end
+
+    subgraph SBXNS["sandbox namespace"]
+        SBX["Sandboxed agent<br/>curl / python / probe"]
+    end
+
+    subgraph LOOPNS["loop namespace (one run)"]
+        TASK["Workflow task<br/>command / evaluate"]
+        PROXY["Loop-pod CONNECT proxy :8854<br/>spiffe://&lt;td&gt;/crucible/run/&lt;pod&gt;"]
+    end
+
+    subgraph KQNS["crucible-kueue namespace"]
+        KQ["crucible-kueue MCP :8850<br/>injects crucible-tunnel sidecar<br/>+ tunnel-only Service (:8443)"]
+    end
+
+    subgraph WNS["workload namespace (Kueue)"]
+        LQ["Kueue LocalQueue / ClusterQueue<br/>admits Job / Deployment / LWS"]
+        SVC["ClusterIP Service<br/>&lt;workload&gt;.&lt;ns&gt;.svc.&lt;domain&gt;:8443<br/>(no plaintext app port)"]
+        subgraph WPOD["Kueue-admitted workload pod"]
+            SIDE["crucible-tunnel sidecar :8443<br/>(or ghostunnel)<br/>spiffe://&lt;td&gt;/crucible/kueue/&lt;ns&gt;/&lt;run-id&gt;/&lt;workload&gt;<br/>CSI socket mounted here ONLY"]
+            APP["User container :8000<br/>(vLLM, eval server, etc.)<br/>NO SPIFFE socket"]
+        end
+    end
+
+    TASK -. "workload_submit(queue, expose=[8000])" .-> KQ
+    SBX -. "workload_submit(queue, expose=[8000])" .-> KQ
+    KQ -. "creates workload + :8443 Service" .-> LQ
+    LQ -. "admits pod" .-> WPOD
+    SA -. "X.509-SVID" .-> PROXY
+    SA -. "X.509-SVID" .-> SIDE
+    SBX -- "HTTP CONNECT + run bearer<br/>host.openshell.internal:8854" --> PROXY
+    TASK -- "HTTP CONNECT<br/>127.0.0.1:8854" --> PROXY
+    PROXY -- "SPIRE mTLS (OpenSSL 3)<br/>pinned server + client SPIFFE IDs" --> SVC
+    SVC --> SIDE
+    SIDE -- "127.0.0.1:8000" --> APP
+```
+
+#### Connection handshake (`--expose-mode tunnel`)
+
+```mermaid
+sequenceDiagram
+    participant C as Task or Sandbox
+    participant P as Loop-pod proxy (:8854)
+    participant S as Workload sidecar (:8443)
+    participant A as User container (127.0.0.1:8000)
+
+    C->>P: CONNECT workload.ns.svc.cluster.local:8000 HTTP/1.1<br/>(Proxy-Authorization: Bearer <run-token> if non-loopback)
+    Note over P: Validate DNS target & allowed namespace.<br/>Compute expected server SPIFFE ID for this run.
+    P->>S: TCP connect workload.ns.svc.cluster.local:8443
+    P<<->>S: OpenSSL 3 mTLS handshake (SPIRE X.509-SVIDs)
+    Note over P,S: Proxy verifies spiffe://td/crucible/kueue/ns/run-id/workload<br/>Sidecar verifies spiffe://td/crucible/run/loop-pod
+    P->>S: 2-byte big-endian port (8000)
+    Note over S: Check 8000 is in --allow-port list
+    S->>A: TCP connect 127.0.0.1:8000
+    S-->>P: 1-byte status (0 = OK)
+    P-->>C: HTTP/1.1 200 Connection Established
+    C<<->>A: Bidirectional TCP stream (HTTP, gRPC, WebSocket, ...)
+```
+
+#### Expose modes (`--expose-mode` / `[kueue] expose_mode`)
+
+| Mode | Workload sidecar | Service ports | Naked ClusterIP |
+| --- | --- | --- | --- |
+| `tunnel` (default) | One `crucible-kueue tunnel-server` native sidecar on `:8443` | `:8443` only (2-byte port prefix + 1-byte status) | Refused (fails closed if SPIRE tunneling is unconfigured or caller is not a run) |
+| `ghostunnel` | One `ghostunnel server` native sidecar per exposed port (`:8443+i`) | `<port> -> :8443+i` (raw mTLS per port, no port prefix) | Refused (fails closed) |
+| `plaintext` | None | `<port> -> <port>` | Allowed (explicit opt-in for clusters without SPIRE) |
+
+#### Required `ClusterSPIFFEID` templates
+
+| Resource | Selector | `spiffeIDTemplate` |
+| --- | --- | --- |
+| Loop pods (`jwtTtl: 5m`) | Loop namespace, label `crucible/run` exists | `spiffe://{{ .TrustDomain }}/crucible/run/{{ .PodMeta.Name }}` |
+| Kueue workloads | Workload namespace, labels `crucible.dev/workload` and `crucible.dev/run-id` exist | `spiffe://{{ .TrustDomain }}/crucible/kueue/{{ .PodMeta.Namespace }}/{{ index .PodMeta.Labels "crucible.dev/run-id" }}/{{ index .PodMeta.Labels "crucible.dev/workload" }}` |
 
 ## 8. buildit per run
 

@@ -15,6 +15,10 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["fs", "time"] }
 
+[features]
+# Serves crucible-kueue's `environments` feature from the `serve` example and the tests.
+environments = ["crucible-kueue/environments"]
+
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 crucible-kueue = { path = "../crucible-kueue" }

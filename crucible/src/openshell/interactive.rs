@@ -962,6 +962,9 @@ pub(crate) fn render_remote_script(
                if [ ! -f \"$cfg\" ]; then\n\
                  printf '%s\\n' {onboarding} > \"$cfg\"\n\
                fi\n\
+               if [ -n \"${{ANTHROPIC_API_KEY:-}}\" ] && command -v node >/dev/null 2>&1; then\n\
+                 node -e 'const fs=require(\"fs\"),p=process.argv[1],k=(process.env.ANTHROPIC_API_KEY||\"\").slice(-20);if(!k)process.exit(0);const d=JSON.parse(fs.readFileSync(p,\"utf8\"));const c=d.customApiKeyResponses&&typeof d.customApiKeyResponses===\"object\"?d.customApiKeyResponses:{{}};const a=Array.isArray(c.approved)?c.approved:[];if(!a.includes(k))a.push(k);c.approved=a;if(!Array.isArray(c.rejected))c.rejected=[];d.customApiKeyResponses=c;fs.writeFileSync(p,JSON.stringify(d)+\"\\n\");' \"$cfg\" 2>/dev/null || true\n\
+               fi\n\
              done\n\
              printf '%s' {stop_hook} > /tmp/.crucible-stop-hook.sh\n\
              chmod +x /tmp/.crucible-stop-hook.sh\n\
@@ -1715,6 +1718,7 @@ Host openshell-ci-1234
         assert!(claude.contains(". '/tmp/.crucible-env.sh'"));
         assert!(claude.contains("hasCompletedOnboarding"));
         assert!(claude.contains("hasTrustDialogAccepted"));
+        assert!(claude.contains("customApiKeyResponses"));
         assert!(claude.contains("/tmp/.crucible-stop-hook.sh"));
         assert!(claude.contains("echo $$ > /tmp/.crucible-agent.pid"));
         assert!(!claude.contains("case \"$prompt\" in"));

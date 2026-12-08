@@ -78,7 +78,14 @@ async fn a_tool_refusal_and_a_kubernetes_failure_are_tool_errors() {
     assert_eq!((status.as_str(), *retryable), ("error", true));
 
     let waited = client
-        .wait("Job", "train", "finished", None, Duration::from_secs(1))
+        .wait(
+            "Job",
+            "train",
+            "finished",
+            None,
+            None,
+            Duration::from_secs(1),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -109,7 +116,7 @@ async fn results_from_a_server_that_collects_none_are_refused_and_nothing_is_wri
     let dest = dir.path().join("out");
 
     let refused = client
-        .results("Job", "bench", &dest, None, None)
+        .results("Job", "bench", &dest, None, None, None)
         .await
         .unwrap_err();
     let Error::Tool { status, body, .. } = &refused else {
@@ -125,7 +132,7 @@ async fn results_from_a_server_that_collects_none_are_refused_and_nothing_is_wri
     );
 
     let elsewhere = client
-        .results("Job", "bench", &dest, Some("team-b"), None)
+        .results("Job", "bench", &dest, Some("team-b"), None, None)
         .await
         .unwrap_err();
     assert!(

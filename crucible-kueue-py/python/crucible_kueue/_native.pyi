@@ -12,6 +12,9 @@ class NativeClient:
     ) -> None: ...
     @staticmethod
     def from_env(server: str) -> "NativeClient": ...
+    def url(self) -> str: ...
+    def token_file(self) -> Optional[str]: ...
+    def static_token(self) -> Optional[str]: ...
     def call(self, tool: str, arguments: str) -> Awaitable[str]: ...
     def call_blocking(self, tool: str, arguments: str) -> str: ...
     def wait(
@@ -20,6 +23,7 @@ class NativeClient:
         name: str,
         until: str,
         namespace: Optional[str],
+        environment: Optional[str],
         timeout_seconds: float,
     ) -> Awaitable[str]: ...
     def wait_blocking(
@@ -28,6 +32,7 @@ class NativeClient:
         name: str,
         until: str,
         namespace: Optional[str],
+        environment: Optional[str],
         timeout_seconds: float,
     ) -> str: ...
     def results(
@@ -36,6 +41,7 @@ class NativeClient:
         name: str,
         dest: str,
         namespace: Optional[str],
+        environment: Optional[str],
         pod: Optional[str],
     ) -> Awaitable[str]: ...
     def results_blocking(
@@ -44,5 +50,6 @@ class NativeClient:
         name: str,
         dest: str,
         namespace: Optional[str],
+        environment: Optional[str],
         pod: Optional[str],
     ) -> str: ...

@@ -29,6 +29,7 @@
 - [Authentication](./controller-auth.md)
 - [Vault and the secrets registry](./controller-vault.md)
 - [Agent and people MCP architecture](./agent-mcp-architecture.md)
+- [Disposable Kubernetes environments](./kueue-environments.md)
 
 # Reference
 

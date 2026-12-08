@@ -48,6 +48,7 @@ struct RunPodRender {
     pack_digest: TreeDigest,
     inputs: RunInputs,
     profile: std::path::PathBuf,
+    cluster: String,
     pod_name: String,
     issue_key: String,
     run_id: String,
@@ -68,9 +69,10 @@ impl RunPodRender {
             mut pod,
             pack,
             sandbox_ports,
-        } = render_run_docs(
+        } = render_run_docs_for_cluster(
             &self.pack,
             &self.profile,
+            Some(&self.cluster),
             &self.pod_name,
             &self.opts,
             self.inputs,
@@ -199,6 +201,7 @@ impl RunRenderOpts {
     fn render_opts(
         &self,
         pod_name: &str,
+        cluster: Option<&str>,
         inputs: RunInputs,
         digests: Option<Arc<dyn DigestResolver>>,
     ) -> Result<RenderOpts> {
@@ -208,6 +211,7 @@ impl RunRenderOpts {
             inputs,
         });
         let agent = self.agent();
+        let cluster = cluster.map(str::to_string);
         Ok(match self {
             RunRenderOpts::Loop {
                 iterations,
@@ -222,6 +226,7 @@ impl RunRenderOpts {
                 pack,
                 harness: agent.harness,
                 model: agent.model.clone(),
+                cluster,
                 ..RenderOpts::default()
             },
             RunRenderOpts::Playbook {
@@ -249,6 +254,7 @@ impl RunRenderOpts {
                 }),
                 harness: agent.harness,
                 model: agent.model.clone(),
+                cluster,
                 ..RenderOpts::default()
             },
         })
@@ -273,11 +279,34 @@ pub fn render_run_docs(
     digests: Option<Arc<dyn DigestResolver>>,
     isolated: bool,
 ) -> Result<RunDocs> {
+    render_run_docs_for_cluster(
+        pack_out,
+        profile_path,
+        None,
+        pod_name,
+        opts,
+        inputs,
+        digests,
+        isolated,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_run_docs_for_cluster(
+    pack_out: &Path,
+    profile_path: &Path,
+    cluster: Option<&str>,
+    pod_name: &str,
+    opts: &RunRenderOpts,
+    inputs: RunInputs,
+    digests: Option<Arc<dyn DigestResolver>>,
+    isolated: bool,
+) -> Result<RunDocs> {
     let manifest = pack_out.join("crucible.toml");
     let yaml = render_yaml(
         &manifest,
         profile_path,
-        &opts.render_opts(pod_name, inputs, digests)?,
+        &opts.render_opts(pod_name, cluster, inputs, digests)?,
     )?;
     extract_run_docs(&yaml, isolated)
 }
@@ -1017,6 +1046,7 @@ pub(crate) async fn dispatch_run(
             pack_digest: pack.digest().clone(),
             inputs,
             profile,
+            cluster: cluster.clone(),
             pod_name: pod_name.clone(),
             issue_key: issue_key.to_string(),
             run_id: run_id.to_string(),
@@ -1240,57 +1270,52 @@ pub async fn collect_run_pod(
     if let Some(ns) = ns.as_deref() {
         let _ = dispatcher.delete(&row.cluster, ns, pod_name).await;
     }
-    if let Some(ns) = ns.as_deref() {
-        teardown_run_gateway(dispatcher, &row.cluster, profile, pod_name, ns).await;
-    }
-    teardown_run_buildit(dispatcher, &row.cluster, profile, pod_name).await;
+    teardown_run_resources(dispatcher, &row.cluster, profile, pod_name, ns.as_deref()).await;
     crate::runs::workpod::registries::remove_logged(db.pool(), dispatcher, pod_name).await;
     Ok(())
 }
 
-/// Delete the gateway of the run on `pod_name` when `profile` isolates gateways. A failure is
-/// logged and left to the gateway sweep.
-pub(crate) async fn teardown_run_gateway(
+pub(crate) async fn teardown_run_resources(
     dispatcher: &dyn PodDispatcher,
     cluster: &str,
     profile: Option<&crucible::deploy::DeployProfile>,
     pod_name: &str,
-    loop_namespace: &str,
+    loop_namespace: Option<&str>,
 ) {
-    if let Some(profile) = profile.filter(|p| crucible::deploy::render::gateway::isolated(p))
-        && let Err(e) = crate::runs::workpod::gateway::teardown(
-            dispatcher,
-            cluster,
-            profile,
-            pod_name,
-            loop_namespace,
-        )
-        .await
+    let Some(profile) = profile else {
+        return;
+    };
+    if let Some(ns) = loop_namespace
+        && crucible::deploy::render::gateway::isolated(profile)
+        && let Err(e) =
+            crate::runs::workpod::gateway::teardown(dispatcher, cluster, profile, pod_name, ns)
+                .await
     {
         tracing::warn!(
             error = format!("{e:#}"),
+            cluster,
             pod_name,
             "deleting the run's gateway failed; the gateway sweep removes it"
         );
     }
-}
-
-pub(crate) async fn teardown_run_buildit(
-    dispatcher: &dyn PodDispatcher,
-    cluster: &str,
-    profile: Option<&crucible::deploy::DeployProfile>,
-    pod_name: &str,
-) {
-    if let Some(profile) = profile
-        && let Err(e) =
-            crate::runs::workpod::buildit::teardown(dispatcher, cluster, profile, pod_name).await
-    {
-        tracing::warn!(
-            error = format!("{e:#}"),
-            cluster,
-            pod_name,
-            "deleting the run's active buildit Jobs failed; the buildit sweep removes them"
-        );
+    let resources: [&dyn crate::runs::workpod::run_resources::RunResource; 2] = [
+        &crate::runs::workpod::buildit::BuilditJobs,
+        &crate::runs::workpod::environments::KueueEnvironments,
+    ];
+    for resource in resources {
+        if let Err(e) = crate::runs::workpod::run_resources::teardown(
+            resource, dispatcher, cluster, profile, pod_name,
+        )
+        .await
+        {
+            tracing::warn!(
+                resource = resource.name(),
+                error = format!("{e:#}"),
+                cluster,
+                pod_name,
+                "deleting the run's resources failed; the orphan sweep removes them"
+            );
+        }
     }
 }
 
