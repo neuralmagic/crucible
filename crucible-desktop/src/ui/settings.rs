@@ -53,7 +53,7 @@ pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
                         Theme::ALL.iter().position(|t| *t == app.settings.theme),
                     )
                     .label("Theme")
-                    .width(Some(360.0))
+                    .width(Some(450.0))
                     .on_pick(|app: &mut App, i: usize, tx: &mut Tx| {
                         app.settings.set_theme(Theme::ALL[i]);
                         tx.color_motion(rune::Spring::new(0.35, 0.0));

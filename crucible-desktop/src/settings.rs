@@ -23,10 +23,18 @@ pub enum Theme {
     Midnight,
     Ember,
     Moss,
+    /// Graphite with the accent colour picked in the system's settings.
+    System,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 4] = [Theme::Graphite, Theme::Midnight, Theme::Ember, Theme::Moss];
+    pub const ALL: [Theme; 5] = [
+        Theme::Graphite,
+        Theme::Midnight,
+        Theme::Ember,
+        Theme::Moss,
+        Theme::System,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -34,6 +42,7 @@ impl Theme {
             Theme::Midnight => "Midnight",
             Theme::Ember => "Ember",
             Theme::Moss => "Moss",
+            Theme::System => "System",
         }
     }
 }

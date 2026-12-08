@@ -124,7 +124,12 @@ impl Paint {
 
 fn palette(app: &App, cx: &Cx<App>) -> Paint {
     let dark = app.settings.appearance.dark(cx.system_dark());
-    let k = theme::kit(app.settings.theme, dark, app.settings.text_size);
+    let k = theme::kit(
+        app.settings.theme,
+        dark,
+        app.settings.text_size,
+        cx.accent(),
+    );
     let c = &k.c;
     Paint {
         k,
