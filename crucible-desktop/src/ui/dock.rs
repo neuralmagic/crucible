@@ -6,9 +6,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use rune::{Color, El, Icon, Tx, col, el, icon, row, text};
+use rune_kit::shell::{TabItem, TabOrientation, TabOverflow};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dock, DockDropPreview, DockDropTarget, IconButton,
-    IconButtonVariant, Menu, MenuItem, Placement,
+    IconButtonVariant, Menu, MenuItem, Placement, TabStrip,
 };
 use rune_theme_opencode::icons as oc;
 
@@ -170,43 +171,70 @@ fn group_view(
 ) -> El {
     let id = group.id;
     let tab_bar = TAB_BAR * p.k.text_scale();
-    let mut bar = row()
+    let tabs = group.tabs.clone();
+    let pick = move |id: &str| tabs.iter().copied().find(|kind| slug(*kind) == id);
+    let (select, close, double) = (pick.clone(), pick.clone(), pick);
+    let shown = group.active;
+    let active = slug(group.active);
+    let strip = TabStrip::new("strip", TabOrientation::Horizontal)
+        .tabs(group.tabs.iter().map(|kind| {
+            let kind = *kind;
+            TabItem::new(slug(kind), kind.label())
+                .icon(glyph(kind))
+                .closable(closable)
+                .drag_out(true)
+                .decorate(move |tab, _| tab.drag_payload(kind).drag_preview(ghost(kind, p)))
+        }))
+        .active(Some(&active))
+        .overflow(TabOverflow::Scroll { fade_width: 16.0 })
+        .scroll_x_wheel(true)
+        .help_when_truncated(true)
+        .row_height(26.0 * p.k.text_scale())
+        .on_select(move |app: &mut App, id: &str, _: &mut Tx| {
+            if let Some(kind) = select(id) {
+                app.show_pane(kind);
+            }
+        })
+        .on_close(move |app: &mut App, id: &str, _: &mut Tx| {
+            if let Some(kind) = close(id) {
+                app.arrange(|layout| layout.close(kind));
+                app.save_layout();
+            }
+        })
+        .on_double_click(move |app: &mut App, id: &str, _: &mut Tx| {
+            if let Some(kind) = double(id) {
+                app.arrange(|layout| layout.toggle_maximized(kind));
+                app.save_layout();
+            }
+        })
+        .close_icon(&oc::XMARK_SMALL)
+        .fill(p.c.layer_01)
+        .build(p.k);
+    let bar = row()
         .key("tabs")
         .w_full()
         .h(tab_bar)
         .px(5.0)
-        .gap(2.0)
         .center_y()
-        .fill(p.c.layer_01);
-    let crowded = app.group_rects.get(&id).is_some_and(|rect| {
-        let labelled: f32 = group
-            .tabs
-            .iter()
-            .map(|kind| tab_width(*kind, closable, p))
-            .sum();
-        labelled + 2.0 * group.tabs.len() as f32 + 38.0 > rect[2]
-    });
-    for kind in &group.tabs {
-        let active = *kind == group.active;
-        bar = bar.child(tab(*kind, active, closable, crowded && !active, p));
-    }
-    let shown = group.active;
-    bar = bar.child(el().grow(1.0)).child(
-        IconButton::new(if filling { &oc::COLLAPSE } else { &oc::EXPAND })
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .label(if filling {
-                "Show every pane"
-            } else {
-                "Fill the workspace"
-            })
-            .on_press(move |app: &mut App| {
-                app.arrange(|layout| layout.toggle_maximized(shown));
-                app.save_layout();
-            })
-            .build(p.k)
-            .key("maximize"),
-    );
+        .fill(p.c.layer_01)
+        .gap(4.0)
+        .child(strip.grow(1.0).min_w(0.0))
+        .child(
+            IconButton::new(if filling { &oc::COLLAPSE } else { &oc::EXPAND })
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label(if filling {
+                    "Show every pane"
+                } else {
+                    "Fill the workspace"
+                })
+                .on_press(move |app: &mut App| {
+                    app.arrange(|layout| layout.toggle_maximized(shown));
+                    app.save_layout();
+                })
+                .build(p.k)
+                .key("maximize"),
+        );
 
     col()
         .key("group")
@@ -295,76 +323,6 @@ fn content(kind: PaneKind, pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El
         PaneKind::Report => report::report_view(app, p, layer),
         PaneKind::Terminal => terminal::terminal_pane(pane, app, p),
     }
-}
-
-/// What a tab takes with its label and close button, near enough to tell when a bar overflows.
-fn tab_width(kind: PaneKind, closable: bool, p: &Paint) -> f32 {
-    let label = kind.label().len() as f32 * 7.6 * p.k.text_scale();
-    9.0 + 14.0 + 6.0 + label + if closable { 6.0 + 18.0 + 3.0 } else { 9.0 }
-}
-
-/// A tab; `folded` draws it as its icon alone, for a bar too narrow for every label.
-fn tab(kind: PaneKind, active: bool, closable: bool, folded: bool, p: &Paint) -> El {
-    let mut t = row()
-        .key(format!("tab-{}", slug(kind)))
-        .role("tab")
-        .label(kind.label())
-        .checked(active)
-        .h(26.0 * p.k.text_scale())
-        .pl(9.0)
-        .pr(if closable && !folded { 3.0 } else { 9.0 })
-        .gap(6.0)
-        .center_y()
-        .radius(p.k.radius.md)
-        .fill(if active {
-            p.c.layer_03
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover(p.c.hover)
-        .hover_group()
-        .cursor(rune::Cursor::Pointer)
-        .on_press(move |app: &mut App| app.show_pane(kind))
-        .on_double_press(move |app: &mut App| {
-            app.arrange(|layout| layout.toggle_maximized(kind));
-            app.save_layout();
-        })
-        .drag_payload(kind)
-        .drag_preview(ghost(kind, p))
-        .child(icon(glyph(kind), 14.0).color(if active {
-            p.c.icon_base
-        } else {
-            p.c.icon_muted
-        }));
-    if folded {
-        return t.help(kind.label());
-    }
-    t = t.child(text(kind.label()).font(p.k.ty.ui_medium).color(if active {
-        p.c.text_base
-    } else {
-        p.c.text_muted
-    }));
-    if closable {
-        let close = row()
-            .key("close")
-            .role("button")
-            .label(format!("Close {}", kind.label()))
-            .size(18.0, 18.0)
-            .center()
-            .radius(p.k.radius.sm)
-            .hover(p.c.hover)
-            .on_press(move |app: &mut App| {
-                app.arrange(|layout| layout.close(kind));
-                app.save_layout();
-            })
-            .child(icon(&oc::XMARK_SMALL, 14.0).color(p.c.icon_faint));
-        t = t.child(if active {
-            close
-        } else {
-            close.group_opacity(0.0, 1.0)
-        });
-    }
-    t
 }
 
 fn ghost(kind: PaneKind, p: &Paint) -> impl Fn(&App) -> El + 'static {
