@@ -138,25 +138,34 @@ pub fn shown(
     );
     if !running.is_empty() {
         lines.push(TrayItem::Separator);
-        lines.push(label("Budget on Dock".into()));
-        lines.push(TrayItem::check("pin:", "None", progress.is_none()));
-        lines.extend(running.iter().map(|r| {
+        let pins = running.iter().map(|r| {
             TrayItem::check(
                 format!("pin:{}", r.key),
                 r.playbook.clone(),
                 pinned == Some(r.key.as_str()),
             )
-        }));
+        });
+        lines.push(TrayItem::submenu(
+            "Budget on Dock",
+            std::iter::once(TrayItem::check("pin:", "None", progress.is_none())).chain(pins),
+        ));
     }
-    for other in others.iter().filter(|o| !o.running.is_empty()) {
+    let elsewhere: Vec<TrayItem> = others
+        .iter()
+        .filter(|o| !o.running.is_empty())
+        .map(|other| {
+            TrayItem::submenu(
+                format!("Running on {} ({})", other.name, other.running.len()),
+                other
+                    .running
+                    .iter()
+                    .map(|r| TrayItem::action(format!("open@{}:{}", other.name, r.key), r.line())),
+            )
+        })
+        .collect();
+    if !elsewhere.is_empty() {
         lines.push(TrayItem::Separator);
-        lines.push(label(format!("Running on {}", other.name)));
-        lines.extend(
-            other
-                .running
-                .iter()
-                .map(|r| TrayItem::action(format!("open@{}:{}", other.name, r.key), r.line())),
-        );
+        lines.extend(elsewhere);
     }
     lines.push(TrayItem::Separator);
     if waiting > 0 {
@@ -426,8 +435,17 @@ mod tests {
         assert_eq!(s.badge, 2);
         assert_eq!(s.progress, Some(750));
         assert_eq!(s.title, "\u{25c6} 2");
-        assert!(s.lines.contains(&TrayItem::check("pin:b", "pb-b", true)));
-        assert!(s.lines.contains(&TrayItem::check("pin:", "None", false)));
+        assert!(
+            s.lines.contains(&TrayItem::submenu(
+                "Budget on Dock",
+                [
+                    TrayItem::check("pin:", "None", false),
+                    TrayItem::check("pin:a", "pb-a", false),
+                    TrayItem::check("pin:b", "pb-b", true),
+                ]
+            )),
+            "the pins nest under one item"
+        );
         assert!(
             s.lines
                 .contains(&TrayItem::action("decisions", "2 waiting on you"))
@@ -459,11 +477,15 @@ mod tests {
         let s = shown("mpp", &[run("a", 0.0, 0.0, 0, None)], 1, None, &others);
         assert_eq!(s.title, "\u{25c6} 2", "running launches on every profile");
         assert_eq!(s.badge, 4);
-        assert!(s.lines.contains(&label("Running on wdc".into())));
         assert!(
-            s.lines
-                .iter()
-                .any(|l| matches!(l, TrayItem::Action { id, .. } if id == "open@wdc:w"))
+            s.lines.contains(&TrayItem::submenu(
+                "Running on wdc (1)",
+                [TrayItem::action(
+                    "open@wdc:w",
+                    run("w", 1.0, 2.0, 60, None).line()
+                )]
+            )),
+            "another profile's runs nest under it"
         );
         assert!(
             s.lines
@@ -472,7 +494,7 @@ mod tests {
         assert!(
             !s.lines
                 .iter()
-                .any(|l| matches!(l, TrayItem::Action { label, .. } if label.contains("jump"))),
+                .any(|l| matches!(l, TrayItem::Action { label, .. } | TrayItem::Submenu { label, .. } if label.contains("jump"))),
             "a profile that does not answer lists nothing"
         );
         assert_eq!(
