@@ -84,8 +84,25 @@ pub(crate) fn graph_view(pane: &Pane, app: &App, p: &Paint) -> El {
                 Some((task, Some(key))) => instance_spot(spot, task, key),
                 Some((task, None)) => {
                     let name = task.name.clone();
-                    pointer(spot, name.clone())
-                        .on_press(move |app: &mut App| app.pick_task(&name, None))
+                    let help = pane
+                        .preview
+                        .as_ref()
+                        .filter(|_| pane.previewing)
+                        .and_then(|preview| preview.task_errors.get(&name))
+                        .filter(|errors| !errors.is_empty())
+                        .map(|errors| format!("{name}: {}", errors.join(" | ")))
+                        .unwrap_or_else(|| name.clone());
+                    let error_at = pane
+                        .preview
+                        .as_ref()
+                        .filter(|_| pane.previewing)
+                        .and_then(|preview| preview.error_location(&name));
+                    pointer(spot, help).on_press(move |app: &mut App| {
+                        if let Some((path, line)) = error_at.clone() {
+                            app.open_path_in_editor(&path, line as usize);
+                        }
+                        app.pick_task(&name, None);
+                    })
                 }
                 None => graph_call::target_spot(spot, pane, &targets, app, id),
             },
@@ -484,6 +501,32 @@ fn preview_head(pane: &Pane, p: &Paint) -> Option<El> {
                     .selectable(true),
             );
         if let Some((path, at)) = problem.at.clone() {
+            line = line.child(
+                Button::new("Open")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |app: &mut App| app.open_path_in_editor(&path, at as usize))
+                    .build(p.k),
+            );
+        }
+        head = head.child(line);
+    }
+    for (i, warning) in preview.warnings.iter().enumerate() {
+        let mut line = row()
+            .key(format!("preview-warning-{i}"))
+            .w_full()
+            .gap(8.0)
+            .child(
+                text(warning.message.clone())
+                    .font(p.mono(10.5, 400.0))
+                    .color(p.c.warning.icon)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .max_lines(2)
+                    .wrap()
+                    .selectable(true),
+            );
+        if let Some((path, at)) = warning.at.clone() {
             line = line.child(
                 Button::new("Open")
                     .variant(ButtonVariant::Neutral)

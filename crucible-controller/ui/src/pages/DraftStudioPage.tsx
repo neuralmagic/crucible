@@ -230,6 +230,14 @@ function DraftStudio({ id }: { id: string }) {
 
   const paths = useMemo(() => pathsOf(state.files), [state.files]);
   const diagnostics = useMemo(() => preview?.diagnostics ?? [], [preview]);
+  const errors = useMemo(
+    () => diagnostics.filter((diagnostic) => diagnostic.kind !== 'warning'),
+    [diagnostics]
+  );
+  const warnings = useMemo(
+    () => diagnostics.filter((diagnostic) => diagnostic.kind === 'warning'),
+    [diagnostics]
+  );
   const active = state.active;
   const markers = useMemo(
     () => markersFor(active, diagnostics, paths),
@@ -582,27 +590,41 @@ function DraftStudio({ id }: { id: string }) {
           title="Diagnostics"
           actions={
             <Mono size="data" tone="ink-3">
-              {diagnostics.length === 0 ? 'clean' : `${diagnostics.length}`}
+              {errors.length === 0 && warnings.length === 0
+                ? 'clean'
+                : [
+                    errors.length > 0 ? `${errors.length} error${errors.length === 1 ? '' : 's'}` : null,
+                    warnings.length > 0
+                      ? `${warnings.length} warning${warnings.length === 1 ? '' : 's'}`
+                      : null,
+                  ]
+                    .filter((part): part is string => part !== null)
+                    .join(' · ')}
             </Mono>
           }
         />
         <SectionBody>
-          {diagnostics.length === 0 ? (
+          {errors.length === 0 && warnings.length === 0 ? (
             <Note>The engine compiled this save without complaint.</Note>
           ) : (
             <ul className="m-0 grid list-none gap-1 p-0" data-testid="draft-diagnostics">
-              {diagnostics.map((diagnostic, index) => {
+              {[...errors, ...warnings].map((diagnostic, index) => {
                 const anchor = anchorOf(diagnostic, paths);
                 const location =
                   anchor === null ? null : `${anchor.file}:${anchor.line}:${anchor.col}`;
+                const isWarning = diagnostic.kind === 'warning';
                 return (
                   <li
                     key={`${diagnostic.message}-${index}`}
-                    className="relative border border-red bg-surface py-2 pr-9 pl-3 font-mono text-data whitespace-pre-wrap text-red"
+                    className={
+                      isWarning
+                        ? 'relative border border-amber bg-surface py-2 pr-9 pl-3 font-mono text-data whitespace-pre-wrap text-amber'
+                        : 'relative border border-red bg-surface py-2 pr-9 pl-3 font-mono text-data whitespace-pre-wrap text-red'
+                    }
                   >
                     <CopyButton
                       value={location === null ? diagnostic.message : `${location}\n${diagnostic.message}`}
-                      label="diagnostic"
+                      label={isWarning ? 'warning' : 'diagnostic'}
                       className="absolute top-1 right-1"
                     />
                     {anchor === null ? null : (
@@ -612,7 +634,11 @@ function DraftStudio({ id }: { id: string }) {
                           dispatch({ kind: 'select', file: anchor.file });
                           setFocus({ line: anchor.line, col: anchor.col, nonce: Date.now() });
                         }}
-                        className="block cursor-pointer border-0 bg-transparent p-0 text-left font-mono text-data text-red underline hover:text-ink"
+                        className={
+                          isWarning
+                            ? 'block cursor-pointer border-0 bg-transparent p-0 text-left font-mono text-data text-amber underline hover:text-ink'
+                            : 'block cursor-pointer border-0 bg-transparent p-0 text-left font-mono text-data text-red underline hover:text-ink'
+                        }
                       >
                         {location}
                       </button>
@@ -687,7 +713,16 @@ function DraftStudio({ id }: { id: string }) {
       </Section>
 
       <Section>
-        <SectionHeader title="Graph" />
+        <SectionHeader
+          title="Graph"
+          actions={
+            preview?.graph?.sketched ? (
+              <Mono size="data" tone="ink-3">
+                partial — does not compile
+              </Mono>
+            ) : undefined
+          }
+        />
         <SectionBody>
           {preview?.graph === undefined || preview.graph === null ? (
             <Empty
@@ -695,7 +730,24 @@ function DraftStudio({ id }: { id: string }) {
               description="This save compiled no plan. Fix the source and save again."
             />
           ) : (
-            <WorkflowGraph graph={preview.graph} />
+            <WorkflowGraph
+              graph={preview.graph}
+              onPickTask={(name) => {
+                const node = preview.graph?.nodes.find((candidate) => candidate.name === name);
+                if (node === undefined || node.broken !== true) return;
+                const nodeErrors = node.errors ?? [];
+                const match = errors.find(
+                  (diagnostic) =>
+                    nodeErrors.some((message) => diagnostic.message.includes(message)) ||
+                    diagnostic.message.includes(`"${name}"`)
+                );
+                if (match === undefined) return;
+                const anchor = anchorOf(match, paths);
+                if (anchor === null) return;
+                dispatch({ kind: 'select', file: anchor.file });
+                setFocus({ line: anchor.line, col: anchor.col, nonce: Date.now() });
+              }}
+            />
           )}
         </SectionBody>
       </Section>

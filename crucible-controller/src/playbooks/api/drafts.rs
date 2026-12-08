@@ -184,7 +184,11 @@ dto! {
         pub tree_digest: Option<String> = v.tree_digest.as_ref().map(|t| t.to_string()),
         /// Null when this save did not compile.
         pub schema_digest: Option<String>,
-        pub diagnostics: i64 = v.diagnostics.len() as i64,
+        pub diagnostics: i64 = v
+            .diagnostics
+            .iter()
+            .filter(|d| d.kind != crate::playbooks::drafts::DiagnosticKind::Warning)
+            .count() as i64,
         pub core_rev: String,
         pub created_by: Option<String>,
         pub created_at: String,
@@ -533,7 +537,12 @@ pub(crate) async fn get_playbook_draft(
     let summary = DraftSummary {
         latest_version: latest.map_or(0, |v| v.version),
         compiles: latest.is_some_and(|v| v.schema_digest.is_some()),
-        diagnostics: latest.map_or(0, |v| v.diagnostics.len()),
+        diagnostics: latest.map_or(0, |v| {
+            v.diagnostics
+                .iter()
+                .filter(|d| d.kind != crate::playbooks::drafts::DiagnosticKind::Warning)
+                .count()
+        }),
         draft,
     };
     Ok(Json(PlaybookDraftDetail {

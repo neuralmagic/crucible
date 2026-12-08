@@ -7,10 +7,10 @@
 //! Nothing here writes the registry: a refused compile is a preview that carries the engine's
 //! `file:line:col` error, not a failed registration.
 
-use crate::playbooks::plan_graph::{WorkflowGraphDto, graph_from_compiled};
+use crate::playbooks::plan_graph::{WorkflowGraphDto, graph_from_compiled, graph_from_sketch};
 use crate::playbooks::registry::RegisterError;
 use anyhow::Context;
-use crucible::plan::starlark::{compile_file_with, declared_params, parent_or_cwd};
+use crucible::plan::starlark::{check_file_with, declared_params, parent_or_cwd};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -25,6 +25,7 @@ pub struct PackPreview {
     pub graph: Option<WorkflowGraphDto>,
     /// The engine's stderr, verbatim, for whichever step refused.
     pub diagnostics: Vec<String>,
+    pub warnings: Vec<String>,
     /// The substrate the pack's `[agent]` asks for. `None` when the manifest did not parse.
     pub agent: Option<crate::playbooks::dispatch::PackAgent>,
     /// The credentials the pack's manifest declares. A binding is the only thing that maps one of
@@ -170,7 +171,11 @@ pub(crate) fn preview_pack_for(
     }
 
     let params = effective(preview.params_schema.as_ref(), params, unvalued);
-    let compiled = match compile_file_with(&source, parent_or_cwd(&source), &params) {
+    let checked = check_file_with(&source, parent_or_cwd(&source), &params);
+    preview
+        .warnings
+        .extend(checked.warnings.iter().map(ToString::to_string));
+    let compiled = match checked.outcome {
         Ok(compiled) => compiled,
         Err(e) => {
             preview.diagnostics.extend(
@@ -178,6 +183,11 @@ pub(crate) fn preview_pack_for(
                     .into_iter()
                     .map(|error| crucible::errors::report(error)),
             );
+            if let Some(sketch) = &checked.sketch
+                && let Ok(graph) = graph_from_sketch(sketch)
+            {
+                preview.graph = Some(graph);
+            }
             return Ok(preview);
         }
     };
@@ -548,6 +558,61 @@ mod tests {
         assert_eq!(
             effective(None, &supplied, Unvalued::Refuse),
             BTreeMap::new()
+        );
+    }
+
+    #[test]
+    fn a_broken_pack_previews_a_sketched_graph_with_broken_nodes_and_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = write_playbook_pack(
+            dir.path(),
+            "a = command(name = \"a\", run = \"true\")\n\
+             b = command(name = \"b\", run = \"true\", depends_on = [a], bogus = 1)\n\
+             c = command(name = \"c\", run = \"true\", depends_on = [b])\n\
+             workflow(type = \"playbook\", tasks = [a, b, c])\n",
+        );
+        let preview =
+            preview_pack(&root, &BTreeMap::new(), Unvalued::Placeholder, None).expect("previews");
+        assert!(!preview.diagnostics.is_empty());
+        let graph = preview.graph.expect("sketched graph rides the preview");
+        assert!(graph.sketched);
+        let b = graph
+            .nodes
+            .iter()
+            .find(|node| node.name == "b")
+            .expect("broken task b is in the sketch");
+        assert!(b.broken);
+        assert!(
+            b.errors.iter().any(|e| e.contains("bogus")),
+            "{:?}",
+            b.errors
+        );
+        assert!(
+            !graph
+                .nodes
+                .iter()
+                .find(|node| node.name == "a")
+                .expect("a")
+                .broken
+        );
+    }
+
+    #[test]
+    fn a_pack_with_deprecated_arguments_previews_compiler_warnings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = write_playbook_pack(
+            dir.path(),
+            "a = command(name = \"a\", run = \"true\", emits = {\"items\": \"list\"})\n\
+             b = command(name = \"b\", run = \"true\", over = a.items, max_fanout = 2)\n\
+             workflow(type = \"playbook\", tasks = [a, b])\n",
+        );
+        let preview =
+            preview_pack(&root, &BTreeMap::new(), Unvalued::Placeholder, None).expect("previews");
+        assert!(preview.diagnostics.is_empty(), "{:?}", preview.diagnostics);
+        assert!(
+            preview.warnings.iter().any(|w| w.contains("max_fanout")),
+            "{:?}",
+            preview.warnings
         );
     }
 }

@@ -144,6 +144,7 @@ pub enum DiagnosticKind {
     #[default]
     Compile,
     Dispatch,
+    Warning,
 }
 
 /// One complaint about a draft, anchored. `file`/`line`/`col` are parsed out of the engine's own
@@ -214,7 +215,7 @@ pub fn dispatch_diagnostics(
     cap: &crate::playbooks::dispatch::DispatchCapability,
     connected: &[String],
 ) -> Vec<Diagnostic> {
-    let (Some(graph), Some(agent)) = (graph, agent) else {
+    let (Some(graph), Some(agent)) = (graph.filter(|g| !g.sketched), agent) else {
         return Vec::new();
     };
     let dispatch = |message: String| Diagnostic {
@@ -511,17 +512,25 @@ fn compile_tree(root: &Path) -> CompiledTree {
         crate::playbooks::preview::Unvalued::Placeholder,
         None,
     ) {
-        Ok(preview) => CompiledTree {
-            params_schema: preview.params_schema,
-            schema_digest: preview.schema_digest,
-            graph: preview.graph,
-            diagnostics: preview
+        Ok(preview) => {
+            let mut diagnostics: Vec<Diagnostic> = preview
                 .diagnostics
                 .iter()
                 .map(|d| parse_diagnostic(d, root))
-                .collect(),
-            agent: preview.agent,
-        },
+                .collect();
+            diagnostics.extend(preview.warnings.iter().map(|w| {
+                let mut diagnostic = parse_diagnostic(w, root);
+                diagnostic.kind = DiagnosticKind::Warning;
+                diagnostic
+            }));
+            CompiledTree {
+                params_schema: preview.params_schema,
+                schema_digest: preview.schema_digest,
+                graph: preview.graph,
+                diagnostics,
+                agent: preview.agent,
+            }
+        }
         // A tree that is not a pack at all is a diagnostic here, not a refusal: mid-edit, a draft's
         // manifest is allowed to be wrong.
         Err(e) => CompiledTree {

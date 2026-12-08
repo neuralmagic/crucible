@@ -328,15 +328,40 @@ impl WorkflowCfg {
 
     /// Validate structure and type-specific invariants, without granting authority.
     pub fn validate(&self) -> Result<(), WorkflowError> {
+        self.validate_located().map_err(|boxed| boxed.1)
+    }
+
+    pub(crate) fn validate_located(&self) -> Result<(), Box<(Vec<TaskName>, WorkflowError)>> {
+        let single = |error: WorkflowError| {
+            let tasks = match &error {
+                WorkflowError::RouteInAutoresearch { task }
+                | WorkflowError::CallInAutoresearch { task }
+                | WorkflowError::CallInSession { task, .. }
+                | WorkflowError::CallInReviseLoop { task, .. }
+                | WorkflowError::ReviseOutsidePlaybook { task }
+                | WorkflowError::ReportOutsideEpilogue { task }
+                | WorkflowError::EngineTaskOptional { task }
+                | WorkflowError::EngineTaskIsolated { task }
+                | WorkflowError::EngineTaskJoin { task }
+                | WorkflowError::EngineSourceRequired { task, .. }
+                | WorkflowError::EngineSourceUnexpected { task, .. } => {
+                    vec![TaskName(task.clone())]
+                }
+                _ => Vec::new(),
+            };
+            Box::new((tasks, error))
+        };
         if let Some(file) = &self.file {
             if file.is_empty() {
-                return Err(WorkflowError::FileEmpty);
+                return Err(single(WorkflowError::FileEmpty));
             }
             if !self.tasks.is_empty() {
-                return Err(WorkflowError::FileAndTasks { file: file.clone() });
+                return Err(single(WorkflowError::FileAndTasks { file: file.clone() }));
             }
             if self.history_record.is_some() {
-                return Err(WorkflowError::FileAndHistoryRecord { file: file.clone() });
+                return Err(single(WorkflowError::FileAndHistoryRecord {
+                    file: file.clone(),
+                }));
             }
             // Nothing to check until it is compiled; the compiled graph validates then.
             return Ok(());
@@ -348,26 +373,26 @@ impl WorkflowCfg {
                 .iter()
                 .find(|t| t.when.is_some() || matches!(t.task, TaskKind::Route { .. }))
         {
-            return Err(WorkflowError::RouteInAutoresearch {
+            return Err(single(WorkflowError::RouteInAutoresearch {
                 task: task.name.0.clone(),
-            });
+            }));
         }
 
         let is_call = |task: &Task| matches!(task.task, TaskKind::Call { .. });
         if self.workflow_type == WorkflowType::Autoresearch
             && let Some(task) = self.tasks.iter().find(|task| is_call(task))
         {
-            return Err(WorkflowError::CallInAutoresearch {
+            return Err(single(WorkflowError::CallInAutoresearch {
                 task: task.name.0.clone(),
-            });
+            }));
         }
         if let Some(task) = self.tasks.iter().find(|task| is_call(task))
             && let Some(session) = &task.session
         {
-            return Err(WorkflowError::CallInSession {
+            return Err(single(WorkflowError::CallInSession {
                 task: task.name.0.clone(),
                 session: session.clone(),
-            });
+            }));
         }
         for reviewer in &self.tasks {
             let Some(revise) = &reviewer.revise else {
@@ -376,31 +401,31 @@ impl WorkflowCfg {
             if let Some(task) = self.tasks.iter().find(|task| {
                 is_call(task) && (task.name == reviewer.name || revise.tasks.contains(&task.name))
             }) {
-                return Err(WorkflowError::CallInReviseLoop {
+                return Err(single(WorkflowError::CallInReviseLoop {
                     task: task.name.0.clone(),
                     reviewer: reviewer.name.0.clone(),
-                });
+                }));
             }
         }
 
         if self.workflow_type != WorkflowType::Playbook
             && let Some(task) = self.tasks.iter().find(|task| task.revise.is_some())
         {
-            return Err(WorkflowError::ReviseOutsidePlaybook {
+            return Err(single(WorkflowError::ReviseOutsidePlaybook {
                 task: task.name.0.clone(),
-            });
+            }));
         }
         if self.workflow_type != WorkflowType::Playbook
             && let Some(task) = self.tasks.iter().find(|task| task.loop_while.is_some())
         {
-            return Err(WorkflowError::LoopOutsidePlaybook {
+            return Err(single(WorkflowError::LoopOutsidePlaybook {
                 task: task.name.0.clone(),
-            });
+            }));
         }
-        self.validate_history()?;
+        self.validate_history().map_err(single)?;
         if self.is_legacy_splice() {
-            self.validate_stages()?;
-            return self.validate_legacy_splice();
+            self.validate_stages().map_err(single)?;
+            return self.validate_legacy_splice().map_err(single);
         }
 
         let plan = Plan {
@@ -410,9 +435,13 @@ impl WorkflowCfg {
             params: self.params.clone(),
             tasks: self.tasks.clone(),
         };
-        plan.validate()?;
-        self.validate_stages()?;
+        plan.validate_located()
+            .map_err(|boxed| Box::new((boxed.0, WorkflowError::Plan(boxed.1))))?;
+        self.validate_stages().map_err(single)?;
+        self.validate_post_plan().map_err(single)
+    }
 
+    fn validate_post_plan(&self) -> Result<(), WorkflowError> {
         let tasks: BTreeMap<&TaskName, &Task> =
             self.tasks.iter().map(|task| (&task.name, task)).collect();
         // A measurement source may feed only one decision.

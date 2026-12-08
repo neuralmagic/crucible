@@ -86,6 +86,7 @@ pub struct Checked {
 pub struct Sketch {
     pub tasks: Vec<Task>,
     pub broken: Vec<TaskName>,
+    pub task_errors: BTreeMap<TaskName, Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -130,6 +131,7 @@ struct CompileContext {
     errors: Vec<CompileError>,
     sketch: Vec<Task>,
     broken: Vec<TaskName>,
+    task_errors: BTreeMap<TaskName, Vec<String>>,
     call: Option<FileSpan>,
     warnings: Vec<(FileSpan, WarningKind)>,
 }
@@ -725,6 +727,7 @@ impl CompileState {
                 errors: Vec::new(),
                 sketch: Vec::new(),
                 broken: Vec::new(),
+                task_errors: BTreeMap::new(),
                 call: None,
                 warnings: Vec::new(),
             }),
@@ -800,12 +803,24 @@ impl CompileState {
         }
     }
 
+    fn mark_broken(&self, name: &TaskName, error: String) {
+        let mut context = self.inner.borrow_mut();
+        if !context.broken.contains(name) {
+            context.broken.push(name.clone());
+        }
+        let messages = context.task_errors.entry(name.clone()).or_default();
+        if !messages.contains(&error) {
+            messages.push(error);
+        }
+    }
+
     fn take_sketch(&self) -> Option<Sketch> {
-        let (mut tasks, broken) = {
+        let (mut tasks, broken, task_errors) = {
             let mut context = self.inner.borrow_mut();
             (
                 std::mem::take(&mut context.sketch),
                 std::mem::take(&mut context.broken),
+                std::mem::take(&mut context.task_errors),
             )
         };
         let mut seen = BTreeSet::new();
@@ -821,11 +836,20 @@ impl CompileState {
             task.depends_on.retain(|d| known.contains(d));
             task.optional.retain(|d| known.contains(d));
         }
+        let mut broken_seen = BTreeSet::new();
         let broken = broken
             .into_iter()
-            .filter(|name| seen.contains(name))
+            .filter(|name| seen.contains(name) && broken_seen.insert(name.clone()))
             .collect();
-        Some(Sketch { tasks, broken })
+        let task_errors = task_errors
+            .into_iter()
+            .filter(|(name, _)| seen.contains(name))
+            .collect();
+        Some(Sketch {
+            tasks,
+            broken,
+            task_errors,
+        })
     }
 
     fn has_errors(&self) -> bool {
@@ -2519,12 +2543,22 @@ fn field_question(output: DeclaredOutput, state: &CompileState) -> Result<Answer
 fn validated(workflow: WorkflowCfg, state: &CompileState) -> Result<Value> {
     use crate::plan::ir::PlanError;
     use crate::plan::workflow::WorkflowError;
-    let errors = match workflow.validate() {
+    let (tasks, error) = match workflow.validate_located() {
         Ok(()) => return Ok(Value::Workflow(workflow)),
-        Err(WorkflowError::Plan(PlanError::Many { errors })) => errors,
-        Err(error) => return Err(error.into()),
+        Err(boxed) => *boxed,
+    };
+    let errors = match error {
+        WorkflowError::Plan(PlanError::Many { errors }) => errors,
+        error => {
+            let message = error.to_string();
+            for task in tasks {
+                state.mark_broken(&task, message.clone());
+            }
+            return Err(error.into());
+        }
     };
     for (task, error) in errors {
+        state.mark_broken(&task, error.to_string());
         let error = CompileError::Workflow(WorkflowError::Plan(error));
         state.record(at_task(state, &task, error));
     }
@@ -11527,7 +11561,12 @@ workflow(type = "playbook", tasks = [scan, fan, sum, go])
         );
         assert!(checked.outcome.is_err(), "a cycle");
         let sketch = checked.sketch.expect("both tasks were built");
-        assert!(sketch.broken.is_empty());
+        assert_eq!(
+            sketch.broken,
+            vec![TaskName("a".into()), TaskName("b".into())]
+        );
+        assert!(sketch.task_errors.contains_key(&TaskName("a".into())));
+        assert!(sketch.task_errors.contains_key(&TaskName("b".into())));
         let drawn: Vec<(&str, Vec<&str>)> = sketch
             .tasks
             .iter()

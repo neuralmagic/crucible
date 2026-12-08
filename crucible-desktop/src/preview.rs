@@ -4,7 +4,6 @@
 //! declared fields show what a launch would start. A pack that does not compile folds the tasks
 //! the engine got to, with the ones it could not build named in `broken`.
 
-#[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -24,7 +23,9 @@ pub struct Preview {
     pub params_schema: Option<Value>,
     /// The engine's refusals, verbatim, each with the first `file:line` it names.
     pub problems: Vec<Problem>,
+    pub warnings: Vec<Problem>,
     pub broken: Vec<String>,
+    pub task_errors: BTreeMap<String, Vec<String>>,
     /// The workflow source the pack names, when it names one.
     pub source: Option<PathBuf>,
 }
@@ -36,6 +37,26 @@ impl Preview {
         let source = self.source.clone()?;
         let text = std::fs::read_to_string(&source).unwrap_or_default();
         Some((source, definition_line(&text, task)))
+    }
+
+    pub fn error_location(&self, task: &str) -> Option<(PathBuf, u32)> {
+        if !self.broken.iter().any(|name| name == task) {
+            return None;
+        }
+        if let Some(errors) = self.task_errors.get(task) {
+            for message in errors {
+                if let Some(problem) = self
+                    .problems
+                    .iter()
+                    .find(|problem| problem.message.contains(message.as_str()))
+                    && let Some(at) = problem.at.clone()
+                {
+                    return Some(at);
+                }
+            }
+        }
+        self.definition(task)
+            .map(|(path, line)| (path, u32::try_from(line).unwrap_or(1)))
     }
 }
 
@@ -144,6 +165,11 @@ pub fn compile(pack: &Path) -> Preview {
     let params = defaults(&schema);
     preview.params_schema = Some(schema);
     let checked = check_file_with(&source, parent_or_cwd(&source), &params);
+    for warning in checked.warnings {
+        preview
+            .warnings
+            .push(Problem::new(warning.to_string(), pack));
+    }
     let compiled = match checked.outcome {
         Ok(compiled) => compiled,
         Err(e) => {
@@ -155,6 +181,11 @@ pub fn compile(pack: &Path) -> Preview {
                     .fold
                     .apply(crucible::plan::admitted::plan_sketched(&sketch.tasks));
                 preview.broken = sketch.broken.into_iter().map(|name| name.0).collect();
+                preview.task_errors = sketch
+                    .task_errors
+                    .into_iter()
+                    .map(|(name, errors)| (name.0, errors))
+                    .collect();
             }
             return preview;
         }

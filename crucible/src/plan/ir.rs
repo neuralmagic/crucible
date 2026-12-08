@@ -1968,11 +1968,19 @@ pub fn declared_questions(
 }
 
 impl PlanError {
-    fn all(mut errors: Vec<(TaskName, PlanError)>) -> Result<(), PlanError> {
+    fn all_located(
+        mut errors: Vec<(TaskName, PlanError)>,
+    ) -> Result<(), Box<(Vec<TaskName>, PlanError)>> {
         match errors.len() {
             0 => Ok(()),
-            1 => Err(errors.remove(0).1),
-            _ => Err(PlanError::Many { errors }),
+            1 => {
+                let (task, error) = errors.remove(0);
+                Err(Box::new((vec![task], error)))
+            }
+            _ => {
+                let tasks = errors.iter().map(|(task, _)| task.clone()).collect();
+                Err(Box::new((tasks, PlanError::Many { errors })))
+            }
         }
     }
 }
@@ -2102,18 +2110,28 @@ impl Plan {
 
     /// Validate structure and compute dependency order.
     pub fn validate(self) -> Result<ValidPlan, PlanError> {
+        self.validate_located().map_err(|boxed| boxed.1)
+    }
+
+    pub(crate) fn validate_located(self) -> Result<ValidPlan, Box<(Vec<TaskName>, PlanError)>> {
         if self.version != 1 {
-            return Err(PlanError::UnsupportedVersion {
-                version: self.version,
-            });
+            return Err(Box::new((
+                Vec::new(),
+                PlanError::UnsupportedVersion {
+                    version: self.version,
+                },
+            )));
         }
         if self.tasks.is_empty() {
-            return Err(PlanError::NoTasks);
+            return Err(Box::new((Vec::new(), PlanError::NoTasks)));
         }
         if !self.budget.usd.is_finite() || self.budget.usd <= 0.0 {
-            return Err(PlanError::NonPositiveBudget {
-                usd: self.budget.usd,
-            });
+            return Err(Box::new((
+                Vec::new(),
+                PlanError::NonPositiveBudget {
+                    usd: self.budget.usd,
+                },
+            )));
         }
         let mut index: BTreeMap<&TaskName, usize> = BTreeMap::new();
         let mut session_sandbox: BTreeMap<&str, (&TaskName, Option<&str>)> = BTreeMap::new();
@@ -2133,19 +2151,26 @@ impl Plan {
                 .entry(session.as_str())
                 .or_insert((&t.name, sandbox));
             if theirs != sandbox {
-                return Err(PlanError::SessionSpansSandboxes {
-                    session: session.clone(),
-                    first: first.0.clone(),
-                    second: t.name.0.clone(),
-                });
+                return Err(Box::new((
+                    vec![first.clone(), t.name.clone()],
+                    PlanError::SessionSpansSandboxes {
+                        session: session.clone(),
+                        first: first.0.clone(),
+                        second: t.name.0.clone(),
+                    },
+                )));
             }
         }
         for (i, t) in self.tasks.iter().enumerate() {
-            TaskName::declared(&t.name.0)?;
+            TaskName::declared(&t.name.0)
+                .map_err(|e| Box::new((Vec::new(), PlanError::from(e))))?;
             if index.insert(&t.name, i).is_some() {
-                return Err(PlanError::DuplicateTask {
-                    task: t.name.0.clone(),
-                });
+                return Err(Box::new((
+                    vec![t.name.clone()],
+                    PlanError::DuplicateTask {
+                        task: t.name.0.clone(),
+                    },
+                )));
             }
         }
         let mut errors: Vec<(TaskName, PlanError)> = Vec::new();
@@ -3021,7 +3046,7 @@ impl Plan {
                 ));
             }
         }
-        PlanError::all(std::mem::take(&mut errors))?;
+        PlanError::all_located(std::mem::take(&mut errors))?;
         let mut handled: BTreeMap<(&TaskName, &QuestionId), (BTreeSet<&Label>, bool)> =
             BTreeMap::new();
         for t in &self.tasks {
@@ -3076,7 +3101,7 @@ impl Plan {
                 ));
             }
         }
-        PlanError::all(std::mem::take(&mut errors))?;
+        PlanError::all_located(std::mem::take(&mut errors))?;
         // Kahn's algorithm; leftovers mean a cycle. The ready set is a min-heap on the
         // declaration index so the order is deterministic and declaration-stable: ties
         // dispatch in the order the author wrote them, which the UI, the cache, and the
@@ -3105,12 +3130,12 @@ impl Plan {
             }
         }
         if topo.len() != n {
-            return Err(PlanError::DependencyCycle {
-                tasks: (0..n)
-                    .filter(|&i| indegree[i] > 0)
-                    .map(|i| self.tasks[i].name.0.clone())
-                    .collect(),
-            });
+            let tasks: Vec<String> = (0..n)
+                .filter(|&i| indegree[i] > 0)
+                .map(|i| self.tasks[i].name.0.clone())
+                .collect();
+            let names = tasks.iter().cloned().map(TaskName).collect();
+            return Err(Box::new((names, PlanError::DependencyCycle { tasks })));
         }
         // One native conversation is serial, so shared sessions require an ordering path.
         let reaches = |from: usize, to: usize| {
@@ -3278,7 +3303,7 @@ impl Plan {
                 errors.push((t.name.clone(), error));
             }
         }
-        PlanError::all(errors)?;
+        PlanError::all_located(errors)?;
         Ok(ValidPlan { plan: self, topo })
     }
 }
