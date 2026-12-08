@@ -1868,6 +1868,16 @@ exit $rc
                     verbs: vec!["create".to_string(), "delete".to_string()],
                     ..Default::default()
                 },
+                rbac::PolicyRule {
+                    api_groups: Some(vec![String::new()]),
+                    resources: Some(vec!["configmaps".to_string()]),
+                    verbs: vec![
+                        "create".to_string(),
+                        "get".to_string(),
+                        "delete".to_string(),
+                    ],
+                    ..Default::default()
+                },
             ]),
         };
 
@@ -5447,6 +5457,7 @@ mod tests {
                 ),
                 grant("", "persistentvolumeclaims", &[], &["get"]),
                 grant("", "secrets", &[], &["create", "delete"]),
+                grant("", "configmaps", &[], &["create", "delete", "get"]),
             ])
         );
         assert_eq!(
