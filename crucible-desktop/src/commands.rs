@@ -187,7 +187,13 @@ impl App {
             self.pane_focus = workspace.group(from).map(|g| g.active);
             return;
         }
-        if let Some(to) = neighbour(&self.group_rects, from, edge) {
+        let shown: std::collections::HashMap<_, _> = self
+            .group_rects
+            .iter()
+            .filter(|(id, _)| workspace.visible(**id))
+            .map(|(id, rect)| (*id, *rect))
+            .collect();
+        if let Some(to) = neighbour(&shown, from, edge) {
             self.pane_focus = workspace.group(to).map(|g| g.active);
         }
     }

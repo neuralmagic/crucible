@@ -307,6 +307,11 @@ impl Workspace {
     /// beside a pane it shares a group with by default, else in the first group. The agent
     /// reopens in a group of its own under the pack, and the report beside the files.
     pub fn activate(&mut self, kind: PaneKind) {
+        self.place(kind);
+        self.unhide(kind);
+    }
+
+    fn place(&mut self, kind: PaneKind) {
         if let Some(group) = self.groups.iter_mut().find(|g| g.tabs.contains(&kind)) {
             group.active = kind;
             return;
@@ -338,8 +343,29 @@ impl Workspace {
             Some(home) => self.join(kind, home),
             None => {
                 *self = default;
-                self.activate(kind);
+                self.place(kind);
             }
+        }
+    }
+
+    pub fn maximized(&self) -> Option<GroupId> {
+        self.layout.maximized().copied()
+    }
+
+    pub fn visible(&self, id: GroupId) -> bool {
+        self.maximized().is_none_or(|max| max == id)
+    }
+
+    /// Fills the workspace with `kind`'s group, or puts every group back when it already does.
+    pub fn toggle_maximized(&mut self, kind: PaneKind) {
+        if let Some(id) = self.locate(kind) {
+            self.layout.toggle_maximize(id);
+        }
+    }
+
+    fn unhide(&mut self, kind: PaneKind) {
+        if self.locate(kind).is_none_or(|id| !self.visible(id)) {
+            self.layout.restore();
         }
     }
 
@@ -391,6 +417,7 @@ impl Workspace {
             }
             DockDropTarget::Empty => {}
         }
+        self.unhide(kind);
     }
 
     pub fn resize(&mut self, path: &[DockBranch], ratio: f32) {
@@ -407,7 +434,6 @@ impl Workspace {
     /// panes left is `None`.
     pub fn repaired(mut self) -> Option<Workspace> {
         self.layout.sanitize();
-        self.layout.restore();
         let mut seen = HashSet::new();
         let mut groups = Vec::new();
         for id in self.layout.panes() {
@@ -1072,17 +1098,76 @@ mod tests {
             tree(&w),
             "(([Graph Timeline Log] / [Tasks Compare Pack History Launch]) | [Data Files Transcript])"
         );
-        assert_eq!(w.layout.maximized(), None);
+        assert_eq!(
+            w.maximized(),
+            Some(GroupId(0)),
+            "a maximized group stays so"
+        );
         assert!(w.closed().any(|kind| kind == Agent));
         every_group_is_a_leaf(&w);
 
         let mut orphan = Workspace::for_depth(2);
+        orphan.layout.maximize(GroupId(2));
         orphan.groups.retain(|group| group.id != GroupId(2));
         let w = orphan.repaired().unwrap();
         assert_eq!(
             tree(&w),
             "([Graph Timeline] / [Tasks Compare Pack History Launch])"
         );
+        assert_eq!(
+            w.maximized(),
+            None,
+            "a maximized group that is gone is let go"
+        );
+    }
+
+    #[test]
+    fn a_maximized_group_fills_the_workspace_until_another_pane_is_shown() {
+        let mut w = Workspace::for_depth(2);
+        let tree_before = tree(&w);
+        w.toggle_maximized(Timeline);
+        let graph = at(&w, Graph);
+        assert_eq!(w.maximized(), Some(graph));
+        assert!(w.visible(graph) && !w.visible(at(&w, Log)));
+        assert_eq!(tree(&w), tree_before, "the split tree is kept underneath");
+
+        w.activate(Graph);
+        assert_eq!(
+            w.maximized(),
+            Some(graph),
+            "a pane in the filling group keeps it"
+        );
+        w.activate(Log);
+        assert_eq!(
+            w.maximized(),
+            None,
+            "a pane in a hidden group puts every group back"
+        );
+
+        w.toggle_maximized(Log);
+        w.toggle_maximized(Data);
+        assert_eq!(w.maximized(), None, "toggling twice restores");
+
+        w.toggle_maximized(Log);
+        w.activate(Agent);
+        assert_eq!(w.maximized(), None, "a reopened pane outside it restores");
+
+        w.toggle_maximized(Graph);
+        let target = into(&w, Graph);
+        w.dock(Log, &target);
+        assert_eq!(
+            w.maximized(),
+            Some(graph),
+            "a pane dropped into it stays in view"
+        );
+        w.dock(Log, &DockDropTarget::Outer(DockEdge::Right));
+        assert_eq!(w.maximized(), None);
+
+        w.toggle_maximized(Log);
+        w.close(Log);
+        assert_eq!(w.maximized(), None, "closing its last pane lets it go");
+        w.toggle_maximized(PaneKind::Terminal);
+        assert_eq!(w.maximized(), None, "a closed pane has nothing to fill");
     }
 
     #[test]
@@ -1090,6 +1175,7 @@ mod tests {
         let mut w = Workspace::for_depth(4);
         w.activate(Agent);
         w.dock(Files, &DockDropTarget::Outer(DockEdge::Top));
+        w.toggle_maximized(Files);
         let text = toml::to_string(&w).unwrap();
         assert_eq!(toml::from_str::<Workspace>(&text).unwrap(), w);
     }

@@ -7,8 +7,8 @@ use std::collections::HashMap;
 
 use rune::{Color, El, Icon, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dock, DockDropPreview, DockDropTarget, Menu, MenuItem,
-    Placement,
+    Button, ButtonVariant, ControlSize, Dock, DockDropPreview, DockDropTarget, IconButton,
+    IconButtonVariant, Menu, MenuItem, Placement,
 };
 use rune_theme_opencode::icons as oc;
 
@@ -40,7 +40,18 @@ pub(crate) fn workspace(pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) 
     let zones = workspace::zones();
     let (c, radius, glow, bleed) = (p.c, p.k.radius.md, p.tune.glow, p.tune.glow_bleed);
     Dock::new(&ws.layout, |id| match ws.group(*id) {
-        Some(group) => group_view(group, closable, pane, app, p, &mut layer.borrow_mut()),
+        Some(group) => {
+            let filling = ws.maximized() == Some(group.id);
+            group_view(
+                group,
+                closable,
+                filling,
+                pane,
+                app,
+                p,
+                &mut layer.borrow_mut(),
+            )
+        }
         None => el(),
     })
     .key("workspace")
@@ -151,6 +162,7 @@ pub(crate) fn glyph(kind: PaneKind) -> &'static Icon {
 fn group_view(
     group: &Group,
     closable: bool,
+    filling: bool,
     pane: &Pane,
     app: &App,
     p: &Paint,
@@ -172,12 +184,29 @@ fn group_view(
             .iter()
             .map(|kind| tab_width(*kind, closable, p))
             .sum();
-        labelled + 2.0 * group.tabs.len() as f32 + 10.0 > rect[2]
+        labelled + 2.0 * group.tabs.len() as f32 + 38.0 > rect[2]
     });
     for kind in &group.tabs {
         let active = *kind == group.active;
         bar = bar.child(tab(*kind, active, closable, crowded && !active, p));
     }
+    let shown = group.active;
+    bar = bar.child(el().grow(1.0)).child(
+        IconButton::new(if filling { &oc::COLLAPSE } else { &oc::EXPAND })
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .label(if filling {
+                "Show every pane"
+            } else {
+                "Fill the workspace"
+            })
+            .on_press(move |app: &mut App| {
+                app.arrange(|layout| layout.toggle_maximized(shown));
+                app.save_layout();
+            })
+            .build(p.k)
+            .key("maximize"),
+    );
 
     col()
         .key("group")
@@ -296,6 +325,10 @@ fn tab(kind: PaneKind, active: bool, closable: bool, folded: bool, p: &Paint) ->
         .hover_group()
         .cursor(rune::Cursor::Pointer)
         .on_press(move |app: &mut App| app.show_pane(kind))
+        .on_double_press(move |app: &mut App| {
+            app.arrange(|layout| layout.toggle_maximized(kind));
+            app.save_layout();
+        })
         .drag_payload(kind)
         .drag_preview(ghost(kind, p))
         .child(icon(glyph(kind), 14.0).color(if active {
