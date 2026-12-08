@@ -32,11 +32,21 @@ pub(crate) fn graph_view(pane: &Pane, app: &App, p: &Paint) -> El {
             .children(head)
             .child(empty_run(pane, p));
     }
-    let marks = if pane.previewing && !pane.run_tasks.is_empty() {
+    let mut marks = if pane.previewing && !pane.run_tasks.is_empty() {
         edits(pane.run_tasks, pane.tasks)
     } else {
         HashMap::new()
     };
+    if pane.previewing
+        && let Some(preview) = &pane.preview
+    {
+        marks.extend(
+            preview
+                .broken
+                .iter()
+                .map(|name| (name.clone(), Edit::Broken)),
+        );
+    }
     let targets = Targets::new(pane.calls, pane.pack.as_ref().ok().copied());
     let shown = Shown {
         open: app.run.expanded.as_deref(),

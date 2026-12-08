@@ -522,7 +522,7 @@ fn task(named: &mut BTreeMap<String, Value>, state: &CompileState, door: Door) -
         repair: 0,
         name,
     };
-    imply_dependencies(&mut task);
+    imply_dependencies(&mut task, state);
     check_fanout(&task)?;
     Ok(task)
 }
