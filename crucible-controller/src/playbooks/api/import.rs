@@ -430,6 +430,8 @@ pub struct ImportCompileDto {
     pub schema_digest: Option<String>,
     pub graph: Option<crate::playbooks::plan_graph::WorkflowGraphDto>,
     pub diagnostics: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub dispatch: PackDispatchDto,
     /// The credentials the pack declares, and what the deploy profile already fills.
     pub secrets: PackSecretsDto,
@@ -473,6 +475,7 @@ pub(crate) async fn compile_pack_import(
             schema_digest: preview.schema_digest,
             graph: preview.graph,
             diagnostics: preview.diagnostics,
+            warnings: preview.warnings,
             dispatch: PackDispatchDto::new(preview.agent.as_ref(), &state.dispatch, &catalog),
             secrets: PackSecretsDto::new(&preview.declared_secrets, &state.profile_secret_env),
             exposure: ExposureDto::new(preview.exposure, preview.exposure_digest),
