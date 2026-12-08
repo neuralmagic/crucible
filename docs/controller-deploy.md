@@ -380,7 +380,10 @@ deploy render --kueue` emits a self-signed `Issuer`, CA `Certificate`/`Issuer`
 (`crucible-kueue-ca`), and serving `Certificate` (`crucible-kueue-tls`), serves `crucible-kueue`
 over HTTPS (`--tls-cert`/`--tls-key`), and mounts `crucible-kueue-ca` (`ca.crt`) into loop pods
 with `CRUCIBLE_KUEUE_CA_CERT` (required for `kubectl`/`helm` against the environment API proxy, as
-`client-go` refuses to send bearer tokens over plain `http://`).
+`client-go` refuses to send bearer tokens over plain `http://`). With isolated OpenShell gateways
+(`sandbox_namespace` set), mirror the public `ca.crt` into `ConfigMap/crucible-kueue-ca` in
+`sandbox_namespace` so gateway pods pass it to `os-supervisor` via `additional_ca_bundle`; see
+[Disposable Kubernetes environments](./kueue-environments.md).
 
 **buildit.** A run dispatched onto one of the `[buildit]` clusters starts `buildit mcp` in its loop
 pod on port 8848, and its sandboxes reach it at `http://host.openshell.internal:8848/mcp` with
