@@ -5828,8 +5828,8 @@ mod tests {
             volumes,
             [
                 "/home/build/.local/share/containers/buildit-caches/deps:/deps:ro",
-                "/buildit-out/facts:/buildit:rw",
-                "/buildit-out/facts/ccache.conf:/etc/ccache.conf:ro",
+                "/buildit-facts:/buildit:rw",
+                "/buildit-facts/ccache.conf:/etc/ccache.conf:ro",
             ]
         );
         assert_eq!(run_mounts(vec![cache], false).len(), 2);
