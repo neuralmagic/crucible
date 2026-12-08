@@ -55,7 +55,10 @@ pub(in crate::live) enum Action {
         template: Option<String>,
     },
     /// Save a working copy as its draft's next version.
-    Save(Working),
+    Save {
+        working: Working,
+        message: Option<String>,
+    },
     /// Push a pack folder as the next version of the draft named after it, creating the draft on
     /// first drop, and test-fire it under these ceilings.
     Drop {
@@ -170,9 +173,9 @@ impl Action {
                 let result = pull(&c, dirs.drafts.as_deref(), &draft, template.as_deref()).await;
                 Reply::Synced { draft, result }
             }
-            Action::Save(working) => {
+            Action::Save { working, message } => {
                 let draft = working.draft.clone();
-                let result = save(&c, dirs.drafts.as_deref(), working).await;
+                let result = save(&c, dirs.drafts.as_deref(), working, message.as_deref()).await;
                 Reply::Synced { draft, result }
             }
             Action::Drop {
@@ -234,7 +237,7 @@ impl Action {
                 draft,
                 result: Err(why),
             },
-            Action::Save(working) => Reply::Synced {
+            Action::Save { working, .. } => Reply::Synced {
                 draft: working.draft,
                 result: Err(why),
             },
@@ -427,7 +430,12 @@ pub(in crate::live) async fn pull(
         }
         (Err(error), None) => return Err(error),
     };
-    let working = Working::write(root, draft, files.version, &files.files)?;
+    let git_url = c.git_draft_url(draft);
+    let working = match Working::clone_or_pull_git(root, draft, files.version, &git_url, c.token())
+    {
+        Ok(working) => working,
+        Err(_) => Working::write(root, draft, files.version, &files.files)?,
+    };
     Ok((working, note))
 }
 
@@ -503,6 +511,7 @@ async fn save(
     c: &Connection,
     drafts: Option<&Path>,
     mut working: Working,
+    message: Option<&str>,
 ) -> Result<(Working, Option<String>), String> {
     let root = drafts.ok_or("no home directory for working copies")?;
     let (files, digest) = crate::draft::read(&working.dir)?;
@@ -511,7 +520,8 @@ async fn save(
     }
     let saved = within(
         "the save",
-        c.client.save_draft(&working.draft, &files, working.base),
+        c.client
+            .save_draft_with_message(&working.draft, &files, working.base, message),
     )
     .await?;
     match saved {

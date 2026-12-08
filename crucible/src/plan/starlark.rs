@@ -3506,7 +3506,7 @@ pub fn materialize_sibling_manifest(
 /// A launcher, a form, or an orchestrator validating an ask all need to know what a pack accepts
 /// before running a line of it, which is why the block is a literal and why this never reaches
 /// the evaluator.
-#[tracing::instrument(skip_all, fields(source = %filename.display()), err)]
+#[tracing::instrument(skip_all, fields(source = %filename.display()), err(level = tracing::Level::DEBUG))]
 pub fn declared_params(source: &str, filename: &Path) -> Result<serde_json::Value> {
     Ok(read_params(source, filename)?.json_schema())
 }
@@ -3537,7 +3537,7 @@ pub fn declared_calls(
 /// The declarations themselves, typed, for a launcher that has values to bind rather than a form
 /// to draw: [`params::Params::bind`] parses and constrains supplied text through the same code the
 /// compiler runs, so a launcher cannot disagree with the compiler about what a pack accepts.
-#[tracing::instrument(skip_all, fields(source = %filename.display()), err)]
+#[tracing::instrument(skip_all, fields(source = %filename.display()), err(level = tracing::Level::DEBUG))]
 pub fn read_params(source: &str, filename: &Path) -> Result<params::Params> {
     on_compile_stack(|| {
         if source.len() > MAX_SOURCE_BYTES {

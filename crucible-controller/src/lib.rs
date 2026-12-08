@@ -120,12 +120,14 @@ pub(crate) fn human_router(
     });
     let decisions = decisions::run_routes(state.db.clone());
     let calls = calls::api::run_routes(state.clone());
+    let draft_git = playbooks::api::git_http::router(state.clone(), both.clone());
     let router = api::router(state)
         .merge(spa::router(ui, next))
         .layer(axum::middleware::from_fn_with_state(
             both,
             identity::auth::require_auth_or_api_key,
         ))
+        .merge(draft_git)
         .merge(evidence)
         .merge(decisions)
         .merge(calls)

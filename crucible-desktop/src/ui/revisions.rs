@@ -265,6 +265,15 @@ fn save_row(
             },
         ),
     );
+    if let Some(oid) = entry.commit_oid.as_deref() {
+        let short = &oid[..oid.len().min(7)];
+        head = head.child(
+            text(short.to_string())
+                .font(p.mono(10.5, 400.0))
+                .color(p.c.text_faint)
+                .help(oid.to_string()),
+        );
+    }
     if let Some(fire) = read.fires.iter().find(|fire| fire.version == version) {
         head = head.children(fired(fire, &read.fires, p));
     }
@@ -317,6 +326,18 @@ fn save_row(
         .pb(8.0)
         .gap(2.0)
         .child(head)
+        .children(
+            entry
+                .message
+                .as_deref()
+                .filter(|m| !m.trim().is_empty())
+                .map(|msg| {
+                    text(msg.to_string())
+                        .font(p.k.ty.small)
+                        .color(p.c.text_muted)
+                        .truncate()
+                }),
+        )
         .child(
             text(if when.is_empty() {
                 who.to_string()

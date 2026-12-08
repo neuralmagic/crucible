@@ -103,6 +103,9 @@ pub(crate) mod tests;
         crate::playbooks::api::drafts::get_playbook_draft,
         crate::playbooks::api::drafts::get_playbook_draft_files,
         crate::playbooks::api::drafts::get_playbook_draft_preview,
+        crate::playbooks::api::drafts::list_playbook_draft_branches,
+        crate::playbooks::api::drafts::create_playbook_draft_branch,
+        crate::playbooks::api::drafts::delete_playbook_draft_branch,
         crate::playbooks::api::drafts::get_playbook_draft_origin_files,
         crate::playbooks::api::drafts::get_playbook_draft_history,
         crate::playbooks::api::drafts::get_playbook_draft_diff,
@@ -317,6 +320,8 @@ pub(crate) mod tests;
         crate::playbooks::api::drafts::PlaybookDraftDetail,
         crate::playbooks::api::drafts::PlaybookLimits,
         crate::playbooks::api::drafts::DraftVersionDto,
+        crate::playbooks::api::drafts::DraftBranchDto,
+        crate::playbooks::api::drafts::CreateBranchBody,
         crate::playbooks::api::drafts::DraftCompileDto,
         crate::playbooks::api::drafts::DraftFilesDto,
         crate::playbooks::api::drafts::DraftHistoryEntryDto,
@@ -544,6 +549,13 @@ pub fn router(state: ApiState) -> Router {
         ))
         .routes(routes!(
             crate::playbooks::api::drafts::get_playbook_draft_preview
+        ))
+        .routes(routes!(
+            crate::playbooks::api::drafts::list_playbook_draft_branches,
+            crate::playbooks::api::drafts::create_playbook_draft_branch
+        ))
+        .routes(routes!(
+            crate::playbooks::api::drafts::delete_playbook_draft_branch
         ))
         .routes(routes!(
             crate::playbooks::api::drafts::get_playbook_draft_origin_files

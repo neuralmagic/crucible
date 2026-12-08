@@ -212,7 +212,35 @@ impl From<Placeholder> for PlaceholderDto {
     }
 }
 
-/// A draft with its save history.
+/// One git branch on a draft.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DraftBranchDto {
+    pub name: String,
+    pub ref_name: String,
+    pub commit_oid: String,
+    pub is_default: bool,
+    pub compiles: bool,
+    pub diagnostics: usize,
+    pub updated_by: Option<String>,
+    pub updated_at: String,
+}
+
+impl From<crate::playbooks::draft_git::DraftBranch> for DraftBranchDto {
+    fn from(b: crate::playbooks::draft_git::DraftBranch) -> Self {
+        DraftBranchDto {
+            name: b.name,
+            ref_name: b.ref_name,
+            commit_oid: b.commit_oid,
+            is_default: b.is_default,
+            compiles: b.compiles,
+            diagnostics: b.diagnostics,
+            updated_by: b.updated_by,
+            updated_at: b.updated_at,
+        }
+    }
+}
+
+/// A draft with its save history and git metadata.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PlaybookDraftDetail {
     #[serde(flatten)]
@@ -220,6 +248,10 @@ pub struct PlaybookDraftDetail {
     pub versions: Vec<DraftVersionDto>,
     /// Secrets a blueprint left for this draft to bind.
     pub placeholders: Vec<PlaceholderDto>,
+    /// Git Smart HTTP clone URL for this draft.
+    pub git_url: String,
+    /// Active git branches on this draft (`main` first).
+    pub branches: Vec<DraftBranchDto>,
 }
 
 /// What one compile-on-save produced. Diagnostics are the payload, not an error: a save that did
@@ -516,7 +548,7 @@ pub(crate) async fn get_playbook_draft(
         Ok(draft) => draft,
         Err(refused) => return Ok(refused),
     };
-    let (actions, versions, placeholders) = tokio::try_join!(
+    let (actions, versions, placeholders, branches) = tokio::try_join!(
         crate::authz::owner::actions_on(
             &state,
             &caller,
@@ -528,6 +560,7 @@ pub(crate) async fn get_playbook_draft(
         ),
         crate::playbooks::drafts::versions(state.db.pool(), &id),
         crate::playbooks::blueprints::placeholders(state.db.pool(), &id),
+        crate::playbooks::draft_git::list_branches(state.db.pool(), &id),
     )?;
     let latest = versions.first();
     let summary = DraftSummary {
@@ -536,10 +569,18 @@ pub(crate) async fn get_playbook_draft(
         diagnostics: latest.map_or(0, |v| v.diagnostics.len()),
         draft,
     };
+    let git_url = match state.public_url.as_deref() {
+        Some(base) if !base.trim().is_empty() => {
+            format!("{}/git/drafts/{id}.git", base.trim_end_matches('/'))
+        }
+        _ => format!("/git/drafts/{id}.git"),
+    };
     Ok(Json(PlaybookDraftDetail {
         draft: PlaybookDraftDto::new(summary, actions),
         versions: versions.into_iter().map(DraftVersionDto::from).collect(),
         placeholders: placeholders.into_iter().map(Into::into).collect(),
+        git_url,
+        branches: branches.into_iter().map(DraftBranchDto::from).collect(),
     })
     .into_response())
 }
@@ -550,6 +591,9 @@ pub(crate) struct VersionQuery {
     /// Which save to read; omitted ⇒ the newest.
     #[serde(default)]
     version: Option<i64>,
+    /// Which git branch to read; omitted or `main` reads the default branch.
+    #[serde(default)]
+    branch: Option<String>,
 }
 
 /// `GET /api/playbook-drafts/{id}/files` — a stored version's files, the editor's tab set.
@@ -573,6 +617,17 @@ pub(crate) async fn get_playbook_draft_files(
         readable_draft(&state, &caller, &id, crate::authz::action::Verb::Read).await
     {
         return refused;
+    }
+    if let Some(branch) = query
+        .branch
+        .as_deref()
+        .filter(|b| !b.is_empty() && *b != "main")
+    {
+        return match crate::playbooks::draft_git::branch_files(state.db.pool(), &id, branch).await {
+            Ok(Some(files)) => Json(DraftFilesDto::from(files)).into_response(),
+            Ok(None) => not_found(format!("draft {id:?} has no branch {branch:?}")),
+            Err(e) => draft_refusal(e),
+        };
     }
     match crate::playbooks::drafts::files(state.db.pool(), &id, query.version).await {
         Ok(Some(files)) => Json(DraftFilesDto::from(files)).into_response(),
@@ -604,6 +659,23 @@ pub(crate) async fn get_playbook_draft_preview(
         return Ok(refused);
     }
     let catalog = crate::images::store::list_images(state.db.pool()).await?;
+    if let Some(branch) = query
+        .branch
+        .as_deref()
+        .filter(|b| !b.is_empty() && *b != "main")
+    {
+        return match crate::playbooks::draft_git::branch_preview(state.db.pool(), &id, branch).await
+        {
+            Ok(Some(saved)) => Ok(Json(
+                DraftCompileDto::from_saved(saved, &state, &catalog)
+                    .with_choices(state.db.pool(), &id)
+                    .await?,
+            )
+            .into_response()),
+            Ok(None) => Ok(not_found(format!("draft {id:?} has no branch {branch:?}"))),
+            Err(e) => Ok(draft_refusal(e)),
+        };
+    }
     match crate::playbooks::drafts::preview(state.db.pool(), &id, query.version).await? {
         Some(saved) => Ok(Json(
             DraftCompileDto::from_saved(saved, &state, &catalog)
@@ -612,6 +684,114 @@ pub(crate) async fn get_playbook_draft_preview(
         )
         .into_response()),
         None => Ok(not_found(format!("no draft {id:?} at that version"))),
+    }
+}
+
+/// `GET /api/playbook-drafts/{id}/branches` — list git branches on a draft.
+#[utoipa::path(
+    get,
+    path = "/api/playbook-drafts/{id}/branches",
+    params(("id" = String, Path, description = "Draft id")),
+    responses(
+        (status = 200, description = "Branches on the draft", body = Vec<DraftBranchDto>),
+        (status = 404, description = "No draft with that id", body = ErrorBody)
+    )
+)]
+pub(crate) async fn list_playbook_draft_branches(
+    State(state): State<ApiState>,
+    caller: crate::authz::Caller,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    if let Err(refused) =
+        readable_draft(&state, &caller, &id, crate::authz::action::Verb::Read).await
+    {
+        return Ok(refused);
+    }
+    let branches = crate::playbooks::draft_git::list_branches(state.db.pool(), &id).await?;
+    Ok(Json(
+        branches
+            .into_iter()
+            .map(DraftBranchDto::from)
+            .collect::<Vec<_>>(),
+    )
+    .into_response())
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub(crate) struct CreateBranchBody {
+    name: String,
+    #[serde(default)]
+    from: Option<String>,
+}
+
+/// `POST /api/playbook-drafts/{id}/branches` — create a new git branch on a draft.
+#[utoipa::path(
+    post,
+    path = "/api/playbook-drafts/{id}/branches",
+    params(("id" = String, Path, description = "Draft id")),
+    request_body = CreateBranchBody,
+    responses(
+        (status = 201, description = "Branch created", body = DraftBranchDto),
+        (status = 403, description = "The active policy denies the caller this action", body = ErrorBody),
+        (status = 404, description = "No draft or source branch", body = ErrorBody),
+        (status = 409, description = "Branch already exists or draft retired", body = ErrorBody),
+        (status = 422, description = "Invalid branch name", body = ErrorBody)
+    )
+)]
+pub(crate) async fn create_playbook_draft_branch(
+    State(state): State<ApiState>,
+    identity: crate::identity::session::Identity,
+    caller: crate::authz::Caller,
+    Path(id): Path<String>,
+    Json(body): Json<CreateBranchBody>,
+) -> Response {
+    if let Err(refused) =
+        readable_draft(&state, &caller, &id, crate::authz::action::Verb::Update).await
+    {
+        return refused;
+    }
+    match crate::playbooks::draft_git::create_branch(
+        state.db.pool(),
+        &id,
+        &body.name,
+        body.from.as_deref(),
+        identity.as_deref(),
+    )
+    .await
+    {
+        Ok(branch) => (StatusCode::CREATED, Json(DraftBranchDto::from(branch))).into_response(),
+        Err(e) => draft_refusal(e),
+    }
+}
+
+/// `DELETE /api/playbook-drafts/{id}/branches/{branch}` — delete a non-default git branch.
+#[utoipa::path(
+    delete,
+    path = "/api/playbook-drafts/{id}/branches/{branch}",
+    params(
+        ("id" = String, Path, description = "Draft id"),
+        ("branch" = String, Path, description = "Branch name"),
+    ),
+    responses(
+        (status = 204, description = "Branch deleted"),
+        (status = 403, description = "The active policy denies the caller this action", body = ErrorBody),
+        (status = 404, description = "No draft or branch", body = ErrorBody),
+        (status = 409, description = "Cannot delete default branch main", body = ErrorBody)
+    )
+)]
+pub(crate) async fn delete_playbook_draft_branch(
+    State(state): State<ApiState>,
+    caller: crate::authz::Caller,
+    Path((id, branch)): Path<(String, String)>,
+) -> Response {
+    if let Err(refused) =
+        readable_draft(&state, &caller, &id, crate::authz::action::Verb::Update).await
+    {
+        return refused;
+    }
+    match crate::playbooks::draft_git::delete_branch(state.db.pool(), &id, &branch).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => draft_refusal(e),
     }
 }
 
@@ -679,6 +859,10 @@ pub struct DraftHistoryEntryDto {
     /// The files that differ from `previous_version`; null when either save has no stored tree
     /// to compare.
     pub changes: Option<Vec<DraftChangedFileDto>>,
+    /// Git commit SHA backing this save, when initialized in the git store.
+    pub commit_oid: Option<String>,
+    /// Git commit message, when present.
+    pub message: Option<String>,
 }
 
 impl From<HistoryEntry> for DraftHistoryEntryDto {
@@ -689,8 +873,18 @@ impl From<HistoryEntry> for DraftHistoryEntryDto {
             changes: e
                 .changes
                 .map(|changes| changes.into_iter().map(Into::into).collect()),
+            commit_oid: e.commit_oid,
+            message: e.message,
         }
     }
+}
+
+#[derive(Debug, Deserialize, ToSchema, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct HistoryQuery {
+    /// Optional git branch to read commit history from; omitted reads `main`.
+    #[serde(default)]
+    branch: Option<String>,
 }
 
 /// `GET /api/playbook-drafts/{id}/history` — the draft's saves as a changelog, newest first: who
@@ -698,7 +892,7 @@ impl From<HistoryEntry> for DraftHistoryEntryDto {
 #[utoipa::path(
     get,
     path = "/api/playbook-drafts/{id}/history",
-    params(("id" = String, Path, description = "Draft id")),
+    params(("id" = String, Path, description = "Draft id"), HistoryQuery),
     responses(
         (status = 200, description = "Every save with its changed files", body = Vec<DraftHistoryEntryDto>),
         (status = 404, description = "No draft with that id", body = ErrorBody)
@@ -708,11 +902,30 @@ pub(crate) async fn get_playbook_draft_history(
     State(state): State<ApiState>,
     caller: crate::authz::Caller,
     Path(id): Path<String>,
+    Query(query): Query<HistoryQuery>,
 ) -> ApiResult<Response> {
     if let Err(refused) =
         readable_draft(&state, &caller, &id, crate::authz::action::Verb::Read).await
     {
         return Ok(refused);
+    }
+    if let Some(branch) = query
+        .branch
+        .as_deref()
+        .filter(|b| !b.is_empty() && *b != "main")
+    {
+        return match crate::playbooks::draft_history::branch_history(state.db.pool(), &id, branch)
+            .await
+        {
+            Ok(history) => Ok(Json(
+                history
+                    .into_iter()
+                    .map(DraftHistoryEntryDto::from)
+                    .collect::<Vec<_>>(),
+            )
+            .into_response()),
+            Err(e) => Ok(draft_refusal(e)),
+        };
     }
     let history = crate::playbooks::draft_history::history(state.db.pool(), &id).await?;
     Ok(Json(
@@ -877,6 +1090,15 @@ pub(crate) struct SaveDraftBody {
     /// the version that overtook it; omitted appends blind.
     #[serde(default)]
     base_version: Option<i64>,
+    /// Target git branch to save onto; omitted or `main` saves to the default branch.
+    #[serde(default)]
+    branch: Option<String>,
+    /// Expected commit OID on `branch` for optimistic concurrency.
+    #[serde(default)]
+    base_commit: Option<String>,
+    /// Optional git commit message.
+    #[serde(default)]
+    message: Option<String>,
 }
 
 /// `POST /api/playbook-drafts/{id}/versions` — compile-on-save. The file map is tarred, compiled
@@ -931,12 +1153,39 @@ pub(crate) async fn save_playbook_draft(
     {
         return unprocessable(format!("calls.lock: {refusal}"));
     }
-    match crate::playbooks::drafts::save_version(
+    if let Some(branch) = body
+        .branch
+        .as_deref()
+        .filter(|b| !b.is_empty() && *b != "main")
+    {
+        return match crate::playbooks::draft_git::save_branch(
+            state.db.pool(),
+            &id,
+            branch,
+            files,
+            identity.as_deref(),
+            body.base_commit.as_deref(),
+            body.message.as_deref(),
+        )
+        .await
+        {
+            Ok((_, saved)) => match DraftCompileDto::from_saved(saved, &state, &catalog)
+                .with_choices(state.db.pool(), &id)
+                .await
+            {
+                Ok(dto) => Json(dto).into_response(),
+                Err(e) => ApiError::from(e).into_response(),
+            },
+            Err(e) => draft_refusal(e),
+        };
+    }
+    match crate::playbooks::drafts::save_version_with_message(
         state.db.pool(),
         &id,
         files,
         identity.as_deref(),
         body.base_version,
+        body.message.as_deref(),
     )
     .await
     {
@@ -1238,6 +1487,9 @@ pub(crate) struct LaunchDraftBody {
     /// Rerun a finished run of this draft from some of its tasks, against the newest save.
     #[serde(default)]
     rerun: Option<crate::runs::api::rerun::RerunBody>,
+    /// Optional git branch to launch; omitted or `main` launches the default branch.
+    #[serde(default)]
+    branch: Option<String>,
 }
 
 /// `POST /api/playbook-drafts/{id}/launch` — test-fire a draft. The values are validated against
@@ -1277,10 +1529,29 @@ pub(crate) async fn launch_playbook_draft(
         )
             .into_response();
     }
-    let latest = match crate::playbooks::drafts::latest(state.db.pool(), &id).await {
-        Ok(Some(l)) => l,
-        Ok(None) => return not_found(format!("no draft {id:?}")),
-        Err(e) => return ApiError::from(e).into_response(),
+    let branch_target = body
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && *b != "main")
+        .map(str::to_string);
+    let (latest, branch_pin) = match branch_target.as_deref() {
+        Some(branch) => {
+            match crate::playbooks::draft_git::branch_launch_head(state.db.pool(), &id, branch)
+                .await
+            {
+                Ok(Some((commit_oid, tree_digest, latest))) => {
+                    (latest, Some((branch.to_string(), commit_oid, tree_digest)))
+                }
+                Ok(None) => return not_found(format!("draft {id:?} has no branch {branch:?}")),
+                Err(e) => return draft_refusal(e),
+            }
+        }
+        None => match crate::playbooks::drafts::latest(state.db.pool(), &id).await {
+            Ok(Some(l)) => (l, None),
+            Ok(None) => return not_found(format!("no draft {id:?}")),
+            Err(e) => return ApiError::from(e).into_response(),
+        },
     };
     let version = latest.version;
     let Some(head) = DraftHead::compiled(draft, latest) else {
@@ -1372,36 +1643,74 @@ pub(crate) async fn launch_playbook_draft(
     };
     // A draft's content changes on every save, so the disclosure is recomputed from the version
     // being launched and lands in the same transaction that adopts it, before anything executes.
-    let exposure =
-        match crate::playbooks::drafts::exposure_of(state.db.pool(), &id, head.version).await {
-            Ok(Some(extraction)) => extraction,
-            Ok(None) => return not_found(format!("no draft {id:?}")),
-            Err(crate::playbooks::drafts::DraftError::Invalid(message)) => {
-                return invalid_fields(vec![crate::playbooks::registry::FieldError {
-                    field: String::new(),
-                    message,
-                }]);
+    let exposure = match &branch_pin {
+        Some((_, _, tree_digest)) => {
+            match crate::playbooks::drafts::exposure_of_tree(state.db.pool(), tree_digest).await {
+                Ok(Some(extraction)) => extraction,
+                Ok(None) => return not_found(format!("no draft {id:?}")),
+                Err(crate::playbooks::drafts::DraftError::Invalid(message)) => {
+                    return invalid_fields(vec![crate::playbooks::registry::FieldError {
+                        field: String::new(),
+                        message,
+                    }]);
+                }
+                Err(e) => return ApiError::from(anyhow::Error::new(e)).into_response(),
             }
-            Err(e) => return ApiError::from(anyhow::Error::new(e)).into_response(),
-        };
+        }
+        None => {
+            match crate::playbooks::drafts::exposure_of(state.db.pool(), &id, head.version).await {
+                Ok(Some(extraction)) => extraction,
+                Ok(None) => return not_found(format!("no draft {id:?}")),
+                Err(crate::playbooks::drafts::DraftError::Invalid(message)) => {
+                    return invalid_fields(vec![crate::playbooks::registry::FieldError {
+                        field: String::new(),
+                        message,
+                    }]);
+                }
+                Err(e) => return ApiError::from(anyhow::Error::new(e)).into_response(),
+            }
+        }
+    };
     let exposure_dto = match ExposureDto::try_from(&exposure) {
         Ok(dto) => dto,
         Err(e) => return ApiError::from(e).into_response(),
     };
 
     use crate::launches::store::AdoptDraftOutcome;
-    match crate::launches::store::adopt_draft_launch(
-        state.db.pool(),
-        &key,
-        &launch,
-        &exposure,
-        &crate::launches::store::Attached {
-            call: None,
-            files: &authorized.files,
-        },
-    )
-    .await
-    {
+    let adopted = match &branch_pin {
+        Some((branch, commit_oid, tree_digest)) => {
+            crate::launches::store::adopt_draft_branch_launch(
+                state.db.pool(),
+                &key,
+                &launch,
+                &crate::launches::store::DraftBranchPin {
+                    branch,
+                    commit_oid,
+                    tree_digest,
+                },
+                &exposure,
+                &crate::launches::store::Attached {
+                    call: None,
+                    files: &authorized.files,
+                },
+            )
+            .await
+        }
+        None => {
+            crate::launches::store::adopt_draft_launch(
+                state.db.pool(),
+                &key,
+                &launch,
+                &exposure,
+                &crate::launches::store::Attached {
+                    call: None,
+                    files: &authorized.files,
+                },
+            )
+            .await
+        }
+    };
+    match adopted {
         Ok(AdoptDraftOutcome::Adopted) => {}
         Ok(AdoptDraftOutcome::UnknownDraft) => return not_found(format!("no draft {id:?}")),
         Ok(AdoptDraftOutcome::Saved { current }) => {

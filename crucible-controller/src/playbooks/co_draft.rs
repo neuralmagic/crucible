@@ -53,6 +53,11 @@ impl CoDraft {
         format!("{}/playbooks/drafts/{draft_id}", self.base)
     }
 
+    /// The Git Smart HTTP clone URL for one draft.
+    pub fn git_url(&self, draft_id: &str) -> String {
+        format!("{}/git/drafts/{draft_id}.git", self.base)
+    }
+
     pub fn setup(&self) -> Vec<SetupStep> {
         vec![
             SetupStep {
@@ -104,10 +109,28 @@ impl CoDraft {
         ));
         out.push_str(&format!(
             "# Co-drafting a playbook pack\n\n\
-             You author against the crucible controller at <{base}>. A pack lives there as a \
-             *draft*: an append-only stack of saves, each one compiled by the controller's pinned \
-             engine, each one launchable. You never write pack files to local disk — the draft is \
-             the working copy, and a human is watching it in the studio while you edit.\n\n"
+             You author against the crucible controller at <{base}>. Each draft is a git-backed \
+             pack stored in the controller — every commit is compiled by the pinned engine, and \
+             every branch tip is launchable. A human can watch and edit the same draft in the \
+             studio while you work.\n\n\
+             ## Git workflow (preferred for multi-file edits)\n\n\
+             Clone any existing draft directly over Git Smart HTTP using your `crk_...` API key \
+             as the HTTP Basic password (or `Authorization: Bearer $CONTROLLER_API_TOKEN`):\n\n\
+             ```sh\n\
+             git -c http.extraHeader=\"Authorization: Bearer $CONTROLLER_API_TOKEN\" \\\n\
+               clone {}/git/drafts/<draft_id>.git\n\
+             ```\n\n\
+             - Edit files locally with your normal tools, commit, and `git push`.\n\
+             - `git push` compiles the pushed tip and prints `file:line:col` diagnostics directly \
+             in the `remote:` output. Non-compiling commits are still accepted so you can iterate.\n\
+             - `main` is protected against force-push and deletion; non-default branches allow \
+             force-push.\n\
+             - If someone saved in the studio while you worked, run `git pull --rebase` and push \
+             again.\n\
+             - Pack limits are enforced on push: at most 128 files, 512 KiB per file, 900 KiB \
+             gzipped delivery budget, no symlinks, no submodules, and no `state/`, `.git/`, or \
+             `workspace/` paths.\n\n",
+            base
         ));
         out.push_str(
             "## The three tools\n\n\

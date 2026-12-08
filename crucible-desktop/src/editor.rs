@@ -336,6 +336,129 @@ pub fn run_command(template: &str, path: &Path, line: usize, dir: &Path) -> Resu
         .map_err(|e| format!("running the editor command: {e}"))
 }
 
+/// Strip `#` comment lines and surrounding whitespace from an edited commit message buffer.
+pub fn parse_commit_message(raw: &str) -> String {
+    raw.lines()
+        .filter(|line| !line.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// Open a temporary commit-message file in the configured commit editor (or `$VISUAL`/`$EDITOR`
+/// / configured editor CLI with `--wait`), wait for it to close, and return the cleaned message.
+pub fn edit_commit_message(
+    initial: &str,
+    dir: &Path,
+    commit_editor_command: &str,
+    editor_custom: bool,
+    editor_command: &str,
+    editor: Option<Editor>,
+) -> Result<String, String> {
+    let msg_dir = crate::httpcache::cache_root()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("commit-msg");
+    std::fs::create_dir_all(&msg_dir)
+        .map_err(|e| format!("creating {}: {e}", msg_dir.display()))?;
+    let path = msg_dir.join(format!("COMMIT_EDITMSG_{}", std::process::id()));
+    let seed = if initial.trim().is_empty() {
+        "\n# Enter the commit message for this draft revision.\n# Lines starting with '#' will be ignored.\n".to_string()
+    } else {
+        format!(
+            "{}\n\n# Lines starting with '#' will be ignored.\n",
+            initial.trim()
+        )
+    };
+    std::fs::write(&path, seed).map_err(|e| format!("writing {}: {e}", path.display()))?;
+
+    let quoted = shell_quote(&path.to_string_lossy());
+    let command = if !commit_editor_command.trim().is_empty() {
+        let trimmed = commit_editor_command.trim();
+        if trimmed.contains("{file}") {
+            command_line(trimmed, &path, 1, dir)
+        } else {
+            format!("{trimmed} {quoted}")
+        }
+    } else if editor_custom && !editor_command.trim().is_empty() {
+        let tpl = editor_command.trim().replace("open -na ", "open -W -na ");
+        match tpl.split_once(SCRIPT_SPLIT) {
+            Some((opener, inside)) => {
+                let script = launch_script(&command_line(inside.trim(), &path, 1, dir), dir)?;
+                opener.replace("{script}", &shell_quote(&script.to_string_lossy()))
+            }
+            None => command_line(&tpl, &path, 1, dir),
+        }
+    } else if let Some(ed) = editor {
+        let (bin, _) = ed.cli();
+        format!("{bin} --wait {quoted}")
+    } else if let Some(env_ed) = env_editor().or_else(shell_editor) {
+        if let Some(app) = from_command(&env_ed) {
+            let (bin, _) = app.cli();
+            format!("{bin} --wait {quoted}")
+        } else if let Some(term) = Terminal::ALL
+            .into_iter()
+            .find(|t| t.installed(Os::HOST))
+        {
+            let tpl = term
+                .command(Os::HOST, &env_ed)
+                .replace("open -na ", "open -W -na ");
+            match tpl.split_once(SCRIPT_SPLIT) {
+                Some((opener, inside)) => {
+                    let script = launch_script(&command_line(inside.trim(), &path, 1, dir), dir)?;
+                    opener.replace("{script}", &shell_quote(&script.to_string_lossy()))
+                }
+                None => command_line(&tpl, &path, 1, dir),
+            }
+        } else {
+            format!("{env_ed} {quoted}")
+        }
+    } else {
+        return Err(
+            "No commit editor configured; set $EDITOR or Commit editor in Settings".to_string(),
+        );
+    };
+
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut dirs: Vec<PathBuf> = [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/Applications/Ghostty.app/Contents/MacOS",
+        "/Applications/kitty.app/Contents/MacOS",
+        "/Applications/WezTerm.app/Contents/MacOS",
+        "/Applications/Alacritty.app/Contents/MacOS",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
+    if let Some(home) = home {
+        dirs.extend([home.join(".local/bin"), home.join(".cargo/bin")]);
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&existing));
+    }
+    let search = std::env::join_paths(dirs).map_err(|e| format!("building PATH: {e}"))?;
+
+    let status = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&command)
+        .current_dir(dir)
+        .env("PATH", search)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("running commit editor: {e}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("commit editor exited with {status}"));
+    }
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let _ = std::fs::remove_file(&path);
+    Ok(parse_commit_message(&raw))
+}
+
 /// An executable script that changes to `dir` and runs `command`, for a terminal to open.
 fn launch_script(command: &str, dir: &Path) -> Result<PathBuf, String> {
     let scripts = crate::httpcache::cache_root()
