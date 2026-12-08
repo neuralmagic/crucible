@@ -334,6 +334,14 @@ list `groups.user.openshift.io`. The server trusts runs' tokens from `--issuer` 
 its Service URL. `--allowed-host` is set to the Service DNS name. The image is `docker/Containerfile.kueue`,
 and the render names it as `--results-image` too.
 
+Setting `tls = true` under `[kueue]` switches the Service URL to `https://` and requires
+`cert-manager` (`cert-manager.io/v1` CRDs) in the target cluster. The render emits a self-signed
+`Issuer` (`crucible-kueue-selfsigned`), a CA `Certificate`/`Issuer` (`crucible-kueue-ca`), and a
+serving `Certificate` (`crucible-kueue-tls`), mounts `crucible-kueue-tls` onto `crucible-kueue`
+with `--tls-cert`/`--tls-key` and HTTPS probes, and mounts `crucible-kueue-ca` (`ca.crt`) into
+loop pods with `CRUCIBLE_KUEUE_CA_CERT` so `crucible-kueue-client`, `kubectl`, and `helm` trust the
+serving certificate and send bearer tokens over TLS.
+
 ## Test
 
 ```bash
