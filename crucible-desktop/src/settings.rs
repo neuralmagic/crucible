@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::editor::Editor;
 use crate::profile::Profile;
-use crate::workspace::{Rails, Workspace};
+use crate::workspace::{Columns, Rails, Workspace};
 
 /// The colours the app paints with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +171,8 @@ pub struct Settings {
     pub tx02: Option<PathBuf>,
     /// The run workspace as the user last arranged it; `None` lays each run out by its graph.
     pub layout: Option<Workspace>,
+    /// The column layout older versions read and write, kept for them as it was read.
+    columns: Option<toml::Value>,
     pub rails: Rails,
     pub theme: Theme,
     pub appearance: Appearance,
@@ -233,7 +235,9 @@ struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     tx02_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    layout: Option<Workspace>,
+    layout: Option<toml::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<Workspace>,
     #[serde(skip_serializing_if = "Rails::is_fitted")]
     rails: Rails,
     #[serde(skip_serializing_if = "crate::filter::Filters::is_default")]
@@ -317,7 +321,14 @@ impl Settings {
             log_font,
             log_pager: config.log_pager.unwrap_or(false),
             tx02,
-            layout: config.layout.and_then(Workspace::repaired),
+            layout: config
+                .workspace
+                .or_else(|| {
+                    let columns = config.layout.clone()?.try_into::<Columns>().ok()?;
+                    Some(Workspace::from(columns))
+                })
+                .and_then(Workspace::repaired),
+            columns: config.layout,
             rails: config.rails,
             filters: config.filters,
             theme: config.theme,
@@ -495,6 +506,9 @@ impl Settings {
 
     pub fn set_layout(&mut self, layout: Option<Workspace>) {
         if self.layout != layout {
+            if layout.is_none() {
+                self.columns = None;
+            }
             self.layout = layout;
             self.save();
         }
@@ -682,7 +696,8 @@ impl Settings {
             log_font: Some(self.log_font),
             log_pager: Some(self.log_pager),
             tx02_path: None,
-            layout: self.layout.clone(),
+            layout: self.columns.clone(),
+            workspace: self.layout.clone(),
             rails: self.rails,
             filters: self.filters,
             theme: self.theme,
@@ -869,6 +884,46 @@ mod tests {
     }
 
     use crate::settings::*;
+
+    #[test]
+    fn a_column_layout_is_read_once_and_kept_for_older_versions_until_a_reset() {
+        use crate::workspace::PaneKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crucible-playbooks").join("config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let columns = r#"
+[[layout.columns]]
+share = 1.0
+
+[[layout.columns.groups]]
+tabs = ["log", "tasks"]
+active = "tasks"
+share = 1.0
+"#;
+        fs::write(&path, columns).unwrap();
+        let mut settings = Settings::load_from(path.clone());
+        let mut layout = settings.layout.clone().unwrap();
+        assert!(layout.showing(PaneKind::Tasks));
+        assert_eq!(layout.groups().count(), 1);
+
+        layout.activate(PaneKind::Graph);
+        settings.set_layout(Some(layout.clone()));
+        let text = fs::read_to_string(&path).unwrap();
+        let stored: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(
+            stored["layout"],
+            toml::from_str::<toml::Value>(columns).unwrap()["layout"],
+            "older versions still read the columns they wrote"
+        );
+        assert!(stored.get("workspace").is_some());
+        assert_eq!(Settings::load_from(path.clone()).layout, Some(layout));
+
+        settings.set_layout(None);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("layout") && !text.contains("workspace"));
+        assert_eq!(Settings::load_from(path.clone()).layout, None);
+    }
 
     #[test]
     fn the_update_check_is_on_until_turned_off_and_stays_off() {

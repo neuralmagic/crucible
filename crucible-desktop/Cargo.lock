@@ -6540,6 +6540,7 @@ name = "rune-headless"
 version = "0.0.1"
 dependencies = [
  "rune",
+ "serde",
 ]
 
 [[package]]

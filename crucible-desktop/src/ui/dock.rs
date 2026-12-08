@@ -1,9 +1,15 @@
-//! The run workspace on screen: `crate::workspace`'s columns and groups in resizable splits,
-//! each group a tab bar over its active pane. Tabs drag to another group's tab bar or middle
-//! to join it, or to one of its edges to split it.
+//! The run workspace on screen: `crate::workspace`'s split tree in a [`Dock`], each group a tab
+//! bar over its active pane. Tabs drag to another group's middle to join it, to one of its
+//! edges to split it, or to the workspace's border to take a whole side of it.
 
-use rune::{Color, Cursor, Drag, El, Icon, Phase, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Menu, MenuItem, Placement};
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use rune::{Color, El, Icon, Tx, col, el, icon, row, text};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Dock, DockDropPreview, DockDropTarget, Menu, MenuItem,
+    Placement,
+};
 use rune_theme_opencode::icons as oc;
 
 use crate::keymap::Command;
@@ -13,47 +19,65 @@ use crate::ui::{
     Paint, Pane, agent, compare, data, files, fx, graph, launch, log, pack, report, revisions,
     tasks, terminal, timeline, transcript,
 };
-use crate::workspace::{At, Divider, Dock, Edge, Group, PaneDrag, PaneKind, hit};
+use crate::workspace::{self, Group, GroupId, PaneKind};
 use crate::{App, gfx};
 
 const TAB_BAR: f32 = 36.0;
 const GUTTER: f32 = 8.0;
-const DRAG_START: f32 = 4.0;
+const MIN_PANE: f32 = 120.0;
 
 pub(crate) fn workspace(pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
     let ws = app.workspace();
-    let mut area = row()
-        .key("workspace")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .on_layout_tx(|app: &mut App, rect, tx: &mut Tx| {
-            app.geometry.area = rect;
-            tx.live_only();
-        });
-    for (c, column) in ws.columns.iter().enumerate() {
-        if c > 0 {
-            area = area.child(divider(Divider::Columns(c - 1), app, p));
-        }
-        let mut stack = col()
-            .key(format!("ws-col-{c}"))
-            .w(0.0)
-            .grow(column.share)
-            .h_full()
-            .min_w(0.0)
-            .on_layout_tx(move |app: &mut App, rect, tx: &mut Tx| {
-                app.geometry.columns.insert(c, rect);
-                tx.live_only();
-            });
-        for (g, group) in column.groups.iter().enumerate() {
-            if g > 0 {
-                stack = stack.child(divider(Divider::Groups(c, g - 1), app, p));
-            }
-            stack = stack.child(group_view((c, g), group, pane, app, p, layer));
-        }
-        area = area.child(stack);
-    }
-    area
+    let closable = ws.closed().count() + 1 < PaneKind::ALL.len();
+    let solo: HashMap<PaneKind, GroupId> = ws
+        .groups()
+        .filter_map(|group| match group.tabs.as_slice() {
+            [only] => Some((*only, group.id)),
+            _ => None,
+        })
+        .collect();
+    let layer = RefCell::new(layer);
+    let zones = workspace::zones();
+    let (c, radius, glow, bleed) = (p.c, p.k.radius.md, p.tune.glow, p.tune.glow_bleed);
+    Dock::new(&ws.layout, |id| match ws.group(*id) {
+        Some(group) => group_view(group, closable, pane, app, p, &mut layer.borrow_mut()),
+        None => el(),
+    })
+    .key("workspace")
+    .pane_key(|id| id.key())
+    .zones(zones)
+    .min_pane_size(MIN_PANE)
+    .divider_width(GUTTER)
+    .handle_size(GUTTER)
+    .divider_color(Color::TRANSPARENT)
+    .active_divider_color(c.bg_accent.alpha(0.35))
+    .preview_with(move |target: &DockDropTarget<GroupId>, k| {
+        DockDropPreview::new(target.edge())
+            .key("drop-preview")
+            .fraction(zones.split_ratio_for(target))
+            .fill(c.bg_accent.alpha(0.12))
+            .border_color(c.bg_accent.alpha(0.7))
+            .border_width(1.5)
+            .radius(radius)
+            .build(k)
+            .child(fx(gfx::GLOW, gfx::data(c.bg_accent, glow), bleed).radius(radius))
+    })
+    .on_ratio_change(|app: &mut App, path, ratio| {
+        app.arrange(|layout| layout.resize(&path, ratio));
+        app.save_layout();
+    })
+    .on_divider_double_press(|app: &mut App, path| {
+        app.arrange(|layout| layout.even(&path));
+        app.save_layout();
+    })
+    .on_drop_with_source(
+        move |kind: &PaneKind| solo.get(kind).copied(),
+        |app: &mut App, kind: &PaneKind, target, _: &mut Tx| {
+            app.arrange(|layout| layout.dock(*kind, &target));
+            app.save_layout();
+        },
+    )
+    .build(p.k)
 }
 
 /// Every pane in one menu: a pick shows it, opening it if it was closed. The checked ones are
@@ -124,8 +148,15 @@ pub(crate) fn glyph(kind: PaneKind) -> &'static Icon {
     }
 }
 
-fn group_view(at: At, group: &Group, pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
-    let closable = app.workspace().closed().count() + 1 < PaneKind::ALL.len();
+fn group_view(
+    group: &Group,
+    closable: bool,
+    pane: &Pane,
+    app: &App,
+    p: &Paint,
+    layer: &mut Vec<El>,
+) -> El {
+    let id = group.id;
     let tab_bar = TAB_BAR * p.text;
     let mut bar = row()
         .key("tabs")
@@ -135,7 +166,7 @@ fn group_view(at: At, group: &Group, pane: &Pane, app: &App, p: &Paint, layer: &
         .gap(2.0)
         .center_y()
         .fill(p.c.layer_01);
-    let crowded = app.geometry.groups.get(&at).is_some_and(|rect| {
+    let crowded = app.group_rects.get(&id).is_some_and(|rect| {
         let labelled: f32 = group
             .tabs
             .iter()
@@ -145,14 +176,13 @@ fn group_view(at: At, group: &Group, pane: &Pane, app: &App, p: &Paint, layer: &
     });
     for kind in &group.tabs {
         let active = *kind == group.active;
-        bar = bar.child(tab(*kind, active, closable, crowded && !active, app, p));
+        bar = bar.child(tab(*kind, active, closable, crowded && !active, p));
     }
 
-    let mut frame = col()
-        .key(format!("ws-g-{}-{}", at.0, at.1))
+    col()
+        .key("group")
         .w_full()
-        .h(0.0)
-        .grow(group.share)
+        .h_full()
         .min_h(0.0)
         .radius(p.k.radius.lg)
         .fill(p.c.bg_base)
@@ -166,7 +196,7 @@ fn group_view(at: At, group: &Group, pane: &Pane, app: &App, p: &Paint, layer: &
         )
         .clip_rounded(p.k.radius.lg)
         .on_layout_tx(move |app: &mut App, rect, tx: &mut Tx| {
-            app.geometry.groups.insert(at, rect);
+            app.group_rects.insert(id, rect);
             tx.live_only();
         })
         .child(bar)
@@ -179,11 +209,7 @@ fn group_view(at: At, group: &Group, pane: &Pane, app: &App, p: &Paint, layer: &
                 .min_h(0.0)
                 .padding(10.0)
                 .child(content(group.active, pane, app, p, layer)),
-        );
-    if let Some(preview) = drop_preview(at, group, app, p) {
-        frame = frame.child(preview);
-    }
-    frame
+        )
 }
 
 fn content(kind: PaneKind, pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
@@ -249,10 +275,7 @@ fn tab_width(kind: PaneKind, closable: bool, p: &Paint) -> f32 {
 }
 
 /// A tab; `folded` draws it as its icon alone, for a bar too narrow for every label.
-fn tab(kind: PaneKind, active: bool, closable: bool, folded: bool, app: &App, p: &Paint) -> El {
-    let dragging = app
-        .pane_drag
-        .is_some_and(|drag| drag.kind == kind && drag.moved);
+fn tab(kind: PaneKind, active: bool, closable: bool, folded: bool, p: &Paint) -> El {
     let mut t = row()
         .key(format!("tab-{}", slug(kind)))
         .role("tab")
@@ -271,17 +294,10 @@ fn tab(kind: PaneKind, active: bool, closable: bool, folded: bool, app: &App, p:
         })
         .hover(p.c.hover)
         .hover_group()
-        .opacity(if dragging { 0.4 } else { 1.0 })
-        .cursor(if dragging {
-            Cursor::Grabbing
-        } else {
-            Cursor::Pointer
-        })
-        .on_layout_tx(move |app: &mut App, rect, tx: &mut Tx| {
-            app.geometry.tabs.insert(kind, rect);
-            tx.live_only();
-        })
-        .on_drag(move |app: &mut App, d: &mut Drag, tx: &mut Tx| drag_tab(app, kind, d, tx))
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |app: &mut App| app.show_pane(kind))
+        .drag_payload(kind)
+        .drag_preview(ghost(kind, p))
         .child(icon(glyph(kind), 14.0).color(if active {
             p.c.icon_base
         } else {
@@ -318,107 +334,9 @@ fn tab(kind: PaneKind, active: bool, closable: bool, folded: bool, app: &App, p:
     t
 }
 
-fn drag_tab(app: &mut App, kind: PaneKind, d: &mut Drag, tx: &mut Tx) {
-    match d.phase {
-        Phase::Down => {
-            let [x, y, _, _] = app.geometry.tabs.get(&kind).copied().unwrap_or_default();
-            let origin = [x + d.start_x, y + d.start_y];
-            app.pane_drag = Some(PaneDrag {
-                kind,
-                origin,
-                pointer: origin,
-                moved: false,
-                dock: None,
-            });
-        }
-        Phase::Move => {
-            let ws = app.workspace();
-            let groups: Vec<(At, [f32; 4])> = app
-                .geometry
-                .groups
-                .iter()
-                .filter(|(at, _)| ws.group(**at).is_some())
-                .map(|(at, rect)| (*at, *rect))
-                .collect();
-            let Some(drag) = app.pane_drag.as_mut() else {
-                return;
-            };
-            drag.pointer = [drag.origin[0] + d.dx, drag.origin[1] + d.dy];
-            drag.moved |= d.dx.hypot(d.dy) > DRAG_START;
-            if drag.moved {
-                tx.instant();
-                drag.dock = hit(
-                    &ws,
-                    &groups,
-                    TAB_BAR * app.settings.text_size.factor(),
-                    drag.pointer,
-                );
-            }
-        }
-        Phase::Up => {
-            let Some(drag) = app.pane_drag.take() else {
-                return;
-            };
-            if d.cancelled() {
-                return;
-            }
-            match (drag.moved, drag.dock) {
-                (false, _) => app.show_pane(kind),
-                (true, Some(dock)) => {
-                    app.arrange(|layout| layout.dock(kind, dock));
-                    app.save_layout();
-                }
-                (true, None) => {}
-            }
-        }
-    }
-}
-
-/// Where a dragged tab would land, drawn over the group it would land in.
-fn drop_preview(at: At, group: &Group, app: &App, p: &Paint) -> Option<El> {
-    let drag = app.pane_drag.filter(|drag| drag.moved)?;
-    let (anchor, edge) = match drag.dock? {
-        Dock::Into(anchor) => (anchor, None),
-        Dock::Split(anchor, edge) => (anchor, Some(edge)),
-    };
-    if !group.tabs.contains(&anchor) {
-        return None;
-    }
-    let [_, _, w, h] = app.geometry.groups.get(&at).copied()?;
-    let tab_bar = TAB_BAR * p.text;
-    let body = h - tab_bar;
-    let [x, y, w, h] = match edge {
-        None => [0.0, 0.0, w, h],
-        Some(Edge::Left) => [0.0, tab_bar, w / 2.0, body],
-        Some(Edge::Right) => [w / 2.0, tab_bar, w / 2.0, body],
-        Some(Edge::Top) => [0.0, tab_bar, w, body / 2.0],
-        Some(Edge::Bottom) => [0.0, tab_bar + body / 2.0, w, body / 2.0],
-    };
-    let inset = 4.0;
-    Some(
-        el().key("drop-preview")
-            .absolute(x + inset, y + inset)
-            .size((w - 2.0 * inset).max(0.0), (h - 2.0 * inset).max(0.0))
-            .radius(p.k.radius.md)
-            .fill(p.c.bg_accent.alpha(0.12))
-            .border(1.5, p.c.bg_accent.alpha(0.7))
-            .child(
-                fx(
-                    gfx::GLOW,
-                    gfx::data(p.c.bg_accent, p.tune.glow),
-                    p.tune.glow_bleed,
-                )
-                .radius(p.k.radius.md),
-            ),
-    )
-}
-
-/// The dragged tab, following the pointer.
-pub(crate) fn ghost(app: &App, p: &Paint) -> Option<El> {
-    let drag = app.pane_drag.filter(|drag| drag.moved)?;
+fn ghost(kind: PaneKind, p: &Paint) -> impl Fn(&App) -> El + 'static {
     let chip = row()
         .key("tab-ghost")
-        .absolute(drag.pointer[0] + 10.0, drag.pointer[1] + 8.0)
         .h(28.0)
         .px(10.0)
         .gap(6.0)
@@ -426,117 +344,12 @@ pub(crate) fn ghost(app: &App, p: &Paint) -> Option<El> {
         .radius(p.k.radius.md)
         .fill(p.c.layer_03)
         .border(p.hair, p.c.border_base)
-        .child(icon(glyph(drag.kind), 14.0).color(p.c.icon_base))
+        .child(icon(glyph(kind), 14.0).color(p.c.icon_base))
         .child(
-            text(drag.kind.label())
+            text(kind.label())
                 .font(p.k.ty.ui_medium)
                 .color(p.c.text_base),
         );
-    Some(p.k.elevate(chip, &p.k.elevation.floating))
-}
-
-fn divider(split: Divider, app: &App, p: &Paint) -> El {
-    let across = matches!(split, Divider::Columns(_));
-    let held = app.resizing.is_some_and(|(held, _)| held == split);
-    let grip = el().key("grip").radius(1.5).fill(if held {
-        p.c.bg_accent
-    } else {
-        p.c.border_strong
-    });
-    let grip = if across {
-        grip.size(3.0, 32.0)
-    } else {
-        grip.size(32.0, 3.0)
-    };
-    let handle = row()
-        .key(match split {
-            Divider::Columns(i) => format!("split-col-{i}"),
-            Divider::Groups(c, g) => format!("split-group-{c}-{g}"),
-        })
-        .role("separator")
-        .label("Resize")
-        .center()
-        .hover_group()
-        .cursor(if across {
-            Cursor::ResizeColumn
-        } else {
-            Cursor::ResizeRow
-        })
-        .on_drag(move |app: &mut App, d: &mut Drag, tx: &mut Tx| resize(app, split, d, tx))
-        .on_double_press(move |app: &mut App| {
-            app.arrange(|layout| match split {
-                Divider::Columns(i) => {
-                    let total = layout.columns[i].share + layout.columns[i + 1].share;
-                    layout.resize_columns(i, (total / 2.0, total / 2.0), 0.0);
-                }
-                Divider::Groups(c, g) => {
-                    let groups = &layout.columns[c].groups;
-                    let total = groups[g].share + groups[g + 1].share;
-                    layout.resize_groups(c, g, (total / 2.0, total / 2.0), 0.0);
-                }
-            });
-            app.save_layout();
-        })
-        .child(if held {
-            grip
-        } else {
-            grip.group_opacity(0.0, 1.0)
-        });
-    if across {
-        handle.w(GUTTER).h_full()
-    } else {
-        handle.h(GUTTER).w_full()
-    }
-}
-
-fn resize(app: &mut App, split: Divider, d: &mut Drag, tx: &mut Tx) {
-    match d.phase {
-        Phase::Down => {
-            let ws = app.workspace();
-            let shares = match split {
-                Divider::Columns(i) => (ws.columns[i].share, ws.columns[i + 1].share),
-                Divider::Groups(c, g) => {
-                    let groups = &ws.columns[c].groups;
-                    (groups[g].share, groups[g + 1].share)
-                }
-            };
-            app.resizing = Some((split, shares));
-        }
-        Phase::Move => {
-            let Some((_, from)) = app.resizing else {
-                return;
-            };
-            tx.instant();
-            let ws = app.workspace();
-            let (length, travel) = match split {
-                Divider::Columns(_) => {
-                    let gutters = (ws.columns.len().saturating_sub(1)) as f32 * GUTTER;
-                    (app.geometry.area[2] - gutters, d.dx)
-                }
-                Divider::Groups(c, _) => {
-                    let height = app.geometry.columns.get(&c).map_or(0.0, |rect| rect[3]);
-                    let gutters = (ws.columns[c].groups.len().saturating_sub(1)) as f32 * GUTTER;
-                    (height - gutters, d.dy)
-                }
-            };
-            if length <= 0.0 {
-                return;
-            }
-            let delta = travel / length;
-            app.arrange(|layout| match split {
-                Divider::Columns(i) => layout.resize_columns(i, from, delta),
-                Divider::Groups(c, g) => layout.resize_groups(c, g, from, delta),
-            });
-        }
-        Phase::Up => {
-            if let (true, Some((_, from))) = (d.cancelled(), app.resizing) {
-                app.arrange(|layout| match split {
-                    Divider::Columns(i) => layout.resize_columns(i, from, 0.0),
-                    Divider::Groups(c, g) => layout.resize_groups(c, g, from, 0.0),
-                });
-            }
-            app.resizing = None;
-            app.save_layout();
-        }
-    }
+    let chip = p.k.elevate(chip, &p.k.elevation.floating);
+    move |_| chip.clone()
 }

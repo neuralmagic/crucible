@@ -283,13 +283,9 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         .fill(p.c.bg_base)
         .child(sidebar(app, &p, &mut layer))
         .child(rule("sidebar-edge", true, &p));
-    let window = window
-        .child(detail(app, &p, &mut layer))
-        .children(dock::ghost(app, &p))
-        .children(
-            (p.tune.grain > 0.0)
-                .then(|| fx(gfx::GRAIN, gfx::data(Color::WHITE, p.tune.grain), 0.0)),
-        );
+    let window = window.child(detail(app, &p, &mut layer)).children(
+        (p.tune.grain > 0.0).then(|| fx(gfx::GRAIN, gfx::data(Color::WHITE, p.tune.grain), 0.0)),
+    );
     let window = rune_knobs::side(
         window,
         &app.knobs,

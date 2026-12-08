@@ -97,7 +97,7 @@ use crate::live::{LivePlaybook, Target};
 use crate::logline::LogView;
 use crate::model::{Client, PackView};
 use crate::settings::Settings;
-use crate::workspace::{Divider, Geometry, PaneDrag, PaneKind, Workspace};
+use crate::workspace::{GroupId, PaneKind, Workspace};
 
 const MAX_TIME: &str = "10m";
 /// The id the desktop matches the window to its `.desktop` entry and icon by.
@@ -525,11 +525,8 @@ pub struct App {
     pub layout: Option<Workspace>,
     /// Panes picked from a tab bar while the layout follows the run, oldest first.
     pub shown: Vec<PaneKind>,
-    pub pane_drag: Option<PaneDrag>,
-    /// The divider being dragged and its neighbours' shares when the drag began.
-    pub resizing: Option<(Divider, (f32, f32))>,
     pub rail_drag: Option<workspace::RailDrag>,
-    pub geometry: Geometry,
+    pub group_rects: HashMap<GroupId, [f32; 4]>,
     /// The flare on the run a launch just started.
     pub ignition: ignition::Ignition,
     pub afterglows: afterglow::Afterglows,

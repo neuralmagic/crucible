@@ -7,7 +7,7 @@ use crate::logline::LogView;
 use crate::model::Client;
 use crate::settings::{Settings, Theme};
 use crate::unfurl::LogMode;
-use crate::workspace::{Geometry, PaneKind};
+use crate::workspace::PaneKind;
 use crate::{
     App, Backend, LogSource, LoginEditor, Page, RunView, RunsTab, SETTINGS, StandIn, fleet,
     history, ignition, keymap, lsp, model, net, notify, profile, remote, report, settings, update,
@@ -88,10 +88,8 @@ pub(crate) fn init() -> App {
         provider_scratch: rune_kit::ComboboxState::default(),
         layout: settings.layout.clone(),
         shown: Vec::new(),
-        pane_drag: None,
-        resizing: None,
         rail_drag: None,
-        geometry: Geometry::default(),
+        group_rects: Default::default(),
         ignition: ignition::Ignition::default(),
         afterglows: Default::default(),
         runs_unfolded: Default::default(),

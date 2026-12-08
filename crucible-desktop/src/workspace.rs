@@ -1,23 +1,33 @@
-//! The run workspace's layout: columns of stacked groups, each group a set of tabbed panes.
+//! The run workspace's layout: a split tree of groups, each group a set of tabbed panes.
 //!
 //! ```text
-//!   column 0 (share .55)        column 1 (share .45)
+//!   split, side by side (ratio .56)
 //!  +---------------------------+----------------------+
-//!  | [Graph]                   | [Log] Data Files ... |  group 0 of each column
+//!  | [Graph]                   | [Log] Data Files ... |
 //!  |                           |                      |
 //!  +---------------------------+                      |
-//!  | [Tasks] Pack  Launch      |                      |  group 1 of column 0
+//!  | [Tasks] Pack  Launch      |                      |
 //!  |                           |                      |
 //!  +---------------------------+----------------------+
+//!   split, stacked (ratio by graph depth)
 //! ```
 //!
-//! Shares are fractions of the parent's length and sum to 1 at each level. Every pane appears
+//! Every leaf of [`DockLayout`] is a [`GroupId`]; the groups hold the tabs. Every pane appears
 //! at most once; a pane that appears nowhere is closed and can be reopened.
 
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+
+use rune_kit::{
+    DockAxis, DockBranch, DockDropTarget, DockEdge, DockLayout, DockNode, DockZoneConfig,
+};
 use serde::{Deserialize, Serialize};
 
-/// The smallest share a column or group may be resized to.
+/// The smallest share either side of a split may be resized to.
 pub const MIN_SHARE: f32 = 0.12;
+
+/// Points along the workspace's border where a dropped pane takes a full side of it.
+pub const OUTER_BAND: f32 = 28.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -127,22 +137,97 @@ pub struct RailDrag {
     pub now: f32,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Group {
-    pub tabs: Vec<PaneKind>,
-    pub active: PaneKind,
-    pub share: f32,
+/// A group's identity: a leaf of the layout's split tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct GroupId(u32);
+
+impl GroupId {
+    pub fn key(self) -> String {
+        format!("ws-g-{}", self.0)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Column {
-    pub groups: Vec<Group>,
-    pub share: f32,
+pub struct Group {
+    pub id: GroupId,
+    pub tabs: Vec<PaneKind>,
+    pub active: PaneKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Workspace {
-    pub columns: Vec<Column>,
+    pub layout: DockLayout<GroupId>,
+    groups: Vec<Group>,
+}
+
+/// The columns of stacked groups the layout was saved as before it was a split tree.
+#[derive(Deserialize)]
+pub struct Columns {
+    columns: Vec<Column>,
+}
+
+#[derive(Deserialize)]
+struct Column {
+    groups: Vec<StackedGroup>,
+    share: f32,
+}
+
+#[derive(Deserialize)]
+struct StackedGroup {
+    tabs: Vec<PaneKind>,
+    active: PaneKind,
+    share: f32,
+}
+
+impl From<Columns> for Workspace {
+    fn from(Columns { columns }: Columns) -> Workspace {
+        let mut groups = Vec::new();
+        let mut row = Vec::new();
+        for column in columns {
+            let mut stack = Vec::new();
+            for stacked in column.groups {
+                let id = GroupId(groups.len() as u32);
+                groups.push(Group {
+                    id,
+                    tabs: stacked.tabs,
+                    active: stacked.active,
+                });
+                stack.push((DockNode::Leaf(id), stacked.share));
+            }
+            if let Some(node) = chain(stack, DockAxis::Vertical) {
+                row.push((node, column.share));
+            }
+        }
+        Workspace {
+            layout: DockLayout::from_root(chain(row, DockAxis::Horizontal)),
+            groups,
+        }
+    }
+}
+
+fn chain(nodes: Vec<(DockNode<GroupId>, f32)>, axis: DockAxis) -> Option<DockNode<GroupId>> {
+    let share = |share: f32| {
+        if share.is_finite() && share > 0.0 {
+            share
+        } else {
+            MIN_SHARE
+        }
+    };
+    let mut nodes = nodes.into_iter().rev();
+    let (mut tail, last) = nodes.next()?;
+    let mut rest = share(last);
+    for (node, first) in nodes {
+        let first = share(first);
+        tail = DockNode::Split {
+            axis,
+            ratio: first / (first + rest),
+            first: Box::new(node),
+            second: Box::new(tail),
+        };
+        rest += first;
+    }
+    Some(tail)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -153,103 +238,63 @@ pub enum Edge {
     Bottom,
 }
 
-/// Where a dragged pane lands, relative to the group holding `anchor`: among its tabs, or in a
-/// new group or column on one of its edges.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dock {
-    Into(PaneKind),
-    Split(PaneKind, Edge),
-}
-
-/// A group's position: column index, then group index within the column.
-pub type At = (usize, usize);
-
-/// A gutter between two neighbours: columns `i` and `i + 1`, or groups `g` and `g + 1` of
-/// column `c`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Divider {
-    Columns(usize),
-    Groups(usize, usize),
-}
-
-/// A tab being dragged: where the press was and where the pointer is, in window points, and
-/// where the pane would land if dropped now.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PaneDrag {
-    pub kind: PaneKind,
-    pub origin: [f32; 2],
-    pub pointer: [f32; 2],
-    pub moved: bool,
-    pub dock: Option<Dock>,
-}
-
-/// Window rects `[x, y, w, h]` the view last laid out, for hit-testing drags.
-#[derive(Clone, Debug, Default)]
-pub struct Geometry {
-    pub area: [f32; 4],
-    pub columns: std::collections::HashMap<usize, [f32; 4]>,
-    pub groups: std::collections::HashMap<At, [f32; 4]>,
-    pub tabs: std::collections::HashMap<PaneKind, [f32; 4]>,
+pub fn zones() -> DockZoneConfig {
+    DockZoneConfig::new().outer_edge_band(OUTER_BAND)
 }
 
 impl Workspace {
     /// The layout for a run whose task graph is `depth` layers deep: the graph stacked over the
     /// tasks, taller the deeper the graph, beside the log.
     pub fn for_depth(depth: usize) -> Workspace {
+        use PaneKind::{
+            Compare, Data, Files, Graph, History, Launch, Log, Pack, Tasks, Timeline, Transcript,
+        };
         let graph = (0.12 + 0.07 * depth as f32).clamp(0.22, 0.55);
+        let leaf = |id| Box::new(DockNode::Leaf(GroupId(id)));
+        let root = DockNode::Split {
+            axis: DockAxis::Horizontal,
+            ratio: 0.56,
+            first: Box::new(DockNode::Split {
+                axis: DockAxis::Vertical,
+                ratio: graph,
+                first: leaf(0),
+                second: leaf(1),
+            }),
+            second: leaf(2),
+        };
         Workspace {
-            columns: vec![
-                Column {
-                    groups: vec![
-                        group(&[PaneKind::Graph, PaneKind::Timeline], graph),
-                        group(
-                            &[
-                                PaneKind::Tasks,
-                                PaneKind::Compare,
-                                PaneKind::Pack,
-                                PaneKind::History,
-                                PaneKind::Launch,
-                            ],
-                            1.0 - graph,
-                        ),
-                    ],
-                    share: 0.56,
-                },
-                Column {
-                    groups: vec![group(
-                        &[
-                            PaneKind::Log,
-                            PaneKind::Data,
-                            PaneKind::Files,
-                            PaneKind::Transcript,
-                        ],
-                        1.0,
-                    )],
-                    share: 0.44,
-                },
+            layout: DockLayout::from_root(Some(root)),
+            groups: vec![
+                group(0, &[Graph, Timeline]),
+                group(1, &[Tasks, Compare, Pack, History, Launch]),
+                group(2, &[Log, Data, Files, Transcript]),
             ],
         }
     }
 
-    pub fn group(&self, (c, g): At) -> Option<&Group> {
-        self.columns.get(c)?.groups.get(g)
+    pub fn group(&self, id: GroupId) -> Option<&Group> {
+        self.groups.iter().find(|group| group.id == id)
     }
 
-    pub fn locate(&self, kind: PaneKind) -> Option<At> {
-        self.columns.iter().enumerate().find_map(|(c, column)| {
-            column
-                .groups
-                .iter()
-                .position(|group| group.tabs.contains(&kind))
-                .map(|g| (c, g))
-        })
+    pub fn groups(&self) -> impl Iterator<Item = &Group> + '_ {
+        self.layout
+            .panes()
+            .into_iter()
+            .filter_map(|id| self.group(*id))
+    }
+
+    pub fn locate(&self, kind: PaneKind) -> Option<GroupId> {
+        self.groups
+            .iter()
+            .find(|group| group.tabs.contains(&kind))
+            .map(|group| group.id)
     }
 
     /// Whether `kind` is the front tab of its group.
     pub fn showing(&self, kind: PaneKind) -> bool {
-        self.locate(kind)
-            .and_then(|at| self.group(at))
-            .is_some_and(|group| group.active == kind)
+        self.groups
+            .iter()
+            .any(|group| group.active == kind && group.tabs.contains(&kind))
     }
 
     pub fn closed(&self) -> impl Iterator<Item = PaneKind> + '_ {
@@ -262,40 +307,39 @@ impl Workspace {
     /// beside a pane it shares a group with by default, else in the first group. The agent
     /// reopens in a group of its own under the pack, and the report beside the files.
     pub fn activate(&mut self, kind: PaneKind) {
-        let at = match self.locate(kind) {
-            Some(at) => at,
-            None if kind == PaneKind::Agent && self.locate(PaneKind::Pack).is_some() => {
-                return self.place(kind, PaneKind::Pack, Some(Edge::Bottom));
-            }
-            None if kind == PaneKind::Report && self.locate(PaneKind::Files).is_some() => {
-                return self.place(kind, PaneKind::Files, None);
-            }
-            None if kind == PaneKind::Terminal && self.locate(PaneKind::Log).is_some() => {
-                return self.place(kind, PaneKind::Log, None);
-            }
-            None => {
-                let default = Workspace::for_depth(0);
-                let home = default
-                    .locate(kind)
-                    .and_then(|at| default.group(at))
-                    .into_iter()
-                    .flat_map(|group| group.tabs.iter())
-                    .find_map(|other| self.locate(*other))
-                    .unwrap_or((0, 0));
-                let Some(group) = self
-                    .columns
-                    .get_mut(home.0)
-                    .and_then(|c| c.groups.get_mut(home.1))
-                else {
-                    *self = default;
-                    return self.activate(kind);
-                };
-                group.tabs.push(kind);
-                home
-            }
-        };
-        if let Some(group) = self.columns[at.0].groups.get_mut(at.1) {
+        if let Some(group) = self.groups.iter_mut().find(|g| g.tabs.contains(&kind)) {
             group.active = kind;
+            return;
+        }
+        if kind == PaneKind::Agent
+            && let Some(pack) = self.locate(PaneKind::Pack)
+        {
+            return self.split(kind, pack, DockEdge::Bottom);
+        }
+        if kind == PaneKind::Report
+            && let Some(files) = self.locate(PaneKind::Files)
+        {
+            return self.join(kind, files);
+        }
+        if kind == PaneKind::Terminal
+            && let Some(log) = self.locate(PaneKind::Log)
+        {
+            return self.join(kind, log);
+        }
+        let default = Workspace::for_depth(0);
+        let home = default
+            .locate(kind)
+            .and_then(|id| default.group(id))
+            .into_iter()
+            .flat_map(|group| group.tabs.iter())
+            .find_map(|other| self.locate(*other))
+            .or_else(|| self.layout.panes().first().map(|id| **id));
+        match home {
+            Some(home) => self.join(kind, home),
+            None => {
+                *self = default;
+                self.activate(kind);
+            }
         }
     }
 
@@ -307,174 +351,134 @@ impl Workspace {
         self.remove(kind);
     }
 
-    /// Moves `kind` to `dock`. Dropping a pane on its own group, or splitting a group that holds
-    /// only that pane, leaves the layout as it was.
-    pub fn dock(&mut self, kind: PaneKind, dock: Dock) {
-        let (anchor, edge) = match dock {
-            Dock::Into(anchor) => (anchor, None),
-            Dock::Split(anchor, edge) => (anchor, Some(edge)),
-        };
-        let (Some(from), Some(to)) = (self.locate(kind), self.locate(anchor)) else {
+    /// Moves `kind` to a dropped-on `target`: among a group's tabs, onto one of its edges, or
+    /// onto an edge of the whole workspace. Dropping a pane on its own group, or splitting a
+    /// group that holds only that pane, leaves the layout as it was.
+    pub fn dock(&mut self, kind: PaneKind, target: &DockDropTarget<GroupId>) {
+        let Some(from) = self.locate(kind) else {
             return;
         };
-        let target = &self.columns[to.0].groups[to.1];
-        if from == to && (edge.is_none() || target.tabs.len() == 1) {
-            self.activate(kind);
-            return;
-        }
-        // The pane that still marks the target group once `kind` has left it.
-        let Some(anchor) = target.tabs.iter().copied().find(|tab| *tab != kind) else {
-            return;
-        };
-        self.remove(kind);
-        self.place(kind, anchor, edge);
-    }
-
-    /// Puts `kind`, which is in no group, in `anchor`'s group or on one of its edges.
-    fn place(&mut self, kind: PaneKind, anchor: PaneKind, edge: Option<Edge>) {
-        let Some((c, g)) = self.locate(anchor) else {
-            return;
-        };
-        match edge {
-            None => {
-                let group = &mut self.columns[c].groups[g];
-                group.tabs.push(kind);
-                group.active = kind;
-            }
-            Some(edge @ (Edge::Top | Edge::Bottom)) => {
-                let column = &mut self.columns[c];
-                let half = column.groups[g].share / 2.0;
-                column.groups[g].share = half;
-                let at = if edge == Edge::Top { g } else { g + 1 };
-                column.groups.insert(at, group(&[kind], half));
-            }
-            Some(edge @ (Edge::Left | Edge::Right)) => {
-                let half = self.columns[c].share / 2.0;
-                self.columns[c].share = half;
-                let at = if edge == Edge::Left { c } else { c + 1 };
-                self.columns.insert(
-                    at,
-                    Column {
-                        groups: vec![group(&[kind], 1.0)],
-                        share: half,
-                    },
-                );
-            }
-        }
-    }
-
-    /// Sets column `i`'s share to `start + delta`, taking the difference from column `i + 1`,
-    /// whose share was `next` when the drag began.
-    pub fn resize_columns(&mut self, i: usize, (start, next): (f32, f32), delta: f32) {
-        if i + 1 >= self.columns.len() {
-            return;
-        }
-        let (a, b) = split(start, next, delta);
-        self.columns[i].share = a;
-        self.columns[i + 1].share = b;
-    }
-
-    /// [`Self::resize_columns`] for groups `g` and `g + 1` of column `c`.
-    pub fn resize_groups(&mut self, c: usize, g: usize, (start, next): (f32, f32), delta: f32) {
-        let Some(column) = self.columns.get_mut(c) else {
-            return;
-        };
-        if g + 1 >= column.groups.len() {
-            return;
-        }
-        let (a, b) = split(start, next, delta);
-        column.groups[g].share = a;
-        column.groups[g + 1].share = b;
-    }
-
-    /// Repairs a layout read from disk: drops repeated and empty entries, fixes each group's
-    /// active pane, and rescales shares to sum to 1. A layout with no panes left is `None`.
-    pub fn repaired(mut self) -> Option<Workspace> {
-        let mut seen = Vec::new();
-        for column in &mut self.columns {
-            for group in &mut column.groups {
-                group.tabs.retain(|tab| {
-                    let fresh = !seen.contains(tab);
-                    seen.push(*tab);
-                    fresh
-                });
-                if !group.tabs.contains(&group.active)
-                    && let Some(first) = group.tabs.first()
-                {
-                    group.active = *first;
+        let alone = self.group(from).is_some_and(|group| group.tabs.len() == 1);
+        match *target {
+            DockDropTarget::Leaf {
+                pane,
+                edge: DockEdge::Center,
+            } if pane == from => self.activate(kind),
+            DockDropTarget::Leaf {
+                pane,
+                edge: DockEdge::Center,
+            } => {
+                if self.group(pane).is_some() {
+                    self.remove(kind);
+                    self.join(kind, pane);
                 }
             }
-            column.groups.retain(|group| !group.tabs.is_empty());
+            DockDropTarget::Leaf { pane, edge } => {
+                if self.group(pane).is_none() || (pane == from && alone) {
+                    return;
+                }
+                self.remove(kind);
+                self.split(kind, pane, edge);
+            }
+            DockDropTarget::Outer(edge) => {
+                if edge.is_center() || (alone && self.layout.pane_count() == 1) {
+                    return;
+                }
+                self.remove(kind);
+                let id = self.add(kind);
+                self.layout
+                    .dock_at_root(id, edge, zones().outer_edge_fraction);
+            }
+            DockDropTarget::Empty => {}
         }
-        self.columns.retain(|column| !column.groups.is_empty());
-        if self.columns.is_empty() {
-            return None;
-        }
-        normalize(self.columns.iter_mut().map(|column| &mut column.share));
-        for column in &mut self.columns {
-            normalize(column.groups.iter_mut().map(|group| &mut group.share));
-        }
-        Some(self)
     }
 
-    /// Takes `kind` out, folding an emptied group or column's share into its neighbours.
+    pub fn resize(&mut self, path: &[DockBranch], ratio: f32) {
+        self.layout
+            .set_ratio_in(path, ratio, MIN_SHARE, 1.0 - MIN_SHARE);
+    }
+
+    pub fn even(&mut self, path: &[DockBranch]) {
+        self.layout.reset_ratio(path);
+    }
+
+    /// Repairs a layout read from disk: drops repeated and empty entries, groups the tree does
+    /// not hold and leaves no group backs, and fixes each group's active pane. A layout with no
+    /// panes left is `None`.
+    pub fn repaired(mut self) -> Option<Workspace> {
+        self.layout.sanitize();
+        self.layout.restore();
+        let mut seen = HashSet::new();
+        let mut groups = Vec::new();
+        for id in self.layout.panes() {
+            let Some(mut group) = self.group(*id).cloned() else {
+                continue;
+            };
+            group.tabs.retain(|tab| seen.insert(*tab));
+            if !group.tabs.contains(&group.active)
+                && let Some(first) = group.tabs.first()
+            {
+                group.active = *first;
+            }
+            if !group.tabs.is_empty() {
+                groups.push(group);
+            }
+        }
+        let kept: HashSet<GroupId> = groups.iter().map(|group| group.id).collect();
+        self.layout.retain(|id| kept.contains(id));
+        self.groups = groups;
+        (!self.layout.is_empty()).then_some(self)
+    }
+
+    fn add(&mut self, kind: PaneKind) -> GroupId {
+        let id = GroupId(
+            self.groups
+                .iter()
+                .map(|group| group.id.0 + 1)
+                .max()
+                .unwrap_or(0),
+        );
+        self.groups.push(Group {
+            id,
+            tabs: vec![kind],
+            active: kind,
+        });
+        id
+    }
+
+    fn join(&mut self, kind: PaneKind, id: GroupId) {
+        if let Some(group) = self.groups.iter_mut().find(|group| group.id == id) {
+            group.tabs.push(kind);
+            group.active = kind;
+        }
+    }
+
+    fn split(&mut self, kind: PaneKind, anchor: GroupId, edge: DockEdge) {
+        let id = self.add(kind);
+        let placed = self
+            .layout
+            .dock_at_leaf(id, &anchor, edge, zones().leaf_split_ratio);
+        if !placed.changed() {
+            self.groups.retain(|group| group.id != id);
+        }
+    }
+
     fn remove(&mut self, kind: PaneKind) {
-        let Some((c, g)) = self.locate(kind) else {
+        let Some(group) = self.groups.iter_mut().find(|g| g.tabs.contains(&kind)) else {
             return;
         };
-        let group = &mut self.columns[c].groups[g];
         group.tabs.retain(|tab| *tab != kind);
-        if let Some(first) = group.tabs.first()
-            && group.active == kind
+        if group.active == kind
+            && let Some(first) = group.tabs.first()
         {
             group.active = *first;
         }
         if group.tabs.is_empty() {
-            self.columns[c].groups.remove(g);
-            normalize(
-                self.columns[c]
-                    .groups
-                    .iter_mut()
-                    .map(|group| &mut group.share),
-            );
-        }
-        if self.columns[c].groups.is_empty() {
-            self.columns.remove(c);
-            normalize(self.columns.iter_mut().map(|column| &mut column.share));
+            let id = group.id;
+            self.groups.retain(|group| group.id != id);
+            self.layout.remove(&id);
         }
     }
-}
-
-/// Where a pane dropped at window point `p` lands. `groups` are the groups' window rects
-/// `[x, y, w, h]` by position; the top `header` points of a group are its tab bar, which takes
-/// the pane as a tab, as does the group's middle. The outer quarter on each side splits.
-pub fn hit(ws: &Workspace, groups: &[(At, [f32; 4])], header: f32, p: [f32; 2]) -> Option<Dock> {
-    let (at, [x, y, w, h]) = groups
-        .iter()
-        .copied()
-        .find(|(_, [x, y, w, h])| p[0] >= *x && p[0] < x + w && p[1] >= *y && p[1] < y + h)?;
-    let anchor = ws.group(at)?.active;
-    if p[1] - y < header || w <= 0.0 || h <= header {
-        return Some(Dock::Into(anchor));
-    }
-    let u = (p[0] - x) / w;
-    let v = (p[1] - y - header) / (h - header);
-    let edges = [
-        (u, Edge::Left),
-        (1.0 - u, Edge::Right),
-        (v, Edge::Top),
-        (1.0 - v, Edge::Bottom),
-    ];
-    let (near, edge) = edges
-        .into_iter()
-        .fold((f32::INFINITY, Edge::Left), |best, e| {
-            if e.0 < best.0 { e } else { best }
-        });
-    Some(if near < 0.25 {
-        Dock::Split(anchor, edge)
-    } else {
-        Dock::Into(anchor)
-    })
 }
 
 /// How deep `tasks` (name, dependencies) make the graph: the longest dependency chain, in
@@ -518,11 +522,11 @@ pub fn depth<'a>(tasks: impl IntoIterator<Item = (&'a str, &'a [String])>) -> us
 
 /// The group on `edge`'s side of `from` in the laid-out `rects` (`[x, y, w, h]`): of those wholly
 /// past that side, the ones that line up with it across first, then the nearest.
-pub fn neighbour(
-    rects: &std::collections::HashMap<At, [f32; 4]>,
-    from: At,
+pub fn neighbour<K: Copy + Eq + Hash>(
+    rects: &HashMap<K, [f32; 4]>,
+    from: K,
     edge: Edge,
-) -> Option<At> {
+) -> Option<K> {
     let [fx, fy, fw, fh] = *rects.get(&from)?;
     let overlap = |a0: f32, a1: f32, b0: f32, b1: f32| (a1.min(b1) - a0.max(b0)).max(0.0);
     rects
@@ -553,46 +557,97 @@ pub fn neighbour(
         .map(|(at, _, _)| at)
 }
 
-fn group(tabs: &[PaneKind], share: f32) -> Group {
+fn group(id: u32, tabs: &[PaneKind]) -> Group {
     Group {
+        id: GroupId(id),
         tabs: tabs.to_vec(),
         active: tabs[0],
-        share,
-    }
-}
-
-fn split(start: f32, next: f32, delta: f32) -> (f32, f32) {
-    let total = start + next;
-    if total <= 2.0 * MIN_SHARE {
-        return (start, next);
-    }
-    let a = (start + delta).clamp(MIN_SHARE, total - MIN_SHARE);
-    (a, total - a)
-}
-
-fn normalize<'a>(shares: impl Iterator<Item = &'a mut f32>) {
-    let mut shares: Vec<&mut f32> = shares.collect();
-    for share in &mut shares {
-        if !share.is_finite() || **share <= 0.0 {
-            **share = MIN_SHARE;
-        }
-    }
-    let total: f32 = shares.iter().map(|s| **s).sum();
-    for share in shares {
-        *share /= total;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use rune_kit::{DockAxis, DockBranch, DockDropTarget, DockEdge, DockNode};
+
     use crate::workspace::{
-        Dock, Edge, MIN_SHARE, PaneKind, Rails, Workspace, depth, hit, neighbour,
+        Columns, Edge, GroupId, MIN_SHARE, PaneKind, Rails, Workspace, depth, neighbour,
     };
 
+    use DockBranch::{First, Second};
     use PaneKind::{
         Agent, Compare, Data, Files, Graph, History, Launch, Log, Pack, Report, Tasks, Timeline,
         Transcript,
     };
+
+    fn node(n: &DockNode<GroupId>, w: &Workspace) -> String {
+        match n {
+            DockNode::Leaf(id) => {
+                let group = w.group(*id).unwrap();
+                let tabs: Vec<_> = group.tabs.iter().map(|t| t.label()).collect();
+                format!("[{}]", tabs.join(" "))
+            }
+            DockNode::Split {
+                axis,
+                first,
+                second,
+                ..
+            } => {
+                let sep = if *axis == DockAxis::Horizontal {
+                    "|"
+                } else {
+                    "/"
+                };
+                format!("({} {sep} {})", node(first, w), node(second, w))
+            }
+        }
+    }
+
+    fn tree(w: &Workspace) -> String {
+        w.layout.root().map_or(String::new(), |root| node(root, w))
+    }
+
+    fn tabs(w: &Workspace) -> Vec<Vec<PaneKind>> {
+        w.groups().map(|g| g.tabs.clone()).collect()
+    }
+
+    fn at(w: &Workspace, kind: PaneKind) -> GroupId {
+        w.locate(kind).unwrap()
+    }
+
+    fn into(w: &Workspace, kind: PaneKind) -> DockDropTarget<GroupId> {
+        DockDropTarget::Leaf {
+            pane: at(w, kind),
+            edge: DockEdge::Center,
+        }
+    }
+
+    fn onto(w: &Workspace, kind: PaneKind, edge: DockEdge) -> DockDropTarget<GroupId> {
+        DockDropTarget::Leaf {
+            pane: at(w, kind),
+            edge,
+        }
+    }
+
+    fn columns(text: &str) -> Workspace {
+        Workspace::from(toml::from_str::<Columns>(text).unwrap())
+    }
+
+    fn ratio(w: &Workspace, path: &[DockBranch]) -> f32 {
+        w.layout.split_ratio(path).unwrap()
+    }
+
+    fn every_group_is_a_leaf(w: &Workspace) {
+        let leaves: Vec<GroupId> = w.layout.panes().into_iter().copied().collect();
+        let mut groups: Vec<GroupId> = w.groups.iter().map(|g| g.id).collect();
+        let mut sorted = leaves.clone();
+        sorted.sort_by_key(|id| id.0);
+        groups.sort_by_key(|id| id.0);
+        assert_eq!(sorted, groups, "groups and leaves match one to one");
+        for group in &w.groups {
+            assert!(!group.tabs.is_empty());
+            assert!(group.tabs.contains(&group.active));
+        }
+    }
 
     #[test]
     fn a_neighbour_is_the_nearest_group_on_that_side_lined_up_first() {
@@ -626,40 +681,21 @@ mod tests {
         assert_eq!(go((9, 9), Edge::Left), None);
     }
 
-    fn tabs(w: &Workspace) -> Vec<Vec<Vec<PaneKind>>> {
-        w.columns
-            .iter()
-            .map(|c| c.groups.iter().map(|g| g.tabs.clone()).collect())
-            .collect()
-    }
-
-    fn sums_to_one(w: &Workspace) {
-        let cols: f32 = w.columns.iter().map(|c| c.share).sum();
-        assert!((cols - 1.0).abs() < 1e-5, "columns sum {cols}");
-        for c in &w.columns {
-            let groups: f32 = c.groups.iter().map(|g| g.share).sum();
-            assert!((groups - 1.0).abs() < 1e-5, "groups sum {groups}");
-        }
-    }
-
     #[test]
     fn the_default_stacks_the_graph_over_the_tasks_beside_the_log() {
         let w = Workspace::for_depth(3);
         assert_eq!(
-            tabs(&w),
-            vec![
-                vec![
-                    vec![Graph, Timeline],
-                    vec![Tasks, Compare, Pack, History, Launch]
-                ],
-                vec![vec![Log, Data, Files, Transcript]]
-            ]
+            tree(&w),
+            "(([Graph Timeline] / [Tasks Compare Pack History Launch]) | [Log Data Files Transcript])"
         );
-        sums_to_one(&w);
+        assert!((ratio(&w, &[]) - 0.56).abs() < 1e-6);
+        every_group_is_a_leaf(&w);
         assert_eq!(
             w.closed().collect::<Vec<_>>(),
             vec![Agent, Report, PaneKind::Terminal]
         );
+        assert!(w.showing(Graph) && w.showing(Tasks) && w.showing(Log));
+        assert!(!w.showing(Timeline));
     }
 
     #[test]
@@ -696,7 +732,7 @@ mod tests {
 
     #[test]
     fn a_deeper_graph_gets_a_taller_pane_within_bounds() {
-        let share = |d| Workspace::for_depth(d).columns[0].groups[0].share;
+        let share = |d| ratio(&Workspace::for_depth(d), &[First]);
         assert!(share(1) < share(4));
         assert!(share(4) < share(6));
         assert!((share(0) - 0.22).abs() < 1e-6);
@@ -725,115 +761,150 @@ mod tests {
     #[test]
     fn docking_into_a_group_adds_a_tab_and_shows_it() {
         let mut w = Workspace::for_depth(2);
-        w.dock(Log, Dock::Into(Tasks));
+        let target = into(&w, Tasks);
+        w.dock(Log, &target);
         assert_eq!(
-            tabs(&w),
-            vec![
-                vec![
-                    vec![Graph, Timeline],
-                    vec![Tasks, Compare, Pack, History, Launch, Log]
-                ],
-                vec![vec![Data, Files, Transcript]]
-            ]
+            tree(&w),
+            "(([Graph Timeline] / [Tasks Compare Pack History Launch Log]) | [Data Files Transcript])"
         );
-        assert_eq!(w.columns[0].groups[1].active, Log);
-        sums_to_one(&w);
+        assert!(w.showing(Log) && w.showing(Data));
+        every_group_is_a_leaf(&w);
     }
 
     #[test]
-    fn splitting_an_edge_makes_a_new_group_or_column_from_half_the_target() {
+    fn splitting_an_edge_makes_a_new_group_from_half_the_target() {
         let mut w = Workspace::for_depth(2);
-        let tasks_share = w.columns[0].groups[1].share;
-        w.dock(Pack, Dock::Split(Tasks, Edge::Bottom));
+        let target = onto(&w, Tasks, DockEdge::Bottom);
+        w.dock(Pack, &target);
         assert_eq!(
-            tabs(&w)[0],
-            vec![
-                vec![Graph, Timeline],
-                vec![Tasks, Compare, History, Launch],
-                vec![Pack]
-            ]
+            tree(&w),
+            "(([Graph Timeline] / ([Tasks Compare History Launch] / [Pack])) | [Log Data Files Transcript])"
         );
-        assert!((w.columns[0].groups[2].share - tasks_share / 2.0).abs() < 1e-6);
-        sums_to_one(&w);
+        assert!((ratio(&w, &[First, Second]) - 0.5).abs() < 1e-6);
+        assert!(w.showing(Pack));
 
-        w.dock(Graph, Dock::Split(Log, Edge::Right));
+        let target = onto(&w, Log, DockEdge::Right);
+        w.dock(Graph, &target);
         assert_eq!(
-            tabs(&w),
-            vec![
-                vec![
-                    vec![Timeline],
-                    vec![Tasks, Compare, History, Launch],
-                    vec![Pack]
-                ],
-                vec![vec![Log, Data, Files, Transcript]],
-                vec![vec![Graph]]
-            ]
+            tree(&w),
+            "(([Timeline] / ([Tasks Compare History Launch] / [Pack])) | ([Log Data Files Transcript] | [Graph]))"
         );
-        sums_to_one(&w);
 
-        w.dock(Launch, Dock::Split(Tasks, Edge::Left));
-        assert_eq!(tabs(&w)[0], vec![vec![Launch]]);
-        sums_to_one(&w);
+        let target = onto(&w, Tasks, DockEdge::Left);
+        w.dock(Launch, &target);
+        assert_eq!(
+            tree(&w),
+            "(([Timeline] / (([Launch] | [Tasks Compare History]) / [Pack])) | ([Log Data Files Transcript] | [Graph]))"
+        );
+        every_group_is_a_leaf(&w);
     }
 
     #[test]
     fn splitting_a_pane_off_its_own_group_works_but_a_lone_pane_stays_put() {
         let mut w = Workspace::for_depth(2);
-        w.dock(Pack, Dock::Split(Pack, Edge::Top));
+        let target = onto(&w, Pack, DockEdge::Top);
+        w.dock(Pack, &target);
         assert_eq!(
-            tabs(&w)[0],
-            vec![
-                vec![Graph, Timeline],
-                vec![Pack],
-                vec![Tasks, Compare, History, Launch]
-            ]
+            tree(&w),
+            "(([Graph Timeline] / ([Pack] / [Tasks Compare History Launch])) | [Log Data Files Transcript])"
         );
         let before = w.clone();
-        w.dock(Pack, Dock::Split(Pack, Edge::Left));
+        let target = onto(&w, Pack, DockEdge::Left);
+        w.dock(Pack, &target);
         assert_eq!(w, before);
-        w.dock(Graph, Dock::Into(Timeline));
-        assert_eq!(tabs(&w), tabs(&before));
-        assert_eq!(w.columns[0].groups[0].active, Graph);
+        w.activate(Timeline);
+        let target = into(&w, Timeline);
+        w.dock(Graph, &target);
+        assert_eq!(tree(&w), tree(&before));
+        assert!(w.showing(Graph));
+        every_group_is_a_leaf(&w);
+    }
+
+    #[test]
+    fn a_pane_dropped_on_the_workspace_border_takes_a_quarter_of_that_side() {
+        let mut w = Workspace::for_depth(2);
+        w.dock(Data, &DockDropTarget::Outer(DockEdge::Bottom));
+        assert_eq!(
+            tree(&w),
+            "((([Graph Timeline] / [Tasks Compare Pack History Launch]) | [Log Files Transcript]) / [Data])"
+        );
+        assert!((ratio(&w, &[]) - 0.75).abs() < 1e-6);
+        w.dock(Data, &DockDropTarget::Outer(DockEdge::Left));
+        assert!(tree(&w).starts_with("([Data] | "));
+        assert!((ratio(&w, &[]) - 0.25).abs() < 1e-6);
+        every_group_is_a_leaf(&w);
+
+        let before = w.clone();
+        w.dock(Data, &DockDropTarget::Outer(DockEdge::Center));
+        w.dock(Data, &DockDropTarget::Empty);
+        assert_eq!(w, before);
+
+        for kind in PaneKind::ALL {
+            if kind != Data {
+                w.close(kind);
+            }
+        }
+        let alone = w.clone();
+        w.dock(Data, &DockDropTarget::Outer(DockEdge::Right));
+        assert_eq!(w, alone, "the only pane has no border to move to");
+    }
+
+    #[test]
+    fn a_drop_on_a_group_that_is_gone_changes_nothing() {
+        let mut w = Workspace::for_depth(2);
+        let before = w.clone();
+        let gone = GroupId(99);
+        w.dock(
+            Log,
+            &DockDropTarget::Leaf {
+                pane: gone,
+                edge: DockEdge::Center,
+            },
+        );
+        w.dock(
+            Log,
+            &DockDropTarget::Leaf {
+                pane: gone,
+                edge: DockEdge::Left,
+            },
+        );
+        w.dock(Agent, &into(&before, Log));
+        assert_eq!(w, before);
     }
 
     #[test]
     fn closing_folds_space_back_and_never_closes_the_last_pane() {
         let mut w = Workspace::for_depth(2);
-        w.close(Log);
-        w.close(Data);
-        w.close(Files);
-        w.close(Transcript);
-        assert_eq!(w.columns.len(), 1);
-        sums_to_one(&w);
-        w.close(Timeline);
-        w.close(Graph);
-        w.close(Pack);
-        w.close(Launch);
-        w.close(Compare);
-        w.close(History);
-        w.close(Tasks);
-        assert_eq!(tabs(&w), vec![vec![vec![Tasks]]]);
+        for kind in [Log, Data, Files, Transcript] {
+            w.close(kind);
+        }
+        assert_eq!(
+            tree(&w),
+            "([Graph Timeline] / [Tasks Compare Pack History Launch])"
+        );
+        for kind in [Timeline, Graph, Pack, Launch, Compare, History, Tasks] {
+            w.close(kind);
+        }
+        assert_eq!(tree(&w), "[Tasks]");
         assert_eq!(w.closed().count(), 13);
         w.activate(Log);
-        assert_eq!(tabs(&w), vec![vec![vec![Tasks, Log]]]);
-        assert_eq!(w.columns[0].groups[0].active, Log);
+        assert_eq!(tree(&w), "[Tasks Log]");
+        assert!(w.showing(Log));
+        every_group_is_a_leaf(&w);
     }
 
     #[test]
     fn the_report_opens_beside_the_files_or_in_the_first_group() {
         let mut w = Workspace::for_depth(2);
         w.activate(Report);
-        assert_eq!(
-            tabs(&w)[1],
-            vec![vec![Log, Data, Files, Transcript, Report]]
-        );
+        assert_eq!(tabs(&w)[2], vec![Log, Data, Files, Transcript, Report]);
         assert!(w.showing(Report));
-        sums_to_one(&w);
         w.close(Report);
         w.close(Files);
         w.activate(Report);
-        assert_eq!(tabs(&w)[0][0], vec![Graph, Timeline, Report]);
+        assert_eq!(tabs(&w)[0], vec![Graph, Timeline, Report]);
         assert!(w.showing(Report));
+        every_group_is_a_leaf(&w);
     }
 
     #[test]
@@ -842,52 +913,46 @@ mod tests {
         w.close(Data);
         assert!(!w.showing(Data));
         w.activate(Data);
-        assert_eq!(tabs(&w)[1], vec![vec![Log, Files, Transcript, Data]]);
+        assert_eq!(tabs(&w)[2], vec![Log, Files, Transcript, Data]);
         assert!(w.showing(Data) && !w.showing(Log));
-        w.close(Data);
-        w.close(Files);
-        w.close(Log);
-        w.close(Transcript);
+        for kind in [Data, Files, Log, Transcript] {
+            w.close(kind);
+        }
         w.activate(Data);
         assert_eq!(
-            tabs(&w),
-            vec![vec![
-                vec![Graph, Timeline, Data],
-                vec![Tasks, Compare, Pack, History, Launch]
-            ]]
+            tree(&w),
+            "([Graph Timeline Data] / [Tasks Compare Pack History Launch])"
         );
+        every_group_is_a_leaf(&w);
     }
 
     #[test]
     fn the_agent_opens_under_the_pack_and_docks_like_any_pane() {
         let mut w = Workspace::for_depth(2);
-        let pack = w.columns[0].groups[1].share;
         w.activate(Agent);
         assert_eq!(
-            tabs(&w)[0],
-            vec![
-                vec![Graph, Timeline],
-                vec![Tasks, Compare, Pack, History, Launch],
-                vec![Agent]
-            ]
+            tree(&w),
+            "(([Graph Timeline] / ([Tasks Compare Pack History Launch] / [Agent])) | [Log Data Files Transcript])"
         );
+        assert!((ratio(&w, &[First, Second]) - 0.5).abs() < 1e-6);
         assert!(w.showing(Agent));
-        assert_eq!(w.columns[0].groups[2].share, pack / 2.0);
-        sums_to_one(&w);
+        let before = w.clone();
         w.activate(Agent);
-        assert_eq!(tabs(&w)[0].len(), 3);
-        w.dock(Agent, Dock::Split(Log, Edge::Right));
-        assert_eq!(tabs(&w)[2], vec![vec![Agent]]);
-        assert_eq!(tabs(&w)[0].len(), 2);
-        sums_to_one(&w);
+        assert_eq!(w, before);
+        let target = onto(&w, Log, DockEdge::Right);
+        w.dock(Agent, &target);
+        assert_eq!(
+            tree(&w),
+            "(([Graph Timeline] / [Tasks Compare Pack History Launch]) | ([Log Data Files Transcript] | [Agent]))"
+        );
         w.close(Agent);
-        assert_eq!(tabs(&w), tabs(&Workspace::for_depth(2)));
-        sums_to_one(&w);
+        assert_eq!(tree(&w), tree(&Workspace::for_depth(2)));
+        every_group_is_a_leaf(&w);
 
         let mut w = Workspace::for_depth(2);
         w.close(Pack);
         w.activate(Agent);
-        assert_eq!(tabs(&w)[0][0], vec![Graph, Timeline, Agent]);
+        assert_eq!(tabs(&w)[0], vec![Graph, Timeline, Agent]);
     }
 
     #[test]
@@ -895,27 +960,77 @@ mod tests {
         let mut w = Workspace::for_depth(2);
         w.activate(Pack);
         w.close(Pack);
-        assert_eq!(w.columns[0].groups[1].active, Tasks);
+        assert!(w.showing(Tasks));
     }
 
     #[test]
-    fn resizing_trades_share_between_neighbours_and_keeps_a_floor() {
+    fn resizing_keeps_a_floor_and_a_double_press_evens_the_split() {
         let mut w = Workspace::for_depth(2);
-        let (a, b) = (w.columns[0].share, w.columns[1].share);
-        w.resize_columns(0, (a, b), 0.1);
-        assert!((w.columns[0].share - (a + 0.1)).abs() < 1e-6);
-        sums_to_one(&w);
-        w.resize_columns(0, (a, b), 5.0);
-        assert!((w.columns[1].share - MIN_SHARE).abs() < 1e-6);
-        let (g0, g1) = (w.columns[0].groups[0].share, w.columns[0].groups[1].share);
-        w.resize_groups(0, 0, (g0, g1), -5.0);
-        assert!((w.columns[0].groups[0].share - MIN_SHARE).abs() < 1e-6);
-        sums_to_one(&w);
+        w.resize(&[], 0.7);
+        assert!((ratio(&w, &[]) - 0.7).abs() < 1e-6);
+        w.resize(&[], 5.0);
+        assert!((ratio(&w, &[]) - (1.0 - MIN_SHARE)).abs() < 1e-6);
+        w.resize(&[First], -5.0);
+        assert!((ratio(&w, &[First]) - MIN_SHARE).abs() < 1e-6);
+        w.even(&[First]);
+        assert!((ratio(&w, &[First]) - 0.5).abs() < 1e-6);
         let before = w.clone();
-        w.resize_columns(1, (0.5, 0.5), 0.1);
-        w.resize_groups(1, 0, (0.5, 0.5), 0.1);
-        w.resize_groups(9, 0, (0.5, 0.5), 0.1);
+        w.resize(&[Second], 0.3);
+        w.resize(&[First, First, First], 0.3);
         assert_eq!(w, before);
+    }
+
+    #[test]
+    fn a_column_layout_from_disk_becomes_a_split_tree() {
+        let text = r#"
+            [[columns]]
+            share = 0.6
+            [[columns.groups]]
+            tabs = ["graph"]
+            active = "graph"
+            share = 0.25
+            [[columns.groups]]
+            tabs = ["tasks", "pack"]
+            active = "pack"
+            share = 0.75
+            [[columns]]
+            share = 0.4
+            [[columns.groups]]
+            tabs = ["log"]
+            active = "log"
+            share = 1.0
+        "#;
+        let w = columns(text).repaired().unwrap();
+        assert_eq!(tree(&w), "(([Graph] / [Tasks Pack]) | [Log])");
+        assert!((ratio(&w, &[]) - 0.6).abs() < 1e-6);
+        assert!((ratio(&w, &[First]) - 0.25).abs() < 1e-6);
+        assert!(w.showing(Pack));
+        every_group_is_a_leaf(&w);
+
+        let three = r#"
+            [[columns]]
+            share = 1.0
+            [[columns.groups]]
+            tabs = ["graph"]
+            active = "graph"
+            share = 1.0
+            [[columns]]
+            share = 1.0
+            [[columns.groups]]
+            tabs = ["tasks"]
+            active = "tasks"
+            share = 1.0
+            [[columns]]
+            share = 2.0
+            [[columns.groups]]
+            tabs = ["log"]
+            active = "log"
+            share = 1.0
+        "#;
+        let w = columns(three).repaired().unwrap();
+        assert_eq!(tree(&w), "([Graph] | ([Tasks] | [Log]))");
+        assert!((ratio(&w, &[]) - 0.25).abs() < 1e-6);
+        assert!((ratio(&w, &[Second]) - 1.0 / 3.0).abs() < 1e-6);
     }
 
     #[test]
@@ -932,44 +1047,49 @@ mod tests {
             active = "pack"
             share = 1.0
             [[columns]]
-            share = 1.0
+            share = 0.0
             [[columns.groups]]
             tabs = ["tasks"]
             active = "tasks"
             share = 0.0
         "#;
-        let w: Workspace = toml::from_str(text).unwrap();
-        let w = w.repaired().unwrap();
-        assert_eq!(tabs(&w), vec![vec![vec![Log, Tasks]]]);
-        assert_eq!(w.columns[0].groups[0].active, Log);
-        sums_to_one(&w);
-        let empty: Workspace = toml::from_str("columns = []").unwrap();
-        assert_eq!(empty.repaired(), None);
-    }
+        let w = columns(text).repaired().unwrap();
+        assert_eq!(tree(&w), "[Log Tasks]");
+        assert!(w.showing(Log));
+        every_group_is_a_leaf(&w);
+        assert_eq!(columns("columns = []").repaired(), None);
 
-    #[test]
-    fn a_drop_point_picks_a_tab_bar_middle_or_edge() {
-        let w = Workspace::for_depth(2);
-        let groups = [
-            ((0, 0), [0.0, 0.0, 400.0, 200.0]),
-            ((1, 0), [410.0, 0.0, 300.0, 400.0]),
-        ];
-        let at = |x, y| hit(&w, &groups, 30.0, [x, y]);
-        assert_eq!(at(200.0, 10.0), Some(Dock::Into(Graph)));
-        assert_eq!(at(10.0, 10.0), Some(Dock::Into(Graph)));
-        assert_eq!(at(200.0, 115.0), Some(Dock::Into(Graph)));
-        assert_eq!(at(20.0, 115.0), Some(Dock::Split(Graph, Edge::Left)));
-        assert_eq!(at(390.0, 115.0), Some(Dock::Split(Graph, Edge::Right)));
-        assert_eq!(at(200.0, 40.0), Some(Dock::Split(Graph, Edge::Top)));
-        assert_eq!(at(200.0, 195.0), Some(Dock::Split(Graph, Edge::Bottom)));
-        assert_eq!(at(560.0, 380.0), Some(Dock::Split(Log, Edge::Bottom)));
-        assert_eq!(at(405.0, 100.0), None);
-        assert_eq!(at(560.0, 500.0), None);
+        let mut stray = Workspace::for_depth(2);
+        stray.groups.push(crate::workspace::group(7, &[Agent]));
+        stray.groups[0].tabs.push(Log);
+        stray.layout.maximize(GroupId(0));
+        let text = toml::to_string(&stray).unwrap();
+        let w = toml::from_str::<Workspace>(&text)
+            .unwrap()
+            .repaired()
+            .unwrap();
+        assert_eq!(
+            tree(&w),
+            "(([Graph Timeline Log] / [Tasks Compare Pack History Launch]) | [Data Files Transcript])"
+        );
+        assert_eq!(w.layout.maximized(), None);
+        assert!(w.closed().any(|kind| kind == Agent));
+        every_group_is_a_leaf(&w);
+
+        let mut orphan = Workspace::for_depth(2);
+        orphan.groups.retain(|group| group.id != GroupId(2));
+        let w = orphan.repaired().unwrap();
+        assert_eq!(
+            tree(&w),
+            "([Graph Timeline] / [Tasks Compare Pack History Launch])"
+        );
     }
 
     #[test]
     fn a_layout_round_trips_through_toml() {
-        let w = Workspace::for_depth(4);
+        let mut w = Workspace::for_depth(4);
+        w.activate(Agent);
+        w.dock(Files, &DockDropTarget::Outer(DockEdge::Top));
         let text = toml::to_string(&w).unwrap();
         assert_eq!(toml::from_str::<Workspace>(&text).unwrap(), w);
     }

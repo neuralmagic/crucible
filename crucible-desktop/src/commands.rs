@@ -179,12 +179,15 @@ impl App {
             .pane_focus
             .and_then(|kind| workspace.locate(kind))
             .or_else(|| workspace.locate(PaneKind::Tasks))
-            .unwrap_or((0, 0));
+            .or_else(|| workspace.groups().next().map(|group| group.id));
+        let Some(from) = from else {
+            return;
+        };
         if self.pane_focus.is_none() {
             self.pane_focus = workspace.group(from).map(|g| g.active);
             return;
         }
-        if let Some(to) = neighbour(&self.geometry.groups, from, edge) {
+        if let Some(to) = neighbour(&self.group_rects, from, edge) {
             self.pane_focus = workspace.group(to).map(|g| g.active);
         }
     }

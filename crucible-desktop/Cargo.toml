@@ -15,7 +15,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rune = { path = "../vendor/rune/crates/rune" }
-rune-kit = { path = "../vendor/rune/crates/rune-kit", default-features = false, features = ["markdown", "mermaid", "syntax"] }
+rune-kit = { path = "../vendor/rune/crates/rune-kit", default-features = false, features = ["markdown", "mermaid", "serde", "syntax"] }
 rune-mermaid = { path = "../vendor/rune/crates/rune-mermaid" }
 rune-theme-opencode = { path = "../vendor/rune/themes/opencode" }
 rune-mac = { path = "../vendor/rune/crates/rune-mac" }
