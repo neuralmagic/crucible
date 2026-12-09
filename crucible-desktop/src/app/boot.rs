@@ -16,22 +16,36 @@ use rune::{TextEdit, Tx, Waker};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-fn repo_from_args() -> Option<PathBuf> {
-    let args = rune::extra_args();
+pub(crate) fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    let flag = format!("--{name}");
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        if arg == "--repo" {
-            return args.next().map(PathBuf::from);
+        if *arg == flag {
+            return args.next().map(String::as_str);
         }
-        if let Some(path) = arg.strip_prefix("--repo=") {
-            return Some(PathBuf::from(path));
+        if let Some(value) = arg
+            .strip_prefix(&flag)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
+            return Some(value);
         }
     }
     None
 }
 
+fn viewing(args: &[String]) -> Option<report::Source> {
+    let path = |name| arg(args, name).map(PathBuf::from);
+    Some(report::Source::fixtures(
+        &path("view")?,
+        path("files"),
+        path("runs"),
+    ))
+}
+
 pub(crate) fn init() -> App {
-    let repo = repo_from_args().unwrap_or_else(model::default_repo);
+    let args = rune::extra_args();
+    let repo = arg(args, "repo").map_or_else(model::default_repo, PathBuf::from);
+    let viewing = viewing(args);
     let settings = SETTINGS.get().cloned().unwrap_or_else(Settings::load);
     let (keymap, keys_refused) = keymap::Keymap::new(&settings.keys);
     let editor_command = TextEdit::new(&settings.editor_command);
@@ -59,11 +73,12 @@ pub(crate) fn init() -> App {
     let keeper = target.start(&repo, profile::supervise::supervisor);
     let net = net::Net::start();
     let remote = remote::Remote::new(target.clone(), &net, settings.drafts_root(), None);
-    App {
+    let mut app = App {
         repo: repo.display().to_string(),
         remote,
         run: RunView::default(),
-        local: Client::spawn(repo),
+        viewing: viewing.is_some(),
+        local: Client::spawn(repo, viewing),
         local_seen: 0,
         lsp: lsp::Lsp::spawn(),
         lsp_seen: 0,
@@ -164,6 +179,18 @@ pub(crate) fn init() -> App {
         flight: None,
         local_error: None,
         act_as_refused: None,
+    };
+    if app.viewing {
+        app.backend = Backend::Local;
+        reveal(&mut app, PaneKind::Report);
+    }
+    app
+}
+
+fn reveal(app: &mut App, kind: PaneKind) {
+    match &mut app.layout {
+        Some(layout) => layout.activate(kind),
+        None => app.shown.push(kind),
     }
 }
 
@@ -196,15 +223,23 @@ pub(crate) fn setup(app: &mut App, waker: Waker) {
     app.check_release();
 }
 
+const HEADLESS_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Nothing here touches a file, a process or the network: the workers own all of that and wake the
-/// loop once per finished snapshot.
+/// loop once per finished snapshot. A headless run waits for the local worker instead, so a
+/// snapshot draws what it was asked for rather than how far the worker got.
 pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = app.ignition.tick(clock);
     if app.afterglows.tick(clock) {
         tx.animated();
         changed = true;
     }
-    if let Some((version, snapshot)) = app.local.take(app.local_seen) {
+    let local = if rune::is_headless() && app.owes_local() {
+        app.local.wait(app.local_seen, HEADLESS_WAIT)
+    } else {
+        app.local.take(app.local_seen)
+    };
+    if let Some((version, snapshot)) = local {
         app.local_seen = version;
         app.apply_local(snapshot);
         changed = true;
@@ -326,10 +361,7 @@ pub(crate) fn scene_tab(app: &mut App) {
         .find(|kind| kind.label().eq_ignore_ascii_case(&tab))
     {
         app.settings.view_plugins |= kind == PaneKind::Report;
-        match &mut app.layout {
-            Some(layout) => layout.activate(kind),
-            None => app.shown.push(kind),
-        }
+        reveal(app, kind);
     }
 }
 
@@ -340,5 +372,48 @@ pub(crate) fn open_link(app: &mut App, url: &str, _tx: &mut Tx) {
     if let Some(link) = Link::parse(url) {
         app.follow(&link);
         notify::bring_to_front();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use crate::app::boot::{arg, viewing};
+    use crate::report::Source;
+
+    fn args(given: &[&str]) -> Vec<String> {
+        given.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn an_argument_is_read_spaced_or_joined_and_by_its_whole_name() {
+        let given = args(&["--repo", "/r", "--view=pack", "--viewer", "x", "--files"]);
+        assert_eq!(arg(&given, "repo"), Some("/r"));
+        assert_eq!(arg(&given, "view"), Some("pack"));
+        assert_eq!(arg(&given, "viewer"), Some("x"));
+        assert_eq!(arg(&given, "files"), None, "no value after it");
+        assert_eq!(arg(&given, "runs"), None);
+        assert_eq!(arg(&args(&["--viewx=1"]), "view"), None);
+    }
+
+    #[test]
+    fn view_names_the_pack_and_files_and_runs_what_it_draws_from() {
+        assert_eq!(viewing(&args(&["--files", "f"])), None, "no pack named");
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().to_str().unwrap();
+        assert_eq!(
+            viewing(&args(&["--view", pack])),
+            Some(Source::run(Path::new(pack))),
+            "a pack without fixtures draws its run's files"
+        );
+        assert_eq!(
+            viewing(&args(&["--view", pack, "--files", "f", "--runs=r.json"])),
+            Some(Source {
+                pack: PathBuf::from(pack),
+                captured: PathBuf::from("f"),
+                runs: Some(PathBuf::from("r.json")),
+            })
+        );
     }
 }

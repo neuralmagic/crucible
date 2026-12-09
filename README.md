@@ -187,6 +187,20 @@ controller uses your own login: the account you linked, or else `gh` and `glab`.
 pipeline (`just calls-example`, `just calls-gitlab-example`). [`examples/konflux-pr`](examples/konflux-pr)
 pushes a pull request and watches the Konflux builds it starts (`just konflux-example konflux-pr`).
 
+## Pack views
+
+A pack can ship a view of its own results: a plugin in its `ui/` folder, written in TypeScript
+or in Rust compiled to WebAssembly. The desktop app gives it the files the run's tasks captured
+and draws the tables, charts and diagrams it returns in the Report pane. It can also draw every
+launch of the playbook on the runs page. Pack views are off until **Settings → Views → Allow external
+reports** is turned on.
+
+A view is built against fixture files in the pack's `ui/fixtures/`, with no run:
+`just view-dev examples/report` opens it in a window that redraws on save, and
+`just view-snap examples/report report.png` writes a screenshot. See
+[Pack views](docs/view-plugins.md) and [`examples/report`](examples/report),
+[`examples/report-ts`](examples/report-ts) and [`examples/stack`](examples/stack).
+
 ## Requirements
 
 To build Crucible, you need:
@@ -598,6 +612,7 @@ Common loop options are `--iterations`, `--wide`, `--wide-keep`, `--max-cost`, `
 | `crux/` | CLI and MCP tool library for the controller API. |
 | `capability/` | The image capability vocabulary that the controller and the image feedstock share. |
 | `crucible-contract/` | Shared wire types for events, identities, sessions, and artifacts. |
+| `crucible-view/` | The components a pack's view plugin returns, and the checks the app runs on them. |
 | `crucible-vcs/` | Git-backed workspace and history operations. |
 | `crucible-harness/` | Harness stream processing and telemetry. |
 | `crucible-broker/` | Host-side operations that the broker performs for sandboxed agents. |

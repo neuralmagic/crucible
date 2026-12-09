@@ -192,6 +192,11 @@ plugin, so it is off by default: `Allow external reports` in Settings, or `view_
 config, adds the Report pane and the runs page's Report tab. A headless scene that names the
 report tab, or `CRUCIBLE_VIEW_PLUGIN`, turns it on for that run.
 
+`--view <pack>` opens one pack from any folder and shows its view alone, drawn from the files in
+its `ui/fixtures/` with no run (`--files <dir>` for another folder, `--runs <file>` for its runs
+view). It starts from the default settings and saves none. `just view-dev` and `just view-snap`
+wrap it; see [Pack views](../docs/view-plugins.md#developing-against-fixtures).
+
 ![the Panes menu](docs/panes.png)
 
 The list beside the content of the Pack, Files and History panes drags by the handle between
@@ -427,6 +432,7 @@ CRUCIBLE_LIVE_SCENE=<playbook id> cargo run -- --scene live --snap /tmp/live.png
 CRUCIBLE_LIVE_SCENE=<playbook id> CRUCIBLE_TAB=pack cargo run -- --scene live --snap /tmp/pack.png --at 200
 CRUCIBLE_LINK='crucible-playbooks://playbook/<id>/launch/<launch key>' CRUCIBLE_TAB=files \
   CRUCIBLE_FILE=report/summary.md cargo run -- --scene live --snap /tmp/files.png --at 200
+cargo run -- --view ../examples/report --snap /tmp/report.png --crop viewed --at 1   # a pack's view from its fixtures
 cargo run -- --scene local --chrome --snap /tmp/chrome.png   # draws the window buttons
 cargo run -- --tree /tmp/playbooks.json --scene local
 cargo test

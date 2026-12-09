@@ -12,7 +12,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -22,7 +22,7 @@ use rune::Waker;
 use crate::logline::LogLine;
 use crate::pack::PackFiles;
 use crate::preview::Preview;
-use crate::report::Asked;
+use crate::report::{Asked, Source};
 use crate::session::{RunFold, TaskView};
 
 const LOG: &str = "state/session.jsonl";
@@ -138,7 +138,13 @@ pub enum Request {
 /// The UI-side handle. Dropping it stops the client thread.
 pub struct Client {
     tx: Sender<Request>,
-    shared: Arc<Mutex<Shared>>,
+    board: Arc<Board>,
+}
+
+/// What the worker publishes, and the signal it gives each time it does.
+struct Board {
+    shared: Mutex<Shared>,
+    published: Condvar,
 }
 
 struct Shared {
@@ -148,21 +154,24 @@ struct Shared {
 }
 
 impl Client {
-    pub fn spawn(repo: PathBuf) -> Self {
+    pub fn spawn(repo: PathBuf, viewing: Option<Source>) -> Self {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Mutex::new(Shared {
-            snapshot: Snapshot::default(),
-            version: 0,
-            waker: None,
-        }));
-        let worker = Arc::clone(&shared);
+        let board = Arc::new(Board {
+            shared: Mutex::new(Shared {
+                snapshot: Snapshot::default(),
+                version: 0,
+                waker: None,
+            }),
+            published: Condvar::new(),
+        });
+        let worker = Arc::clone(&board);
         if crate::LOCAL_PACKS
             && let Err(error) = std::thread::Builder::new()
                 .name("crucible-playbooks".into())
-                .spawn(move || run_client(repo, rx, worker))
+                .spawn(move || run_client(repo, viewing, rx, worker))
         {
             publish(
-                &shared,
+                &board,
                 Snapshot {
                     packs: Vec::new(),
                     error: Some(format!("starting the local worker: {error}")),
@@ -170,11 +179,11 @@ impl Client {
                 },
             );
         }
-        Client { tx, shared }
+        Client { tx, board }
     }
 
     pub fn set_waker(&self, waker: Waker) {
-        if let Ok(mut shared) = self.shared.lock() {
+        if let Ok(mut shared) = self.board.shared.lock() {
             shared.waker = Some(waker);
         }
     }
@@ -194,16 +203,26 @@ impl Client {
 
     /// The newest snapshot, unless the UI has already taken this version.
     pub fn take(&self, seen: u64) -> Option<(u64, Snapshot)> {
-        let shared = self.shared.lock().ok()?;
+        let shared = self.board.shared.lock().ok()?;
+        (shared.version > seen).then(|| (shared.version, shared.snapshot.clone()))
+    }
+
+    pub fn wait(&self, seen: u64, wait: Duration) -> Option<(u64, Snapshot)> {
+        let shared = self.board.shared.lock().ok()?;
+        let (shared, _) = self
+            .board
+            .published
+            .wait_timeout_while(shared, wait, |shared| shared.version <= seen)
+            .ok()?;
         (shared.version > seen).then(|| (shared.version, shared.snapshot.clone()))
     }
 }
 
 /// Publishes and returns the elapsed labels the window will show, so a live tick only draws when
 /// a second's text actually changed.
-fn publish(shared: &Mutex<Shared>, snapshot: Snapshot) -> Vec<Option<String>> {
+fn publish(board: &Board, snapshot: Snapshot) -> Vec<Option<String>> {
     let elapsed = snapshot.elapsed();
-    let waker = match shared.lock() {
+    let waker = match board.shared.lock() {
         Ok(mut shared) => {
             shared.snapshot = snapshot;
             shared.version += 1;
@@ -211,6 +230,7 @@ fn publish(shared: &Mutex<Shared>, snapshot: Snapshot) -> Vec<Option<String>> {
         }
         Err(_) => return elapsed,
     };
+    board.published.notify_all();
     if let Some(waker) = waker {
         waker();
     }
@@ -228,7 +248,7 @@ impl Reporting {
     /// Builds the report again from `packs`; whether it changed.
     fn refresh(&mut self, packs: &[Pack], plugins: &mut crate::report::Plugins) -> bool {
         match packs.iter().find(|pack| pack.name == self.pack) {
-            Some(pack) => self.reporter.refresh(&pack.dir, &self.asked, plugins),
+            Some(pack) => self.reporter.refresh(&pack.source, &self.asked, plugins),
             None => false,
         }
     }
@@ -241,10 +261,14 @@ impl Reporting {
     }
 }
 
-fn run_client(repo: PathBuf, rx: Receiver<Request>, shared: Arc<Mutex<Shared>>) {
+fn run_client(repo: PathBuf, viewing: Option<Source>, rx: Receiver<Request>, shared: Arc<Board>) {
     let crucible = crucible_binary(&repo);
     let mut error: Option<String> = None;
-    let mut packs = load_packs(&repo).unwrap_or_else(|message| {
+    let loaded = match viewing {
+        Some(source) => Pack::viewed(source, &repo).map(|pack| vec![pack]),
+        None => load_packs(&repo),
+    };
+    let mut packs = loaded.unwrap_or_else(|message| {
         error = Some(message);
         Vec::new()
     });
@@ -339,6 +363,7 @@ struct Pack {
     budget_usd: f64,
     run: Run,
     files: PackFiles,
+    source: Source,
     /// The pack as it compiles now, redone whenever its files change.
     preview: Preview,
     started: bool,
@@ -411,10 +436,22 @@ impl Pack {
             budget_usd,
             run,
             preview: crate::preview::compile(&dir),
+            source: Source::run(&dir),
             files,
             started,
             since: None,
         })
+    }
+
+    fn viewed(source: Source, repo: &Path) -> Result<Self, String> {
+        let mut pack = Pack::load(source.pack.clone(), repo).ok_or_else(|| {
+            format!(
+                "{} holds no playbook: it needs a crucible.toml with [workflow] type = \"playbook\"",
+                source.pack.display()
+            )
+        })?;
+        pack.source = source;
+        Ok(pack)
     }
 
     fn running(&self) -> bool {
@@ -930,7 +967,7 @@ mod tests {
         .unwrap();
 
         let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
-        let client = Client::spawn(repo);
+        let client = Client::spawn(repo, None);
         let mut seen = 0;
         let live = wait_for(&client, &mut seen, "the live run", |snapshot| {
             snapshot
@@ -987,7 +1024,7 @@ printf '%s\n' '{SHUTDOWN}' >> "$d/state/session.jsonl"
         let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { std::env::set_var("CRUCIBLE_BIN", &stub) };
 
-        let client = Client::spawn(repo);
+        let client = Client::spawn(repo, None);
         let mut seen = 0;
         wait_for(&client, &mut seen, "discovery", |snapshot| {
             !snapshot.packs.is_empty()
@@ -1020,7 +1057,7 @@ printf '%s\n' '{SHUTDOWN}' >> "$d/state/session.jsonl"
         let repo = fake_repo(dir.path());
         let workflow = repo.join("examples/demo/workflow.star");
         fs::write(&workflow, "x = 1\n").unwrap();
-        let client = Client::spawn(repo);
+        let client = Client::spawn(repo, None);
         let mut seen = 0;
         let text = |snapshot: &Snapshot| {
             snapshot
@@ -1069,7 +1106,7 @@ printf '%s\n' '{SHUTDOWN}' >> "$d/state/session.jsonl"
             Some((built.pack.clone(), items.first()?.value.clone()))
         };
 
-        let client = Client::spawn(repo);
+        let client = Client::spawn(repo, None);
         let mut seen = 0;
         let found = wait_for(&client, &mut seen, "discovery", |snapshot| {
             !snapshot.packs.is_empty()
@@ -1136,7 +1173,7 @@ printf '%s\n' '{SHUTDOWN}' >> "$d/state/session.jsonl"
         let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { std::env::set_var("CRUCIBLE_BIN", &stub) };
 
-        let client = Client::spawn(repo);
+        let client = Client::spawn(repo, None);
         let mut seen = 0;
         wait_for(&client, &mut seen, "discovery", |snapshot| {
             !snapshot.packs.is_empty()
@@ -1156,5 +1193,77 @@ printf '%s\n' '{SHUTDOWN}' >> "$d/state/session.jsonl"
                 .unwrap()
                 .contains("missing --max-time")
         );
+    }
+
+    fn waited(
+        client: &Client,
+        seen: &mut u64,
+        what: &str,
+        pred: impl Fn(&Snapshot) -> bool,
+    ) -> Snapshot {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for {what}");
+            if let Some((version, snapshot)) = client.wait(*seen, left) {
+                *seen = version;
+                if pred(&snapshot) {
+                    return snapshot;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_viewed_pack_is_the_only_pack_and_draws_from_its_fixtures() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = fake_repo(dir.path());
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/report-ts");
+        let client = Client::spawn(repo, Some(Source::fixtures(&example, None, None)));
+        let mut seen = 0;
+        let listed = waited(&client, &mut seen, "the pack", |s| !s.packs.is_empty());
+        let names: Vec<&str> = listed.packs.iter().map(|pack| pack.name.as_str()).collect();
+        assert_eq!(names, ["report-ts"], "not the repo's examples");
+        assert_eq!(listed.packs[0].verdict, Verdict::NotRun);
+        assert_eq!(listed.error, None);
+
+        client.report(Some(("report-ts".into(), Asked::default())));
+        let built = waited(&client, &mut seen, "the report", |s| s.report.is_some());
+        let report = built.report.unwrap();
+        assert_eq!(report.pack, "report-ts");
+        let view = report.report.unwrap().view.clone().unwrap();
+        assert_eq!(
+            view.title,
+            "Triage: 19 to act on, 22 to spot-check, 23 to close"
+        );
+    }
+
+    #[test]
+    fn a_viewed_folder_that_is_no_playbook_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = fake_repo(dir.path());
+        let nothing = dir.path().join("nothing");
+        let client = Client::spawn(repo, Some(Source::fixtures(&nothing, None, None)));
+        let mut seen = 0;
+        let failed = waited(&client, &mut seen, "the error", |s| s.error.is_some());
+        assert!(failed.packs.is_empty());
+        assert_eq!(
+            failed.error.unwrap(),
+            format!(
+                "{} holds no playbook: it needs a crucible.toml with [workflow] type = \"playbook\"",
+                nothing.display()
+            )
+        );
+    }
+
+    #[test]
+    fn waiting_returns_once_the_worker_publishes_or_at_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::spawn(fake_repo(dir.path()), None);
+        let (version, first) = client.wait(0, Duration::from_secs(30)).unwrap();
+        assert_eq!(first.packs.len(), 1);
+        let started = Instant::now();
+        assert!(client.wait(version, Duration::from_millis(200)).is_none());
+        assert!(started.elapsed() >= Duration::from_millis(200));
     }
 }

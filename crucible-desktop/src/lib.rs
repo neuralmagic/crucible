@@ -89,6 +89,7 @@ use std::sync::OnceLock;
 
 use rune::{AppSpec, TextEdit, Waker};
 
+use crate::app::boot;
 #[cfg(not(feature = "hot"))]
 use crate::app::boot::open_link;
 use crate::app::boot::{init, poll, scene_tab, setup};
@@ -215,7 +216,13 @@ impl ReportAsk {
     /// `shown` whether the pane has a report to draw.
     fn awaited(&self, local: Option<&model::PackReport>, shown: bool) -> bool {
         match self {
-            ReportAsk::Local(pack, _) => local.is_none_or(|built| built.pack != *pack),
+            ReportAsk::Local(pack, asked) => local.is_none_or(|built| {
+                built.pack != *pack
+                    || built
+                        .report
+                        .as_ref()
+                        .is_some_and(|report| report.asked != *asked)
+            }),
             ReportAsk::Live(_) => !shown,
         }
     }
@@ -519,6 +526,7 @@ pub struct App {
     /// The plugin file that stands in for a live pack's: what `CRUCIBLE_VIEW_PLUGIN` named at
     /// start.
     view_plugin: Option<StandIn>,
+    viewing: bool,
     pub files_html_source: bool,
     pub html_preview_error: Option<String>,
     /// The workspace the user arranged; `None` lays each run out by its graph's depth.
@@ -632,7 +640,10 @@ pub fn run() {
     }
     rune::set_app_id(APP_ID);
     rune_mac::files::listen();
-    let settings = Settings::load();
+    let settings = match boot::arg(rune::extra_args(), "view") {
+        Some(_) => Settings::apart(),
+        None => Settings::load(),
+    };
     let fonts = settings::fonts(&settings);
     let _ = SETTINGS.set(settings);
     let spec = AppSpec {
@@ -897,6 +908,22 @@ mod tests {
             "a pack with no plugin has been answered"
         );
         assert!(!local.awaited(Some(&built("demo")), true));
+        let answered = |asked: report::Asked| model::PackReport {
+            pack: "demo".into(),
+            report: Some(std::sync::Arc::new(report::Report::pack(
+                asked,
+                Err("e".into()),
+            ))),
+        };
+        assert!(!local.awaited(Some(&answered(report::Asked::default())), false));
+        let moved = report::Asked {
+            turn: 1,
+            ..report::Asked::default()
+        };
+        assert!(
+            local.awaited(Some(&answered(moved)), false),
+            "built for an earlier ask"
+        );
 
         let live = ReportAsk::Live(report::Wanted {
             run: "r1".into(),

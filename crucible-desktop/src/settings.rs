@@ -222,6 +222,7 @@ pub struct Settings {
     /// Why the file on disk did not read. While set, nothing is saved over it.
     pub unreadable: Option<String>,
     path: PathBuf,
+    kept: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -284,6 +285,13 @@ impl Settings {
         Settings::load_from(config_path())
     }
 
+    pub fn apart() -> Self {
+        Settings {
+            kept: false,
+            ..Settings::built(Config::default(), None, PathBuf::new())
+        }
+    }
+
     fn load_from(path: PathBuf) -> Self {
         let (mut config, unreadable) = match read(&path) {
             Ok(config) => (config, None),
@@ -303,6 +311,10 @@ impl Settings {
                 crate::profile::tauri::from_tauri(&text, &crux_url),
             );
         }
+        Settings::built(config, unreadable, path)
+    }
+
+    fn built(config: Config, unreadable: Option<String>, path: PathBuf) -> Self {
         let tx02 = config
             .tx02_path
             .filter(|path| path.is_file())
@@ -357,6 +369,7 @@ impl Settings {
             agent: config.agent.unwrap_or_default(),
             unreadable,
             path,
+            kept: true,
         }
     }
 
@@ -675,7 +688,7 @@ impl Settings {
     }
 
     fn save(&self) {
-        if self.unreadable.is_some() {
+        if !self.kept || self.unreadable.is_some() {
             return;
         }
         let config = Config {
@@ -883,6 +896,25 @@ mod tests {
                 .unwrap()
                 .contains("check_updates = false")
         );
+    }
+
+    #[test]
+    fn settings_kept_apart_start_from_the_defaults_and_are_never_saved() {
+        let apart = Settings::apart();
+        assert!(!apart.kept);
+        assert!(!apart.view_plugins);
+        assert_eq!(apart.zoom, 1.0);
+        assert_eq!(apart.layout, None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crucible-playbooks").join("config.toml");
+        let mut settings = Settings {
+            kept: false,
+            ..Settings::load_from(path.clone())
+        };
+        settings.set_view_plugins(true);
+        settings.set_updates(false);
+        assert!(!path.exists());
     }
 
     #[test]

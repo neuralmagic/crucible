@@ -8,9 +8,9 @@ use crate::{App, Backend, Open, Page, ReportAsk, RunsTab, Selection, captured, l
 use rune::Tx;
 
 impl App {
-    /// Whether packs' views are drawn: the setting, or a plugin file named at start.
+    /// Whether packs' views are drawn: the setting, or a plugin file or pack named at start.
     pub fn views_on(&self) -> bool {
-        self.settings.view_plugins || self.view_plugin.is_some()
+        self.settings.view_plugins || self.view_plugin.is_some() || self.viewing
     }
 
     /// The task a report names, or the fan-out and instance key for `task[key]`.
@@ -295,6 +295,12 @@ impl App {
             runs.then(|| self.runs_shown.shown.play.tick(clock)),
         ];
         waits.into_iter().flatten().flatten().reduce(f64::min)
+    }
+
+    pub(crate) fn owes_local(&self) -> bool {
+        crate::LOCAL_PACKS
+            && (self.local_seen == 0
+                || matches!(self.report_sent, Some(ReportAsk::Local(..))) && self.awaits_report())
     }
 
     /// Whether a worker has been asked for a report it has not built yet.

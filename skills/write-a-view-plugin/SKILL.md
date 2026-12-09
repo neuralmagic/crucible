@@ -53,7 +53,8 @@ smaller, faster plugin and is worth it for a view that shapes a lot of data.
    `controls` and read `params` instead of building a tab per slice. When there is nothing to
    show yet, or only part of it, say so in a `note` rather than returning an error.
 4. **Build.** See below.
-5. **Look at it.** Run the pack, open the Report pane, and read every tab. See "Checking".
+5. **Look at it.** Draw it from fixtures with `just view-snap`, then from a real run's files,
+   and read every tab. See "Checking".
 6. **Stop** when the view draws from a real run's files and says what was asked.
 
 ## TypeScript or JavaScript
@@ -225,9 +226,10 @@ a launch runs. `pack_version` is the draft save a draft's launch ran.
   left out, so `runs` may be shorter than `total`. A launch that has stopped and not changed is
   not read again. A launch that cannot be read is left out too, and the view's title row says
   how many were and why the first was.
-- **Checking.** A local pack has one run, so the app shows no runs page for it. Build a
-  `RunsRequest` by hand from real captured files in a test, as `examples/report` does, and check
-  the view with `crucible-view-check --runs`. Against a controller, `CRUCIBLE_VIEW_PLUGIN=<file>`
+- **Checking.** A local pack has one run, so the app shows no runs page for it. Write the
+  launches to `ui/fixtures/runs.json` and draw them with `just view-snap <pack> runs.png
+  1300x1000 --runs <pack>/ui/fixtures/runs.json`, as `examples/report` does, and check the view
+  with `crucible-view-check --runs`. Against a controller, `CRUCIBLE_VIEW_PLUGIN=<file>`
   draws a live run and its runs page with a local plugin file in place of the pack's, and the
   view's title row says `drawn by <file>`.
 
@@ -334,24 +336,28 @@ in its config). Run the pack so its tasks capture files, then open it in the des
 the Report pane from `Panes`. A local pack keeps captured files in `state/files/<task>/<path>`, and the
 view redraws when the plugin or those files change.
 
-Headless, from `crucible-desktop/`, for a pack under the repo's `examples/`:
+Without a run, put fixture files in the pack's `ui/fixtures/<task>/<path>`, laid out as the run
+would capture them, and draw the view from them with `--view`. It needs no setting, reads and
+saves none of the user's settings, and shows the view alone:
 
 ```
-CRUCIBLE_REPO=$PWD/.. CRUCIBLE_TAB=report ./target/debug/crucible-playbooks --scene local \
-  --script clicks.json --snap report.png --at 30 --size 1700x900
+just view-snap <pack> report.png 1300x1000                 # a PNG cropped to the view
+just view-snap <pack> runs.png 1300x1000 --runs <pack>/ui/fixtures/runs.json
+just view-dev <pack>                                       # a window that redraws on save
 ```
 
-`clicks.json` picks the pack, then a tab:
+`--runs <file>` draws the runs view from a runs request's `{"runs": [...], "total": n}`, and
+`--files <dir>` reads captured files from another folder, such as a real run's `state/files`.
+The snapshot waits for the plugin, so `--at 1` is enough. To see another tab, pass a script that
+clicks it, `--script clicks.json`:
 
 ```
-[{"t": 24.0, "type": "click", "key": "pack-<pack>"},
- {"t": 26.0, "type": "click", "key": "report-tabs-<tabs id>-<label>"}]
+[{"t": 0.5, "type": "click", "key": "report-tabs-<tabs id>-<label>"}]
 ```
 
 A tab's key ends in its button text in lower case with spaces as dashes, so a tab labelled `All`
-with count 64 is `all-64`. Packs take seconds to load in a debug build; if the image shows no
-pack selected, move the clicks and `--at` later. Read the image. Do not report a view as
-working from a clean build alone.
+with count 64 is `all-64`. Read the image. Do not report a view as working from a clean build
+alone. Fixtures are committed with the pack: keep them small and leave out anything private.
 
 Without the app, check the view itself. `crucible-view-check` reads a view, or a plugin's
 answer, on standard input and applies every rule in `components.md`, and `--runs` checks a runs
