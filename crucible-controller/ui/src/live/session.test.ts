@@ -29,6 +29,18 @@ describe('parseSessionLine', () => {
     }
   });
 
+  it('reads an epilogue task\'s stage and takes anything else as iteration', () => {
+    const plan = parseSessionLine(
+      '{"kind":"plan_admitted","plan_version":1,"tasks":[{"name":"publish","kind":"report","stage":"epilogue"},{"name":"old","kind":"command"}]}',
+    );
+    expect(plan).toMatchObject({
+      tasks: [
+        { name: 'publish', stage: 'epilogue' },
+        { name: 'old', stage: 'iteration' },
+      ],
+    });
+  });
+
   it('parses a playbook plan, its task starts and its task results', () => {
     const plan = parseSessionLine(
       '{"kind":"plan_admitted","plan_version":1,"tasks":[{"name":"build","kind":"command","depends_on":[],"needs":"any","required":true,"over":"","max_fanout":0,"when":"","keyed":[]}]}',
@@ -36,7 +48,7 @@ describe('parseSessionLine', () => {
     expect(plan).toMatchObject({
       kind: 'plan_admitted',
       plan_version: 1,
-      tasks: [{ name: 'build', kind: 'command', required: true, depends_on: [] }],
+      tasks: [{ name: 'build', kind: 'command', stage: 'iteration', required: true, depends_on: [] }],
     });
 
     const started = parseSessionLine('{"kind":"task_started","task":"build","attempt":1}');

@@ -413,12 +413,33 @@ pub struct RunDetail {
     pub agent_tools: Vec<crate::runs::agent_tools::AgentTool>,
 }
 
+/// When a plan task runs: in the main graph, or once in the epilogue after it settles.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStageDto {
+    #[default]
+    Iteration,
+    Epilogue,
+}
+
+impl PlanStageDto {
+    fn from_wire(stage: &str) -> Self {
+        match stage {
+            "epilogue" => PlanStageDto::Epilogue,
+            _ => PlanStageDto::Iteration,
+        }
+    }
+}
+
 dto! {
     /// One node of a run's admitted work graph, as the engine declared it.
     pub struct PlanTaskDto: From<t: crucible_contract::session::PlanTaskWire> {
         pub name: String,
         /// `agent`, `command`, or a reducer name like `top_k`.
         pub kind: String,
+        /// The stage it runs in. Dependencies never cross stages, so an epilogue task with none
+        /// still runs after every iteration task settles.
+        pub stage: PlanStageDto = PlanStageDto::from_wire(&t.stage),
         /// The task names this one waits on — the DAG's edges.
         pub depends_on: Vec<String>,
         /// The durable agent session the task runs in; empty means a fresh turn.
@@ -1227,7 +1248,21 @@ pub(crate) fn refused(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::api::dto::*;
+
+    #[test]
+    fn a_plan_task_carries_its_stage_and_an_unknown_one_reads_as_iteration() {
+        let dto = |stage: &str| {
+            let wire: crucible_contract::session::PlanTaskWire = serde_json::from_value(
+                serde_json::json!({"name": "publish", "kind": "report", "stage": stage}),
+            )
+            .unwrap();
+            serde_json::to_value(PlanTaskDto::from(wire)).unwrap()["stage"].clone()
+        };
+        assert_eq!(dto("epilogue"), "epilogue");
+        assert_eq!(dto("iteration"), "iteration");
+        assert_eq!(dto(""), "iteration");
+    }
 
     /// The registry's wire field spellings, which the SPA's launch surface reads directly.
     #[test]

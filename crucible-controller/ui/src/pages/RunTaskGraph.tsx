@@ -41,6 +41,7 @@ export function RunTaskGraph({
     const tasks = live.plan.map((task) => ({
       name: task.name,
       kind: task.kind,
+      stage: task.stage,
       depends_on: task.depends_on,
       session: task.session,
       needs: task.needs,
