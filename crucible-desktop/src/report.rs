@@ -7,7 +7,8 @@
 //! pack's.
 //!
 //! A plugin may also draw the launches of its playbook on the runs page, from what each launch's
-//! newest run captured.
+//! newest run captured. A pack opened with `--view` draws its view from fixture files in place
+//! of a run's, or its runs view from a file of launches.
 
 pub mod play;
 pub mod shown;
@@ -37,6 +38,7 @@ const SCRIPT: &str = ".js";
 const WRITTEN: [&str; 2] = [".view.wasm", ".view.js"];
 /// Where a local run keeps the files its tasks captured, one directory per task.
 const CAPTURED: &str = "state/files";
+const FIXTURES: &str = "ui/fixtures";
 /// The most bytes of captured files one view reads.
 pub const READ_BYTES: u64 = 32 * 1024 * 1024;
 /// The most bytes one captured file a view reads may hold.
@@ -540,11 +542,10 @@ fn files_below(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
     }
 }
 
-/// The plugin a task of the local run captured most recently, and that task.
-fn written_plugin(pack: &Path) -> Option<(PathBuf, String)> {
-    let captured = pack.join(CAPTURED);
+/// The plugin a task captured most recently into `captured`, and that task.
+fn written_plugin(captured: &Path) -> Option<(PathBuf, String)> {
     let mut found = Vec::new();
-    files_below(&captured, 3, &mut found);
+    files_below(captured, 3, &mut found);
     found
         .into_iter()
         .filter(|path| {
@@ -553,16 +554,16 @@ fn written_plugin(pack: &Path) -> Option<(PathBuf, String)> {
         })
         .filter_map(|path| {
             let modified = fs::metadata(&path).ok()?.modified().ok()?;
-            let task = path.strip_prefix(&captured).ok()?.iter().next()?;
+            let task = path.strip_prefix(captured).ok()?.iter().next()?;
             Some((modified, task.to_string_lossy().into_owned(), path))
         })
         .max()
         .map(|(_, task, path)| (path, task))
 }
 
-/// Each task directory's copy of each of `inputs`, in task then input order.
-fn captured(pack: &Path, inputs: &[String]) -> Vec<(String, String, Mark)> {
-    let mut tasks: Vec<PathBuf> = fs::read_dir(pack.join(CAPTURED))
+/// Each task directory's copy of each of `inputs` in `captured`, in task then input order.
+fn captured(captured: &Path, inputs: &[String]) -> Vec<(String, String, Mark)> {
+    let mut tasks: Vec<PathBuf> = fs::read_dir(captured)
         .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
         .unwrap_or_default();
     tasks.sort();
@@ -606,6 +607,71 @@ fn build(
     run(plugin, inputs, read, asked)
 }
 
+/// The launches a runs view is drawn from without a controller: a [`RunsRequest`]'s `runs`, and
+/// its `total` when the file has one.
+#[derive(serde::Deserialize)]
+struct Launches {
+    runs: Vec<Run>,
+    total: Option<usize>,
+}
+
+fn build_runs(
+    plugin: &Loaded,
+    inputs: Option<&[String]>,
+    path: &Path,
+    asked: &Asked,
+) -> Result<View, String> {
+    let inputs = inputs.ok_or("The plugin draws no runs view.")?;
+    let text = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let launches: Launches =
+        serde_json::from_str(&text).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let total = launches.total.unwrap_or(launches.runs.len());
+    let mut runs = launches.runs;
+    runs.truncate(RUNS);
+    for run in &mut runs {
+        run.files.retain(|file| inputs.contains(&file.path));
+    }
+    readable(
+        runs.iter()
+            .flat_map(|run| run.files.iter().map(|file| file.text.len() as u64)),
+    )?;
+    run_runs(plugin, &asked.runs_request(runs, total))
+}
+
+/// What a local pack's report is drawn from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub pack: PathBuf,
+    pub captured: PathBuf,
+    pub runs: Option<PathBuf>,
+}
+
+impl Source {
+    pub fn run(pack: &Path) -> Source {
+        Source {
+            pack: pack.to_path_buf(),
+            captured: pack.join(CAPTURED),
+            runs: None,
+        }
+    }
+
+    pub fn fixtures(pack: &Path, files: Option<PathBuf>, runs: Option<PathBuf>) -> Source {
+        let fixtures = pack.join(FIXTURES);
+        let captured = files.unwrap_or_else(|| {
+            if fixtures.is_dir() {
+                fixtures
+            } else {
+                pack.join(CAPTURED)
+            }
+        });
+        Source {
+            pack: pack.to_path_buf(),
+            captured,
+            runs,
+        }
+    }
+}
+
 /// A local pack's report, built again when its plugin, the files it reads or the ask change.
 #[derive(Default)]
 pub struct Reporter {
@@ -624,12 +690,12 @@ impl Reporter {
         self.report.as_ref()
     }
 
-    /// Builds `pack`'s report for `asked`, loading its plugin through `plugins`; whether the
-    /// report changed.
-    pub fn refresh(&mut self, pack: &Path, asked: &Asked, plugins: &mut Plugins) -> bool {
-        let (file, author) = match written_plugin(pack) {
+    /// Builds the report of `source` for `asked`, loading its plugin through `plugins`;
+    /// whether the report changed.
+    pub fn refresh(&mut self, source: &Source, asked: &Asked, plugins: &mut Plugins) -> bool {
+        let (file, author) = match written_plugin(&source.captured) {
             Some((path, task)) => (Some(path), Some(task)),
-            None => (plugin_file(pack), None),
+            None => (plugin_file(&source.pack), None),
         };
         let plugin = file.and_then(|path| mark(&path));
         let reloaded = plugin != self.plugin;
@@ -659,16 +725,26 @@ impl Reporter {
             Ok(Ready {
                 loaded: plugin,
                 inputs,
-                ..
-            }) => {
-                let files = captured(pack, inputs);
-                let read: Vec<Mark> = files.iter().map(|(.., mark)| mark.clone()).collect();
-                if !reloaded && !fresh && read == self.read {
-                    return false;
+                runs_inputs,
+            }) => match &source.runs {
+                None => {
+                    let files = captured(&source.captured, inputs);
+                    let read: Vec<Mark> = files.iter().map(|(.., mark)| mark.clone()).collect();
+                    if !reloaded && !fresh && read == self.read {
+                        return false;
+                    }
+                    self.read = read;
+                    build(plugin, inputs, &files, held)
                 }
-                self.read = read;
-                build(plugin, inputs, &files, held)
-            }
+                Some(runs) => {
+                    let read: Vec<Mark> = mark(runs).into_iter().collect();
+                    if !reloaded && !fresh && read == self.read {
+                        return false;
+                    }
+                    self.read = read;
+                    build_runs(plugin, runs_inputs.as_deref(), runs, held)
+                }
+            },
         };
         let report = Report {
             author,
@@ -704,8 +780,8 @@ mod tests {
     use crate::report::shown::{Scoped, Shown};
     use crate::report::{
         Asked, Built, FILE_BYTES, Gathered, Launched, Plugins, READ_BYTES, RUNS, Report, Reporter,
-        RunsAsk, Wanted, WantedRuns, admit, file_named, readable, run_runs, stand_in, task_named,
-        with_run,
+        RunsAsk, Source, Wanted, WantedRuns, admit, file_named, readable, run_runs, stand_in,
+        task_named, with_run,
     };
 
     fn example() -> std::path::PathBuf {
@@ -736,7 +812,11 @@ mod tests {
 
     /// Builds `pack`'s report with no params and nothing loaded before.
     fn refresh(reporter: &mut Reporter, pack: &Path) -> bool {
-        reporter.refresh(pack, &Asked::default(), &mut Plugins::default())
+        reporter.refresh(
+            &Source::run(pack),
+            &Asked::default(),
+            &mut Plugins::default(),
+        )
     }
 
     fn triaged(reporter: &Reporter) -> String {
@@ -1180,7 +1260,7 @@ mod tests {
         let asked = shown.shown.asked();
         assert_eq!(asked.params["cvss"], Param::Range(0.0));
         let mut plugins = Plugins::default();
-        assert!(reporter.refresh(dir.path(), &asked, &mut plugins));
+        assert!(reporter.refresh(&Source::run(dir.path()), &asked, &mut plugins));
         let laned = reporter.report().unwrap();
         assert_eq!(laned.asked, asked);
         let view = laned.view.as_ref().unwrap();
@@ -1209,7 +1289,7 @@ mod tests {
             Param::Range(9.0),
             "on the range's step"
         );
-        assert!(reporter.refresh(dir.path(), &asked, &mut plugins));
+        assert!(reporter.refresh(&Source::run(dir.path()), &asked, &mut plugins));
         let view = reporter.report().unwrap().view.as_ref().unwrap();
         let severe = triaged(view);
         assert!(severe > 0 && severe < 64, "{severe}");
@@ -1230,7 +1310,7 @@ mod tests {
 
         shown.shown.set("cvss", Param::Range(10.0));
         shown.shown.set("lane", Param::Select(first_lane));
-        assert!(reporter.refresh(dir.path(), &shown.shown.asked(), &mut plugins));
+        assert!(reporter.refresh(&Source::run(dir.path()), &shown.shown.asked(), &mut plugins));
         let view = reporter.report().unwrap().view.as_ref().unwrap();
         assert_eq!(
             view.body,
@@ -1819,11 +1899,11 @@ mod tests {
         let mut reporter = Reporter::default();
         let mut plugins = Plugins::default();
         let none = Asked::default();
-        assert!(reporter.refresh(dir.path(), &none, &mut plugins));
+        assert!(reporter.refresh(&Source::run(dir.path()), &none, &mut plugins));
         assert_eq!(triaged(&reporter), "64");
         assert!(reporter.report().unwrap().asked.params.is_empty());
         assert!(
-            !reporter.refresh(dir.path(), &none, &mut plugins),
+            !reporter.refresh(&Source::run(dir.path()), &none, &mut plugins),
             "no params is no change"
         );
 
@@ -1832,7 +1912,7 @@ mod tests {
             ..Asked::default()
         };
         let before = Arc::clone(reporter.report().unwrap());
-        assert!(reporter.refresh(dir.path(), &go, &mut plugins));
+        assert!(reporter.refresh(&Source::run(dir.path()), &go, &mut plugins));
         assert_eq!(triaged(&reporter), "34");
         assert_eq!(reporter.report().unwrap().asked, go);
         assert_eq!(
@@ -1841,7 +1921,7 @@ mod tests {
             "the last report stands until the next is built"
         );
         assert!(
-            !reporter.refresh(dir.path(), &go, &mut plugins),
+            !reporter.refresh(&Source::run(dir.path()), &go, &mut plugins),
             "the same params are no change"
         );
 
@@ -1850,7 +1930,7 @@ mod tests {
             "[]",
         )
         .unwrap();
-        reporter.refresh(dir.path(), &go, &mut plugins);
+        reporter.refresh(&Source::run(dir.path()), &go, &mut plugins);
         assert_eq!(triaged(&reporter), "34");
         assert_eq!(
             reporter.report().unwrap().asked,
@@ -1858,7 +1938,7 @@ mod tests {
             "a refresh keeps the params"
         );
 
-        assert!(reporter.refresh(dir.path(), &none, &mut plugins));
+        assert!(reporter.refresh(&Source::run(dir.path()), &none, &mut plugins));
         assert_eq!(
             triaged(&reporter),
             "34",
@@ -1887,7 +1967,7 @@ mod tests {
         let mut plugins = Plugins::default();
         let a = crate::Selection::Local("stack".into());
         let mut shown = Scoped::default();
-        assert!(reporter.refresh(dir.path(), &shown.shown.asked(), &mut plugins));
+        assert!(reporter.refresh(&Source::run(dir.path()), &shown.shown.asked(), &mut plugins));
         shown.follow(Some(&a), reporter.report());
         let view = |reporter: &Reporter| reporter.report().unwrap().view.clone().unwrap();
         let first = view(&reporter);
@@ -1913,7 +1993,7 @@ mod tests {
 
         let mut play = |shown: &mut Scoped<crate::Selection>, event: Event| {
             shown.shown.play.fire(event);
-            assert!(reporter.refresh(dir.path(), &shown.shown.asked(), &mut plugins));
+            assert!(reporter.refresh(&Source::run(dir.path()), &shown.shown.asked(), &mut plugins));
             shown.follow(Some(&a), reporter.report());
             assert_eq!(shown.shown.asked().event, None, "answered");
             view(&reporter)
@@ -1957,19 +2037,19 @@ mod tests {
                 .state
                 .clone()
         };
-        assert!(reporter.refresh(dir.path(), &Asked::default(), &mut plugins));
+        assert!(reporter.refresh(&Source::run(dir.path()), &Asked::default(), &mut plugins));
         let ticked = Asked {
             turn: 1,
             state: state(&reporter),
             event: Some(Event::Tick),
             ..Asked::default()
         };
-        assert!(reporter.refresh(dir.path(), &ticked, &mut plugins));
+        assert!(reporter.refresh(&Source::run(dir.path()), &ticked, &mut plugins));
         let fell = state(&reporter);
         assert_ne!(fell, ticked.state, "the tick moved the piece");
         assert_eq!(reporter.report().unwrap().asked.event, Some(Event::Tick));
         assert!(
-            !reporter.refresh(dir.path(), &ticked, &mut plugins),
+            !reporter.refresh(&Source::run(dir.path()), &ticked, &mut plugins),
             "the same ask builds nothing"
         );
 
@@ -1977,7 +2057,7 @@ mod tests {
         fs::remove_file(dir.path().join("ui/stack.wasm")).unwrap();
         fs::write(dir.path().join("ui/stack.wasm"), wasm).unwrap();
         assert!(
-            !reporter.refresh(dir.path(), &ticked, &mut plugins),
+            !reporter.refresh(&Source::run(dir.path()), &ticked, &mut plugins),
             "built again from the newest state, the view is the same"
         );
         assert_eq!(state(&reporter), fell, "the tick is not answered twice");
@@ -1988,9 +2068,217 @@ mod tests {
             event: Some(Event::Hit("nothing".into())),
             ..Asked::default()
         };
-        reporter.refresh(dir.path(), &other, &mut plugins);
+        reporter.refresh(&Source::run(dir.path()), &other, &mut plugins);
         assert_eq!(state(&reporter), fell, "a hit the game has no button for");
         let built = &reporter.report().unwrap().asked;
         assert_eq!((built.turn, &built.event), (2, &other.event));
+    }
+
+    #[test]
+    fn a_viewed_pack_reads_the_files_named_else_its_fixtures_else_its_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path();
+        assert_eq!(
+            Source::fixtures(pack, None, None),
+            Source::run(pack),
+            "no fixtures: the local run's files"
+        );
+        fs::create_dir_all(pack.join("ui/fixtures")).unwrap();
+        let fixtures = Source::fixtures(pack, None, None);
+        assert_eq!(fixtures.captured, pack.join("ui/fixtures"));
+        assert_eq!(fixtures.runs, None);
+        let named = Source::fixtures(pack, Some("/elsewhere".into()), Some("runs.json".into()));
+        assert_eq!(named.captured, Path::new("/elsewhere"));
+        assert_eq!(named.runs.as_deref(), Some(Path::new("runs.json")));
+        assert_eq!(named.pack, pack);
+    }
+
+    #[test]
+    fn the_report_examples_fixtures_are_their_inboxes_and_draw_their_views() {
+        for name in ["report", "report-ts"] {
+            let example = example().with_file_name(name);
+            for lane in ["go", "python"] {
+                assert_eq!(
+                    fs::read_to_string(
+                        example.join(format!("ui/fixtures/triage-{lane}/verdicts.json"))
+                    )
+                    .unwrap(),
+                    fs::read_to_string(example.join(format!("inbox/{lane}.json"))).unwrap(),
+                    "{name}'s {lane} fixture is what its triage task captures"
+                );
+            }
+            let mut reporter = Reporter::default();
+            let source = Source::fixtures(&example, None, None);
+            assert!(reporter.refresh(&source, &Asked::default(), &mut Plugins::default()));
+            assert_eq!(triaged(&reporter), "64", "{name}");
+            assert_eq!(reporter.report().unwrap().author, None);
+        }
+    }
+
+    #[test]
+    fn the_report_examples_runs_fixture_draws_the_runs_view_a_controller_would() {
+        for name in ["report", "report-ts"] {
+            let example = example().with_file_name(name);
+            let runs = example.join("ui/fixtures/runs.json");
+            let fixture: crucible_view::RunsRequest =
+                serde_json::from_str(&fs::read_to_string(&runs).unwrap()).unwrap();
+            let launched = |request: &crucible_view::RunsRequest| {
+                let read = |file: &crucible_view::File| {
+                    let text: serde_json::Value = serde_json::from_str(&file.text).unwrap();
+                    (file.path.clone(), file.task.clone(), text)
+                };
+                let runs: Vec<_> = request
+                    .runs
+                    .iter()
+                    .map(|run| {
+                        (
+                            run.id.clone(),
+                            run.status,
+                            run.files.iter().map(read).collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect();
+                (runs, request.total)
+            };
+            assert_eq!(
+                launched(&fixture),
+                launched(&example_launches(&example)),
+                "{name}'s fixture holds the launches the tests build"
+            );
+
+            let source = Source::fixtures(&example, None, Some(runs));
+            let mut plugins = Plugins::default();
+            let mut reporter = Reporter::default();
+            assert!(reporter.refresh(&source, &Asked::default(), &mut plugins));
+            let drawn = reporter.report().unwrap().view.clone().unwrap();
+
+            let plugin = fs::read_dir(example.join("ui"))
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.extension()
+                        .is_some_and(|ext| ext == "wasm" || ext == "js")
+                })
+                .unwrap();
+            let loaded = plugins.load(&plugin.to_string_lossy(), &fs::read(&plugin).unwrap());
+            let ready = (*loaded).as_ref().unwrap();
+            let expected = run_runs(&ready.loaded, &fixture).unwrap();
+            assert_eq!(drawn, expected, "{name}");
+            assert!(
+                !reporter.refresh(&source, &Asked::default(), &mut plugins),
+                "nothing changed"
+            );
+        }
+    }
+
+    fn counting_pack(runs_view: bool) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("ui")).unwrap();
+        let runs = if runs_view {
+            r#"export const runsInputs = ["a.json"];
+               export function runs({ runs, total }) {
+                   const paths = runs.flatMap((run) => run.files.map((file) => file.path));
+                   return {
+                       title: `${runs.length} of ${total}`,
+                       body: { text: { text: paths.join(",") } },
+                   };
+               }"#
+        } else {
+            ""
+        };
+        fs::write(
+            dir.path().join("ui/count.js"),
+            format!(
+                r#"export const inputs = [];
+                   export function view() {{
+                       return {{ title: "one run", body: {{ stats: {{ items: [] }} }} }};
+                   }}
+                   {runs}"#
+            ),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn launches(count: usize, total: Option<usize>) -> String {
+        let runs: Vec<Run> = (0..count)
+            .map(|at| Run {
+                files: ["a.json", "b.json"]
+                    .into_iter()
+                    .map(|path| crucible_view::File {
+                        path: path.into(),
+                        task: "t".into(),
+                        text: "{}".into(),
+                    })
+                    .collect(),
+                ..run(&format!("p:{at}"), 0)
+            })
+            .collect();
+        let mut launches = serde_json::json!({ "runs": runs });
+        if let Some(total) = total {
+            launches["total"] = total.into();
+        }
+        launches.to_string()
+    }
+
+    #[test]
+    fn a_runs_file_is_handed_over_as_a_controller_would() {
+        let dir = counting_pack(true);
+        let runs = dir.path().join("runs.json");
+        let source = Source::fixtures(dir.path(), None, Some(runs.clone()));
+        let mut plugins = Plugins::default();
+        let mut reporter = Reporter::default();
+        let view = |reporter: &Reporter| reporter.report().unwrap().view.clone();
+
+        assert!(reporter.refresh(&source, &Asked::default(), &mut plugins));
+        let error = view(&reporter).unwrap_err();
+        assert!(
+            error.starts_with(&format!("reading {}", runs.display())),
+            "{error}"
+        );
+
+        fs::write(&runs, launches(2, None)).unwrap();
+        assert!(reporter.refresh(&source, &Asked::default(), &mut plugins));
+        let drawn = view(&reporter).unwrap();
+        assert_eq!(
+            drawn.title, "2 of 2",
+            "total defaults to the launches given"
+        );
+        assert_eq!(
+            drawn.body,
+            Node::Text {
+                text: "a.json,a.json".into(),
+                tone: crucible_view::Tone::Neutral
+            },
+            "only the files the plugin reads"
+        );
+        assert!(!reporter.refresh(&source, &Asked::default(), &mut plugins));
+
+        fs::write(&runs, launches(RUNS + 5, Some(80))).unwrap();
+        assert!(reporter.refresh(&source, &Asked::default(), &mut plugins));
+        assert_eq!(view(&reporter).unwrap().title, format!("{RUNS} of 80"));
+
+        fs::write(&runs, "[]").unwrap();
+        assert!(reporter.refresh(&source, &Asked::default(), &mut plugins));
+        let error = view(&reporter).unwrap_err();
+        assert!(
+            error.starts_with(&format!("reading {}: ", runs.display())),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_runs_file_for_a_plugin_with_no_runs_view_says_so() {
+        let dir = counting_pack(false);
+        let runs = dir.path().join("runs.json");
+        fs::write(&runs, launches(1, None)).unwrap();
+        let mut reporter = Reporter::default();
+        let source = Source::fixtures(dir.path(), None, Some(runs));
+        assert!(reporter.refresh(&source, &Asked::default(), &mut Plugins::default()));
+        assert_eq!(
+            reporter.report().unwrap().view,
+            Err("The plugin draws no runs view.".into())
+        );
     }
 }

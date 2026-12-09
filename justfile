@@ -499,6 +499,23 @@ desktop-run:
     sh crucible-desktop/js-engine.sh
     cd crucible-desktop && cargo run
 
+# Open a pack's view alone, drawn from its ui/fixtures with no run, and redraw it when the plugin
+# or a fixture changes. Paths are from where you run it; `--files <dir>` and `--runs <file>` pick
+# other inputs. `just view-dev examples/report-ts --runs examples/report-ts/ui/fixtures/runs.json`.
+[no-cd]
+view-dev pack *args:
+    sh {{ justfile_directory() }}/crucible-desktop/rune-patches.sh
+    sh {{ justfile_directory() }}/crucible-desktop/js-engine.sh
+    cargo run --release --manifest-path {{ justfile_directory() }}/crucible-desktop/Cargo.toml -- --view {{ pack }} {{ args }}
+
+# Draw a pack's view from its fixtures into a PNG, cropped to the view, without a window or a run.
+# `just view-snap examples/report report.png 1100x900`.
+[no-cd]
+view-snap pack out size="1300x1000" *args:
+    sh {{ justfile_directory() }}/crucible-desktop/rune-patches.sh
+    sh {{ justfile_directory() }}/crucible-desktop/js-engine.sh
+    cargo run --release --manifest-path {{ justfile_directory() }}/crucible-desktop/Cargo.toml --features tooling -- --view {{ pack }} --snap {{ out }} --crop viewed --at 1 --size {{ size }} {{ args }}
+
 # Build the release binary and open it as a bundled .app with the dock icon, crucible-lsp inside.
 desktop-release *args:
     cargo build --release -p crucible-lsp

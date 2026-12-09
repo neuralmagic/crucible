@@ -11,6 +11,7 @@
 - [Workflow DSL reference](./dsl-reference.md)
 - [Work graphs](./work-graphs.md)
 - [Plan execution states](./plan-states.md)
+- [Pack views](./view-plugins.md)
 - [Example: build, run, measure, iterate](./examples/optimize-loop.md)
 
 # Autoresearch

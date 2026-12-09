@@ -262,16 +262,19 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         .on_window_focus(|app: &mut App, focused, _| app.window_focused = focused)
         .w_full()
         .h_full()
-        .fill(p.c.bg_base)
-        .child(sidebar(app, &p, &mut layer))
-        .child(rule("sidebar-edge", true, &p));
-    let window = window
-        .child(detail(app, &p, &mut layer))
-        .children(dock::ghost(app, &p))
-        .children(
-            (p.tune.grain > 0.0)
-                .then(|| fx(gfx::GRAIN, gfx::data(Color::WHITE, p.tune.grain), 0.0)),
-        );
+        .fill(p.c.bg_base);
+    let window = if app.viewing {
+        window.child(report::viewed(app, &p, &mut layer))
+    } else {
+        window
+            .child(sidebar(app, &p, &mut layer))
+            .child(rule("sidebar-edge", true, &p))
+            .child(detail(app, &p, &mut layer))
+            .children(dock::ghost(app, &p))
+    };
+    let window = window.children(
+        (p.tune.grain > 0.0).then(|| fx(gfx::GRAIN, gfx::data(Color::WHITE, p.tune.grain), 0.0)),
+    );
     let window = rune_knobs::side(
         window,
         &app.knobs,

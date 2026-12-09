@@ -116,6 +116,20 @@ pub(crate) fn report_view(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
     view::<RunReport>(report, app, p, layer)
 }
 
+pub(crate) fn viewed(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
+    let body = match &app.local_error {
+        Some(error) => desk::note("report-note", "The pack could not be opened.", error, p),
+        None => report_view(app, p, layer),
+    };
+    col()
+        .key("viewed")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .padding(16.0)
+        .child(body)
+}
+
 /// The runs page's Report tab, drawing `report`.
 pub(crate) fn runs_report_view(
     report: &Arc<Report>,
