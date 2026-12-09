@@ -93,7 +93,6 @@ impl Paint {
         self.k.text(style)
     }
 
-    /// `style` in the display font, at the text size the user picked.
     fn display(&self, style: TextStyle) -> TextStyle {
         self.sized(style.family(Family::Named(self.display)))
     }

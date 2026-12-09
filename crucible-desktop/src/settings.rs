@@ -23,7 +23,6 @@ pub enum Theme {
     Midnight,
     Ember,
     Moss,
-    /// Graphite with the accent colour picked in the system's settings.
     System,
 }
 
@@ -151,12 +150,9 @@ impl FontRole {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UiFont {
-    /// Inter, bundled with the app.
     #[default]
     Inter,
-    /// Red Hat Text, read from the local font store when it is installed.
     RedHatText,
-    /// Red Hat Display, read from the local font store when it is installed.
     RedHatDisplay,
 }
 
@@ -237,7 +233,6 @@ impl LogFont {
 pub struct Settings {
     pub display_font: UiFont,
     pub text_font: UiFont,
-    /// The UI fonts this machine can draw: the bundled one and those installed.
     pub ui_fonts: Vec<UiFont>,
     pub log_font: LogFont,
     pub log_pager: bool,
@@ -245,7 +240,6 @@ pub struct Settings {
     pub tx02: Option<PathBuf>,
     /// The run workspace as the user last arranged it; `None` lays each run out by its graph.
     pub layout: Option<Workspace>,
-    /// The column layout older versions read and write, kept for them as it was read.
     columns: Option<toml::Value>,
     pub rails: Rails,
     pub theme: Theme,

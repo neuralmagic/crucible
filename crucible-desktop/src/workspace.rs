@@ -23,10 +23,8 @@ use rune_kit::{
 };
 use serde::{Deserialize, Serialize};
 
-/// The smallest share either side of a split may be resized to.
 pub const MIN_SHARE: f32 = 0.12;
 
-/// Points along the workspace's border where a dropped pane takes a full side of it.
 pub const OUTER_BAND: f32 = 28.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -356,7 +354,6 @@ impl Workspace {
         self.maximized().is_none_or(|max| max == id)
     }
 
-    /// Fills the workspace with `kind`'s group, or puts every group back when it already does.
     pub fn toggle_maximized(&mut self, kind: PaneKind) {
         if let Some(id) = self.locate(kind) {
             self.layout.toggle_maximize(id);
@@ -377,9 +374,6 @@ impl Workspace {
         self.remove(kind);
     }
 
-    /// Moves `kind` to a dropped-on `target`: among a group's tabs, onto one of its edges, or
-    /// onto an edge of the whole workspace. Dropping a pane on its own group, or splitting a
-    /// group that holds only that pane, leaves the layout as it was.
     pub fn dock(&mut self, kind: PaneKind, target: &DockDropTarget<GroupId>) {
         let Some(from) = self.locate(kind) else {
             return;
@@ -429,9 +423,6 @@ impl Workspace {
         self.layout.reset_ratio(path);
     }
 
-    /// Repairs a layout read from disk: drops repeated and empty entries, groups the tree does
-    /// not hold and leaves no group backs, and fixes each group's active pane. A layout with no
-    /// panes left is `None`.
     pub fn repaired(mut self) -> Option<Workspace> {
         self.layout.sanitize();
         let mut seen = HashSet::new();

@@ -40,7 +40,6 @@ pub(in crate::ui) fn found<'a>(
         .collect()
 }
 
-/// The match Next (`forward`) or Previous moves to from `last`, out of `count`.
 pub(in crate::ui) fn step(last: Option<usize>, count: usize, forward: bool) -> Option<usize> {
     (count > 0).then(|| match (last, forward) {
         (None, true) => 0,

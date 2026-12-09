@@ -268,8 +268,6 @@ fn find_bar(app: &App, matches: Vec<[f32; 2]>, p: &Paint) -> El {
         )
 }
 
-/// The button that opens the find bar, then zoom out, zoom in and the first view again, then
-/// every fan-out folded or shown.
 fn controls(tasks: &[TaskView], app: &App, p: &Paint) -> El {
     let button = |icon: &'static rune::Icon, says: &str| {
         IconButton::new(icon)
