@@ -6,12 +6,12 @@ use crate::live::{LaunchStatus, LiveDraft, LivePlaybook, LiveView, Row};
 use crate::model::{PackView, Verdict};
 use crate::net::Down;
 use crate::ui::account::account;
-use crate::ui::{Paint, TITLE_BAND, Tone, fx, note, pulsing, rule};
+use crate::ui::{Paint, TITLE_BAND, Tone, fx, live_mark, note, rule};
 use crate::{App, Backend, Selection, gfx};
 use rune::{Color, El, Icon, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::shell::RowStatus;
 use rune_kit::{
-    Button, ButtonVariant, IconButton, IconButtonVariant, SegmentedControl, SidebarRow, Spinner,
+    Button, ButtonVariant, IconButton, IconButtonVariant, Loader, SegmentedControl, SidebarRow,
     TextInput,
 };
 use rune_theme_opencode::icons as oc;
@@ -97,7 +97,11 @@ pub(crate) fn sidebar(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         .center_y()
         .gap(6.0)
         .child(logo(app, p))
-        .child(text("Playbooks").font(p.sized(BRAND)).color(p.c.text_base));
+        .child(
+            text("Playbooks")
+                .font(p.display(BRAND))
+                .color(p.c.text_base),
+        );
 
     let band = row()
         .key("title-band")
@@ -195,7 +199,7 @@ fn pages_nav(app: &App, p: &Paint) -> El {
     let row_ = |key: &str, title: &str, glyph: &'static Icon, on: bool, badge: usize| {
         let mut entry = SidebarRow::new(title)
             .icon(glyph)
-            .height(28.0 * p.text)
+            .height(28.0 * p.k.text_scale())
             .selected(on);
         if badge > 0 {
             entry = entry.badge(badge.to_string());
@@ -387,7 +391,7 @@ fn filter_row(
     pick: impl Fn(&mut App, usize, &mut Tx) + Clone + 'static,
     p: &Paint,
 ) -> El {
-    let label_w = FILTER_LABEL * p.text;
+    let label_w = FILTER_LABEL * p.k.text_scale();
     row()
         .key(format!("filter-{}", slug(label)))
         .w_full()
@@ -452,7 +456,7 @@ fn pack_list(app: &App, p: &Paint) -> El {
                         .px(8.0)
                         .py(8.0)
                         .center_y()
-                        .child(Spinner::new().size(12.0).build(p.k))
+                        .child(Loader::new().size(12.0).build(p.k))
                         .child(
                             text("Contacting the controller\u{2026}")
                                 .font(p.k.ty.ui)
@@ -494,7 +498,7 @@ fn unavailable(error: &Down, app: &App, p: &Paint) -> El {
             .gap(8.0)
             .padding(10.0)
             .center_y()
-            .child(Spinner::new().size(14.0).build(p.k))
+            .child(Loader::new().size(14.0).build(p.k))
             .child(
                 text(format!("{what}\u{2026}"))
                     .font(p.k.ty.ui)
@@ -508,7 +512,7 @@ fn unavailable(error: &Down, app: &App, p: &Paint) -> El {
         row()
             .gap(8.0)
             .center_y()
-            .child(Spinner::new().size(14.0).build(p.k))
+            .child(Loader::new().size(14.0).build(p.k))
             .child(
                 text("Waiting for the browser\u{2026}")
                     .font(p.k.ty.ui)
@@ -618,16 +622,11 @@ pub(crate) fn age(landed: i64, now: i64) -> String {
     }
 }
 
-/// The status slot of a sidebar row: a spinner while running, a filled dot for a verdict, an
+/// The status slot of a sidebar row: a ringed dot while running, a filled dot for a verdict, an
 /// empty ring for a pack that never ran.
 fn verdict_status(verdict: Verdict, p: &Paint) -> RowStatus {
     match verdict {
-        Verdict::Running => RowStatus::Other(pulsing(
-            p,
-            Spinner::new().size(12.0).color(p.live).build(p.k),
-            p.live,
-            12.0,
-        )),
+        Verdict::Running => RowStatus::Other(live_mark(p, 9.0)),
         Verdict::NotRun | Verdict::Unfinished => {
             RowStatus::Other(el().size(7.0, 7.0).radius(3.5).border(1.0, p.c.text_faint))
         }
@@ -688,7 +687,7 @@ fn live_rows(app: &App, rows: &[Row], now: i64, p: &Paint) -> Vec<El> {
             };
             let mut item = SidebarRow::new(playbook.id.clone())
                 .subtitle(row_meta(playbook))
-                .height(ROW * p.text)
+                .height(ROW * p.k.text_scale())
                 .status(status)
                 .selected(current == Some(playbook.id.as_str()))
                 .on_select(move |app: &mut App, _: &mut Tx| app.select(Selection::playbook(&id)));
@@ -720,7 +719,7 @@ fn draft_row(draft: &LiveDraft, current: Option<&str>, now: i64, p: &Paint) -> E
     let id = draft.id.clone();
     let mut item = SidebarRow::new(draft.id.clone())
         .subtitle(draft_meta(draft))
-        .height(ROW * p.text)
+        .height(ROW * p.k.text_scale())
         .status(verdict_status(Verdict::NotRun, p))
         .selected(current == Some(draft.id.as_str()))
         .on_select(move |app: &mut App, _: &mut Tx| app.select(Selection::playbook(&id)));
@@ -740,7 +739,7 @@ fn pack_row(app: &App, pack: &PackView, p: &Paint) -> El {
     };
     SidebarRow::new(pack.name.clone())
         .subtitle(subtitle)
-        .height(ROW * p.text)
+        .height(ROW * p.k.text_scale())
         .status(verdict_status(pack.verdict, p))
         .selected(selected)
         .on_select(move |app: &mut App, _: &mut Tx| app.select(Selection::Local(name.clone())))

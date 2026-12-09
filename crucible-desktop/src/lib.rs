@@ -10,11 +10,11 @@ mod apikeys;
 mod app;
 #[cfg(test)]
 mod budget;
-mod camera;
 mod captured;
 mod commands;
 mod cron;
 mod diff;
+mod dock_tile;
 mod draft;
 mod editor;
 mod filter;
@@ -97,7 +97,7 @@ use crate::live::{LivePlaybook, Target};
 use crate::logline::LogView;
 use crate::model::{Client, PackView};
 use crate::settings::Settings;
-use crate::workspace::{Divider, Geometry, PaneDrag, PaneKind, Workspace};
+use crate::workspace::{GroupId, PaneKind, Workspace};
 
 const MAX_TIME: &str = "10m";
 /// The id the desktop matches the window to its `.desktop` entry and icon by.
@@ -421,7 +421,7 @@ pub struct RunView {
     pub frame_info: Option<String>,
     pub call_node: Option<crate::live::calls::CallNode>,
     /// How far the graph is zoomed and moved.
-    pub camera: camera::Camera,
+    pub camera: rune_kit::ZoomPan,
     /// Whether the graph is drawn compact; `None` takes the setting.
     pub compact_graph: Option<bool>,
     /// Whether the Graph pane shows its find field.
@@ -525,11 +525,8 @@ pub struct App {
     pub layout: Option<Workspace>,
     /// Panes picked from a tab bar while the layout follows the run, oldest first.
     pub shown: Vec<PaneKind>,
-    pub pane_drag: Option<PaneDrag>,
-    /// The divider being dragged and its neighbours' shares when the drag began.
-    pub resizing: Option<(Divider, (f32, f32))>,
     pub rail_drag: Option<workspace::RailDrag>,
-    pub geometry: Geometry,
+    pub group_rects: HashMap<GroupId, [f32; 4]>,
     /// The flare on the run a launch just started.
     pub ignition: ignition::Ignition,
     pub afterglows: afterglow::Afterglows,
@@ -557,11 +554,10 @@ pub struct App {
     fleet_sent: Vec<(String, profile::Profile)>,
     /// The approvals each profile was last seen waiting on, to say when they grow.
     approvals_known: HashMap<String, usize>,
-    /// Ids of the menu bar lines picked, to act on.
+    copied: HashMap<String, rune_kit::CopyButtonState>,
     picks: Option<std::sync::mpsc::Receiver<String>>,
-    /// Folders the system opened with the app, to launch, and the loop's waker once it runs.
-    opened: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
-    open_wake: std::sync::Arc<std::sync::Mutex<Option<Waker>>>,
+    menu_bar: Option<rune::Tray>,
+    window: Option<rune::WindowHandle>,
     /// The places the window showed, to go back and forward through.
     history: history::History,
     waker: Option<Waker>,
@@ -631,13 +627,13 @@ pub fn run() {
         return;
     }
     rune::set_app_id(APP_ID);
-    rune_mac::files::listen();
     let settings = Settings::load();
     let fonts = settings::fonts(&settings);
+    let families = settings::families(&settings);
     let _ = SETTINGS.set(settings);
     let spec = AppSpec {
         fonts,
-        families: settings::families(),
+        families,
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(commands::on_key),
@@ -735,14 +731,25 @@ pub fn run() {
     #[cfg(target_arch = "wasm32")]
     rune::App::new(spec).on_open_url(open_link).run();
     #[cfg(not(any(feature = "hot", target_arch = "wasm32")))]
-    html_preview::install(rune::App::new(spec))
+    {
+        let app = rune::App::new(spec);
+        let handle = app.handle();
+        html_preview::install(app, move |window| {
+            let window = window.clone();
+            handle.update(move |app, _| {
+                app.window = Some(window);
+                app.tray = None;
+            });
+        })
         .on_open_url(open_link)
+        .on_open_files(|app, paths, _| app.open_paths(paths.to_vec()))
         .chrome(rune::Chrome {
             traffic_lights: Some(ui::TRAFFIC_LIGHTS),
             ..rune::Chrome::DEFAULT
         })
         .compositor(gfx::Gfx::default())
         .run();
+    }
 }
 
 impl App {

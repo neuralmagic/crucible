@@ -7,7 +7,7 @@ use crate::logline::LogView;
 use crate::model::Client;
 use crate::settings::{Settings, Theme};
 use crate::unfurl::LogMode;
-use crate::workspace::{Geometry, PaneKind};
+use crate::workspace::PaneKind;
 use crate::{
     App, Backend, LogSource, LoginEditor, Page, RunView, RunsTab, SETTINGS, StandIn, fleet,
     history, ignition, keymap, lsp, model, net, notify, profile, remote, report, settings, update,
@@ -44,15 +44,6 @@ pub(crate) fn init() -> App {
             .map(|dir| dir.display().to_string())
             .unwrap_or_default(),
     );
-    let (opened_tx, opened) = std::sync::mpsc::channel();
-    let open_wake: std::sync::Arc<std::sync::Mutex<Option<Waker>>> = Default::default();
-    let woken = open_wake.clone();
-    rune_mac::files::on_open(move |paths| {
-        let _ = opened_tx.send(paths);
-        if let Some(wake) = woken.lock().ok().and_then(|w| w.clone()) {
-            wake();
-        }
-    });
     let (name, chosen) = profile::pick(&settings);
     let target =
         profile::Target::new(&name, chosen, &settings.keys()).acting_as(settings.act_as(&name));
@@ -97,10 +88,8 @@ pub(crate) fn init() -> App {
         provider_scratch: rune_kit::ComboboxState::default(),
         layout: settings.layout.clone(),
         shown: Vec::new(),
-        pane_drag: None,
-        resizing: None,
         rail_drag: None,
-        geometry: Geometry::default(),
+        group_rects: Default::default(),
         ignition: ignition::Ignition::default(),
         afterglows: Default::default(),
         runs_unfolded: Default::default(),
@@ -119,9 +108,10 @@ pub(crate) fn init() -> App {
         fleet_seen: 0,
         fleet_sent: Vec::new(),
         approvals_known: HashMap::new(),
+        copied: HashMap::new(),
         picks: None,
-        opened: Some(opened),
-        open_wake,
+        menu_bar: None,
+        window: None,
         history: history::History::default(),
         waker: None,
         release: update::Check::default(),
@@ -181,14 +171,26 @@ pub(crate) fn setup(app: &mut App, waker: Waker) {
     app.clicks = Some(clicks);
     let (picked, picks) = std::sync::mpsc::channel();
     let pick_waker = waker.clone();
-    rune_mac::status::on_pick(move |id| {
-        let _ = picked.send(id);
-        pick_waker();
-    });
-    app.picks = Some(picks);
-    if let Ok(mut wake) = app.open_wake.lock() {
-        *wake = Some(waker.clone());
+    if !rune::is_headless() {
+        let icon = rune::TrayIcon::from_png_resized(include_bytes!("../../assets/icon.png"), 36)
+            .map(|icon| icon.point_size(18.0, 18.0));
+        app.menu_bar = icon
+            .and_then(|icon| {
+                rune::Tray::new(
+                    rune::TraySpec::new(crate::APP_ID, "Crucible Playbooks", icon)
+                        .menu_on_primary_click(true),
+                    move |event| {
+                        if let rune::TrayEvent::Menu(id) = event {
+                            let _ = picked.send(id);
+                            pick_waker();
+                        }
+                    },
+                )
+            })
+            .inspect_err(|e| eprintln!("crucible-playbooks: no tray item: {e:?}"))
+            .ok();
     }
+    app.picks = Some(picks);
     app.local.set_waker(waker.clone());
     app.remote.set_waker(&waker);
     app.fleet_client.set_waker(waker.clone());
@@ -250,14 +252,6 @@ pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
-    while let Some(paths) = app
-        .opened
-        .as_ref()
-        .and_then(|opened| opened.try_recv().ok())
-    {
-        app.open_paths(paths);
-        changed = true;
-    }
     while let Some(id) = app.picks.as_ref().and_then(|picks| picks.try_recv().ok()) {
         app.picked(&id);
         changed = true;
@@ -267,6 +261,10 @@ pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         app.fleet = statuses;
         changed = true;
     }
+    for state in app.copied.values_mut() {
+        changed |= state.poll(clock);
+    }
+    app.copied.retain(|_, state| state.is_copied());
     if let Some(wait) = app.tick_reports(clock) {
         tx.wake_after(std::time::Duration::try_from_secs_f64(wait).unwrap_or_default());
     }

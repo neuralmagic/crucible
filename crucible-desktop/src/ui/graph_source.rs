@@ -7,7 +7,7 @@ use crucible_contract::decision::Answer;
 use crucible_contract::session::TaskStatus;
 use rune::Color;
 
-use crate::session::{Instance, TaskState, TaskView};
+use crate::session::{Instance, Stage, TaskState, TaskView};
 use crate::ui::Paint;
 use crate::ui::graph_call::{self, At, Targets};
 
@@ -237,7 +237,11 @@ fn ancestors(tasks: &[TaskView]) -> Vec<HashSet<usize>> {
 
 const UNFOLDED: usize = 24;
 
-const ITEMS: usize = rune_mermaid::MAX_ITEMS;
+const ITEMS: usize = 1024;
+
+pub(crate) fn diagram_style(dark: bool) -> rune_mermaid::DiagramStyle {
+    rune_mermaid::DiagramStyle::neutral(dark).max_items(ITEMS)
+}
 
 const ROW: usize = 6;
 
@@ -650,6 +654,30 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
             edge += 1;
         }
     }
+    let producers: HashSet<&str> = tasks
+        .iter()
+        .flat_map(|task| task.depends_on.iter().map(String::as_str))
+        .collect();
+    let sinks: Vec<String> = tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, task)| {
+            task.stage == Stage::Iteration && !producers.contains(task.name.as_str())
+        })
+        .map(|(f, task)| match task.instances.is_empty() {
+            true => id(&task.name),
+            false => format!("g{f}"),
+        })
+        .collect();
+    for task in tasks
+        .iter()
+        .filter(|task| task.stage == Stage::Epilogue && task.depends_on.is_empty())
+    {
+        for sink in &sinks {
+            source.push_str(&format!("  {sink} -->|after| {}\n", id(&task.name)));
+            edge += 1;
+        }
+    }
     let mut revise = Vec::new();
     for (from, task) in tasks.iter().enumerate() {
         let rounds = task.rounds.last().map_or(0, |round| round.n);
@@ -772,8 +800,8 @@ mod tests {
     use crate::session::{RunFold, TaskView};
     use crate::ui::graph_call::Targets;
     use crate::ui::graph_source::{
-        Edit, ITEMS, Ink, ROW, Shown, Swatch, UNFOLDED, critical_path, edits, graph_frame,
-        graph_node, mermaid_source,
+        Edit, ITEMS, Ink, ROW, Shown, Swatch, UNFOLDED, critical_path, diagram_style, edits,
+        graph_frame, graph_node, mermaid_source,
     };
 
     const RUN: &str = concat!(
@@ -874,7 +902,10 @@ mod tests {
             },
             &ink(),
         );
-        assert!(rune_mermaid::supported(&source), "{source}");
+        assert!(
+            rune_mermaid::supported_with(&source, &diagram_style(true)),
+            "{source}"
+        );
         source
     }
 
@@ -917,6 +948,31 @@ mod tests {
             !source.contains("stroke-width"),
             "no times, no critical path"
         );
+    }
+
+    #[test]
+    fn an_epilogue_root_runs_after_every_sink_of_the_main_graph() {
+        let tasks = fold(concat!(
+            r#"{"v":1,"kind":"plan_admitted","plan_version":1,"budget_usd":1.0,"tasks":["#,
+            r#"{"name":"scan","kind":"command","required":true},"#,
+            r#"{"name":"card","kind":"agent","depends_on":["scan"],"required":true},"#,
+            r#"{"name":"lint","kind":"command","depends_on":["scan"],"required":true},"#,
+            r#"{"name":"publish","kind":"report","stage":"epilogue","required":true},"#,
+            r#"{"name":"check","kind":"agent","stage":"epilogue","required":true},"#,
+            r#"{"name":"notes","kind":"report","stage":"epilogue","depends_on":["publish"],"required":true}"#,
+            r#"]}"#
+        ));
+        let source = source(&tasks, None, &[]);
+        contains_all(
+            &source,
+            &[
+                "t1 -->|after| t3",
+                "t2 -->|after| t3",
+                "t1 -->|after| t4",
+                "t2 -->|after| t4",
+            ],
+        );
+        assert_eq!(source.matches("|after|").count(), 4, "{source}");
     }
 
     #[test]
@@ -1091,7 +1147,7 @@ mod tests {
             (188, 249),
             "{source}"
         );
-        let style = rune_mermaid::DiagramStyle::neutral(true);
+        let style = diagram_style(true);
         assert!(
             rune_mermaid::render_with_hover(
                 &source,
@@ -1134,7 +1190,7 @@ mod tests {
             !source.contains(&format!("t1i{}[", UNFOLDED - 1)),
             "{source}"
         );
-        let style = rune_mermaid::DiagramStyle::neutral(true);
+        let style = diagram_style(true);
         assert!(
             rune_mermaid::render_with_hover(
                 &source,
@@ -1299,7 +1355,7 @@ mod tests {
         );
         let source = source(&fold(&plan), None, &[]);
         assert_eq!(source.matches("-->").count(), 35, "{source}");
-        let style = rune_mermaid::DiagramStyle::neutral(true);
+        let style = diagram_style(true);
         assert!(
             rune_mermaid::render_with_hover(
                 &source,
@@ -1398,7 +1454,7 @@ mod tests {
                 "class t1c1 job_github_workflow_running",
             ],
         );
-        let style = rune_mermaid::DiagramStyle::neutral(true);
+        let style = diagram_style(true);
         assert!(
             rune_mermaid::render_with_hover(&open, &style, rune_mermaid::Hover::Off, Color::WHITE)
                 .is_some(),
@@ -1511,7 +1567,7 @@ mod tests {
         };
         assert!(stroke("job_gitlab_pipeline").is_some(), "{open}");
         assert_ne!(stroke("job_gitlab_pipeline"), stroke("job_github_workflow"));
-        let style = rune_mermaid::DiagramStyle::neutral(true);
+        let style = diagram_style(true);
         assert!(
             rune_mermaid::render_with_hover(&open, &style, rune_mermaid::Hover::Off, Color::WHITE)
                 .is_some(),
@@ -1570,7 +1626,7 @@ mod tests {
             first_rank > last_style && first_rank > last_class,
             "ranking links come after every styled edge: {open}"
         );
-        let style = rune_mermaid::DiagramStyle::neutral(true);
+        let style = diagram_style(true);
         assert!(
             rune_mermaid::render_with_hover(&open, &style, rune_mermaid::Hover::Off, Color::WHITE)
                 .is_some(),
@@ -1636,7 +1692,7 @@ mod tests {
                 "class t1i1 fail",
             ],
         );
-        let style = rune_mermaid::DiagramStyle::neutral(true);
+        let style = diagram_style(true);
         assert!(
             rune_mermaid::render_with_hover(&open, &style, rune_mermaid::Hover::Off, Color::WHITE)
                 .is_some(),

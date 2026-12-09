@@ -3,14 +3,14 @@
 
 use rune::{El, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, Dialog, SegmentedControl, Spinner, Switch, TextArea, TextInput,
+    Button, ButtonVariant, Checkbox, ControlSize, DescriptionList, Dialog, Field, Loader,
+    SegmentedControl, Switch, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as oc;
 
 use crate::form::{Answer, Confirmation, Kind, Scale, duration, minutes};
 use crate::live::Target;
 use crate::ui::desk::{field, pills};
-use crate::ui::slider::Slider;
 use crate::ui::{Paint, Tone};
 use crate::{App, Stage};
 
@@ -114,7 +114,7 @@ pub(crate) fn sheet(app: &App, p: &Paint, layer: &mut Vec<El>) {
             .gap(8.0)
             .center_y()
             .py(12.0)
-            .child(Spinner::new().size(14.0).build(p.k))
+            .child(Loader::new().size(14.0).build(p.k))
             .child(
                 text("Reading the params schema\u{2026}")
                     .font(p.k.ty.ui)
@@ -255,19 +255,19 @@ fn rerun_summary(rerun: &crate::studio::Rerun, p: &Paint) -> El {
     } else {
         rerun.from.join(", ")
     };
-    let mut summary = col()
-        .w_full()
-        .gap(10.0)
-        .key("rerun-summary")
-        .child(fact("Run", rerun.run.clone(), p))
-        .child(fact("From", from, p));
+    let mut summary = col().w_full().gap(10.0).key("rerun-summary").child(
+        facts("rerun-what", "Rerun", p)
+            .item("Run", rerun.run.clone())
+            .item("From", from)
+            .build(p.k),
+    );
     match &rerun.preview {
         None => {
             summary = summary.child(
                 row()
                     .gap(8.0)
                     .center_y()
-                    .child(Spinner::new().size(14.0).build(p.k))
+                    .child(Loader::new().size(14.0).build(p.k))
                     .child(
                         text("Reading what the rerun reuses\u{2026}")
                             .font(p.k.ty.ui)
@@ -283,17 +283,19 @@ fn rerun_summary(rerun: &crate::studio::Rerun, p: &Paint) -> El {
                 .map(|task| task.task.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            summary = summary
-                .child(fact(
-                    "Reuses",
-                    if reused.is_empty() {
-                        "nothing".to_string()
-                    } else {
-                        format!("{reused} (${:.2})", preview.reused_usd)
-                    },
-                    p,
-                ))
-                .child(fact("Runs", preview.rerun.join(", "), p));
+            summary = summary.child(
+                facts("rerun-plan", "What the rerun does", p)
+                    .item(
+                        "Reuses",
+                        if reused.is_empty() {
+                            "nothing".to_string()
+                        } else {
+                            format!("{reused} (${:.2})", preview.reused_usd)
+                        },
+                    )
+                    .item("Runs", preview.rerun.join(", "))
+                    .build(p.k),
+            );
             if !preview.changed.is_empty() {
                 summary = summary
                     .child(problem(
@@ -318,26 +320,12 @@ fn rerun_summary(rerun: &crate::studio::Rerun, p: &Paint) -> El {
     summary
 }
 
-fn fact(name: &str, value: String, p: &Paint) -> El {
-    row()
-        .w_full()
-        .gap(10.0)
-        .child(
-            text(name.to_string())
-                .font(p.k.ty.ui)
-                .color(p.c.text_muted)
-                .w(70.0),
-        )
-        .child(
-            text(value)
-                .font(p.k.ty.ui)
-                .color(p.c.text_base)
-                .grow(1.0)
-                .min_w(0.0)
-                .selectable(true)
-                .selection_color(p.k.selection())
-                .wrap(),
-        )
+fn facts(key: &str, label: &str, p: &Paint) -> DescriptionList {
+    DescriptionList::new()
+        .key(key)
+        .label(label)
+        .control_size(ControlSize::Regular)
+        .label_width(p.k.text_size(70.0))
 }
 
 /// The form's answer to field `i`.
@@ -522,8 +510,7 @@ fn form(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
             .w_full()
             .gap(6.0)
             .child(label(&field.name, &about, field.required, p))
-            .child(control)
-            .children(issue.map(|why| text(why).font(p.k.ty.small).color(p.c.danger.fg)));
+            .child(Field::new().control(control).error_opt(issue).build(p.k));
         if gated {
             block = row()
                 .key(format!("gated-{}", field.name))
@@ -853,14 +840,14 @@ fn ceilings(app: &App, p: &Paint) -> El {
                         .parse()
                         .unwrap_or(0.0);
                     capped(
-                        Slider {
-                            key: "launch-cost-slider".into(),
-                            label: "Max cost".into(),
-                            frac: scale.frac(asked),
-                            steps: scale.steps(),
-                            set: set_cost,
-                        }
-                        .build(p),
+                        slider(
+                            "launch-cost-slider",
+                            "Max cost",
+                            scale.frac(asked),
+                            scale.steps(),
+                            set_cost,
+                            p,
+                        ),
                         format!("${cap_cost:.2}"),
                         p,
                     )
@@ -882,14 +869,14 @@ fn ceilings(app: &App, p: &Paint) -> El {
                     let scale = Scale::minutes(cap);
                     let asked = minutes(&launcher.time.text).unwrap_or(0) as f64;
                     capped(
-                        Slider {
-                            key: "launch-time-slider".into(),
-                            label: "Max time".into(),
-                            frac: scale.frac(asked),
-                            steps: scale.steps(),
-                            set: set_time,
-                        }
-                        .build(p),
+                        slider(
+                            "launch-time-slider",
+                            "Max time",
+                            scale.frac(asked),
+                            scale.steps(),
+                            set_time,
+                            p,
+                        ),
                         cap_time.clone(),
                         p,
                     )
@@ -905,6 +892,16 @@ fn capped(slider: El, cap: String, p: &Paint) -> El {
         .center_y()
         .child(row().grow(1.0).min_w(0.0).child(slider))
         .child(text(cap).font(p.k.ty.small).color(p.c.text_faint))
+}
+
+fn slider(key: &str, label: &str, frac: f32, steps: u32, set: fn(&mut App, f32), p: &Paint) -> El {
+    rune_kit::Slider::new(key, frac.clamp(0.0, 1.0))
+        .step(1.0 / steps.max(1) as f32)
+        .label(label)
+        .hide_label()
+        .fill()
+        .on_change(move |app: &mut App, frac, _| set(app, frac))
+        .build(p.k)
 }
 
 fn set_cost(app: &mut App, frac: f32) {

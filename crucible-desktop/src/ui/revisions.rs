@@ -1,15 +1,20 @@
 //! The History pane: a draft's saves down a rail, and the diff of any two of them beside it.
 
+use std::rc::Rc;
+
 use crux::dto::{DraftChangedFile, DraftHistoryEntry, FileChange};
 use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::diff::{DiffMode, DiffView};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, SegmentedControl, Spinner,
+    Button, ButtonVariant, ControlSize, FindBar, IconButton, IconButtonVariant, Loader,
+    SegmentedControl,
 };
 use rune_theme_opencode::icons as oc;
 
 use crate::live::LiveView;
 use crate::revisions::{self, Fire, Landed, Placement, Range, Read};
+use crate::ui::graph_find;
+use crate::ui::history_find::{self, Hit};
 use crate::ui::sidebar::age;
 use crate::ui::{Paint, Tone, desk, flag, rail};
 use crate::workspace::PaneKind;
@@ -40,7 +45,7 @@ pub(crate) fn history_view(app: &App, p: &Paint) -> El {
                 .w_full()
                 .grow(1.0)
                 .center()
-                .child(Spinner::new().size(16.0).build(p.k));
+                .child(Loader::new().size(16.0).build(p.k));
         }
         Some(Err(_)) if template.is_some() => {
             return desk::note(
@@ -121,7 +126,7 @@ fn toolbar(read: &Read, loading: bool, app: &App, p: &Paint) -> El {
                 .font(p.mono(11.0, 500.0))
                 .color(p.fail),
         )
-        .children(loading.then(|| Spinner::new().size(13.0).build(p.k)));
+        .children(loading.then(|| Loader::new().size(13.0).build(p.k)));
     let controls = row()
         .h(28.0)
         .gap(8.0)
@@ -435,7 +440,7 @@ fn end(label: &'static str, on: bool, range: Range, version: i64, p: &Paint) -> 
         .key(format!("history-{label}-{version}"))
         .role("button")
         .label(format!("Compare {label} v{version}"))
-        .h(18.0 * p.text)
+        .h(18.0 * p.k.text_scale())
         .px(7.0)
         .center_y()
         .radius(999.0)
@@ -518,6 +523,12 @@ fn diff(read: &Read, app: &App, p: &Paint) -> El {
             p,
         ));
     }
+    let found = Rc::new(history_find::hits(
+        &app.remote.revisions_diff,
+        app.remote.history_find.text.trim(),
+    ));
+    let active = app.remote.history_found.filter(|at| *at < found.len());
+    let shown = Rc::clone(&found);
     col()
         .key("history-diff-frame")
         .grow(1.0)
@@ -528,12 +539,42 @@ fn diff(read: &Read, app: &App, p: &Paint) -> El {
         .fill(p.c.layer_01)
         .border(p.hair, p.c.border_muted)
         .clip_rounded(p.k.radius.lg)
+        .child(find_bar(&found, app, p))
         .child(
             DiffView::new(
                 |app: &App| &app.remote.revisions_diff,
                 |app: &mut App| &mut app.remote.revisions_diff,
             )
             .key("history-diff")
+            .marks(move |_: &App, file, at| history_find::marks(&shown, active, file, at))
             .build(app, p.k),
         )
+}
+
+fn find_bar(found: &Rc<Vec<Hit>>, app: &App, p: &Paint) -> El {
+    let total = found.len();
+    let found = Rc::clone(found);
+    row().key("history-find-row").w_full().padding(6.0).child(
+        FindBar::new(&app.remote.history_find)
+            .width(Some(p.k.text_size(300.0)))
+            .placeholder("Find in changes")
+            .input_key("history-find")
+            .matches(app.remote.history_found.filter(|at| *at < total), total)
+            .on_edit(|app: &mut App| &mut app.remote.history_find)
+            .on_change(|app: &mut App, _: &mut Tx| app.remote.history_found = None)
+            .on_step(move |app: &mut App, forward, tx: &mut Tx| {
+                let at = graph_find::step(app.remote.history_found, total, forward);
+                app.remote.history_found = at;
+                if let Some(hit) = at.and_then(|at| found.get(at)) {
+                    app.remote
+                        .revisions_diff
+                        .scroll_to_line(hit.file, hit.at, tx);
+                }
+            })
+            .on_close(|app: &mut App, _: &mut Tx| {
+                app.remote.history_find = rune::TextEdit::default();
+                app.remote.history_found = None;
+            })
+            .build(p.k),
+    )
 }

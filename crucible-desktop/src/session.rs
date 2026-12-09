@@ -43,10 +43,28 @@ pub struct Shutdown {
     pub reason: String,
 }
 
+/// When a task runs: in the main graph, or once after it settles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stage {
+    #[default]
+    Iteration,
+    Epilogue,
+}
+
+impl Stage {
+    fn from_wire(stage: &str) -> Self {
+        match stage {
+            "epilogue" => Stage::Epilogue,
+            _ => Stage::Iteration,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskView {
     pub name: String,
     pub kind: String,
+    pub stage: Stage,
     pub depends_on: Vec<String>,
     pub required: bool,
     pub session: String,
@@ -179,6 +197,7 @@ impl TaskView {
         TaskView {
             name: task.name,
             kind: task.kind,
+            stage: Stage::from_wire(&task.stage),
             depends_on: task.depends_on,
             required: task.required,
             session: task.session,

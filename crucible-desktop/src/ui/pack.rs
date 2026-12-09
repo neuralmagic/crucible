@@ -5,7 +5,7 @@ use std::ops::Range;
 use rune::{Color, El, ScrollSpec, Span, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::syntax::SyntaxTheme;
 use rune_kit::{
-    Button, ButtonVariant, IconButton, IconButtonVariant, Markdown, SegmentedControl, Spinner,
+    Button, ButtonVariant, IconButton, IconButtonVariant, Loader, Markdown, SegmentedControl,
 };
 use rune_theme_opencode::icons as oc;
 
@@ -13,6 +13,7 @@ use crate::lsp::{self, Problem, Severity};
 use crate::pack::{PackFile, PackFiles};
 use crate::settings::LogFont;
 use crate::syntax;
+use crate::ui::copy;
 use crate::ui::{Paint, desk, rail};
 use crate::workspace::PaneKind;
 use crate::{App, PackSource};
@@ -132,7 +133,7 @@ fn toolbar(app: &App, pack: &PackFiles, p: &Paint) -> El {
             .help_when_truncated(pack.origin.clone()),
     );
     if app.remote.draft_busy {
-        return bar.child(Spinner::new().size(14.0).build(p.k));
+        return bar.child(Loader::new().size(14.0).build(p.k));
     }
     let Some((draft, template)) = draft else {
         return bar;
@@ -597,11 +598,9 @@ fn open_button(file: &str, found: &[Problem], p: &Paint) -> El {
 fn copy_path(app: &App, file: &str, p: &Paint) -> Option<El> {
     let path = app.shown_pack()?.path_of(file)?.display().to_string();
     Some(
-        IconButton::new(&oc::COPY)
-            .variant(IconButtonVariant::GhostMuted)
+        copy(path.clone(), "pack-copy-path", p)
             .label("Copy path")
-            .help(path.clone())
-            .on_press_tx(move |_: &mut App, tx: &mut Tx| tx.copy(path.clone()))
+            .help(path)
             .build(p.k)
             .key("pack-copy-path"),
     )

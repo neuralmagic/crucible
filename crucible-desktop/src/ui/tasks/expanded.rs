@@ -5,10 +5,10 @@ use crate::live::calls::Jump;
 use crate::session::{Instance, TaskState, TaskView};
 use crate::ui::Paint;
 use crate::ui::tasks::rounds::{rounds, said};
-use crate::ui::tasks::{button, fact_row, label_ink, link_chip, section, state_label};
+use crate::ui::tasks::{button, label_ink, link_chip, section, state_label};
 use crucible_contract::session::TaskStatus;
 use rune::{El, ScrollSpec, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize};
+use rune_kit::{Button, ButtonVariant, ControlSize, DescriptionList};
 
 const OUTPUT_CHARS: usize = 12_000;
 const INSTANCE_CHIPS: usize = 48;
@@ -30,7 +30,12 @@ pub(in crate::ui::tasks) fn expanded(
         .gap(10.0)
         .pt(8.0);
 
-    let mut grid = col().w_full().gap(3.0);
+    let mut grid = DescriptionList::new()
+        .key(format!("task-facts-{}", task.name))
+        .label("Task details")
+        .control_size(ControlSize::Mini)
+        .label_width(58.0 * p.k.text_scale())
+        .row_gap(3.0);
     for (label, value) in [
         ("After", task.depends_on.join(", ")),
         ("Over", task.over.clone()),
@@ -62,10 +67,10 @@ pub(in crate::ui::tasks) fn expanded(
         ),
     ] {
         if !value.is_empty() {
-            grid = grid.child(fact_row(label, value, p));
+            grid = grid.item_mono(label, value);
         }
     }
-    panel = panel.child(grid);
+    panel = panel.child(grid.build(p.k));
 
     if !task.command.trim().is_empty() {
         panel = panel.child(section("Runs", p)).child(

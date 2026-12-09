@@ -16,10 +16,9 @@ use crate::ui::Flight;
 use crate::ui::desk;
 use crate::ui::detail::{runs_note, stat};
 use crate::ui::sidebar::{age, verdict_color, verdict_icon};
-use crate::ui::{Paint, SECTION, TITLE, meter, pulsing};
+use crate::ui::{Paint, SECTION, TITLE, live_mark, meter};
 use crate::{App, RunsTab, Selection};
 use jiff::tz::TimeZone;
-use rune_kit::Spinner;
 
 const DOT: f32 = 12.0;
 const LANE: f32 = 18.0;
@@ -80,7 +79,7 @@ pub(crate) fn runs_page(
                         .window_drag()
                         .child(
                             text(playbook.to_string())
-                                .font(p.sized(TITLE))
+                                .font(p.display(TITLE))
                                 .color(p.c.text_base)
                                 .matched(crate::ui::title_flight(playbook)),
                         )
@@ -239,7 +238,7 @@ fn card(title: &str, body: El, p: &Paint) -> El {
         .border(p.hair, p.c.border_muted)
         .child(
             text(title.to_string())
-                .font(p.sized(SECTION))
+                .font(p.display(SECTION))
                 .color(p.c.text_base),
         )
         .child(body)
@@ -258,15 +257,13 @@ fn open(launch: &LivePlaybook, from: Flight) -> impl Fn(&mut App) + 'static {
 fn dot(launch: &LivePlaybook, p: &Paint) -> El {
     let verdict = launch.verdict();
     let ink = verdict_color(verdict, p);
-    let mark = el()
-        .size(DOT, DOT)
-        .radius(DOT / 2.0)
-        .fill(ink)
-        .border(p.hair, p.c.bg_base);
     let mark = if verdict == Verdict::Running {
-        pulsing(p, mark, p.live, DOT)
+        live_mark(p, DOT)
     } else {
-        mark
+        el().size(DOT, DOT)
+            .radius(DOT / 2.0)
+            .fill(ink)
+            .border(p.hair, p.c.bg_base)
     };
     row()
         .key(format!("dot-{}", launch.key))
@@ -622,17 +619,12 @@ fn list_row(nest: Nested, now: i64, columns: Columns, p: &Paint) -> El {
     let launch = nest.launch;
     let verdict = launch.verdict();
     let glyph = match verdict_icon(verdict) {
-        _ if verdict == Verdict::Running => Spinner::new().size(14.0).color(p.live).build(p.k),
+        _ if verdict == Verdict::Running => live_mark(p, 11.0),
         Some(glyph) => icon(glyph, 14.0).color(verdict_color(verdict, p)),
         None => el()
             .size(10.0, 10.0)
             .radius(5.0)
             .border(1.0, p.c.text_faint),
-    };
-    let glyph = if verdict == Verdict::Running {
-        pulsing(p, glyph, p.live, 14.0)
-    } else {
-        glyph
     };
     let result = result(launch);
     let landed = match nest.depth {

@@ -3,12 +3,13 @@
 use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit::diff::DiffView;
 use rune_kit::syntax::SyntaxTheme;
-use rune_kit::{IconButton, IconButtonVariant, Markdown, SegmentedControl, Spinner};
+use rune_kit::{IconButton, IconButtonVariant, Loader, Markdown, SegmentedControl};
 use rune_theme_opencode::icons as oc;
 
 use crate::App;
 use crate::captured::{self, Body, Captured, Kind};
 use crate::syntax;
+use crate::ui::copy;
 use crate::ui::{Paint, Pane, desk, rail};
 use crate::workspace::PaneKind;
 
@@ -136,7 +137,7 @@ fn viewer(file: &Captured, run: Option<&str>, app: &App, p: &Paint) -> El {
             .w_full()
             .grow(1.0)
             .center()
-            .child(Spinner::new().size(16.0).build(p.k)),
+            .child(Loader::new().size(16.0).build(p.k)),
         (true, Some(Err(error))) => desk::note("files-note", "Could not read the file.", error, p),
         (true, Some(Ok(Body::Binary(len)))) => desk::note(
             "files-note",
@@ -186,11 +187,9 @@ fn viewer(file: &Captured, run: Option<&str>, app: &App, p: &Paint) -> El {
         )
         .children(disk.map(|disk| {
             let path = disk.display().to_string();
-            IconButton::new(&oc::COPY)
-                .variant(IconButtonVariant::GhostMuted)
+            copy(path.clone(), "files-copy-path", p)
                 .label("Copy path")
-                .help(path.clone())
-                .on_press_tx(move |_: &mut App, tx: &mut Tx| tx.copy(path.clone()))
+                .help(path)
                 .build(p.k)
                 .key("files-copy-path")
         }))

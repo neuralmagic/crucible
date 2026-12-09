@@ -32,7 +32,7 @@ pub(crate) fn terminal_fullscreen(pane: &Pane, app: &App, p: &Paint) -> El {
         .child(icon(&oc::CONSOLE, 14.0).color(status_color))
         .child(
             text(pane.title.clone())
-                .font(p.sized(SECTION))
+                .font(p.display(SECTION))
                 .color(p.c.text_base),
         )
         .child(text(status_label).font(p.k.ty.ui).color(status_color));
@@ -128,7 +128,7 @@ pub(crate) fn terminal_pane(pane: &Pane, app: &App, p: &Paint) -> El {
     let mut bar = row()
         .key("terminal-bar")
         .w_full()
-        .h(34.0 * p.text)
+        .h(34.0 * p.k.text_scale())
         .px(10.0)
         .gap(8.0)
         .center_y()
@@ -546,7 +546,7 @@ pub(crate) fn log_pager_view(
     let status = row()
         .key("log-pager-status")
         .w_full()
-        .h(26.0 * p.text)
+        .h(26.0 * p.k.text_scale())
         .px(10.0)
         .gap(10.0)
         .center_y()

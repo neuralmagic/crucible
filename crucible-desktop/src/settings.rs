@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::editor::Editor;
 use crate::profile::Profile;
-use crate::workspace::{Rails, Workspace};
+use crate::workspace::{Columns, Rails, Workspace};
 
 /// The colours the app paints with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,10 +23,17 @@ pub enum Theme {
     Midnight,
     Ember,
     Moss,
+    System,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 4] = [Theme::Graphite, Theme::Midnight, Theme::Ember, Theme::Moss];
+    pub const ALL: [Theme; 5] = [
+        Theme::Graphite,
+        Theme::Midnight,
+        Theme::Ember,
+        Theme::Moss,
+        Theme::System,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -34,6 +41,7 @@ impl Theme {
             Theme::Midnight => "Midnight",
             Theme::Ember => "Ember",
             Theme::Moss => "Moss",
+            Theme::System => "System",
         }
     }
 }
@@ -123,6 +131,64 @@ impl TextSize {
     }
 }
 
+/// Where an interface font is used: headings and figures, or everything else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontRole {
+    Display,
+    Text,
+}
+
+impl FontRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            FontRole::Display => "Display",
+            FontRole::Text => "Text",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiFont {
+    #[default]
+    Inter,
+    RedHatText,
+    RedHatDisplay,
+}
+
+impl UiFont {
+    pub const ALL: [UiFont; 3] = [UiFont::Inter, UiFont::RedHatText, UiFont::RedHatDisplay];
+
+    pub fn label(self) -> &'static str {
+        self.family()
+    }
+
+    pub fn family(self) -> &'static str {
+        match self {
+            UiFont::Inter => rune_theme_opencode::FAMILIES.0,
+            UiFont::RedHatText => "Red Hat Text",
+            UiFont::RedHatDisplay => "Red Hat Display",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            UiFont::Inter => "Bundled with the app (OFL), so it looks the same everywhere.",
+            UiFont::RedHatText | UiFont::RedHatDisplay => {
+                "Read from this machine's font store; never bundled."
+            }
+        }
+    }
+
+    fn file_names(self) -> &'static [&'static str] {
+        match self {
+            UiFont::Inter => &[],
+            UiFont::RedHatText => &["redhattext", "red-hat-text", "red_hat_text"],
+            UiFont::RedHatDisplay => &["redhatdisplay", "red-hat-display", "red_hat_display"],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LogFont {
@@ -165,12 +231,16 @@ impl LogFont {
 
 #[derive(Clone)]
 pub struct Settings {
+    pub display_font: UiFont,
+    pub text_font: UiFont,
+    pub ui_fonts: Vec<UiFont>,
     pub log_font: LogFont,
     pub log_pager: bool,
     /// The TX-02 face found on this machine, when there is one.
     pub tx02: Option<PathBuf>,
     /// The run workspace as the user last arranged it; `None` lays each run out by its graph.
     pub layout: Option<Workspace>,
+    columns: Option<toml::Value>,
     pub rails: Rails,
     pub theme: Theme,
     pub appearance: Appearance,
@@ -228,12 +298,19 @@ pub struct Settings {
 #[serde(default)]
 struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
+    display_font: Option<UiFont>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_font: Option<UiFont>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     log_font: Option<LogFont>,
-    log_pager: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plain_log: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tx02_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    layout: Option<Workspace>,
+    layout: Option<toml::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<Workspace>,
     #[serde(skip_serializing_if = "Rails::is_fitted")]
     rails: Rails,
     #[serde(skip_serializing_if = "crate::filter::Filters::is_default")]
@@ -313,11 +390,31 @@ impl Settings {
             None if tx02.is_some() => LogFont::Tx02,
             None => LogFont::Plex,
         };
+        let ui_fonts: Vec<UiFont> = UiFont::ALL
+            .into_iter()
+            .filter(|font| font.file_names().is_empty() || installed(font.file_names()))
+            .collect();
+        let usable = |font: Option<UiFont>| {
+            font.filter(|font| ui_fonts.contains(font))
+                .unwrap_or_default()
+        };
+        let display_font = usable(config.display_font);
+        let text_font = usable(config.text_font);
         Settings {
+            display_font,
+            text_font,
+            ui_fonts,
             log_font,
-            log_pager: config.log_pager.unwrap_or(false),
+            log_pager: !config.plain_log.unwrap_or(false),
             tx02,
-            layout: config.layout.and_then(Workspace::repaired),
+            layout: config
+                .workspace
+                .or_else(|| {
+                    let columns = config.layout.clone()?.try_into::<Columns>().ok()?;
+                    Some(Workspace::from(columns))
+                })
+                .and_then(Workspace::repaired),
+            columns: config.layout,
             rails: config.rails,
             filters: config.filters,
             theme: config.theme,
@@ -485,6 +582,25 @@ impl Settings {
         &self.path
     }
 
+    pub fn font(&self, role: FontRole) -> UiFont {
+        match role {
+            FontRole::Display => self.display_font,
+            FontRole::Text => self.text_font,
+        }
+    }
+
+    pub fn set_font(&mut self, role: FontRole, font: UiFont) -> bool {
+        if !self.ui_fonts.contains(&font) || self.font(role) == font {
+            return false;
+        }
+        match role {
+            FontRole::Display => self.display_font = font,
+            FontRole::Text => self.text_font = font,
+        }
+        self.save();
+        true
+    }
+
     pub fn set_log_font(&mut self, font: LogFont) {
         if font == LogFont::Tx02 && self.tx02.is_none() {
             return;
@@ -495,6 +611,9 @@ impl Settings {
 
     pub fn set_layout(&mut self, layout: Option<Workspace>) {
         if self.layout != layout {
+            if layout.is_none() {
+                self.columns = None;
+            }
             self.layout = layout;
             self.save();
         }
@@ -679,10 +798,13 @@ impl Settings {
             return;
         }
         let config = Config {
+            display_font: (self.display_font != UiFont::Inter).then_some(self.display_font),
+            text_font: (self.text_font != UiFont::Inter).then_some(self.text_font),
             log_font: Some(self.log_font),
-            log_pager: Some(self.log_pager),
+            plain_log: (!self.log_pager).then_some(true),
             tx02_path: None,
-            layout: self.layout.clone(),
+            layout: self.columns.clone(),
+            workspace: self.layout.clone(),
             rails: self.rails,
             filters: self.filters,
             theme: self.theme,
@@ -754,8 +876,8 @@ pub fn fonts(settings: &Settings) -> &'static [&'static [u8]] {
     Box::leak(fonts.into_boxed_slice())
 }
 
-pub fn families() -> (&'static str, &'static str) {
-    rune_theme_opencode::FAMILIES
+pub fn families(settings: &Settings) -> (&'static str, &'static str) {
+    (settings.text_font.family(), rune_theme_opencode::FAMILIES.1)
 }
 
 /// Take the retired Tauri app's profiles, the one it opened by default and its drop ceilings,
@@ -792,7 +914,13 @@ fn find_tx02() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    font_dirs().iter().find_map(|dir| scan(dir, 0))
+    font_dirs()
+        .iter()
+        .find_map(|dir| scan(dir, 0, &["tx-02", "tx02"]))
+}
+
+fn installed(names: &[&str]) -> bool {
+    font_dirs().iter().any(|dir| scan(dir, 0, names).is_some())
 }
 
 fn font_dirs() -> Vec<PathBuf> {
@@ -815,7 +943,7 @@ fn font_dirs() -> Vec<PathBuf> {
 }
 
 /// Depth-bounded so a font tree with a symlink loop cannot hang the app at startup.
-fn scan(dir: &Path, depth: usize) -> Option<PathBuf> {
+fn scan(dir: &Path, depth: usize, names: &[&str]) -> Option<PathBuf> {
     if depth > 3 {
         return None;
     }
@@ -824,7 +952,7 @@ fn scan(dir: &Path, depth: usize) -> Option<PathBuf> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if let Some(found) = scan(&path, depth + 1) {
+            if let Some(found) = scan(&path, depth + 1, names) {
                 return Some(found);
             }
             continue;
@@ -834,7 +962,7 @@ fn scan(dir: &Path, depth: usize) -> Option<PathBuf> {
         if extension != "ttf" && extension != "otf" {
             continue;
         }
-        if !(name.contains("tx-02") || name.contains("tx02")) {
+        if !names.iter().any(|wanted| name.contains(wanted)) {
             continue;
         }
         if ["italic", "oblique", "bold", "semicondensed"]
@@ -871,6 +999,46 @@ mod tests {
     use crate::settings::*;
 
     #[test]
+    fn a_column_layout_is_read_once_and_kept_for_older_versions_until_a_reset() {
+        use crate::workspace::PaneKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crucible-playbooks").join("config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let columns = r#"
+[[layout.columns]]
+share = 1.0
+
+[[layout.columns.groups]]
+tabs = ["log", "tasks"]
+active = "tasks"
+share = 1.0
+"#;
+        fs::write(&path, columns).unwrap();
+        let mut settings = Settings::load_from(path.clone());
+        let mut layout = settings.layout.clone().unwrap();
+        assert!(layout.showing(PaneKind::Tasks));
+        assert_eq!(layout.groups().count(), 1);
+
+        layout.activate(PaneKind::Graph);
+        settings.set_layout(Some(layout.clone()));
+        let text = fs::read_to_string(&path).unwrap();
+        let stored: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(
+            stored["layout"],
+            toml::from_str::<toml::Value>(columns).unwrap()["layout"],
+            "older versions still read the columns they wrote"
+        );
+        assert!(stored.get("workspace").is_some());
+        assert_eq!(Settings::load_from(path.clone()).layout, Some(layout));
+
+        settings.set_layout(None);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("layout") && !text.contains("workspace"));
+        assert_eq!(Settings::load_from(path.clone()).layout, None);
+    }
+
+    #[test]
     fn the_update_check_is_on_until_turned_off_and_stays_off() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("crucible-playbooks").join("config.toml");
@@ -883,6 +1051,29 @@ mod tests {
                 .unwrap()
                 .contains("check_updates = false")
         );
+    }
+
+    #[test]
+    fn the_log_pager_is_on_until_turned_off_and_stays_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crucible-playbooks").join("config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "log_pager = false\n").unwrap();
+        let mut settings = Settings::load_from(path.clone());
+        assert!(settings.log_pager);
+        settings.set_theme(Theme::Moss);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("log_pager") && !text.contains("plain_log"));
+        assert!(Settings::load_from(path.clone()).log_pager);
+        settings.set_log_pager(false);
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("plain_log = true")
+        );
+        assert!(!Settings::load_from(path.clone()).log_pager);
+        settings.set_log_pager(true);
+        assert!(Settings::load_from(path.clone()).log_pager);
     }
 
     #[test]
@@ -1154,6 +1345,78 @@ proxxy = "socks5://127.0.0.1:1080"
     }
 
     #[test]
+    fn display_and_text_fonts_are_kept_apart_while_this_machine_can_draw_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crucible-playbooks").join("config.toml");
+        let mut settings = Settings::load_from(path.clone());
+        assert_eq!(settings.font(FontRole::Display), UiFont::Inter);
+        assert_eq!(settings.font(FontRole::Text), UiFont::Inter);
+        assert!(settings.ui_fonts.contains(&UiFont::Inter));
+
+        settings.ui_fonts = vec![UiFont::Inter];
+        assert!(
+            !settings.set_font(FontRole::Text, UiFont::RedHatText),
+            "a missing font is refused"
+        );
+        assert_eq!(settings.font(FontRole::Text), UiFont::Inter);
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap_or_default()
+                .contains("_font = \"red")
+        );
+
+        settings.ui_fonts = UiFont::ALL.to_vec();
+        assert!(settings.set_font(FontRole::Display, UiFont::RedHatDisplay));
+        assert!(settings.set_font(FontRole::Text, UiFont::RedHatText));
+        assert!(
+            !settings.set_font(FontRole::Text, UiFont::RedHatText),
+            "picking it again is a no-op"
+        );
+        assert_eq!(settings.font(FontRole::Display), UiFont::RedHatDisplay);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("display_font = \"red-hat-display\""),
+            "{text}"
+        );
+        assert!(text.contains("text_font = \"red-hat-text\""), "{text}");
+        assert_eq!(
+            families(&settings).0,
+            "Red Hat Text",
+            "the sans slot is the text font"
+        );
+
+        let reloaded = Settings::load_from(path.clone());
+        for (role, picked) in [
+            (FontRole::Display, UiFont::RedHatDisplay),
+            (FontRole::Text, UiFont::RedHatText),
+        ] {
+            let expected = if reloaded.ui_fonts.contains(&picked) {
+                picked
+            } else {
+                UiFont::Inter
+            };
+            assert_eq!(
+                reloaded.font(role),
+                expected,
+                "an uninstalled font falls back to Inter"
+            );
+        }
+
+        assert!(settings.set_font(FontRole::Display, UiFont::Inter));
+        assert!(settings.set_font(FontRole::Text, UiFont::Inter));
+        assert!(!fs::read_to_string(&path).unwrap().contains("_font = \"red"));
+    }
+
+    #[test]
+    fn the_font_scan_finds_red_hat_faces_by_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("redhat")).unwrap();
+        fs::write(dir.path().join("redhat/RedHatText-Regular.otf"), b"").unwrap();
+        assert!(scan(dir.path(), 0, UiFont::RedHatText.file_names()).is_some());
+        assert!(scan(dir.path(), 0, UiFont::RedHatDisplay.file_names()).is_none());
+    }
+
+    #[test]
     fn the_tx02_scan_ignores_italic_and_condensed_faces() {
         let dir = tempfile::tempdir().unwrap();
         for name in [
@@ -1164,7 +1427,10 @@ proxxy = "socks5://127.0.0.1:1080"
             fs::write(dir.path().join(name), b"").unwrap();
         }
         assert_eq!(
-            scan(dir.path(), 0).unwrap().file_name().unwrap(),
+            scan(dir.path(), 0, &["tx-02", "tx02"])
+                .unwrap()
+                .file_name()
+                .unwrap(),
             "TX-02-Regular.otf"
         );
     }

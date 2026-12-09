@@ -11,8 +11,11 @@ mod macos;
 pub use macos::install;
 
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32", feature = "hot")))]
-pub fn install(app: rune::App<crate::App>) -> rune::App<crate::App> {
-    app
+pub fn install(
+    app: rune::App<crate::App>,
+    on_window: impl FnMut(&rune::WindowHandle) + 'static,
+) -> rune::App<crate::App> {
+    app.on_window(on_window)
 }
 
 #[cfg(any(all(target_os = "macos", not(feature = "hot")), test))]

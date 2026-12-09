@@ -75,7 +75,7 @@ fn instance_chips(task: &str, speakers: &[&str], picked: &str, p: &Paint) -> El 
                 .key(format!("turn-of-{speaker}"))
                 .role("button")
                 .label(format!("Show {speaker}"))
-                .h(22.0 * p.text)
+                .h(22.0 * p.k.text_scale())
                 .px(9.0)
                 .center_y()
                 .radius(999.0)

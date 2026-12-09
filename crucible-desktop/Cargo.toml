@@ -15,7 +15,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rune = { path = "../vendor/rune/crates/rune" }
-rune-kit = { path = "../vendor/rune/crates/rune-kit", default-features = false, features = ["markdown", "mermaid"] }
+rune-kit = { path = "../vendor/rune/crates/rune-kit", default-features = false, features = ["markdown", "mermaid", "serde", "syntax"] }
 rune-mermaid = { path = "../vendor/rune/crates/rune-mermaid" }
 rune-theme-opencode = { path = "../vendor/rune/themes/opencode" }
 rune-mac = { path = "../vendor/rune/crates/rune-mac" }
@@ -83,8 +83,11 @@ hot = ["rune/hot"]
 knobs = ["rune-knobs/panel"]
 
 [patch.crates-io]
+accesskit_atspi_common = { path = "../vendor/rune/vendor/accesskit_atspi_common" }
 accesskit_macos = { path = "../vendor/rune/vendor/accesskit_macos" }
+accesskit_unix = { path = "../vendor/rune/vendor/accesskit_unix" }
 accesskit_windows = { path = "../vendor/rune/vendor/accesskit_windows" }
+naga = { path = "../vendor/rune/vendor/naga" }
 parley_engine = { path = "../vendor/rune/vendor/parley_engine" }
 sctk-adwaita = { path = "../vendor/rune/vendor/sctk-adwaita" }
 wgpu-hal = { path = "../vendor/rune/vendor/wgpu-hal" }

@@ -2,34 +2,25 @@
 
 use crate::App;
 use crate::editor::Editor;
-use crate::settings::{Appearance, LogFont, TextSize, Theme};
+use crate::settings::{Appearance, FontRole, LogFont, TextSize, Theme, UiFont};
 use crate::ui::{Paint, SECTION, TITLE, TITLE_BAND, about, desk, profiles, rule};
-use rune::{El, TextStyle, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, SegmentedControl, Switch, TextInput};
+use rune::{El, Family, TextStyle, Tx, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, Field, SegmentedControl, Switch, TextInput};
 
 pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
-    let mut rows = vec![
-        setting_row(
-            "VT log pager (libghostty-vt)",
-            Switch::new(app.settings.log_pager)
-                .label("VT log pager (libghostty-vt)")
-                .hide_label()
-                .on_toggle(|app: &mut App| {
-                    let on = !app.settings.log_pager;
-                    app.settings.set_log_pager(on);
-                })
-                .build(p.k)
-                .key("log-pager-switch"),
-            p,
-        ),
-        rule("log-pager-sep", false, p),
-    ];
-    for (i, font) in LogFont::ALL.into_iter().enumerate() {
-        if i > 0 {
-            rows.push(rule(&format!("font-sep-{i}"), false, p));
-        }
-        rows.push(font_option(font, app, p));
-    }
+    let rows = vec![setting_row(
+        "VT log pager (libghostty-vt)",
+        Switch::new(app.settings.log_pager)
+            .label("VT log pager (libghostty-vt)")
+            .hide_label()
+            .on_toggle(|app: &mut App| {
+                let on = !app.settings.log_pager;
+                app.settings.set_log_pager(on);
+            })
+            .build(p.k)
+            .key("log-pager-switch"),
+        p,
+    )];
 
     let body = col()
         .key("settings-body")
@@ -62,7 +53,7 @@ pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
                         Theme::ALL.iter().position(|t| *t == app.settings.theme),
                     )
                     .label("Theme")
-                    .width(Some(360.0))
+                    .width(Some(450.0))
                     .on_pick(|app: &mut App, i: usize, tx: &mut Tx| {
                         app.settings.set_theme(Theme::ALL[i]);
                         tx.color_motion(rune::Spring::new(0.35, 0.0));
@@ -106,24 +97,6 @@ pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
                     })
                     .build(p.k)
                     .key("zoom"),
-                    p,
-                ),
-                rule("text-size-sep", false, p),
-                setting_row(
-                    "Text size",
-                    SegmentedControl::new(
-                        &TextSize::ALL.map(|s| s.label()),
-                        TextSize::ALL
-                            .iter()
-                            .position(|s| *s == app.settings.text_size),
-                    )
-                    .label("Text size")
-                    .width(Some(360.0))
-                    .on_pick(|app: &mut App, i: usize, _: &mut Tx| {
-                        app.settings.set_text_size(TextSize::ALL[i]);
-                    })
-                    .build(p.k)
-                    .key("text-size"),
                     p,
                 ),
                 rule("compact-graph-sep", false, p),
@@ -197,6 +170,7 @@ pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
             )],
             p,
         ))
+        .child(settings_section("fonts", "Fonts", font_rows(app, p), p))
         .child(settings_section(
             "notifications",
             "Notifications",
@@ -263,7 +237,7 @@ pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
                         .window_drag()
                         .child(
                             text("Settings")
-                                .font(p.sized(TITLE))
+                                .font(p.display(TITLE))
                                 .color(p.c.text_base)
                                 .grow(1.0),
                         )
@@ -417,7 +391,7 @@ fn account_control(app: &App, account: &crate::forge::Account, p: &Paint) -> El 
             .children(
                 session
                     .busy
-                    .then(|| rune_kit::Spinner::new().size(12.0).build(p.k)),
+                    .then(|| rune_kit::Loader::new().size(12.0).build(p.k)),
             )
             .child(
                 Button::new("Sign out")
@@ -429,7 +403,7 @@ fn account_control(app: &App, account: &crate::forge::Account, p: &Paint) -> El 
             );
     }
     if session.busy {
-        return row().child(rune_kit::Spinner::new().size(12.0).build(p.k));
+        return row().child(rune_kit::Loader::new().size(12.0).build(p.k));
     }
     let start = account.clone();
     row().child(
@@ -596,23 +570,26 @@ fn pack_rows(app: &App, p: &Paint) -> Vec<El> {
     rows.push(rule("drafts-sep", false, p));
     rows.push(setting_row(
         "Drafts folder",
-        TextInput::new(&app.drafts_dir)
-            .placeholder(
-                crate::draft::default_root()
-                    .map(|dir| dir.display().to_string())
-                    .unwrap_or_default(),
+        Field::new()
+            .control(
+                TextInput::new(&app.drafts_dir)
+                    .placeholder(
+                        crate::draft::default_root()
+                            .map(|dir| dir.display().to_string())
+                            .unwrap_or_default(),
+                    )
+                    .width(Some(400.0))
+                    .invalid(app.drafts_error.is_some())
+                    .on_edit(|app: &mut App| &mut app.drafts_dir)
+                    .on_change(|app: &mut App, _: &mut Tx| app.set_drafts_dir())
+                    .build(p.k)
+                    .key("drafts-dir"),
             )
-            .width(Some(400.0))
-            .invalid(app.drafts_error.is_some())
-            .on_edit(|app: &mut App| &mut app.drafts_dir)
-            .on_change(|app: &mut App, _: &mut Tx| app.set_drafts_dir())
+            .error_opt(app.drafts_error.as_deref())
             .build(p.k)
-            .key("drafts-dir"),
+            .w(400.0),
         p,
     ));
-    if let Some(why) = &app.drafts_error {
-        rows.push(text(why.clone()).font(p.k.ty.small).color(p.fail).pb(10.0));
-    }
     rows
 }
 
@@ -680,7 +657,7 @@ fn settings_section(key: &str, title: &str, rows: Vec<El>, p: &Paint) -> El {
         .gap(10.0)
         .child(
             text(title.to_string())
-                .font(p.sized(SECTION))
+                .font(p.display(SECTION))
                 .color(p.c.text_base),
         )
         .child(
@@ -710,53 +687,139 @@ pub(crate) fn setting_row(label: &str, control: El, p: &Paint) -> El {
         .child(control)
 }
 
-fn font_option(font: LogFont, app: &App, p: &Paint) -> El {
-    let available = font != LogFont::Tx02 || app.settings.tx02.is_some();
-    let selected = app.settings.log_font == font;
+fn font_rows(app: &App, p: &Paint) -> Vec<El> {
+    let mut rows = vec![setting_row(
+        "Text size",
+        SegmentedControl::new(
+            &TextSize::ALL.map(|s| s.label()),
+            TextSize::ALL
+                .iter()
+                .position(|s| *s == app.settings.text_size),
+        )
+        .label("Text size")
+        .width(Some(360.0))
+        .on_pick(|app: &mut App, i: usize, _: &mut Tx| {
+            app.settings.set_text_size(TextSize::ALL[i]);
+        })
+        .build(p.k)
+        .key("text-size"),
+        p,
+    )];
+    for role in [FontRole::Display, FontRole::Text] {
+        let key = role.label().to_lowercase();
+        rows.push(rule(&format!("{key}-font-sep"), false, p));
+        rows.push(font_heading(role.label(), p));
+        for font in UiFont::ALL {
+            let available = app.settings.ui_fonts.contains(&font);
+            let sample = match role {
+                FontRole::Display => TextStyle::new(15.0, 640.0),
+                FontRole::Text => TextStyle::new(13.0, 400.0),
+            };
+            rows.push(font_option(
+                FontOption {
+                    key: format!("{key}-font-{}", slug(font.label())),
+                    label: font.label(),
+                    about: if available {
+                        font.detail().to_string()
+                    } else {
+                        "Not installed on this machine.".to_string()
+                    },
+                    sample: match role {
+                        FontRole::Display => "Playbooks",
+                        FontRole::Text => "Run playbook",
+                    },
+                    style: sample.family(Family::Named(font.family())),
+                    selected: app.settings.font(role) == font,
+                    available,
+                },
+                move |app: &mut App, tx: &mut Tx| app.set_font(role, font, tx),
+                p,
+            ));
+        }
+    }
+    rows.push(rule("log-font-sep", false, p));
+    rows.push(font_heading("Logs and transcripts", p));
+    for font in LogFont::ALL {
+        let available = font != LogFont::Tx02 || app.settings.tx02.is_some();
+        let about = match (&app.settings.tx02, font, available) {
+            (_, _, false) => "Not installed on this machine.".to_string(),
+            (Some(path), LogFont::Tx02, true) => format!("{}\n{}", font.detail(), path.display()),
+            _ => font.detail().to_string(),
+        };
+        rows.push(font_option(
+            FontOption {
+                key: format!("font-{}", slug(font.label())),
+                label: font.label(),
+                about,
+                sample: "Aa 0O 1lI {}",
+                style: TextStyle::new(13.0, 400.0).family(font.family()),
+                selected: app.settings.log_font == font,
+                available,
+            },
+            move |app: &mut App, _: &mut Tx| app.set_log_font(font),
+            p,
+        ));
+    }
+    rows
+}
+
+fn slug(label: &str) -> String {
+    label.to_lowercase().replace(' ', "-")
+}
+
+fn font_heading(label: &str, p: &Paint) -> El {
+    text(label.to_string())
+        .font(p.k.ty.small_medium)
+        .color(p.c.text_muted)
+        .pt(12.0)
+}
+
+/// One radio row in a font list.
+struct FontOption {
+    key: String,
+    label: &'static str,
+    about: String,
+    sample: &'static str,
+    style: TextStyle,
+    selected: bool,
+    available: bool,
+}
+
+fn font_option(font: FontOption, pick: impl Fn(&mut App, &mut Tx) + 'static, p: &Paint) -> El {
     let mut option = row()
-        .key(format!(
-            "font-{}",
-            font.label().to_lowercase().replace(' ', "-")
-        ))
+        .key(font.key)
         .role("radio")
-        .label(font.label())
-        .checked(selected)
+        .label(font.label)
+        .checked(font.selected)
         .w_full()
         .py(12.0)
         .gap(12.0)
         .center_y();
-    if available {
-        option = option
-            .focusable(true)
-            .on_press(move |app: &mut App| app.set_log_font(font));
+    if font.available {
+        option = option.focusable(true).on_press_tx(pick);
     }
 
     let mut radio = el().size(16.0, 16.0).radius(8.0).center().border(
         1.0,
-        if selected {
+        if font.selected {
             p.c.bg_accent
         } else {
             p.c.border_strong
         },
     );
-    if selected {
+    if font.selected {
         radio = radio
             .fill(p.c.bg_accent)
             .child(el().size(6.0, 6.0).radius(3.0).fill(p.c.text_contrast));
     }
 
-    let about = match (&app.settings.tx02, font, available) {
-        (_, _, false) => "Not installed on this machine.".to_string(),
-        (Some(path), LogFont::Tx02, true) => format!("{}\n{}", font.detail(), path.display()),
-        _ => font.detail().to_string(),
-    };
     option
-        .help(about)
+        .help(font.about)
         .child(radio)
         .child(
-            text(font.label())
+            text(font.label)
                 .font(p.k.ty.ui_medium)
-                .color(if available {
+                .color(if font.available {
                     p.c.text_base
                 } else {
                     p.c.text_faint
@@ -765,9 +828,9 @@ fn font_option(font: LogFont, app: &App, p: &Paint) -> El {
                 .min_w(0.0),
         )
         .child(
-            text("Aa 0O 1lI {}")
-                .font(TextStyle::new(13.0, 400.0).family(font.family()))
-                .color(if available {
+            text(font.sample)
+                .font(p.k.text(font.style))
+                .color(if font.available {
                     p.c.text_muted
                 } else {
                     p.c.text_faint

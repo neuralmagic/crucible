@@ -1,12 +1,26 @@
 diff --git a/crates/rune-kit/src/controls/checkbox.rs b/crates/rune-kit/src/controls/checkbox.rs
+index df6963d5b..583101055 100644
 --- a/crates/rune-kit/src/controls/checkbox.rs
 +++ b/crates/rune-kit/src/controls/checkbox.rs
-@@ -75,7 +75,7 @@ impl Checkbox {
-             State::Disabled => (c.surface_disabled, c.border_disabled),
-             State::Hover => (c.surface_hover, c.border_hover),
-             _ if on => (c.surface_weak, c.std_border),
--            _ => (Color::TRANSPARENT, c.border_weak),
-+            _ => (Color::TRANSPARENT, c.std_border),
+@@ -70,7 +70,7 @@ impl Checkbox {
+             State::Hover if custom => (crate::over(c.hover, checked.fill), checked.border, checked.mark),
+             State::Hover => (c.surface_hover, c.border_hover, c.std_icon),
+             _ if on => (checked.fill, checked.border, checked.mark),
+-            _ => (Color::TRANSPARENT, c.border_weak, c.std_icon),
++            _ => (Color::TRANSPARENT, c.std_border, c.std_icon),
          };
          let mark = match self.glyph {
              Some(g) => icon(g, 14.0),
+diff --git a/crates/rune-kit/src/controls/checkbox_tests.rs b/crates/rune-kit/src/controls/checkbox_tests.rs
+index 22ddfe84d..01c143fc2 100644
+--- a/crates/rune-kit/src/controls/checkbox_tests.rs
++++ b/crates/rune-kit/src/controls/checkbox_tests.rs
+@@ -111,7 +111,7 @@ fn kit_checked_colours_hold_at_rest_and_under_the_pointer() {
+     // Unchecked boxes and kits without checked colours look as they did.
+     let (off, off_default) = (part("off", "control"), part("off-default", "control"));
+     assert_eq!((off.fill, off.border_color), (off_default.fill, off_default.border_color));
+-    assert_eq!((off.fill, off.border_color), (Color::TRANSPARENT, Some(base.c.border_weak)));
++    assert_eq!((off.fill, off.border_color), (Color::TRANSPARENT, Some(base.c.std_border)));
+     let (control, mark) = (part("on-default", "control"), part("on-default", "mark"));
+     assert_eq!((control.fill, control.border_color), (base.c.surface_weak, Some(base.c.std_border)));
+     assert_eq!(mark.text_color, Some(base.c.std_icon));

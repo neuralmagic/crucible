@@ -5,7 +5,7 @@
 //!
 //! The `hot` dev build and the browser build run without a compositor, so their slots draw nothing.
 //!
-//! Only effects that move keep the window drawing: pulses and shimmer on running work, the glow
+//! Only effects that move keep the window drawing: the halo on a running graph node, the glow
 //! on a drop target, the CRT beam and the lava while a run is live, and the lava for a moment
 //! after a click or a window move. At rest the window draws nothing.
 
@@ -22,7 +22,7 @@ use rune::render::{EffectPhase, EffectSite, KIND_EFFECT};
 #[cfg(not(any(feature = "hot", target_arch = "wasm32")))]
 use rune_fx::{
     Fx, FxFrame, FxLayer, FxOptions, FxRenderer, FxSlot, GlowParams, GlowStyle, GrainParams,
-    PulseParams, PulseStyle, Rgb, Shape, ShimmerParams,
+    PulseParams, PulseStyle, Rgb, Shape,
 };
 
 #[cfg(not(any(feature = "hot", target_arch = "wasm32")))]
@@ -30,8 +30,6 @@ use crate::App;
 
 /// A slow breathing ring around something running.
 pub const PULSE: u32 = 2;
-/// A light band sweeping across something running.
-pub const SHIMMER: u32 = 3;
 /// A neon edge: where a dragged pane would land.
 pub const GLOW: u32 = 4;
 /// Fine static film grain over the window. `data[3]` is the amount.
@@ -57,21 +55,11 @@ fn layer(kind: u32, d: [f32; 4], shape: Shape, t: f32) -> Option<(FxLayer, bool)
     let (fx, moving) = match kind {
         PULSE => (
             Fx::pulse(PulseParams {
-                style: PulseStyle::Radar,
+                style: PulseStyle::Breathe,
                 color,
-                period: 2.6,
+                period: 3.2,
                 reach: 10.0,
                 intensity: d[3].max(0.2),
-                ..Default::default()
-            }),
-            true,
-        ),
-        SHIMMER => (
-            Fx::shimmer(ShimmerParams {
-                color,
-                intensity: d[3].max(0.05),
-                period: 2.4,
-                band: 0.22,
                 ..Default::default()
             }),
             true,
@@ -183,7 +171,7 @@ impl Compositor<App> for Gfx {
             .fx
             .get_or_insert_with(|| FxRenderer::new(device, f.format, FxOptions { dither: true }));
         fx.set_srgb_blend(f.srgb_blend());
-        fx.add_format(device, wgpu::TextureFormat::Rgba16Float);
+        fx.add_format(device, f.ui.layer_format());
         fx.prepare_with_slots(
             device,
             queue,

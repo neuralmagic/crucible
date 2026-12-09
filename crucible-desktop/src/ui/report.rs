@@ -423,7 +423,7 @@ fn section<S: Slot>(
         .focusable(true)
         .focus_ring(2.0, 0.0, p.c.border_focus)
         .w_full()
-        .h(28.0 * p.text)
+        .h(28.0 * p.k.text_scale())
         .px(6.0)
         .gap(6.0)
         .center_y()
@@ -483,7 +483,7 @@ fn tabs_view<S: Slot>(id: &str, tabs: &[Tab], fills: bool, app: &App, p: &Paint)
                 .role("tab")
                 .label(tab.label.clone())
                 .checked(on)
-                .h(26.0 * p.text)
+                .h(26.0 * p.k.text_scale())
                 .px(11.0)
                 .gap(6.0)
                 .center_y()
@@ -639,7 +639,7 @@ fn grid(columns: &[String], rows: &[Vec<Cell>], p: &Paint) -> El {
     let align = |i: usize| if i == 0 { Align::Start } else { Align::End };
     let mut head = row()
         .w_full()
-        .h(28.0 * p.text)
+        .h(28.0 * p.k.text_scale())
         .px(10.0)
         .center_y()
         .fill(p.c.layer_02);
@@ -651,7 +651,11 @@ fn grid(columns: &[String], rows: &[Vec<Cell>], p: &Paint) -> El {
     }
     let mut lines = vec![head];
     for cells in rows {
-        let mut line = row().w_full().h(28.0 * p.text).px(10.0).center_y();
+        let mut line = row()
+            .w_full()
+            .h(28.0 * p.k.text_scale())
+            .px(10.0)
+            .center_y();
         for (i, value) in cells.iter().enumerate() {
             let font = p.mono(12.0, 440.0);
             let body = cut(&value.text, font, ink(value.tone, p.k), align(i));

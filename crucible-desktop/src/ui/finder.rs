@@ -75,7 +75,7 @@ pub(crate) fn finder(app: &App, p: &Paint, layer: &mut Vec<El>) {
                 .key("finder-status"),
         );
 
-    let row_h = ROW * p.text;
+    let row_h = ROW * p.k.text_scale();
     let mut list = col()
         .key("finder-list")
         .w_full()
@@ -206,7 +206,7 @@ fn hit_row(i: usize, hit: &crate::search::Hit, on: bool, query: &str, p: &Paint)
         .label(hit.text.clone())
         .checked(on)
         .w_full()
-        .h(ROW * p.text)
+        .h(ROW * p.k.text_scale())
         .px(10.0)
         .gap(10.0)
         .center_y()
@@ -226,7 +226,7 @@ fn hit_row(i: usize, hit: &crate::search::Hit, on: bool, query: &str, p: &Paint)
                 } else {
                     p.c.text_faint
                 })
-                .w(52.0 * p.text),
+                .w(52.0 * p.k.text_scale()),
         )
         .child(
             text(hit.task.clone())
