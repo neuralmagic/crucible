@@ -303,7 +303,8 @@ struct Config {
     text_font: Option<UiFont>,
     #[serde(skip_serializing_if = "Option::is_none")]
     log_font: Option<LogFont>,
-    log_pager: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plain_log: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tx02_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -404,7 +405,7 @@ impl Settings {
             text_font,
             ui_fonts,
             log_font,
-            log_pager: config.log_pager.unwrap_or(false),
+            log_pager: !config.plain_log.unwrap_or(false),
             tx02,
             layout: config
                 .workspace
@@ -800,7 +801,7 @@ impl Settings {
             display_font: (self.display_font != UiFont::Inter).then_some(self.display_font),
             text_font: (self.text_font != UiFont::Inter).then_some(self.text_font),
             log_font: Some(self.log_font),
-            log_pager: Some(self.log_pager),
+            plain_log: (!self.log_pager).then_some(true),
             tx02_path: None,
             layout: self.columns.clone(),
             workspace: self.layout.clone(),
@@ -1050,6 +1051,29 @@ share = 1.0
                 .unwrap()
                 .contains("check_updates = false")
         );
+    }
+
+    #[test]
+    fn the_log_pager_is_on_until_turned_off_and_stays_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crucible-playbooks").join("config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "log_pager = false\n").unwrap();
+        let mut settings = Settings::load_from(path.clone());
+        assert!(settings.log_pager);
+        settings.set_theme(Theme::Moss);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("log_pager") && !text.contains("plain_log"));
+        assert!(Settings::load_from(path.clone()).log_pager);
+        settings.set_log_pager(false);
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("plain_log = true")
+        );
+        assert!(!Settings::load_from(path.clone()).log_pager);
+        settings.set_log_pager(true);
+        assert!(Settings::load_from(path.clone()).log_pager);
     }
 
     #[test]
