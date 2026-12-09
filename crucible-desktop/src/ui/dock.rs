@@ -278,6 +278,9 @@ fn group_view(
                 .grow(1.0)
                 .min_h(0.0)
                 .padding(10.0)
+                .on_mount(move |_: &mut App, tx: &mut Tx| {
+                    tx.scroll_into_view_in(id.key(), format!("t-{}", slug(shown)));
+                })
                 .child(content(group.active, pane, app, p, layer)),
         )
 }
