@@ -640,7 +640,7 @@ pub fn run() {
         scenes: &[
             // `CRUCIBLE_TAB` shows that pane (tasks, timeline, graph, pack, files, report, launch
             // or log), `CRUCIBLE_FILE` the captured file the Files pane shows, by key, and
-            // `CRUCIBLE_PICK` opens that task's card.
+            // `CRUCIBLE_PICK` opens that task's card. `CRUCIBLE_LOG_PAGER` draws the log in the pager.
             ("local", |app: &mut App| {
                 app.backend = Backend::Local;
                 app.select(Selection::Local("playbook".into()));

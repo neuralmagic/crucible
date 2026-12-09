@@ -318,6 +318,7 @@ pub(crate) fn scene_tab(app: &mut App) {
         app.settings.text_size = size;
     }
     app.run_file = std::env::var("CRUCIBLE_FILE").ok();
+    app.settings.log_pager |= std::env::var("CRUCIBLE_LOG_PAGER").is_ok();
     let tab = std::env::var("CRUCIBLE_TAB").unwrap_or_default();
     if let Some(kind) = PaneKind::ALL
         .into_iter()

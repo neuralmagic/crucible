@@ -40,7 +40,7 @@ pub(crate) fn workspace(pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) 
     let layer = RefCell::new(layer);
     let zones = workspace::zones();
     let (c, radius, glow, bleed) = (p.c, p.k.radius.md, p.tune.glow, p.tune.glow_bleed);
-    Dock::new(&ws.layout, |id| match ws.group(*id) {
+    let dock = Dock::new(&ws.layout, |id| match ws.group(*id) {
         Some(group) => {
             let filling = ws.maximized() == Some(group.id);
             group_view(
@@ -89,7 +89,13 @@ pub(crate) fn workspace(pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) 
             app.save_layout();
         },
     )
-    .build(p.k)
+    .build(p.k);
+    col()
+        .key("workspace-area")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(dock)
 }
 
 /// Every pane in one menu: a pick shows it, opening it if it was closed. The checked ones are

@@ -423,6 +423,7 @@ Rune renders headlessly, so the layout is inspectable:
 ```sh
 cargo run -- --scene local --snap /tmp/playbooks.png --size 1120x720
 CRUCIBLE_PICK=<task> CRUCIBLE_TAB=tasks cargo run -- --scene local --snap /tmp/task.png   # that task's card open
+CRUCIBLE_LOG_PAGER=1 CRUCIBLE_TAB=log cargo run -- --scene local --snap /tmp/pager.png --at 3 --settle
 CRUCIBLE_LIVE_SCENE=<playbook id> cargo run -- --scene live --snap /tmp/live.png --at 200
 CRUCIBLE_LIVE_SCENE=<playbook id> CRUCIBLE_TAB=pack cargo run -- --scene live --snap /tmp/pack.png --at 200
 CRUCIBLE_LINK='crucible-playbooks://playbook/<id>/launch/<launch key>' CRUCIBLE_TAB=files \
