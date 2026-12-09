@@ -54,12 +54,28 @@ impl std::str::FromStr for ParentRef {
     }
 }
 
-/// Each task's definition digest: the compiled task with its parameters bound, and the
-/// definition digests of its dependencies.
+/// Each task's definition digest: the compiled task, the run's parameter values, and the
+/// definition digests of its dependencies. Tasks read parameter values at run time (command,
+/// evaluate and call tasks as an input, agent tasks as staged file parameters), so a result
+/// computed with other values is not this task's.
 pub fn definition_digests(plan: &ValidPlan) -> BTreeMap<TaskName, String> {
+    digests(plan, true)
+}
+
+/// Digests as parents logged them before parameter values were part of a definition.
+fn definitions_without_params(plan: &ValidPlan) -> BTreeMap<TaskName, String> {
+    digests(plan, false)
+}
+
+fn digests(plan: &ValidPlan, with_params: bool) -> BTreeMap<TaskName, String> {
+    let params = &plan.plan().params;
     let mut out: BTreeMap<TaskName, String> = BTreeMap::new();
     for task in plan.tasks_topo() {
         let mut bytes = serde_json::to_vec(task).unwrap_or_default();
+        if with_params && !params.is_empty() {
+            bytes.extend_from_slice(b"\nparams\n");
+            bytes.extend_from_slice(&serde_json::to_vec(params).unwrap_or_default());
+        }
         for dep in &task.depends_on {
             bytes.push(b'\n');
             bytes.extend_from_slice(out.get(dep).map(String::as_bytes).unwrap_or_default());
@@ -81,7 +97,8 @@ pub enum RerunError {
     #[error("--from names {0:?}, which is not a main-graph task of this playbook")]
     UnknownTask(String),
     #[error(
-        "{} changed since the parent run; rerun from it, or undo the edit",
+        "{} changed since the parent run, in its definition or in the run's parameter values; \
+         rerun from it, or launch with the parent's definition and parameters",
         .0.iter().map(|t| t.0.as_str()).collect::<Vec<_>>().join(", ")
     )]
     DefinitionsChanged(Vec<TaskName>),
@@ -301,9 +318,13 @@ pub fn plan(plan: &ValidPlan, parent: &Parent, from: &[TaskName]) -> Result<Reru
         .partition(|name| rerun.contains(name));
 
     let now = definition_digests(plan);
+    let legacy = definitions_without_params(plan);
     let changed: Vec<TaskName> = reused
         .iter()
-        .filter(|name| parent.definitions.get(*name) != now.get(*name))
+        .filter(|name| {
+            let logged = parent.definitions.get(*name);
+            logged != now.get(*name) && logged != legacy.get(*name)
+        })
         .cloned()
         .collect();
     if !changed.is_empty() {
@@ -660,6 +681,56 @@ mod tests {
         let rerun = plan(&edited_fix, &parent, &names(&["fix"])).unwrap();
         assert!(!rerun.reused.contains(&TaskName("fix".into())));
         assert!(rerun.reused.contains(&TaskName("lint".into())));
+    }
+
+    fn with_target(target: &str) -> ValidPlan {
+        compile(&GRAPH.replace(
+            "usd = 10.0\n",
+            &format!("usd = 10.0\n        [params]\n        target = \"{target}\"\n"),
+        ))
+    }
+
+    #[test]
+    fn a_rerun_with_other_parameter_values_reuses_nothing_that_read_them() {
+        let parent = read(&parent_dir(
+            &with_target("3.6"),
+            &settled_all_but_test(),
+            &[],
+        ))
+        .parent;
+        plan(&with_target("3.6"), &parent, &names(&["test"])).unwrap();
+        match plan(&with_target("3.7"), &parent, &names(&["test"])) {
+            Err(RerunError::DefinitionsChanged(changed)) => {
+                assert_eq!(
+                    changed,
+                    names(&["author", "discover", "fix", "lint", "repro"])
+                );
+            }
+            other => panic!("expected the changed target refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_parent_logged_before_parameter_values_were_digested_still_reruns() {
+        let graph = with_target("3.6");
+        let legacy = super::definitions_without_params(&graph);
+        let tasks: Vec<serde_json::Value> = graph
+            .tasks_topo()
+            .map(|t| serde_json::json!({"name": t.name.0, "kind": "command", "definition": legacy[&t.name]}))
+            .collect();
+        let mut log = vec![serde_json::json!({
+            "v": 1, "kind": "plan_admitted", "plan_version": 1, "budget_usd": 10.0, "tasks": tasks,
+        })
+        .to_string()];
+        log.extend(settled_all_but_test());
+        log.push(SHUTDOWN.to_string());
+        let parent = super::Parent::from_log("parent-run", &log.join("\n")).unwrap();
+        assert!(
+            plan(&graph, &parent, &names(&["test"]))
+                .unwrap()
+                .reused
+                .contains(&TaskName("fix".into()))
+        );
     }
 
     #[test]
