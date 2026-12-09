@@ -1,7 +1,7 @@
 //! What the management pages share: their frame, read states, and the last action's outcome.
 
 use rune::{Color, El, ScrollSpec, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Spinner};
+use rune_kit::{Button, ButtonVariant, Loader};
 
 use crate::App;
 use crate::admin::Loaded;
@@ -87,7 +87,7 @@ fn outcome(app: &App, p: &Paint) -> Option<El> {
                 .key("outcome")
                 .gap(8.0)
                 .center_y()
-                .child(Spinner::new().size(12.0).color(p.c.text_muted).build(p.k))
+                .child(Loader::new().size(12.0).color(p.c.text_muted).build(p.k))
                 .child(
                     text("Saving\u{2026}")
                         .font(p.k.ty.small)
@@ -125,7 +125,7 @@ pub(crate) fn reading(what: &str, p: &Paint) -> El {
         .key(format!("{}-loading", what.replace(' ', "-")))
         .gap(8.0)
         .center_y()
-        .child(Spinner::new().size(14.0).color(p.c.text_muted).build(p.k))
+        .child(Loader::new().size(14.0).color(p.c.text_muted).build(p.k))
         .child(
             text(format!("Reading {what}\u{2026}"))
                 .font(p.k.ty.ui)

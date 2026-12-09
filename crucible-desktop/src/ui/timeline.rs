@@ -3,11 +3,10 @@
 use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_theme_opencode::icons as oc;
 
-use crate::gfx;
 use crate::session::TaskState;
 use crate::timeline::{Bar, RoundSpan, Schedule, concurrency, schedule, tick};
 use crate::ui::tasks::{duration, status_color};
-use crate::ui::{Paint, Pane, fx};
+use crate::ui::{Paint, Pane};
 
 const LANE: f32 = 5.0;
 const STRIP: f32 = 30.0;
@@ -185,15 +184,7 @@ fn bar_row(i: usize, bar: &Bar, span: f64, p: &Paint) -> El {
     let end = bar.end.unwrap_or(span).max(bar.start);
     let fill = ink(bar.state, p);
     let own = if bar.rounds.is_empty() {
-        span_bar(
-            bar.start,
-            end,
-            span,
-            fill,
-            bar.critical,
-            bar.end.is_none(),
-            p,
-        )
+        span_bar(bar.start, end, span, fill, bar.critical, p)
     } else {
         round_bars(&bar.name, &bar.rounds, span, bar.critical, p)
     };
@@ -266,7 +257,7 @@ fn round_bars(name: &str, rounds: &[RoundSpan], span: f64, critical: bool, p: &P
         if start > at {
             track = track.child(el().w_frac(((start - at) / span) as f32));
         }
-        let mut bar = row()
+        let bar = row()
             .key(format!("bar-{name}[round-{}]", round.n))
             .help(format!("{name} round {}", round.n))
             .w_frac(((end - start) / span) as f32)
@@ -281,31 +272,13 @@ fn round_bars(name: &str, rounds: &[RoundSpan], span: f64, critical: bool, p: &P
                     .font(p.mono(9.0, 600.0))
                     .color(p.c.text_base.alpha(0.85)),
             );
-        if round.end.is_none() {
-            bar = bar.child(
-                fx(
-                    gfx::SHIMMER,
-                    gfx::data(Color::WHITE, p.tune.bar_shimmer),
-                    0.0,
-                )
-                .radius(3.0),
-            );
-        }
         track = track.child(bar);
         at = end;
     }
     track
 }
 
-fn span_bar(
-    start: f64,
-    end: f64,
-    span: f64,
-    fill: Color,
-    critical: bool,
-    running: bool,
-    p: &Paint,
-) -> El {
+fn span_bar(start: f64, end: f64, span: f64, fill: Color, critical: bool, p: &Paint) -> El {
     let mut bar = el()
         .w_frac(((end - start) / span) as f32)
         .min_w(3.0)
@@ -314,16 +287,6 @@ fn span_bar(
         .fill(fill.alpha(if critical { 0.95 } else { 0.6 }));
     if critical {
         bar = bar.border(1.0, p.c.text_base.alpha(0.35));
-    }
-    if running {
-        bar = bar.clip_rounded(3.0).child(
-            fx(
-                gfx::SHIMMER,
-                gfx::data(Color::WHITE, p.tune.bar_shimmer),
-                0.0,
-            )
-            .radius(3.0),
-        );
     }
     row()
         .w_full()

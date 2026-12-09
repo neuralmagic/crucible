@@ -5,17 +5,17 @@ mod rounds;
 
 use crucible_contract::session::{BlockedReasonKind, TaskStatus, TransportCause};
 use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Spinner};
+use rune_kit::{Button, ButtonVariant, ControlSize};
 use rune_theme_opencode::icons as oc;
 use serde_json::Value;
 
+use crate::App;
 use crate::live::calls::{self, Jump, LiveCall};
 use crate::logline::{Activity, LogLine, activity};
 use crate::session::{InstanceCounts, LinkView, Outcome, TaskState, TaskView};
 use crate::ui::tasks::expanded::expanded;
 use crate::ui::tasks::rounds::{round_of, round_spend, round_strip};
-use crate::ui::{Paint, Tone, flag, fx, meter, pulsing, tag};
-use crate::{App, gfx};
+use crate::ui::{Paint, Tone, flag, meter, tag, working};
 
 const LINK_CHIPS: usize = 4;
 
@@ -197,14 +197,11 @@ fn card(task: &TaskView, tasks: &[TaskView], activity: &Activity, shown: Shown, 
         .press(p.c.pressed)
         .focusable(true)
         .on_press(move |app: &mut App| app.toggle_task(&name))
-        .children(state.is_running().then(|| {
-            fx(gfx::SHIMMER, gfx::data(p.live, p.tune.shimmer), 0.0).radius(p.k.radius.lg)
-        }))
         .child(row().size(16.0, 18.0).center().child(state_mark(state, p)))
         .child(body.grow(1.0).min_w(0.0))
 }
 
-/// The task's state as an icon: a ring while pending, a spinner while running, then a check, a
+/// The task's state as an icon: a ring while pending, a turning arc while running, then a check, a
 /// cross or a ban sign.
 pub(crate) fn state_mark(state: TaskState, p: &Paint) -> El {
     let glyph = |g, ink| icon(g, 16.0).color(ink);
@@ -213,12 +210,7 @@ pub(crate) fn state_mark(state: TaskState, p: &Paint) -> El {
             .size(12.0, 12.0)
             .radius(6.0)
             .border(1.0, p.c.text_faint),
-        TaskState::Running(_) => pulsing(
-            p,
-            Spinner::new().size(14.0).color(p.live).build(p.k),
-            p.live,
-            16.0,
-        ),
+        TaskState::Running(_) => working(p, 14.0),
         TaskState::Settled(status) => match status {
             TaskStatus::Pass => glyph(&oc::CIRCLE_CHECK, p.pass),
             TaskStatus::Skipped | TaskStatus::NotTaken => {
@@ -255,7 +247,6 @@ fn streamed_card(name: &str, p: &Paint) -> El {
         .radius(p.k.radius.lg)
         .fill(p.c.layer_01)
         .border(p.hair, p.c.border_muted)
-        .child(fx(gfx::SHIMMER, gfx::data(p.live, p.tune.shimmer), 0.0).radius(p.k.radius.lg))
         .child(
             row()
                 .size(16.0, 18.0)

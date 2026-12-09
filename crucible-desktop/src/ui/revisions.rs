@@ -6,8 +6,8 @@ use crux::dto::{DraftChangedFile, DraftHistoryEntry, FileChange};
 use rune::{Color, El, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::diff::{DiffMode, DiffView};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, FindBar, IconButton, IconButtonVariant, SegmentedControl,
-    Spinner,
+    Button, ButtonVariant, ControlSize, FindBar, IconButton, IconButtonVariant, Loader,
+    SegmentedControl,
 };
 use rune_theme_opencode::icons as oc;
 
@@ -45,7 +45,7 @@ pub(crate) fn history_view(app: &App, p: &Paint) -> El {
                 .w_full()
                 .grow(1.0)
                 .center()
-                .child(Spinner::new().size(16.0).build(p.k));
+                .child(Loader::new().size(16.0).build(p.k));
         }
         Some(Err(_)) if template.is_some() => {
             return desk::note(
@@ -126,7 +126,7 @@ fn toolbar(read: &Read, loading: bool, app: &App, p: &Paint) -> El {
                 .font(p.mono(11.0, 500.0))
                 .color(p.fail),
         )
-        .children(loading.then(|| Spinner::new().size(13.0).build(p.k)));
+        .children(loading.then(|| Loader::new().size(13.0).build(p.k)));
     let controls = row()
         .h(28.0)
         .gap(8.0)

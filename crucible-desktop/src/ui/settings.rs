@@ -391,7 +391,7 @@ fn account_control(app: &App, account: &crate::forge::Account, p: &Paint) -> El 
             .children(
                 session
                     .busy
-                    .then(|| rune_kit::Spinner::new().size(12.0).build(p.k)),
+                    .then(|| rune_kit::Loader::new().size(12.0).build(p.k)),
             )
             .child(
                 Button::new("Sign out")
@@ -403,7 +403,7 @@ fn account_control(app: &App, account: &crate::forge::Account, p: &Paint) -> El 
             );
     }
     if session.busy {
-        return row().child(rune_kit::Spinner::new().size(12.0).build(p.k));
+        return row().child(rune_kit::Loader::new().size(12.0).build(p.k));
     }
     let start = account.clone();
     row().child(

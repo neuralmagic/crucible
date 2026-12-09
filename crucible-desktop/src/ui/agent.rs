@@ -2,7 +2,7 @@
 //! Transcript pane draws one, what the session did beside it, and a prompt to send.
 
 use rune::{El, ScrollSpec, TextStyle, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Spinner, TextInput};
+use rune_kit::{Button, ButtonVariant, Loader, TextInput};
 
 use crate::App;
 use crate::agent::{Entry, SETUP_GUIDE, SPEAKER, State};
@@ -26,7 +26,7 @@ fn status(app: &App, p: &Paint) -> El {
     };
     let mut bar = row().w_full().h(24.0).gap(8.0).center_y();
     if desk.busy() {
-        bar = bar.child(Spinner::new().size(12.0).build(p.k));
+        bar = bar.child(Loader::new().size(12.0).build(p.k));
     }
     bar = bar.child(
         text(label.clone())

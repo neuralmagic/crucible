@@ -3,7 +3,7 @@
 use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 use rune_kit::diff::DiffView;
 use rune_kit::syntax::SyntaxTheme;
-use rune_kit::{IconButton, IconButtonVariant, Markdown, SegmentedControl, Spinner};
+use rune_kit::{IconButton, IconButtonVariant, Loader, Markdown, SegmentedControl};
 use rune_theme_opencode::icons as oc;
 
 use crate::App;
@@ -137,7 +137,7 @@ fn viewer(file: &Captured, run: Option<&str>, app: &App, p: &Paint) -> El {
             .w_full()
             .grow(1.0)
             .center()
-            .child(Spinner::new().size(16.0).build(p.k)),
+            .child(Loader::new().size(16.0).build(p.k)),
         (true, Some(Err(error))) => desk::note("files-note", "Could not read the file.", error, p),
         (true, Some(Ok(Body::Binary(len)))) => desk::note(
             "files-note",

@@ -3,8 +3,8 @@
 
 use rune::{El, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, ControlSize, DescriptionList, Dialog, Field, SegmentedControl,
-    Spinner, Switch, TextArea, TextInput,
+    Button, ButtonVariant, Checkbox, ControlSize, DescriptionList, Dialog, Field, Loader,
+    SegmentedControl, Switch, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as oc;
 
@@ -114,7 +114,7 @@ pub(crate) fn sheet(app: &App, p: &Paint, layer: &mut Vec<El>) {
             .gap(8.0)
             .center_y()
             .py(12.0)
-            .child(Spinner::new().size(14.0).build(p.k))
+            .child(Loader::new().size(14.0).build(p.k))
             .child(
                 text("Reading the params schema\u{2026}")
                     .font(p.k.ty.ui)
@@ -267,7 +267,7 @@ fn rerun_summary(rerun: &crate::studio::Rerun, p: &Paint) -> El {
                 row()
                     .gap(8.0)
                     .center_y()
-                    .child(Spinner::new().size(14.0).build(p.k))
+                    .child(Loader::new().size(14.0).build(p.k))
                     .child(
                         text("Reading what the rerun reuses\u{2026}")
                             .font(p.k.ty.ui)

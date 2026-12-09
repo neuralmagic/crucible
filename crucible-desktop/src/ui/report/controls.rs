@@ -2,7 +2,7 @@
 
 use crucible_view::{Choice, Control, Param};
 use rune::{Cursor, Drag, El, Phase, Tx, col, el, row, text};
-use rune_kit::{Select, Spinner, Switch};
+use rune_kit::{Loader, Select, Switch};
 
 use crate::App;
 use crate::report::shown::Shown;
@@ -59,7 +59,7 @@ pub(crate) fn controls<S: Slot>(shown: &Shown, p: &Paint, layer: &mut Vec<El>) -
                 .key("report-pending")
                 .gap(6.0)
                 .center_y()
-                .child(Spinner::new().size(12.0).color(p.c.text_faint).build(p.k))
+                .child(Loader::new().size(12.0).color(p.c.text_faint).build(p.k))
                 .child(
                     text("Updating\u{2026}")
                         .font(p.k.ty.small)

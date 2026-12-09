@@ -4,12 +4,8 @@
 use rune_knobs::{Group, Knob, Knobs};
 
 pub const GRAIN: Knob = Knob::new("Film grain", 0.0, 0.15, 0.0).about("Grain over the window");
-pub const PULSE: Knob = Knob::new("Pulse", 0.0, 1.5, 0.6).about("The ring behind running marks");
+pub const PULSE: Knob = Knob::new("Pulse", 0.0, 1.5, 0.6).about("The halo on a running graph node");
 pub const PULSE_BLEED: Knob = Knob::new("Pulse reach", 0.0, 32.0, 14.0).step(1.0);
-pub const SHIMMER: Knob =
-    Knob::new("Card shimmer", 0.0, 0.4, 0.08).about("The sweep over a running task card");
-pub const BAR_SHIMMER: Knob =
-    Knob::new("Bar shimmer", 0.0, 1.0, 0.35).about("The sweep over a running timeline bar");
 pub const GLOW: Knob = Knob::new("Drop glow", 0.0, 1.5, 0.6).about("Where a dragged pane lands");
 pub const GLOW_BLEED: Knob = Knob::new("Drop glow reach", 0.0, 40.0, 16.0).step(1.0);
 pub const SIDEBAR: Knob = Knob::new("Sidebar width", 220.0, 420.0, 288.0).step(1.0);
@@ -20,15 +16,7 @@ pub const GROUPS: &[Group] = &[
     Group::new(
         "Effects",
         "window",
-        &[
-            GRAIN,
-            PULSE,
-            PULSE_BLEED,
-            SHIMMER,
-            BAR_SHIMMER,
-            GLOW,
-            GLOW_BLEED,
-        ],
+        &[GRAIN, PULSE, PULSE_BLEED, GLOW, GLOW_BLEED],
     ),
     Group::new("Sidebar", "sidebar", &[SIDEBAR]),
     Group::new("Timeline", "timeline", &[TIMELINE_ROW, TIMELINE_LABEL]),
@@ -40,8 +28,6 @@ pub struct Tune {
     pub grain: f32,
     pub pulse: f32,
     pub pulse_bleed: f32,
-    pub shimmer: f32,
-    pub bar_shimmer: f32,
     pub glow: f32,
     pub glow_bleed: f32,
     pub sidebar: f32,
@@ -55,8 +41,6 @@ impl Tune {
             grain: k.get(&GRAIN),
             pulse: k.get(&PULSE),
             pulse_bleed: k.get(&PULSE_BLEED),
-            shimmer: k.get(&SHIMMER),
-            bar_shimmer: k.get(&BAR_SHIMMER),
             glow: k.get(&GLOW),
             glow_bleed: k.get(&GLOW_BLEED),
             sidebar: k.get(&SIDEBAR),

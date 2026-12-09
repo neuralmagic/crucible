@@ -6,12 +6,12 @@ use crate::live::{LaunchStatus, LiveDraft, LivePlaybook, LiveView, Row};
 use crate::model::{PackView, Verdict};
 use crate::net::Down;
 use crate::ui::account::account;
-use crate::ui::{Paint, TITLE_BAND, Tone, fx, note, pulsing, rule};
+use crate::ui::{Paint, TITLE_BAND, Tone, fx, live_mark, note, rule};
 use crate::{App, Backend, Selection, gfx};
 use rune::{Color, El, Icon, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::shell::RowStatus;
 use rune_kit::{
-    Button, ButtonVariant, IconButton, IconButtonVariant, SegmentedControl, SidebarRow, Spinner,
+    Button, ButtonVariant, IconButton, IconButtonVariant, Loader, SegmentedControl, SidebarRow,
     TextInput,
 };
 use rune_theme_opencode::icons as oc;
@@ -456,7 +456,7 @@ fn pack_list(app: &App, p: &Paint) -> El {
                         .px(8.0)
                         .py(8.0)
                         .center_y()
-                        .child(Spinner::new().size(12.0).build(p.k))
+                        .child(Loader::new().size(12.0).build(p.k))
                         .child(
                             text("Contacting the controller\u{2026}")
                                 .font(p.k.ty.ui)
@@ -498,7 +498,7 @@ fn unavailable(error: &Down, app: &App, p: &Paint) -> El {
             .gap(8.0)
             .padding(10.0)
             .center_y()
-            .child(Spinner::new().size(14.0).build(p.k))
+            .child(Loader::new().size(14.0).build(p.k))
             .child(
                 text(format!("{what}\u{2026}"))
                     .font(p.k.ty.ui)
@@ -512,7 +512,7 @@ fn unavailable(error: &Down, app: &App, p: &Paint) -> El {
         row()
             .gap(8.0)
             .center_y()
-            .child(Spinner::new().size(14.0).build(p.k))
+            .child(Loader::new().size(14.0).build(p.k))
             .child(
                 text("Waiting for the browser\u{2026}")
                     .font(p.k.ty.ui)
@@ -622,16 +622,11 @@ pub(crate) fn age(landed: i64, now: i64) -> String {
     }
 }
 
-/// The status slot of a sidebar row: a spinner while running, a filled dot for a verdict, an
+/// The status slot of a sidebar row: a ringed dot while running, a filled dot for a verdict, an
 /// empty ring for a pack that never ran.
 fn verdict_status(verdict: Verdict, p: &Paint) -> RowStatus {
     match verdict {
-        Verdict::Running => RowStatus::Other(pulsing(
-            p,
-            Spinner::new().size(12.0).color(p.live).build(p.k),
-            p.live,
-            12.0,
-        )),
+        Verdict::Running => RowStatus::Other(live_mark(p, 9.0)),
         Verdict::NotRun | Verdict::Unfinished => {
             RowStatus::Other(el().size(7.0, 7.0).radius(3.5).border(1.0, p.c.text_faint))
         }

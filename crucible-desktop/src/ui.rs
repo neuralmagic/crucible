@@ -51,7 +51,7 @@ mod webhook_form;
 
 use rune::{Color, Cx, El, Family, Icon, TextStyle, Tx, el, icon, row, text};
 
-use rune_kit::{CopyButton, Kit, Palette, StateColors};
+use rune_kit::{CopyButton, Kit, Loader, Palette, StateColors};
 use rune_theme_opencode::icons as oc;
 
 use crate::logline::LogLine;
@@ -173,21 +173,23 @@ fn fx(kind: u32, data: [f32; 4], bleed: f32) -> El {
         .h_full()
 }
 
-/// A breathing ring behind `mark`, in `color`.
-fn pulsing(p: &Paint, mark: El, color: Color, size: f32) -> El {
-    row()
-        .size(size, size)
-        .center()
+/// Running work where the eye is: a faint ring whose arc turns slowly.
+fn working(p: &Paint, size: f32) -> El {
+    Loader::new()
+        .size(size)
+        .color(p.live)
+        .period(1.6)
+        .build(p.k)
+}
+
+/// Running work off to the side, where motion would pull the eye: a still ring and dot.
+fn live_mark(p: &Paint, size: f32) -> El {
+    let core = size * 0.4;
+    el().size(size, size)
         .radius(size / 2.0)
-        .child(
-            fx(
-                gfx::PULSE,
-                gfx::data(color, p.tune.pulse),
-                p.tune.pulse_bleed,
-            )
-            .radius(size / 2.0),
-        )
-        .child(mark)
+        .border(1.5, p.live)
+        .center()
+        .child(el().size(core, core).radius(core / 2.0).fill(p.live))
 }
 
 /// A vertical or horizontal hairline in the border colour.
