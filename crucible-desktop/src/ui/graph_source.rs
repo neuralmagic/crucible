@@ -7,7 +7,7 @@ use crucible_contract::decision::Answer;
 use crucible_contract::session::TaskStatus;
 use rune::Color;
 
-use crate::session::{Instance, TaskState, TaskView};
+use crate::session::{Instance, Stage, TaskState, TaskView};
 use crate::ui::Paint;
 use crate::ui::graph_call::{self, At, Targets};
 
@@ -661,7 +661,9 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
     let sinks: Vec<String> = tasks
         .iter()
         .enumerate()
-        .filter(|(_, task)| task.kind != "report" && !producers.contains(task.name.as_str()))
+        .filter(|(_, task)| {
+            task.stage == Stage::Iteration && !producers.contains(task.name.as_str())
+        })
         .map(|(f, task)| match task.instances.is_empty() {
             true => id(&task.name),
             false => format!("g{f}"),
@@ -669,7 +671,7 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
         .collect();
     for task in tasks
         .iter()
-        .filter(|task| task.kind == "report" && task.depends_on.is_empty())
+        .filter(|task| task.stage == Stage::Epilogue && task.depends_on.is_empty())
     {
         for sink in &sinks {
             source.push_str(&format!("  {sink} -->|after| {}\n", id(&task.name)));
@@ -949,19 +951,28 @@ mod tests {
     }
 
     #[test]
-    fn a_report_with_no_dependencies_runs_after_every_sink() {
+    fn an_epilogue_root_runs_after_every_sink_of_the_main_graph() {
         let tasks = fold(concat!(
             r#"{"v":1,"kind":"plan_admitted","plan_version":1,"budget_usd":1.0,"tasks":["#,
             r#"{"name":"scan","kind":"command","required":true},"#,
             r#"{"name":"card","kind":"agent","depends_on":["scan"],"required":true},"#,
             r#"{"name":"lint","kind":"command","depends_on":["scan"],"required":true},"#,
-            r#"{"name":"publish","kind":"report","required":true},"#,
-            r#"{"name":"notes","kind":"report","depends_on":["publish"],"required":true}"#,
+            r#"{"name":"publish","kind":"report","stage":"epilogue","required":true},"#,
+            r#"{"name":"check","kind":"agent","stage":"epilogue","required":true},"#,
+            r#"{"name":"notes","kind":"report","stage":"epilogue","depends_on":["publish"],"required":true}"#,
             r#"]}"#
         ));
         let source = source(&tasks, None, &[]);
-        contains_all(&source, &["t1 -->|after| t3", "t2 -->|after| t3"]);
-        assert_eq!(source.matches("|after|").count(), 2, "{source}");
+        contains_all(
+            &source,
+            &[
+                "t1 -->|after| t3",
+                "t2 -->|after| t3",
+                "t1 -->|after| t4",
+                "t2 -->|after| t4",
+            ],
+        );
+        assert_eq!(source.matches("|after|").count(), 4, "{source}");
     }
 
     #[test]
