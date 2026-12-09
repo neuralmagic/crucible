@@ -173,7 +173,6 @@ fn fx(kind: u32, data: [f32; 4], bleed: f32) -> El {
         .h_full()
 }
 
-/// Running work where the eye is: a faint ring whose arc turns slowly.
 fn working(p: &Paint, size: f32) -> El {
     Loader::new()
         .size(size)
@@ -182,7 +181,6 @@ fn working(p: &Paint, size: f32) -> El {
         .build(p.k)
 }
 
-/// Running work off to the side, where motion would pull the eye: a still ring and dot.
 fn live_mark(p: &Paint, size: f32) -> El {
     let core = size * 0.4;
     el().size(size, size)

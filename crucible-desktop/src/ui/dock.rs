@@ -147,7 +147,6 @@ fn slug(kind: PaneKind) -> String {
     kind.label().to_ascii_lowercase()
 }
 
-/// A task fanning out to two and joining back, drawn as the graph draws its nodes.
 static GRAPH: Icon = Icon {
     name: "crucible-graph",
     view: 16.0,

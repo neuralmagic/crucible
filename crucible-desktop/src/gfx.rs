@@ -28,7 +28,7 @@ use rune_fx::{
 #[cfg(not(any(feature = "hot", target_arch = "wasm32")))]
 use crate::App;
 
-/// A slow breathing halo around a running graph node.
+/// A slow breathing ring around something running.
 pub const PULSE: u32 = 2;
 /// A neon edge: where a dragged pane would land.
 pub const GLOW: u32 = 4;
