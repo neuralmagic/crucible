@@ -437,8 +437,6 @@ dto! {
         pub name: String,
         /// `agent`, `command`, or a reducer name like `top_k`.
         pub kind: String,
-        /// The stage it runs in. Dependencies never cross stages, so an epilogue task with none
-        /// still runs after every iteration task settles.
         pub stage: PlanStageDto = PlanStageDto::from_wire(&t.stage),
         /// The task names this one waits on — the DAG's edges.
         pub depends_on: Vec<String>,
