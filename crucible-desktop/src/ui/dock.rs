@@ -147,11 +147,18 @@ fn slug(kind: PaneKind) -> String {
     kind.label().to_ascii_lowercase()
 }
 
+/// A task fanning out to two and joining back, drawn as the graph draws its nodes.
+static GRAPH: Icon = Icon {
+    name: "crucible-graph",
+    view: 16.0,
+    body: r#"<rect x="5.5" y="1.5" width="5" height="2.5" rx="1.25" stroke="currentColor"/><rect x="1.5" y="6.75" width="5" height="2.5" rx="1.25" stroke="currentColor"/><rect x="9.5" y="6.75" width="5" height="2.5" rx="1.25" stroke="currentColor"/><rect x="5.5" y="12" width="5" height="2.5" rx="1.25" stroke="currentColor"/><path d="M7 4L4.5 6.75M9 4L11.5 6.75M4.5 9.25L7 12M11.5 9.25L9 12" stroke-linecap="round" stroke="currentColor"/>"#,
+};
+
 pub(crate) fn glyph(kind: PaneKind) -> &'static Icon {
     match kind {
         PaneKind::Tasks => &oc::CHECKLIST,
         PaneKind::Timeline => &oc::STATUS,
-        PaneKind::Graph => &oc::FILE_TREE,
+        PaneKind::Graph => &GRAPH,
         PaneKind::Data => &oc::CODE_LINES,
         PaneKind::Files => &oc::OUTLINE_WORKTREE,
         PaneKind::Transcript => &oc::BRAIN,
