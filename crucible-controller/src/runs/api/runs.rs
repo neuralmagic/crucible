@@ -747,6 +747,7 @@ mod tests {
         PlanTaskDto {
             name: name.to_string(),
             kind: "agent".to_string(),
+            stage: PlanStageDto::Iteration,
             depends_on: Vec::new(),
             session: String::new(),
             needs: "all".to_string(),

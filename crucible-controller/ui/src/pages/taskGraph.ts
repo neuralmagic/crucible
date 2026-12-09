@@ -451,17 +451,15 @@ export function runGraphView(source: RunGraphSource): RunGraphView {
       declaredEdges.push(planEdge(from, t));
     }
   }
-  // Core runs report tasks in the epilogue, after the ordinary task graph has finished. That
-  // stage boundary is not carried by PlanTaskDto, so its root reports arrive with no dependency
-  // and otherwise render as disconnected roots. Reconstruct the implicit boundary from every
-  // ordinary sink to each root report.
+  // Dependencies never cross stages, so an epilogue task with none would draw as a loose root.
+  // It runs after the whole iteration graph settles: link it from every iteration sink.
   const producers = new Set(declaredEdges.map((edge) => edge.from));
-  const sinks = tasks.filter((task) => task.kind !== 'report' && !producers.has(task.name));
-  for (const report of tasks.filter(
-    (task) => task.kind === 'report' && task.depends_on.length === 0,
+  const sinks = tasks.filter((task) => task.stage === 'iteration' && !producers.has(task.name));
+  for (const root of tasks.filter(
+    (task) => task.stage === 'epilogue' && task.depends_on.length === 0,
   )) {
     for (const sink of sinks) {
-      declaredEdges.push(plainEdge(sink.name, report.name, report.required));
+      declaredEdges.push(plainEdge(sink.name, root.name, root.required));
     }
   }
   const edges: WorkflowGraphEdge[] = [];

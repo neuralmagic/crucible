@@ -24,6 +24,7 @@ const PLAIN = { when: null, aligned: false, keyed: [] };
 const task = (name: string, depends_on: string[] = [], session = ''): PlanTask => ({
   name,
   kind: 'command',
+  stage: 'iteration',
   depends_on,
   session,
   needs: 'all',
@@ -208,15 +209,23 @@ describe('the graph document a run folds to', () => {
     });
   });
 
-  it('links an implicit epilogue report after the ordinary graph sinks', () => {
+  it('links each epilogue root after every iteration sink', () => {
     const g = view([
       task('scan'),
       task('card', ['scan']),
-      { ...task('publish-report'), kind: 'report' },
+      task('lint', ['scan']),
+      { ...task('publish-report'), kind: 'report', stage: 'epilogue' },
+      { ...task('racecheck'), kind: 'agent', stage: 'epilogue' },
+      { ...task('notes', ['publish-report']), kind: 'report', stage: 'epilogue' },
     ]);
     expect(g.edges).toEqual([
       { from: 'scan', to: 'card', join: 'all', required: true, ...PLAIN },
+      { from: 'scan', to: 'lint', join: 'all', required: true, ...PLAIN },
+      { from: 'publish-report', to: 'notes', join: 'all', required: true, ...PLAIN },
       { from: 'card', to: 'publish-report', join: 'all', required: true, ...PLAIN },
+      { from: 'lint', to: 'publish-report', join: 'all', required: true, ...PLAIN },
+      { from: 'card', to: 'racecheck', join: 'all', required: true, ...PLAIN },
+      { from: 'lint', to: 'racecheck', join: 'all', required: true, ...PLAIN },
     ]);
   });
 

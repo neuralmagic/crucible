@@ -4,6 +4,7 @@
 // `unknown` fallback so a forward-compat kind (or a torn line) is surfaced, never dropped. There is
 // no `as` anywhere — the lint bans type assertions — so every field is pulled through a real guard.
 
+import type { components } from '../api/schema';
 import { isRecord } from '../json';
 
 /// The status snapshot the relay forwards on connect + every ~10s
@@ -32,6 +33,7 @@ export interface RowWire {
 export interface LivePlanTask {
   name: string;
   kind: string;
+  stage: components['schemas']['PlanStageDto'];
   depends_on: string[];
   session: string;
   needs: string;
@@ -122,6 +124,7 @@ function parsePlanTask(v: unknown): LivePlanTask | null {
   return {
     name: v.name,
     kind: str(v, 'kind'),
+    stage: str(v, 'stage') === 'epilogue' ? 'epilogue' : 'iteration',
     depends_on: strArray(v.depends_on),
     session: str(v, 'session'),
     needs: str(v, 'needs'),

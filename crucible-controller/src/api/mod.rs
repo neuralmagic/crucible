@@ -260,6 +260,7 @@ pub(crate) mod tests;
         crate::playbooks::api::images::RankImagesBody,
         dto::CandidateDto,
         dto::RunDetail,
+        dto::PlanStageDto,
         dto::PlanTaskDto,
         dto::TaskResultDto,
         dto::RunGraphDto,

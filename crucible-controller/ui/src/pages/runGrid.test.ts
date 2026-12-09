@@ -5,6 +5,7 @@ import type { PlanTask, TaskResult } from './taskGraph';
 const task = (name: string, depends_on: string[] = []): PlanTask => ({
   name,
   kind: 'command',
+  stage: 'iteration',
   depends_on,
   session: '',
   needs: 'all',
