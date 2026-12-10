@@ -247,6 +247,8 @@ pub struct Caller {
 pub struct Guest {
     pub environment: String,
     pub client: kube::Client,
+    /// The host namespace the environment is in: where the caller acts, and its Secrets are.
+    pub home: Namespace,
     pub backing: Namespace,
     pub queue: QueueName,
 }

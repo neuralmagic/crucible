@@ -234,6 +234,8 @@ pub async fn guest(obj: &LLMWorkloadEnvironment, kubeconfig: Vec<u8>) -> Result<
         .as_deref()
         .ok_or_else(|| bad("status names no backing namespace".into()))?;
     let backing = Namespace::parse(backing).map_err(|e| bad(e.to_string()))?;
+    let home = Namespace::parse(obj.metadata.namespace.as_deref().unwrap_or_default())
+        .map_err(|e| bad(format!("the environment's own namespace: {e}")))?;
     let yaml = String::from_utf8(kubeconfig).map_err(|e| bad(format!("not UTF-8: {e}")))?;
     let kubeconfig = Kubeconfig::from_yaml(&yaml).map_err(|e| bad(e.to_string()))?;
     let mut config =
@@ -253,6 +255,7 @@ pub async fn guest(obj: &LLMWorkloadEnvironment, kubeconfig: Vec<u8>) -> Result<
     Ok(Guest {
         environment: name,
         client,
+        home,
         backing,
         queue,
     })

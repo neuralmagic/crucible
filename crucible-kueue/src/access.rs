@@ -264,7 +264,7 @@ fn json_type(v: &Value) -> &'static str {
 
 /// The Secrets and PersistentVolumeClaims a manifest names, wherever they appear: the server
 /// creates its pods with its own identity, so the caller must be able to read them itself.
-fn referenced(manifest: &Value) -> (Vec<String>, Vec<String>) {
+pub(crate) fn referenced(manifest: &Value) -> (Vec<String>, Vec<String>) {
     fn walk(v: &Value, secrets: &mut Vec<String>, claims: &mut Vec<String>) {
         match v {
             Value::Object(map) => {

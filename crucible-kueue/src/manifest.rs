@@ -2701,6 +2701,7 @@ mod tests {
         let guest = crate::caller::Guest {
             environment: "kserve".into(),
             client,
+            home: crate::caller::Namespace::parse("team-a").unwrap(),
             backing: crate::caller::Namespace::parse("env-kserve").unwrap(),
             queue: queue(),
         };
