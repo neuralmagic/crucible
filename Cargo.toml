@@ -80,5 +80,11 @@ percent-encoding = "2"
 # CEL for MCP tool policy, at the controller's pin.
 cel = { git = "https://github.com/cel-rust/cel-rust", rev = "92f4376e200124e8dbafe5323a69cbe6bc3765c6" }
 
+# Full dev DWARF on ~1000 crates is most of target/; line tables keep backtraces source-mapped.
+# `CARGO_PROFILE_DEV_DEBUG=2` restores full debug info for a session that needs it.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "off"
+
 [profile.release]
 opt-level = 2
