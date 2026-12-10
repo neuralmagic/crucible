@@ -262,6 +262,7 @@ crucible-kueue \
 | `--label-domain` (`LABEL_DOMAIN`) | `crucible.dev` | Domain of the stamped keys: `managed-by`, `run-id`, `launched-by`, `workload`, `plan-hash`, `stopped-replicas`, `actor`, `task-cancelled` |
 | `--ownership` (`OWNERSHIP`) | `managed` | `managed` or `rbac` |
 | `--allowlist-profile` (`ALLOWLIST_PROFILE`) | `strict` | `strict`, `tenant`, or a TOML file |
+| `--env-secret` (`ENV_SECRETS`) | none | Secrets a pod's env may read through `secretKeyRef` (repeat or comma-separate) under a profile that admits no other `secretKeyRef`; one not listed is refused. The caller must still be allowed to `get` it |
 | `--user-claim` (`USER_CLAIM`) | `kube_user` | Claim naming the Kubernetes user |
 | `--user-prefix` (`USER_PREFIX`) | empty | Prepended to the user claim's value |
 | `--groups-claim` (`GROUPS_CLAIM`) | `kube_groups` | Claim listing groups, for `--kube-authz token` |
@@ -298,6 +299,11 @@ caller's to set. Both refuse host namespaces and paths, privileged containers an
 capabilities, service accounts and their tokens, `nodeName`, `schedulerName` and
 `runtimeClassName`. A refused field's error lists the fields allowed beside it.
 
+`env_secrets` (or `--env-secret`) opens one door in `strict`: an env value from a `secretKeyRef`
+naming one of those Secrets, and nothing else that reaches it (no volume, no `envFrom`). A model
+token is the usual case: `--env-secret hf-token`, with the caller's RBAC granting `get` on just
+that Secret.
+
 A file starts from either and adds or removes entries:
 
 ```toml
@@ -311,7 +317,7 @@ volume_sources = ["persistentVolumeClaim"]
 ```
 
 The lists are `pod`, `container`, `resources`, `volume_sources`, `projected_sources`,
-`env_sources`, `env_from`, `reserved_domains`, `allowed_labels` and `allowed_annotations`.
+`env_sources`, `env_from`, `env_secrets`, `reserved_domains`, `allowed_labels` and `allowed_annotations`.
 `--tool-policy` tightens further with CEL.
 
 ## Deploy

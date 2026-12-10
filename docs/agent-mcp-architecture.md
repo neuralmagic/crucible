@@ -1638,6 +1638,7 @@ with a stock OIDC provider:
 | `--queue-verb` | `use` | `use`, or `get` where roles do not grant Kueue's custom verb |
 | `--ownership` | `managed` | `managed` or `rbac` |
 | `--allowlist-profile` | `strict` | `strict`, `tenant`, or a TOML file |
+| `--env-secret` | none | Secrets a pod's env may read through `secretKeyRef` under a profile that admits no other |
 
 ### 7.13 SPIRE mTLS service tunnels for exposed workloads
 

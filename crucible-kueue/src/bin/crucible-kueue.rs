@@ -126,6 +126,14 @@ struct Cli {
         default_value = "strict"
     )]
     allowlist_profile: String,
+    /// A Secret whose keys a pod's env may read through `secretKeyRef` under a profile that admits
+    /// no other: repeat for each, or comma-separate. The caller must still be allowed to `get` it.
+    #[arg(
+        long = "env-secret",
+        env = "CRUCIBLE_KUEUE_ENV_SECRETS",
+        value_delimiter = ','
+    )]
+    env_secrets: Vec<String>,
     /// Claim naming the caller's Kubernetes user.
     #[arg(long, env = "CRUCIBLE_KUEUE_USER_CLAIM", default_value = "kube_user")]
     user_claim: String,
@@ -357,7 +365,7 @@ impl Cli {
         Ok(Config {
             labels: Labels::new(&self.label_domain).managed_as(self.manager.clone()),
             ownership: self.ownership,
-            profile: Profile::load(&self.allowlist_profile)?,
+            profile: Profile::load(&self.allowlist_profile)?.with_env_secrets(&self.env_secrets),
             claims: ClaimMap {
                 user: self.user_claim.clone(),
                 user_prefix: self.user_prefix.clone(),
@@ -784,6 +792,8 @@ mod tests {
             "rbac",
             "--allowlist-profile",
             "tenant",
+            "--env-secret",
+            "hf-token,gated",
             "--user-claim",
             "preferred_username",
             "--user-prefix",
@@ -826,7 +836,10 @@ mod tests {
         );
         assert_eq!(c.labels.run_id, "kueue-mcp.example.com/run-id");
         assert_eq!(c.ownership, Ownership::Rbac);
-        assert_eq!(c.profile, Profile::tenant());
+        assert_eq!(
+            c.profile,
+            Profile::tenant().with_env_secrets(&["hf-token".into(), "gated".into()])
+        );
         assert_eq!(c.claims.user, "preferred_username");
         assert_eq!(c.claims.user_prefix, "oidc:");
         assert_eq!(c.claims.groups, "groups");

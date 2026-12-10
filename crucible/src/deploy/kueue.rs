@@ -325,6 +325,9 @@ fn args(
             cfg.allowlist_profile.as_str().to_string(),
         ]);
     }
+    for secret in &cfg.secrets {
+        args.extend(["--env-secret".to_string(), secret.to_string()]);
+    }
     if cfg.tls {
         args.extend([
             "--tls-cert".to_string(),
@@ -668,7 +671,7 @@ fn environment_rule(verbs: &[&str]) -> Option<rbac::PolicyRule> {
 const RUNS_GROUP: &str = "crucible:runs";
 
 /// Every verb crucible-kueue's access checks can ask of a caller, with Secret reads limited to
-/// the profile's pull secrets.
+/// the profile's `secrets`.
 fn caller_cluster_role(cfg: &KueueCfg) -> rbac::ClusterRole {
     let mut rules = vec![
         rule(&[KUEUE_GROUP], &["localqueues"], &["get", "list", "use"]),
@@ -687,12 +690,7 @@ fn caller_cluster_role(cfg: &KueueCfg) -> rbac::ClusterRole {
         rules.push(rule(&[kind.0], &[plural], CALLER_KIND_VERBS));
         rules.push(rule(&[kind.0], &[&format!("{plural}/scale")], &["update"]));
     }
-    let mut readable: Vec<String> =
-        if cfg.allowlist_profile == crate::deploy::profile::KueueAllowlist::Tenant {
-            cfg.secrets.iter().map(ToString::to_string).collect()
-        } else {
-            Vec::new()
-        };
+    let mut readable: Vec<String> = cfg.secrets.iter().map(ToString::to_string).collect();
     readable.sort();
     readable.dedup();
     if !readable.is_empty() {
@@ -1216,10 +1214,10 @@ mod tests {
         assert!(toml::from_str::<DeployProfile>(&empty).is_err());
     }
 
-    /// `strict` is the server's own default and takes no flag; `tenant` is passed, and only it
-    /// lets runs read the Secrets the profile names.
+    /// `strict` is the server's own default and takes no flag; `tenant` is passed. Under either,
+    /// runs may read exactly the Secrets the profile names, and the server admits them as env.
     #[test]
-    fn the_allowlist_profile_decides_the_flag_and_which_secrets_runs_read() {
+    fn the_allowlist_profile_decides_the_flag_and_the_profiles_secrets_are_readable() {
         let secrets = |rendered: &[serde_json::Value]| -> Option<serde_json::Value> {
             find(rendered, "ClusterRole", "crucible-kueue-caller")["rules"]
                 .as_array()
@@ -1228,13 +1226,21 @@ mod tests {
                 .find(|r| r["resources"] == serde_json::json!(["secrets"]))
                 .map(|r| r["resourceNames"].clone())
         };
+        let env_secrets = |rendered: &[serde_json::Value]| -> Vec<String> {
+            args(rendered)
+                .windows(2)
+                .filter(|w| w[0] == "--env-secret")
+                .map(|w| w[1].clone())
+                .collect()
+        };
         let with = |tables: &str| PROFILE.replace("[kueue]", &format!("[kueue]\n{tables}"));
 
         let strict = docs(&with(
             "pull_secrets = [\"quay-pull\"]\nsecrets = [\"hf-token\"]",
         ));
         assert!(!args(&strict).iter().any(|a| a == "--allowlist-profile"));
-        assert_eq!(secrets(&strict), None);
+        assert_eq!(secrets(&strict), Some(serde_json::json!(["hf-token"])));
+        assert_eq!(env_secrets(&strict), ["hf-token"]);
 
         let tenant = docs(&with(
             "allowlist_profile = \"tenant\"\npull_secrets = [\"quay-pull\"]\nsecrets = [\"hf-token\"]",
@@ -1250,6 +1256,7 @@ mod tests {
 
         let none = docs(&with("allowlist_profile = \"tenant\""));
         assert_eq!(secrets(&none), None, "tenant alone reads no Secret");
+        assert!(env_secrets(&none).is_empty());
         assert!(
             toml::from_str::<DeployProfile>(&with("allowlist_profile = \"open\"")).is_err(),
             "only the two named profiles"
@@ -1257,7 +1264,7 @@ mod tests {
     }
 
     /// The caller role is bound to `crucible:runs` in exactly the shared namespaces, and reads
-    /// only the profile's pull secrets.
+    /// no pull secret.
     #[test]
     fn the_caller_role_is_bound_to_runs_only_in_the_shared_namespaces() {
         let shared = PROFILE.replace(

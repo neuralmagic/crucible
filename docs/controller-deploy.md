@@ -352,7 +352,9 @@ The deploy profile describes each server that takes agent tokens (`DeployProfile
 clusters; `[buildit]` needs neither. `[kueue] shared_namespaces` (a subset of
 `workload_namespaces`, checked at profile load) names the namespaces every run may act in: the
 render binds ClusterRole `crucible-kueue-caller` — every verb the crucible-kueue access checks
-can ask, Secret reads narrowed to `pull_secrets` — to Group `crucible:runs` there. Naming them
+can ask, Secret reads narrowed to `[kueue] secrets` — to Group `crucible:runs` there, and
+passes each of those Secrets to the server as `--env-secret`, so even `strict` admits them as env
+values. Naming them
 explicitly means adding a team namespace to `workload_namespaces` later never opens it to every
 run. `[kueue] run_pull_secrets = true` takes the pull secrets a pack brings (`[kueue]
 pull_secrets` in its `crucible.toml`). At dispatch the controller writes each as a

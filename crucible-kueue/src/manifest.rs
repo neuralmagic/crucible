@@ -212,6 +212,12 @@ pub enum ManifestError {
         name: String,
         allowed: Vec<String>,
     },
+    #[error("{path}: Secret {name:?} is not one this server lets a pod read; it offers {}", allowed.join(", "))]
+    EnvSecret {
+        path: String,
+        name: String,
+        allowed: Vec<String>,
+    },
     #[error("{path}: storage class {name:?} is not one this server offers; it offers {}. Without the field a claim takes the cluster's default class", allowed.join(", "))]
     StorageClass {
         path: String,
@@ -1048,6 +1054,7 @@ const CONTAINER_SECURITY_FIELDS: &[&str] = &[
     "procMount",
 ];
 const ENV_FIELDS: &[&str] = &["name", "value", "valueFrom"];
+const SECRET_KEY_REF_FIELDS: &[&str] = &["name", "key", "optional"];
 const PORT_FIELDS: &[&str] = &["containerPort", "name", "protocol"];
 const MOUNT_FIELDS: &[&str] = &[
     "name",
@@ -1748,6 +1755,38 @@ fn check_volume(vol: &Value, path: &str, cfg: &Config) -> Result<(), ManifestErr
     Ok(())
 }
 
+/// A `valueFrom`: one of the profile's `env_sources`, or a `secretKeyRef` naming one of its
+/// `env_secrets`.
+fn check_env_source(
+    from: &Map<String, Value>,
+    lists: &crate::profile::Lists,
+    path: &str,
+) -> Result<(), ManifestError> {
+    let named = from.get("secretKeyRef").filter(|_| {
+        from.len() == 1
+            && !lists.env_secrets.is_empty()
+            && !lists.env_sources.contains("secretKeyRef")
+    });
+    let Some(secret) = named else {
+        return only_fields(from, &lists.env_sources, path);
+    };
+    let ref_path = format!("{path}/secretKeyRef");
+    let secret = object_at(secret, &ref_path)?;
+    only_fields(secret, SECRET_KEY_REF_FIELDS, &ref_path)?;
+    let name = secret
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match lists.env_secrets.contains(name) {
+        true => Ok(()),
+        false => Err(ManifestError::EnvSecret {
+            path: format!("{ref_path}/name"),
+            name: name.to_string(),
+            allowed: lists.env_secrets.iter().cloned().collect(),
+        }),
+    }
+}
+
 fn check_container(c: &Value, path: &str, cfg: &Config) -> Result<(), ManifestError> {
     let lists = &cfg.profile.lists;
     let c = object_at(c, path)?;
@@ -1765,7 +1804,7 @@ fn check_container(c: &Value, path: &str, cfg: &Config) -> Result<(), ManifestEr
             only_fields(e, ENV_FIELDS, &e_path)?;
             if let Some(from) = e.get("valueFrom") {
                 let f_path = format!("{e_path}/valueFrom");
-                only_fields(object_at(from, &f_path)?, &lists.env_sources, &f_path)?;
+                check_env_source(object_at(from, &f_path)?, lists, &f_path)?;
             }
         }
     }
@@ -2213,6 +2252,45 @@ mod tests {
                 .to_string()
                 .contains("reserved for the server")
         );
+    }
+
+    #[test]
+    fn strict_admits_env_values_from_only_the_secrets_it_is_given() {
+        let strict = Config {
+            profile: crate::profile::Profile::strict().with_env_secrets(&["hf-token".into()]),
+            ..Config::default()
+        };
+        let env = |secret: &str| {
+            json!({"containers": [{"name": "main", "image": "i",
+                "env": [{"name": "T", "valueFrom": {"secretKeyRef": {"name": secret, "key": "t"}}}]}]})
+        };
+        normalize(with_pod(env("hf-token")), &caller(), &queue(), &strict)
+            .unwrap_or_else(|e| panic!("refused the named Secret: {e}"));
+        match normalize(with_pod(env("other")), &caller(), &queue(), &strict) {
+            Err(ManifestError::EnvSecret { name, allowed, .. }) => {
+                assert_eq!(
+                    (name.as_str(), allowed),
+                    ("other", vec!["hf-token".to_string()])
+                );
+            }
+            other => panic!("expected EnvSecret, got {other:?}"),
+        }
+        for patch in [
+            json!({"volumes": [{"name": "s", "secret": {"secretName": "hf-token"}}]}),
+            json!({"containers": [{"name": "main", "image": "i",
+                "envFrom": [{"secretRef": {"name": "hf-token"}}]}]}),
+        ] {
+            assert!(
+                normalize(with_pod(patch.clone()), &caller(), &queue(), &strict).is_err(),
+                "strict admitted {patch}"
+            );
+        }
+        let tenant = Config {
+            profile: crate::profile::Profile::tenant().with_env_secrets(&["hf-token".into()]),
+            ..Config::default()
+        };
+        normalize(with_pod(env("other")), &caller(), &queue(), &tenant)
+            .unwrap_or_else(|e| panic!("tenant narrowed to the named Secrets: {e}"));
     }
 
     #[test]
