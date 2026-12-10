@@ -250,7 +250,8 @@ pub struct KueueCfg {
     #[serde(default)]
     pub allowlist_profile: KueueAllowlist,
     /// Secrets in the shared namespaces a run's pod templates may read, besides the pull
-    /// secrets. Under `tenant` only: `strict` refuses every Secret reference.
+    /// secrets: the caller role grants runs `get` on exactly these. Under `strict` a pod reads
+    /// them only as env values (`secretKeyRef`); `tenant` also admits volumes and `envFrom`.
     #[serde(default)]
     pub secrets: Vec<KubeName>,
     /// Also serve people's MCP clients, with tokens from the same issuer: each cluster's server is
