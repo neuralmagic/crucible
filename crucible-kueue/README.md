@@ -145,6 +145,9 @@ the image with `--build-arg FEATURES=environments`, and render `crucible deploy 
   guest's `default` namespace and the queue is the environment's. Queue positions and Kueue
   Workloads are read in the backing namespace. A submit there creates no task, and `expose` is
   refused.
+  An `--env-secret` Secret the workload names is copied from the environment's own namespace
+  into the guest's `default` namespace on plan (dry run) and submit, labelled as the server's and
+  refreshed each time; a guest Secret of that name the server did not make is refused.
 
 The operator labels the backing namespace for the host's Kueue and gives it a LocalQueue `default`,
 which Kueue assigns to every synced pod without a queue label, so the guest's pods are admitted and
@@ -162,7 +165,7 @@ What the server's service account needs beyond a build without environments:
 | Where | Resource | Verbs | Why |
 | --- | --- | --- | --- |
 | served namespaces | `llmworkloadenvironments.llm.redhat.com` | create, get, list, delete | the environment objects |
-| served namespaces | `secrets` | get | the guest kubeconfig the operator publishes beside the environment |
+| served namespaces | `secrets` | get | the guest kubeconfig the operator publishes beside the environment, and the `--env-secret` Secrets copied into guests |
 | cluster-wide | `localqueues`, `workloads` (`kueue.x-k8s.io`) | get, list | backing namespaces are created per environment |
 | cluster-wide | `localqueues/pendingworkloads` (`visibility.kueue.x-k8s.io`) | get, list | queue position in a backing namespace |
 

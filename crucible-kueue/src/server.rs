@@ -125,6 +125,16 @@ pub enum ToolError {
          only while the run does"
     )]
     PullSecretGone { name: String },
+    #[error(
+        "Secret {name} is not in namespace {namespace}, so it cannot be copied into the \
+         environment for the workload's env to read"
+    )]
+    EnvSecretGone { name: String, namespace: String },
+    #[error(
+        "a Secret named {name} already exists in the environment and is not this server's copy; \
+         delete it so the server can copy namespace {namespace}'s"
+    )]
+    EnvSecretTaken { name: String, namespace: String },
     #[error("{kind} {name} cannot be resumed: {detail}")]
     NotStopped {
         kind: &'static str,
@@ -194,6 +204,8 @@ impl ToolError {
             | Self::ServiceTaken { .. }
             | Self::PullSecretTaken { .. }
             | Self::PullSecretGone { .. }
+            | Self::EnvSecretGone { .. }
+            | Self::EnvSecretTaken { .. }
             | Self::NoResults { .. }
             | Self::SinceTime { .. }
             | Self::TwoSinces
@@ -1294,6 +1306,77 @@ impl KueueMcp {
         .await
     }
 
+    /// Copy each `--env-secret` Secret `n` names from the environment's host namespace into the
+    /// guest namespace `n` goes to, where its pods read it; nothing outside an environment. A copy
+    /// carries the server's managed-by label and is refreshed on every call; a Secret of that name
+    /// without it is refused. `dry_run` only checks.
+    async fn copy_env_secrets(
+        &self,
+        caller: &Caller,
+        n: &Normalized,
+        dry_run: bool,
+    ) -> Result<(), ToolError> {
+        let Some(guest) = &caller.guest else {
+            return Ok(());
+        };
+        let allowed = &self.config.profile.lists.env_secrets;
+        let (named, _) = crate::access::referenced(&n.object);
+        let home = guest.home.as_str();
+        let sources: Api<Secret> = Api::namespaced(self.client.clone(), home);
+        let copies: Api<Secret> = Api::namespaced(guest.client.clone(), caller.namespace.as_str());
+        let pp = PostParams {
+            dry_run,
+            field_manager: Some(self.config.labels.manager.to_string()),
+        };
+        let labels = &self.config.labels;
+        for name in named.into_iter().filter(|s| allowed.contains(s)) {
+            let source = sources
+                .get_opt(&name)
+                .await
+                .map_err(|e| KubeError::api("get", format!("Secret {name}"), e))?
+                .ok_or_else(|| ToolError::EnvSecretGone {
+                    name: name.clone(),
+                    namespace: home.to_string(),
+                })?;
+            let mut copy = Secret {
+                metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                    name: Some(name.clone()),
+                    namespace: Some(caller.namespace.to_string()),
+                    labels: Some(BTreeMap::from([(
+                        labels.managed_by.clone(),
+                        labels.manager.to_string(),
+                    )])),
+                    ..Default::default()
+                },
+                data: source.data,
+                type_: source.type_,
+                ..Default::default()
+            };
+            let existing = copies
+                .get_opt(&name)
+                .await
+                .map_err(|e| KubeError::api("get", format!("guest Secret {name}"), e))?;
+            let written = match existing {
+                None => copies.create(&pp, &copy).await,
+                Some(old)
+                    if old.labels().get(&labels.managed_by).map(String::as_str)
+                        == Some(labels.manager.as_str()) =>
+                {
+                    copy.metadata.resource_version = old.metadata.resource_version;
+                    copies.replace(&name, &pp, &copy).await
+                }
+                Some(_) => {
+                    return Err(ToolError::EnvSecretTaken {
+                        name,
+                        namespace: home.to_string(),
+                    });
+                }
+            };
+            written.map_err(|e| KubeError::api("write", format!("guest Secret {name}"), e))?;
+        }
+        Ok(())
+    }
+
     /// Copy `sources`, as [`Self::pull_sources`] read them, into the caller's namespace under
     /// the names `n`'s pods pull with, owned by `owner` so they are deleted with it; with no
     /// owner, a dry run. A copy that already exists is taken as `owner`'s own unless `owner` is
@@ -2328,6 +2411,7 @@ impl KueueMcp {
                 let (dry_run, service) = match self.create(&c, &n, actor, true).await {
                     Ok(_) => {
                         self.copy_pull_secrets(&c, &n, &pull_sources, None, false).await?;
+                        self.copy_env_secrets(&c, &n, true).await?;
                         ("accepted", self.expose(&c, &n, None, true).await?)
                     }
                     Err(ToolError::Rejected { code: 409, .. })
@@ -2427,6 +2511,7 @@ impl KueueMcp {
                         want: n.plan_hash,
                     });
                 }
+                self.copy_env_secrets(&c, &n, false).await?;
                 match self.create(&c, &n, actor, false).await {
                     Ok(obj) => {
                         tracing::info!(kind = n.kind.kind(), name = %n.name, namespace = %c.namespace, run = %c.run_id, "workload submitted");
@@ -4530,6 +4615,146 @@ mod tests {
         );
     }
 
+    /// A Kubernetes API that records each request and answers from `answer`.
+    fn recording_cluster(
+        seen: Arc<std::sync::Mutex<Vec<(String, String, Value)>>>,
+        answer: fn(&str, &str) -> (u16, Value),
+    ) -> kube::Client {
+        let service = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+            let seen = seen.clone();
+            async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                let body = axum::body::to_bytes(axum::body::Body::new(req.into_body()), 1 << 20)
+                    .await
+                    .unwrap();
+                let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                seen.lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone(), body));
+                let (code, reply) = answer(&method, &path);
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(code)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(
+                            serde_json::to_vec(&reply).unwrap(),
+                        ))
+                        .unwrap(),
+                )
+            }
+        });
+        kube::Client::new(service, "default")
+    }
+
+    #[tokio::test]
+    async fn an_env_secret_a_workload_in_an_environment_names_is_copied_into_the_guest() {
+        fn host(_: &str, path: &str) -> (u16, Value) {
+            match path {
+                "/api/v1/namespaces/team-a/secrets/hf-token" => (
+                    200,
+                    json!({"apiVersion": "v1", "kind": "Secret",
+                        "metadata": {"name": "hf-token", "namespace": "team-a", "labels": {"owner": "ops"}},
+                        "type": "Opaque", "data": {"HF_TOKEN": "dG9rZW4="}}),
+                ),
+                other => panic!("host read {other}"),
+            }
+        }
+        fn guest_without(method: &str, path: &str) -> (u16, Value) {
+            match (method, path) {
+                ("GET", "/api/v1/namespaces/default/secrets/hf-token") => (
+                    404,
+                    json!({"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "NotFound", "code": 404, "message": "not found"}),
+                ),
+                ("POST", "/api/v1/namespaces/default/secrets") => (
+                    201,
+                    json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "hf-token"}}),
+                ),
+                other => panic!("guest {other:?}"),
+            }
+        }
+        fn guest_with_foreign(method: &str, path: &str) -> (u16, Value) {
+            match (method, path) {
+                ("GET", "/api/v1/namespaces/default/secrets/hf-token") => (
+                    200,
+                    json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "hf-token", "resourceVersion": "4"}}),
+                ),
+                other => panic!("guest {other:?}"),
+            }
+        }
+        let config = Config {
+            profile: crate::profile::Profile::strict().with_env_secrets(&["hf-token".into()]),
+            ..Config::default()
+        };
+        let manifest = json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "serve"},
+            "spec": {"template": {"spec": {"restartPolicy": "Never", "containers": [{"name": "main", "image": "i",
+                "env": [{"name": "HF_TOKEN", "valueFrom": {"secretKeyRef": {"name": "hf-token", "key": "HF_TOKEN"}}}]}]}}}});
+        let host_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let copy = |guest: fn(&str, &str) -> (u16, Value)| {
+            let config = Arc::new(config.clone());
+            let host_seen = host_seen.clone();
+            let manifest = manifest.clone();
+            async move {
+                let host_client = recording_cluster(host_seen, host);
+                let guest_seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let mcp = KueueMcp::new(
+                    host_client.clone(),
+                    KueueVersion::V1beta1,
+                    config.clone(),
+                    Arc::new(vec![WorkloadKind::Job]),
+                    Arc::new(Namespaces::new(
+                        host_client,
+                        KueueVersion::V1beta1,
+                        Vec::new(),
+                        None,
+                    )),
+                );
+                let guest = crate::caller::Guest {
+                    environment: "kserve".into(),
+                    client: recording_cluster(guest_seen.clone(), guest),
+                    home: Namespace::parse("team-a").unwrap(),
+                    backing: Namespace::parse("env-kserve").unwrap(),
+                    queue: QueueName::parse("default").unwrap(),
+                };
+                let caller =
+                    Caller::for_test().in_guest(guest, Namespace::parse("default").unwrap());
+                let n = manifest::normalize(
+                    manifest,
+                    &caller,
+                    &QueueName::parse("default").unwrap(),
+                    &config,
+                )
+                .unwrap();
+                let result = mcp.copy_env_secrets(&caller, &n, false).await;
+                let seen = guest_seen.lock().unwrap().clone();
+                (result, seen)
+            }
+        };
+
+        let (result, seen) = copy(guest_without).await;
+        result.unwrap();
+        let created = &seen.last().unwrap().2;
+        assert_eq!(created["data"], json!({"HF_TOKEN": "dG9rZW4="}));
+        assert_eq!(created["type"], "Opaque");
+        let labels = &config.labels;
+        assert_eq!(
+            created["metadata"]["labels"],
+            json!({labels.managed_by.clone(): labels.manager.to_string()}),
+            "the copy is the server's, not the source's labels"
+        );
+
+        let (result, seen) = copy(guest_with_foreign).await;
+        assert!(
+            matches!(result, Err(ToolError::EnvSecretTaken { .. })),
+            "{result:?}"
+        );
+        assert_eq!(
+            seen.len(),
+            1,
+            "a Secret the server did not make is left alone"
+        );
+    }
+
     #[tokio::test]
     async fn stopping_a_non_scalable_workload_in_an_environment_is_refused() {
         let client =
@@ -4550,6 +4775,7 @@ mod tests {
         let guest = crate::caller::Guest {
             environment: "kserve".into(),
             client,
+            home: Namespace::parse("team-a").unwrap(),
             backing: Namespace::parse("env-kserve").unwrap(),
             queue: QueueName::parse("default").unwrap(),
         };
