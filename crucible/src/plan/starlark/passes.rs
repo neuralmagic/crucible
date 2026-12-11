@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crucible_contract::decision::{CompiledQuestion, Label, Question, QuestionId};
 
 use crate::plan::ir::predicate::Predicate;
-use crate::plan::ir::{Decider, EngineOp, Stage, Task, TaskKind, TaskName};
+use crate::plan::ir::scope::{Placed, placed, resolve_path};
+use crate::plan::ir::{Decider, EngineOp, Stage, Task, TaskKind, TaskName, When};
+use crate::plan::starlark::block::task_at_mut;
 use crate::plan::starlark::error::CompileError;
 use crate::plan::starlark::{CompileState, at_task, engine};
 
@@ -15,7 +17,8 @@ type Result<T> = std::result::Result<T, CompileError>;
 pub(crate) fn add_field_routes(tasks: &mut Vec<Task>, state: &CompileState) -> Result<()> {
     let read: BTreeSet<TaskName> = tasks
         .iter()
-        .filter_map(|task| task.when.as_ref().map(|when| when.task().clone()))
+        .filter_map(|task| task.when.as_ref().and_then(Predicate::route))
+        .map(|when| when.task.clone())
         .collect();
     let routes: Vec<(TaskName, TaskName, QuestionId, Question)> = state
         .context_mut()
@@ -187,76 +190,93 @@ pub(crate) fn complete_revise_bodies(tasks: &mut [Task]) {
 
 /// Replace each `otherwise` with the labels no other `when` lists.
 pub(crate) fn expand_otherwise(tasks: &mut [Task], state: &CompileState) -> Result<()> {
-    let context = state.context_mut();
-    if context.otherwise.is_empty() {
-        return Ok(());
-    }
-    let pending = |task: &Task| context.otherwise.contains(&task.name.0);
-    let mut listed: BTreeMap<(TaskName, QuestionId), BTreeSet<Label>> = BTreeMap::new();
-    for task in tasks.iter().filter(|task| !pending(task)) {
-        if let Some(when) = task.when.as_ref().and_then(Predicate::route) {
+    let expanded = {
+        let context = state.context_mut();
+        if context.otherwise.is_empty() {
+            return Ok(());
+        }
+        let placed = placed(tasks);
+        let every: BTreeSet<&str> = placed.iter().map(|p| p.path.as_str()).collect();
+        let by_path: BTreeMap<&str, &Task> =
+            placed.iter().map(|p| (p.path.as_str(), p.task)).collect();
+        let pending = |p: &Placed<'_>| context.otherwise.contains(&p.task.name.0);
+        let mut listed: BTreeMap<(String, QuestionId), BTreeSet<Label>> = BTreeMap::new();
+        for (route, when) in placed
+            .iter()
+            .filter(|p| !pending(p))
+            .filter_map(|p| read_route(&every, p))
+        {
             listed
-                .entry((when.task.clone(), when.question.clone()))
+                .entry((route, when.question.clone()))
                 .or_default()
                 .extend(when.is.iter().cloned());
         }
-    }
-    let mut expanded: Vec<(usize, Vec<Label>, bool)> = Vec::new();
-    for (index, task) in tasks.iter().enumerate().filter(|(_, task)| pending(task)) {
-        let Some(when) = task.when.as_ref().and_then(Predicate::route) else {
-            continue;
-        };
-        let asked = tasks.iter().find_map(|route| match &route.task {
-            TaskKind::Route { questions, .. } if route.name == when.task => {
-                questions.get(&when.question)
-            }
-            _ => None,
-        });
-        let Some(asked) = asked else { continue };
-        let listed_here = listed.get(&(when.task.clone(), when.question.clone()));
-        let possible = tasks
-            .iter()
-            .find(|route| route.name == when.task)
-            .and_then(|route| {
-                crate::plan::ir::typed_answers(route, &when.question, |name| {
-                    tasks.iter().find(|task| &task.name == name)
-                })
+        let mut expanded: Vec<(String, Vec<Label>, bool)> = Vec::new();
+        for reader in placed.iter().filter(|p| pending(p)) {
+            let Some((path, when)) = read_route(&every, reader) else {
+                continue;
+            };
+            let Some(route) = by_path.get(path.as_str()).copied() else {
+                continue;
+            };
+            let TaskKind::Route { questions, .. } = &route.task else {
+                continue;
+            };
+            let Some(asked) = questions.get(&when.question) else {
+                continue;
+            };
+            let outer = path.rsplit_once('/').map(|(outer, _)| outer);
+            let possible = crate::plan::ir::typed_answers(route, &when.question, |name| {
+                resolve_path(&every, outer, name).and_then(|at| by_path.get(at.as_str()).copied())
             })
             .map(|(_, _, possible)| possible);
-        let rest: Vec<Label> = asked
-            .labels()
-            .into_iter()
-            .chain([Label::uncertain()])
-            .filter(|label| {
-                possible
-                    .as_ref()
-                    .is_none_or(|possible| possible.contains(label))
-            })
-            .filter(|label| !listed_here.is_some_and(|l| l.contains(label)))
-            .filter(|label| !asked.drop().contains(label))
-            .collect();
-        let any_option = asked.options_from().is_some();
-        if rest.is_empty() && !any_option {
-            let error = CompileError::UnreachableOtherwise {
-                task: task.name.0.clone(),
-                asked: format!("{}.{}", when.task, when.question),
-            };
-            return Err(match context.constructed_tasks.get(&task.name.0) {
-                Some(site) => CompileError::At {
-                    at: site.clone(),
-                    inner: Box::new(error),
-                },
-                None => error,
-            });
+            let listed_here = listed.get(&(path.clone(), when.question.clone()));
+            let rest: Vec<Label> = asked
+                .labels()
+                .into_iter()
+                .chain([Label::uncertain()])
+                .filter(|label| {
+                    possible
+                        .as_ref()
+                        .is_none_or(|possible| possible.contains(label))
+                })
+                .filter(|label| !listed_here.is_some_and(|l| l.contains(label)))
+                .filter(|label| !asked.drop().contains(label))
+                .collect();
+            let any_option = asked.options_from().is_some();
+            if rest.is_empty() && !any_option {
+                let error = CompileError::UnreachableOtherwise {
+                    task: reader.task.name.0.clone(),
+                    asked: format!("{}.{}", when.task, when.question),
+                };
+                return Err(match context.constructed_tasks.get(&reader.task.name.0) {
+                    Some(site) => CompileError::At {
+                        at: site.clone(),
+                        inner: Box::new(error),
+                    },
+                    None => error,
+                });
+            }
+            expanded.push((reader.path.clone(), rest, any_option));
         }
-        expanded.push((index, rest, any_option));
-    }
-    drop(context);
-    for (index, rest, any_option) in expanded {
-        if let Some(when) = tasks[index].when.as_mut().and_then(Predicate::route_mut) {
+        expanded
+    };
+    for (path, rest, any_option) in expanded {
+        if let Some(when) = task_at_mut(tasks, &path)
+            .and_then(|task| task.when.as_mut())
+            .and_then(Predicate::route_mut)
+        {
             when.is = rest;
             when.any_option = any_option;
         }
     }
     Ok(())
+}
+
+fn read_route<'a>(every: &BTreeSet<&str>, reader: &Placed<'a>) -> Option<(String, &'a When)> {
+    let when = reader.task.when.as_ref().and_then(Predicate::route)?;
+    Some((
+        resolve_path(every, reader.parent.as_deref(), &when.task)?,
+        when,
+    ))
 }

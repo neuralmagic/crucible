@@ -3,6 +3,7 @@
 use crate::errors::FileError;
 use crate::plan::deps::DepName;
 use crate::plan::diag;
+use crate::plan::ir::limits::MAX_RETRY;
 use crate::plan::ir::{MAX_FANOUT_CEILING, MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING};
 use crate::plan::workflow::WorkflowError;
 use starlark_syntax::codemap::FileSpan;
@@ -544,7 +545,7 @@ pub enum CompileError {
     ReservedDependencyName { task: String, dependency: String },
     #[error(
         "\"over\" must name a declared output field of a task this one depends on, as \
-         `over = producer.field`"
+         `over = producer.field`, or give its items as a list, each(...), or repeat(N)"
     )]
     OverNotOutputField,
     #[error(
@@ -658,6 +659,35 @@ pub enum CompileError {
     ReviseNamesNoTask,
     #[error("max_rounds without \"revise\"; there is no loop to bound")]
     RoundsWithoutRevise,
+    #[error("\"retry\" must be an integer")]
+    RetryNotInteger,
+    #[error("retry = {got} is outside 0..={MAX_RETRY}")]
+    RetryOutOfRange { got: i32 },
+    #[error("block argument {argument:?} must be a list of tasks")]
+    BlockListNotTasks { argument: &'static str },
+    #[error(
+        "loop \"again\" must be a field a body task emits, as `again = task.field` or \
+         `again = task.field.any_of(...)`"
+    )]
+    LoopAgainNotField,
+    #[error("loop rounds = {got} must be a positive integer")]
+    LoopRoundsOutOfRange { got: i32 },
+    #[error("loop duration = {raw:?} is not a positive duration (try \"90s\", \"30m\", \"8h\")")]
+    LoopDurationInvalid { raw: String },
+    #[error("repeat({got}) must repeat at least once")]
+    RepeatOutOfRange { got: i32 },
+    #[error("an \"over\" list holds item strings")]
+    OverListEntryNotString,
+    #[error(
+        "{reference}.otherwise() has no meaning here: this when compiles to a field predicate, \
+         which has no other answers; list the values it holds on with any_of(...)"
+    )]
+    OtherwiseOnFieldPredicate { reference: String },
+    #[error(
+        "{reference} cannot hold on \"uncertain\" here: this when compiles to a field predicate, \
+         which reads the field's own value"
+    )]
+    UncertainOnFieldPredicate { reference: String },
     #[error("emits entries must be strings")]
     EmitsEntryNotString,
     #[error("argument \"emits\" must be a list of field names, or a dict from field name to type")]

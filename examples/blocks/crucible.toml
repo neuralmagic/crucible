@@ -1,0 +1,17 @@
+# blocks: a playbook built from blocks, on the `command` backend. No model, no cost.
+#
+#   crucible plan run --manifest examples/blocks/crucible.toml --max-cost 1 --max-time 5m
+
+edition = 2
+
+[workspace]
+inject = ["task.sh"]
+
+[agent]
+backend   = "command"
+agent_cmd = "./task.sh"
+goal      = "Search, try every config, ship the best one, and clean up."
+
+[workflow]
+type = "playbook"
+file = "workflow.star"

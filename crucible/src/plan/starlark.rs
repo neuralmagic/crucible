@@ -4,8 +4,10 @@
 //! environment, network, clock, and randomness APIs are unavailable.
 
 mod authored;
+mod block;
 mod call;
 pub mod error;
+mod fanout;
 pub(crate) mod globals;
 pub mod idents;
 mod loader;
@@ -16,6 +18,7 @@ pub mod placeholder;
 pub mod reference;
 pub(crate) mod targets;
 mod values;
+mod when;
 
 use std::cell::{RefCell, RefMut};
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,11 +37,9 @@ use crate::knobs::{Harness, ReasoningEffort};
 use crate::plan::deps::{self, DepName, Root};
 use crate::plan::diag;
 use crate::plan::ir::over::Over;
-use crate::plan::ir::predicate::Predicate;
 use crate::plan::ir::{
-    Decider, Emits, EngineOp, Isolation, Join, MAX_FANOUT_CEILING, MAX_REPAIR_CEILING,
-    MAX_ROUNDS_CEILING, OutputField, OutputRef, ReportDestination, Revise, SlackDestination, Stage,
-    Task, TaskKind, TaskName, When,
+    Decider, Emits, EngineOp, Isolation, Join, MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING, OutputField,
+    ReportDestination, Revise, SlackDestination, Stage, Task, TaskKind, TaskName,
 };
 use crate::plan::param::ParamValue;
 use crate::plan::starlark::authored::{authored_join, authored_stage};
@@ -48,14 +49,15 @@ use crate::plan::starlark::error::{
     MAX_TASKS, MAX_TOTAL_EMBED_BYTES, MAX_TOTAL_SOURCE_BYTES, Site, SourceAnchor, Warning,
     WarningKind,
 };
+use crate::plan::starlark::fanout::{check_fanout, take_fanout, take_keyed};
 use crate::plan::starlark::values::{
-    AnswerRef, Bound, DeciderSpec, DeclaredOutput, Each, SchemaFile, Selection, SessionDecl,
-    Subject, TaskDefaults, WhenSpec, WorkflowValue, resolve_output,
+    Bound, DeciderSpec, Each, SchemaFile, SessionDecl, TaskDefaults, WhenSpec, WorkflowValue,
 };
+use crate::plan::starlark::when::take_when;
 use crate::plan::workflow::{WorkflowCfg, WorkflowType};
 use crucible_contract::decision::{
-    ChoiceOption, CompiledQuestion, DynamicChoice, IdentError, Label, NOUL_YES, OptionSource,
-    Question, QuestionId, QuestionKind, UNCERTAIN,
+    ChoiceOption, CompiledQuestion, DynamicChoice, IdentError, Label, OptionSource, Question,
+    QuestionId, QuestionKind,
 };
 use crucible_contract::emits::{DeclaredFile, FieldType, JsonSchema};
 
@@ -159,7 +161,9 @@ const REPLACED: &[(&[&str], &str, &str)] = &[
         "when = question.otherwise()",
     ),
     (
-        &["agent", "skill", "command", "evaluate", "route", "call"],
+        &[
+            "agent", "skill", "command", "evaluate", "route", "call", "block",
+        ],
         "max_fanout",
         "over = each(producer.field, max = N)",
     ),
@@ -953,6 +957,7 @@ enum Value {
     When(WhenSpec),
     /// `each(producer.field, max = N)`.
     Each(Each),
+    Loop(crate::plan::ir::block::Loop),
     /// `send_back(tasks, rounds = N)`.
     SendBack(Revise),
     /// `at_least(n)` or `at_most(n)`.
@@ -1089,6 +1094,7 @@ const COMMON_FUNCTIONS: &[&str] = &[
     "evaluate",
     "param",
     "prompt_file",
+    "repeat",
     "report",
     "others",
     "schema_file",
@@ -1126,6 +1132,9 @@ fn dsl_functions(lane: WorkflowType) -> Vec<&'static str> {
     if lane != WorkflowType::Autoresearch {
         names.extend_from_slice(ROUTED_FUNCTIONS);
     }
+    if lane == WorkflowType::Playbook {
+        names.extend_from_slice(block::PLAYBOOK_FUNCTIONS);
+    }
     names.sort_unstable();
     names
 }
@@ -1161,6 +1170,7 @@ fn known_kwargs(function: &str) -> &'static [&'static str] {
             "answers",
             "otherwise",
             "repair",
+            "retry",
         ],
         "skill" => &[
             "name",
@@ -1190,6 +1200,7 @@ fn known_kwargs(function: &str) -> &'static [&'static str] {
             "answers",
             "otherwise",
             "repair",
+            "retry",
         ],
         "command" => &[
             "name",
@@ -1212,6 +1223,7 @@ fn known_kwargs(function: &str) -> &'static [&'static str] {
             "when",
             "answers",
             "otherwise",
+            "retry",
         ],
         "evaluate" => &[
             "name",
@@ -1236,9 +1248,28 @@ fn known_kwargs(function: &str) -> &'static [&'static str] {
             "when",
             "answers",
             "otherwise",
+            "retry",
         ],
         "top_k" => &["name", "k", "direction", "depends_on", "required"],
         "each" => &["list", "max"],
+        "repeat" => &["times"],
+        "loop" => &["again", "rounds", "duration"],
+        "block" => &[
+            "name",
+            "tasks",
+            "catch",
+            "ensure",
+            "result",
+            "loop",
+            "depends_on",
+            "when",
+            "over",
+            "max_fanout",
+            "keyed",
+            "required",
+            "isolated",
+            "join",
+        ],
         "send_back" => &["tasks", "rounds"],
         "at_least" | "at_most" => &["bound"],
         "model" => &["min_confidence", "files"],
@@ -1264,6 +1295,7 @@ fn known_kwargs(function: &str) -> &'static [&'static str] {
             "when",
             "answers",
             "otherwise",
+            "retry",
         ],
         "call" => &[
             "name",
@@ -1279,6 +1311,7 @@ fn known_kwargs(function: &str) -> &'static [&'static str] {
             "when",
             "answers",
             "otherwise",
+            "retry",
         ],
         "watch" => &[
             "name",
@@ -1293,6 +1326,7 @@ fn known_kwargs(function: &str) -> &'static [&'static str] {
             "when",
             "answers",
             "otherwise",
+            "retry",
         ],
         "budget" => &["cost", "wall_clock"],
         "item" => &[],
@@ -1546,6 +1580,7 @@ fn constructor(
             dsl_task(&mut named, state, name, kind, None)?
         }
         "call" => call::call_task(&mut named, state)?,
+        "block" => block::block_task(&mut named, state)?,
         "watch" => call::watch_task(&mut named, state)?,
         "evaluate" => {
             let name = take_declared_name(&mut named, "name")?;
@@ -1646,6 +1681,7 @@ fn constructor(
             };
             let (depends_on, optional) = take_dependencies(&mut named, state, &name)?;
             let (over, max_fanout) = take_fanout(&mut named)?;
+            let retry = take_retry(&mut named)?;
             note_explicit_knobs(&named, state, &name);
             let mut task = Task {
                 task: TaskKind::Route { questions, decider },
@@ -1662,16 +1698,16 @@ fn constructor(
                 )?,
                 emits: crate::plan::ir::Emits::default(),
                 emits_files: Vec::new(),
-                over: over.map(Over::Ref),
+                over,
                 max_fanout,
                 keyed: take_keyed(&mut named)?,
                 revise: None,
                 timeout,
-                when: take_when(&mut named, state, &name)?.map(Predicate::Route),
+                when: take_when(&mut named, state, &name)?,
                 name,
                 history: None,
                 repair: 0,
-                retry: None,
+                retry,
             };
             imply_dependencies(&mut task, state);
             check_fanout(&task)?;
@@ -1771,18 +1807,9 @@ fn value_constructor(
     at: &FileSpan,
 ) -> Result<Option<Value>> {
     let value = match function {
-        "each" => {
-            let output = match take_value(named, "list")? {
-                Value::Output(output) => output,
-                _ => return Err(CompileError::OverNotOutputField),
-            };
-            let max = fanout_width(Some(take_value(named, "max")?))?.ok_or_else(|| {
-                CompileError::MissingArgument {
-                    argument: "max".to_owned(),
-                }
-            })?;
-            Value::Each(Each { output, max })
-        }
+        "each" => fanout::each_value(named)?,
+        "repeat" => fanout::repeat_value(named)?,
+        "loop" => block::loop_value(named)?,
         "send_back" => {
             let tasks = match take_value(named, "tasks")? {
                 list @ Value::List(_) => task_names("tasks", list)?,
@@ -2062,15 +2089,15 @@ fn dsl_task(
         stage: authored_stage(&take_string_default(named, "stage", "iteration")?, state)?,
         emits: take_output_fields(named)?,
         emits_files: take_emitted_files(named)?,
-        over: over.map(Over::Ref),
+        over,
         max_fanout,
         keyed: take_keyed(named)?,
-        when: when.map(Predicate::Route),
+        when,
         revise: take_revise(named)?,
         timeout: take_timeout(named)?,
         history: take_optional_history(named)?,
         repair,
-        retry: None,
+        retry: take_retry(named)?,
     };
     imply_dependencies(&mut task, state);
     check_fanout(&task)?;
@@ -2149,27 +2176,6 @@ fn imply_dependencies(task: &mut Task, state: &CompileState) {
                 dependency: dependency.0,
                 by,
             });
-        }
-    }
-}
-
-/// A fan-out's session and width. Checked here, where the task is whole, rather
-/// than at plan validation, so the diagnostic carries the source location the constructor was
-/// written at.
-fn check_fanout(task: &Task) -> Result<()> {
-    match (&task.over, task.max_fanout) {
-        (None, None) => Ok(()),
-        (None, Some(_)) => Err(CompileError::FanoutWithoutOver {
-            task: task.name.0.clone(),
-        }),
-        (Some(_), _) => {
-            if let Some(session) = &task.session {
-                return Err(CompileError::OverWithSession {
-                    task: task.name.0.clone(),
-                    session: session.clone(),
-                });
-            }
-            Ok(())
         }
     }
 }
@@ -2292,159 +2298,6 @@ fn take_questions(
         .collect()
 }
 
-/// `when = gate.area.any_of(...)`, `when = gate.area.otherwise()`, or a bare `when = gate.area`,
-/// which on a noul means `"yes"`. The deprecated `answers` and `otherwise` arguments select for a
-/// bare question.
-fn take_when(
-    named: &mut BTreeMap<String, Value>,
-    state: &CompileState,
-    task: &TaskName,
-) -> Result<Option<When>> {
-    let answers = take_labels(named, "answers")?;
-    let otherwise = take_bool_default(named, "otherwise", false)?;
-    let (asked, answers, otherwise) = match named.remove("when") {
-        None | Some(Value::None) => {
-            return match (answers, otherwise) {
-                (Some(_), _) => Err(CompileError::AnswersWithoutWhen),
-                (None, true) => Err(CompileError::OtherwiseWithoutWhen),
-                (None, false) => Ok(None),
-            };
-        }
-        Some(Value::Answer(asked)) => (asked, answers, otherwise),
-        Some(Value::Output(output)) => (field_question(output, state)?, answers, otherwise),
-        Some(Value::When(spec)) => {
-            if answers.is_some() {
-                return Err(replaced("answers", "when = question.any_of(...)"));
-            }
-            if otherwise {
-                return Err(replaced("otherwise", "when = question.otherwise()"));
-            }
-            let asked = match spec.subject {
-                Subject::Question(asked) => asked,
-                Subject::Field {
-                    reference,
-                    declared,
-                } => field_question(resolve_output(&reference, &declared)?, state)?,
-            };
-            match spec.selection {
-                Selection::Otherwise => (asked, None, true),
-                Selection::NotLabels => return Err(wrong_type("any_of", "label strings")),
-                Selection::Answers(labels) => {
-                    let labels = labels
-                        .into_iter()
-                        .map(|label| identifier("any_of", Label::new(label)))
-                        .collect::<Result<Vec<_>>>()?;
-                    (asked, Some(labels), false)
-                }
-            }
-        }
-        Some(_) => return Err(CompileError::WhenNotAnAnswer),
-    };
-    if otherwise {
-        if answers.is_some() {
-            return Err(CompileError::OtherwiseWithAnswers);
-        }
-        state.context_mut().otherwise.insert(task.0.clone());
-        return Ok(Some(When {
-            task: asked.task,
-            question: asked.question,
-            is: Vec::new(),
-            any_option: false,
-        }));
-    }
-    if answers.as_ref().is_some_and(Vec::is_empty) {
-        return Err(CompileError::EmptyAnswers);
-    }
-    let is = match (answers, asked.asked.declared().map(|q| &q.kind)) {
-        (_, Some(QuestionKind::Pick { .. })) => return Err(CompileError::WhenNotAnAnswer),
-        (Some(answers), _) => answers,
-        (None, Some(QuestionKind::Noul)) => vec![identifier("answers", Label::new(NOUL_YES))?],
-        (None, Some(QuestionKind::Choice { .. } | QuestionKind::Score { .. }) | None) => {
-            return Err(CompileError::MissingArgument {
-                argument: "answers".to_owned(),
-            });
-        }
-    };
-    if asked.asked.options_from().is_some()
-        && let Some(label) = is.iter().find(|label| !label.is_uncertain())
-    {
-        return Err(CompileError::AnswerNamesDynamicOption {
-            asked: format!("{}.{}", asked.task, asked.question),
-            label: label.to_string(),
-        });
-    }
-    if let Some(label) = is.iter().find(|label| !asked.asked.resolves_to(label)) {
-        let declared: Vec<String> = asked
-            .asked
-            .labels()
-            .iter()
-            .map(ToString::to_string)
-            .chain([UNCERTAIN.to_owned()])
-            .collect();
-        return Err(CompileError::UnknownAnswer {
-            asked: format!("{}.{}", asked.task, asked.question),
-            label: label.to_string(),
-            suggestion: diag::suggest(label.as_str(), declared.iter().map(String::as_str))
-                .map(str::to_owned),
-            declared: declared.join(", "),
-        });
-    }
-    Ok(Some(When {
-        task: asked.task,
-        question: asked.question,
-        is,
-        any_option: false,
-    }))
-}
-
-/// The question a `when` asks of `producer.field`: yes or no of a boolean, one of the labels of a
-/// label list. The route that answers it from the producer's output is added in `workflow()`.
-fn field_question(output: DeclaredOutput, state: &CompileState) -> Result<AnswerRef> {
-    let reference = output.reference;
-    let kind = match &output.ty {
-        Some(FieldType::Boolean) => Some(QuestionKind::Noul),
-        Some(FieldType::OneOf(labels)) if labels.len() >= 2 => Some(QuestionKind::Choice {
-            options: labels
-                .iter()
-                .map(|label| ChoiceOption {
-                    label: label.clone(),
-                    description: None,
-                })
-                .collect(),
-            multiple: false,
-        }),
-        _ => None,
-    };
-    let Some(kind) = kind else {
-        return Err(CompileError::WhenFieldNotAnswerable {
-            reference: reference.to_string(),
-            declared: output
-                .ty
-                .map_or_else(|| "untyped".to_owned(), |ty| ty.to_string()),
-        });
-    };
-    let question = identifier("when", QuestionId::new(reference.field.0.clone()))?;
-    let route = TaskName::declared(&format!("{}-{}", reference.task, reference.field.0))?;
-    let asked = Question {
-        instructions: reference.to_string(),
-        kind,
-        drop: Vec::new(),
-    };
-    state.context_mut().field_routes.insert(
-        route.clone(),
-        FieldRoute {
-            producer: reference.task,
-            question: question.clone(),
-            asked: asked.clone(),
-        },
-    );
-    Ok(AnswerRef {
-        task: route,
-        question,
-        asked: CompiledQuestion::Declared(asked),
-    })
-}
-
 fn validated(workflow: WorkflowCfg, state: &CompileState) -> Result<Value> {
     use crate::plan::ir::error::PlanError;
     use crate::plan::workflow::WorkflowError;
@@ -2456,10 +2309,17 @@ fn validated(workflow: WorkflowCfg, state: &CompileState) -> Result<Value> {
         WorkflowError::Plan(PlanError::Many { errors }) => errors,
         error => {
             let message = error.to_string();
-            for task in tasks {
-                state.mark_broken(&task, message.clone());
+            for task in &tasks {
+                state.mark_broken(task, message.clone());
             }
-            return Err(error.into());
+            let error = CompileError::from(error);
+            let blocks = workflow.tasks.iter().any(|t| t.block().is_some());
+            return Err(match tasks.as_slice() {
+                [task] if blocks || idents::block_arguments(&error).is_some() => {
+                    at_task(state, task, error)
+                }
+                _ => error,
+            });
         }
     };
     for (task, error) in errors {
@@ -2476,18 +2336,23 @@ pub(crate) fn assemble(
     defaults: TaskDefaults,
     state: &CompileState,
 ) -> Result<Vec<Task>> {
+    block::count_tasks(&tasks)?;
     apply_defaults(&mut tasks, defaults, state);
+    when::place_field_predicates(&mut tasks, state)?;
     passes::add_field_routes(&mut tasks, state)?;
-    passes::expand_others(&mut tasks, state)?;
+    block::each_list_mut(&mut tasks, &mut |list| passes::expand_others(list, state))?;
     passes::expand_otherwise(&mut tasks, state)?;
     passes::drop_unread_answers(&mut tasks, state);
-    passes::complete_revise_bodies(&mut tasks);
+    block::each_list_mut(&mut tasks, &mut |list| {
+        passes::complete_revise_bodies(list);
+        Ok(())
+    })?;
     Ok(tasks)
 }
 
 fn apply_defaults(tasks: &mut [Task], defaults: TaskDefaults, state: &CompileState) {
     let context = state.context_mut();
-    for task in tasks.iter_mut() {
+    block::each_task_mut(tasks, &mut |task| {
         let explicit = context
             .explicit_knobs
             .get(&task.name.0)
@@ -2535,14 +2400,15 @@ fn apply_defaults(tasks: &mut [Task], defaults: TaskDefaults, state: &CompileSta
                 *sandbox = Some(default_sandbox.clone());
             }
         }
-    }
+    });
 }
 
 fn at_task(state: &CompileState, task: &TaskName, error: CompileError) -> CompileError {
     let context = state.context_mut();
+    let name = task.0.rsplit('/').next().unwrap_or(&task.0);
     match context
         .constructed_tasks
-        .get(&task.0)
+        .get(name)
         .or(context.call.as_ref())
     {
         Some(site) => CompileError::At {
@@ -2551,57 +2417,6 @@ fn at_task(state: &CompileState, task: &TaskName, error: CompileError) -> Compil
         },
         None => error,
     }
-}
-
-/// `over = each(producer.field, max = N)`, or the deprecated `over = producer.field` beside
-/// `max_fanout = N`.
-fn take_fanout(named: &mut BTreeMap<String, Value>) -> Result<(Option<OutputRef>, Option<u32>)> {
-    let max_fanout = fanout_width(named.remove("max_fanout"))?;
-    let (output, max) = match named.remove("over") {
-        None | Some(Value::None) => return Ok((None, max_fanout)),
-        Some(Value::Each(_)) if max_fanout.is_some() => {
-            return Err(replaced("max_fanout", "over = each(..., max = ...)"));
-        }
-        Some(Value::Each(each)) => (each.output, Some(each.max)),
-        Some(Value::Output(output)) => (output, max_fanout),
-        Some(_) => return Err(CompileError::OverNotOutputField),
-    };
-    match output.ty {
-        None => Ok((Some(output.reference), max)),
-        Some(declared) if declared.is_list() => match declared.item_refusal() {
-            None => Ok((Some(output.reference), max)),
-            Some(why) => Err(CompileError::OverItemsNotStrings {
-                reference: output.reference.to_string(),
-                declared,
-                why,
-            }),
-        },
-        Some(declared) => Err(CompileError::OverNotAList {
-            reference: output.reference.to_string(),
-            declared,
-        }),
-    }
-}
-
-fn take_keyed(named: &mut BTreeMap<String, Value>) -> Result<Vec<OutputRef>> {
-    let items = match named.remove("keyed") {
-        None | Some(Value::None) => return Ok(Vec::new()),
-        Some(Value::List(items)) => items,
-        Some(single) => vec![single],
-    };
-    items
-        .into_iter()
-        .map(|item| match item {
-            Value::Output(output) => match output.ty {
-                Some(declared) if !declared.is_object() => Err(CompileError::KeyedNotObject {
-                    reference: output.reference.to_string(),
-                    declared,
-                }),
-                _ => Ok(output.reference),
-            },
-            _ => Err(CompileError::KeyedNotOutputField),
-        })
-        .collect()
 }
 
 fn take_route_files(named: &mut BTreeMap<String, Value>) -> Result<Vec<String>> {
@@ -2621,15 +2436,6 @@ fn take_route_files(named: &mut BTreeMap<String, Value>) -> Result<Vec<String>> 
         .collect()
 }
 
-fn fanout_width(value: Option<Value>) -> Result<Option<u32>> {
-    match value {
-        None | Some(Value::None) => Ok(None),
-        Some(Value::Int(n)) if n >= 1 && n as u32 <= MAX_FANOUT_CEILING => Ok(Some(n as u32)),
-        Some(Value::Int(n)) => Err(CompileError::FanoutOutOfRange { got: n }),
-        Some(_) => Err(CompileError::FanoutNotInteger),
-    }
-}
-
 /// `repair = N` on an agent task. A command or evaluate task naming it gets its own refusal
 /// rather than an unknown-argument one, since the argument exists and is refused on purpose.
 fn take_repair(named: &mut BTreeMap<String, Value>, kind: &TaskKind) -> Result<u32> {
@@ -2646,6 +2452,17 @@ fn take_repair(named: &mut BTreeMap<String, Value>, kind: &TaskKind) -> Result<u
             _ => Err(CompileError::RepairOutOfRange { got: n }),
         },
         _ => Err(CompileError::RepairNotInteger),
+    }
+}
+
+fn take_retry(named: &mut BTreeMap<String, Value>) -> Result<Option<u32>> {
+    match named.remove("retry") {
+        None | Some(Value::None) => Ok(None),
+        Some(Value::Int(n)) => match u32::try_from(n) {
+            Ok(retry) if retry <= crate::plan::ir::limits::MAX_RETRY => Ok(Some(retry)),
+            _ => Err(CompileError::RetryOutOfRange { got: n }),
+        },
+        Some(_) => Err(CompileError::RetryNotInteger),
     }
 }
 
@@ -3900,17 +3717,11 @@ fn compile_source_here(
     })?;
     let mut workflow = state.conclude(evaluated)?;
     let mut context = state.context_mut();
-    let included: BTreeSet<&str> = workflow.tasks.iter().map(|t| t.name.0.as_str()).collect();
     let site = |name: &String, at: &FileSpan| Site {
         name: name.clone(),
         at: at.clone(),
     };
-    let dropped: Vec<Site> = context
-        .constructed_tasks
-        .iter()
-        .filter(|(name, _)| !included.contains(name.as_str()))
-        .map(|(name, at)| site(name, at))
-        .collect();
+    let dropped = block::dropped(&context.constructed_tasks, &workflow.tasks);
     if !dropped.is_empty() {
         return Err(CompileError::DroppedTasks { sites: dropped });
     }
@@ -4150,7 +3961,7 @@ fn catching_panics<T>(evaluate: impl FnOnce() -> T) -> Result<T> {
 pub fn lane_globals(lane: WorkflowType) -> Globals {
     let builder = GlobalsBuilder::standard().with(globals::common);
     match lane {
-        WorkflowType::Playbook => builder.with(globals::routed).build(),
+        WorkflowType::Playbook => builder.with(globals::routed).with(block::playbook).build(),
         WorkflowType::Custom => builder.with(globals::scored).with(globals::routed).build(),
         WorkflowType::Autoresearch => builder.with(globals::scored).build(),
     }
@@ -4167,8 +3978,9 @@ pub fn dialect() -> Dialect {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::plan::ir::predicate::Predicate;
     use crate::plan::starlark::authored::parse_join;
+    use crate::plan::starlark::*;
 
     fn temp_pack(tag: &str) -> PathBuf {
         let dir =
@@ -6303,7 +6115,7 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
             ),
             (
                 "agent",
-                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\na = agent(name = \"a\", prompt = \"p\", harness = \"claude\", model = \"m\", effort = \"high\", sandbox = \"go\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\", repair = 1{extra})\nworkflow(type = \"custom\", tasks = [u, a], result = a)\n",
+                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\na = agent(name = \"a\", prompt = \"p\", harness = \"claude\", model = \"m\", effort = \"high\", sandbox = \"go\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\", repair = 1, retry = 2{extra})\nworkflow(type = \"custom\", tasks = [u, a], result = a)\n",
             ),
             (
                 "agent",
@@ -6311,15 +6123,15 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
             ),
             (
                 "command",
-                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\nc = command(name = \"c\", run = \"true\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\"{extra})\nworkflow(type = \"custom\", tasks = [u, c], result = c)\n",
+                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\nc = command(name = \"c\", run = \"true\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\", retry = 2{extra})\nworkflow(type = \"custom\", tasks = [u, c], result = c)\n",
             ),
             (
                 "evaluate",
-                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\ne = evaluate(name = \"e\", run = \"true\", threshold = 1, direction = \"higher\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = False, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\"{extra})\nworkflow(type = \"custom\", tasks = [u, e], result = e)\n",
+                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\ne = evaluate(name = \"e\", run = \"true\", threshold = 1, direction = \"higher\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = False, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\", retry = 0{extra})\nworkflow(type = \"custom\", tasks = [u, e], result = e)\n",
             ),
             (
                 "skill",
-                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\na = skill(name = \"a\", skill = \"skills/demo\", args = {\"k\": 1}, harness = \"claude\", model = \"m\", effort = \"high\", sandbox = \"go\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\", repair = 1{extra})\nworkflow(type = \"custom\", tasks = [u, a], result = a)\n",
+                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\na = skill(name = \"a\", skill = \"skills/demo\", args = {\"k\": 1}, harness = \"claude\", model = \"m\", effort = \"high\", sandbox = \"go\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\", repair = 1, retry = 1{extra})\nworkflow(type = \"custom\", tasks = [u, a], result = a)\n",
             ),
             (
                 "skill",
@@ -6399,7 +6211,23 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
             ),
             (
                 "route",
-                "u = command(name = \"u\", run = \"true\")\ng = route(name = \"g\", decider = human(), depends_on = [u], questions = {\"q\": noul(ask = \"q?\")}{extra})\nworkflow(type = \"playbook\", tasks = [u, g])\n",
+                "u = command(name = \"u\", run = \"true\")\ng = route(name = \"g\", decider = human(), depends_on = [u], retry = 1, questions = {\"q\": noul(ask = \"q?\")}{extra})\nworkflow(type = \"playbook\", tasks = [u, g])\n",
+            ),
+            (
+                "block",
+                "u = command(name = \"u\", run = \"true\", emits = {\"items\": \"list\", \"facts\": \"object\", \"go\": \"boolean\"})\nx = command(name = \"x\", run = \"true\", emits = {\"ok\": \"boolean\"})\nc = command(name = \"c\", run = \"true\")\nd = command(name = \"d\", run = \"true\")\nb = block(name = \"b\", tasks = [x], catch = [c], ensure = [d], result = x, depends_on = [u], when = u.go, over = u.items, max_fanout = 4, keyed = [u.facts], required = False, isolated = True, join = \"finished\"{extra})\nworkflow(type = \"playbook\", tasks = [u, b])\n",
+            ),
+            (
+                "block",
+                "x = command(name = \"x\", run = \"true\", emits = {\"more\": \"boolean\"})\nb = block(name = \"b\", tasks = [x], loop = loop(again = x.more){extra})\nworkflow(type = \"playbook\", tasks = [b])\n",
+            ),
+            (
+                "loop",
+                "x = command(name = \"x\", run = \"true\", emits = {\"more\": \"boolean\"})\nb = block(name = \"b\", tasks = [x], loop = loop(again = x.more, rounds = 3, duration = \"1h\"{extra}))\nworkflow(type = \"playbook\", tasks = [b])\n",
+            ),
+            (
+                "repeat",
+                "c = command(name = \"c\", run = \"true\", over = repeat(times = 3{extra}))\nworkflow(type = \"playbook\", tasks = [c])\n",
             ),
             (
                 "each",
@@ -10064,8 +9892,8 @@ src = route(name = "src", decider = output(scan), depends_on = [scan], questions
             ),
             (
                 "each(scan.items, max = 4)",
-                "each(scan.items)",
-                "missing required argument \"max\"",
+                "each(scan.items, max = \"4\")",
+                "must be an integer",
             ),
             (
                 "each(scan.items, max = 4)",

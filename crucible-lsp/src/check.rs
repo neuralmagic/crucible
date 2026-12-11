@@ -256,6 +256,23 @@ mod tests {
     }
 
     #[test]
+    fn a_settled_join_still_compiles_and_is_flagged_as_the_older_spelling() {
+        let source = "a = command(name = \"a\", run = \"true\")\n\
+                      b = command(name = \"b\", run = \"true\", depends_on = [a], join = \"settled\")\n\
+                      x = command(name = \"x\", run = \"true\")\n\
+                      c = block(name = \"c\", depends_on = [a], tasks = [x], join = \"settled\")\n\
+                      workflow(type = \"playbook\", tasks = [a, b, c])\n";
+        let root = pack(&[("workflow.star", source)]);
+        let found = compile(&entry(&root), source);
+        let findings: Vec<&Finding> = found.values().flatten().collect();
+        assert_eq!(findings.len(), 2, "{findings:#?}");
+        for finding in findings {
+            assert_ne!(finding.severity, DiagnosticSeverity::ERROR, "{finding:#?}");
+            assert!(finding.message.contains("finished"), "{finding:#?}");
+        }
+    }
+
+    #[test]
     fn a_required_param_with_no_value_still_compiles() {
         let source = "params = {\"repo\": {\"type\": \"string\", \"required\": True, \"pattern\": \"^[a-z]+/[a-z]+$\"}}\n\
                       a = agent(name = \"a\", prompt = \"look at \" + param(\"repo\"))\n\

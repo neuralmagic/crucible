@@ -227,7 +227,7 @@ impl Completer<'_> {
         let Some(index) = &self.snapshot.index else {
             return Vec::new();
         };
-        let Some(call) = index.assigned_call(object) else {
+        let Some(call) = index.emitting_call(object) else {
             return Vec::new();
         };
         let (argument, detail) = match call.callee.as_str() {
@@ -267,7 +267,7 @@ impl Completer<'_> {
         let asks = self
             .snapshot
             .receiver(object)
-            .and_then(|object| index.assigned_call(&object))
+            .and_then(|object| index.emitting_call(&object))
             .and_then(|call| match call.callee.as_str() {
                 "route" => call.kwarg("questions"),
                 callee if TASK_CONSTRUCTORS.contains(&callee) => call.kwarg("emits"),
@@ -687,7 +687,7 @@ mod tests {
         let case = case();
         assert_eq!(
             case.labels("agent(join = \"|\")", ""),
-            ["all", "passed", "settled"]
+            ["all", "passed", "finished"]
         );
         assert_eq!(
             case.labels("workflow(type = \"p|\")", ""),
@@ -793,6 +793,29 @@ mod tests {
         assert!(
             names.contains(&"string".to_owned()) && names.contains(&"links".to_owned()),
             "{names:?}"
+        );
+    }
+
+    #[test]
+    fn a_block_variable_offers_the_fields_its_result_emits() {
+        let case = case();
+        let parsed = "probe = command(name = \"probe\", run = \"true\", emits = {\"advance\": \"boolean\"})\n\
+                      screen = block(name = \"screen\", tasks = [probe], result = probe)\n\
+                      bare = block(name = \"bare\", tasks = [probe])\n";
+        assert_eq!(
+            case.labels(&format!("{parsed}x = command(when = screen.|"), parsed),
+            ["advance"]
+        );
+        assert_eq!(
+            case.labels(
+                &format!("{parsed}x = command(when = screen.advance.|"),
+                parsed
+            ),
+            ["any_of", "otherwise"]
+        );
+        assert!(
+            case.labels(&format!("{parsed}x = command(when = bare.|"), parsed)
+                .is_empty()
         );
     }
 

@@ -18,6 +18,7 @@ use starlark_syntax::codemap::FileSpan;
 
 use crate::plan::ir::TaskName;
 use crate::plan::starlark as dsl;
+use crate::plan::starlark::block::LoopValue;
 use crate::plan::starlark::call::{BudgetValue, EnumValue, ItemValue, ParamRefValue, TargetValue};
 use crate::plan::starlark::targets;
 use crate::plan::starlark::values::{
@@ -41,6 +42,9 @@ const POSITIONAL: &[&str] = &[
 /// Constructors whose one positional argument binds to a named one.
 const LEADING: &[(&str, &str)] = &[
     ("each", "list"),
+    ("repeat", "times"),
+    ("loop", "again"),
+    ("block", "name"),
     ("send_back", "tasks"),
     ("at_least", "bound"),
     ("at_most", "bound"),
@@ -71,6 +75,14 @@ pub(crate) fn common(builder: &mut GlobalsBuilder) {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         dispatch("each", args, kwargs, eval)
+    }
+
+    fn repeat<'v>(
+        #[starlark(args)] args: UnpackTuple<Value<'v>>,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        dispatch("repeat", args, kwargs, eval)
     }
 
     fn others<'v>(
@@ -495,7 +507,7 @@ pub(crate) fn scored(builder: &mut GlobalsBuilder) {
     }
 }
 
-fn dispatch<'v>(
+pub(crate) fn dispatch<'v>(
     function: &'static str,
     args: UnpackTuple<Value<'v>>,
     kwargs: SmallMap<String, Value<'v>>,
@@ -557,7 +569,7 @@ fn task_named(entry: Value<'_>) -> Option<TaskName> {
 }
 
 const TASKS: &[&str] = &[
-    "agent", "skill", "command", "evaluate", "route", "report", "call", "watch", "top_k",
+    "agent", "skill", "command", "evaluate", "route", "report", "call", "watch", "top_k", "block",
     "propose", "apply", "measure", "grade", "decide",
 ];
 
@@ -820,6 +832,9 @@ fn convert_at(value: Value<'_>, depth: usize) -> dsl::Result<dsl::Value> {
     if let Some(each) = EachValue::from_value(value) {
         return Ok(dsl::Value::Each(each.0.clone()));
     }
+    if let Some(looping) = LoopValue::from_value(value) {
+        return Ok(dsl::Value::Loop(looping.0.clone()));
+    }
     if let Some(send_back) = SendBackValue::from_value(value) {
         return Ok(dsl::Value::SendBack(send_back.0.clone()));
     }
@@ -912,6 +927,7 @@ fn alloc_at<'v>(heap: Heap<'v>, value: dsl::Value, depth: usize) -> Value<'v> {
         dsl::Value::Optional(name) => heap.alloc(OptionalValue(name)),
         dsl::Value::When(when) => heap.alloc(WhenValue(when)),
         dsl::Value::Each(each) => heap.alloc(EachValue(each)),
+        dsl::Value::Loop(looping) => heap.alloc(LoopValue(looping)),
         dsl::Value::SendBack(revise) => heap.alloc(SendBackValue(revise)),
         dsl::Value::Bound(bound) => heap.alloc(BoundValue(bound)),
         dsl::Value::Decider(decider) => heap.alloc(DeciderValue(decider)),

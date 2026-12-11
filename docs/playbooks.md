@@ -201,6 +201,25 @@ A pod that the control plane dispatches resumes automatically. If the engine sto
 container restarts and resumes, up to three times. A pod that you render by hand does the
 same if its profile sets `[cluster] state_pvc`.
 
+## Clean up when the run fails
+
+Put the graph in a block and the cleanup in its `ensure` list. An `ensure` task runs after the
+body, whether the body passed or failed, and reads how it settled under `outcome`:
+
+```python
+up = command(name = "up", run = "./up.sh")
+work = agent(name = "work", prompt = "Do the work.", depends_on = [up])
+down = command(name = "down", run = "./down.sh")
+
+workflow(type = "playbook", tasks = [
+    block(name = "main", tasks = [up, work], ensure = [down]),
+])
+```
+
+`down` cannot spend, so it still runs for a short grace after `--max-time` runs out.
+`stage = "epilogue"` still works, but the compiler warns on it in a playbook and names
+`ensure` as the replacement.
+
 ## Rerun from a task
 
 If a late task fails, fix it and rerun from that task. You do not have to run the whole

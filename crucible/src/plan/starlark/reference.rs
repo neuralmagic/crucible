@@ -5,12 +5,13 @@
 //! [`crate::plan::starlark::known_kwargs`], so a constructor cannot be added, renamed, or given a
 //! new argument without the reference following it.
 
+mod blocks;
 pub mod modules;
 
 use crate::plan::attempt::DeclaredStatus;
 use crate::plan::ir::KEPT_INPUT;
 use crate::plan::ir::{HISTORY_INPUT, ITEM_INPUT, OUTCOME_INPUT, PARAMS_INPUT, REVISION_INPUT};
-use crate::plan::ir::{MAX_FANOUT_CEILING, MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING};
+use crate::plan::ir::{MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING};
 use crate::plan::workflow::WorkflowType;
 use crucible_contract::decision::MAX_DYNAMIC_OPTIONS;
 use crucible_contract::history::MAX_HISTORY_DEPTH;
@@ -24,6 +25,7 @@ pub enum Lane {
     Scored,
     /// The types that may branch on a typed decision (`playbook` and `custom`).
     Routed,
+    Playbook,
 }
 
 impl Lane {
@@ -32,6 +34,7 @@ impl Lane {
             Lane::Common => true,
             Lane::Scored => workflow != WorkflowType::Playbook,
             Lane::Routed => workflow != WorkflowType::Autoresearch,
+            Lane::Playbook => workflow == WorkflowType::Playbook,
         }
     }
 }
@@ -91,11 +94,11 @@ fn task_knobs() -> Vec<Kwarg> {
         ),
         Kwarg::new(
             "join",
-            "\"all\" | \"passed\" | \"settled\"",
+            blocks::JOIN_TYPE,
             "Which dependencies must have passed: `all` every one, `passed` at least one and \
-             only those are forwarded, `settled` none — it dispatches once every dependency is \
+             only those are forwarded, `finished` none — it dispatches once every dependency is \
              terminal, whatever it settled as, unless the run has already halted, and forwards \
-             each one as {status, note, output, files}.",
+             each one as {status, note, output, files}. `settled` is the older spelling.",
         ),
         Kwarg::new(
             "required",
@@ -130,15 +133,15 @@ fn task_knobs() -> Vec<Kwarg> {
             "list[str] | dict[str, schema | None]",
             "Workspace files the task produces. A task is staged with the declared files of \
              every ancestor that passed, not only its direct dependencies, under \
-             `inputs/<producer>/`; a `join = \"settled\"` task also gets those of a direct \
+             `inputs/<producer>/`; a `join = \"finished\"` task also gets those of a direct \
              dependency that failed. JSON outputs, unlike files, come from direct dependencies \
              only. The dict form maps a path to `schema_file(...)` or `None`; a file with a \
              schema must hold JSON the schema admits when the task passes, or the task fails.",
         ),
         Kwarg::new(
             "over",
-            "each(producer.field, max = N)",
-            "Map the task over a task's emitted list, one instance per item, up to `max`.",
+            blocks::OVER_TYPE,
+            "Map the task over a task's emitted list, a given list, or `repeat(N)`.",
         ),
         max_fanout_kwarg(),
         keyed_kwarg(),
@@ -176,6 +179,7 @@ fn task_knobs() -> Vec<Kwarg> {
         when_kwarg(),
         answers_kwarg(),
         otherwise_kwarg(),
+        blocks::retry_kwarg(),
     ]
 }
 
@@ -207,7 +211,7 @@ fn when_kwarg() -> Kwarg {
          bare yes/no question means `\"yes\"`. Otherwise the task settles `not_taken`: no \
          dispatch, no spend, no effect on validity, and every `all`-join dependent is not taken \
          with it unless it lists the task as `optional(...)`. Rejoin branches with \
-         `join = \"passed\"` or `join = \"settled\"`. Playbook and custom workflows only.",
+         `join = \"passed\"` or `join = \"finished\"`. Playbook and custom workflows only.",
     )
 }
 
@@ -262,7 +266,7 @@ fn with(head: Vec<Kwarg>, tail: Vec<Kwarg>) -> Vec<Kwarg> {
 
 /// Every constructor the DSL registers, in the order the reference renders them.
 pub fn functions() -> Vec<Function> {
-    vec![
+    let mut all = vec![
         Function {
             name: "agent",
             lane: Lane::Common,
@@ -340,31 +344,10 @@ pub fn functions() -> Vec<Function> {
             ),
         },
         Function {
-            name: "each",
-            lane: Lane::Common,
-            purpose: "A fan-out for `over`: the list to map over and how wide it may get.",
-            positional: Some("list"),
-            kwargs: vec![
-                Kwarg::new(
-                    "list",
-                    "producer.field",
-                    "A list field a dependency emits; each item is one instance's key.",
-                ),
-                Kwarg::new(
-                    "max",
-                    "int",
-                    format!(
-                        "Instance cap, within the engine's ceiling of {MAX_FANOUT_CEILING}. A \
-                         longer list fails the task."
-                    ),
-                ),
-            ],
-        },
-        Function {
             name: "others",
             lane: Lane::Common,
             purpose: "An entry of `depends_on` that stands for every main-graph task no \
-                      `others()` task feeds. With `join = \"settled\"` the task reads how each of \
+                      `others()` task feeds. With `join = \"finished\"` the task reads how each of \
                       them settled. Not in the epilogue, where `outcome` already carries that.",
             positional: None,
             kwargs: Vec::new(),
@@ -406,7 +389,7 @@ pub fn functions() -> Vec<Function> {
                 ),
                 Kwarg::new(
                     "join",
-                    "\"all\" | \"passed\" | \"settled\"",
+                    blocks::JOIN_TYPE,
                     "Default dependency join for agent, skill, command, evaluate, and route tasks.",
                 ),
             ],
@@ -700,7 +683,7 @@ pub fn functions() -> Vec<Function> {
                 Kwarg::deprecated("files", "list[str]", "decider = model(files = [...])"),
                 Kwarg::new(
                     "over",
-                    "each(producer.field, max = N)",
+                    blocks::OVER_TYPE,
                     "Decide once per item. A task mapped over the same list reads each item's \
                      answer with `when`; one mapped over another list, or not mapped, cannot.",
                 ),
@@ -714,13 +697,14 @@ pub fn functions() -> Vec<Function> {
                 Kwarg::new("required", "bool", "False makes the route advisory."),
                 Kwarg::new(
                     "join",
-                    "\"all\" | \"passed\" | \"settled\"",
+                    blocks::JOIN_TYPE,
                     "Which dependency outputs form the state, as on any task.",
                 ),
                 Kwarg::new("stage", "\"iteration\" | \"epilogue\"", "As on any task."),
                 when_kwarg(),
                 answers_kwarg(),
                 otherwise_kwarg(),
+                blocks::retry_kwarg(),
             ],
         },
         Function {
@@ -750,7 +734,7 @@ pub fn functions() -> Vec<Function> {
                 ),
                 Kwarg::new(
                     "over",
-                    "each(producer.field, max = N)",
+                    blocks::OVER_TYPE,
                     format!(
                         "Dispatch one target run per item, at most {MAX_CALL_FANOUT}.",
                         MAX_CALL_FANOUT = crucible_contract::calls::MAX_CALL_FANOUT
@@ -769,15 +753,12 @@ pub fn functions() -> Vec<Function> {
                     "Dependencies besides the producers its params read.",
                 ),
                 Kwarg::new("required", "bool", "False makes the call advisory."),
-                Kwarg::new(
-                    "join",
-                    "\"all\" | \"passed\" | \"settled\"",
-                    "As on any task.",
-                ),
+                Kwarg::new("join", blocks::JOIN_TYPE, "As on any task."),
                 Kwarg::new("stage", "\"iteration\" | \"epilogue\"", "As on any task."),
                 when_kwarg(),
                 answers_kwarg(),
                 otherwise_kwarg(),
+                blocks::retry_kwarg(),
             ],
         },
         Function {
@@ -817,15 +798,12 @@ pub fn functions() -> Vec<Function> {
                     "Dependencies besides the producer its commit reads.",
                 ),
                 Kwarg::new("required", "bool", "False makes the watch advisory."),
-                Kwarg::new(
-                    "join",
-                    "\"all\" | \"passed\" | \"settled\"",
-                    "As on any task.",
-                ),
+                Kwarg::new("join", blocks::JOIN_TYPE, "As on any task."),
                 Kwarg::new("stage", "\"iteration\" | \"epilogue\"", "As on any task."),
                 when_kwarg(),
                 answers_kwarg(),
                 otherwise_kwarg(),
+                blocks::retry_kwarg(),
             ],
         },
         Function {
@@ -1029,7 +1007,9 @@ pub fn functions() -> Vec<Function> {
             positional: Some("extra_tasks"),
             kwargs: vec![],
         },
-    ]
+    ];
+    all.extend(blocks::functions());
+    all
 }
 
 /// A name the engine reads or writes for itself, and what it means there.
@@ -1130,9 +1110,10 @@ pub fn reserved_inputs() -> Vec<Reserved> {
         Reserved::new(
             OUTCOME_INPUT,
             "object",
-            "How the main graph ended and what each of its tasks settled as, as \
-             `{\"exit\": str, \"tasks\": {name: {\"status\", \"note\", \"output\", \"files\"}}}`, \
-             in an epilogue task only: each entry is what a `settled` join receives, \
+            "How a graph ended and what each of its tasks settled as, as `{\"exit\": str, \
+             \"tasks\": {name: {\"status\", \"note\", \"output\", \"files\"}}}`, in an epilogue \
+             task, and in a task directly in a block's catch or ensure, where it also carries the \
+             body's `status`: each entry is what a `finished` join receives, \
              `per_instance` included for a mapped task. `files` says whether that task's declared \
              files, passing or failing, are staged under `inputs/<name>/`.",
         ),
@@ -1214,6 +1195,11 @@ pub fn markdown() -> String {
              did-you-mean never offers one.",
         ),
         (
+            Lane::Playbook,
+            "Playbooks only",
+            "Available to `type = \"playbook\"` alone.",
+        ),
+        (
             Lane::Routed,
             "Playbook and custom lanes only",
             "Available to `type = \"playbook\"` and `type = \"custom\"`. An autoresearch \
@@ -1292,6 +1278,7 @@ pub fn json() -> serde_json::Value {
                     Lane::Common => "common",
                     Lane::Scored => "scored",
                     Lane::Routed => "routed",
+                    Lane::Playbook => "playbook",
                 },
                 "purpose": function.purpose,
                 "positional": function.positional,
