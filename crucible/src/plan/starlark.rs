@@ -3,6 +3,7 @@
 //! all are confined to the pack directory, each library it vendors confined to its own; process,
 //! environment, network, clock, and randomness APIs are unavailable.
 
+mod authored;
 mod call;
 pub mod error;
 pub(crate) mod globals;
@@ -40,6 +41,9 @@ use crate::plan::ir::{
     Task, TaskKind, TaskName, When,
 };
 use crate::plan::param::ParamValue;
+#[cfg(test)]
+use crate::plan::starlark::authored::parse_join;
+use crate::plan::starlark::authored::{authored_join, authored_stage};
 use crate::plan::starlark::error::{
     CompileError, MAX_CALLSTACK, MAX_CONSTRUCTED_TASKS, MAX_EVAL_HEAP_BYTES, MAX_EVAL_TICKS,
     MAX_LOAD_MODULES, MAX_NESTING_DEPTH, MAX_PROMPT_BYTES, MAX_SCHEMA_BYTES, MAX_SOURCE_BYTES,
@@ -105,6 +109,7 @@ struct CompileContext {
     prompt_files: BTreeSet<PathBuf>,
     schema_files: BTreeSet<PathBuf>,
     total_embedded_bytes: usize,
+    lane: WorkflowType,
     /// Every task a DSL constructor built, keyed by name. A constructed-but-dropped task
     /// silently never runs, so it is a compile error.
     constructed_tasks: BTreeMap<String, FileSpan>,
@@ -712,6 +717,7 @@ impl CompileState {
                 prompt_files: BTreeSet::new(),
                 schema_files: BTreeSet::new(),
                 total_embedded_bytes: 0,
+                lane: WorkflowType::default(),
                 constructed_tasks: BTreeMap::new(),
                 otherwise: BTreeSet::new(),
                 field_routes: BTreeMap::new(),
@@ -1652,7 +1658,10 @@ fn constructor(
                 required: take_bool_default(&mut named, "required", true)?,
                 isolation: None,
                 join: authored_join(&take_string_default(&mut named, "join", "all")?, state)?,
-                stage: parse_stage(&take_string_default(&mut named, "stage", "iteration")?)?,
+                stage: authored_stage(
+                    &take_string_default(&mut named, "stage", "iteration")?,
+                    state,
+                )?,
                 emits: crate::plan::ir::Emits::default(),
                 emits_files: Vec::new(),
                 over: over.map(Over::Ref),
@@ -2052,7 +2061,7 @@ fn dsl_task(
         required: take_bool_default(named, "required", true)?,
         isolation: isolation(take_bool_default(named, "isolated", false)?),
         join: authored_join(&take_string_default(named, "join", "all")?, state)?,
-        stage: parse_stage(&take_string_default(named, "stage", "iteration")?)?,
+        stage: authored_stage(&take_string_default(named, "stage", "iteration")?, state)?,
         emits: take_output_fields(named)?,
         emits_files: take_emitted_files(named)?,
         over: over.map(Over::Ref),
@@ -2792,16 +2801,6 @@ fn take_decider(
     Ok(DeciderSpec { decider, timeout })
 }
 
-fn parse_stage(value: &str) -> Result<Stage> {
-    match value {
-        "iteration" => Ok(Stage::Iteration),
-        "epilogue" => Ok(Stage::Epilogue),
-        other => Err(CompileError::UnknownStage {
-            got: other.to_owned(),
-        }),
-    }
-}
-
 fn engine(name: &str, op: EngineOp, source: Option<TaskName>, depends_on: Vec<TaskName>) -> Task {
     Task {
         name: TaskName(name.to_owned()),
@@ -3342,28 +3341,6 @@ fn isolation(isolated: bool) -> Option<Isolation> {
     isolated.then_some(Isolation::Worktree)
 }
 
-fn authored_join(join: &str, state: &CompileState) -> Result<Join> {
-    if join == "settled" {
-        state.warn(WarningKind::DeprecatedValue {
-            argument: "join",
-            value: "settled",
-            replacement: "finished",
-        });
-    }
-    parse_join(join)
-}
-
-fn parse_join(join: &str) -> Result<Join> {
-    match join {
-        "all" => Ok(Join::All),
-        "passed" => Ok(Join::Passed),
-        "finished" | "settled" => Ok(Join::Finished),
-        other => Err(CompileError::UnknownJoin {
-            got: other.to_owned(),
-        }),
-    }
-}
-
 #[cfg(test)]
 pub fn compile_file(path: &Path, pack_dir: &Path) -> Result<CompiledWorkflow> {
     compile_file_with(path, pack_dir, &BTreeMap::new())
@@ -3862,6 +3839,7 @@ fn compile_source_here(
     let idents = idents::scan(&ast, lane);
     let globals = lane_globals(lane);
     state.context_mut().deps = deps::locate(pack_dir)?;
+    state.context_mut().lane = lane;
     {
         let mut context = state.context_mut();
         context.declared_calls = targets::read(&ast)?;
@@ -10879,6 +10857,46 @@ workflow(type = "playbook", tasks = [scan, gate, fan])
             ),
             "{}",
             checked.warnings[0]
+        );
+    }
+
+    #[test]
+    fn an_epilogue_task_in_a_playbook_warns_naming_ensure_and_nowhere_else() {
+        let playbook = "look = command(name = \"look\", run = \"true\")\n\
+                        note = command(name = \"note\", run = \"true\", stage = \"epilogue\")\n\
+                        workflow(type = \"playbook\", tasks = [look, note])\n";
+        let found = checked("epilogue-playbook", &[], playbook);
+        assert!(found.outcome.is_ok(), "a warning does not fail a compile");
+        let column = playbook.lines().nth(1).unwrap().find("stage").unwrap() as u32 + 1;
+        assert_eq!(
+            warned(&found),
+            [(
+                2,
+                column,
+                "`stage = \"epilogue\"` is deprecated in a playbook; put the task in `ensure` on a block that holds the graph"
+                    .to_owned()
+            )]
+        );
+        let kind = &found.warnings[0].kind;
+        assert_eq!(kind.code(), "deprecated-value");
+        assert!(kind.is_deprecation());
+        let iteration = playbook.replace(", stage = \"epilogue\"", "");
+        assert_eq!(
+            warned(&checked("epilogue-none", &[], &iteration)),
+            [],
+            "an iteration task is not warned"
+        );
+        let custom = playbook.replace("\"playbook\"", "\"custom\"");
+        assert_eq!(warned(&checked("epilogue-custom", &[], &custom)), []);
+        let autoresearch = "review = command(name = \"review\", run = \"./review.sh\")\n\
+                            racecheck = command(name = \"racecheck\", run = \"true\", stage = \"epilogue\")\n\
+                            default_autoresearch([review, racecheck])\n";
+        let research = checked("epilogue-autoresearch", &[], autoresearch);
+        assert!(research.outcome.is_ok());
+        assert_eq!(
+            warned(&research),
+            [],
+            "an autoresearch workflow is not warned"
         );
     }
 

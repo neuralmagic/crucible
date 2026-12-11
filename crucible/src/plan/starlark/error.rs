@@ -92,6 +92,10 @@ pub enum WarningKind {
         value: &'static str,
         replacement: &'static str,
     },
+    #[error(
+        "`stage = \"epilogue\"` is deprecated in a playbook; put the task in `ensure` on a block that holds the graph"
+    )]
+    EpilogueStage,
     #[error("`{by}` already makes `{dependency}` a dependency")]
     ImpliedDependency {
         dependency: String,
@@ -103,14 +107,16 @@ impl WarningKind {
     pub fn code(&self) -> &'static str {
         match self {
             WarningKind::DeprecatedArgument { .. } => "deprecated-argument",
-            WarningKind::DeprecatedValue { .. } => "deprecated-value",
+            WarningKind::DeprecatedValue { .. } | WarningKind::EpilogueStage => "deprecated-value",
             WarningKind::ImpliedDependency { .. } => "implied-dependency",
         }
     }
 
     pub fn is_deprecation(&self) -> bool {
         match self {
-            WarningKind::DeprecatedArgument { .. } | WarningKind::DeprecatedValue { .. } => true,
+            WarningKind::DeprecatedArgument { .. }
+            | WarningKind::DeprecatedValue { .. }
+            | WarningKind::EpilogueStage => true,
             WarningKind::ImpliedDependency { .. } => false,
         }
     }
@@ -119,6 +125,7 @@ impl WarningKind {
         match self {
             WarningKind::DeprecatedArgument { argument, .. }
             | WarningKind::DeprecatedValue { argument, .. } => argument,
+            WarningKind::EpilogueStage => "stage",
             WarningKind::ImpliedDependency { .. } => "depends_on",
         }
     }

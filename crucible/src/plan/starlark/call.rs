@@ -16,9 +16,9 @@ use crate::plan::starlark::params::{ParamType, embedded, embedded_schema};
 use crate::plan::starlark::targets;
 use crate::plan::starlark::values::{CONVERTED, ExternalText, Segment};
 use crate::plan::starlark::{
-    CompileState, Result, Value, authored_join, check_fanout, imply_dependencies,
-    note_explicit_knobs, parse_stage, take_bool_default, take_declared_name, take_dependencies,
-    take_fanout, take_string_default, take_when, wrong_type,
+    CompileState, Result, Value, authored_join, authored_stage, check_fanout, imply_dependencies,
+    note_explicit_knobs, take_bool_default, take_declared_name, take_dependencies, take_fanout,
+    take_string_default, take_when, wrong_type,
 };
 use crucible_contract::calls::{
     CallBudget, CallKind, MAX_CALL_FANOUT, TargetInterface, WATCH_APPEAR_PARAM, WATCH_COMMIT_PARAM,
@@ -448,7 +448,7 @@ fn task(named: &mut BTreeMap<String, Value>, state: &CompileState, door: Door) -
     note_explicit_knobs(named, state, &name);
     let required = take_bool_default(named, "required", true)?;
     let join = authored_join(&take_string_default(named, "join", "all")?, state)?;
-    let stage = parse_stage(&take_string_default(named, "stage", "iteration")?)?;
+    let stage = authored_stage(&take_string_default(named, "stage", "iteration")?, state)?;
 
     let mut bindings = BTreeMap::new();
     let mut file_params = BTreeSet::new();
