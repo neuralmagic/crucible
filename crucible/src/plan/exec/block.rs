@@ -8,14 +8,12 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
-use crate::plan::exec::frame::{Body, Frame, FrameId, FrameKind};
+use crate::plan::exec::frame::{Body, Frame, FrameId, FrameKind, Settling};
 use crate::plan::exec::inputs::result_source;
-use crate::plan::exec::items;
 use crate::plan::exec::run_ledger::{RunLedger, Settles, fails_frame};
 use crate::plan::exec::schedule::{Schedule, Unit, Walk};
-use crate::plan::exec::{
-    Completion, ExecCfg, Prior, TaskResult, declared_completion, measured_failure,
-};
+use crate::plan::exec::{Completion, ExecCfg, Prior, TaskResult, declared_completion};
+use crate::plan::exec::{handler, items};
 use crate::plan::files::CapturedFiles;
 use crate::plan::ir::block::{Block, Loop, Section};
 use crate::plan::ir::limits::PREV_INPUT;
@@ -62,41 +60,16 @@ pub(crate) fn open<'p>(
     let Some(block) = t.block() else {
         return Ok(Walk::On);
     };
-    let refused = unsupported(block);
-    if t.over.is_some() && refused.is_none() {
+    if t.over.is_some() {
         return items::open(schedule, f, t, ledger, dispatch);
     }
     ledger.machine(f, &t.name)?.advance(TaskEvent::Dispatched)?;
-    if let Some(why) = refused {
-        let note = format!(
-            "{} {why}, which this engine does not run",
-            ledger.frame(f)?.path(&t.name)
-        );
-        ledger.record(
-            f,
-            t,
-            measured_failure(note),
-            TaskEvent::Failed,
-            Settles::Node,
-        )?;
-        return Ok(Walk::On);
-    }
     let opening = Opening {
         round: block.looping.as_ref().map(|_| 1),
         ..Opening::default()
     };
     start(schedule, f, t, opening, Start::Fresh, ledger)?;
     enter(schedule, f, t, ledger, dispatch)
-}
-
-fn unsupported(block: &Block) -> Option<&'static str> {
-    if !block.catch.is_empty() {
-        Some("declares catch")
-    } else if !block.ensure.is_empty() {
-        Some("declares ensure")
-    } else {
-        None
-    }
 }
 
 pub(crate) fn enter<'p>(
@@ -122,7 +95,7 @@ pub(crate) fn enter<'p>(
         if schedule.walk(child, ledger, dispatch)? == Walk::Stop {
             return Ok(Walk::Stop);
         }
-        if !finished(schedule.plan, ledger.frame(child)?) {
+        if !finished(schedule.plan, ledger, child)? {
             return Ok(Walk::On);
         }
         match close(schedule, f, t, child, ledger)? {
@@ -132,13 +105,18 @@ pub(crate) fn enter<'p>(
     }
 }
 
-pub(crate) fn finished(plan: &ValidPlan, frame: &Frame<'_>) -> bool {
-    frame.parked.is_empty()
-        && (frame.concluded.is_some()
-            || (frame.open.is_empty()
-                && plan
-                    .topo_of(&frame.list)
-                    .all(|t| frame.results.contains_key(&t.name))))
+pub(crate) fn finished(
+    plan: &ValidPlan,
+    ledger: &RunLedger<'_, '_>,
+    id: FrameId,
+) -> Result<bool, IllegalTransition> {
+    let frame = ledger.frame(id)?;
+    Ok(frame.parked.is_empty()
+        && frame.open.is_empty()
+        && (ledger.concluded(id)
+            || plan
+                .topo_of(&frame.list)
+                .all(|t| frame.results.contains_key(&t.name))))
 }
 
 pub(crate) fn start<'p>(
@@ -207,7 +185,8 @@ pub(crate) fn start<'p>(
             },
         );
     }
-    if opening.round.is_some() || opening.item.is_some() {
+    let settled = ledger.results(f)?.contains_key(&name);
+    if (opening.round.is_some() || opening.item.is_some()) && !settled {
         ledger.machine(f, &name)?.advance(TaskEvent::Dispatched)?;
     }
     ledger.frames.push(frame);
@@ -259,6 +238,9 @@ fn close<'p>(
     child: FrameId,
     ledger: &mut RunLedger<'p, '_>,
 ) -> Result<Option<FrameId>, IllegalTransition> {
+    if ledger.frame(child)?.handler().is_some() {
+        return handler::next(schedule, f, child, ledger);
+    }
     let Some(block) = t.block() else {
         return Ok(None);
     };
@@ -280,19 +262,17 @@ fn close<'p>(
         let source = result_source(t, frame.prefix.trim_end_matches('/'), &ledger.rows)?;
         prev_set(source, passed, ledger.files)
     });
-    ledger.frame_mut(f)?.open.remove(&t.name);
     let (Some(looping), Some(number)) = (looping, round) else {
-        let event = settled_event(r.status);
-        ledger.record(f, t, r, event, Settles::Node)?;
-        return Ok(None);
+        return handler::settle(schedule, f, settling(t, r, child), ledger);
     };
-    ledger.record(
-        f,
-        &round_task(t, number),
-        r.clone(),
-        settled_event(r.status),
-        Settles::Item,
-    )?;
+    let r = match ledger.results(f)?.get(&TaskName::round(&t.name, number)) {
+        Some(row) => row.clone(),
+        None => {
+            let event = settled_event(r.status);
+            ledger.record(f, &round_task(t, number), r.clone(), event, Settles::Item)?;
+            r
+        }
+    };
     let settled = Round {
         number,
         result: &r,
@@ -301,9 +281,10 @@ fn close<'p>(
         first,
     };
     if !next_round(schedule, f, t, looping, &settled, ledger)? {
-        finish_loop(f, t, number, ledger)?;
-        return Ok(None);
+        let result = loop_result(ledger.results(f)?, t, number).unwrap_or(r);
+        return handler::settle(schedule, f, settling(t, result, child), ledger);
     }
+    handler::release(ledger, f, &t.name, child)?;
     let opening = Opening {
         round: Some(number + 1),
         prev: Some((r.output.clone().unwrap_or(Value::Null), prev_files)),
@@ -311,6 +292,17 @@ fn close<'p>(
         ..Opening::default()
     };
     start(schedule, f, t, opening, Start::Fresh, ledger).map(Some)
+}
+
+fn settling<'p>(t: &'p Task, result: TaskResult, body: FrameId) -> Settling<'p> {
+    Settling {
+        block: t,
+        row: t.clone(),
+        settles: Settles::Node,
+        result,
+        body,
+        catch: None,
+    }
 }
 
 fn passed_output(r: Option<&TaskResult>) -> Option<&Value> {
@@ -425,22 +417,17 @@ fn past(first: jiff::Timestamp, limit: Duration) -> bool {
     }
 }
 
-fn finish_loop(
-    f: FrameId,
+fn loop_result(
+    results: &BTreeMap<TaskName, TaskResult>,
     t: &Task,
     rounds: u32,
-    ledger: &mut RunLedger<'_, '_>,
-) -> Result<(), IllegalTransition> {
-    let results = ledger.results(f)?;
-    let Some(last) = results.get(&TaskName::round(&t.name, rounds)).cloned() else {
-        return Ok(());
-    };
+) -> Option<TaskResult> {
+    let last = results.get(&TaskName::round(&t.name, rounds))?.clone();
     let cost_usd = (1..=rounds)
         .filter_map(|n| results.get(&TaskName::round(&t.name, n)))
         .map(|r| r.cost_usd)
         .sum();
-    let event = settled_event(last.status);
-    ledger.record(f, t, TaskResult { cost_usd, ..last }, event, Settles::Node)
+    Some(TaskResult { cost_usd, ..last })
 }
 
 pub(crate) fn resumed(
@@ -476,10 +463,10 @@ pub(crate) fn reenter<'p>(
         return items::open(schedule, f, t, ledger, dispatch);
     }
     ledger.machine(f, &t.name)?.advance(TaskEvent::Dispatched)?;
-    let Some(looping) = &block.looping else {
+    if block.looping.is_none() {
         start(schedule, f, t, Opening::default(), Start::Resumed, ledger)?;
         return enter(schedule, f, t, ledger, dispatch);
-    };
+    }
     let parent = ledger.frame(f)?;
     let frame_of = |n: u32| parent.path(&TaskName::round(&t.name, n));
     let begun = (1..=u32::MAX)
@@ -508,55 +495,12 @@ pub(crate) fn reenter<'p>(
             prev_set(source, passed, ledger.files)
         })
     };
-    let Some(row) = prior.results.get(&frame_of(begun)).cloned() else {
-        let opening = Opening {
-            round: Some(begun),
-            prev: (begun > 1).then(|| (output_of(begun - 1), files_of(begun - 1))),
-            first,
-            ..Opening::default()
-        };
-        start(schedule, f, t, opening, Start::Resumed, ledger)?;
-        return enter(schedule, f, t, ledger, dispatch);
-    };
-    let prefix = format!("{}/", frame_of(begun));
-    let again = looping.again.holds(passed_output(
-        prior
-            .results
-            .get(&TaskName(format!("{prefix}{}", looping.again.task))),
-    ));
-    let tasks = schedule
-        .plan
-        .list(&ListId::Block {
-            path: parent.template(&t.name),
-            section: Section::Task,
-        })
-        .unwrap_or_default();
-    let concluded = schedule.cfg.early_completion
-        && prior.rows_in(&prefix).any(|(local, r)| {
-            tasks.iter().any(|task| {
-                task.name == local
-                    && task.stage == Stage::Iteration
-                    && declared_completion(task, r).is_some()
-            })
-        });
-    let prev = (output_of(begun), files_of(begun));
-    let settled = Round {
-        number: begun,
-        result: &row,
-        again,
-        concluded,
-        first,
-    };
-    if !next_round(schedule, f, t, looping, &settled, ledger)? {
-        finish_loop(f, t, begun, ledger)?;
-        return Ok(Walk::On);
-    }
     let opening = Opening {
-        round: Some(begun + 1),
-        prev: Some(prev),
+        round: Some(begun),
+        prev: (begun > 1).then(|| (output_of(begun - 1), files_of(begun - 1))),
         first,
         ..Opening::default()
     };
-    start(schedule, f, t, opening, Start::Fresh, ledger)?;
+    start(schedule, f, t, opening, Start::Resumed, ledger)?;
     enter(schedule, f, t, ledger, dispatch)
 }

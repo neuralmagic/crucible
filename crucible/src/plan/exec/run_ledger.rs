@@ -11,6 +11,7 @@ use crate::plan::exec::{
     Clock, Completion, PlanExit, Prior, TaskResult, declared_completion, settle,
 };
 use crate::plan::files::CapturedFiles;
+use crate::plan::ir::block::Section;
 use crate::plan::ir::{Stage, Task, TaskName, ValidPlan};
 use crate::plan::machine::{BlockedReason, PlanEvent, PlanMachine, TaskEvent, TaskMachine};
 use crucible_contract::session::TaskStatus;
@@ -25,6 +26,7 @@ pub(crate) struct RunLedger<'p, 'a> {
     pub(crate) budget: f64,
     pub(crate) clock: Clock,
     pub(crate) run_ceiling: Option<RunCeiling>,
+    pub(crate) grace: Duration,
     pub(crate) files: Option<&'a CapturedFiles>,
     pub(crate) on_result: &'a mut dyn FnMut(&Task, &TaskResult),
     pub(crate) recorded: usize,
@@ -45,6 +47,7 @@ impl<'p, 'a> RunLedger<'p, 'a> {
         budget: f64,
         clock: Clock,
         run_ceiling: Option<RunCeiling>,
+        grace: Duration,
         files: Option<&'a CapturedFiles>,
         on_result: &'a mut dyn FnMut(&Task, &TaskResult),
     ) -> Self {
@@ -56,6 +59,7 @@ impl<'p, 'a> RunLedger<'p, 'a> {
             budget,
             clock,
             run_ceiling,
+            grace,
             files,
             on_result,
             recorded: 0,
@@ -123,7 +127,12 @@ impl<'p, 'a> RunLedger<'p, 'a> {
         self.rows.insert(path.name.clone());
         self.frame_mut(frame)?.results.insert(t.name.clone(), r);
         self.recorded += 1;
-        if settles == Settles::Node && failed && t.required && t.stage == Stage::Iteration {
+        if settles == Settles::Node
+            && failed
+            && t.required
+            && t.stage == Stage::Iteration
+            && !self.frame(frame)?.ensures()
+        {
             self.fail(frame, &path.name)?;
         }
         Ok(())
@@ -147,7 +156,7 @@ impl<'p, 'a> RunLedger<'p, 'a> {
             }
             levels.push(Level {
                 list: f.list.clone(),
-                block: f.body().map(|body| body.block),
+                block: f.block(),
                 prefix: f.prefix.clone(),
                 item: f.item.clone(),
             });
@@ -177,7 +186,7 @@ impl<'p, 'a> RunLedger<'p, 'a> {
 
     fn fail(&mut self, frame: FrameId, task: &TaskName) -> Result<(), IllegalTransition> {
         if frame == ROOT {
-            if self.stopped() {
+            if self.stopped() || self.concluded(ROOT) {
                 return Ok(());
             }
             self.plan.advance(PlanEvent::RequiredTaskFailed)?;
@@ -244,8 +253,32 @@ impl<'p, 'a> RunLedger<'p, 'a> {
 
     fn enclosing(&self, frame: FrameId) -> impl Iterator<Item = &Frame<'p>> {
         std::iter::successors(self.frames.get(frame.0), |f| {
+            if f.handler().is_some_and(|h| h.section == Section::Ensure) {
+                return None;
+            }
             f.parent.and_then(|parent| self.frames.get(parent.0))
         })
+    }
+
+    fn in_catch(&self, frame: FrameId) -> bool {
+        self.enclosing(frame)
+            .any(|f| f.handler().is_some_and(|h| h.section == Section::Catch))
+    }
+
+    pub(crate) fn eligible(&self, frame: FrameId, t: &Task, spends: bool) -> bool {
+        !spends
+            && t.block().is_none()
+            && t.stage == Stage::Iteration
+            && self.frame(frame).is_ok_and(|f| f.ensures())
+    }
+
+    pub(crate) fn in_grace(&self) -> bool {
+        self.run_ceiling
+            .is_some_and(|ceiling| !ceiling.graced(self.grace).unwrap_or(ceiling).reached())
+    }
+
+    pub(crate) fn graced(&self, frame: FrameId, t: &Task, spends: bool) -> bool {
+        self.eligible(frame, t, spends) && self.in_grace()
     }
 
     pub(crate) fn stop(&self, frame: FrameId) -> Option<BlockedReason> {
@@ -269,9 +302,20 @@ impl<'p, 'a> RunLedger<'p, 'a> {
             Some(task) => Some(BlockedReason::RequiredTaskFailed(task)),
             None => self
                 .halt
-                .filter(|halt| halt.stops(spends))
+                .filter(|halt| halt.stops(spends) || self.in_catch(frame))
                 .map(RunHalt::blocked),
         }
+    }
+
+    pub(crate) fn task_stop(
+        &self,
+        frame: FrameId,
+        t: &Task,
+        spends: bool,
+    ) -> Option<BlockedReason> {
+        self.stop_reason(frame, t.stage, spends).filter(|reason| {
+            !(*reason == BlockedReason::WallClockCeiling && self.graced(frame, t, spends))
+        })
     }
 
     pub(crate) fn concluded(&self, frame: FrameId) -> bool {
@@ -367,11 +411,14 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
 
-    use crate::plan::exec::frame::{Frame, FrameId, ROOT};
+    use crate::deadline::RunCeiling;
+    use crate::plan::exec::frame::{Frame, FrameId, FrameKind, Handler, ROOT, Settling};
     use crate::plan::exec::halt::{Overrun, RunHalt};
     use crate::plan::exec::run_ledger::{RunLedger, Settles};
     use crate::plan::exec::{Clock, Completion, PlanExit, Prior, TaskResult};
-    use crate::plan::ir::scope::tests::{command, plan, with};
+    use crate::plan::ir::block::Section;
+    use crate::plan::ir::scope::ListId;
+    use crate::plan::ir::scope::tests::{agent, block, command, plan, with};
     use crate::plan::ir::{Stage, Task, TaskName};
     use crate::plan::machine::{BlockedReason, PlanEvent, PlanState};
     use crucible_contract::session::TaskStatus;
@@ -387,7 +434,7 @@ mod tests {
         budget: f64,
         on_result: &'a mut dyn FnMut(&Task, &TaskResult),
     ) -> RunLedger<'static, 'a> {
-        let mut ledger = RunLedger::new(budget, clock(), None, None, on_result);
+        let mut ledger = RunLedger::new(budget, clock(), None, Duration::ZERO, None, on_result);
         ledger.plan.advance(PlanEvent::Started).unwrap();
         ledger
     }
@@ -419,6 +466,33 @@ mod tests {
     fn nested(ledger: &mut RunLedger<'_, '_>, parent: FrameId) -> FrameId {
         ledger.frames.push(Frame {
             parent: Some(parent),
+            ..Frame::root()
+        });
+        FrameId(ledger.frames.len() - 1)
+    }
+
+    fn handler(ledger: &mut RunLedger<'static, '_>, parent: FrameId, section: Section) -> FrameId {
+        let task: &'static Task = Box::leak(Box::new(
+            serde_json::from_value(block("b", &[], serde_json::json!([command("a", &[])])))
+                .unwrap(),
+        ));
+        ledger.frames.push(Frame {
+            parent: Some(parent),
+            list: ListId::Block {
+                path: "b".into(),
+                section,
+            },
+            kind: FrameKind::Handler(Box::new(Handler {
+                section,
+                settling: Settling {
+                    block: task,
+                    row: task.clone(),
+                    settles: Settles::Node,
+                    result: TaskResult::undispatched(TaskStatus::Pass, ""),
+                    body: parent,
+                    catch: None,
+                },
+            })),
             ..Frame::root()
         });
         FrameId(ledger.frames.len() - 1)
@@ -588,6 +662,119 @@ mod tests {
             ledger.exit(),
             PlanExit::CompletedEarly {
                 task: "b".into(),
+                reason: Some("done".into())
+            }
+        );
+    }
+
+    #[test]
+    fn an_ensure_frame_is_stopped_by_nothing_around_it_and_a_catch_frame_by_any_halt() {
+        let mut on_result = |_: &Task, _: &TaskResult| {};
+        let mut ledger = fresh(1.0, &mut on_result);
+        let outer = nested(&mut ledger, ROOT);
+        let ensure = handler(&mut ledger, outer, Section::Ensure);
+        let inside = nested(&mut ledger, ensure);
+        let catch = handler(&mut ledger, outer, Section::Catch);
+        let below_catch = nested(&mut ledger, catch);
+        fail(&mut ledger, outer, &required("a"));
+        ledger.complete(outer, completion("a")).unwrap();
+        for frame in [ensure, inside] {
+            assert_eq!(ledger.stop_reason(frame, Stage::Iteration, true), None);
+            assert_eq!(ledger.stop(frame), None);
+            assert!(!ledger.concluded(frame));
+        }
+        for frame in [catch, below_catch] {
+            assert_eq!(
+                ledger.stop_reason(frame, Stage::Iteration, false),
+                failed_on("a")
+            );
+            assert!(ledger.concluded(frame));
+        }
+
+        let mut on_result = |_: &Task, _: &TaskResult| {};
+        let mut ledger = fresh(1.0, &mut on_result);
+        let outer = nested(&mut ledger, ROOT);
+        let ensure = handler(&mut ledger, outer, Section::Ensure);
+        let catch = handler(&mut ledger, outer, Section::Catch);
+        let below_catch = nested(&mut ledger, catch);
+        ledger.halt(RunHalt::Budget).unwrap();
+        for frame in [catch, below_catch] {
+            assert_eq!(
+                ledger.stop_reason(frame, Stage::Iteration, false),
+                Some(BlockedReason::BudgetCeiling),
+                "the cost ceiling blocks every catch task"
+            );
+        }
+        assert_eq!(ledger.stop_reason(ensure, Stage::Iteration, false), None);
+        assert_eq!(
+            ledger.stop_reason(ensure, Stage::Iteration, true),
+            Some(BlockedReason::BudgetCeiling)
+        );
+        assert_eq!(ledger.stop_reason(outer, Stage::Iteration, false), None);
+    }
+
+    #[test]
+    fn the_ensure_grace_exempts_only_a_task_directly_in_ensure_that_cannot_spend() {
+        let task = |v| serde_json::from_value::<Task>(v).unwrap();
+        let (tidy, pay) = (task(command("tidy", &[])), task(agent("pay", &[])));
+        let nested_block = task(block("n", &[], serde_json::json!([command("x", &[])])));
+        let mut on_result = |_: &Task, _: &TaskResult| {};
+        let mut ledger = fresh(1.0, &mut on_result);
+        let outer = nested(&mut ledger, ROOT);
+        let ensure = handler(&mut ledger, outer, Section::Ensure);
+        let inside = nested(&mut ledger, ensure);
+        let catch = handler(&mut ledger, outer, Section::Catch);
+        ledger.run_ceiling = RunCeiling::after(Instant::now(), Duration::ZERO, Duration::ZERO);
+        ledger.grace = Duration::from_secs(60);
+        ledger.halt(RunHalt::Time).unwrap();
+        let wall = Some(BlockedReason::WallClockCeiling);
+        assert!(ledger.in_grace());
+        assert_eq!(ledger.task_stop(ensure, &tidy, false), None);
+        assert!(ledger.graced(ensure, &tidy, false));
+        assert_eq!(ledger.task_stop(ensure, &pay, true), wall);
+        assert_eq!(ledger.task_stop(ensure, &nested_block, false), wall);
+        assert_eq!(ledger.task_stop(inside, &tidy, false), wall);
+        assert_eq!(ledger.task_stop(catch, &tidy, false), wall);
+        assert_eq!(ledger.task_stop(outer, &tidy, false), wall);
+        let report = Task {
+            stage: Stage::Epilogue,
+            ..tidy.clone()
+        };
+        assert!(!ledger.eligible(ensure, &report, false));
+        ledger.grace = Duration::ZERO;
+        assert!(!ledger.in_grace());
+        assert_eq!(ledger.task_stop(ensure, &tidy, false), wall);
+        ledger.run_ceiling = None;
+        assert!(!ledger.in_grace(), "no ceiling, no grace");
+    }
+
+    #[test]
+    fn a_required_failure_in_an_ensure_frame_stops_nothing() {
+        let mut on_result = |_: &Task, _: &TaskResult| {};
+        let mut ledger = fresh(1.0, &mut on_result);
+        let outer = nested(&mut ledger, ROOT);
+        let ensure = handler(&mut ledger, outer, Section::Ensure);
+        let catch = handler(&mut ledger, outer, Section::Catch);
+        fail(&mut ledger, ensure, &required("tidy"));
+        fail(&mut ledger, catch, &required("undo"));
+        assert_eq!(ledger.frame(ensure).unwrap().failed, None);
+        assert_eq!(ledger.stop(ensure), None);
+        assert_eq!(ledger.stop(catch), failed_on("undo"));
+        assert_eq!(ledger.stop(outer), None);
+    }
+
+    #[test]
+    fn a_root_failure_after_the_root_concluded_changes_nothing() {
+        let mut on_result = |_: &Task, _: &TaskResult| {};
+        let mut ledger = fresh(1.0, &mut on_result);
+        ledger.complete(ROOT, completion("done")).unwrap();
+        fail(&mut ledger, ROOT, &required("late"));
+        assert_eq!(ledger.frame(ROOT).unwrap().failed, None);
+        assert_eq!(ledger.plan.state(), PlanState::Concluding);
+        assert_eq!(
+            ledger.exit(),
+            PlanExit::CompletedEarly {
+                task: "done".into(),
                 reason: Some("done".into())
             }
         );

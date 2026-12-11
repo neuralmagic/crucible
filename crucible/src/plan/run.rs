@@ -78,6 +78,7 @@ pub struct Ceilings {
 #[derive(Debug, Clone, Default)]
 pub struct Launch {
     pub ceilings: Ceilings,
+    pub ensure_grace: Option<std::time::Duration>,
     /// Continue the playbook run the manifest's state dir holds instead of starting one.
     pub resume: bool,
     /// The manifest variant the run reads.
@@ -294,6 +295,7 @@ pub fn run<E: Engine>(
     use crate::plan::exec::{ExecCfg, PlanExit, execute};
     let Launch {
         ceilings,
+        ensure_grace,
         resume,
         variant,
         rerun,
@@ -615,6 +617,7 @@ pub fn run<E: Engine>(
             files: files.as_ref(),
             decisions: desk.as_deref(),
             calls: calls.as_ref(),
+            ensure_grace: ensure_grace.unwrap_or(crate::plan::exec::DEFAULT_ENSURE_GRACE),
             ..ExecCfg::default()
         },
         runner.as_mut(),

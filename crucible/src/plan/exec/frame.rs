@@ -8,11 +8,13 @@ use serde_json::Value;
 
 use crate::plan::exec::inputs::{file_producers, inputs_for};
 use crate::plan::exec::revise::ReviseFrame;
+use crate::plan::exec::run_ledger::Settles;
 use crate::plan::exec::{Clock, Completion, ExecCfg, TaskResult};
+use crate::plan::ir::block::Section;
 use crate::plan::ir::limits::{PREV_INPUT, ROUND_INPUT};
 use crate::plan::ir::scope::ListId;
 use crate::plan::ir::{ITEM_INPUT, ItemKey, Task, TaskName, ValidPlan, aligned};
-use crate::plan::machine::{BlockedReason, TaskEvent, TaskMachine};
+use crate::plan::machine::{BlockMachine, BlockedReason, TaskEvent, TaskMachine};
 use crate::plan::task_runner::Staged;
 use crucible_contract::TransportCause;
 use crucible_contract::decision::{CompiledQuestion, Question, QuestionId};
@@ -45,12 +47,14 @@ pub(crate) struct Frame<'p> {
     pub(crate) prev: Option<Value>,
     pub(crate) prev_files: Option<Staged>,
     pub(crate) open: BTreeMap<TaskName, Vec<FrameId>>,
+    pub(crate) phases: BTreeMap<TaskName, BlockMachine>,
 }
 
 /// What a frame runs.
 pub(crate) enum FrameKind<'p> {
     Root,
     Body(Body<'p>),
+    Handler(Box<Handler<'p>>),
     Revise(Box<ReviseFrame<'p>>),
 }
 
@@ -58,6 +62,23 @@ pub(crate) enum FrameKind<'p> {
 pub(crate) struct Body<'p> {
     pub(crate) block: &'p Task,
     pub(crate) first: Option<jiff::Timestamp>,
+}
+
+/// A frame of a block's catch or ensure, and the execution it handles.
+pub(crate) struct Handler<'p> {
+    pub(crate) section: Section,
+    pub(crate) settling: Settling<'p>,
+}
+
+/// A block execution whose body has settled and whose row waits on its handlers.
+#[derive(Clone)]
+pub(crate) struct Settling<'p> {
+    pub(crate) block: &'p Task,
+    pub(crate) row: Task,
+    pub(crate) settles: Settles,
+    pub(crate) result: TaskResult,
+    pub(crate) body: FrameId,
+    pub(crate) catch: Option<FrameId>,
 }
 
 impl<'p> Frame<'p> {
@@ -77,6 +98,7 @@ impl<'p> Frame<'p> {
             prev: None,
             prev_files: None,
             open: BTreeMap::new(),
+            phases: BTreeMap::new(),
         }
     }
 
@@ -119,8 +141,34 @@ impl<'p> Frame<'p> {
     pub(crate) fn body(&self) -> Option<&Body<'p>> {
         match &self.kind {
             FrameKind::Body(body) => Some(body),
+            FrameKind::Root | FrameKind::Handler(_) | FrameKind::Revise(_) => None,
+        }
+    }
+
+    pub(crate) fn handler(&self) -> Option<&Handler<'p>> {
+        match &self.kind {
+            FrameKind::Handler(handler) => Some(handler),
+            FrameKind::Root | FrameKind::Body(_) | FrameKind::Revise(_) => None,
+        }
+    }
+
+    pub(crate) fn block(&self) -> Option<&'p Task> {
+        match &self.kind {
+            FrameKind::Body(body) => Some(body.block),
+            FrameKind::Handler(handler) => Some(handler.settling.block),
             FrameKind::Root | FrameKind::Revise(_) => None,
         }
+    }
+
+    pub(crate) fn section(&self) -> Option<Section> {
+        match &self.list {
+            ListId::Root => None,
+            ListId::Block { section, .. } => Some(*section),
+        }
+    }
+
+    pub(crate) fn ensures(&self) -> bool {
+        self.section() == Some(Section::Ensure)
     }
 
     pub(crate) fn add_inputs(&self, inputs: &mut BTreeMap<TaskName, Value>) {
@@ -296,7 +344,7 @@ pub(crate) fn open_decision(
             "no orchestrator takes answers for this run".to_owned(),
         ));
     };
-    let producers = file_producers(visible, t, results, cfg.files, rows);
+    let producers = file_producers(visible, t, results, cfg.files, rows, &[]);
     let inputs = inputs_for(visible, t, results, &producers);
     let (questions, resolved) = match crate::plan::options::asked_questions(t, questions, &inputs) {
         Ok(asked) => asked,

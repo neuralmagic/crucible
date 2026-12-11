@@ -12,7 +12,7 @@ use crate::plan::ir::scope::tests::{agent, block, command, with};
 use crate::plan::ir::{TaskName, ValidPlan};
 use crucible_contract::session::{SessionEvent, TaskStatus};
 
-fn cut_after(log: &str, last: impl Fn(&SessionEvent) -> bool) -> String {
+pub(crate) fn cut_after(log: &str, last: impl Fn(&SessionEvent) -> bool) -> String {
     let mut kept = String::new();
     for raw in log.lines() {
         kept.push_str(raw);
@@ -24,19 +24,19 @@ fn cut_after(log: &str, last: impl Fn(&SessionEvent) -> bool) -> String {
     panic!("the cut point never came")
 }
 
-fn row(path: &str) -> impl Fn(&SessionEvent) -> bool + '_ {
+pub(crate) fn row(path: &str) -> impl Fn(&SessionEvent) -> bool + '_ {
     move |event| matches!(event, SessionEvent::TaskResult { task, .. } if task == path)
 }
 
-fn frame(path: &str) -> impl Fn(&SessionEvent) -> bool + '_ {
+pub(crate) fn frame(path: &str) -> impl Fn(&SessionEvent) -> bool + '_ {
     move |event| matches!(event, SessionEvent::FrameStarted { task, .. } if task == path)
 }
 
-fn fold(log: &str, plan: &ValidPlan) -> Prior {
+pub(crate) fn fold(log: &str, plan: &ValidPlan) -> Prior {
     crate::plan::resume::fold(log, plan, std::time::Duration::ZERO).unwrap()
 }
 
-fn resume(plan: &ValidPlan, prior: &Prior, r: &mut ScriptRunner, early: bool) -> Ran {
+pub(crate) fn resume(plan: &ValidPlan, prior: &Prior, r: &mut ScriptRunner, early: bool) -> Ran {
     run(
         plan,
         ExecCfg {
@@ -48,7 +48,7 @@ fn resume(plan: &ValidPlan, prior: &Prior, r: &mut ScriptRunner, early: bool) ->
     )
 }
 
-fn frames_started(ran: &Ran) -> Vec<String> {
+pub(crate) fn frames_started(ran: &Ran) -> Vec<String> {
     ran.events()
         .into_iter()
         .filter_map(|event| match event {
@@ -58,7 +58,7 @@ fn frames_started(ran: &Ran) -> Vec<String> {
         .collect()
 }
 
-fn dispatched(r: &ScriptRunner) -> Vec<&str> {
+pub(crate) fn dispatched(r: &ScriptRunner) -> Vec<&str> {
     r.dispatched.iter().map(|(name, _)| name.as_str()).collect()
 }
 

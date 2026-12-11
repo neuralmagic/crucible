@@ -2,7 +2,7 @@
 //! starts, not when its batch is handed to the runner, so a wide fan-out stops at the cost ceiling
 //! partway through rather than after every lane has run.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::Write;
 use std::num::NonZeroUsize;
@@ -169,6 +169,8 @@ impl From<Refusal> for BlockedReason {
 pub struct Admission<'j> {
     budget: f64,
     run_ceiling: Option<RunCeiling>,
+    grace: Duration,
+    graced: BTreeSet<TaskName>,
     width: NonZeroUsize,
     tally: Mutex<Tally>,
     /// Lanes on several threads append to the one journal; the shared buffer keeps their lines
@@ -267,6 +269,8 @@ impl<'j> Admission<'j> {
         Admission {
             budget,
             run_ceiling,
+            grace: Duration::ZERO,
+            graced: BTreeSet::new(),
             width,
             tally: Mutex::new(Tally {
                 settled: spent,
@@ -291,6 +295,23 @@ impl<'j> Admission<'j> {
         Admission { clock, ..self }
     }
 
+    pub fn graced(self, grace: Duration, graced: BTreeSet<TaskName>) -> Self {
+        Admission {
+            grace,
+            graced,
+            ..self
+        }
+    }
+
+    fn ceiling(&self, task: &TaskName) -> Option<RunCeiling> {
+        match self.graced.contains(task) {
+            true => self
+                .run_ceiling
+                .map(|ceiling| ceiling.graced(self.grace).unwrap_or(ceiling)),
+            false => self.run_ceiling,
+        }
+    }
+
     fn append(&self, event: &SessionEvent, sync: bool) -> std::io::Result<()> {
         let Some(file) = self.journal_file else {
             return Ok(());
@@ -310,7 +331,8 @@ impl<'j> Admission<'j> {
 
     fn admit(&self, lane: &BatchItem<'_>) -> Result<Lane<'_>, Refusal> {
         let task = lane.task;
-        if self.run_ceiling.is_some_and(|ceiling| ceiling.reached()) {
+        let ceiling = self.ceiling(&task.name);
+        if ceiling.is_some_and(|ceiling| ceiling.reached()) {
             return Err(Refusal::WallClockCeiling);
         }
         let mut tally = self.tally();
@@ -342,7 +364,7 @@ impl<'j> Admission<'j> {
             id,
             task: task.name.clone(),
             attempt: lane.attempt,
-            deadline: Deadline::for_attempt(Instant::now(), task.timeout, self.run_ceiling),
+            deadline: Deadline::for_attempt(Instant::now(), task.timeout, ceiling),
             run,
         })
     }
@@ -474,7 +496,7 @@ impl<'j> Admission<'j> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::num::NonZeroUsize;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -482,7 +504,7 @@ mod tests {
     use crate::deadline::{Bound, RunCeiling};
     use crate::plan::admission::{Admission, Refusal, TaskClock};
     use crate::plan::attempt::{Attempt, AttemptOutcome, BatchItem};
-    use crate::plan::ir::{Join, Stage, Task, TaskKind};
+    use crate::plan::ir::{Join, Stage, Task, TaskKind, TaskName};
 
     fn task(name: &str, kind: TaskKind) -> Task {
         Task {
@@ -625,6 +647,44 @@ mod tests {
                 Some(Refusal::WallClockCeiling)
             );
         }
+    }
+
+    #[test]
+    fn a_graced_lane_is_admitted_after_the_wall_clock_ceiling_until_its_grace_runs_out() {
+        let fell = RunCeiling::after(Instant::now(), Duration::ZERO, Duration::ZERO);
+        let graced = |grace| {
+            Admission::new(10.0, 0.0, fell, width(1))
+                .graced(grace, BTreeSet::from([TaskName::from("cleanup")]))
+        };
+        let admission = graced(Duration::from_secs(60));
+        let deadline = admission
+            .run(&one(&command("cleanup")), |lane| {
+                let deadline = lane.deadline().unwrap();
+                assert_eq!(
+                    deadline.bound,
+                    Bound::Grace {
+                        ceiling: Duration::ZERO,
+                        grace: Duration::from_secs(60)
+                    }
+                );
+                costing(0.0)
+            })
+            .map(|_| ());
+        assert!(deadline.is_ok());
+        assert_eq!(
+            admission
+                .run(&one(&command("other")), |_| costing(0.0))
+                .err(),
+            Some(Refusal::WallClockCeiling),
+            "a lane outside the graced set is held to the ceiling"
+        );
+        assert_eq!(
+            graced(Duration::ZERO)
+                .run(&one(&command("cleanup")), |_| costing(0.0))
+                .err(),
+            Some(Refusal::WallClockCeiling),
+            "a zero grace admits nothing after the ceiling"
+        );
     }
 
     #[test]

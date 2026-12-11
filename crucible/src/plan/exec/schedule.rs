@@ -13,15 +13,13 @@ use crate::plan::exec::frame::{
     FrameId, Opened, ROOT, decision_failed, open_decision, poll_decision, settled_event,
 };
 use crate::plan::exec::halt::{Overrun, RunHalt};
-use crate::plan::exec::inputs::{
-    file_producers, inputs_for, main_graph_outcome, note_unparsed, route_files,
-};
+use crate::plan::exec::inputs::{file_producers, inputs_for, note_unparsed, route_files};
 use crate::plan::exec::run_ledger::{RunLedger, Settles};
 use crate::plan::exec::{
     ExecCfg, TaskResult, completion_among, decide_from_output, dependencies_allow,
     measured_failure, not_taken, reduce_top_k,
 };
-use crate::plan::exec::{block, revise};
+use crate::plan::exec::{block, handler, revise};
 use crate::plan::ir::block::Section;
 use crate::plan::ir::scope::ListId;
 use crate::plan::ir::{
@@ -61,17 +59,19 @@ impl<'p, 'c> Schedule<'p, 'c> {
     pub(crate) fn new(plan: &'p ValidPlan, cfg: ExecCfg<'c>, runnable: BTreeSet<String>) -> Self {
         let mut loop_of = BTreeMap::new();
         for placed in plan.walk().iter().filter(|p| p.task.block().is_some()) {
-            let list = ListId::Block {
-                path: placed.path.clone(),
-                section: Section::Task,
-            };
-            Self::add_loops(
-                plan,
-                &list,
-                &format!("{}/", placed.path),
-                &runnable,
-                &mut loop_of,
-            );
+            for section in [Section::Task, Section::Catch, Section::Ensure] {
+                let list = ListId::Block {
+                    path: placed.path.clone(),
+                    section,
+                };
+                Self::add_loops(
+                    plan,
+                    &list,
+                    &format!("{}/", placed.path),
+                    &runnable,
+                    &mut loop_of,
+                );
+            }
         }
         Self::add_loops(plan, &ListId::Root, "", &runnable, &mut loop_of);
         Schedule {
@@ -117,6 +117,17 @@ impl<'p, 'c> Schedule<'p, 'c> {
             .map_or(t.task.spends(), |body| body.spends())
     }
 
+    fn eligible(&self, f: FrameId, t: &Task, ledger: &RunLedger<'p, '_>) -> bool {
+        self.loop_at(f, t, ledger).is_none() && ledger.eligible(f, t, t.task.spends())
+    }
+
+    fn stopped(&self, f: FrameId, t: &Task, ledger: &RunLedger<'p, '_>) -> Option<BlockedReason> {
+        match self.loop_at(f, t, ledger) {
+            Some(body) => ledger.stop_reason(f, t.stage, body.spends()),
+            None => ledger.task_stop(f, t, t.task.spends()),
+        }
+    }
+
     pub(crate) fn run(
         &self,
         runner: &mut dyn TaskRunner,
@@ -135,11 +146,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
             let settled_before = ledger.recorded;
             let mut dispatch: Vec<Unit<'p>> = Vec::new();
             self.walk(ROOT, ledger, &mut dispatch)?;
-            dispatch.retain(|(f, t)| {
-                ledger
-                    .stop_reason(*f, t.stage, self.unit_spends(*f, t, ledger))
-                    .is_none()
-            });
+            dispatch.retain(|(f, t)| self.stopped(*f, t, ledger).is_none());
             if let Some(interval) = self.poll_parked(ledger, dispatch.is_empty(), settled_before)? {
                 // Every runnable task waits on a request: wait for the next poll.
                 std::thread::sleep(interval);
@@ -191,28 +198,23 @@ impl<'p, 'c> Schedule<'p, 'c> {
         if frame.results.contains_key(&t.name) || frame.parked.contains_key(&t.name) {
             return Ok(Walk::On);
         }
-        let concluded = ledger.concluded(f);
-        if concluded && t.stage == Stage::Iteration {
-            return Ok(Walk::On);
-        }
         if frame.open.contains_key(&t.name) {
             return block::enter(self, f, t, ledger, dispatch);
         }
         if t.block().is_some() && block::resumed(self, f, t, ledger)? {
             return block::reenter(self, f, t, ledger, dispatch);
         }
+        let concluded = ledger.concluded(f);
+        if concluded && t.stage == Stage::Iteration {
+            return Ok(Walk::On);
+        }
         // An epilogue observes the settled main graph. Declaration order is not an
         // ordering primitive, so an independent epilogue task must not race ahead of it.
-        if t.stage == Stage::Epilogue
-            && !concluded
-            && plan.topo_of(&frame.list).any(|main| {
-                main.stage == Stage::Iteration && !frame.results.contains_key(&main.name)
-            })
-        {
+        if t.stage == Stage::Epilogue && self.main_graph_open(f, concluded, ledger)? {
             return Ok(Walk::On);
         }
         let spends = self.unit_spends(f, t, ledger);
-        if let Some(reason) = ledger.stop_reason(f, t.stage, spends) {
+        if let Some(reason) = self.stopped(f, t, ledger) {
             settle_stopped(f, t, &reason, ledger)?;
             return Ok(Walk::On);
         }
@@ -272,8 +274,10 @@ impl<'p, 'c> Schedule<'p, 'c> {
         // checked before every dispatch rather than after an attempt settles.
         if ledger.clock.past(cfg.wall_clock) {
             ledger.halt(RunHalt::Time)?;
-            ledger.blocked(f, t, BlockedReason::WallClockCeiling, Settles::Node)?;
-            return Ok(Walk::On);
+            if !(self.eligible(f, t, ledger) && ledger.in_grace()) {
+                ledger.blocked(f, t, BlockedReason::WallClockCeiling, Settles::Node)?;
+                return Ok(Walk::On);
+            }
         }
         if t.block().is_some() {
             if !dispatch.is_empty() {
@@ -335,6 +339,26 @@ impl<'p, 'c> Schedule<'p, 'c> {
         Ok(Walk::On)
     }
 
+    fn main_graph_open(
+        &self,
+        f: FrameId,
+        concluded: bool,
+        ledger: &RunLedger<'p, '_>,
+    ) -> Result<bool, IllegalTransition> {
+        let frame = ledger.frame(f)?;
+        for main in self.plan.topo_of(&frame.list) {
+            if main.stage != Stage::Iteration || frame.results.contains_key(&main.name) {
+                continue;
+            }
+            let begun = frame.open.contains_key(&main.name)
+                || (main.block().is_some() && block::resumed(self, f, main, ledger)?);
+            if !concluded || begun {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn poll_parked(
         &self,
         ledger: &mut RunLedger<'p, '_>,
@@ -362,7 +386,11 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 let Some(t) = ledger.frame(f)?.task(self.plan, &name) else {
                     continue;
                 };
-                let settled = match ledger.stop(f) {
+                let graced = self.eligible(f, t, ledger) && ledger.in_grace();
+                let stop = ledger
+                    .stop(f)
+                    .filter(|r| !(graced && *r == BlockedReason::WallClockCeiling));
+                let settled = match stop {
                     // The route is in flight, so it settles as a failure naming the halt, as
                     // an attempt the ceiling terminates does.
                     Some(reason) => Some((
@@ -402,15 +430,14 @@ impl<'p, 'c> Schedule<'p, 'c> {
             let visible = ledger.visible(plan, f)?;
             let results = ledger.results(f)?;
             let frame = ledger.frame(f)?;
-            let mut producers = file_producers(&visible, t, results, cfg.files, &ledger.rows);
+            let reported = handler::reported(plan, ledger, f, t, results)?;
+            let mut producers =
+                file_producers(&visible, t, results, cfg.files, &ledger.rows, &reported);
             let mut inputs = inputs_for(&visible, t, results, &producers);
             cfg.add_run_inputs(t, &mut inputs);
             frame.add_inputs(&mut inputs);
-            if t.stage == Stage::Epilogue {
-                inputs.insert(
-                    TaskName::reserved(OUTCOME_INPUT),
-                    main_graph_outcome(plan, results, &ledger.exit(), &producers),
-                );
+            if let Some(outcome) = handler::outcome(ledger, f, t, &reported, &producers)? {
+                inputs.insert(TaskName::reserved(OUTCOME_INPUT), outcome);
             }
             producers.extend(frame.prev_files.clone());
             let staged: Vec<&Staged> = producers.iter().collect();
@@ -442,8 +469,13 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 // declaration order regardless of completion order, so the event stream
                 // stays deterministic.
                 let mut runs: Vec<Task> = Vec::with_capacity(dispatch.len());
+                let mut graced = BTreeSet::new();
                 for &(f, t) in dispatch {
-                    runs.push(ledger.frame(f)?.named(t).into_owned());
+                    let run = ledger.frame(f)?.named(t).into_owned();
+                    if self.eligible(f, t, ledger) {
+                        graced.insert(run.name.clone());
+                    }
+                    runs.push(run);
                 }
                 let batch: Vec<BatchItem<'_>> = runs
                     .iter()
@@ -454,7 +486,8 @@ impl<'p, 'c> Schedule<'p, 'c> {
                         inputs: p.inputs,
                     })
                     .collect();
-                let (batch_results, overrun) = run_batch_with_retries(batch, cfg, runner, ledger);
+                let (batch_results, overrun) =
+                    run_batch_with_retries(batch, cfg, runner, ledger, graced);
                 let stage = dispatch.first().map_or(Stage::Iteration, |(_, t)| t.stage);
                 ledger.overrun(stage, overrun)?;
                 for ((f, t), (run, result, event)) in dispatch.iter().zip(batch_results) {
@@ -540,7 +573,8 @@ impl<'p, 'c> Schedule<'p, 'c> {
             | TaskKind::Report { .. }
             | TaskKind::Call { .. }
             | TaskKind::Engine { .. } => {
-                let dispatched = run_one(&run, inputs, cfg, runner, ledger);
+                let graced = self.eligible(f, t, ledger);
+                let dispatched = run_one(&run, inputs, cfg, runner, ledger, graced);
                 if dispatched.0.attempts > 0 {
                     ledger.machine(f, &t.name)?.advance(TaskEvent::Dispatched)?;
                 }

@@ -5,12 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
-use crate::plan::exec::block::{Opening, Start, finished, settled, settled_event, start};
+use crate::plan::exec::block::{Opening, Start, finished, settled, start};
 use crate::plan::exec::fanout::{
     fanout_items, fold_event, fold_instances, instance_gate, instance_task, per_element_deps,
     status_for_instance,
 };
-use crate::plan::exec::frame::FrameId;
+use crate::plan::exec::frame::{FrameId, Settling};
+use crate::plan::exec::handler;
 use crate::plan::exec::run_ledger::{RunLedger, Settles};
 use crate::plan::exec::schedule::{Schedule, Unit, Walk};
 use crate::plan::exec::{Prior, TaskResult, measured_failure};
@@ -145,12 +146,18 @@ pub(crate) fn enter<'p>(
         .get(&t.name)
         .cloned()
         .unwrap_or_default();
-    for child in children {
-        if schedule.walk(child, ledger, dispatch)? == Walk::Stop {
-            return Ok(Walk::Stop);
-        }
-        if finished(schedule.plan, ledger.frame(child)?) {
-            close(schedule, f, t, child, ledger)?;
+    for mut child in children {
+        loop {
+            if schedule.walk(child, ledger, dispatch)? == Walk::Stop {
+                return Ok(Walk::Stop);
+            }
+            if !finished(schedule.plan, ledger, child)? {
+                break;
+            }
+            match close(schedule, f, t, child, ledger)? {
+                Some(next) => child = next,
+                None => break,
+            }
         }
     }
     if !ledger.frame(f)?.open.contains_key(&t.name) {
@@ -159,26 +166,29 @@ pub(crate) fn enter<'p>(
     Ok(Walk::On)
 }
 
-fn close(
-    schedule: &Schedule<'_, '_>,
+fn close<'p>(
+    schedule: &Schedule<'p, '_>,
     f: FrameId,
-    t: &Task,
+    t: &'p Task,
     child: FrameId,
-    ledger: &mut RunLedger<'_, '_>,
-) -> Result<(), IllegalTransition> {
-    let (Some(block), Some(key)) = (t.block(), ledger.frame(child)?.item.clone()) else {
-        return Ok(());
-    };
-    let r = settled(schedule.plan, block, child, ledger.frame(child)?);
-    let parent = ledger.frame_mut(f)?;
-    if let Some(open) = parent.open.get_mut(&t.name) {
-        open.retain(|id| *id != child);
-        if open.is_empty() {
-            parent.open.remove(&t.name);
-        }
+    ledger: &mut RunLedger<'p, '_>,
+) -> Result<Option<FrameId>, IllegalTransition> {
+    if ledger.frame(child)?.handler().is_some() {
+        return handler::next(schedule, f, child, ledger);
     }
-    let event = settled_event(r.status);
-    ledger.record(f, &instance_task(t, &key), r, event, Settles::Item)
+    let (Some(block), Some(key)) = (t.block(), ledger.frame(child)?.item.clone()) else {
+        return Ok(None);
+    };
+    let result = settled(schedule.plan, block, child, ledger.frame(child)?);
+    let settling = Settling {
+        block: t,
+        row: instance_task(t, &key),
+        settles: Settles::Item,
+        result,
+        body: child,
+        catch: None,
+    };
+    handler::settle(schedule, f, settling, ledger)
 }
 
 fn fold(f: FrameId, t: &Task, ledger: &mut RunLedger<'_, '_>) -> Result<(), IllegalTransition> {

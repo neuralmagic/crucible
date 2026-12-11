@@ -658,45 +658,6 @@ fn a_frame_start_is_journaled_before_anything_in_the_frame_starts() {
 }
 
 #[test]
-fn a_block_with_handlers_fails_with_a_refusal_and_runs_nothing() {
-    let plan = plan_of(
-        10.0,
-        json!([
-            advisory(with(
-                block("guarded", &[], json!([command("a", &[])])),
-                json!({"catch": [command("undo", &[])]}),
-            )),
-            advisory(with(
-                block("cleaned", &[], json!([command("b", &[])])),
-                json!({"ensure": [command("tidy", &[])]}),
-            )),
-            advisory(with(
-                block("mapped", &[], json!([command("c", &[])])),
-                json!({"over": ["x"], "ensure": [command("tidy", &[])]}),
-            )),
-        ]),
-    );
-    let mut r = ScriptRunner::new();
-    let ran = run(&plan, ExecCfg::default(), &mut r);
-    assert!(r.dispatched.is_empty());
-    let note = |name: &str| ran.out.results[&TaskName::from(name)].note.clone();
-    assert_eq!(
-        note("guarded").as_deref(),
-        Some("guarded declares catch, which this engine does not run")
-    );
-    assert_eq!(
-        note("cleaned").as_deref(),
-        Some("cleaned declares ensure, which this engine does not run")
-    );
-    assert_eq!(
-        note("mapped").as_deref(),
-        Some("mapped declares ensure, which this engine does not run")
-    );
-    assert_eq!(ran.status("guarded"), Some(TaskStatus::Fail));
-    assert_eq!(ran.status("mapped"), Some(TaskStatus::Fail));
-}
-
-#[test]
 fn a_human_route_inside_a_block_opens_its_request_under_its_path() {
     let body = human_gated(None).plan().tasks.clone();
     let plan = valid(

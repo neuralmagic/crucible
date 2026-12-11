@@ -60,7 +60,7 @@ impl Overrun {
             time: matches!(
                 outcome,
                 AttemptOutcome::TimedOut(Deadline {
-                    bound: Bound::Run(_),
+                    bound: Bound::Run(_) | Bound::Grace { .. },
                     ..
                 })
             ),

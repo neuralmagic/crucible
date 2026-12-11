@@ -236,6 +236,7 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
                     params,
                     max_cost,
                     max_time,
+                    ensure_grace,
                     caps,
                     agent_cmd,
                     manifest,
@@ -275,6 +276,7 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
                                 .and_then(crate::duration::parse_duration),
                             wall_clock_raw: max_time.clone(),
                         },
+                        ensure_grace: ensure_grace.map(crate::duration::EnsureGrace::get),
                         compute_driver: *compute_driver,
                         agent: crate::args::AgentOverride {
                             harness: *harness,

@@ -596,7 +596,11 @@ pub(crate) fn dispatch_node(
                 inputs: item_inputs(&task.name),
             })
             .collect();
-        let (batch_results, overrun) = run_batch_with_retries(batch, cfg, runner, ledger);
+        let graced = match ledger.eligible(f, node, node.task.spends()) {
+            true => runs.iter().map(|run| run.name.clone()).collect(),
+            false => BTreeSet::new(),
+        };
+        let (batch_results, overrun) = run_batch_with_retries(batch, cfg, runner, ledger, graced);
         ledger.overrun(node.stage, overrun)?;
         let mut live = batch_results.into_iter();
         for (instance, key) in instances.iter().zip(&keys) {
@@ -635,14 +639,21 @@ pub(crate) fn dispatch_node(
             } else if ledger.clock.past(cfg.wall_clock) {
                 ledger.halt(RunHalt::Time)?;
             }
-            if let Some(reason) = ledger.stop_reason(f, node.stage, spends) {
+            if let Some(reason) = ledger.task_stop(f, node, spends) {
                 let r = TaskResult::blocked(&reason);
                 settled.push((key.clone(), r.clone()));
                 ledger.record(f, instance, r, reason.event(), Settles::Item)?;
                 continue;
             }
-            let (result, event, overrun) =
-                run_one(run, item_inputs(&instance.name), cfg, runner, ledger);
+            let graced = ledger.eligible(f, node, spends);
+            let (result, event, overrun) = run_one(
+                run,
+                item_inputs(&instance.name),
+                cfg,
+                runner,
+                ledger,
+                graced,
+            );
             ledger.overrun(node.stage, overrun)?;
             let result = if result.attempts > 0 {
                 ledger

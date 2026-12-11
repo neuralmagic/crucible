@@ -49,6 +49,7 @@ mod dispatch;
 mod fanout;
 mod frame;
 mod halt;
+mod handler;
 mod inputs;
 mod items;
 mod revise;
@@ -108,7 +109,10 @@ pub struct ExecCfg<'a> {
     /// kept candidate under [`crate::plan::ir::KEPT_INPUT`].
     pub run_inputs: Option<&'a BTreeMap<TaskName, Value>>,
     pub calls: Option<&'a crate::plan::call_run::Controller>,
+    pub ensure_grace: Duration,
 }
+
+pub const DEFAULT_ENSURE_GRACE: Duration = Duration::from_secs(300);
 
 impl Default for ExecCfg<'_> {
     fn default() -> Self {
@@ -125,6 +129,7 @@ impl Default for ExecCfg<'_> {
             files: None,
             run_inputs: None,
             calls: None,
+            ensure_grace: DEFAULT_ENSURE_GRACE,
         }
     }
 }
@@ -408,6 +413,7 @@ pub fn execute(
         clock,
         cfg.wall_clock
             .and_then(|ceiling| RunCeiling::after(clock.started, ceiling, clock.before)),
+        cfg.ensure_grace,
         cfg.files,
         &mut on_result,
     );
@@ -581,24 +587,46 @@ pub fn row_task(plan: &ValidPlan, name: &TaskName) -> Option<Task> {
     };
     let mapped = |template: &str| plan.by_template(template).is_some_and(|t| t.over.is_some());
     let path = TaskPath::parse(name.as_str(), |template| looping(template).is_some()).ok()?;
+    const EVERY: &[Section] = &[Section::Task, Section::Catch, Section::Ensure];
+    const HANDLERS: &[Section] = &[Section::Catch, Section::Ensure];
+    let section_of = |block: &str, sections: &[Section], name: &str| {
+        plan.by_template(block)?
+            .block()?
+            .lists()
+            .into_iter()
+            .find(|(section, list)| {
+                sections.contains(section) && list.iter().any(|t| t.name.0 == name)
+            })
+            .map(|(section, _)| section)
+    };
     let (list, prefix) = match path.parent() {
         None => (ListId::Root, String::new()),
         Some(parent) => {
             let mut above = String::new();
+            let mut sections: Option<&[Section]> = None;
             for component in parent.components() {
+                if let Some(sections) = sections {
+                    section_of(above.trim_end_matches('/'), sections, &component.name)?;
+                }
                 above.push_str(&component.name);
                 let loops = looping(&above)?;
-                match (&component.key, loops, mapped(&above)) {
-                    (None, None, false) | (Some(_), None, true) => {}
+                sections = Some(match (&component.key, loops, mapped(&above)) {
+                    (None, None, false) | (Some(_), None, true) => EVERY,
                     (Some(Key::Round(n)), Some(l), false)
-                        if l.rounds.is_none_or(|max| *n <= max.get()) => {}
+                        if l.rounds.is_none_or(|max| *n <= max.get()) =>
+                    {
+                        &[Section::Task]
+                    }
+                    (None, Some(_), false) => HANDLERS,
                     _ => return None,
-                }
+                });
                 above.push('/');
             }
+            let template = parent.template().to_string();
+            let section = section_of(&template, sections?, &path.last().name)?;
             let list = ListId::Block {
-                path: parent.template().to_string(),
-                section: Section::Task,
+                path: template,
+                section,
             };
             (list, format!("{parent}/"))
         }
@@ -930,6 +958,8 @@ mod tests {
     mod blocks;
     mod frames;
     mod golden;
+    mod handler_resume;
+    mod handlers;
     mod loops;
     mod mapped;
     mod stops;

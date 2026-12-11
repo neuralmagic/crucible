@@ -308,6 +308,59 @@ fn task_kind(s: TaskState) -> NodeKind {
     }
 }
 
+/// Where one execution of a block is in its body and handlers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BlockState {
+    Body,
+    Catch,
+    Ensure,
+    Settled,
+}
+
+/// What moves one execution of a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlockEvent {
+    CatchBegun,
+    EnsureBegun,
+    Closed,
+}
+
+pub const BLOCK_TRANSITIONS: &[(BlockState, BlockEvent, BlockState)] = {
+    use BlockEvent as E;
+    use BlockState as S;
+    &[
+        (S::Body, E::CatchBegun, S::Catch),
+        (S::Body, E::EnsureBegun, S::Ensure),
+        (S::Body, E::Closed, S::Settled),
+        (S::Catch, E::EnsureBegun, S::Ensure),
+        (S::Catch, E::Closed, S::Settled),
+        (S::Ensure, E::Closed, S::Settled),
+    ]
+};
+
+/// One block execution's cursor.
+pub struct BlockMachine(Cursor<BlockState, BlockEvent>);
+
+impl BlockMachine {
+    pub fn new() -> Self {
+        Self(Cursor::new("block", BLOCK_TRANSITIONS, BlockState::Body))
+    }
+
+    pub fn state(&self) -> BlockState {
+        self.0.state()
+    }
+
+    pub fn advance(&mut self, event: BlockEvent) -> Result<BlockState, IllegalTransition> {
+        self.0.advance(event)
+    }
+}
+
+impl Default for BlockMachine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The task table laid out for drawing.
 pub fn task_digraph() -> Digraph {
     let cluster = |label, states: &[TaskState]| Cluster {
@@ -480,13 +533,109 @@ pub fn markdown() -> String {
     ] {
         out.push_str(&format!("| {state} | `{token}` | {meaning} |\n"));
     }
+    out.push_str(
+        "\n## One block\n\n\
+         Each execution of a block (a plain block, one item of a mapped block, or a loop after \
+         its last round) runs its body, then its catch list when the body failed of itself, then \
+         its ensure list. The block's row is written when the execution settles; neither \
+         handler changes it.\n\n\
+         | From | Event | To |\n|---|---|---|\n",
+    );
+    for (from, event, to) in BLOCK_TRANSITIONS {
+        out.push_str(&format!(
+            "| {from:?} | {} | {to:?} |\n",
+            diagram::words(&format!("{event:?}"))
+        ));
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::diagram::table_problems;
+    use crate::plan::machine::*;
+
+    #[test]
+    fn the_block_table_is_well_formed() {
+        assert_eq!(
+            table_problems(BLOCK_TRANSITIONS, BlockState::Body, |s| s
+                == BlockState::Settled),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_block_runs_its_body_then_catch_then_ensure_and_never_goes_back() {
+        use BlockEvent as E;
+        use BlockState as S;
+        for (path, end) in [
+            (&[E::Closed][..], S::Settled),
+            (&[E::CatchBegun, E::Closed], S::Settled),
+            (&[E::EnsureBegun, E::Closed], S::Settled),
+            (&[E::CatchBegun, E::EnsureBegun, E::Closed], S::Settled),
+        ] {
+            let mut m = BlockMachine::new();
+            assert_eq!(m.state(), S::Body);
+            for event in path {
+                m.advance(*event).unwrap();
+            }
+            assert_eq!(m.state(), end, "{path:?}");
+            for event in [E::CatchBegun, E::EnsureBegun, E::Closed] {
+                assert!(m.advance(event).is_err(), "{path:?} then {event:?}");
+            }
+        }
+        let mut m = BlockMachine::new();
+        m.advance(E::EnsureBegun).unwrap();
+        assert!(
+            m.advance(E::CatchBegun).is_err(),
+            "catch never follows ensure"
+        );
+        let mut m = BlockMachine::new();
+        m.advance(E::CatchBegun).unwrap();
+        assert_eq!(
+            m.advance(E::CatchBegun).map_err(|e| e.machine),
+            Err("block")
+        );
+    }
+
+    #[test]
+    fn every_block_state_is_reached_and_every_event_is_used() {
+        for state in [
+            BlockState::Body,
+            BlockState::Catch,
+            BlockState::Ensure,
+            BlockState::Settled,
+        ] {
+            assert!(
+                BLOCK_TRANSITIONS
+                    .iter()
+                    .any(|(from, _, to)| *from == state || *to == state),
+                "{state:?}"
+            );
+        }
+        for event in [
+            BlockEvent::CatchBegun,
+            BlockEvent::EnsureBegun,
+            BlockEvent::Closed,
+        ] {
+            assert!(
+                BLOCK_TRANSITIONS.iter().any(|(_, ev, _)| *ev == event),
+                "{event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_page_lists_every_block_edge() {
+        let page = markdown();
+        for (from, event, to) in BLOCK_TRANSITIONS {
+            let line = format!(
+                "| {from:?} | {} | {to:?} |",
+                diagram::words(&format!("{event:?}"))
+            );
+            assert!(page.contains(&line), "{line}");
+        }
+    }
 
     #[test]
     fn both_tables_are_well_formed() {

@@ -7,7 +7,8 @@ use serde_json::Value;
 use crate::diagram::IllegalTransition;
 use crate::plan::exec::dispatch::run_one;
 use crate::plan::exec::frame::{Frame, FrameId, FrameKind, ROOT};
-use crate::plan::exec::inputs::{file_producers, inputs_for, main_graph_outcome, settled_entry};
+use crate::plan::exec::handler;
+use crate::plan::exec::inputs::{file_producers, inputs_for, settled_entry};
 use crate::plan::exec::run_ledger::{RunLedger, Settles};
 use crate::plan::exec::schedule::Schedule;
 use crate::plan::exec::{
@@ -239,7 +240,9 @@ impl<'p> ReviseFrame<'p> {
             Ok(()) => {
                 let is_target = t.name != reviewer.name;
                 let visible = ledger.visible(plan, parent)?;
-                let mut producers = file_producers(&visible, t, view, ledger.files, &ledger.rows);
+                let reported = handler::reported(plan, ledger, parent, t, view)?;
+                let mut producers =
+                    file_producers(&visible, t, view, ledger.files, &ledger.rows, &reported);
                 let review = frame.named(reviewer).into_owned();
                 let review_files = is_target
                     && self.verdict.is_some()
@@ -262,11 +265,10 @@ impl<'p> ReviseFrame<'p> {
                         let mut inputs = inputs_for(&visible, t, view, &producers);
                         cfg.add_run_inputs(t, &mut inputs);
                         frame.add_inputs(&mut inputs);
-                        if t.stage == Stage::Epilogue {
-                            inputs.insert(
-                                TaskName::reserved(OUTCOME_INPUT),
-                                main_graph_outcome(plan, view, &ledger.exit(), &producers),
-                            );
+                        if let Some(outcome) =
+                            handler::outcome(ledger, parent, t, &reported, &producers)?
+                        {
+                            inputs.insert(TaskName::reserved(OUTCOME_INPUT), outcome);
                         }
                         if let Some(verdict) = self.verdict.as_ref().filter(|_| is_target) {
                             inputs.insert(
@@ -283,7 +285,8 @@ impl<'p> ReviseFrame<'p> {
                             self.enter(parent, ledger)?;
                         }
                         let name = TaskName::round(&t.name, round);
-                        let (result, event, overrun) = run_one(&run, inputs, cfg, runner, ledger);
+                        let (result, event, overrun) =
+                            run_one(&run, inputs, cfg, runner, ledger, false);
                         ledger.overrun(t.stage, overrun)?;
                         if result.attempts > 0 {
                             ledger
@@ -442,7 +445,7 @@ mod tests {
             started: Instant::now(),
             before: Duration::ZERO,
         };
-        let mut ledger = RunLedger::new(1.0, clock, None, None, &mut on_result);
+        let mut ledger = RunLedger::new(1.0, clock, None, Duration::ZERO, None, &mut on_result);
         ledger.plan.advance(PlanEvent::Started).unwrap();
         let root = ledger.frame_mut(ROOT).unwrap();
         root.results = rows

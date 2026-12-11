@@ -1,6 +1,6 @@
 //! Running attempts through the runner, with transport retries and declared-output checks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -135,13 +135,18 @@ pub(crate) fn run_one(
     cfg: ExecCfg<'_>,
     runner: &mut dyn TaskRunner,
     ledger: &mut RunLedger<'_, '_>,
+    graced: bool,
 ) -> (TaskResult, TaskEvent, Overrun) {
     let item = BatchItem {
         task: t,
         attempt: 1,
         inputs,
     };
-    let (mut settled, overrun) = run_batch_with_retries(vec![item], cfg, runner, ledger);
+    let graced = match graced {
+        true => BTreeSet::from([t.name.clone()]),
+        false => BTreeSet::new(),
+    };
+    let (mut settled, overrun) = run_batch_with_retries(vec![item], cfg, runner, ledger, graced);
     match settled.pop() {
         Some((_, result, event)) => (result, event, overrun),
         None => {
@@ -163,6 +168,7 @@ pub(crate) fn run_batch_with_retries<'a>(
     cfg: ExecCfg<'_>,
     runner: &mut dyn TaskRunner,
     ledger: &mut RunLedger<'_, '_>,
+    graced: BTreeSet<TaskName>,
 ) -> (Vec<(&'a Task, TaskResult, TaskEvent)>, Overrun) {
     let max_attempts = |t: &Task| 1 + t.retry.unwrap_or(cfg.transport_retries);
     let single = batch.len() == 1;
@@ -188,7 +194,8 @@ pub(crate) fn run_batch_with_retries<'a>(
         runner.budget_left(ledger.budget - ledger.spent);
         let admission = Admission::new(ledger.budget, ledger.spent, ledger.run_ceiling, cfg.width)
             .journaled(cfg.journal)
-            .clocked(cfg.clock);
+            .clocked(cfg.clock)
+            .graced(ledger.grace, graced.clone());
         let attempts = match items.as_slice() {
             [only] if single => vec![admission.run(only, |lane| {
                 runner.run(only.task, only.attempt, &only.inputs, Some(lane))

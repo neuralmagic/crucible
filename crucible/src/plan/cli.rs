@@ -726,6 +726,7 @@ fn render_live_graph_frame(
 #[derive(Debug, Clone, Default)]
 pub struct RunOpts {
     pub ceilings: Ceilings,
+    pub ensure_grace: Option<std::time::Duration>,
     pub compute_driver: crate::openshell::gateway::ComputeDriver,
     pub agent: AgentOverride,
     /// Continue the playbook run the manifest's state dir holds instead of starting one.
@@ -951,6 +952,7 @@ pub fn run(
     use crate::plan::run::{Launch, Source};
     let RunOpts {
         ceilings,
+        ensure_grace,
         compute_driver,
         agent,
         resume,
@@ -991,6 +993,7 @@ pub fn run(
         caps,
         Launch {
             ceilings,
+            ensure_grace,
             resume,
             variant,
             rerun,

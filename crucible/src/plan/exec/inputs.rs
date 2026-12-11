@@ -32,22 +32,32 @@ pub(crate) fn file_producers(
     results: &BTreeMap<TaskName, TaskResult>,
     files: Option<&CapturedFiles>,
     rows: &BTreeSet<TaskName>,
+    reported: &[Reported<'_>],
 ) -> Vec<Staged> {
     let epilogue = t.stage == Stage::Epilogue;
-    let contributes = |node: &Task, source: &TaskName, r: &TaskResult| match r.status {
+    let contributes = |node: &Task, source: &TaskName, r: &TaskResult, reads: bool| match r.status {
         TaskStatus::Pass => true,
         TaskStatus::Fail => {
-            let reads_failures = (t.join == Join::Finished && t.depends_on.contains(&node.name))
-                || (epilogue && node.stage == Stage::Iteration);
+            let reads_failures =
+                (t.join == Join::Finished && t.depends_on.contains(&node.name)) || reads;
             reads_failures && files.is_some_and(|files| files.has(source))
         }
         _ => false,
     };
-    let main_graph = visible
-        .plan()
-        .tasks_topo()
-        .filter(|p| epilogue && p.stage == Stage::Iteration)
-        .map(|p| (p, ""));
+    let sources = reported
+        .iter()
+        .flat_map(|group| {
+            group
+                .tasks
+                .iter()
+                .map(move |p| (*p, group.prefix, group.results, true))
+        })
+        .chain(
+            visible
+                .ancestors(t)
+                .into_iter()
+                .map(|(p, prefix)| (p, prefix, results, epilogue && p.stage == Stage::Iteration)),
+        );
     let instance = |p: &Task, row: String| match p.block() {
         Some(_) => result_source(p, &row, rows),
         None => Some(Task {
@@ -60,7 +70,7 @@ pub(crate) fn file_producers(
         }),
     };
     let mut producers: Vec<Staged> = Vec::new();
-    for (p, prefix) in main_graph.chain(visible.ancestors(t)) {
+    for (p, prefix, results, reads) in sources {
         if p.effective_files().is_empty() {
             continue;
         }
@@ -68,7 +78,7 @@ pub(crate) fn file_producers(
             let name = TaskName::instance(&p.name, key);
             if let Some(r) = results.get(&p.name)
                 && let Some(task) = instance(p, format!("{prefix}{name}"))
-                && contributes(p, &task.name, r)
+                && contributes(p, &task.name, r, reads)
             {
                 producers.push(Staged { name, task });
             }
@@ -80,7 +90,7 @@ pub(crate) fn file_producers(
                 let Some(task) = instance(p, format!("{prefix}{name}")) else {
                     continue;
                 };
-                if contributes(p, &task.name, r) {
+                if contributes(p, &task.name, r, reads) {
                     producers.push(Staged {
                         name: name.clone(),
                         task,
@@ -105,7 +115,7 @@ pub(crate) fn file_producers(
                     ..p.clone()
                 },
             };
-            if contributes(p, &task.name, r) {
+            if contributes(p, &task.name, r, reads) {
                 producers.push(Staged {
                     name: p.name.clone(),
                     task,
@@ -278,26 +288,66 @@ pub(crate) fn settled_entry(r: &TaskResult, files: bool) -> serde_json::Map<Stri
     entry
 }
 
+/// Tasks an epilogue or handler task is told about, with the frame they settled in.
+pub(crate) struct Reported<'r> {
+    pub(crate) tasks: Vec<&'r Task>,
+    pub(crate) prefix: &'r str,
+    pub(crate) results: &'r BTreeMap<TaskName, TaskResult>,
+}
+
+impl<'r> Reported<'r> {
+    pub(crate) fn main_graph(
+        plan: &'r ValidPlan,
+        results: &'r BTreeMap<TaskName, TaskResult>,
+    ) -> Self {
+        Reported {
+            tasks: plan
+                .tasks_topo()
+                .filter(|t| t.stage == Stage::Iteration)
+                .collect(),
+            prefix: "",
+            results,
+        }
+    }
+}
+
+fn reported_entries(reported: &[Reported<'_>], staged: &[Staged]) -> Value {
+    let tasks: serde_json::Map<String, Value> = reported
+        .iter()
+        .flat_map(|group| {
+            group.tasks.iter().filter_map(|t| {
+                let entry = settled_node_entry(t.over.is_some(), &t.name, group.results, staged)?;
+                Some((t.name.0.clone(), Value::Object(entry)))
+            })
+        })
+        .collect();
+    Value::Object(tasks)
+}
+
 /// What an epilogue task is told about the run it reports on: how dispatch ended, and one entry
 /// per settled main-graph task. An epilogue task has no dependencies to read, so this is the
 /// only channel by which it learns what happened.
 pub(crate) fn main_graph_outcome(
-    plan: &ValidPlan,
-    results: &BTreeMap<TaskName, TaskResult>,
+    reported: &[Reported<'_>],
     exit: &PlanExit,
     staged: &[Staged],
 ) -> Value {
-    let tasks: serde_json::Map<String, Value> = plan
-        .tasks_topo()
-        .filter(|t| t.stage == Stage::Iteration)
-        .filter_map(|t| {
-            let entry = settled_node_entry(t.over.is_some(), &t.name, results, staged)?;
-            Some((t.name.0.clone(), Value::Object(entry)))
-        })
-        .collect();
     serde_json::json!({
         "exit": exit.shutdown_token(),
-        "tasks": Value::Object(tasks),
+        "tasks": reported_entries(reported, staged),
+    })
+}
+
+pub(crate) fn handler_outcome(
+    status: TaskStatus,
+    exit: Option<&str>,
+    reported: &[Reported<'_>],
+    staged: &[Staged],
+) -> Value {
+    serde_json::json!({
+        "status": status.as_str(),
+        "exit": exit,
+        "tasks": reported_entries(reported, staged),
     })
 }
 

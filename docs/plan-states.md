@@ -35,3 +35,16 @@ The note on a blocked task's result is one of these.
 | Completed | `finished` | Every task settled; the plan is valid when every required task passed. |
 | Halted | `error or budget` | A required task failed (`error`), or a budget or wall-clock ceiling was reached (`budget`); the rest drained as blocked. |
 | Truncated | `error` | A required task cannot run on this substrate; nothing was dispatched. |
+
+## One block
+
+Each execution of a block (a plain block, one item of a mapped block, or a loop after its last round) runs its body, then its catch list when the body failed of itself, then its ensure list. The block's row is written when the execution settles; neither handler changes it.
+
+| From | Event | To |
+|---|---|---|
+| Body | catch begun | Catch |
+| Body | ensure begun | Ensure |
+| Body | closed | Settled |
+| Catch | ensure begun | Ensure |
+| Catch | closed | Settled |
+| Ensure | closed | Settled |
