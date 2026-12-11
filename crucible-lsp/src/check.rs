@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::ops::Range as Bytes;
 use std::path::{Path, PathBuf};
 
-use crucible::plan::starlark::error::{CompileError, SourceAnchor, Warning, WarningKind};
+use crucible::plan::starlark::error::{CompileError, SourceAnchor, Warning};
 use crucible::plan::starlark::placeholder::placeholder;
 use crucible::plan::starlark::{check_source_with, dialect, read_params, reject_deep_nesting};
 use starlark_syntax::syntax::AstModule;
@@ -120,7 +120,7 @@ pub fn compile(entry: &Path, source: &str) -> BTreeMap<PathBuf, Vec<Finding>> {
 }
 
 fn warning_finding(warning: &Warning) -> Finding {
-    let deprecated = matches!(warning.kind, WarningKind::DeprecatedArgument { .. });
+    let deprecated = warning.kind.is_deprecation();
     Finding {
         at: chars(&warning.at),
         severity: if deprecated {

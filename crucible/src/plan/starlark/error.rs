@@ -86,6 +86,12 @@ pub enum WarningKind {
         argument: &'static str,
         replacement: &'static str,
     },
+    #[error("`{argument} = {value:?}` is deprecated; write `{argument} = {replacement:?}`")]
+    DeprecatedValue {
+        argument: &'static str,
+        value: &'static str,
+        replacement: &'static str,
+    },
     #[error("`{by}` already makes `{dependency}` a dependency")]
     ImpliedDependency {
         dependency: String,
@@ -97,13 +103,22 @@ impl WarningKind {
     pub fn code(&self) -> &'static str {
         match self {
             WarningKind::DeprecatedArgument { .. } => "deprecated-argument",
+            WarningKind::DeprecatedValue { .. } => "deprecated-value",
             WarningKind::ImpliedDependency { .. } => "implied-dependency",
+        }
+    }
+
+    pub fn is_deprecation(&self) -> bool {
+        match self {
+            WarningKind::DeprecatedArgument { .. } | WarningKind::DeprecatedValue { .. } => true,
+            WarningKind::ImpliedDependency { .. } => false,
         }
     }
 
     pub(crate) fn argument(&self) -> &'static str {
         match self {
-            WarningKind::DeprecatedArgument { argument, .. } => argument,
+            WarningKind::DeprecatedArgument { argument, .. }
+            | WarningKind::DeprecatedValue { argument, .. } => argument,
             WarningKind::ImpliedDependency { .. } => "depends_on",
         }
     }
@@ -502,7 +517,7 @@ pub enum CompileError {
     TopKWithoutDependencies,
     #[error("stage must be `iteration` or `epilogue`, got {got:?}")]
     UnknownStage { got: String },
-    #[error("join must be `all`, `passed`, or `settled`, got {got:?}")]
+    #[error("join must be `all`, `passed`, or `finished` (formerly `settled`), got {got:?}")]
     UnknownJoin { got: String },
     #[error(
         "grade() folds the evidence that passed, so it does not accept join = \"settled\"; use \

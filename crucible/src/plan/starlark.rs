@@ -1651,7 +1651,7 @@ fn constructor(
                 needs: needs.to_owned(),
                 required: take_bool_default(&mut named, "required", true)?,
                 isolation: None,
-                join: parse_join(&take_string_default(&mut named, "join", "all")?)?,
+                join: authored_join(&take_string_default(&mut named, "join", "all")?, state)?,
                 stage: parse_stage(&take_string_default(&mut named, "stage", "iteration")?)?,
                 emits: crate::plan::ir::Emits::default(),
                 emits_files: Vec::new(),
@@ -1709,10 +1709,11 @@ fn constructor(
             if let TaskKind::Engine { tiebreak: slot, .. } = &mut task.task {
                 *slot = tiebreak;
             }
-            task.join = match parse_join(&take_string_default(&mut named, "join", "passed")?)? {
-                Join::Finished => return Err(CompileError::SettledJoinOnGrade),
-                join => join,
-            };
+            task.join =
+                match authored_join(&take_string_default(&mut named, "join", "passed")?, state)? {
+                    Join::Finished => return Err(CompileError::SettledJoinOnGrade),
+                    join => join,
+                };
             task
         }
         "decide" => {
@@ -1817,7 +1818,7 @@ fn value_constructor(
             let sandbox = take_optional_string(named, "sandbox")?;
             let join = match named.remove("join") {
                 None | Some(Value::None) => None,
-                Some(Value::String(raw)) => Some(parse_join(&raw)?),
+                Some(Value::String(raw)) => Some(authored_join(&raw, state)?),
                 Some(_) => return Err(wrong_type("join", "a string")),
             };
             Value::Defaults(TaskDefaults {
@@ -2050,7 +2051,7 @@ fn dsl_task(
         needs: take_string_default(named, "needs", "any")?,
         required: take_bool_default(named, "required", true)?,
         isolation: isolation(take_bool_default(named, "isolated", false)?),
-        join: parse_join(&take_string_default(named, "join", "all")?)?,
+        join: authored_join(&take_string_default(named, "join", "all")?, state)?,
         stage: parse_stage(&take_string_default(named, "stage", "iteration")?)?,
         emits: take_output_fields(named)?,
         emits_files: take_emitted_files(named)?,
@@ -3345,11 +3346,22 @@ fn isolation(isolated: bool) -> Option<Isolation> {
     isolated.then_some(Isolation::Worktree)
 }
 
+fn authored_join(join: &str, state: &CompileState) -> Result<Join> {
+    if join == "settled" {
+        state.warn(WarningKind::DeprecatedValue {
+            argument: "join",
+            value: "settled",
+            replacement: "finished",
+        });
+    }
+    parse_join(join)
+}
+
 fn parse_join(join: &str) -> Result<Join> {
     match join {
         "all" => Ok(Join::All),
         "passed" => Ok(Join::Passed),
-        "settled" => Ok(Join::Finished),
+        "finished" | "settled" => Ok(Join::Finished),
         other => Err(CompileError::UnknownJoin {
             got: other.to_owned(),
         }),
@@ -9384,13 +9396,61 @@ workflow(type = "playbook", tasks = [seed, turn, helper, sweep, probe, mapped])
             ("all", Join::All),
             ("passed", Join::Passed),
             ("settled", Join::Finished),
+            ("finished", Join::Finished),
         ] {
             assert_eq!(parse_join(raw).unwrap(), join);
         }
         let error = parse_join("always").expect_err("`always` is not a join");
         let rendered = error.to_string();
         assert!(rendered.contains("settled"), "{rendered}");
+        assert!(rendered.contains("finished"), "{rendered}");
         assert!(rendered.contains("\"always\""), "{rendered}");
+    }
+
+    #[test]
+    fn a_settled_join_compiles_as_finished_and_warns_at_the_join() {
+        let source = |spelling: &str| {
+            format!(
+                "seed = command(name = \"seed\", run = \"true\")\n\
+                 tip = command(name = \"tip\", run = \"true\", depends_on = [seed], join = \"{spelling}\")\n\
+                 workflow(type = \"playbook\", tasks = [seed, tip], defaults = task_defaults(join = \"{spelling}\"))\n"
+            )
+        };
+        let finished = checked("join-finished", &[], &source("finished"));
+        let settled = checked("join-settled", &[], &source("settled"));
+        let finished_json = &finished
+            .outcome
+            .as_ref()
+            .expect("join = \"finished\" compiles")
+            .canonical_json;
+        let settled_json = &settled
+            .outcome
+            .as_ref()
+            .expect("join = \"settled\" compiles")
+            .canonical_json;
+        assert_eq!(finished_json, settled_json);
+        assert!(
+            finished_json.contains(r#""join": "settled""#),
+            "{finished_json}"
+        );
+        assert!(!finished_json.contains("finished"), "{finished_json}");
+        assert!(finished.warnings.is_empty(), "{:?}", finished.warnings);
+        let message = "`join = \"settled\"` is deprecated; write `join = \"finished\"`".to_owned();
+        let source = source("settled");
+        let column = |line: usize| {
+            let text = source.lines().nth(line - 1).unwrap();
+            text.find("join = \"settled\"").unwrap() as u32 + 1
+        };
+        assert_eq!(
+            warned(&settled),
+            [(2, column(2), message.clone()), (3, column(3), message)]
+        );
+        assert!(
+            settled
+                .warnings
+                .iter()
+                .all(|w| w.kind.code() == "deprecated-value" && w.kind.is_deprecation())
+        );
     }
     /// The reserved keys are refused where the graph is written, so the author reads the line
     /// that named the dependency rather than a plan-validation error with no source location.
