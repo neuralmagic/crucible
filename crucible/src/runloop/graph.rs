@@ -2096,13 +2096,14 @@ mod tests {
 
     fn assert_iteration_golden(case: &str, t: &RunTrace) {
         let record = serde_json::json!({
-            "kinds": t.kinds,
             "events": t.plan_events,
+            "kinds": t.kinds,
         });
         let mut actual = String::from("{\n");
-        let map = record.as_object().unwrap();
-        for (idx, (key, val)) in map.iter().enumerate() {
-            let comma = if idx + 1 < map.len() { "," } else { "" };
+        let mut entries: Vec<_> = record.as_object().unwrap().iter().collect();
+        entries.sort_by_key(|(k, _)| *k);
+        for (idx, (key, val)) in entries.iter().enumerate() {
+            let comma = if idx + 1 < entries.len() { "," } else { "" };
             let k = serde_json::to_string(key).unwrap();
             match val {
                 serde_json::Value::Array(items) if !items.is_empty() => {
