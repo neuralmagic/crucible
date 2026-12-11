@@ -3506,6 +3506,7 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/me/forge-apps",
         "/api/playbook-runs/{key}",
         "/api/playbook-runs/{key}/cancel",
+        "/api/playbook-runs/{key}/draft",
         "/api/one-shots",
         "/api/one-shots/{id}",
         "/api/schedules",
@@ -7993,6 +7994,96 @@ async fn a_launch_is_cancelled_by_its_owner_or_an_administrator_and_no_one_else(
         "/api/playbook-runs/playbook%3Asurvey%3Anope/cancel",
         "olive",
         None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+/// A launch's frozen pack can be copied into a new draft; the launch and its source draft are
+/// untouched.
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_launch_forks_into_a_draft_with_its_frozen_pack(pool: PgPool) -> Result<()> {
+    let (db, _dir) = db_with(pool);
+    let app = app_with_playbook_caps(
+        db.clone(),
+        vec!["wren".to_string()],
+        crate::config::PlaybookCaps {
+            max_cost: 10.0,
+            max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+        },
+    );
+    let created = post_admin(
+        &app,
+        "/api/playbook-drafts",
+        serde_json::json!({"id": "studio", "description": "a drafted pack"}),
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::CREATED, "{}", created.1);
+    let saved = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/versions",
+        serde_json::json!({"files": draft_files()}),
+    )
+    .await;
+    assert_eq!(saved.0, StatusCode::OK, "{}", saved.1);
+    let (status, ack) = post_admin(
+        &app,
+        "/api/playbook-drafts/studio/launch",
+        serde_json::json!({"params": {}, "max_cost": 2.0, "max_time": "30m"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ack}");
+    let key = ack["key"].as_str().expect("key");
+
+    let (status, before) = get_json_object(&app, "/api/playbook-drafts/studio").await;
+    assert_eq!(status, StatusCode::OK);
+    let source_versions = before["versions"]
+        .as_array()
+        .expect("source versions")
+        .len();
+
+    let path = format!("/api/playbook-runs/{}/draft", urlencoding_encode(key));
+    let (status, body) = post_admin(&app, &path, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let draft_id = body["draft_id"].as_str().expect("draft id");
+    assert!(draft_id.starts_with("fork-"), "{draft_id}");
+    let version = body["version"].as_i64().expect("version");
+    assert!(version > 0);
+
+    let (status, files) = get_json_object(
+        &app,
+        &format!("/api/playbook-drafts/{draft_id}/files?version={version}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(files["files"], draft_files());
+
+    let (status, after) = get_json_object(&app, "/api/playbook-drafts/studio").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        after["versions"].as_array().expect("source versions").len(),
+        source_versions,
+        "forking does not save onto the source draft"
+    );
+
+    sqlx::query(
+        "UPDATE playbook_launches SET created_by = 'alice', owner = 'user:alice' WHERE key = $1",
+    )
+    .bind(key)
+    .execute(db.pool())
+    .await?;
+    let (status, _) = send(&app, "POST", &path, "mallory", None).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a stranger may not fork, nor learn the launch is there"
+    );
+
+    let (status, _) = post_admin(
+        &app,
+        "/api/playbook-runs/playbook%3Astudio%3Anope/draft",
+        serde_json::json!({}),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);

@@ -929,11 +929,13 @@ if [ -n "${CRUCIBLE_LINUX_BIN:-}" ]; then
 elif [ "$(uname -s)" = Linux ] && [ "$HOST_ARCH" = "$NODE_ARCH" ]; then
     strip -o "$TOP/image/crucible" "$AUTORESEARCH_ENGINE"
     if [ -z "${LOOP_BASE:-}" ] && [ -r /etc/os-release ]; then
-        # shellcheck disable=SC1091
-        . /etc/os-release
-        case "${ID:-}" in
-            fedora) LOOP_BASE="fedora:${VERSION_ID:-43}" ;;
-        esac
+        # Read the distribution without sourcing: /etc/os-release sets ID, which this script uses
+        # for the run-scoped cluster and registry names.
+        os_id=$(sed -n 's/^ID=//p' /etc/os-release | tr -d '"')
+        if [ "$os_id" = fedora ]; then
+            os_version=$(sed -n 's/^VERSION_ID=//p' /etc/os-release | tr -d '"')
+            LOOP_BASE="fedora:${os_version:-43}"
+        fi
     fi
     LOOP_BASE="${LOOP_BASE:-ubuntu:24.04}"
 else

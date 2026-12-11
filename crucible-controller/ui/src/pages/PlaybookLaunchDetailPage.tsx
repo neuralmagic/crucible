@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import { $api } from '../api/client';
 import { formatError } from '../api/errors';
 import { useLiveEvents } from '../api/useLiveEvents';
@@ -107,6 +107,33 @@ function CancelControl({ launchKey }: { launchKey: string }) {
   );
 }
 
+/// Copies the exact pack the launch froze into a new draft and opens it in the studio.
+function ForkDraftButton({ launchKey }: { launchKey: string }) {
+  const navigate = useNavigate();
+  const fork = $api.useMutation('post', '/api/playbook-runs/{key}/draft');
+  return (
+    <div className="flex flex-col items-end gap-1">
+      <Button
+        className="uppercase"
+        disabled={fork.isPending}
+        onClick={() =>
+          fork.mutate(
+            { params: { path: { key: launchKey } } },
+            {
+              onSuccess: (ack) => {
+                void navigate(`/playbooks/drafts/${encodeURIComponent(ack.draft_id)}`);
+              },
+            }
+          )
+        }
+      >
+        {fork.isPending ? 'Forking…' : 'Fork to draft'}
+      </Button>
+      {fork.isError && <span className="text-sm text-red">{formatError(fork.error)}</span>}
+    </div>
+  );
+}
+
 function LaunchView({ detail }: { detail: LaunchDetail }) {
   const { launch, dispatch } = detail;
   const runId = graphRunId(detail);
@@ -168,6 +195,7 @@ function LaunchView({ detail }: { detail: LaunchDetail }) {
           <div className="flex items-start gap-3">
             {specs.length > 0 && <Spec items={specs} />}
             {launch.status === 'running' && <CancelControl launchKey={launch.key} />}
+            <ForkDraftButton launchKey={launch.key} />
             <Button
               className="uppercase"
               render={<Link to={relaunchPath(launch.playbook, launch.key)} />}
