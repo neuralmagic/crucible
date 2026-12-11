@@ -25,7 +25,11 @@ fn the_vllm_agent_build_example_compiles_to_a_seed_a_fanout_and_a_join() {
     assert!(tasks[0].depends_on.is_empty());
 
     assert!(matches!(tasks[1].task, TaskKind::Agent { .. }));
-    let over = tasks[1].over.as_ref().expect("edit fans out");
+    let over = tasks[1]
+        .over
+        .as_ref()
+        .and_then(|over| over.reference())
+        .expect("edit fans out");
     assert_eq!(over.task.0, "seed");
     assert_eq!(over.field.0, "kernels");
     assert_eq!(tasks[1].isolation, Some(Isolation::Worktree));

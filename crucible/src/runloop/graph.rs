@@ -25,7 +25,7 @@ use crate::plan::harness::CandidateEvent;
 use crate::plan::ir::{
     EngineOp, Isolation, Join, Plan, PlanBudget, Stage, Task, TaskKind, TaskName, ValidPlan,
 };
-use crate::plan::task_runner::TaskRunner;
+use crate::plan::task_runner::{Staged, TaskRunner};
 use crate::plan::workflow::{WorkflowCaps, WorkflowCfg};
 use crate::process::STOP;
 use crate::report::reporter::Reporter;
@@ -789,7 +789,8 @@ impl TaskRunner for LoopTaskRunner<'_> {
                 ..
             }
             | TaskKind::TopK { .. }
-            | TaskKind::Call { .. } => Attempt::failed(
+            | TaskKind::Call { .. }
+            | TaskKind::Block(_) => Attempt::failed(
                 0.0,
                 format!(
                     "unexpected task kind in the loop template: {}",
@@ -807,7 +808,7 @@ impl TaskRunner for LoopTaskRunner<'_> {
         self.workflow_runner.run_many(batch, admission)
     }
 
-    fn stage(&mut self, task: &Task, producers: &[&Task]) -> Result<(), String> {
+    fn stage(&mut self, task: &Task, producers: &[&Staged]) -> Result<(), String> {
         self.workflow_runner.stage(task, producers)
     }
 
@@ -1457,12 +1458,12 @@ fn render_wide_prompt(template: &str, goal: &str, approach: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::args::Prepared;
     use crate::manifest;
     use crate::report;
     use crate::report::stream;
     use crate::runloop::driver::{LoopRuntime, run_loop};
+    use crate::runloop::graph::*;
     use clap::Parser;
     use std::path::Path;
 
@@ -1570,9 +1571,7 @@ mod tests {
         assert_eq!(trace.shutdown, "finished", "a rejection is not a run error");
     }
 
-    #[test]
-    fn authored_measurement_subgraph_drives_real_decisions() {
-        let workflow = r#"
+    const AUTHORED_MEASUREMENT: &str = r#"
             [workflow]
             type = "autoresearch"
             result = "choose"
@@ -1611,6 +1610,10 @@ mod tests {
             source = "grade"
             depends_on = ["grade"]
         "#;
+
+    #[test]
+    fn authored_measurement_subgraph_drives_real_decisions() {
+        let workflow = AUTHORED_MEASUREMENT;
         let trace = run_counter_cfg(2, BUMP, false, Some(workflow));
         assert_eq!(trace.best, 3.0, "{}", describe(&trace));
         assert_eq!(
@@ -1818,6 +1821,7 @@ mod tests {
         row_details: Vec<String>,
         /// task_result lines as (task, status, output), in emission order.
         task_results: Vec<(String, String, Option<serde_json::Value>)>,
+        plan_events: Vec<serde_json::Value>,
     }
 
     /// The deterministic proposer: value.txt += 1 every turn.
@@ -1972,8 +1976,17 @@ mod tests {
         let mut row_evidence = Vec::new();
         let mut row_details = Vec::new();
         let mut task_results = Vec::new();
+        let mut plan_events = Vec::new();
         for line in log.lines() {
             let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            if matches!(v["kind"].as_str(), Some("plan_admitted" | "task_result")) {
+                let mut event = v.clone();
+                if let Some(fields) = event.as_object_mut() {
+                    fields.remove("at");
+                    fields.remove("secs");
+                }
+                plan_events.push(event);
+            }
             let kind = v["kind"].as_str().unwrap().to_string();
             match kind.as_str() {
                 "row" => {
@@ -2013,6 +2026,7 @@ mod tests {
             row_evidence,
             row_details,
             task_results,
+            plan_events,
         }
     }
 
@@ -2077,6 +2091,79 @@ mod tests {
             bracket,
             ["agent_start", "agent_done"],
             "the candidate turn is bracketed for the recovery classifier"
+        );
+    }
+
+    fn sort_keys(val: &serde_json::Value) -> serde_json::Value {
+        match val {
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(sort_keys).collect())
+            }
+            serde_json::Value::Object(map) => {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_by_key(|(k, _)| *k);
+                serde_json::Value::Object(
+                    entries
+                        .into_iter()
+                        .map(|(k, v)| (k.clone(), sort_keys(v)))
+                        .collect(),
+                )
+            }
+            _ => val.clone(),
+        }
+    }
+
+    fn assert_iteration_golden(case: &str, t: &RunTrace) {
+        let record = sort_keys(&serde_json::json!({
+            "events": t.plan_events,
+            "kinds": t.kinds,
+        }));
+        let mut actual = String::from("{\n");
+        let map = record.as_object().unwrap();
+        for (idx, (key, val)) in map.iter().enumerate() {
+            let comma = if idx + 1 < map.len() { "," } else { "" };
+            let k = serde_json::to_string(key).unwrap();
+            match val {
+                serde_json::Value::Array(items) if !items.is_empty() => {
+                    actual.push_str(&format!("  {k}: [\n"));
+                    for (i, item) in items.iter().enumerate() {
+                        let c = if i + 1 < items.len() { "," } else { "" };
+                        actual.push_str(&format!(
+                            "    {}{c}\n",
+                            serde_json::to_string(item).unwrap()
+                        ));
+                    }
+                    actual.push_str(&format!("  ]{comma}\n"));
+                }
+                _ => actual.push_str(&format!(
+                    "  {k}: {}{comma}\n",
+                    serde_json::to_string(val).unwrap()
+                )),
+            }
+        }
+        actual.push_str("}\n");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/testdata/exec-golden")
+            .join(format!("{case}.json"));
+        let golden = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}\n{actual}", path.display()));
+        assert!(
+            golden == actual,
+            "the iteration differs from {}:\n{actual}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn one_scored_iteration_keeps_its_plan_events() {
+        assert_iteration_golden("scored-loop-iteration", &run_counter(1, BUMP));
+    }
+
+    #[test]
+    fn one_authored_scored_iteration_keeps_its_plan_events() {
+        assert_iteration_golden(
+            "scored-loop-authored-iteration",
+            &run_counter_cfg(1, BUMP, false, Some(AUTHORED_MEASUREMENT)),
         );
     }
 

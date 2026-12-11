@@ -11,6 +11,7 @@ use sqlx::PgExecutor;
 use std::borrow::Cow;
 
 /// Record one admitted plan version. `graph_json` is the `plan_admitted` event's `tasks` array.
+/// Its `nested` array follows.
 #[tracing::instrument(name = "db.upsert_run_plan", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", run_id = %run_id), err)]
 pub(crate) async fn upsert_run_plan(
     ex: impl PgExecutor<'_>,

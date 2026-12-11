@@ -301,8 +301,10 @@ under `revision`. The engine stages the declared files of the reviewer under
 - **Chains.** `send_back(pick, rounds = 3)` sends back `pick` and every task between it and
   the reviewer, so that no task in a round reads a stale result. They run again in dependency
   order, and then the reviewer runs.
-- **One loop per task.** A loop cannot contain a fan-out. A task cannot be in two loops.
-  Loops cannot be nested or chained.
+- **One revise loop per task.** A revise loop cannot contain a fan-out. A task cannot be in
+  two revise loops, and a reviewer cannot revise another reviewer. The body of a revise loop
+  lies in one list, which can be a block's list. To repeat or map more than one task, use a
+  [block](#blocks).
 
 `examples/revise-loop` runs a revise pair through a real OpenShell sandbox with a fake model.
 
@@ -470,6 +472,115 @@ default harness, model, and effort for its tasks.
 declared `entries` of `draft` from `CRUCIBLE_INPUTS`, counts the files on disk, and exits
 nonzero if the numbers are different. A bad draft does not get a second, paid turn.
 
+## Blocks
+
+`block()` groups tasks into a scope of their own. A block runs its `tasks` once, once per item
+with `over`, or round after round with `loop`. Its `catch` list runs after the body failed and
+its `ensure` list runs after the body however it settled. Blocks nest. A block stands
+wherever a task does: other tasks depend on it, and read the fields of its `result` task as
+`block.field`. A task outside a block cannot depend on a task inside it.
+
+Each execution has a path: `search[round-2]/screen[cfg-a]/trial` is `trial` in item `cfg-a`
+of `screen`, in round 2 of `search`. The session log and the run's rows use these paths.
+`examples/blocks` is a complete pack.
+
+### Search in a loop
+
+A loop runs its body again while `again` holds. From round 2, every task in the loop reads
+the block's result from the round before under `prev`, and every round under `round`:
+
+```python
+step = command(name = "step", run = "./step.py",
+               emits = {"best": "number", "improving": "boolean"})
+
+search = block(
+    name = "search",
+    tasks = [step],
+    result = step,
+    loop = loop(again = step.improving, rounds = 20, duration = "8h"),
+)
+```
+
+```json
+{"round": 3, "prev": {"best": 0.91, "improving": true}}
+```
+
+`rounds` and `duration` are optional. `duration` bounds when the last round may begin, and
+never cuts a round short. A loop that ends on a bound is not a failure. A loop with neither
+bound stops at the run's cost, time, and dispatch ceilings. A failed round ends the loop and
+fails the block.
+
+### Fan out a body of several tasks
+
+A mapped block runs its whole body once per item. Every task in the item's body reads the
+item's key under `item`:
+
+```python
+build = command(name = "build", run = "./build.sh", retry = 2)
+bench = command(name = "bench", run = "./bench.sh", depends_on = [build],
+                emits = {"ms": "number"})
+
+configs = block(
+    name = "configs",
+    over = each(scan.configs, max = 16),
+    tasks = [build, bench],
+    result = bench,
+    required = False,
+)
+```
+
+`over` also takes a list written in the source, `over = ["small", "large"]`, or a count,
+`over = repeat(5)`. A failure in one item stops that item only. `retry = 2` reruns one
+item's `build` up to twice after a transport failure, without touching the other items. The
+block's output holds each passing item's `bench` output under the item's key.
+
+### Clean up with ensure
+
+```python
+cluster = block(
+    name = "cluster",
+    tasks = [provision, seed, measure],
+    ensure = [teardown],
+)
+```
+
+`teardown` runs after the body, whether it passed or failed. It reads how the body settled
+under `outcome`. An `ensure` task that cannot spend still runs for a short grace after the
+wall-clock ceiling. Use `ensure` in place of `stage = "epilogue"`: the epilogue still runs,
+but the compiler warns on it in a playbook.
+
+### Diagnose with catch
+
+```python
+deploy = block(
+    name = "deploy",
+    tasks = [apply, verify],
+    catch = [diagnose],
+)
+```
+
+`diagnose` runs only when the body failed, and reads under `outcome` the body's status and
+each body task's `{status, note, output, files}`. A catch that passes does not recover the
+block: `deploy` still fails. To recover, write it in the body, with an advisory task, a
+`finished` join, or a loop.
+
+### Wait on queued remote work
+
+A command or evaluate task whose final JSON object carries `"transient": true` reached no
+verdict. The engine reruns it, under `retry`, after a wait that starts at 30 s and doubles up
+to 10 min. A rerun runs the whole task again, so a task that submits and waits would submit
+twice. Split it:
+
+```python
+submit = command(name = "submit", run = "./submit.sh", emits = {"job": "string"})
+wait = command(name = "wait", run = "./wait.sh", depends_on = [submit], retry = 3,
+               emits = {"state": ["done", "failed"]})
+```
+
+`submit` reports the remote handle. `wait` reads it and polls. If the queue requeues the job,
+`wait` keeps waiting. It reports `{"transient": true, "reason": "..."}` only when the job is
+gone. A resumed run then reruns only `wait`, which attaches to the job already queued.
+
 ## Joins
 
 The `join` of a task sets what it needs from its dependencies before it runs:
@@ -478,16 +589,17 @@ The `join` of a task sets what it needs from its dependencies before it runs:
 | --- | --- | --- |
 | `all` (default) | Every dependency passed. | Every dependency's output. |
 | `passed` | Every dependency is terminal and at least one passed. | Only the passing ones. |
-| `settled` | Every dependency is terminal, whatever it settled as. | Each one as `{status, note, output, files}`. |
+| `finished` | Every dependency is terminal, whatever it settled as. | Each one as `{status, note, output, files}`. |
 
-Use `passed` to join branches and to collect fan-outs. Use `settled` for a task that must
-see failures, for example a summary that reports which tasks failed.
+Use `passed` to join branches and to collect fan-outs. Use `finished` for a task that must
+see failures, for example a summary that reports which tasks failed. `settled` is the older
+spelling of `finished` and compiles to the same graph.
 
 A task that judges the whole run lists `others()` in place of every task before it:
 
 ```python
 verdict = evaluate(name = "verdict", run = "./adjudicate.py",
-                   depends_on = [others()], join = "settled")
+                   depends_on = [others()], join = "finished")
 ```
 
 `others()` is every main-graph task that no `others()` task feeds, so a task that depends on

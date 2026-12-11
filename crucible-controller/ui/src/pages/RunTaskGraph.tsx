@@ -64,7 +64,15 @@ export function RunTaskGraph({
       repairs: [],
       output: result.output,
     }));
-    return { plan_version: live.planVersion, tasks, results, fanout: [], decisions: [] };
+    return {
+      plan_version: live.planVersion,
+      tasks,
+      nested: [],
+      shapes: [],
+      results,
+      fanout: [],
+      decisions: [],
+    };
   }, [live]);
   const liveOnly = query.data === undefined && liveGraph !== null;
   const graph: RunGraph | undefined = query.data ?? liveGraph ?? undefined;

@@ -231,6 +231,15 @@ impl ShellRunner {
                     format!("call {alias} refused: this runner does not dispatch call targets"),
                 );
             }
+            TaskKind::Block(_) => {
+                return Attempt::failed(
+                    0.0,
+                    format!(
+                        "block {} refused: a runner runs the tasks a block holds",
+                        task.name
+                    ),
+                );
+            }
             TaskKind::Report {
                 template,
                 result,

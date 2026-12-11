@@ -23,11 +23,13 @@ digraph plan {
     Dispatching -> Draining [label="required task failed\n→ error", color="#8a4b1c", fontcolor="#8a4b1c"];
     Dispatching -> Draining [label="budget ceiling\n→ budget", color="#8a4b1c", fontcolor="#8a4b1c"];
     Dispatching -> Draining [label="wall clock ceiling\n→ budget", color="#8a4b1c", fontcolor="#8a4b1c"];
+    Dispatching -> Draining [label="dispatch ceiling\n→ budget", color="#8a4b1c", fontcolor="#8a4b1c"];
     Dispatching -> Completed [label="settled\n→ finished"];
     Draining -> Halted [label="settled"];
     Dispatching -> Concluding [label="early completion\n→ complete", color="#8a4b1c", fontcolor="#8a4b1c"];
     Draining -> Concluding [label="early completion\n→ complete", color="#8a4b1c", fontcolor="#8a4b1c"];
     Concluding -> Concluding [label="budget ceiling"];
     Concluding -> Concluding [label="wall clock ceiling"];
+    Concluding -> Concluding [label="dispatch ceiling"];
     Concluding -> Concluded [label="settled"];
 }

@@ -1,0 +1,795 @@
+//! Execution paths: the name of one execution of a task, one component per frame from the root.
+
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::fmt;
+
+use crate::session::PlanTaskWire;
+
+pub const BLOCK_KIND: &str = "block";
+const SEPARATOR: &str = "/";
+const DIR_SEPARATOR: &str = "%2F";
+const ROUND_PREFIX: &str = "round-";
+
+/// The bracketed part of a component: an item of a mapped task or block, or a round.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Key {
+    Item(String),
+    Round(u32),
+}
+
+impl Key {
+    fn from_text(text: &str) -> Key {
+        text.strip_prefix(ROUND_PREFIX)
+            .and_then(|n| n.parse::<u32>().ok())
+            .filter(|n| *n > 0 && text == format!("{ROUND_PREFIX}{n}"))
+            .map_or_else(|| Key::Item(text.to_owned()), Key::Round)
+    }
+
+    fn text(&self) -> Cow<'_, str> {
+        match self {
+            Key::Item(item) => Cow::Borrowed(item),
+            Key::Round(n) => Cow::Owned(format!("{ROUND_PREFIX}{n}")),
+        }
+    }
+}
+
+impl fmt::Display for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text())
+    }
+}
+
+/// One frame's part of a path: a declared name and, for an item or a round, its key.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Component {
+    pub name: String,
+    pub key: Option<Key>,
+}
+
+impl Component {
+    pub fn new(name: impl Into<String>) -> Component {
+        Component {
+            name: name.into(),
+            key: None,
+        }
+    }
+
+    fn bare(&self) -> Component {
+        Component::new(self.name.clone())
+    }
+
+    fn write(&self, out: &mut String, escaped: bool) {
+        out.push_str(&self.name);
+        if let Some(key) = &self.key {
+            out.push('[');
+            let raw = key.text();
+            let text = if escaped {
+                escape_key(&raw)
+            } else {
+                Cow::Borrowed(raw.as_ref())
+            };
+            out.push_str(&text);
+            out.push(']');
+        }
+    }
+}
+
+impl fmt::Display for Component {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut out = String::new();
+        self.write(&mut out, false);
+        f.write_str(&out)
+    }
+}
+
+/// The path of one execution, such as `search[round-2]/screen[cfg-a]/trial`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TaskPath {
+    above: Vec<Component>,
+    own: Component,
+}
+
+/// Why a path or a capture directory did not read as a path.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum PathError {
+    #[error("path {path:?} has an empty component")]
+    EmptyComponent { path: String },
+    #[error("path {path:?} has an empty key")]
+    EmptyKey { path: String },
+    #[error("{component:?} in path {path:?} opens a key it does not close")]
+    UnclosedKey { path: String, component: String },
+    #[error("block {block:?} in path {path:?} has a key holding `[`")]
+    BracketInKey { path: String, block: String },
+    #[error("block {block:?} in path {path:?} is followed by neither a key nor a separator")]
+    MissingSeparator { path: String, block: String },
+    #[error("{task:?} in path {path:?} is not a block, so nothing follows it but its key")]
+    NotABlock { path: String, task: String },
+}
+
+impl TaskPath {
+    pub fn new(mut components: Vec<Component>) -> Option<TaskPath> {
+        let own = components.pop()?;
+        Some(TaskPath {
+            above: components,
+            own,
+        })
+    }
+
+    pub fn root(component: Component) -> TaskPath {
+        TaskPath {
+            above: Vec::new(),
+            own: component,
+        }
+    }
+
+    pub fn components(&self) -> impl Iterator<Item = &Component> {
+        self.above.iter().chain(std::iter::once(&self.own))
+    }
+
+    pub fn last(&self) -> &Component {
+        &self.own
+    }
+
+    pub fn parse(raw: &str, is_block: impl Fn(&str) -> bool) -> Result<TaskPath, PathError> {
+        read(raw, SEPARATOR, &is_block)
+    }
+
+    pub fn from_dir_name(
+        dir: &str,
+        is_block: impl Fn(&str) -> bool,
+    ) -> Result<TaskPath, PathError> {
+        read(dir, DIR_SEPARATOR, &is_block)
+    }
+
+    pub fn template(&self) -> TaskPath {
+        TaskPath {
+            above: self.above.iter().map(Component::bare).collect(),
+            own: self.own.bare(),
+        }
+    }
+
+    pub fn parent(&self) -> Option<TaskPath> {
+        TaskPath::new(self.above.clone())
+    }
+
+    pub fn covering(&self) -> Vec<TaskPath> {
+        let mut covering = Vec::new();
+        if self.own.key.is_some() {
+            covering.push(self.unkeyed());
+        }
+        let mut above = self.parent();
+        while let Some(path) = above {
+            above = path.parent();
+            if path.own.key.is_some() {
+                let unkeyed = path.unkeyed();
+                covering.push(path);
+                covering.push(unkeyed);
+            } else {
+                covering.push(path);
+            }
+        }
+        covering
+    }
+
+    pub fn dir_name(&self) -> String {
+        self.joined(DIR_SEPARATOR, true)
+    }
+
+    fn unkeyed(&self) -> TaskPath {
+        TaskPath {
+            above: self.above.clone(),
+            own: self.own.bare(),
+        }
+    }
+
+    fn joined(&self, separator: &str, escaped: bool) -> String {
+        let mut out = String::new();
+        for (at, component) in self.components().enumerate() {
+            if at > 0 {
+                out.push_str(separator);
+            }
+            component.write(&mut out, escaped);
+        }
+        out
+    }
+}
+
+impl fmt::Display for TaskPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.joined(SEPARATOR, false))
+    }
+}
+
+fn read(
+    raw: &str,
+    separator: &str,
+    is_block: &dyn Fn(&str) -> bool,
+) -> Result<TaskPath, PathError> {
+    let escaped = separator == DIR_SEPARATOR;
+    let key_of = |text: &str| {
+        if escaped {
+            Key::from_text(&unescape_key(text))
+        } else {
+            Key::from_text(text)
+        }
+    };
+    let path = || raw.to_owned();
+    let mut components = Vec::new();
+    let mut template = String::new();
+    let mut rest = raw;
+    loop {
+        let end = [rest.find('['), rest.find(separator)]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        if name.is_empty() {
+            return Err(PathError::EmptyComponent { path: path() });
+        }
+        if !template.is_empty() {
+            template.push_str(SEPARATOR);
+        }
+        template.push_str(name);
+        if is_block(&template) {
+            let mut after = &rest[end..];
+            let mut key = None;
+            if let Some(open) = after.strip_prefix('[') {
+                let Some(close) = open.find(']') else {
+                    return Err(PathError::UnclosedKey {
+                        path: path(),
+                        component: template,
+                    });
+                };
+                let text = &open[..close];
+                if text.is_empty() {
+                    return Err(PathError::EmptyKey { path: path() });
+                }
+                if text.contains('[') {
+                    return Err(PathError::BracketInKey {
+                        path: path(),
+                        block: template,
+                    });
+                }
+                key = Some(key_of(text));
+                after = &open[close + 1..];
+            }
+            let component = Component {
+                name: name.to_owned(),
+                key,
+            };
+            if after.is_empty() {
+                return Ok(TaskPath {
+                    above: components,
+                    own: component,
+                });
+            }
+            components.push(component);
+            match after.strip_prefix(separator) {
+                Some(next) => rest = next,
+                None => {
+                    return Err(PathError::MissingSeparator {
+                        path: path(),
+                        block: template,
+                    });
+                }
+            }
+            continue;
+        }
+        let (name, key) = match rest.split_once('[') {
+            None => (rest, None),
+            Some((name, tail)) => match tail.strip_suffix(']') {
+                Some("") => {
+                    return Err(PathError::EmptyKey { path: path() });
+                }
+                Some(text) => (name, Some(key_of(text))),
+                None => {
+                    return Err(PathError::UnclosedKey {
+                        path: path(),
+                        component: template,
+                    });
+                }
+            },
+        };
+        if name.contains(separator) {
+            return Err(PathError::NotABlock {
+                path: path(),
+                task: template,
+            });
+        }
+        return Ok(TaskPath {
+            above: components,
+            own: Component {
+                name: name.to_owned(),
+                key,
+            },
+        });
+    }
+}
+
+/// The template paths of a plan's blocks, which a reader needs to split a path into components.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Blocks(BTreeSet<String>);
+
+impl Blocks {
+    pub fn of<'a>(templates: impl IntoIterator<Item = &'a str>) -> Blocks {
+        Blocks(templates.into_iter().map(str::to_owned).collect())
+    }
+
+    pub fn contains(&self, template: &str) -> bool {
+        self.0.contains(template)
+    }
+
+    pub fn template(&self, raw: &str) -> String {
+        self.parse(raw)
+            .map_or_else(|_| raw.to_owned(), |path| path.template().to_string())
+    }
+
+    pub fn parse(&self, raw: &str) -> Result<TaskPath, PathError> {
+        TaskPath::parse(raw, |template| self.contains(template))
+    }
+
+    pub fn from_admitted(tasks: &[PlanTaskWire], nested: &[PlanTaskWire]) -> Blocks {
+        Blocks(
+            tasks
+                .iter()
+                .chain(nested)
+                .filter(|task| task.kind == BLOCK_KIND)
+                .map(|task| task.name.clone())
+                .collect(),
+        )
+    }
+}
+
+impl FromIterator<TaskPath> for Blocks {
+    fn from_iter<T: IntoIterator<Item = TaskPath>>(iter: T) -> Self {
+        Blocks(iter.into_iter().map(|p| p.template().to_string()).collect())
+    }
+}
+
+pub fn count_spend<'a>(rows: impl IntoIterator<Item = (&'a str, f64)>, blocks: &Blocks) -> f64 {
+    let rows: Vec<(Option<TaskPath>, f64)> = rows
+        .into_iter()
+        .map(|(name, cost)| (blocks.parse(name).ok(), cost))
+        .collect();
+    let written: BTreeSet<&TaskPath> = rows.iter().filter_map(|(path, _)| path.as_ref()).collect();
+    rows.iter()
+        .filter(|(path, _)| {
+            path.as_ref().is_none_or(|path| {
+                !path
+                    .covering()
+                    .iter()
+                    .any(|covering| written.contains(covering))
+            })
+        })
+        .map(|(_, cost)| cost)
+        .sum()
+}
+
+/// What [`escape_key`] writes for each character it escapes; `.` only where it leads the key.
+const KEY_ESCAPES: [(char, &str); 5] = [
+    ('%', "%25"),
+    ('/', "%2F"),
+    ('\\', "%5C"),
+    ('\0', "%00"),
+    ('.', "%2E"),
+];
+
+/// A fan-out key as part of one path component. `%`, `/`, `\`, NUL, and a leading `.` become
+/// `%25`, `%2F`, `%5C`, `%00`, and `%2E`; every other character is kept. Every `%` in the result
+/// starts an escape, so two keys never escape to the same text.
+pub fn escape_key(key: &str) -> Cow<'_, str> {
+    if !key.starts_with('.') && !key.contains(['%', '/', '\\', '\0']) {
+        return Cow::Borrowed(key);
+    }
+    let mut escaped = String::with_capacity(key.len() + 6);
+    for (at, c) in key.char_indices() {
+        match KEY_ESCAPES.iter().find(|(raw, _)| *raw == c) {
+            Some((_, escape)) if c != '.' || at == 0 => escaped.push_str(escape),
+            _ => escaped.push(c),
+        }
+    }
+    Cow::Owned(escaped)
+}
+
+/// Undo [`escape_key`]. Every `%` it wrote starts one of [`KEY_ESCAPES`], so reading them left to
+/// right recovers the key exactly.
+pub fn unescape_key(escaped: &str) -> Cow<'_, str> {
+    if !escaped.contains('%') {
+        return Cow::Borrowed(escaped);
+    }
+    let mut key = String::with_capacity(escaped.len());
+    let mut rest = escaped;
+    while let Some(at) = rest.find('%') {
+        key.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        match KEY_ESCAPES
+            .iter()
+            .find(|(_, escape)| tail.starts_with(escape))
+        {
+            Some((raw, escape)) => {
+                key.push(*raw);
+                rest = &tail[escape.len()..];
+            }
+            None => {
+                key.push('%');
+                rest = &tail[1..];
+            }
+        }
+    }
+    key.push_str(rest);
+    Cow::Owned(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, HashSet};
+
+    use crate::path::{
+        Blocks, Component, Key, PathError, TaskPath, count_spend, escape_key, unescape_key,
+    };
+    use crate::session::PlanTaskWire;
+
+    fn nested() -> Blocks {
+        Blocks::of(["search", "search/screen"])
+    }
+
+    fn item(name: &str, key: &str) -> Component {
+        Component {
+            name: name.into(),
+            key: Some(Key::Item(key.into())),
+        }
+    }
+
+    fn round(name: &str, n: u32) -> Component {
+        Component {
+            name: name.into(),
+            key: Some(Key::Round(n)),
+        }
+    }
+
+    #[test]
+    fn a_path_with_no_blocks_reads_as_one_component() {
+        let flat = Blocks::default();
+        for (raw, own) in [
+            ("audit", Component::new("audit")),
+            ("audit[alpha]", item("audit", "alpha")),
+            ("fix[round-2]", round("fix", 2)),
+            ("audit[src/main.rs]", item("audit", "src/main.rs")),
+            ("audit[a]b]", item("audit", "a]b")),
+            ("audit[50%zz]", item("audit", "50%zz")),
+            ("x[round-0]", item("x", "round-0")),
+            ("x[round-02]", item("x", "round-02")),
+            ("x[round-4294967296]", item("x", "round-4294967296")),
+        ] {
+            let parsed = flat.parse(raw).unwrap();
+            assert_eq!(parsed, TaskPath::root(own.clone()), "{raw}");
+            assert_eq!(parsed.to_string(), raw);
+            assert_eq!(parsed.last(), &own);
+            assert_eq!(parsed.parent(), None);
+        }
+    }
+
+    #[test]
+    fn a_malformed_path_is_refused_naming_what_is_wrong() {
+        let flat = Blocks::default();
+        let nested = nested();
+        for (b, raw) in [
+            (&flat, ""),
+            (&flat, "[a]"),
+            (&nested, "search/"),
+            (&nested, "search//a"),
+        ] {
+            assert_eq!(
+                b.parse(raw),
+                Err(PathError::EmptyComponent { path: raw.into() }),
+                "{raw}"
+            );
+        }
+        for (b, raw) in [(&flat, "a[]"), (&nested, "search[]/x")] {
+            assert_eq!(
+                b.parse(raw),
+                Err(PathError::EmptyKey { path: raw.into() }),
+                "{raw}"
+            );
+        }
+        for (b, raw, component) in [
+            (&flat, "a[b", "a"),
+            (&flat, "a[b]c", "a"),
+            (&nested, "search[round-2", "search"),
+        ] {
+            assert_eq!(
+                b.parse(raw),
+                Err(PathError::UnclosedKey {
+                    path: raw.into(),
+                    component: component.into()
+                }),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            nested.parse("search[a[b]/x"),
+            Err(PathError::BracketInKey {
+                path: "search[a[b]/x".into(),
+                block: "search".into()
+            })
+        );
+        assert_eq!(
+            nested.parse("search[r]x"),
+            Err(PathError::MissingSeparator {
+                path: "search[r]x".into(),
+                block: "search".into()
+            })
+        );
+        for (b, raw, task) in [
+            (&flat, "a/b", "a"),
+            (&nested, "search[r]/a/b", "search/a"),
+            (&nested, "screen/trial", "screen"),
+        ] {
+            assert_eq!(
+                b.parse(raw),
+                Err(PathError::NotABlock {
+                    path: raw.into(),
+                    task: task.into()
+                }),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_through_blocks_splits_at_each_block_and_prints_back() {
+        let nested = nested();
+        for (raw, parts) in [
+            ("search", vec![Component::new("search")]),
+            (
+                "search[round-2]/screen[cfg-a]/trial",
+                vec![
+                    round("search", 2),
+                    item("screen", "cfg-a"),
+                    Component::new("trial"),
+                ],
+            ),
+            (
+                "search[round-1]/screen[cfg/a]",
+                vec![round("search", 1), item("screen", "cfg/a")],
+            ),
+            (
+                "search/screen/trial[x]y]",
+                vec![
+                    Component::new("search"),
+                    Component::new("screen"),
+                    item("trial", "x]y"),
+                ],
+            ),
+            (
+                "search[round-3]/fix[round-2]",
+                vec![round("search", 3), round("fix", 2)],
+            ),
+        ] {
+            let parsed = nested.parse(raw).unwrap();
+            assert_eq!(parsed, TaskPath::new(parts).unwrap(), "{raw}");
+            assert_eq!(parsed.to_string(), raw);
+        }
+
+        let asked = std::cell::RefCell::new(Vec::new());
+        let deep = TaskPath::parse("search[round-2]/screen[cfg-a]/trial[k]", |t| {
+            asked.borrow_mut().push(t.to_owned());
+            t == "search" || t == "search/screen"
+        })
+        .unwrap();
+        assert_eq!(
+            asked.into_inner(),
+            ["search", "search/screen", "search/screen/trial"]
+        );
+        assert_eq!(deep.template().to_string(), "search/screen/trial");
+        assert_eq!(
+            deep.parent().unwrap().to_string(),
+            "search[round-2]/screen[cfg-a]"
+        );
+        assert_eq!(
+            deep.parent().unwrap().parent().unwrap().to_string(),
+            "search[round-2]"
+        );
+        assert_eq!(deep.parent().unwrap().parent().unwrap().parent(), None);
+        assert_eq!(deep.components().count(), 3);
+        assert_eq!(TaskPath::new(Vec::new()), None);
+    }
+
+    #[test]
+    fn covering_rows_drop_trailing_components_or_the_last_key_or_both() {
+        let nested = nested();
+        for (raw, expected) in [
+            (
+                "search[round-2]/screen[cfg-a]/trial[k]",
+                &[
+                    "search[round-2]/screen[cfg-a]/trial",
+                    "search[round-2]/screen[cfg-a]",
+                    "search[round-2]/screen",
+                    "search[round-2]",
+                    "search",
+                ][..],
+            ),
+            ("search[round-2]/a", &["search[round-2]", "search"]),
+            ("audit[alpha]", &["audit"]),
+            ("audit", &[]),
+        ] {
+            let got: Vec<String> = nested
+                .parse(raw)
+                .unwrap()
+                .covering()
+                .iter()
+                .map(TaskPath::to_string)
+                .collect();
+            assert_eq!(got, expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn spend_counts_a_row_only_while_no_row_covering_it_is_written() {
+        let flat = Blocks::default();
+        let nested = nested();
+        let near = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "{got} != {want}");
+        near(count_spend([], &flat), 0.0);
+        near(count_spend([("a", 0.1), ("b", 0.2)], &flat), 0.3);
+        near(
+            count_spend(
+                [("audit[a]", 0.1), ("audit[b]", 0.2), ("audit", 0.3)],
+                &flat,
+            ),
+            0.3,
+        );
+        let revise = [
+            ("author[round-1]", 0.1),
+            ("repro[round-1]", 0.1),
+            ("author[round-2]", 0.1),
+            ("repro[round-2]", 0.1),
+        ];
+        near(
+            count_spend(revise.into_iter().chain([("author", 0.2)]), &flat),
+            0.4,
+        );
+        let r1 = [
+            ("search[round-1]/a", 0.1),
+            ("search[round-1]/screen[x]/trial", 0.2),
+            ("search[round-1]/screen[y]/trial", 0.4),
+        ];
+        near(count_spend(r1, &nested), 0.7);
+        near(
+            count_spend(
+                r1.into_iter().chain([
+                    ("search[round-1]/screen[x]", 0.2),
+                    ("search[round-1]/screen[y]", 0.4),
+                    ("search[round-1]/screen", 0.6),
+                ]),
+                &nested,
+            ),
+            0.7,
+        );
+        near(
+            count_spend(
+                r1.into_iter().chain([
+                    ("search[round-1]", 0.7),
+                    ("search[round-2]/a", 0.1),
+                    ("search[round-2]", 0.1),
+                    ("search", 0.8),
+                ]),
+                &nested,
+            ),
+            0.8,
+        );
+        near(
+            count_spend([("search[round-1", 0.5), ("search", 0.1)], &nested),
+            0.6,
+        );
+        near(count_spend([("a/b", 0.5), ("a", 0.1)], &flat), 0.6);
+        near(
+            count_spend([("a/b", 0.5), ("a", 0.1)], &Blocks::of(["a"])),
+            0.1,
+        );
+    }
+
+    #[test]
+    fn a_directory_is_one_component_that_reads_back_as_its_path() {
+        let nested = nested();
+        let keys = [
+            "a", "a/b", "a%2Fb", "%2F", "/", ".", "..", ".a", "a.b", "%", "%zz", "a\\b", "nul\0",
+            "round-1",
+        ];
+        let mut dirs = BTreeSet::new();
+        for (n, key) in keys.iter().enumerate() {
+            let inner = keys[(n + 3) % keys.len()];
+            for p in [
+                TaskPath::root(item("audit", key)),
+                TaskPath::new(vec![
+                    item("search", key),
+                    item("screen", inner),
+                    round("trial", u32::try_from(n).unwrap() + 1),
+                ])
+                .unwrap(),
+            ] {
+                let dir = p.dir_name();
+                assert!(
+                    !dir.contains(['/', '\\', '\0']) && !dir.starts_with('.'),
+                    "{dir}"
+                );
+                let read = TaskPath::from_dir_name(&dir, |t| nested.contains(t)).unwrap();
+                assert_eq!(read.to_string(), p.to_string(), "{dir}");
+                assert!(dirs.insert(dir), "{p}");
+            }
+        }
+        assert_eq!(
+            nested
+                .parse("search[a/b]/screen[.]/trial")
+                .unwrap()
+                .dir_name(),
+            "search[a%2Fb]%2Fscreen[%2E]%2Ftrial"
+        );
+        let flat = Blocks::default();
+        for (raw, dir) in [
+            ("audit", "audit"),
+            ("audit[llm-d/llm-d-router]", "audit[llm-d%2Fllm-d-router]"),
+            ("audit[..]", "audit[%2E.]"),
+            ("audit[50%]", "audit[50%25]"),
+        ] {
+            let p = flat.parse(raw).unwrap();
+            assert_eq!(p.dir_name(), dir);
+            assert_eq!(TaskPath::from_dir_name(dir, |_| false), Ok(p));
+        }
+        assert_eq!(
+            TaskPath::from_dir_name("a%2Fb", |_| false),
+            Err(PathError::NotABlock {
+                path: "a%2Fb".into(),
+                task: "a".into()
+            })
+        );
+        let p = TaskPath::from_dir_name("audit[50%zz]", |_| false).unwrap();
+        assert_eq!(p.last().key, Some(Key::Item("50%zz".into())));
+        assert_eq!(p.dir_name(), "audit[50%25zz]");
+    }
+
+    #[test]
+    fn every_short_key_escapes_to_text_of_its_own_and_back() {
+        let alphabet = ['a', '%', '2', 'F', '5', 'C', '0', 'E', '/', '\\', '\0', '.'];
+        let mut keys = vec![String::new()];
+        let mut frontier = vec![String::new()];
+        for _ in 0..3 {
+            frontier = frontier
+                .iter()
+                .flat_map(|p| alphabet.iter().map(move |c| format!("{p}{c}")))
+                .collect();
+            keys.extend(frontier.iter().cloned());
+        }
+        let mut seen = HashSet::new();
+        for key in &keys {
+            let escaped = escape_key(key);
+            assert_eq!(unescape_key(&escaped), key.as_str(), "{key:?}");
+            assert!(!escaped.contains(['/', '\\', '\0']) && !escaped.starts_with('.'));
+            assert!(escaped.match_indices('%').all(|(at, _)| {
+                ["%25", "%2F", "%5C", "%00", "%2E"]
+                    .iter()
+                    .any(|e| escaped[at..].starts_with(e))
+            }));
+            assert!(seen.insert(escaped.into_owned()), "{key:?}");
+        }
+        assert_eq!(seen.len(), 1 + 12 + 144 + 1728);
+    }
+
+    #[test]
+    fn the_admitted_plan_names_its_blocks_at_every_depth() {
+        let wire = |name: &str, kind: &str| PlanTaskWire {
+            name: name.into(),
+            kind: kind.into(),
+            ..PlanTaskWire::default()
+        };
+        let blocks = Blocks::from_admitted(
+            &[wire("search", "block"), wire("seed", "command")],
+            &[
+                wire("search/screen", "block"),
+                wire("search/screen/trial", "agent"),
+            ],
+        );
+        assert_eq!(blocks, nested());
+    }
+}

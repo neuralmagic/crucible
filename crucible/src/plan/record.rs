@@ -47,7 +47,11 @@ pub fn run_entry(
     let settled = results.get(name).filter(|r| {
         !matches!(
             r.blocked,
-            Some(BlockedReason::BudgetCeiling | BlockedReason::WallClockCeiling)
+            Some(
+                BlockedReason::BudgetCeiling
+                    | BlockedReason::WallClockCeiling
+                    | BlockedReason::DispatchCeiling
+            )
         )
     });
     HistoryEntry {
@@ -168,6 +172,22 @@ emits = ["verdict", "dirty"]
             )
             .status,
             Some(TaskStatus::Blocked)
+        );
+    }
+
+    #[test]
+    fn a_record_task_the_dispatch_ceiling_blocked_records_null_status_and_output() {
+        let plan = card_plan();
+        let card = TaskName::from("card");
+        let mut r = result(TaskStatus::Blocked, None);
+        r.blocked = Some(BlockedReason::DispatchCeiling);
+        assert_eq!(
+            run_entry(&plan, Some(&card), &BTreeMap::from([(card.clone(), r)])),
+            HistoryEntry {
+                task: "card".into(),
+                status: None,
+                output: None,
+            }
         );
     }
 

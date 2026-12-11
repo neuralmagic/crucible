@@ -396,7 +396,9 @@ impl TailScan {
             self.shutdown = None;
         }
         match ev {
-            SessionEvent::Shutdown { outcome, reason } => {
+            SessionEvent::Shutdown {
+                outcome, reason, ..
+            } => {
                 self.shutdown = Some((outcome.clone(), reason.clone()));
             }
             SessionEvent::Phase { phase, iter } => {
@@ -796,6 +798,7 @@ mod tests {
             events.push(SessionEvent::Shutdown {
                 outcome: token.into(),
                 reason: "r".into(),
+                dispatches: None,
             });
             let got = classify(&format!("clean-{token}"), &events);
             match &got.classification {
@@ -817,6 +820,7 @@ mod tests {
         events.push(SessionEvent::Shutdown {
             outcome: "stopped".into(),
             reason: "ctrl-c".into(),
+            dispatches: None,
         });
         events.push(SessionEvent::Note {
             msg: "resumed".into(),
@@ -944,6 +948,7 @@ mod tests {
                     command: String::new(),
                     optional: Vec::new(),
                     call: None,
+                    ..PlanTaskWire::default()
                 },
                 PlanTaskWire {
                     name: "measure".into(),
@@ -968,9 +973,11 @@ mod tests {
                     command: String::new(),
                     optional: Vec::new(),
                     call: None,
+                    ..PlanTaskWire::default()
                 },
             ],
             history_record: String::new(),
+            nested: Vec::new(),
         });
         let got = classify("plan-task", &events);
         match &got.classification {
@@ -994,6 +1001,7 @@ mod tests {
             budget_usd: 5.0,
             tasks: vec![],
             history_record: String::new(),
+            nested: Vec::new(),
         });
         events.push(row(1, "discard", 260.0));
         let got = classify("plan-closed", &events);
@@ -1022,6 +1030,7 @@ mod tests {
                 budget_usd: 5.0,
                 tasks: vec![],
                 history_record: String::new(),
+                nested: Vec::new(),
             },
         ];
         let got = classify("wide-phased", &events);
@@ -1045,6 +1054,7 @@ mod tests {
                 budget_usd: 5.0,
                 tasks: vec![],
                 history_record: String::new(),
+                nested: Vec::new(),
             },
         ];
         let got = classify("wide", &events);
@@ -1159,6 +1169,7 @@ mod tests {
         events.push(SessionEvent::Shutdown {
             outcome: "stopped".into(),
             reason: "stop signal received".into(),
+            dispatches: None,
         });
         let got = classify("stop-parked", &events);
         assert!(matches!(
@@ -1191,6 +1202,7 @@ mod tests {
             budget_usd: 5.0,
             tasks: vec![],
             history_record: String::new(),
+            nested: Vec::new(),
         });
         events.push(SessionEvent::ApprovalWait {
             handle: "h".into(),

@@ -408,6 +408,12 @@ kueue-task-e2e name loop_image kueue_image controller_image:
         TASKS=1 MAX_TIME=60m TIMEOUT_SECS=3600 LOOP_IMAGE={{loop_image}} KUEUE_IMAGE={{kueue_image}} \
         CONTROLLER_IMAGE={{controller_image}} scripts/kueue-e2e.sh
 
+# Run examples/blocks from a clean workspace: a loop, a mapped block, and a transient submit that
+# waits 30 s before its rerun.
+example-blocks:
+    rm -rf examples/blocks/workspace examples/blocks/state
+    cargo run -q -p crucible -- plan run --manifest examples/blocks/crucible.toml --max-cost 1 --max-time 5m
+
 # The verifier of examples/optimize-loop against real report, evidence and image files, and the
 # pack compiled in both variants.
 optimize-loop-test:

@@ -10,425 +10,41 @@
 //! stream stays deterministic regardless of completion order. Each lane of a batch is
 //! admitted against the ceilings as it starts; the cost ceiling stops only work that can spend.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroUsize;
+use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-
-use crate::crucible::Direction;
-use crate::deadline::{Bound, Deadline, RunCeiling};
+use crate::deadline::RunCeiling;
 use crate::diagram::IllegalTransition;
-use crate::plan::admission::{Admission, Refusal};
-use crate::plan::attempt::{AttemptOutcome, BatchItem, TransportFailure};
-use crate::plan::files::CapturedFiles;
-use crate::plan::history::SeriesHistory;
-use crate::plan::ir::{
-    COMPLETE_FIELD, Decider, FILES_INPUT, HISTORY_INPUT, ITEM_INPUT, ItemKey, Join, OUTCOME_INPUT,
-    PARAMS_INPUT, REASON_FIELD, REVISION_INPUT, ReviseLoop, Stage, Task, TaskKind, TaskName,
-    ValidPlan, aligned, declared_questions,
-};
-use crate::plan::machine::{
-    BlockedReason, PlanEvent, PlanMachine, TaskEvent, TaskMachine, TaskState,
-};
+use crate::plan::exec::frame::ROOT;
+use crate::plan::exec::halt::RunHalt;
+use crate::plan::exec::run_ledger::RunLedger;
+use crate::plan::exec::runnable::{runnable_paths, truncated_at};
+use crate::plan::exec::schedule::Schedule;
+use crate::plan::exec::types::Clock;
+use crate::plan::ir::{Task, ValidPlan};
+use crate::plan::machine::{PlanEvent, TaskEvent};
 use crate::plan::task_runner::TaskRunner;
-use crucible_contract::TransportCause;
-use crucible_contract::decision::{
-    Answer, CompiledQuestion, Decision, Label, NOUL_NO, NOUL_YES, Question, QuestionId,
+use crucible_contract::session::TaskStatus;
+
+mod block;
+mod dispatch;
+pub(crate) mod engine_settled;
+mod fanout;
+mod frame;
+mod halt;
+mod handler;
+mod inputs;
+mod revise;
+mod run_ledger;
+pub mod runnable;
+mod schedule;
+mod types;
+
+pub use crate::plan::exec::types::{
+    DEFAULT_DISPATCH_CEILING, Echo, ExecCfg, FanoutSummary, PlanExit, PlanOutcome, Prior,
+    Substrate, TaskResult, blocks_of, declared_completion, emits_violations, required_tasks_held,
+    row_task,
 };
-use crucible_contract::decision_request::{OpenRequest, RunEvidence};
-use crucible_contract::inference::{InferenceRole, ResolvedInference};
-use crucible_contract::session::{TaskRepair, TaskStatus};
-
-/// What the substrate can measure. Missing caps truncate the plan fail-closed.
-#[derive(Clone, Debug, Default)]
-pub struct Substrate {
-    pub caps: BTreeSet<String>,
-}
-
-impl Substrate {
-    /// `caps` plus the capabilities the run's inference bindings provide.
-    pub fn detecting(mut caps: BTreeSet<String>, inference: &ResolvedInference) -> Self {
-        if inference.binding(InferenceRole::Decision).is_some() {
-            caps.insert(crate::plan::ir::NEEDS_DECISION.to_owned());
-        }
-        Substrate { caps }
-    }
-
-    fn supports(&self, needs: &str) -> bool {
-        needs == "any" || self.caps.contains(needs)
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct ExecCfg<'a> {
-    /// Bounded auto-retry for transport failures (measured failures never retry).
-    pub transport_retries: u32,
-    /// How long the whole run may take. `None` means unbounded, which the scored loop
-    /// tolerates because an operator is watching it; a playbook must supply one.
-    pub wall_clock: Option<Duration>,
-    /// The launch series' earlier runs. `None` is a run in no series: a task that reads history
-    /// receives an empty list.
-    pub history: Option<&'a SeriesHistory>,
-    /// Whether a main-graph task returning `"complete": true` stops dispatch.
-    pub early_completion: bool,
-    /// What an interrupted run of this plan settled, spent, and took. Its results are terminal:
-    /// none of them dispatches again.
-    pub prior: Option<&'a Prior>,
-    /// Where human-decided routes open their requests. `None` leaves the `human` capability off.
-    pub decisions: Option<&'a dyn crate::plan::decide::DecisionDesk>,
-    /// How many lanes of one dispatch run at once. It bounds what lanes already in flight can
-    /// spend past the cost ceiling.
-    pub width: NonZeroUsize,
-    /// The session log each attempt is recorded in before it runs. `None` records nothing, which
-    /// a run that cannot resume wants.
-    pub journal: Option<&'a std::fs::File>,
-    /// Where each task's first start is noted, for its result's wall time.
-    pub clock: Option<&'a crate::plan::admission::TaskClock>,
-    /// The declared files this run's tasks captured. `None` is a run with no state directory:
-    /// nothing is staged and nothing is dropped.
-    pub files: Option<&'a CapturedFiles>,
-    /// What every task reads besides its dependencies' outputs. The loop's epilogue passes the
-    /// kept candidate under [`crate::plan::ir::KEPT_INPUT`].
-    pub run_inputs: Option<&'a BTreeMap<TaskName, Value>>,
-    pub calls: Option<&'a crate::plan::call_run::Controller>,
-}
-
-impl Default for ExecCfg<'_> {
-    fn default() -> Self {
-        ExecCfg {
-            transport_retries: 2,
-            wall_clock: None,
-            history: None,
-            early_completion: false,
-            prior: None,
-            decisions: None,
-            width: crate::plan::admission::DEFAULT_WIDTH,
-            journal: None,
-            clock: None,
-            files: None,
-            run_inputs: None,
-            calls: None,
-        }
-    }
-}
-
-/// What an interrupted run left in its session log.
-#[derive(Debug, Clone, Default)]
-pub struct Prior {
-    /// Every settled row: tasks of the plan, items of a mapped node, rounds of a revise loop.
-    pub results: BTreeMap<TaskName, TaskResult>,
-    /// The same names, in the order they settled.
-    pub order: Vec<TaskName>,
-    pub elapsed: Duration,
-    /// The run already logged its admitted graph.
-    pub admitted: bool,
-    /// The run already recorded its entry for the launch series.
-    pub recorded_history: bool,
-    /// The log ends in a shutdown: the run finished and there is nothing left to append.
-    pub shut_down: bool,
-    /// The rows a rerun reused, each with the run that settled it. Their spend was charged to
-    /// that run, not this one.
-    pub reused: BTreeMap<TaskName, String>,
-    /// What the attempts that started and never settled are charged, since their process died
-    /// before it could say what they spent.
-    pub reserved_usd: f64,
-    pub calls: BTreeMap<crate::plan::call_run::CallKey, crucible_contract::calls::CallId>,
-}
-
-impl Prior {
-    /// The settled rows in the order they settled, each with the task it names.
-    pub fn rows(&self, plan: &ValidPlan) -> Vec<(Task, &TaskResult)> {
-        self.order
-            .iter()
-            .filter_map(|name| Some((row_task(plan, name)?, self.results.get(name)?)))
-            .collect()
-    }
-
-    /// What the settled rows cost, plus what attempts that never settled are charged. A mapped
-    /// node's row and a revise loop's rows already total their items and rounds, so a task counts
-    /// its own row only when none of its items or rounds were logged.
-    pub fn spent_usd(&self) -> f64 {
-        let parents: BTreeSet<&str> = self
-            .results
-            .keys()
-            .filter_map(|name| name.instance_of().map(|(node, _)| node))
-            .collect();
-        self.results
-            .iter()
-            .filter(|(name, _)| name.instance_of().is_some() || !parents.contains(name.as_str()))
-            .filter(|(name, _)| !self.reused.contains_key(*name))
-            .map(|(_, r)| r.cost_usd)
-            .sum::<f64>()
-            + self.reserved_usd
-    }
-
-    /// What the rows a rerun reused had cost the runs that settled them.
-    pub fn reused_usd(&self) -> f64 {
-        Prior {
-            reused: BTreeMap::new(),
-            results: self
-                .results
-                .iter()
-                .filter(|(name, _)| self.reused.contains_key(*name))
-                .map(|(name, r)| (name.clone(), r.clone()))
-                .collect(),
-            ..Prior::default()
-        }
-        .spent_usd()
-    }
-}
-
-/// How long the run has been going: this process's own time plus whatever the process it took
-/// over from had already used.
-#[derive(Clone, Copy, Debug)]
-struct Clock {
-    started: Instant,
-    before: Duration,
-}
-
-impl Clock {
-    fn elapsed(&self) -> Duration {
-        self.before + self.started.elapsed()
-    }
-
-    fn past(&self, limit: Option<Duration>) -> bool {
-        limit.is_some_and(|limit| self.elapsed() >= limit)
-    }
-}
-
-impl ExecCfg<'_> {
-    /// Write what the run hands `t` besides its dependencies' outputs: the run inputs, and the
-    /// reserved history input when the task declares a depth.
-    fn add_run_inputs(&self, t: &Task, inputs: &mut BTreeMap<TaskName, Value>) {
-        if let Some(run_inputs) = self.run_inputs {
-            inputs.extend(run_inputs.iter().map(|(k, v)| (k.clone(), v.clone())));
-        }
-        let Some(depth) = t.history else { return };
-        let history = match self.history {
-            Some(history) => history.input(depth),
-            None => crate::plan::history::empty_input(),
-        };
-        inputs.insert(TaskName::reserved(HISTORY_INPUT), history);
-    }
-
-    fn drop_captured(&self, t: &Task) {
-        if let Some(files) = self.files {
-            files.drop(t);
-        }
-    }
-}
-
-impl TaskState {
-    /// The status a settled state reports; `None` while the task is still open.
-    pub fn status(self) -> Option<TaskStatus> {
-        Some(match self {
-            TaskState::Pass => TaskStatus::Pass,
-            TaskState::Fail => TaskStatus::Fail,
-            TaskState::Skipped => TaskStatus::Skipped,
-            TaskState::NotTaken => TaskStatus::NotTaken,
-            TaskState::Transport => TaskStatus::Transport,
-            TaskState::Blocked => TaskStatus::Blocked,
-            TaskState::Truncated => TaskStatus::Truncated,
-            TaskState::Pending | TaskState::Running | TaskState::Fanout | TaskState::Revising => {
-                return None;
-            }
-        })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct FanoutSummary {
-    pub instances: usize,
-    pub passed: usize,
-    pub failed: usize,
-    #[serde(default)]
-    pub not_taken: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct TaskResult {
-    pub status: TaskStatus,
-    pub attempts: u32,
-    pub cost_usd: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub output: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-    /// Present only on a mapped node. A node's single status cannot say "two of three survived",
-    /// which is exactly what a `join = "passed"` dependent needs to know, so the counts travel
-    /// with the result rather than being inferred from its output's shape.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fanout: Option<FanoutSummary>,
-    /// Present exactly when `status` is [`TaskStatus::Blocked`]; `note` is its `Display`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub blocked: Option<BlockedReason>,
-    /// Present exactly when `status` is [`TaskStatus::Transport`]: what the last attempt died on.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub transport: Option<TransportCause>,
-    /// The repair turns the settling attempt took. Their cost is part of `cost_usd`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub repairs: Vec<TaskRepair>,
-}
-
-impl TaskResult {
-    /// Whether anything downstream can be built on this result. A plain task contributes when
-    /// it passed; a mapped node contributes when any instance passed, which is what makes
-    /// `join = "passed"` mean the same thing over a fan-out as over a set of siblings.
-    fn contributed(&self) -> bool {
-        self.status == TaskStatus::Pass || self.fanout.as_ref().is_some_and(|f| f.passed > 0)
-    }
-}
-
-impl TaskResult {
-    fn blocked(reason: &BlockedReason) -> Self {
-        TaskResult {
-            blocked: Some(reason.clone()),
-            ..Self::undispatched(TaskStatus::Blocked, reason.to_string())
-        }
-    }
-
-    fn undispatched(status: TaskStatus, note: impl Into<String>) -> Self {
-        TaskResult {
-            status,
-            attempts: 0,
-            cost_usd: 0.0,
-            output: None,
-            note: Some(note.into()),
-            fanout: None,
-            blocked: None,
-            transport: None,
-            repairs: Vec::new(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum PlanExit {
-    Completed,
-    /// A required task can never run on this substrate; nothing was dispatched.
-    Truncated {
-        task: TaskName,
-    },
-    /// A required task failed; undispatched tasks were blocked.
-    ShortCircuit {
-        task: TaskName,
-    },
-    /// The budget ceiling was hit; undispatched tasks were blocked.
-    BudgetExceeded,
-    /// The wall-clock ceiling was reached; undispatched tasks were blocked.
-    TimeExceeded,
-    CompletedEarly {
-        task: TaskName,
-        reason: Option<String>,
-    },
-}
-
-/// Why the plan stopped dispatching, fixed on the first halt. Everything still pending settles
-/// as blocked on this reason.
-enum Halt {
-    ShortCircuit(TaskName),
-    Budget,
-    Time,
-}
-
-impl Halt {
-    fn exit(&self) -> PlanExit {
-        match self {
-            Halt::ShortCircuit(task) => PlanExit::ShortCircuit { task: task.clone() },
-            Halt::Budget => PlanExit::BudgetExceeded,
-            Halt::Time => PlanExit::TimeExceeded,
-        }
-    }
-
-    fn event(&self) -> PlanEvent {
-        match self {
-            Halt::ShortCircuit(_) => PlanEvent::RequiredTaskFailed,
-            Halt::Budget => PlanEvent::BudgetCeiling,
-            Halt::Time => PlanEvent::WallClockCeiling,
-        }
-    }
-
-    fn blocked(&self) -> BlockedReason {
-        match self {
-            Halt::ShortCircuit(task) => BlockedReason::RequiredTaskFailed(task.clone()),
-            Halt::Budget => BlockedReason::BudgetCeiling,
-            Halt::Time => BlockedReason::WallClockCeiling,
-        }
-    }
-
-    /// Whether this halt keeps a dispatch unit of `stage` from running. A short circuit spares
-    /// the epilogue that reports it, and the cost ceiling spares a unit that cannot spend, so the
-    /// run still collects and reports what it already paid for.
-    fn stops(&self, stage: Stage, spends: bool) -> bool {
-        match self {
-            Halt::ShortCircuit(_) => stage != Stage::Epilogue,
-            Halt::Budget => spends,
-            Halt::Time => true,
-        }
-    }
-}
-
-impl PlanExit {
-    /// The shutdown-outcome token this exit reports, in the vocabulary the shutdown event
-    /// carries. A run whose graph completed without passing every required task is still an
-    /// error, which the caller decides from the verdict rather than from the exit.
-    pub fn shutdown_token(&self) -> &'static str {
-        match self {
-            PlanExit::Completed => "finished",
-            PlanExit::BudgetExceeded | PlanExit::TimeExceeded => "budget",
-            PlanExit::Truncated { .. } | PlanExit::ShortCircuit { .. } => "error",
-            PlanExit::CompletedEarly { .. } => "complete",
-        }
-    }
-}
-
-pub struct PlanOutcome {
-    pub valid: bool,
-    pub exit: PlanExit,
-    pub spent_usd: f64,
-    pub results: BTreeMap<TaskName, TaskResult>,
-}
-
-/// The tasks that can run on this substrate. Runnability is transitive: `needs` satisfied and
-/// every dependency runnable. Computed for the whole plan before anything dispatches, so
-/// truncation costs zero spend; the CLI preview folds the same set so it can't drift.
-/// Every task reachable backwards from `task`, in topological order.
-///
-/// Declared files stage from every ancestor, not only direct dependencies: a pipeline whose
-/// third stage needs the first stage's artifact is the ordinary case, and requiring each hop to
-/// re-emit what it received would reproduce by hand the state files this replaces.
-fn ancestors<'a>(plan: &'a ValidPlan, task: &Task) -> Vec<&'a Task> {
-    let mut wanted: BTreeSet<&TaskName> = task.depends_on.iter().collect();
-    let mut found = Vec::new();
-    for candidate in plan.tasks_topo().collect::<Vec<_>>().into_iter().rev() {
-        if wanted.contains(&candidate.name) {
-            wanted.extend(candidate.depends_on.iter());
-            found.push(candidate);
-        }
-    }
-    found.reverse();
-    found
-}
-
-pub fn runnable_set<'a>(plan: &'a ValidPlan, substrate: &Substrate) -> BTreeSet<&'a TaskName> {
-    let mut runnable: BTreeSet<&TaskName> = BTreeSet::new();
-    for t in plan.tasks_topo() {
-        let deps_runnable = match t.join {
-            Join::All => t.depends_on.iter().all(|d| runnable.contains(d)),
-            // A lossy join remains runnable if any dependency can run.
-            Join::Passed => t.depends_on.iter().any(|d| runnable.contains(d)),
-            // A settled join imposes no runnability condition: a reporting tip stays reachable
-            // on a substrate that cannot run the half of the graph it reports on.
-            Join::Settled => true,
-        };
-        if substrate.supports(&t.needs) && deps_runnable {
-            runnable.insert(&t.name);
-        }
-    }
-    runnable
-}
 
 /// Execute a plan; report each terminal result in dispatch order.
 pub fn execute(
@@ -448,2685 +64,121 @@ pub fn execute(
     );
     let runner: &mut dyn TaskRunner = &mut with_calls;
     runner.prepare();
-    let runnable = runnable_set(plan, substrate);
+    let paths = runnable_paths(plan, substrate);
     let clock = Clock {
         started: Instant::now(),
         before: cfg.prior.map_or(Duration::ZERO, |prior| prior.elapsed),
     };
-    let mut ledger = Ledger {
-        results: BTreeMap::new(),
-        machines: BTreeMap::new(),
-        plan: PlanMachine::new(),
-        halted: None,
-        completed: None,
-        spent: 0.0,
-        budget: plan.plan().budget.usd,
+    let mut ledger = RunLedger::new(
+        plan.plan().budget.usd,
         clock,
-        run_ceiling: cfg
-            .wall_clock
+        cfg.wall_clock
             .and_then(|ceiling| RunCeiling::after(clock.started, ceiling, clock.before)),
-        files: cfg.files,
-        on_result: &mut on_result,
-    };
-    if let Some(t) = plan
-        .tasks_topo()
-        .find(|t| t.required && t.stage == Stage::Iteration && !runnable.contains(&t.name))
-    {
+        cfg.ensure_grace,
+        cfg.dispatch_ceiling.map_or(u64::MAX, NonZeroU64::get),
+        cfg.files,
+        &mut on_result,
+    );
+    if let Some(t) = truncated_at(plan, &paths) {
         // A truncated DAG can never produce an honest pass: fail fast, dispatch nothing.
         ledger.plan.advance(PlanEvent::RequiredTaskUnrunnable)?;
         for task in plan.tasks_topo() {
             ledger
-                .machine(&task.name)
+                .machine(ROOT, &task.name)?
                 .advance(TaskEvent::PlanTruncated)?;
             let r = TaskResult::undispatched(
                 TaskStatus::Truncated,
-                format!("required task {} unrunnable on this substrate", t.name),
+                format!("required task {t} unrunnable on this substrate"),
             );
             cfg.drop_captured(task);
             (ledger.on_result)(task, &r);
-            ledger.results.insert(task.name.clone(), r);
+            ledger.frame_mut(ROOT)?.results.insert(task.name.clone(), r);
         }
         return Ok(PlanOutcome {
             valid: false,
-            exit: PlanExit::Truncated {
-                task: t.name.clone(),
-            },
+            exit: PlanExit::Truncated { task: t },
             spent_usd: 0.0,
-            results: ledger.results,
+            results: ledger.into_results()?,
+            dispatches: 0,
         });
     }
     ledger.plan.advance(PlanEvent::Started)?;
 
-    let loops: Vec<ReviseLoop<'_>> = plan
-        .revise_loops()
-        .into_iter()
-        .filter(|l| l.body.iter().all(|t| runnable.contains(&t.name)))
-        .collect();
-    let loop_of: BTreeMap<&TaskName, &ReviseLoop<'_>> = loops
-        .iter()
-        .flat_map(|l| l.body.iter().map(move |t| (&t.name, l)))
-        .collect();
-    let unit_spends = |t: &Task| {
-        loop_of
-            .get(&t.name)
-            .map_or(t.task.spends(), |body| body.spends())
-    };
+    let schedule = Schedule::new(plan, cfg, paths);
     if let Some(prior) = cfg.prior {
-        ledger.results = prior.results.clone();
+        ledger.frame_mut(ROOT)?.results = prior
+            .rows_in("")
+            .map(|(name, r)| (name, r.clone()))
+            .collect();
         ledger.spent = prior.spent_usd();
-        replay(plan, prior, cfg.early_completion, &mut ledger)?;
+        ledger.dispatches = prior.dispatches;
+        ledger.rows = prior.results.keys().cloned().collect();
+        ledger.replay(plan, prior, cfg.early_completion)?;
         if ledger.spent > ledger.budget {
-            ledger.halt(Halt::Budget)?;
+            ledger.halt(RunHalt::Budget)?;
         }
     }
-
-    // Readiness scan: repeated topo passes. Each pass settles everything decidable
-    // without dispatch (halt-blocked, skipped, dep-failed, over-budget), then dispatches
-    // the first ready task and restarts, or, when the first ready task is
-    // isolation-marked, the whole simultaneously-ready isolated set as one batch. For a
-    // plan with no isolated tasks this reproduces the serial topo walk exactly.
-    // Human-decided routes waiting on their requests, by route: request id and when it was last
-    // polled. A parked route is neither dispatchable nor settled, so its dependents wait while
-    // everything independent of it keeps dispatching.
-    let mut parked: BTreeMap<TaskName, Parked> = BTreeMap::new();
-    loop {
-        let settled_before = ledger.results.len();
-        let mut dispatch: Vec<&Task> = Vec::new();
-        for t in plan.tasks_topo() {
-            if ledger.results.contains_key(&t.name) || parked.contains_key(&t.name) {
-                continue;
-            }
-            if ledger.completed.is_some() && t.stage == Stage::Iteration {
-                continue;
-            }
-            // An epilogue observes the settled main graph. Declaration order is not an
-            // ordering primitive, so an independent epilogue task must not race ahead of it.
-            if t.stage == Stage::Epilogue
-                && ledger.completed.is_none()
-                && plan.tasks_topo().any(|main| {
-                    main.stage == Stage::Iteration && !ledger.results.contains_key(&main.name)
-                })
-            {
-                continue;
-            }
-            let spends = unit_spends(t);
-            if let Some(halt) = &ledger.halted
-                && halt.stops(t.stage, spends)
-            {
-                let reason = halt.blocked();
-                // A node whose lanes an interrupted run partly settled folds them as the live
-                // run did.
-                let partial = fanout_items(t, &ledger.results).ok().filter(|keys| {
-                    keys.iter().any(|key| {
-                        ledger
-                            .results
-                            .contains_key(&TaskName::instance(&t.name, key))
-                    })
-                });
-                if let Some(keys) = partial {
-                    ledger.machine(&t.name).advance(TaskEvent::FannedOut)?;
-                    let mut settled = Vec::new();
-                    for key in keys {
-                        let instance = instance_task(t, &key);
-                        let r = match ledger.results.get(&instance.name) {
-                            Some(r) => r.clone(),
-                            None => {
-                                let r = TaskResult::blocked(&reason);
-                                ledger.record(
-                                    &instance,
-                                    r.clone(),
-                                    reason.event(),
-                                    Settles::Item,
-                                )?;
-                                r
-                            }
-                        };
-                        settled.push((key, r));
-                    }
-                    let folded = fold_instances(settled);
-                    let event = fold_event(folded.status);
-                    ledger.record(t, folded, event, Settles::Node)?;
-                    continue;
-                }
-                let r = TaskResult::blocked(&reason);
-                ledger.record(t, r, reason.event(), Settles::Node)?;
-                continue;
-            }
-            if !runnable.contains(&t.name) {
-                let r =
-                    TaskResult::undispatched(TaskStatus::Skipped, "unrunnable on this substrate");
-                ledger.record(t, r, TaskEvent::Unrunnable, Settles::Node)?;
-                continue;
-            }
-            if let Some(body) = loop_of.get(&t.name) {
-                // An interrupted run can have settled some of a loop's final rows and not the
-                // rest, so the loop is entered at its first unsettled task.
-                let ready = body
-                    .body
-                    .iter()
-                    .find(|b| !ledger.results.contains_key(&b.name))
-                    .is_some_and(|first| first.name == t.name)
-                    && body.body.iter().all(|b| {
-                        b.depends_on
-                            .iter()
-                            .all(|d| body.contains(d) || ledger.results.contains_key(d))
-                    });
-                if !ready {
-                    continue;
-                }
-                if dispatch.is_empty() {
-                    dispatch.push(t);
-                }
-                break;
-            }
-            if t.depends_on.iter().any(|d| !ledger.results.contains_key(d)) {
-                continue;
-            }
-            let per_element = per_element_deps(plan, t);
-            if let Some((event, note)) = not_taken(t, &ledger.results, &per_element) {
-                let r = TaskResult::undispatched(TaskStatus::NotTaken, note);
-                ledger.record(t, r, event, Settles::Node)?;
-                continue;
-            }
-            if !dependencies_allow(t, &ledger.results, &per_element) {
-                // Nothing runs on top of a failure (or a skip): advisory failures gate
-                // their dependents even though they never gate validity.
-                ledger.blocked(t, BlockedReason::DependencyDidNotPass, Settles::Node)?;
-                continue;
-            }
-            if spends && ledger.spent >= ledger.budget {
-                ledger.halt(Halt::Budget)?;
-                ledger.blocked(t, BlockedReason::BudgetCeiling, Settles::Node)?;
-                continue;
-            }
-            // Elapsed time is known continuously, unlike a cost total, so the ceiling is
-            // checked before every dispatch rather than after an attempt settles.
-            if ledger.clock.past(cfg.wall_clock) {
-                ledger.halt(Halt::Time)?;
-                ledger.blocked(t, BlockedReason::WallClockCeiling, Settles::Node)?;
-                continue;
-            }
-            if let TaskKind::Route {
-                questions,
-                decider: Decider::Human { review },
-            } = &t.task
-            {
-                ledger.machine(&t.name).advance(TaskEvent::Dispatched)?;
-                let run = RunEvidence {
-                    spent_usd: ledger.spent,
-                    elapsed_secs: ledger.clock.elapsed().as_secs(),
-                    max_cost_usd: ledger.budget,
-                    max_time_secs: cfg.wall_clock.map(|d| d.as_secs()),
-                };
-                match open_decision(
-                    plan,
-                    t,
-                    questions,
-                    review.as_deref(),
-                    &ledger.results,
-                    run,
-                    &ledger.clock,
-                    cfg,
-                ) {
-                    Opened::Parked(p) => {
-                        parked.insert(t.name.clone(), p);
-                    }
-                    Opened::Settled(r) => {
-                        let event = settled_event(&r);
-                        ledger.record(t, r, event, Settles::Node)?;
-                    }
-                }
-                continue;
-            }
-            if dispatch.is_empty() {
-                dispatch.push(t);
-                if t.over.is_some() {
-                    // A mapped task is dispatched alone: its own instances are the batch.
-                    break;
-                }
-                if t.isolation.is_none() {
-                    // Serial task: dispatch it alone, in strict topo position.
-                    break;
-                }
-                // Isolated: keep scanning for other ready isolated tasks to batch.
-            } else if t.isolation.is_some() {
-                dispatch.push(t);
-            } else {
-                // A serial task is a barrier after the ready isolated prefix.
-                break;
-            }
-        }
-        if let Some(halt) = &ledger.halted {
-            dispatch.retain(|t| !halt.stops(t.stage, unit_spends(t)));
-        }
-        if !parked.is_empty() {
-            // A run that halted, or whose wall-clock ceiling fell while a request was open, fails
-            // the waiting routes rather than answering them.
-            if ledger.halted.is_none() && ledger.clock.past(cfg.wall_clock) {
-                ledger.halt(Halt::Time)?;
-            }
-            let interval = cfg
-                .decisions
-                .map_or(Duration::from_secs(2), |desk| desk.interval());
-            let names: Vec<TaskName> = parked.keys().cloned().collect();
-            for name in names {
-                let Some(t) = plan.get(&name) else { continue };
-                let settled = match &ledger.halted {
-                    // The route is in flight, so it settles as a failure naming the halt, as
-                    // an attempt the ceiling terminates does.
-                    Some(halt) => Some((
-                        decision_failed(format!(
-                            "{} while the decision request was open",
-                            halt.blocked()
-                        )),
-                        TaskEvent::Failed,
-                    )),
-                    None => poll_decision(t, &mut parked, cfg, interval).map(|r| {
-                        let event = settled_event(&r);
-                        (r, event)
-                    }),
-                };
-                if let Some((r, event)) = settled {
-                    parked.remove(&name);
-                    ledger.record(t, r, event, Settles::Node)?;
-                }
-            }
-            if dispatch.is_empty() && ledger.results.len() == settled_before && !parked.is_empty() {
-                // Every runnable task waits on a request: wait for the next poll.
-                std::thread::sleep(interval);
-                continue;
-            }
-        }
-        let Some(first) = dispatch.first() else {
-            if ledger.results.len() > settled_before {
-                continue;
-            }
-            // Nothing dispatchable and nothing left to settle: done.
-            break;
-        };
-
-        if let Some(body) = loop_of.get(&first.name).copied() {
-            run_loop(body, plan, cfg, runner, &mut ledger)?;
-            continue;
-        }
-
-        // Every dispatched task is staged, in its own right and with its own ancestors: batched
-        // isolated tasks do not share an ancestor set, and a task with no producers still has to
-        // say so, or the previous dispatch's inputs are still lying there when it runs.
-        //
-        // A settled entry's `files` key is read off this list, so the list is built first.
-        let mut refused = None;
-        let mut producers_for: BTreeMap<TaskName, Vec<Task>> = BTreeMap::new();
-        let mut inputs_for_dispatch: BTreeMap<TaskName, BTreeMap<TaskName, Value>> =
-            BTreeMap::new();
-        for t in &dispatch {
-            let producers = file_producers(plan, t, &ledger.results, cfg.files);
-            let mut inputs = inputs_for(plan, t, &ledger.results, &producers);
-            cfg.add_run_inputs(t, &mut inputs);
-            if t.stage == Stage::Epilogue {
-                inputs.insert(
-                    TaskName::reserved(OUTCOME_INPUT),
-                    main_graph_outcome(plan, &ledger.results, &ledger.exit(), &producers),
-                );
-            }
-            inputs_for_dispatch.insert(t.name.clone(), inputs);
-            let staged: Vec<&Task> = producers.iter().collect();
-            if let Err(why) = runner.stage(t, &staged) {
-                refused = Some((*t, why));
-                break;
-            }
-            producers_for.insert(t.name.clone(), producers);
-        }
-        if let Some((t, why)) = refused {
-            ledger.blocked(t, BlockedReason::StagingRefused(why), Settles::Node)?;
-            continue;
-        }
-
-        if let Some(node) = dispatch.first().filter(|t| t.over.is_some()) {
-            let node = *node;
-            let base = inputs_for_dispatch.remove(&node.name).unwrap_or_default();
-            match fanout_items(node, &ledger.results) {
-                Err(why) => {
-                    let r = TaskResult {
-                        status: TaskStatus::Fail,
-                        attempts: 1,
-                        cost_usd: 0.0,
-                        output: None,
-                        note: Some(why),
-                        fanout: None,
-                        blocked: None,
-                        transport: None,
-                        repairs: Vec::new(),
-                    };
-                    ledger.record(node, r, TaskEvent::FanoutItemsInvalid, Settles::Node)?;
-                }
-                Ok(keys) => {
-                    let instances: Vec<Task> =
-                        keys.iter().map(|key| instance_task(node, key)).collect();
-                    // An instance an interrupted run already settled keeps that result and is
-                    // not dispatched again.
-                    let mut folded: BTreeMap<&TaskName, TaskResult> = instances
-                        .iter()
-                        .filter_map(|instance| {
-                            Some((&instance.name, ledger.results.get(&instance.name)?.clone()))
-                        })
-                        .collect();
-                    // An instance is staged under its own name: it runs in its own root, and
-                    // the node itself never runs.
-                    let producers: Vec<&Task> = producers_for
-                        .get(&node.name)
-                        .map(|producers| producers.iter().collect())
-                        .unwrap_or_default();
-                    let aligned_deps = per_element_deps(plan, node);
-                    let refused = instances
-                        .iter()
-                        .zip(&keys)
-                        .filter(|(instance, _)| !folded.contains_key(&instance.name))
-                        .find_map(|(instance, key)| {
-                            let own: Vec<&Task> = producers
-                                .iter()
-                                .copied()
-                                .filter(|p| {
-                                    aligned_deps.iter().all(|d| {
-                                        !p.name.is_instance_of(d)
-                                            || p.name == TaskName::instance(d, key)
-                                    })
-                                })
-                                .collect();
-                            runner.stage(instance, &own).err()
-                        });
-                    if let Some(why) = refused {
-                        ledger.blocked(node, BlockedReason::StagingRefused(why), Settles::Node)?;
-                        continue;
-                    }
-                    ledger.machine(&node.name).advance(TaskEvent::FannedOut)?;
-                    let per_element = aligned_deps;
-                    let staged: &[Task] = producers_for
-                        .get(&node.name)
-                        .map(Vec::as_slice)
-                        .unwrap_or_default();
-                    // An instance its aligned dependencies gate, whose keyed inputs do not
-                    // narrow, or that an output-decided route answers settles here, undispatched.
-                    let mut prepared: BTreeMap<TaskName, BTreeMap<TaskName, Value>> =
-                        BTreeMap::new();
-                    let mut unparsed: BTreeMap<TaskName, Vec<String>> = BTreeMap::new();
-                    for (instance, key) in instances.iter().zip(&keys) {
-                        if folded.contains_key(&instance.name) {
-                            continue;
-                        }
-                        let settled_here =
-                            match instance_gate(node, key, &ledger.results, &per_element) {
-                                Some(gated) => Some(gated),
-                                None => match instance_inputs(
-                                    node,
-                                    key,
-                                    &base,
-                                    &ledger.results,
-                                    &per_element,
-                                    staged,
-                                ) {
-                                    Err(note) => Some((measured_failure(note), TaskEvent::Failed)),
-                                    Ok(mut inputs) => match &node.task {
-                                        TaskKind::Route {
-                                            questions,
-                                            decider: Decider::Output { task: source },
-                                        } => {
-                                            let read = if per_element.contains(source) {
-                                                &inputs
-                                            } else {
-                                                &base
-                                            };
-                                            let r = match declared_questions(&node.name, questions)
-                                            {
-                                                Ok(questions) => decide_instance(
-                                                    &questions,
-                                                    source,
-                                                    key,
-                                                    read,
-                                                    &per_element,
-                                                    node.join,
-                                                ),
-                                                Err(e) => measured_failure(e.to_string()),
-                                            };
-                                            let event = if r.status == TaskStatus::Pass {
-                                                TaskEvent::Passed
-                                            } else {
-                                                TaskEvent::Failed
-                                            };
-                                            Some((r, event))
-                                        }
-                                        _ => {
-                                            if let Some((files, bad)) = route_files(
-                                                node,
-                                                Some(key),
-                                                &per_element,
-                                                staged,
-                                                cfg.files,
-                                            ) {
-                                                inputs
-                                                    .insert(TaskName::reserved(FILES_INPUT), files);
-                                                unparsed.insert(instance.name.clone(), bad);
-                                            }
-                                            prepared.insert(instance.name.clone(), inputs);
-                                            None
-                                        }
-                                    },
-                                },
-                            };
-                        if let Some((r, event)) = settled_here {
-                            if r.attempts > 0 {
-                                ledger
-                                    .machine(&instance.name)
-                                    .advance(TaskEvent::Dispatched)?;
-                            }
-                            ledger.record(instance, r.clone(), event, Settles::Item)?;
-                            folded.insert(&instance.name, r);
-                        }
-                    }
-                    let item_inputs =
-                        |name: &TaskName| prepared.get(name).cloned().unwrap_or_default();
-                    let noted = |name: &TaskName, mut result: TaskResult| {
-                        note_unparsed(
-                            &mut result,
-                            unparsed.get(name).map(Vec::as_slice).unwrap_or_default(),
-                        );
-                        result
-                    };
-                    // Each instance settles in its own right, so a reader sees one row per item
-                    // rather than one row standing for all of them.
-                    let mut settled: Vec<(ItemKey, TaskResult)> = Vec::new();
-                    if node.isolation.is_some() || matches!(node.task, TaskKind::Call { .. }) {
-                        let batch: Vec<BatchItem<'_>> = instances
-                            .iter()
-                            .zip(&keys)
-                            .filter(|(task, _)| !folded.contains_key(&task.name))
-                            .map(|(task, _)| BatchItem {
-                                task,
-                                attempt: 1,
-                                inputs: item_inputs(&task.name),
-                            })
-                            .collect();
-                        let (batch_results, overrun) =
-                            run_batch_with_retries(batch, cfg, runner, &mut ledger);
-                        ledger.overrun(node.stage, overrun)?;
-                        let mut live = batch_results.into_iter();
-                        for (instance, key) in instances.iter().zip(&keys) {
-                            if let Some(result) = folded.get(&instance.name) {
-                                settled.push((key.clone(), result.clone()));
-                                continue;
-                            }
-                            let Some((task, result, event)) = live.next() else {
-                                break;
-                            };
-                            let result = if result.attempts > 0 {
-                                ledger.machine(&task.name).advance(TaskEvent::Dispatched)?;
-                                let result = noted(&task.name, result);
-                                runner.settled(task, result.status == TaskStatus::Pass);
-                                result
-                            } else {
-                                result
-                            };
-                            settled.push((key.clone(), result.clone()));
-                            ledger.record(task, result, event, Settles::Item)?;
-                        }
-                    } else {
-                        // Instances of a shared-workspace node are one serial task each: they
-                        // write the same tree and the same result file, so the next one is not
-                        // dispatched until this one has settled.
-                        for (instance, key) in instances.iter().zip(&keys) {
-                            if let Some(result) = folded.get(&instance.name) {
-                                settled.push((key.clone(), result.clone()));
-                                continue;
-                            }
-                            let spends = node.task.spends();
-                            if spends && ledger.spent >= ledger.budget {
-                                ledger.halt(Halt::Budget)?;
-                            } else if ledger.clock.past(cfg.wall_clock) {
-                                ledger.halt(Halt::Time)?;
-                            }
-                            if let Some(halt) = ledger
-                                .halted
-                                .as_ref()
-                                .filter(|halt| halt.stops(node.stage, spends))
-                            {
-                                let reason = halt.blocked();
-                                let r = TaskResult::blocked(&reason);
-                                settled.push((key.clone(), r.clone()));
-                                ledger.record(instance, r, reason.event(), Settles::Item)?;
-                                continue;
-                            }
-                            let (result, event, overrun) = run_one(
-                                instance,
-                                item_inputs(&instance.name),
-                                cfg,
-                                runner,
-                                &mut ledger,
-                            );
-                            ledger.overrun(node.stage, overrun)?;
-                            let result = if result.attempts > 0 {
-                                ledger
-                                    .machine(&instance.name)
-                                    .advance(TaskEvent::Dispatched)?;
-                                let result = noted(&instance.name, result);
-                                runner.settled(instance, result.status == TaskStatus::Pass);
-                                result
-                            } else {
-                                result
-                            };
-                            settled.push((key.clone(), result.clone()));
-                            ledger.record(instance, result, event, Settles::Item)?;
-                        }
-                    }
-                    let folded = fold_instances(settled);
-                    let event = fold_event(folded.status);
-                    ledger.record(node, folded, event, Settles::Node)?;
-                }
-            }
-        } else if dispatch.len() == 1 {
-            let t = first;
-            let mut inputs = inputs_for_dispatch.remove(&t.name).unwrap_or_default();
-            let staged = producers_for
-                .get(&t.name)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let unparsed = match route_files(t, None, &BTreeSet::new(), staged, cfg.files) {
-                Some((files, unparsed)) => {
-                    inputs.insert(TaskName::reserved(FILES_INPUT), files);
-                    unparsed
-                }
-                None => Vec::new(),
-            };
-            let (result, event, overrun) = match &t.task {
-                TaskKind::TopK { k, direction } => {
-                    ledger.machine(&t.name).advance(TaskEvent::Dispatched)?;
-                    let reduced = reduce_top_k(&inputs, *k, *direction);
-                    let event = if reduced.status == TaskStatus::Pass {
-                        TaskEvent::Passed
-                    } else {
-                        TaskEvent::Failed
-                    };
-                    (reduced, event, Overrun::default())
-                }
-                TaskKind::Route {
-                    questions,
-                    decider: Decider::Output { task: source },
-                } => {
-                    ledger.machine(&t.name).advance(TaskEvent::Dispatched)?;
-                    let decided = match declared_questions(&t.name, questions) {
-                        Ok(questions) => decide_from_output(&inputs, &questions, source),
-                        Err(e) => measured_failure(e.to_string()),
-                    };
-                    let event = if decided.status == TaskStatus::Pass {
-                        TaskEvent::Passed
-                    } else {
-                        TaskEvent::Failed
-                    };
-                    (decided, event, Overrun::default())
-                }
-                TaskKind::Route {
-                    decider: Decider::Model { .. } | Decider::Human { .. },
-                    ..
-                }
-                | TaskKind::Agent { .. }
-                | TaskKind::Command { .. }
-                | TaskKind::Evaluate { .. }
-                | TaskKind::Report { .. }
-                | TaskKind::Call { .. }
-                | TaskKind::Engine { .. } => {
-                    let dispatched = run_one(t, inputs, cfg, runner, &mut ledger);
-                    if dispatched.0.attempts > 0 {
-                        ledger.machine(&t.name).advance(TaskEvent::Dispatched)?;
-                    }
-                    dispatched
-                }
-            };
-            let mut result = result;
-            note_unparsed(&mut result, &unparsed);
-            ledger.overrun(t.stage, overrun)?;
-            let engine_settled = matches!(
-                t.task,
-                TaskKind::TopK { .. }
-                    | TaskKind::Route {
-                        decider: Decider::Output { .. },
-                        ..
-                    }
-            );
-            if engine_settled || result.attempts > 0 {
-                runner.settled(t, result.status == TaskStatus::Pass);
-            }
-            ledger.record(t, result, event, Settles::Node)?;
-        } else {
-            // A concurrent batch of independent isolated tasks; results are recorded in
-            // declaration order regardless of completion order, so the event stream
-            // stays deterministic.
-            let batch: Vec<BatchItem<'_>> = dispatch
-                .iter()
-                .map(|t| BatchItem {
-                    task: t,
-                    attempt: 1,
-                    inputs: inputs_for_dispatch.remove(&t.name).unwrap_or_default(),
-                })
-                .collect();
-            let (batch_results, overrun) = run_batch_with_retries(batch, cfg, runner, &mut ledger);
-            ledger.overrun(first.stage, overrun)?;
-            for (t, result, event) in batch_results {
-                if result.attempts > 0 {
-                    ledger.machine(&t.name).advance(TaskEvent::Dispatched)?;
-                    runner.settled(t, result.status == TaskStatus::Pass);
-                }
-                ledger.record(t, result, event, Settles::Node)?;
-            }
-        }
-        if cfg.early_completion && ledger.completed.is_none() {
-            let mut settled_now: Vec<(&Task, &TaskName)> = Vec::new();
-            for t in dispatch.iter().filter(|t| t.stage == Stage::Iteration) {
-                if t.over.is_some() {
-                    settled_now.extend(
-                        ledger
-                            .results
-                            .keys()
-                            .filter(|n| n.is_instance_of(&t.name))
-                            .map(|n| (*t, n)),
-                    );
-                }
-                settled_now.push((*t, &t.name));
-            }
-            if let Some(completion) = completion_among(&ledger.results, &settled_now) {
-                ledger.complete(completion)?;
-            }
-        }
-    }
+    schedule.run(runner, &mut ledger)?;
 
     ledger.plan.advance(PlanEvent::Settled)?;
     let exit = ledger.exit();
-    let ceiling = matches!(ledger.halted, Some(Halt::Budget | Halt::Time));
+    let ceiling = ledger.halt.is_some();
+    let completed = ledger.concluded(ROOT);
+    let spent_usd = ledger.spent;
+    let dispatches = ledger.dispatches;
+    let results = ledger.into_results()?;
     let valid = !ceiling
         && matches!(exit, PlanExit::Completed | PlanExit::CompletedEarly { .. })
-        && required_tasks_held(plan, |name| match ledger.results.get(name) {
+        && required_tasks_held(plan, |name| match results.get(name) {
             Some(r) => Some(r.status),
-            None => ledger.completed.is_some().then_some(TaskStatus::NotTaken),
+            None => completed.then_some(TaskStatus::NotTaken),
         });
     Ok(PlanOutcome {
         valid,
         exit,
-        spent_usd: ledger.spent,
-        results: ledger.results,
+        spent_usd,
+        results,
+        dispatches,
     })
-}
-
-/// Whether every required main-graph task passed or was not taken. With a completed exit this is
-/// the run's verdict; advisory results, epilogue tasks, and captured failure sets do not enter it.
-pub fn required_tasks_held(
-    plan: &ValidPlan,
-    status: impl Fn(&TaskName) -> Option<TaskStatus>,
-) -> bool {
-    plan.tasks_topo()
-        .filter(|t| t.required && t.stage == Stage::Iteration)
-        .all(|t| {
-            matches!(
-                status(&t.name),
-                Some(TaskStatus::Pass | TaskStatus::NotTaken)
-            )
-        })
-}
-
-/// The run ceilings one dispatch ran past: spend beyond the budget, or an attempt the runner
-/// killed at the run's wall-clock ceiling rather than at its own limit. A killed epilogue attempt
-/// does not halt the run: the main graph already settled how it ended.
-#[derive(Clone, Copy, Debug, Default)]
-struct Overrun {
-    budget: bool,
-    time: bool,
-}
-
-impl Overrun {
-    fn of(outcome: &AttemptOutcome) -> Self {
-        Overrun {
-            budget: false,
-            time: matches!(
-                outcome,
-                AttemptOutcome::TimedOut(Deadline {
-                    bound: Bound::Run(_),
-                    ..
-                })
-            ),
-        }
-    }
-
-    fn refused(&mut self, refusal: Refusal) {
-        match refusal {
-            Refusal::CostCeiling => self.budget = true,
-            Refusal::WallClockCeiling => self.time = true,
-        }
-    }
-}
-
-struct Completion {
-    task: TaskName,
-    reason: Option<String>,
-}
-
-/// The reason `task` gave for ending the run early, when its passing result declares
-/// completion and its kind may end a run ([`TaskKind::may_complete_early`]).
-pub fn declared_completion(task: &Task, r: &TaskResult) -> Option<Option<String>> {
-    if r.status != TaskStatus::Pass || !task.task.may_complete_early() {
-        return None;
-    }
-    let output = r.output.as_ref()?.as_object()?;
-    (output.get(COMPLETE_FIELD) == Some(&Value::Bool(true))).then(|| {
-        output
-            .get(REASON_FIELD)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    })
-}
-
-/// The first of `settled` whose result declares completion. Each row is named with the task
-/// whose kind decides whether it may.
-fn completion_among(
-    results: &BTreeMap<TaskName, TaskResult>,
-    settled: &[(&Task, &TaskName)],
-) -> Option<Completion> {
-    settled.iter().find_map(|(task, name)| {
-        let reason = declared_completion(task, results.get(*name)?)?;
-        Some(Completion {
-            task: (*name).clone(),
-            reason,
-        })
-    })
-}
-
-/// The note a passing result carries when its task declared completion and its kind may not end
-/// a run. The run continues as if it had not.
-fn refused_completion(task: &Task, r: &TaskResult) -> Option<String> {
-    let declared = r.status == TaskStatus::Pass
-        && !task.task.may_complete_early()
-        && r.output.as_ref().and_then(|o| o.get(COMPLETE_FIELD)) == Some(&Value::Bool(true));
-    declared.then(|| {
-        format!(
-            "{} task {} declared \"{COMPLETE_FIELD}\": true, which only a command or evaluate task \
-             may do; the run continues",
-            task.task.label(),
-            task.name
-        )
-    })
-}
-
-/// Record on `r` that `task` declared a completion its kind may not, when the run honours early
-/// completion at all.
-fn note_refused_completion(cfg: ExecCfg<'_>, task: &Task, r: &mut TaskResult) {
-    if cfg.early_completion
-        && let Some(note) = refused_completion(task, r)
-    {
-        r.note = Some(note);
-    }
-}
-
-/// Settle one task's machine on its result: the retries its attempts imply, then the event
-/// that ends it, which must land on the status the result carries.
-fn settle(
-    machine: &mut TaskMachine,
-    r: &TaskResult,
-    event: TaskEvent,
-) -> Result<(), IllegalTransition> {
-    for _ in 1..r.attempts {
-        machine.advance(TaskEvent::TransportRetried)?;
-    }
-    let state = machine.advance(event)?;
-    if state.status() != Some(r.status) {
-        return Err(IllegalTransition {
-            machine: "task",
-            from: format!("{state:?}"),
-            event: format!("{event:?} settling as {:?}", r.status),
-        });
-    }
-    Ok(())
-}
-
-/// Which producers' declared files are staged into `t` for this dispatch.
-///
-/// A passing ancestor contributes, as it always has. A direct dependency that settled failing
-/// contributes to a consumer joining `settled`, and to no one else: staging a failed
-/// grandparent's evidence into a consumer that has no envelope entry for it would read as the
-/// grandparent having passed.
-///
-/// A mapped ancestor is expanded into one stand-in per contributing instance, so a consumer is
-/// handed `inputs/node[key]/<declared>` and the runner never has to know what `over` is.
-fn file_producers(
-    plan: &ValidPlan,
-    t: &Task,
-    results: &BTreeMap<TaskName, TaskResult>,
-    files: Option<&CapturedFiles>,
-) -> Vec<Task> {
-    let epilogue = t.stage == Stage::Epilogue;
-    let contributes = |node: &Task, candidate: &Task, r: &TaskResult| match r.status {
-        TaskStatus::Pass => true,
-        TaskStatus::Fail => {
-            let reads_failures = (t.join == Join::Settled && t.depends_on.contains(&node.name))
-                || (epilogue && node.stage == Stage::Iteration);
-            reads_failures && files.is_some_and(|files| files.has(&candidate.name))
-        }
-        _ => false,
-    };
-    let main_graph = plan
-        .tasks_topo()
-        .filter(|p| epilogue && p.stage == Stage::Iteration);
-    let mut producers: Vec<Task> = Vec::new();
-    for p in main_graph.chain(ancestors(plan, t)) {
-        if p.emits_files.is_empty() {
-            continue;
-        }
-        if p.over.is_some() {
-            for (name, r) in results
-                .iter()
-                .filter(|(name, _)| name.is_instance_of(&p.name))
-            {
-                let instance = Task {
-                    name: name.clone(),
-                    over: None,
-                    max_fanout: None,
-                    when: None,
-                    revise: None,
-                    ..p.clone()
-                };
-                if contributes(p, &instance, r) {
-                    producers.push(instance);
-                }
-            }
-        } else if let Some(r) = results.get(&p.name)
-            && contributes(p, p, r)
-        {
-            producers.push(p.clone());
-        }
-    }
-    producers
-}
-
-/// What a dispatched task reads, as JSON: its dependencies' contributions and, for a command or
-/// evaluate task, the plan's bound parameters under [`PARAMS_INPUT`].
-fn inputs_for(
-    plan: &ValidPlan,
-    t: &Task,
-    results: &BTreeMap<TaskName, TaskResult>,
-    staged: &[Task],
-) -> BTreeMap<TaskName, Value> {
-    let mut inputs = dependency_inputs(plan, t, results, staged);
-    if matches!(
-        t.task,
-        TaskKind::Command { .. } | TaskKind::Evaluate { .. } | TaskKind::Call { .. }
-    ) {
-        let params = plan
-            .plan()
-            .params
-            .iter()
-            .map(|(name, value)| (name.clone(), value.json()))
-            .collect();
-        inputs.insert(TaskName::reserved(PARAMS_INPUT), Value::Object(params));
-    }
-    inputs
-}
-
-/// What a dispatched task reads from its dependencies, as JSON.
-///
-/// Under `all` and `passed` a dependency contributes its output directly, under its own name. A
-/// failure keeps its output, so the selection is by status; a mapped node is exempt, because a
-/// fold that settled `Fail` is what `join = "passed"` reduces over.
-///
-/// Under `settled` every declared dependency contributes one entry carrying its status, note,
-/// output and staged-file flag, whatever it settled as. `staged` is the producer list this
-/// dispatch is about to hand the runner, which is what makes the `files` flag mean "staged for
-/// this consumer, in this run".
-fn dependency_inputs(
-    plan: &ValidPlan,
-    t: &Task,
-    results: &BTreeMap<TaskName, TaskResult>,
-    staged: &[Task],
-) -> BTreeMap<TaskName, Value> {
-    if t.join != Join::Settled {
-        return t
-            .depends_on
-            .iter()
-            .filter_map(|d| {
-                results
-                    .get(d)
-                    .filter(|r| !(r.status == TaskStatus::NotTaken && t.optional.contains(d)))
-                    .filter(|r| {
-                        r.fanout.is_some()
-                            || matches!(r.status, TaskStatus::Pass | TaskStatus::Skipped)
-                    })
-                    .and_then(|r| r.output.clone())
-                    .map(|v| (d.clone(), v))
-            })
-            .collect();
-    }
-    t.depends_on
-        .iter()
-        .filter_map(|d| {
-            let entry = settled_node_entry(plan, d, results, staged)?;
-            Some((d.clone(), Value::Object(entry)))
-        })
-        .collect()
-}
-
-fn settled_node_entry(
-    plan: &ValidPlan,
-    node: &TaskName,
-    results: &BTreeMap<TaskName, TaskResult>,
-    staged: &[Task],
-) -> Option<serde_json::Map<String, Value>> {
-    let r = results.get(node)?;
-    let mut entry = settled_entry(r, node_staged(staged, node));
-    if plan.get(node).is_some_and(|t| t.over.is_some()) {
-        let per_instance: serde_json::Map<String, Value> = results
-            .iter()
-            .filter_map(|(name, r)| {
-                let (_, key) = name.instance_of().filter(|(n, _)| *n == node.0)?;
-                let files = staged.iter().any(|p| &p.name == name);
-                Some((key.to_owned(), Value::Object(settled_entry(r, files))))
-            })
-            .collect();
-        entry.insert("per_instance".to_string(), Value::Object(per_instance));
-    }
-    Some(entry)
-}
-
-fn node_staged(staged: &[Task], node: &TaskName) -> bool {
-    staged
-        .iter()
-        .any(|p| &p.name == node || p.name.is_instance_of(node))
-}
-
-/// One dependency's entry in a settled join's inputs. The entry carries the output rather than
-/// being it, so a consumer cannot read a failed dependency's reading without stepping past its
-/// status.
-fn settled_entry(r: &TaskResult, files: bool) -> serde_json::Map<String, Value> {
-    let mut entry = serde_json::Map::new();
-    entry.insert("status".to_string(), Value::from(r.status.as_str()));
-    entry.insert(
-        "note".to_string(),
-        r.note.clone().map_or(Value::Null, Value::String),
-    );
-    entry.insert(
-        "output".to_string(),
-        r.output.clone().unwrap_or(Value::Null),
-    );
-    entry.insert("files".to_string(), Value::Bool(files));
-    entry
-}
-
-/// What an epilogue task is told about the run it reports on: how dispatch ended, and one entry
-/// per settled main-graph task. An epilogue task has no dependencies to read, so this is the
-/// only channel by which it learns what happened.
-fn main_graph_outcome(
-    plan: &ValidPlan,
-    results: &BTreeMap<TaskName, TaskResult>,
-    exit: &PlanExit,
-    staged: &[Task],
-) -> Value {
-    let tasks: serde_json::Map<String, Value> = plan
-        .tasks_topo()
-        .filter(|t| t.stage == Stage::Iteration)
-        .filter_map(|t| {
-            let entry = settled_node_entry(plan, &t.name, results, staged)?;
-            Some((t.name.0.clone(), Value::Object(entry)))
-        })
-        .collect();
-    serde_json::json!({
-        "exit": exit.shutdown_token(),
-        "tasks": Value::Object(tasks),
-    })
-}
-
-/// Read the items a mapped task fans out over, or say why it cannot.
-fn fanout_items(
-    node: &Task,
-    results: &BTreeMap<TaskName, TaskResult>,
-) -> Result<Vec<ItemKey>, String> {
-    let Some(reference) = node.over.as_ref() else {
-        return Err("not a mapped task".to_string());
-    };
-    let bound = node.max_fanout.unwrap_or(0) as usize;
-    // A failure keeps its output, and a list read off a failed discovery is not a list.
-    let produced = results
-        .get(&reference.task)
-        .filter(|r| r.status == TaskStatus::Pass)
-        .and_then(|r| r.output.as_ref())
-        .ok_or_else(|| format!("{} produced no output to map over", reference.task))?;
-    let list = produced
-        .get(&reference.field.0)
-        .ok_or_else(|| format!("{reference} is absent from what {} emitted", reference.task))?
-        .as_array()
-        .ok_or_else(|| format!("{reference} is not a list"))?;
-    if list.len() > bound {
-        return Err(format!(
-            "{reference} has {} items; max_fanout is {bound}. A discovery that returns more than \
-             expected is a fact about the discovery, not a licence to run wider",
-            list.len()
-        ));
-    }
-    let mut keys: Vec<ItemKey> = Vec::with_capacity(list.len());
-    for (position, item) in list.iter().enumerate() {
-        let key = item.as_str().ok_or_else(|| {
-            format!("{reference}[{position}] is not a string; a mapped item is its own key")
-        })?;
-        let key = ItemKey::new(key).map_err(|why| {
-            format!("{reference}[{position}] = {key:?} cannot name an instance: {why}")
-        })?;
-        if keys.contains(&key) {
-            return Err(format!(
-                "{reference} repeats {:?}; two instances cannot share a key",
-                key.as_str()
-            ));
-        }
-        keys.push(key);
-    }
-    Ok(keys)
-}
-
-/// Everything the executor settles as it walks the plan: each task's result and cursor, the
-/// plan's cursor, the halt and early completion fixed so far, and what the run has spent.
-struct Ledger<'a> {
-    results: BTreeMap<TaskName, TaskResult>,
-    machines: BTreeMap<TaskName, TaskMachine>,
-    plan: PlanMachine,
-    halted: Option<Halt>,
-    completed: Option<Completion>,
-    spent: f64,
-    budget: f64,
-    clock: Clock,
-    run_ceiling: Option<RunCeiling>,
-    files: Option<&'a CapturedFiles>,
-    on_result: &'a mut dyn FnMut(&Task, &TaskResult),
-}
-
-/// What a recorded result settles: a node of the graph, whose failure can short-circuit the
-/// plan, or one item of a node (a mapped instance, a revise round), whose failure folds into the
-/// node's result and gates nothing by itself. Both are reported: a reader wants the row per item.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Settles {
-    Node,
-    Item,
-}
-
-impl Ledger<'_> {
-    fn machine(&mut self, name: &TaskName) -> &mut TaskMachine {
-        self.machines.entry(name.clone()).or_default()
-    }
-
-    /// Settle `t` on `r`: advance its cursor, drop a file set it did not earn, report it, and
-    /// short-circuit the plan when a required node failed.
-    fn record(
-        &mut self,
-        t: &Task,
-        r: TaskResult,
-        event: TaskEvent,
-        settles: Settles,
-    ) -> Result<(), IllegalTransition> {
-        settle(self.machine(&t.name), &r, event)?;
-        let failed = !matches!(r.status, TaskStatus::Pass | TaskStatus::NotTaken);
-        if matches!(
-            r.status,
-            TaskStatus::Skipped
-                | TaskStatus::NotTaken
-                | TaskStatus::Transport
-                | TaskStatus::Blocked
-        ) && let Some(files) = self.files
-        {
-            files.drop(t);
-        }
-        (self.on_result)(t, &r);
-        self.results.insert(t.name.clone(), r);
-        if settles == Settles::Node && failed && t.required && t.stage == Stage::Iteration {
-            self.halt(Halt::ShortCircuit(t.name.clone()))?;
-        }
-        Ok(())
-    }
-
-    /// Settle `t` blocked on `reason`, undispatched.
-    fn blocked(
-        &mut self,
-        t: &Task,
-        reason: BlockedReason,
-        settles: Settles,
-    ) -> Result<(), IllegalTransition> {
-        let event = reason.event();
-        self.record(t, TaskResult::blocked(&reason), event, settles)
-    }
-
-    /// Fix the plan's exit on its first halt; later ceilings do not change how it ended.
-    fn halt(&mut self, halt: Halt) -> Result<(), IllegalTransition> {
-        if self.halted.is_some() {
-            return Ok(());
-        }
-        self.plan.advance(halt.event())?;
-        self.halted = Some(halt);
-        Ok(())
-    }
-
-    /// Halt on the ceilings one dispatch of `stage` ran past.
-    fn overrun(&mut self, stage: Stage, overrun: Overrun) -> Result<(), IllegalTransition> {
-        if overrun.budget {
-            self.halt(Halt::Budget)?;
-        }
-        if overrun.time && stage == Stage::Iteration {
-            self.halt(Halt::Time)?;
-        }
-        Ok(())
-    }
-
-    fn complete(&mut self, completion: Completion) -> Result<(), IllegalTransition> {
-        self.plan.advance(PlanEvent::EarlyCompletion)?;
-        self.completed = Some(completion);
-        Ok(())
-    }
-
-    /// The ceiling a unit about to dispatch has reached. Only a unit that can spend is held to
-    /// the cost ceiling.
-    fn ceiling_reached(&self, wall_clock: Option<Duration>, spends: bool) -> Option<Halt> {
-        if spends && self.spent >= self.budget {
-            Some(Halt::Budget)
-        } else if self.clock.past(wall_clock) {
-            Some(Halt::Time)
-        } else {
-            None
-        }
-    }
-
-    /// How the plan ended, as fixed so far.
-    fn exit(&self) -> PlanExit {
-        match (&self.completed, &self.halted) {
-            (Some(c), _) => PlanExit::CompletedEarly {
-                task: c.task.clone(),
-                reason: c.reason.clone(),
-            },
-            (None, Some(halt)) => halt.exit(),
-            (None, None) => PlanExit::Completed,
-        }
-    }
-}
-
-struct RoundRow<'a> {
-    task: &'a Task,
-    result: TaskResult,
-    event: TaskEvent,
-}
-
-fn run_loop(
-    body: &ReviseLoop<'_>,
-    plan: &ValidPlan,
-    cfg: ExecCfg<'_>,
-    runner: &mut dyn TaskRunner,
-    ledger: &mut Ledger<'_>,
-) -> Result<(), IllegalTransition> {
-    let reviewer = body.reviewer;
-    let spends = body.spends();
-    let mut view = ledger.results.clone();
-    let mut rounds: Vec<Vec<RoundRow<'_>>> = Vec::new();
-    // A round an interrupted run settled is replayed from its rows rather than run again.
-    let prior_rounds = ledger.results.clone();
-    let folded = |t: &Task, round: u32| ledger_round(&prior_rounds, t, round);
-    let resumed = |round: u32| body.body.iter().any(|t| folded(t, round).is_some());
-    let mut entered = resumed(1);
-    if entered {
-        for b in body
-            .body
-            .iter()
-            .filter(|b| !ledger.results.contains_key(&b.name))
-        {
-            ledger
-                .machines
-                .entry(b.name.clone())
-                .or_default()
-                .advance(TaskEvent::RoundsStarted)?;
-        }
-    }
-    for round in 1..=body.max_rounds {
-        let verdict = rounds
-            .last()
-            .and_then(|rows| rows.iter().find(|row| row.task.name == reviewer.name))
-            .map(|row| row.result.clone());
-        if verdict.is_some() && !resumed(round) {
-            if ledger
-                .halted
-                .as_ref()
-                .is_some_and(|halt| halt.stops(reviewer.stage, spends))
-            {
-                break;
-            }
-            if let Some(halt) = ledger.ceiling_reached(cfg.wall_clock, spends) {
-                ledger.halt(halt)?;
-                break;
-            }
-        }
-        let mut rows: Vec<RoundRow<'_>> = Vec::new();
-        let mut pending: Vec<usize> = Vec::new();
-        let mut stopped = false;
-        for t in body.body.iter().copied() {
-            if let Some(result) = folded(t, round) {
-                stopped |= cfg.early_completion
-                    && t.stage == Stage::Iteration
-                    && t.name != reviewer.name
-                    && declared_completion(t, &result).is_some();
-                view.insert(t.name.clone(), result.clone());
-                rows.push(RoundRow {
-                    task: t,
-                    event: rounds_event(result.status),
-                    result,
-                });
-                if stopped {
-                    break;
-                }
-                continue;
-            }
-            let halted = ledger
-                .halted
-                .as_ref()
-                .filter(|halt| halt.stops(t.stage, spends));
-            let settled = if let Some(halt) = halted {
-                let reason = halt.blocked();
-                Err((TaskResult::blocked(&reason), reason.event()))
-            } else if let Some((event, note)) = not_taken(t, &view, &BTreeSet::new()) {
-                Err((TaskResult::undispatched(TaskStatus::NotTaken, note), event))
-            } else if !dependencies_allow(t, &view, &BTreeSet::new()) {
-                let reason = BlockedReason::DependencyDidNotPass;
-                Err((TaskResult::blocked(&reason), reason.event()))
-            } else if let Some(halt) = ledger.ceiling_reached(cfg.wall_clock, spends) {
-                let reason = halt.blocked();
-                ledger.halt(halt)?;
-                Err((TaskResult::blocked(&reason), reason.event()))
-            } else {
-                Ok(())
-            };
-            let (result, event) = match settled {
-                Err((result, event)) => (result, event),
-                Ok(()) => {
-                    let is_target = t.name != reviewer.name;
-                    let mut producers = file_producers(plan, t, &view, ledger.files);
-                    let review_files = is_target
-                        && verdict.is_some()
-                        && ledger.files.is_some_and(|files| files.has(&reviewer.name));
-                    if review_files {
-                        producers.push(reviewer.clone());
-                    }
-                    let staged: Vec<&Task> = producers.iter().collect();
-                    match runner.stage(t, &staged) {
-                        Err(why) => {
-                            let reason = BlockedReason::StagingRefused(why);
-                            (TaskResult::blocked(&reason), reason.event())
-                        }
-                        Ok(()) => {
-                            let mut inputs = inputs_for(plan, t, &view, &producers);
-                            cfg.add_run_inputs(t, &mut inputs);
-                            if t.stage == Stage::Epilogue {
-                                inputs.insert(
-                                    TaskName::reserved(OUTCOME_INPUT),
-                                    main_graph_outcome(plan, &view, &ledger.exit(), &producers),
-                                );
-                            }
-                            if let Some(verdict) = verdict.as_ref().filter(|_| is_target) {
-                                inputs.insert(
-                                    TaskName::reserved(REVISION_INPUT),
-                                    serde_json::json!({
-                                        "round": round,
-                                        "max_rounds": body.max_rounds,
-                                        "reviewer": reviewer.name.0,
-                                        "review": Value::Object(settled_entry(verdict, review_files)),
-                                    }),
-                                );
-                            }
-                            if !entered {
-                                entered = true;
-                                for b in &body.body {
-                                    ledger
-                                        .machines
-                                        .entry(b.name.clone())
-                                        .or_default()
-                                        .advance(TaskEvent::RoundsStarted)?;
-                                }
-                                for row in pending.drain(..).map(|i| &rows[i]) {
-                                    ledger.record(
-                                        &round_task(row.task, round),
-                                        row.result.clone(),
-                                        row.event,
-                                        Settles::Item,
-                                    )?;
-                                }
-                            }
-                            let name = round_task(t, round);
-                            let (result, event, overrun) = run_one(t, inputs, cfg, runner, ledger);
-                            ledger.overrun(t.stage, overrun)?;
-                            if result.attempts > 0 {
-                                ledger
-                                    .machines
-                                    .entry(name.name.clone())
-                                    .or_default()
-                                    .advance(TaskEvent::Dispatched)?;
-                                runner.settled(t, result.status == TaskStatus::Pass);
-                            }
-                            if cfg.early_completion
-                                && t.stage == Stage::Iteration
-                                && t.name != reviewer.name
-                                && declared_completion(t, &result).is_some()
-                            {
-                                stopped = true;
-                            }
-                            (result, event)
-                        }
-                    }
-                }
-            };
-            view.insert(t.name.clone(), result.clone());
-            if entered {
-                ledger.record(&round_task(t, round), result.clone(), event, Settles::Item)?;
-            } else {
-                pending.push(rows.len());
-            }
-            rows.push(RoundRow {
-                task: t,
-                result,
-                event,
-            });
-            if stopped {
-                break;
-            }
-        }
-        let again = rows
-            .iter()
-            .any(|row| row.task.name == reviewer.name && row.result.status == TaskStatus::Fail);
-        rounds.push(rows);
-        if stopped || !again {
-            break;
-        }
-    }
-    let Some(last) = rounds.last() else {
-        return Ok(());
-    };
-    for row in last
-        .iter()
-        .filter(|row| !prior_rounds.contains_key(&row.task.name))
-    {
-        let (result, event) = if entered {
-            let cost_usd = rounds
-                .iter()
-                .flatten()
-                .filter(|r| r.task.name == row.task.name)
-                .map(|r| r.result.cost_usd)
-                .sum();
-            let folded = TaskResult {
-                attempts: row.result.attempts.min(1),
-                cost_usd,
-                ..row.result.clone()
-            };
-            let event = rounds_event(folded.status);
-            (folded, event)
-        } else {
-            (row.result.clone(), row.event)
-        };
-        ledger.record(row.task, result, event, Settles::Node)?;
-    }
-    if cfg.early_completion && ledger.completed.is_none() {
-        let names: Vec<(&Task, &TaskName)> = last
-            .iter()
-            .filter(|row| row.task.stage == Stage::Iteration)
-            .map(|row| (row.task, &row.task.name))
-            .collect();
-        if let Some(completion) = completion_among(&ledger.results, &names) {
-            ledger.complete(completion)?;
-        }
-    }
-    Ok(())
-}
-
-/// One round of a revise loop, as the task it runs as.
-fn round_task(t: &Task, round: u32) -> Task {
-    Task {
-        name: TaskName::round(&t.name, round),
-        revise: None,
-        ..t.clone()
-    }
-}
-
-fn ledger_round(
-    results: &BTreeMap<TaskName, TaskResult>,
-    t: &Task,
-    round: u32,
-) -> Option<TaskResult> {
-    results.get(&TaskName::round(&t.name, round)).cloned()
-}
-
-/// One item of a mapped node, as the task it runs as.
-fn instance_task(node: &Task, key: &ItemKey) -> Task {
-    Task {
-        name: TaskName::instance(&node.name, key),
-        emits_files: node.emits_files.clone(),
-        over: None,
-        max_fanout: None,
-        when: None,
-        revise: None,
-        ..node.clone()
-    }
-}
-
-/// The task a settled row names: a task of the plan, one item of a mapped node, or one round of
-/// a revise loop. `None` for a name the plan cannot have produced.
-pub fn row_task(plan: &ValidPlan, name: &TaskName) -> Option<Task> {
-    if let Some(task) = plan.get(name) {
-        return Some(task.clone());
-    }
-    let (_, key) = name.instance_of()?;
-    let node = plan.get(&name.node())?;
-    let round = key
-        .strip_prefix("round-")
-        .and_then(|round| round.parse::<u32>().ok())
-        .filter(|round| *round >= 1);
-    let in_loop = plan
-        .revise_loops()
-        .iter()
-        .find(|l| l.body.iter().any(|t| t.name == node.name))
-        .map(|l| l.max_rounds);
-    match (round, in_loop, &node.over) {
-        (Some(round), Some(max_rounds), _) if round <= max_rounds => Some(round_task(node, round)),
-        (_, None, Some(_)) => Some(instance_task(node, &ItemKey::new(key).ok()?)),
-        _ => None,
-    }
-}
-
-/// What an interrupted run's settled results already decided about the plan as a whole: the halt
-/// it stopped on and the early completion it concluded on. Halts first, because the live run
-/// applied them as each result settled and checked for completion only once its batch had.
-fn replay(
-    plan: &ValidPlan,
-    prior: &Prior,
-    early_completion: bool,
-    ledger: &mut Ledger<'_>,
-) -> Result<(), IllegalTransition> {
-    let settled: Vec<(&Task, &TaskResult)> = prior
-        .order
-        .iter()
-        .filter_map(|name| Some((plan.get(name)?, prior.results.get(name)?)))
-        .collect();
-    for name in &prior.order {
-        let Some(r) = prior.results.get(name) else {
-            continue;
-        };
-        match r.blocked {
-            Some(BlockedReason::BudgetCeiling) => ledger.halt(Halt::Budget)?,
-            Some(BlockedReason::WallClockCeiling) => ledger.halt(Halt::Time)?,
-            _ => {}
-        }
-        let Some(t) = plan.get(name) else {
-            continue;
-        };
-        let failed = !matches!(r.status, TaskStatus::Pass | TaskStatus::NotTaken);
-        if failed && t.required && t.stage == Stage::Iteration {
-            ledger.halt(Halt::ShortCircuit(t.name.clone()))?;
-        }
-    }
-    if !early_completion {
-        return Ok(());
-    }
-    let completion = settled.iter().find_map(|(t, r)| {
-        (t.stage == Stage::Iteration).then_some(())?;
-        Some(Completion {
-            task: t.name.clone(),
-            reason: declared_completion(t, r)?,
-        })
-    });
-    match completion {
-        Some(completion) => ledger.complete(completion),
-        None => Ok(()),
-    }
-}
-
-fn rounds_event(status: TaskStatus) -> TaskEvent {
-    match status {
-        TaskStatus::Pass => TaskEvent::RoundsPassed,
-        TaskStatus::Fail => TaskEvent::RoundsFailed,
-        TaskStatus::Skipped => TaskEvent::RoundsSkipped,
-        TaskStatus::Transport => TaskEvent::RoundsTransport,
-        TaskStatus::NotTaken => TaskEvent::RoundsNotTaken,
-        TaskStatus::Blocked | TaskStatus::Truncated => TaskEvent::RoundsBlocked,
-    }
-}
-
-/// Whether `t`'s join lets it dispatch on its dependencies' settled results.
-/// `per_element` dependencies are judged per instance by [`instance_gate`], not here.
-fn dependencies_allow(
-    t: &Task,
-    results: &BTreeMap<TaskName, TaskResult>,
-    per_element: &BTreeSet<TaskName>,
-) -> bool {
-    match t.join {
-        Join::All => t
-            .depends_on
-            .iter()
-            .filter(|d| !per_element.contains(*d))
-            .all(|d| {
-                results
-                    .get(d)
-                    .is_some_and(|r| satisfies_all(t, d, r.status))
-            }),
-        Join::Passed if !per_element.is_empty() => true,
-        // Only passing outputs feed a lossy join. A mapped node contributes when any of its
-        // instances passed, so a fan-out reads the same as a set of siblings.
-        Join::Passed => t
-            .depends_on
-            .iter()
-            .any(|d| results.get(d).is_some_and(TaskResult::contributed)),
-        // Every dependency already holds a result by the caller's guard, so terminality is
-        // established and no status blocks the dispatch.
-        Join::Settled => true,
-    }
-}
-
-/// Whether dependency `d`, settled as `status`, lets `t` dispatch under `join = "all"`.
-fn satisfies_all(t: &Task, d: &TaskName, status: TaskStatus) -> bool {
-    match status {
-        TaskStatus::Pass => true,
-        TaskStatus::NotTaken => t.optional.contains(d),
-        _ => false,
-    }
-}
-
-/// The event a fan-out node settles on, given the status its instances folded to.
-fn fold_event(status: TaskStatus) -> TaskEvent {
-    match status {
-        TaskStatus::Pass => TaskEvent::InstancesPassed,
-        TaskStatus::NotTaken => TaskEvent::InstancesNotTaken,
-        _ => TaskEvent::InstancesFailed,
-    }
-}
-
-/// Fold what the instances did into the one result the graph sees for the node.
-///
-/// The node is required or advisory as a whole, so every instance has to pass for it to pass. A
-/// dependent that wants whatever survived says so with `join = "passed"`, which is the vocabulary
-/// that already exists; a fan-out needs no join of its own.
-fn fold_instances(settled: Vec<(ItemKey, TaskResult)>) -> TaskResult {
-    let count = |status: TaskStatus| settled.iter().filter(|(_, r)| r.status == status).count();
-    let passed = count(TaskStatus::Pass);
-    let not_taken = count(TaskStatus::NotTaken);
-    let failed = settled.len() - passed - not_taken;
-    let cost: f64 = settled.iter().map(|(_, r)| r.cost_usd).sum();
-    // Only passing instances feed a downstream join. A failed instance contributed nothing, and
-    // a null under its key reads as "it ran and found nothing", which is a different claim.
-    let outputs: serde_json::Map<String, Value> = settled
-        .iter()
-        .filter(|(_, r)| r.status == TaskStatus::Pass)
-        .map(|(key, r)| (key.to_string(), r.output.clone().unwrap_or(Value::Null)))
-        .collect();
-    let note = (failed > 0).then(|| {
-        let names: Vec<&str> = settled
-            .iter()
-            .filter(|(_, r)| !matches!(r.status, TaskStatus::Pass | TaskStatus::NotTaken))
-            .map(|(key, _)| key.as_str())
-            .collect();
-        format!(
-            "{failed} of {} instances failed: {}",
-            settled.len(),
-            names.join(", ")
-        )
-    });
-    let status = if failed > 0 {
-        TaskStatus::Fail
-    } else if !settled.is_empty() && passed == 0 {
-        TaskStatus::NotTaken
-    } else {
-        TaskStatus::Pass
-    };
-    TaskResult {
-        blocked: None,
-        transport: None,
-        status,
-        attempts: 1,
-        cost_usd: cost,
-        output: Some(serde_json::json!({
-            "instances": settled.len(),
-            "passed": passed,
-            "failed": failed,
-            "not_taken": not_taken,
-            "outputs": Value::Object(outputs),
-        })),
-        note,
-        fanout: Some(FanoutSummary {
-            instances: settled.len(),
-            passed,
-            failed,
-            not_taken,
-        }),
-        repairs: Vec::new(),
-    }
-}
-
-/// Declared-output check: a passing attempt whose JSON lacks a promised field is a
-/// measured failure at the producing task, not a mystery downstream.
-fn enforce_emits(task: &Task, outcome: AttemptOutcome) -> AttemptOutcome {
-    // Declared fields are owed by a passing attempt only, so a task that settled itself skipped or
-    // failed is read before they are checked: checking them would turn an honest skip into a
-    // spurious failure and would replace a task's own verdict with a drift complaint.
-    let value = match outcome.settle_declared() {
-        AttemptOutcome::Pass(value) => value,
-        other => return other,
-    };
-    match emits_violation(&task.emits, &value) {
-        None => AttemptOutcome::Pass(value),
-        Some(note) => AttemptOutcome::Fail {
-            note,
-            output: Some(value),
-        },
-    }
-}
-
-/// The first way a passing output breaks its declared emits: a missing field, or a field whose
-/// value is not of its declared type.
-fn emits_violation(emits: &crate::plan::ir::Emits, value: &Value) -> Option<String> {
-    emits_violations(emits, value, Echo::Label)
-        .into_iter()
-        .next()
-}
-
-/// Whether a violation note may repeat the label a field held.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Echo {
-    Label,
-    Masked,
-}
-
-/// Every way a passing output breaks its declared emits, in field order.
-pub fn emits_violations(emits: &crate::plan::ir::Emits, value: &Value, echo: Echo) -> Vec<String> {
-    emits
-        .fields()
-        .into_iter()
-        .filter_map(|(field, ty)| {
-            let Some(found) = value.get(&field.0) else {
-                return Some(format!("output missing declared field {:?}", field.0));
-            };
-            let ty = ty.filter(|ty| !ty.admits(found))?;
-            if let Some(why) = ty.link_refusal(found) {
-                return Some(format!("output field {:?} declared {ty}: {why}", field.0));
-            }
-            if let crucible_contract::emits::FieldType::Schema(schema) = ty
-                && let Some(why) = schema.refusal(found)
-            {
-                return Some(format!(
-                    "output field {:?} does not match its schema: {why}",
-                    field.0
-                ));
-            }
-            Some(match (ty, found, echo) {
-                (
-                    crucible_contract::emits::FieldType::OneOf(_),
-                    Value::String(label),
-                    Echo::Label,
-                ) => {
-                    format!("output field {:?} is {label:?}, declared {ty}", field.0)
-                }
-                (crucible_contract::emits::FieldType::OneOf(_), Value::String(_), Echo::Masked) => {
-                    format!(
-                        "output field {:?} is a string outside its labels, declared {ty}",
-                        field.0
-                    )
-                }
-                _ => format!(
-                    "output field {:?} is {}, declared {ty}",
-                    field.0,
-                    crucible_contract::emits::value_type(found)
-                ),
-            })
-        })
-        .collect()
-}
-
-/// A finished attempt as the task's result, or the transport note when it should be retried.
-fn settle_attempt(
-    outcome: AttemptOutcome,
-    attempts: u32,
-    cost_usd: f64,
-    repairs: Vec<TaskRepair>,
-) -> Result<(TaskResult, TaskEvent), TransportFailure> {
-    let (status, output, note, event) = match outcome {
-        AttemptOutcome::Pass(output) => (TaskStatus::Pass, Some(output), None, TaskEvent::Passed),
-        AttemptOutcome::Skipped(output, note) => (
-            TaskStatus::Skipped,
-            Some(output),
-            Some(note),
-            TaskEvent::SkippedByTask,
-        ),
-        AttemptOutcome::Fail { note, output } => {
-            (TaskStatus::Fail, output, Some(note), TaskEvent::Failed)
-        }
-        AttemptOutcome::TimedOut(deadline) => (
-            TaskStatus::Fail,
-            None,
-            Some(deadline.note()),
-            TaskEvent::Failed,
-        ),
-        AttemptOutcome::Transport(failure) => return Err(failure),
-    };
-    Ok((
-        TaskResult {
-            status,
-            attempts,
-            cost_usd,
-            output,
-            note,
-            fanout: None,
-            blocked: None,
-            transport: None,
-            repairs,
-        },
-        event,
-    ))
-}
-
-/// A task that died on transport and will not be retried: the retries ran out, a retry could not
-/// have fixed the failure, or a ceiling refused the next attempt with retries still allowed.
-fn transport_result(
-    attempts: u32,
-    max_attempts: u32,
-    cost_usd: f64,
-    failure: &TransportFailure,
-    cut: Option<Refusal>,
-) -> (TaskResult, TaskEvent) {
-    let (note, event) = match cut {
-        Some(refusal) => (
-            format!(
-                "{} after transport attempt: {failure}",
-                BlockedReason::from(refusal)
-            ),
-            match refusal {
-                Refusal::CostCeiling => TaskEvent::TransportCutByBudget,
-                Refusal::WallClockCeiling => TaskEvent::TransportExhausted,
-            },
-        ),
-        None if failure.permanent => (
-            format!("transport failure a retry cannot fix: {failure}"),
-            TaskEvent::TransportExhausted,
-        ),
-        None => (
-            format!("transport retries exhausted ({max_attempts} attempts): {failure}"),
-            TaskEvent::TransportExhausted,
-        ),
-    };
-    (
-        TaskResult {
-            status: TaskStatus::Transport,
-            attempts,
-            cost_usd,
-            output: None,
-            note: Some(note),
-            fanout: None,
-            blocked: None,
-            transport: Some(failure.cause),
-            repairs: Vec::new(),
-        },
-        event,
-    )
-}
-
-/// Run one task as a batch of one through [`run_batch_with_retries`].
-fn run_one(
-    t: &Task,
-    inputs: BTreeMap<TaskName, Value>,
-    cfg: ExecCfg<'_>,
-    runner: &mut dyn TaskRunner,
-    ledger: &mut Ledger<'_>,
-) -> (TaskResult, TaskEvent, Overrun) {
-    let item = BatchItem {
-        task: t,
-        attempt: 1,
-        inputs,
-    };
-    let (mut settled, overrun) = run_batch_with_retries(vec![item], cfg, runner, ledger);
-    match settled.pop() {
-        Some((_, result, event)) => (result, event, overrun),
-        None => {
-            let note = format!("dispatching {} returned no result", t.name);
-            let (result, event) = settle_attempt(AttemptOutcome::fail(note), 0, 0.0, Vec::new())
-                .unwrap_or_else(|failure| transport_result(0, 0, 0.0, &failure, None));
-            (result, event, overrun)
-        }
-    }
-}
-
-/// Run a batch of tasks, retrying the transport failures as a smaller wave until every task has
-/// a result or retries run out. A batch of one runs through [`TaskRunner::run`], a wider one
-/// through the runner's parallel path. Every lane of a
-/// wave is admitted against the run's ceilings as it starts, under its own deadline; a lane the
-/// ceilings refuse settles blocked, or, on a retry, as the transport failure it already had.
-fn run_batch_with_retries<'a>(
-    batch: Vec<BatchItem<'a>>,
-    cfg: ExecCfg<'_>,
-    runner: &mut dyn TaskRunner,
-    ledger: &mut Ledger<'_>,
-) -> (Vec<(&'a Task, TaskResult, TaskEvent)>, Overrun) {
-    let max_attempts = 1 + cfg.transport_retries;
-    let single = batch.len() == 1;
-    let mut done: BTreeMap<usize, (TaskResult, TaskEvent)> = BTreeMap::new();
-    let mut cost_so_far: Vec<f64> = vec![0.0; batch.len()];
-    let order: Vec<&'a Task> = batch.iter().map(|b| b.task).collect();
-    let mut wave: Vec<(usize, BatchItem<'a>, Option<TransportFailure>)> = batch
-        .into_iter()
-        .enumerate()
-        .map(|(idx, item)| (idx, item, None))
-        .collect();
-    let mut overrun = Overrun::default();
-
-    while !wave.is_empty() {
-        let items: Vec<BatchItem<'_>> = wave
-            .iter()
-            .map(|(_, b, _)| BatchItem {
-                task: b.task,
-                attempt: b.attempt,
-                inputs: b.inputs.clone(),
-            })
-            .collect();
-        runner.budget_left(ledger.budget - ledger.spent);
-        let admission = Admission::new(ledger.budget, ledger.spent, ledger.run_ceiling, cfg.width)
-            .journaled(cfg.journal)
-            .clocked(cfg.clock);
-        let attempts = match items.as_slice() {
-            [only] if single => vec![admission.run(only, |lane| {
-                runner.run(only.task, only.attempt, &only.inputs, Some(lane))
-            })],
-            _ => runner.run_many(&items, &admission),
-        };
-        let mut attempted = Vec::new();
-        for ((idx, item, previous), a) in wave.into_iter().zip(attempts) {
-            match a {
-                Err(refusal) => {
-                    overrun.refused(refusal);
-                    let settled = match &previous {
-                        Some(failure) => transport_result(
-                            item.attempt.saturating_sub(1),
-                            max_attempts,
-                            cost_so_far[idx],
-                            failure,
-                            Some(refusal),
-                        ),
-                        None => {
-                            let reason = BlockedReason::from(refusal);
-                            (TaskResult::blocked(&reason), reason.event())
-                        }
-                    };
-                    done.insert(idx, settled);
-                }
-                Ok(a) => {
-                    ledger.spent += a.cost_usd;
-                    cost_so_far[idx] += a.cost_usd;
-                    let outcome = enforce_emits(item.task, a.outcome);
-                    overrun.time |= Overrun::of(&outcome).time;
-                    attempted.push((idx, item, outcome, a.repairs));
-                }
-            }
-        }
-        let retry_budget_blocked = ledger.spent >= ledger.budget;
-        overrun.budget |= ledger.spent > ledger.budget;
-        let mut next: Vec<(usize, BatchItem<'a>, Option<TransportFailure>)> = Vec::new();
-        for (idx, item, outcome, repairs) in attempted {
-            match settle_attempt(outcome, item.attempt, cost_so_far[idx], repairs) {
-                Ok((mut result, event)) => {
-                    note_refused_completion(cfg, item.task, &mut result);
-                    done.insert(idx, (result, event));
-                }
-                Err(failure) => {
-                    let cut_by_budget = item.task.task.spends() && retry_budget_blocked;
-                    let retryable = item.attempt < max_attempts && !failure.permanent;
-                    if retryable && !cut_by_budget {
-                        next.push((
-                            idx,
-                            BatchItem {
-                                task: item.task,
-                                attempt: item.attempt + 1,
-                                inputs: item.inputs,
-                            },
-                            Some(failure),
-                        ));
-                    } else {
-                        let cut = retryable.then_some(Refusal::CostCeiling);
-                        overrun.budget |= cut.is_some();
-                        done.insert(
-                            idx,
-                            transport_result(
-                                item.attempt,
-                                max_attempts,
-                                cost_so_far[idx],
-                                &failure,
-                                cut,
-                            ),
-                        );
-                    }
-                }
-            }
-        }
-        wave = next;
-    }
-    (
-        done.into_iter()
-            .map(|(idx, (r, event))| (order[idx], r, event))
-            .collect(),
-        overrun,
-    )
-}
-
-/// Engine-built-in fold: keep the k best inputs by their `score` field.
-/// Output: `{"kept": [{"task": ..., "score": ...}, ...]}`, best first.
-/// Why `t` settles not taken without dispatch, if it does. Every dependency holds a result.
-fn not_taken(
-    t: &Task,
-    results: &BTreeMap<TaskName, TaskResult>,
-    per_element: &BTreeSet<TaskName>,
-) -> Option<(TaskEvent, String)> {
-    let status = |d: &TaskName| results.get(d).map(|r| r.status);
-    if let Some(when) = t
-        .when
-        .as_ref()
-        .filter(|when| !per_element.contains(&when.task))
-    {
-        match status(&when.task) {
-            Some(TaskStatus::NotTaken) => {
-                return Some((
-                    TaskEvent::BranchNotTaken,
-                    format!("route {} was not taken", when.task),
-                ));
-            }
-            Some(TaskStatus::Pass) => {
-                let answer = results
-                    .get(&when.task)
-                    .and_then(|r| r.output.as_ref())
-                    .and_then(|o| o.get(when.question.as_str()))
-                    .and_then(|a| serde_json::from_value::<Answer>(a.clone()).ok());
-                if !answer.as_ref().is_some_and(|a| when.admitted_by(a)) {
-                    let chosen = chosen_labels(answer.as_ref());
-                    return Some((
-                        TaskEvent::ConditionUnmet,
-                        format!("{}.{} resolved to {chosen}", when.task, when.question),
-                    ));
-                }
-            }
-            _ if t.join != Join::All => {
-                return Some((
-                    TaskEvent::ConditionUnmet,
-                    format!("route {} did not decide", when.task),
-                ));
-            }
-            _ => {}
-        }
-    }
-    if t.join == Join::All
-        && let Some(d) = t
-            .depends_on
-            .iter()
-            .filter(|d| !per_element.contains(*d) && !t.optional.contains(d))
-            .find(|d| status(d) == Some(TaskStatus::NotTaken))
-    {
-        return Some((
-            TaskEvent::BranchNotTaken,
-            format!("dependency {d} was not taken"),
-        ));
-    }
-    None
-}
-
-/// A human-decided route waiting on its request.
-struct Parked {
-    id: String,
-    polled: Instant,
-    /// The questions as the request asked them, each dynamic choice over its resolved options.
-    questions: BTreeMap<QuestionId, Question>,
-    choices: BTreeMap<QuestionId, Vec<String>>,
-    resolved: crate::plan::options::Resolved,
-}
-
-enum Opened {
-    Parked(Parked),
-    Settled(TaskResult),
-}
-
-/// The labels a recorded answer chose, for a condition-unmet note.
-fn chosen_labels(answer: Option<&Answer>) -> String {
-    match answer {
-        Some(a) if a.labels.is_empty() => a.label.to_string(),
-        Some(a) => a
-            .labels
-            .iter()
-            .map(Label::as_str)
-            .collect::<Vec<_>>()
-            .join(", "),
-        None => "nothing".to_owned(),
-    }
-}
-
-/// The state machine event a settled human-decided route reports.
-fn settled_event(r: &TaskResult) -> TaskEvent {
-    match r.status {
-        TaskStatus::Pass => TaskEvent::Passed,
-        TaskStatus::Transport => TaskEvent::TransportExhausted,
-        TaskStatus::Blocked => r
-            .blocked
-            .as_ref()
-            .map_or(TaskEvent::Failed, BlockedReason::event),
-        _ => TaskEvent::Failed,
-    }
-}
-
-/// Open a human-decided route's request. A request already answered (a resumed run whose answer
-/// landed while it was down) settles at once; an open one parks the route.
-#[allow(clippy::too_many_arguments)]
-fn open_decision(
-    plan: &ValidPlan,
-    t: &Task,
-    questions: &BTreeMap<QuestionId, CompiledQuestion>,
-    review: Option<&str>,
-    results: &BTreeMap<TaskName, TaskResult>,
-    run: RunEvidence,
-    clock: &Clock,
-    cfg: ExecCfg<'_>,
-) -> Opened {
-    let Some(desk) = cfg.decisions else {
-        return Opened::Settled(decision_failed(
-            "no orchestrator takes answers for this run".to_owned(),
-        ));
-    };
-    let producers = file_producers(plan, t, results, cfg.files);
-    let inputs = inputs_for(plan, t, results, &producers);
-    let (questions, resolved) = match crate::plan::options::asked_questions(t, questions, &inputs) {
-        Ok(asked) => asked,
-        Err(note) => return Opened::Settled(decision_failed(note)),
-    };
-    let dependencies = t
-        .depends_on
-        .iter()
-        .filter_map(|dep| {
-            let r = results.get(dep)?;
-            Some((
-                dep.clone(),
-                crate::plan::decide::Dependency {
-                    status: r.status.as_str(),
-                    passed: r.status == TaskStatus::Pass,
-                    output: r.output.as_ref(),
-                },
-            ))
-        })
-        .collect();
-    let captured =
-        |task: &Task, declared: &str| cfg.files.and_then(|files| files.read(&task.name, declared));
-    let evidence = match crate::plan::decide::build_evidence(crate::plan::decide::EvidenceInputs {
-        plan,
-        route: t,
-        questions: &questions,
-        dependencies: &dependencies,
-        captured: &captured,
-        run,
-        review,
-        max_bytes: crate::plan::decide::evidence_limit(),
-    }) {
-        Ok(evidence) => evidence,
-        Err(note) => return Opened::Settled(decision_failed(note)),
-    };
-    let evidence_digest = match evidence.digest() {
-        Ok(digest) => digest,
-        Err(e) => return Opened::Settled(decision_failed(e.to_string())),
-    };
-    let remaining = cfg
-        .wall_clock
-        .map(|ceiling| ceiling.saturating_sub(clock.elapsed()));
-    let timeout = match (t.timeout.map(|t| t.get()), remaining) {
-        (Some(declared), Some(left)) => declared.min(left),
-        (Some(declared), None) => declared,
-        (None, Some(left)) => left,
-        (None, None) => DECISION_TIMEOUT_UNBOUNDED,
-    };
-    let choices = evidence.choices.clone();
-    let request = OpenRequest {
-        task: t.name.0.clone(),
-        questions: questions.clone(),
-        evidence,
-        evidence_digest,
-        timeout_secs: timeout.as_secs().max(1),
-    };
-    let mut last = String::new();
-    for attempt in 0..=cfg.transport_retries {
-        if attempt > 0 {
-            std::thread::sleep(desk.interval());
-        }
-        match desk.open(&request) {
-            Ok(state) => {
-                return match crate::plan::decide::settle(&questions, &choices, &resolved, &state) {
-                    Some(settled) => Opened::Settled(decided(settled)),
-                    None => Opened::Parked(Parked {
-                        id: state.id,
-                        polled: Instant::now(),
-                        questions,
-                        choices,
-                        resolved,
-                    }),
-                };
-            }
-            Err(e) => last = e,
-        }
-    }
-    Opened::Settled(TaskResult {
-        status: TaskStatus::Transport,
-        attempts: cfg.transport_retries + 1,
-        cost_usd: 0.0,
-        output: None,
-        note: Some(format!("opening the decision request: {last}")),
-        fanout: None,
-        blocked: None,
-        transport: Some(TransportCause::Orchestrator),
-        repairs: Vec::new(),
-    })
-}
-
-/// Poll a parked route at most once per interval. An unreachable orchestrator neither answers
-/// nor expires the request: the route stays parked and the next poll tries again.
-fn poll_decision(
-    t: &Task,
-    parked: &mut BTreeMap<TaskName, Parked>,
-    cfg: ExecCfg<'_>,
-    interval: Duration,
-) -> Option<TaskResult> {
-    let p = parked.get_mut(&t.name)?;
-    if p.polled.elapsed() < interval {
-        return None;
-    }
-    p.polled = Instant::now();
-    let state = cfg.decisions?.poll(&p.id).ok()?;
-    crate::plan::decide::settle(&p.questions, &p.choices, &p.resolved, &state).map(decided)
-}
-
-/// A human-decided route's result for how its request settled.
-fn decided(settled: crate::plan::decide::Settled) -> TaskResult {
-    match settled {
-        crate::plan::decide::Settled::Pass(output) => TaskResult {
-            status: TaskStatus::Pass,
-            attempts: 1,
-            cost_usd: 0.0,
-            output: Some(output),
-            note: None,
-            fanout: None,
-            blocked: None,
-            transport: None,
-            repairs: Vec::new(),
-        },
-        crate::plan::decide::Settled::Fail(note) => decision_failed(note),
-    }
-}
-
-fn decision_failed(note: String) -> TaskResult {
-    TaskResult {
-        status: TaskStatus::Fail,
-        attempts: 1,
-        cost_usd: 0.0,
-        output: None,
-        note: Some(note),
-        fanout: None,
-        blocked: None,
-        transport: None,
-        repairs: Vec::new(),
-    }
-}
-
-/// A human-decided route's timeout in a run with no wall-clock ceiling and none declared.
-const DECISION_TIMEOUT_UNBOUNDED: Duration = Duration::from_secs(7 * 24 * 3600);
-
-/// The dependencies `t` reads per element: those mapped over the same list it maps over.
-fn per_element_deps(plan: &ValidPlan, t: &Task) -> BTreeSet<TaskName> {
-    if t.over.is_none() {
-        return BTreeSet::new();
-    }
-    t.depends_on
-        .iter()
-        .filter(|d| plan.get(d).is_some_and(|dep| aligned(t, dep)))
-        .cloned()
-        .collect()
-}
-
-/// The status of `d` as instance `key` of a mapped task sees it: an aligned dependency's
-/// instance for the same key, read as blocked when it has none unless its node was not taken.
-fn status_for_instance(
-    d: &TaskName,
-    key: &ItemKey,
-    results: &BTreeMap<TaskName, TaskResult>,
-    per_element: &BTreeSet<TaskName>,
-) -> TaskStatus {
-    let node = results.get(d).map(|r| r.status);
-    if !per_element.contains(d) {
-        return node.unwrap_or(TaskStatus::Blocked);
-    }
-    match results.get(&TaskName::instance(d, key)) {
-        Some(r) => r.status,
-        None if node == Some(TaskStatus::NotTaken) => TaskStatus::NotTaken,
-        None => TaskStatus::Blocked,
-    }
-}
-
-/// What instance `key` of mapped `t` settles as without dispatch, read against the instances of
-/// its aligned dependencies for the same key. `None` when it runs.
-fn instance_gate(
-    t: &Task,
-    key: &ItemKey,
-    results: &BTreeMap<TaskName, TaskResult>,
-    per_element: &BTreeSet<TaskName>,
-) -> Option<(TaskResult, TaskEvent)> {
-    if per_element.is_empty() {
-        return None;
-    }
-    let status = |d: &TaskName| status_for_instance(d, key, results, per_element);
-    let not_taken =
-        |event, note: String| Some((TaskResult::undispatched(TaskStatus::NotTaken, note), event));
-    if let Some(when) = t.when.as_ref().filter(|w| per_element.contains(&w.task)) {
-        let route = TaskName::instance(&when.task, key);
-        match status(&when.task) {
-            TaskStatus::NotTaken => {
-                return not_taken(
-                    TaskEvent::BranchNotTaken,
-                    format!("route {route} was not taken"),
-                );
-            }
-            TaskStatus::Pass => {
-                let answer = results
-                    .get(&route)
-                    .and_then(|r| r.output.as_ref())
-                    .and_then(|o| o.get(when.question.as_str()))
-                    .and_then(|a| serde_json::from_value::<Answer>(a.clone()).ok());
-                if !answer.as_ref().is_some_and(|a| when.admitted_by(a)) {
-                    return not_taken(
-                        TaskEvent::ConditionUnmet,
-                        format!(
-                            "{route}.{} resolved to {}",
-                            when.question,
-                            chosen_labels(answer.as_ref())
-                        ),
-                    );
-                }
-            }
-            _ if t.join != Join::All => {
-                return not_taken(
-                    TaskEvent::ConditionUnmet,
-                    format!("route {route} did not decide"),
-                );
-            }
-            _ => {}
-        }
-    }
-    let blocked = || {
-        let reason = BlockedReason::DependencyDidNotPass;
-        Some((TaskResult::blocked(&reason), reason.event()))
-    };
-    match t.join {
-        Join::All => {
-            if let Some(d) = per_element
-                .iter()
-                .find(|d| !t.optional.contains(*d) && status(d) == TaskStatus::NotTaken)
-            {
-                return not_taken(
-                    TaskEvent::BranchNotTaken,
-                    format!("dependency {} was not taken", TaskName::instance(d, key)),
-                );
-            }
-            if per_element.iter().any(|d| !satisfies_all(t, d, status(d))) {
-                return blocked();
-            }
-        }
-        Join::Passed => {
-            let any = t.depends_on.iter().any(|d| {
-                if per_element.contains(d) {
-                    status(d) == TaskStatus::Pass
-                } else {
-                    results.get(d).is_some_and(TaskResult::contributed)
-                }
-            });
-            if !any {
-                return blocked();
-            }
-        }
-        Join::Settled => {}
-    }
-    None
-}
-
-/// What instance `key` of mapped `node` reads: the node's inputs with each aligned dependency
-/// replaced by its instance for the same key, each keyed field narrowed to the key's entry, and
-/// the key itself under [`ITEM_INPUT`].
-fn instance_inputs(
-    node: &Task,
-    key: &ItemKey,
-    base: &BTreeMap<TaskName, Value>,
-    results: &BTreeMap<TaskName, TaskResult>,
-    per_element: &BTreeSet<TaskName>,
-    staged: &[Task],
-) -> Result<BTreeMap<TaskName, Value>, String> {
-    let mut inputs = base.clone();
-    for d in per_element {
-        let instance = TaskName::instance(d, key);
-        inputs.remove(d);
-        let absent;
-        let r = match results.get(&instance) {
-            Some(r) => r,
-            None => {
-                absent = TaskResult::undispatched(
-                    status_for_instance(d, key, results, per_element),
-                    format!("{d} has no instance for {:?}", key.as_str()),
-                );
-                &absent
-            }
-        };
-        match node.join {
-            Join::Settled => {
-                let files = staged.iter().any(|p| p.name == instance);
-                inputs.insert(d.clone(), Value::Object(settled_entry(r, files)));
-            }
-            Join::All | Join::Passed => {
-                if matches!(r.status, TaskStatus::Pass | TaskStatus::Skipped)
-                    && let Some(output) = &r.output
-                {
-                    inputs.insert(d.clone(), output.clone());
-                }
-            }
-        }
-    }
-    for reference in &node.keyed {
-        let Some(entry) = inputs.get_mut(&reference.task) else {
-            continue;
-        };
-        let output = match node.join {
-            Join::Settled => entry.get_mut("output"),
-            Join::All | Join::Passed => Some(entry),
-        };
-        let Some(Value::Object(fields)) = output else {
-            continue;
-        };
-        let Some(field) = fields.get_mut(&reference.field.0) else {
-            return Err(format!(
-                "keyed {reference} is absent from what {} emitted",
-                reference.task
-            ));
-        };
-        let Value::Object(by_key) = field else {
-            return Err(format!(
-                "keyed {reference} is not an object keyed by element"
-            ));
-        };
-        let Some(narrowed) = by_key.remove(key.as_str()) else {
-            return Err(format!(
-                "keyed {reference} has no entry for {:?}",
-                key.as_str()
-            ));
-        };
-        *field = narrowed;
-    }
-    inputs.insert(
-        TaskName::reserved(ITEM_INPUT),
-        Value::String(key.to_string()),
-    );
-    Ok(inputs)
-}
-
-/// The parsed declared files a model-decided route reads, under each dependency that has one
-/// staged for it, and the files that did not parse. `None` for a task that reads no files.
-fn route_files(
-    t: &Task,
-    key: Option<&ItemKey>,
-    per_element: &BTreeSet<TaskName>,
-    staged: &[Task],
-    captured: Option<&CapturedFiles>,
-) -> Option<(Value, Vec<String>)> {
-    let TaskKind::Route {
-        decider: Decider::Model { files, .. },
-        ..
-    } = &t.task
-    else {
-        return None;
-    };
-    if files.is_empty() {
-        return None;
-    }
-    let mut by_task = serde_json::Map::new();
-    let mut unparsed = Vec::new();
-    for d in &t.depends_on {
-        let producer = match key {
-            Some(key) if per_element.contains(d) => TaskName::instance(d, key),
-            _ => d.clone(),
-        };
-        let Some(staged_task) = staged.iter().find(|p| p.name == producer) else {
-            continue;
-        };
-        let mut entry = serde_json::Map::new();
-        for path in files
-            .iter()
-            .filter(|path| staged_task.emits_files.iter().any(|f| &f.path == *path))
-        {
-            let Some(bytes) = captured.and_then(|captured| captured.read(&producer, path)) else {
-                continue;
-            };
-            let value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-                unparsed.push(format!("{producer}/{path}"));
-                Value::Null
-            });
-            entry.insert(path.clone(), value);
-        }
-        if !entry.is_empty() {
-            by_task.insert(d.0.clone(), Value::Object(entry));
-        }
-    }
-    Some((Value::Object(by_task), unparsed))
-}
-
-/// Adds the files a route read but could not parse to its result's note.
-fn note_unparsed(result: &mut TaskResult, unparsed: &[String]) {
-    if unparsed.is_empty() {
-        return;
-    }
-    let line = format!("files not JSON, read as null: {}", unparsed.join(", "));
-    result.note = Some(match result.note.take() {
-        Some(note) => format!("{note}; {line}"),
-        None => line,
-    });
-}
-
-/// A measured failure decided without running anything.
-fn measured_failure(note: String) -> TaskResult {
-    TaskResult {
-        status: TaskStatus::Fail,
-        attempts: 1,
-        cost_usd: 0.0,
-        output: None,
-        note: Some(note),
-        fanout: None,
-        blocked: None,
-        transport: None,
-        repairs: Vec::new(),
-    }
-}
-
-/// One element of a mapped output-decided route. An aligned source answers from its instance;
-/// any other source answers from an object keyed by element under each question id.
-fn decide_instance(
-    questions: &BTreeMap<QuestionId, Question>,
-    source: &TaskName,
-    key: &ItemKey,
-    inputs: &BTreeMap<TaskName, Value>,
-    per_element: &BTreeSet<TaskName>,
-    join: Join,
-) -> TaskResult {
-    let output = match (inputs.get(source), join) {
-        (Some(entry), Join::Settled) => entry.get("output").cloned(),
-        (output, _) => output.cloned(),
-    };
-    let Some(output) = output.filter(|o| !o.is_null()) else {
-        return measured_failure(format!("source {source} contributed no output"));
-    };
-    if per_element.contains(source) {
-        return decide_from_output(
-            &BTreeMap::from([(source.clone(), output)]),
-            questions,
-            source,
-        );
-    }
-    let mut answers = serde_json::Map::new();
-    for id in questions.keys() {
-        match output.get(id.as_str()) {
-            Some(Value::Object(by_key)) => match by_key.get(key.as_str()) {
-                Some(answer) => {
-                    answers.insert(id.to_string(), answer.clone());
-                }
-                None => {
-                    return measured_failure(format!(
-                        "{source}.{id} has no entry for {:?}",
-                        key.as_str()
-                    ));
-                }
-            },
-            Some(other) => {
-                return measured_failure(format!(
-                    "{source}.{id} is {other}, not an object keyed by element"
-                ));
-            }
-            None => return measured_failure(format!("{source} emitted no field {id:?}")),
-        }
-    }
-    decide_from_output(
-        &BTreeMap::from([(source.clone(), Value::Object(answers))]),
-        questions,
-        source,
-    )
-}
-
-/// The deterministic decider: read one declared label per question from `source`'s output.
-fn decide_from_output(
-    inputs: &BTreeMap<TaskName, Value>,
-    questions: &BTreeMap<QuestionId, Question>,
-    source: &TaskName,
-) -> TaskResult {
-    let fail = |note: String| TaskResult {
-        status: TaskStatus::Fail,
-        attempts: 1,
-        cost_usd: 0.0,
-        output: None,
-        note: Some(note),
-        fanout: None,
-        blocked: None,
-        transport: None,
-        repairs: Vec::new(),
-    };
-    let Some(output) = inputs.get(source) else {
-        return fail(format!("source {source} contributed no output"));
-    };
-    let mut decision = BTreeMap::new();
-    for (id, question) in questions {
-        let is_score = matches!(
-            question.kind,
-            crucible_contract::decision::QuestionKind::Score { .. }
-        );
-        let raw = match output.get(id.as_str()) {
-            Some(Value::String(s)) => s.clone(),
-            Some(other @ Value::Bool(_)) if is_score => {
-                return fail(format!(
-                    "{source}.{id} is {other}, not one of the score's level labels"
-                ));
-            }
-            Some(Value::Bool(true)) => NOUL_YES.to_owned(),
-            Some(Value::Bool(false)) => NOUL_NO.to_owned(),
-            Some(other) => {
-                return fail(format!(
-                    "{source}.{id} is {other}, not a label string or boolean"
-                ));
-            }
-            None => return fail(format!("{source} emitted no field {id:?}")),
-        };
-        let label = match Label::new(raw) {
-            Ok(label) if question.resolves_to(&label) => label,
-            Ok(label) => {
-                return fail(format!(
-                    "{source}.{id} is {label:?}, which the question does not declare"
-                ));
-            }
-            Err(e) => return fail(format!("{source}.{id}: {e}")),
-        };
-        let probabilities = if label.is_uncertain() {
-            BTreeMap::new()
-        } else {
-            BTreeMap::from([(label.clone(), 1.0)])
-        };
-        let confidence = if label.is_uncertain() { 0.0 } else { 1.0 };
-        decision.insert(
-            id.clone(),
-            Answer {
-                score: question.level_score(&label),
-                label,
-                confidence,
-                probabilities,
-                labels: Vec::new(),
-                asked_as: None,
-                options: Vec::new(),
-            },
-        );
-    }
-    match serde_json::to_value(Decision(decision)) {
-        Ok(output) => TaskResult {
-            status: TaskStatus::Pass,
-            attempts: 1,
-            cost_usd: 0.0,
-            output: Some(output),
-            note: None,
-            fanout: None,
-            blocked: None,
-            transport: None,
-            repairs: Vec::new(),
-        },
-        Err(e) => fail(format!("encoding the decision: {e}")),
-    }
-}
-
-fn reduce_top_k(inputs: &BTreeMap<TaskName, Value>, k: u32, direction: Direction) -> TaskResult {
-    let mut scored: Vec<(&TaskName, f64)> = Vec::with_capacity(inputs.len());
-    for (name, v) in inputs {
-        match v.get("score").and_then(Value::as_f64) {
-            Some(s) if s.is_finite() => scored.push((name, s)),
-            _ => {
-                return TaskResult {
-                    status: TaskStatus::Fail,
-                    attempts: 1,
-                    cost_usd: 0.0,
-                    output: None,
-                    note: Some(format!("input {name} has no finite numeric `score` field")),
-                    fanout: None,
-                    blocked: None,
-                    transport: None,
-                    repairs: Vec::new(),
-                };
-            }
-        }
-    }
-    scored.sort_by(|a, b| match direction {
-        Direction::Lower => a.1.total_cmp(&b.1),
-        Direction::Higher => b.1.total_cmp(&a.1),
-    });
-    scored.truncate(k as usize);
-    let kept: Vec<Value> = scored
-        .iter()
-        .map(|(n, s)| serde_json::json!({"task": n.0, "score": s}))
-        .collect();
-    TaskResult {
-        status: TaskStatus::Pass,
-        attempts: 1,
-        cost_usd: 0.0,
-        output: Some(serde_json::json!({ "kept": kept })),
-        note: None,
-        fanout: None,
-        blocked: None,
-        transport: None,
-        repairs: Vec::new(),
-    }
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::plan::admission::Lane;
-    use crate::plan::attempt::Attempt;
+pub(crate) mod tests {
+    mod block_resume;
+    mod blocks;
+    mod ceiling;
+    mod frames;
+    pub(crate) mod golden;
+    mod handler_resume;
+    mod handlers;
+    mod loops;
+    mod mapped;
+    mod stops;
+
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use serde_json::Value;
+
+    use crate::crucible::Direction;
+    use crate::deadline::{Bound, Deadline};
+    use crate::plan::admission::{Admission, Lane, Refusal};
+    use crate::plan::attempt::{Attempt, AttemptOutcome, BatchItem, TransportFailure};
+    use crate::plan::exec::engine_settled::decide_from_output;
+    use crate::plan::exec::fanout::fanout_items;
+    use crate::plan::exec::runnable::runnable_set;
     use crate::plan::exec::*;
+    use crate::plan::files::CapturedFiles;
+    use crate::plan::ir::over::Over;
+    use crate::plan::ir::predicate::Predicate;
+    use crate::plan::ir::{
+        Decider, FILES_INPUT, HISTORY_INPUT, ITEM_INPUT, ItemKey, Join, OUTCOME_INPUT,
+        PARAMS_INPUT, REVISION_INPUT, Stage, TaskKind, TaskName,
+    };
+    use crate::plan::machine::BlockedReason;
+    use crate::plan::task_runner::Staged;
+    use crucible_contract::TransportCause;
+    use crucible_contract::decision::{CompiledQuestion, Label, Question, QuestionId};
+    use crucible_contract::decision_request::OpenRequest;
 
     #[test]
     fn every_task_status_is_a_settled_state_the_table_reaches() {
@@ -3162,7 +214,7 @@ mod tests {
         crate::plan::exec::execute(plan, substrate, cfg, runner, on_result)
             .expect("an executor transition its table does not list")
     }
-    use crate::plan::ir::{Isolation, Join, Plan, PlanBudget, Stage};
+    use crate::plan::ir::{Isolation, Plan, PlanBudget};
     use crucible_contract::emits::FieldType;
     use serde_json::json;
 
@@ -3177,6 +229,7 @@ mod tests {
         seen_inputs: BTreeMap<String, Vec<String>>,
         seen_values: BTreeMap<String, BTreeMap<TaskName, Value>>,
         staged: BTreeMap<String, Vec<String>>,
+        sources: BTreeMap<String, Vec<String>>,
         /// Where this run's captured files are published.
         state: tempfile::TempDir,
         /// Outcomes consumed one per dispatch of a task, ahead of `script`: a revise loop runs
@@ -3188,6 +241,8 @@ mod tests {
         outputs: BTreeMap<String, Value>,
         /// The deadline every dispatch was handed, in order.
         deadlines: Vec<(String, Option<Deadline>)>,
+        batches: Vec<Vec<String>>,
+        isolated: Vec<String>,
     }
 
     impl ScriptRunner {
@@ -3199,11 +254,14 @@ mod tests {
                 seen_inputs: BTreeMap::new(),
                 seen_values: BTreeMap::new(),
                 staged: BTreeMap::new(),
+                sources: BTreeMap::new(),
                 state: tempfile::tempdir().unwrap(),
                 rounds: BTreeMap::new(),
                 runs: Vec::new(),
                 outputs: BTreeMap::new(),
                 deadlines: Vec::new(),
+                batches: Vec::new(),
+                isolated: Vec::new(),
             }
         }
         /// The run's captured files, under this runner's own state directory.
@@ -3232,10 +290,29 @@ mod tests {
     }
 
     impl TaskRunner for ScriptRunner {
-        fn stage(&mut self, task: &Task, producers: &[&Task]) -> Result<(), String> {
+        fn run_many(
+            &mut self,
+            batch: &[BatchItem<'_>],
+            admission: &Admission,
+        ) -> Vec<Result<Attempt, Refusal>> {
+            self.batches
+                .push(batch.iter().map(|b| b.task.name.0.clone()).collect());
+            batch
+                .iter()
+                .map(|b| {
+                    admission.run(b, |lane| self.run(b.task, b.attempt, &b.inputs, Some(lane)))
+                })
+                .collect()
+        }
+
+        fn stage(&mut self, task: &Task, producers: &[&Staged]) -> Result<(), String> {
             self.staged.insert(
                 task.name.0.clone(),
                 producers.iter().map(|p| p.name.0.clone()).collect(),
+            );
+            self.sources.insert(
+                task.name.0.clone(),
+                producers.iter().map(|p| p.task.name.0.clone()).collect(),
             );
             Ok(())
         }
@@ -3249,6 +326,9 @@ mod tests {
         ) -> Attempt {
             let deadline = lane.and_then(Lane::deadline);
             self.dispatched.push((task.name.0.clone(), attempt));
+            if task.isolation.is_some() {
+                self.isolated.push(task.name.0.clone());
+            }
             self.deadlines.push((task.name.0.clone(), deadline));
             self.seen_inputs.insert(
                 task.name.0.clone(),
@@ -5084,12 +2164,12 @@ mod tests {
     }
 
     fn when(mut t: Task, id: &str, is: &[&str]) -> Task {
-        t.when = Some(crate::plan::ir::When {
+        t.when = Some(Predicate::Route(crate::plan::ir::When {
             task: "gate".into(),
             question: QuestionId::new(id).unwrap(),
             is: is.iter().map(|l| label(l)).collect(),
             any_option: false,
-        });
+        }));
         t
     }
 
@@ -5585,7 +2665,7 @@ mod tests {
             drop: Vec::new(),
         };
         let mut fix = when(task("fix", &["gate"], "any", false), "package", &[]);
-        if let Some(w) = fix.when.as_mut() {
+        if let Some(w) = fix.when.as_mut().and_then(Predicate::route_mut) {
             w.any_option = true;
         }
         valid(
@@ -6329,7 +3409,7 @@ mod tests {
                 .collect()
         }
 
-        fn stage(&mut self, task: &Task, producers: &[&Task]) -> Result<(), String> {
+        fn stage(&mut self, task: &Task, producers: &[&Staged]) -> Result<(), String> {
             self.staged.insert(
                 task.name.0.clone(),
                 producers.iter().map(|p| p.name.0.clone()).collect(),
@@ -6344,10 +3424,10 @@ mod tests {
 
     fn mapped_node(name: &str, producer: &str, field: &str, required: bool) -> Task {
         let mut t = task(name, &[producer], "any", required);
-        t.over = Some(crate::plan::ir::OutputRef {
+        t.over = Some(Over::Ref(crate::plan::ir::OutputRef {
             task: producer.into(),
             field: crate::plan::ir::OutputField(field.to_string()),
-        });
+        }));
         t.max_fanout = Some(8);
         t
     }
@@ -6416,6 +3496,45 @@ mod tests {
             "{:?}",
             runner.log
         );
+    }
+
+    #[test]
+    fn an_isolated_mapped_node_ready_behind_an_isolated_task_still_fans_out() {
+        let mut first = task("first", &["discover"], "any", true);
+        first.isolation = Some(Isolation::Worktree);
+        let mut node = mapped_node("audit", "discover", "targets", true);
+        node.isolation = Some(Isolation::Worktree);
+        let plan = valid(vec![task("discover", &[], "any", true), first, node], 5.0);
+        let mut runner = FanoutRunner::new(&["alpha", "beta"]);
+        let mut seen = Vec::new();
+        let out = execute(
+            &plan,
+            &any_substrate(),
+            ExecCfg::default(),
+            &mut runner,
+            |t, _| seen.push(t.name.0.clone()),
+        );
+        assert!(out.valid, "{:?}", out.results);
+        assert_eq!(
+            runner.log,
+            [
+                "run discover",
+                "settled discover true",
+                "run first",
+                "settled first true",
+                "batch of 2",
+                "run audit[alpha]",
+                "run audit[beta]",
+                "settled audit[alpha] true",
+                "settled audit[beta] true",
+            ]
+        );
+        assert_eq!(
+            seen,
+            ["discover", "first", "audit[alpha]", "audit[beta]", "audit"]
+        );
+        let fanout = out.results[&"audit".into()].fanout.clone().unwrap();
+        assert_eq!((fanout.instances, fanout.passed), (2, 2));
     }
 
     /// The batch path keeps a failing instance's object on its own row, and the fold still
@@ -9385,7 +6504,7 @@ mod tests {
     }
 
     impl TaskRunner for GraphRunner {
-        fn stage(&mut self, _task: &Task, _producers: &[&Task]) -> Result<(), String> {
+        fn stage(&mut self, _task: &Task, _producers: &[&Staged]) -> Result<(), String> {
             Ok(())
         }
 
@@ -10852,18 +7971,18 @@ mod tests {
     }
 
     fn over_members(mut t: Task) -> Task {
-        t.over = Some(members());
+        t.over = Some(Over::Ref(members()));
         t.max_fanout = Some(8);
         t
     }
 
     fn when_on(mut t: Task, route: &str, question: &str, is: &[&str]) -> Task {
-        t.when = Some(crate::plan::ir::When {
+        t.when = Some(Predicate::Route(crate::plan::ir::When {
             task: route.into(),
             question: QuestionId::new(question).unwrap(),
             is: is.iter().map(|l| label(l)).collect(),
             any_option: false,
-        });
+        }));
         t
     }
 

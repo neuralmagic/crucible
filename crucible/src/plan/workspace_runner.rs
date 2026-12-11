@@ -18,7 +18,7 @@ use crate::plan::admission::{Admission, Lane, Refusal};
 use crate::plan::attempt::{Attempt, AttemptOutcome, BatchItem};
 use crate::plan::files::CapturedFiles;
 use crate::plan::ir::{Isolation, Task, TaskKind, TaskName};
-use crate::plan::task_runner::TaskRunner;
+use crate::plan::task_runner::{Staged, TaskRunner};
 
 /// Runs one attempt of one task in the root prepared for it.
 pub trait Dispatch: Sync {
@@ -162,8 +162,9 @@ impl PriorContents {
     }
 }
 
-/// One file an ancestor declared, as the producer's name and the path it declared.
+/// One declared file of an ancestor, staged under the name its consumer reads it by.
 pub struct StagedInput {
+    pub name: TaskName,
     pub producer: TaskName,
     pub declared: String,
 }
@@ -257,14 +258,19 @@ impl<D: Dispatch> TaskRunner for WorkspaceRunner<D> {
     /// It is recorded rather than copied because the root is not known yet: an isolated task's
     /// worktree does not exist until it is dispatched, and a batch of isolated tasks has one
     /// root each with a different ancestor set, so a single shared `inputs/` cannot serve them.
-    fn stage(&mut self, task: &Task, producers: &[&Task]) -> Result<(), String> {
+    fn stage(&mut self, task: &Task, producers: &[&Staged]) -> Result<(), String> {
         let files = producers
             .iter()
             .flat_map(|producer| {
-                producer.emits_files.iter().map(|declared| StagedInput {
-                    producer: producer.name.clone(),
-                    declared: declared.path.clone(),
-                })
+                producer
+                    .task
+                    .emits_files
+                    .iter()
+                    .map(|declared| StagedInput {
+                        name: producer.name.clone(),
+                        producer: producer.task.name.clone(),
+                        declared: declared.path.clone(),
+                    })
             })
             .collect();
         self.staged.insert(task.name.clone(), files);
@@ -633,7 +639,7 @@ fn materialize_inputs(
             continue;
         }
         let to = inputs
-            .join(file.producer.dir_name().as_ref())
+            .join(file.name.dir_name().as_ref())
             .join(&file.declared);
         if let Some(parent) = to.parent()
             && let Err(error) = std::fs::create_dir_all(parent)

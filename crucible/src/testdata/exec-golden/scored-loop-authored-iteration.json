@@ -1,0 +1,36 @@
+{
+  "events": [
+    {"budget_usd":1.7976931348623157e+308,"history_record":"","kind":"plan_admitted","plan_version":1,"reason":"","tasks":[{"definition":"sha256:eae94b86522e1794f16226768ba0819081d2584262e334bb019317ba6ef5824c","depends_on":[],"history_depth":0,"join":"all","keyed":[],"kind":"engine_propose","max_fanout":0,"max_rounds":0,"name":"invent","needs":"any","over":"","required":true,"revise":"","session":"","stage":"iteration","timeout":"","when":""},{"definition":"sha256:442f489d00a51ec15828cd1f4ed60767801a4bd124f9441b87904cba11a08725","depends_on":["invent"],"history_depth":0,"join":"all","keyed":[],"kind":"engine_apply","max_fanout":0,"max_rounds":0,"name":"apply","needs":"any","over":"","required":true,"revise":"","session":"","stage":"iteration","timeout":"","when":""},{"command":"v=$(cat value.txt); printf '{\"score\": %s, \"pass\": true}\n' \"$v\"","definition":"sha256:888455803b7471622fa85c11ed168fe854c3c44d0a0cfda0b7c3dcee8173b072","depends_on":["apply"],"history_depth":0,"join":"all","keyed":[],"kind":"evaluate","max_fanout":0,"max_rounds":0,"name":"correctness","needs":"any","over":"","required":true,"revise":"","session":"","stage":"iteration","timeout":"","when":""},{"command":"v=$(cat value.txt); printf '{\"score\": %s, \"solved\": false}\n' \"$v\"","definition":"sha256:1d3bd8158b39c64e09073a9610cec6750166f57e1dedc21c750087eabc408167","depends_on":["apply"],"history_depth":0,"join":"all","keyed":[],"kind":"evaluate","max_fanout":0,"max_rounds":0,"name":"score","needs":"any","over":"","required":true,"revise":"","session":"","stage":"iteration","timeout":"","when":""},{"definition":"sha256:4b2d7c8e369f07366053e91af47ebd8e6e26dace24c9c3c1d2f5f7de314ab3b1","depends_on":["correctness","score"],"history_depth":0,"join":"passed","keyed":[],"kind":"engine_grade","max_fanout":0,"max_rounds":0,"name":"grade","needs":"any","over":"","required":true,"revise":"","session":"","stage":"iteration","timeout":"","when":""},{"definition":"sha256:268fc8db66781b562667691c3d5f376a1c7d06a51bd77b0cb26b1eae4561643e","depends_on":["grade"],"history_depth":0,"join":"all","keyed":[],"kind":"engine_decide","max_fanout":0,"max_rounds":0,"name":"choose","needs":"any","over":"","required":true,"revise":"","session":"","stage":"iteration","timeout":"","when":""}],"v":1},
+    {"agent":{"effort":"","harness":"claude","model":"claude-opus-4-6"},"attempts":1,"cost_usd":0.0,"digest":"","iter":1,"job":"","kind":"task_result","note":"","output":{"cost_usd":0.0},"plan_version":1,"span_id":"","status":"pass","task":"invent","task_kind":"engine_propose","trace_id":"","v":1},
+    {"attempts":1,"cost_usd":0.0,"digest":"","iter":1,"job":"","kind":"task_result","note":"","output":{},"plan_version":1,"span_id":"","status":"pass","task":"apply","task_kind":"engine_apply","trace_id":"","v":1},
+    {"attempts":1,"cost_usd":0.0,"digest":"","iter":1,"job":"","kind":"task_result","note":"","output":{"pass":true,"score":2},"plan_version":1,"span_id":"","status":"pass","task":"correctness","task_kind":"evaluate","trace_id":"","v":1},
+    {"attempts":1,"cost_usd":0.0,"digest":"","iter":1,"job":"","kind":"task_result","note":"","output":{"pass":true,"score":2,"solved":false},"plan_version":1,"span_id":"","status":"pass","task":"score","task_kind":"evaluate","trace_id":"","v":1},
+    {"attempts":1,"cost_usd":0.0,"digest":"","iter":1,"job":"","kind":"task_result","note":"","output":{"evidence":[{"disposition":"passed","task":"correctness"},{"disposition":"passed","task":"score"}],"evidence_count":2,"score":2.0,"tiebreak":null,"valid":true},"plan_version":1,"span_id":"","status":"pass","task":"grade","task_kind":"engine_grade","trace_id":"","v":1},
+    {"attempts":1,"cost_usd":0.0,"digest":"","iter":1,"job":"","kind":"task_result","note":"","output":{"keep":true,"score":2.0,"solved":false},"plan_version":1,"span_id":"","status":"pass","task":"choose","task_kind":"engine_decide","trace_id":"","v":1}
+  ],
+  "kinds": [
+    "start",
+    "identity",
+    "phase",
+    "row",
+    "phase",
+    "segment",
+    "phase",
+    "plan_admitted",
+    "agent_start",
+    "agent",
+    "agent_done",
+    "budget",
+    "task_result",
+    "task_result",
+    "task_result",
+    "task_result",
+    "task_result",
+    "task_result",
+    "row",
+    "phase",
+    "summary",
+    "finished",
+    "shutdown"
+  ]
+}

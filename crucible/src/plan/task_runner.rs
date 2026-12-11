@@ -8,6 +8,13 @@ use crate::plan::admission::{Admission, Lane, Refusal};
 use crate::plan::attempt::{Attempt, BatchItem};
 use crate::plan::ir::{Task, TaskName};
 
+/// A producer staged for a task: the name the task reads it under, and the execution it names.
+#[derive(Clone, Debug)]
+pub struct Staged {
+    pub name: TaskName,
+    pub task: Task,
+}
+
 /// Runs one attempt of an `Agent` or `Command` task. The engine implements this against the
 /// harness and broker; tests program it directly. `TopK` never reaches the runner: reducers
 /// are engine-owned.
@@ -32,7 +39,7 @@ pub trait TaskRunner {
     /// Stage every declared file produced by the tasks named, into the workspace this task is
     /// about to run in. An error refuses the dispatch rather than running a task whose inputs
     /// are not there.
-    fn stage(&mut self, _task: &Task, _producers: &[&Task]) -> Result<(), String> {
+    fn stage(&mut self, _task: &Task, _producers: &[&Staged]) -> Result<(), String> {
         Ok(())
     }
 

@@ -334,6 +334,12 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
             s.stroke.hex(),
             s.text.hex()
         ));
+        source.push_str(&format!(
+            "  classDef block_{class} fill:{},stroke:{},color:{}\n",
+            s.fill.alpha(0.18).hex(),
+            s.stroke.alpha(0.65).hex(),
+            s.text.hex()
+        ));
     }
     for kind in crucible_contract::calls::CallKind::ALL {
         if kind.presentation().nodes != crucible_contract::calls::NodeLook::Jobs {
@@ -362,7 +368,7 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
         .iter()
         .enumerate()
         .map(|(i, task)| {
-            if !task.instances.is_empty() {
+            if task.is_block() || !task.instances.is_empty() {
                 return None;
             }
             let graph = shown.targets.graph(task, None)?;
@@ -381,6 +387,7 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
             .is_some_and(|frame| !frame.body.is_empty())
     };
     let id = |name: &str| match tasks.iter().position(|task| task.name == name) {
+        Some(i) if tasks[i].is_block() => format!("b{i}"),
         Some(i) if open_frame(i) => format!("g{i}"),
         Some(i) => format!("t{i}"),
         None => {
@@ -392,8 +399,9 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
         }
     };
     let framed_calls = frames.iter().flatten().map(|frame| frame.items + 3).sum();
-    let unfolded =
-        |task: &TaskView| !task.instances.is_empty() && !shown.folded.contains(&task.name);
+    let unfolded = |task: &TaskView| {
+        !task.is_block() && !task.instances.is_empty() && !shown.folded.contains(&task.name)
+    };
     let each = instances_each(tasks, unfolded, framed_calls);
     let drawn = |task: &'a TaskView| -> &'a [Instance] {
         let shown = if unfolded(task) { each } else { 0 };
@@ -413,116 +421,29 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
         .iter()
         .map(|task| drawn(task).len() * (3 + task.depends_on.len()))
         .sum();
-    let mut left = ITEMS.saturating_sub(taken(tasks, framed_calls) + drawn_items);
-    let mut classes: Vec<(String, String)> = Vec::new();
-    let mut picked: Vec<String> = Vec::new();
-    let mut edge = 0;
+    let mut emitter = Emitter {
+        tasks,
+        shown,
+        frames: &frames,
+        each,
+        left: ITEMS.saturating_sub(taken(tasks, framed_calls) + drawn_items),
+        source,
+        classes: Vec::new(),
+        picked: Vec::new(),
+        edge: 0,
+    };
     for (i, task) in tasks.iter().enumerate() {
-        let named = graph_call::label(task, shown.targets.call(task, None))
-            .unwrap_or_else(|| task.name.clone());
-        let mut label = format!("{} {}", glyph(task), clean(&named));
-        if !task.instances.is_empty() {
-            label.push_str(&format!(
-                " \u{d7}{} ({} ok)",
-                task.instances.len(),
-                task.instance_counts().passed
-            ));
+        if task.parent.is_empty() || !tasks.iter().any(|t| t.name == task.parent) {
+            emitter.emit_task(i, 2);
         }
-        if let (Some(revised), Some(round)) = (&task.revised, task.rounds.last()) {
-            label.push_str(&format!(" r{}/{}", round.n, revised.max_rounds));
-        }
-        let (open, close) = if task.kind == "route" {
-            ("{{", "}}")
-        } else if task.is_fanout() || task.call.is_some() {
-            ("[[", "]]")
-        } else if task.kind == "agent" {
-            ("(", ")")
-        } else {
-            ("[", "]")
-        };
-        let node = format!("t{i}{open}\"{label}\"{close}");
-        if task.instances.is_empty() {
-            match frames.get(i).and_then(Option::as_ref) {
-                Some(frame) if !frame.body.is_empty() => {
-                    source.push_str(&format!(
-                        "  subgraph g{i} [\"{}{}\"]\n{}  end\n",
-                        clean(&named),
-                        title_pad(frame.kind),
-                        frame.body
-                    ));
-                    edge += frame.links;
-                    for (id, status) in &frame.states {
-                        if let Some(class) = frame_class(frame.kind, *status) {
-                            classes.push((id.clone(), class));
-                        }
-                    }
-                    picked.extend(frame.picked.clone());
-                }
-                Some(frame) => source.push_str(&format!(
-                    "  subgraph g{i} [\"{}\"]\n    {node}\n  end\n",
-                    title_pad(frame.kind)
-                )),
-                None => source.push_str(&format!("  {node}\n")),
-            }
-            continue;
-        }
-        let instances = drawn(task);
-        source.push_str(&format!("  subgraph g{i} [\" \"]\n    {node}\n"));
-        let anchor = |k: usize| match k.checked_sub(ROW) {
-            Some(over) => format!("t{i}i{over}"),
-            None => format!("t{i}"),
-        };
-        for (k, instance) in instances.iter().enumerate() {
-            let mut label = clean(&instance.key);
-            if let Some(answer) = first_answer(instance).filter(|_| task.kind == "route") {
-                label.push_str(&format!(" \u{b7} {}", clean(&answer)));
-            }
-            let node = format!("t{i}i{k}[\"{label}\"]");
-            let at = At {
-                i,
-                task: &task.name,
-                instance: Some((k, &instance.key)),
-            };
-            let frame = shown
-                .targets
-                .graph(task, Some(&instance.key))
-                .map(|graph| shown.frame(at, &graph, task))
-                .filter(|frame| frame.items < left)
-                .or_else(|| task.call.is_some().then(graph_call::Frame::default));
-            match frame {
-                Some(frame) => {
-                    left = left.saturating_sub(frame.items + 1);
-                    source.push_str(&format!(
-                        "    subgraph {} [\" \"]\n      {node}\n{}    end\n",
-                        at.subgraph(),
-                        frame.body
-                    ));
-                    edge += frame.links;
-                    for (id, status) in &frame.states {
-                        if let Some(class) = frame_class(frame.kind, *status) {
-                            classes.push((id.clone(), class));
-                        }
-                    }
-                    picked.extend(frame.picked);
-                }
-                None => source.push_str(&format!("    {node}\n")),
-            }
-            source.push_str(&format!("    {} ~~~ t{i}i{k}\n", anchor(k)));
-            edge += 1;
-            if let Some(class) = state_class(instance.state()) {
-                classes.push((format!("t{i}i{k}"), class.to_string()));
-            }
-        }
-        if !instances.is_empty() && task.instances.len() > instances.len() {
-            source.push_str(&format!(
-                "    t{i}more[\"+{} more\"]\n    {} ~~~ t{i}more\n",
-                task.instances.len() - instances.len(),
-                anchor(instances.len())
-            ));
-            edge += 1;
-        }
-        source.push_str("  end\n");
     }
+    let Emitter {
+        mut source,
+        mut classes,
+        picked,
+        mut edge,
+        ..
+    } = emitter;
     let critical = critical_path(tasks);
     let above = ancestors(tasks);
     let (mut faded, mut heavy) = (Vec::new(), Vec::new());
@@ -540,7 +461,11 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
                     .map(|(_, field)| clean(field))
             };
             let over = field(&task.over);
-            let mut labels: Vec<String> = over.iter().map(|f| format!("each .{f}")).collect();
+            let mut labels: Vec<String> = if task.is_block() {
+                Vec::new()
+            } else {
+                over.iter().map(|f| format!("each .{f}")).collect()
+            };
             labels.extend(
                 task.keyed
                     .iter()
@@ -566,8 +491,20 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
             };
             let from = tasks.iter().position(|t| t.name == *dependency);
             let producer = from.and_then(|f| tasks.get(f));
+            if !task.parent.is_empty()
+                && let Some(f) = from
+                && producer.is_some_and(|p| p.parent != task.parent)
+                && parent_has_dep(tasks, &above, task, f)
+            {
+                continue;
+            }
             let pairs: Vec<(usize, &Instance, usize, &Instance)> = producer
-                .filter(|producer| !task.over.is_empty() && task.over == producer.over)
+                .filter(|producer| {
+                    !producer.is_block()
+                        && !task.is_block()
+                        && !task.over.is_empty()
+                        && task.over == producer.over
+                })
                 .map(|producer| (one_row(producer), one_row(task)))
                 .map(|(producers, instances)| {
                     instances
@@ -623,10 +560,13 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
                 format!("|{}|", labels.join(", "))
             };
             let source_id = match (from, producer) {
+                (Some(f), Some(producer)) if producer.is_block() => format!("b{f}"),
                 (Some(f), Some(producer)) if !producer.instances.is_empty() => format!("g{f}"),
                 _ => id(dependency),
             };
-            let target_id = if open_frame(to) {
+            let target_id = if task.is_block() {
+                format!("b{to}")
+            } else if open_frame(to) {
                 format!("g{to}")
             } else {
                 format!("t{to}")
@@ -662,11 +602,18 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
         .iter()
         .enumerate()
         .filter(|(_, task)| {
-            task.stage == Stage::Iteration && !producers.contains(task.name.as_str())
+            task.parent.is_empty()
+                && task.stage == Stage::Iteration
+                && !producers.contains(task.name.as_str())
         })
-        .map(|(f, task)| match task.instances.is_empty() {
-            true => id(&task.name),
-            false => format!("g{f}"),
+        .map(|(f, task)| {
+            if task.is_block() {
+                format!("b{f}")
+            } else if task.instances.is_empty() {
+                id(&task.name)
+            } else {
+                format!("g{f}")
+            }
         })
         .collect();
     for task in tasks
@@ -713,7 +660,7 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
         ));
     }
     for (i, task) in tasks.iter().enumerate() {
-        if open_frame(i) {
+        if task.is_block() || open_frame(i) {
             continue;
         }
         if let Some(class) = state_class(task.state()) {
@@ -739,7 +686,12 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
         if open_frame(i) {
             continue;
         }
-        source.push_str(&format!("  style t{i} stroke:{}\n", ink.hex()));
+        let node = if task.is_block() {
+            format!("b{i}")
+        } else {
+            format!("t{i}")
+        };
+        source.push_str(&format!("  style {node} stroke:{}\n", ink.hex()));
     }
     if let Some(open) = shown
         .open
@@ -784,9 +736,248 @@ fn state_class(state: TaskState) -> Option<&'static str> {
         TaskState::Pending => return None,
         TaskState::Running(_) => "running",
         TaskState::Settled(status) if status.passed() => "pass",
-        TaskState::Settled(TaskStatus::Skipped | TaskStatus::NotTaken) => "skipped",
+        TaskState::Settled(TaskStatus::Skipped | TaskStatus::NotTaken | TaskStatus::Blocked) => {
+            "skipped"
+        }
         TaskState::Settled(_) => "fail",
     })
+}
+
+fn parent_has_dep(
+    tasks: &[TaskView],
+    above: &[HashSet<usize>],
+    task: &TaskView,
+    dep_idx: usize,
+) -> bool {
+    let mut parent = task.parent.as_str();
+    while !parent.is_empty() {
+        let Some(p) = tasks.iter().position(|t| t.name == parent) else {
+            break;
+        };
+        if above[p].contains(&dep_idx) {
+            return true;
+        }
+        parent = tasks[p].parent.as_str();
+    }
+    false
+}
+
+fn block_title(task: &TaskView) -> String {
+    let mut parts = vec![clean(task.short_name())];
+    if let Some(loop_label) = task.loop_label(task.rounds.last().map(|r| r.n)) {
+        parts.push(format!("loop {}", clean(&loop_label)));
+    } else if !task.over.is_empty() {
+        let mut each = format!("each {}", clean(&task.over));
+        if !task.instances.is_empty() {
+            each.push_str(&format!(" \u{d7}{}", task.instances.len()));
+        }
+        parts.push(each);
+    } else if !task.over_items.is_empty() {
+        let n = if task.instances.is_empty() {
+            task.over_items.len()
+        } else {
+            task.instances.len()
+        };
+        parts.push(format!("\u{d7}{n}"));
+    } else if let Some(repeat) = task.repeat {
+        let n = if task.instances.is_empty() {
+            usize::try_from(repeat).unwrap_or(0)
+        } else {
+            task.instances.len()
+        };
+        parts.push(format!("repeat \u{d7}{n}"));
+    }
+    parts.join(" \u{b7} ")
+}
+
+struct Emitter<'a, 's> {
+    tasks: &'a [TaskView],
+    shown: &'a Shown<'s>,
+    frames: &'a [Option<graph_call::Frame>],
+    each: usize,
+    left: usize,
+    source: String,
+    classes: Vec<(String, String)>,
+    picked: Vec<String>,
+    edge: usize,
+}
+
+impl Emitter<'_, '_> {
+    fn emit_task(&mut self, i: usize, indent: usize) {
+        let task = &self.tasks[i];
+        let pad = " ".repeat(indent);
+        if task.is_block() {
+            self.source
+                .push_str(&format!("{pad}subgraph b{i} [\"{}\"]\n", block_title(task)));
+            let mut body = Vec::new();
+            let mut catch = Vec::new();
+            let mut ensure = Vec::new();
+            for (c, child) in self.tasks.iter().enumerate() {
+                if child.parent != task.name {
+                    continue;
+                }
+                match child.section.as_str() {
+                    "catch" => catch.push(c),
+                    "ensure" => ensure.push(c),
+                    _ => body.push(c),
+                }
+            }
+            let last_body = body.last().copied().map(|c| {
+                if self.tasks[c].is_block() {
+                    format!("b{c}")
+                } else {
+                    format!("t{c}")
+                }
+            });
+            for c in body {
+                self.emit_task(c, indent + 2);
+            }
+            if !catch.is_empty() {
+                self.source
+                    .push_str(&format!("{pad}  subgraph b{i}_catch [\"catch\"]\n"));
+                for c in catch {
+                    self.emit_task(c, indent + 4);
+                }
+                self.source.push_str(&format!("{pad}  end\n"));
+                if let Some(anchor) = &last_body {
+                    self.source
+                        .push_str(&format!("{pad}  {anchor} -.-> b{i}_catch\n"));
+                    self.edge += 1;
+                }
+            }
+            if !ensure.is_empty() {
+                self.source
+                    .push_str(&format!("{pad}  subgraph b{i}_ensure [\"ensure\"]\n"));
+                for c in ensure {
+                    self.emit_task(c, indent + 4);
+                }
+                self.source.push_str(&format!("{pad}  end\n"));
+                if let Some(anchor) = &last_body {
+                    self.source
+                        .push_str(&format!("{pad}  {anchor} -.-> b{i}_ensure\n"));
+                    self.edge += 1;
+                }
+            }
+            self.source.push_str(&format!("{pad}end\n"));
+            if let Some(class) = state_class(task.state()) {
+                self.classes
+                    .push((format!("b{i}"), format!("block_{class}")));
+            }
+            return;
+        }
+        let named = graph_call::label(task, self.shown.targets.call(task, None))
+            .unwrap_or_else(|| task.short_name().to_string());
+        let mut label = format!("{} {}", glyph(task), clean(&named));
+        if !task.instances.is_empty() {
+            label.push_str(&format!(
+                " \u{d7}{} ({} ok)",
+                task.instances.len(),
+                task.instance_counts().passed
+            ));
+        }
+        if let (Some(revised), Some(round)) = (&task.revised, task.rounds.last()) {
+            label.push_str(&format!(" r{}/{}", round.n, revised.max_rounds));
+        }
+        let (open, close) = if task.kind == "route" {
+            ("{{", "}}")
+        } else if task.is_fanout() || task.call.is_some() {
+            ("[[", "]]")
+        } else if task.kind == "agent" {
+            ("(", ")")
+        } else {
+            ("[", "]")
+        };
+        let node = format!("t{i}{open}\"{label}\"{close}");
+        if task.instances.is_empty() {
+            match self.frames.get(i).and_then(Option::as_ref) {
+                Some(frame) if !frame.body.is_empty() => {
+                    self.source.push_str(&format!(
+                        "{pad}subgraph g{i} [\"{}{}\"]\n{}{pad}end\n",
+                        clean(&named),
+                        title_pad(frame.kind),
+                        frame.body
+                    ));
+                    self.edge += frame.links;
+                    for (id, status) in &frame.states {
+                        if let Some(class) = frame_class(frame.kind, *status) {
+                            self.classes.push((id.clone(), class));
+                        }
+                    }
+                    self.picked.extend(frame.picked.clone());
+                }
+                Some(frame) => self.source.push_str(&format!(
+                    "{pad}subgraph g{i} [\"{}\"]\n{pad}  {node}\n{pad}end\n",
+                    title_pad(frame.kind)
+                )),
+                None => self.source.push_str(&format!("{pad}{node}\n")),
+            }
+            return;
+        }
+        let unfolded = !self.shown.folded.contains(&task.name);
+        let shown_count = if unfolded { self.each } else { 0 };
+        let instances = task
+            .instances
+            .get(..shown_count.min(task.instances.len()))
+            .unwrap_or_default();
+        self.source
+            .push_str(&format!("{pad}subgraph g{i} [\" \"]\n{pad}  {node}\n"));
+        let anchor = |k: usize| match k.checked_sub(ROW) {
+            Some(over) => format!("t{i}i{over}"),
+            None => format!("t{i}"),
+        };
+        for (k, instance) in instances.iter().enumerate() {
+            let mut label = clean(&instance.key);
+            if let Some(answer) = first_answer(instance).filter(|_| task.kind == "route") {
+                label.push_str(&format!(" \u{b7} {}", clean(&answer)));
+            }
+            let node = format!("t{i}i{k}[\"{label}\"]");
+            let at = At {
+                i,
+                task: &task.name,
+                instance: Some((k, &instance.key)),
+            };
+            let frame = self
+                .shown
+                .targets
+                .graph(task, Some(&instance.key))
+                .map(|graph| self.shown.frame(at, &graph, task))
+                .filter(|frame| frame.items < self.left)
+                .or_else(|| task.call.is_some().then(graph_call::Frame::default));
+            match frame {
+                Some(frame) => {
+                    self.left = self.left.saturating_sub(frame.items + 1);
+                    self.source.push_str(&format!(
+                        "{pad}  subgraph {} [\" \"]\n{pad}    {node}\n{}{pad}  end\n",
+                        at.subgraph(),
+                        frame.body
+                    ));
+                    self.edge += frame.links;
+                    for (id, status) in &frame.states {
+                        if let Some(class) = frame_class(frame.kind, *status) {
+                            self.classes.push((id.clone(), class));
+                        }
+                    }
+                    self.picked.extend(frame.picked);
+                }
+                None => self.source.push_str(&format!("{pad}  {node}\n")),
+            }
+            self.source
+                .push_str(&format!("{pad}  {} ~~~ t{i}i{k}\n", anchor(k)));
+            self.edge += 1;
+            if let Some(class) = state_class(instance.state()) {
+                self.classes.push((format!("t{i}i{k}"), class.to_string()));
+            }
+        }
+        if !instances.is_empty() && task.instances.len() > instances.len() {
+            self.source.push_str(&format!(
+                "{pad}  t{i}more[\"+{} more\"]\n{pad}  {} ~~~ t{i}more\n",
+                task.instances.len() - instances.len(),
+                anchor(instances.len())
+            ));
+            self.edge += 1;
+        }
+        self.source.push_str(&format!("{pad}end\n"));
+    }
 }
 
 #[cfg(test)]
@@ -1763,6 +1954,50 @@ mod tests {
                 "class t1c0 job_github_workflow\n",
                 "class t1c1 job_github_workflow\n",
             ],
+        );
+    }
+
+    #[test]
+    fn nested_blocks_draw_as_subgraphs_with_loop_fanout_and_handler_sections() {
+        let fixture = include_str!("../../../crucible/tests/fixtures/blocks-session.jsonl");
+        let tasks = fold(fixture);
+        let out = source(&tasks, None, &[]);
+        contains_all(
+            &out,
+            &[
+                "  subgraph b1 [\"search \u{b7} loop step.go 3/5\"]\n",
+                "    t5[\"\u{203a} step\"]\n",
+                "  subgraph b2 [\"trials \u{b7} each setup.configs \u{d7}3\"]\n",
+                "    t6[\"\u{203a} build\"]\n",
+                "    t7[\"\u{203a} score\"]\n",
+                "  subgraph b4 [\"ship\"]\n",
+                "    t8[\"\u{203a} submit\"]\n",
+                "    t9[\"\u{203a} wait\"]\n",
+                "    subgraph b4_catch [\"catch\"]\n",
+                "      t10[\"\u{203a} diagnose\"]\n",
+                "    t9 -.-> b4_catch\n",
+                "    subgraph b4_ensure [\"ensure\"]\n",
+                "      t11[\"\u{203a} cleanup\"]\n",
+                "    t9 -.-> b4_ensure\n",
+                "  t0 --> b1\n",
+                "  b1 --> b2\n",
+                "  b2 --> t3\n",
+                "  t3 --> b4\n",
+                "  t6 --> t7\n",
+                "  t8 --> t9\n",
+                "  class b1 block_pass\n",
+            ],
+        );
+        assert!(!out.contains("class t1 "), "{out}");
+        assert!(!out.contains("class t2 "), "{out}");
+        assert!(!out.contains("class t4 "), "{out}");
+        assert_eq!(
+            graph_node(&tasks, "t5").map(|(t, _)| t.name.as_str()),
+            Some("search/step")
+        );
+        assert_eq!(
+            graph_node(&tasks, "t10").map(|(t, _)| t.name.as_str()),
+            Some("ship/diagnose")
         );
     }
 }

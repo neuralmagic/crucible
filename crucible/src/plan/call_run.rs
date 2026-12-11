@@ -13,7 +13,7 @@ use crate::plan::attempt::{Attempt, AttemptOutcome, BatchItem, TransportFailure}
 use crate::plan::files::CapturedFiles;
 use crate::plan::ir::Binding;
 use crate::plan::ir::{ITEM_INPUT, Join, PARAMS_INPUT, Task, TaskKind, TaskName};
-use crate::plan::task_runner::TaskRunner;
+use crate::plan::task_runner::{Staged, TaskRunner};
 use crucible_contract::TransportCause;
 use crucible_contract::calls::{
     CALL_CANCEL_PATH, CALL_INPUT_FILE_PATH, CALL_PATH, CALL_RESULT_FILE_PATH, CALLS_PATH, CallId,
@@ -396,7 +396,7 @@ impl TaskRunner for WithCalls<'_, '_> {
         self.inner.run(task, attempt, inputs, lane)
     }
 
-    fn stage(&mut self, task: &Task, producers: &[&Task]) -> Result<(), String> {
+    fn stage(&mut self, task: &Task, producers: &[&Staged]) -> Result<(), String> {
         if is_call(task) {
             return Ok(());
         }

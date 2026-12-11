@@ -64,12 +64,14 @@ pub enum TaskEvent {
     RequiredTaskFailed,
     BudgetCeiling,
     WallClockCeiling,
+    DispatchCeiling,
     /// The runner refused to stage its inputs.
     StagingRefused,
     /// A required task is unrunnable, so nothing in the plan runs.
     PlanTruncated,
     /// The fan-out node's `over` input was not a list of items.
     FanoutItemsInvalid,
+    FanoutPastCeiling,
     InstancesPassed,
     InstancesFailed,
     /// Every instance of the fan-out settled not taken.
@@ -97,9 +99,11 @@ pub const TASK_TRANSITIONS: &[(TaskState, TaskEvent, TaskState)] = {
         (S::Pending, E::RequiredTaskFailed, S::Blocked),
         (S::Pending, E::BudgetCeiling, S::Blocked),
         (S::Pending, E::WallClockCeiling, S::Blocked),
+        (S::Pending, E::DispatchCeiling, S::Blocked),
         (S::Pending, E::StagingRefused, S::Blocked),
         (S::Pending, E::PlanTruncated, S::Truncated),
         (S::Pending, E::FanoutItemsInvalid, S::Fail),
+        (S::Pending, E::FanoutPastCeiling, S::Fail),
         (S::Running, E::Passed, S::Pass),
         (S::Running, E::Failed, S::Fail),
         (S::Running, E::SkippedByTask, S::Skipped),
@@ -125,6 +129,7 @@ pub enum BlockedReason {
     RequiredTaskFailed(TaskName),
     BudgetCeiling,
     WallClockCeiling,
+    DispatchCeiling,
     DependencyDidNotPass,
     StagingRefused(String),
 }
@@ -135,6 +140,7 @@ impl BlockedReason {
             BlockedReason::RequiredTaskFailed(_) => TaskEvent::RequiredTaskFailed,
             BlockedReason::BudgetCeiling => TaskEvent::BudgetCeiling,
             BlockedReason::WallClockCeiling => TaskEvent::WallClockCeiling,
+            BlockedReason::DispatchCeiling => TaskEvent::DispatchCeiling,
             BlockedReason::DependencyDidNotPass => TaskEvent::DependencyDidNotPass,
             BlockedReason::StagingRefused(_) => TaskEvent::StagingRefused,
         }
@@ -143,17 +149,19 @@ impl BlockedReason {
 
 impl BlockedReason {
     /// The reason a `task_result` row carries. A refused staging keeps its why only in the row's
-    /// note, so the note comes along.
-    pub fn from_wire(wire: TaskBlocked, note: &str) -> Self {
-        match wire.reason {
+    /// note, so the note comes along. `None` for a reason this build does not know.
+    pub fn from_wire(wire: TaskBlocked, note: &str) -> Option<Self> {
+        Some(match wire.reason {
             BlockedReasonKind::RequiredTaskFailed => {
                 BlockedReason::RequiredTaskFailed(TaskName(wire.task.unwrap_or_default()))
             }
             BlockedReasonKind::BudgetCeiling => BlockedReason::BudgetCeiling,
             BlockedReasonKind::WallClockCeiling => BlockedReason::WallClockCeiling,
+            BlockedReasonKind::DispatchCeiling => BlockedReason::DispatchCeiling,
             BlockedReasonKind::DependencyDidNotPass => BlockedReason::DependencyDidNotPass,
             BlockedReasonKind::StagingRefused => BlockedReason::StagingRefused(note.to_string()),
-        }
+            BlockedReasonKind::Unknown => return None,
+        })
     }
 
     pub fn wire(&self) -> TaskBlocked {
@@ -163,6 +171,7 @@ impl BlockedReason {
             }
             BlockedReason::BudgetCeiling => (BlockedReasonKind::BudgetCeiling, None),
             BlockedReason::WallClockCeiling => (BlockedReasonKind::WallClockCeiling, None),
+            BlockedReason::DispatchCeiling => (BlockedReasonKind::DispatchCeiling, None),
             BlockedReason::DependencyDidNotPass => (BlockedReasonKind::DependencyDidNotPass, None),
             BlockedReason::StagingRefused(_) => (BlockedReasonKind::StagingRefused, None),
         };
@@ -182,6 +191,7 @@ impl std::fmt::Display for BlockedReason {
             BlockedReason::RequiredTaskFailed(task) => write!(f, "required task {task} failed"),
             BlockedReason::BudgetCeiling => f.write_str("budget ceiling reached"),
             BlockedReason::WallClockCeiling => f.write_str("wall-clock ceiling reached"),
+            BlockedReason::DispatchCeiling => f.write_str("dispatch ceiling reached"),
             BlockedReason::DependencyDidNotPass => f.write_str("dependency did not pass"),
             BlockedReason::StagingRefused(why) => f.write_str(why),
         }
@@ -240,6 +250,7 @@ pub enum PlanEvent {
     RequiredTaskFailed,
     BudgetCeiling,
     WallClockCeiling,
+    DispatchCeiling,
     /// A main-graph task returned `"complete": true`.
     EarlyCompletion,
     /// Every task has a result, or dispatch stopped on early completion.
@@ -251,7 +262,9 @@ impl PlanEvent {
     pub fn exit_token(self) -> Option<&'static str> {
         Some(match self {
             PlanEvent::RequiredTaskUnrunnable | PlanEvent::RequiredTaskFailed => "error",
-            PlanEvent::BudgetCeiling | PlanEvent::WallClockCeiling => "budget",
+            PlanEvent::BudgetCeiling | PlanEvent::WallClockCeiling | PlanEvent::DispatchCeiling => {
+                "budget"
+            }
             PlanEvent::EarlyCompletion => "complete",
             PlanEvent::Started | PlanEvent::Settled => return None,
         })
@@ -267,12 +280,14 @@ pub const PLAN_TRANSITIONS: &[(PlanState, PlanEvent, PlanState)] = {
         (S::Dispatching, E::RequiredTaskFailed, S::Draining),
         (S::Dispatching, E::BudgetCeiling, S::Draining),
         (S::Dispatching, E::WallClockCeiling, S::Draining),
+        (S::Dispatching, E::DispatchCeiling, S::Draining),
         (S::Dispatching, E::Settled, S::Completed),
         (S::Draining, E::Settled, S::Halted),
         (S::Dispatching, E::EarlyCompletion, S::Concluding),
         (S::Draining, E::EarlyCompletion, S::Concluding),
         (S::Concluding, E::BudgetCeiling, S::Concluding),
         (S::Concluding, E::WallClockCeiling, S::Concluding),
+        (S::Concluding, E::DispatchCeiling, S::Concluding),
         (S::Concluding, E::Settled, S::Concluded),
     ]
 };
@@ -305,6 +320,59 @@ fn task_kind(s: TaskState) -> NodeKind {
         TaskState::Fanout | TaskState::Revising => NodeKind::Nested,
         s if s.settled() => NodeKind::Outcome,
         _ => NodeKind::Plain,
+    }
+}
+
+/// Where one execution of a block is in its body and handlers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BlockState {
+    Body,
+    Catch,
+    Ensure,
+    Settled,
+}
+
+/// What moves one execution of a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlockEvent {
+    CatchBegun,
+    EnsureBegun,
+    Closed,
+}
+
+pub const BLOCK_TRANSITIONS: &[(BlockState, BlockEvent, BlockState)] = {
+    use BlockEvent as E;
+    use BlockState as S;
+    &[
+        (S::Body, E::CatchBegun, S::Catch),
+        (S::Body, E::EnsureBegun, S::Ensure),
+        (S::Body, E::Closed, S::Settled),
+        (S::Catch, E::EnsureBegun, S::Ensure),
+        (S::Catch, E::Closed, S::Settled),
+        (S::Ensure, E::Closed, S::Settled),
+    ]
+};
+
+/// One block execution's cursor.
+pub struct BlockMachine(Cursor<BlockState, BlockEvent>);
+
+impl BlockMachine {
+    pub fn new() -> Self {
+        Self(Cursor::new("block", BLOCK_TRANSITIONS, BlockState::Body))
+    }
+
+    pub fn state(&self) -> BlockState {
+        self.0.state()
+    }
+
+    pub fn advance(&mut self, event: BlockEvent) -> Result<BlockState, IllegalTransition> {
+        self.0.advance(event)
+    }
+}
+
+impl Default for BlockMachine {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -450,6 +518,10 @@ pub fn markdown() -> String {
             "The plan's wall-clock limit passed.",
         ),
         (
+            BlockedReason::DispatchCeiling,
+            "The run started as many executions and frames as its dispatch ceiling allows.",
+        ),
+        (
             BlockedReason::DependencyDidNotPass,
             "A dependency settled without passing and the task's join needs it to.",
         ),
@@ -470,7 +542,7 @@ pub fn markdown() -> String {
         (
             "Halted",
             "error or budget",
-            "A required task failed (`error`), or a budget or wall-clock ceiling was reached (`budget`); the rest drained as blocked.",
+            "A required task failed (`error`), or a budget, wall-clock, or dispatch ceiling was reached (`budget`); the rest drained as blocked.",
         ),
         (
             "Truncated",
@@ -480,13 +552,109 @@ pub fn markdown() -> String {
     ] {
         out.push_str(&format!("| {state} | `{token}` | {meaning} |\n"));
     }
+    out.push_str(
+        "\n## One block\n\n\
+         Each execution of a block (a plain block, one item of a mapped block, or a loop after \
+         its last round) runs its body, then its catch list when the body failed of itself, then \
+         its ensure list. The block's row is written when the execution settles; neither \
+         handler changes it.\n\n\
+         | From | Event | To |\n|---|---|---|\n",
+    );
+    for (from, event, to) in BLOCK_TRANSITIONS {
+        out.push_str(&format!(
+            "| {from:?} | {} | {to:?} |\n",
+            diagram::words(&format!("{event:?}"))
+        ));
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::diagram::table_problems;
+    use crate::plan::machine::*;
+
+    #[test]
+    fn the_block_table_is_well_formed() {
+        assert_eq!(
+            table_problems(BLOCK_TRANSITIONS, BlockState::Body, |s| s
+                == BlockState::Settled),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_block_runs_its_body_then_catch_then_ensure_and_never_goes_back() {
+        use BlockEvent as E;
+        use BlockState as S;
+        for (path, end) in [
+            (&[E::Closed][..], S::Settled),
+            (&[E::CatchBegun, E::Closed], S::Settled),
+            (&[E::EnsureBegun, E::Closed], S::Settled),
+            (&[E::CatchBegun, E::EnsureBegun, E::Closed], S::Settled),
+        ] {
+            let mut m = BlockMachine::new();
+            assert_eq!(m.state(), S::Body);
+            for event in path {
+                m.advance(*event).unwrap();
+            }
+            assert_eq!(m.state(), end, "{path:?}");
+            for event in [E::CatchBegun, E::EnsureBegun, E::Closed] {
+                assert!(m.advance(event).is_err(), "{path:?} then {event:?}");
+            }
+        }
+        let mut m = BlockMachine::new();
+        m.advance(E::EnsureBegun).unwrap();
+        assert!(
+            m.advance(E::CatchBegun).is_err(),
+            "catch never follows ensure"
+        );
+        let mut m = BlockMachine::new();
+        m.advance(E::CatchBegun).unwrap();
+        assert_eq!(
+            m.advance(E::CatchBegun).map_err(|e| e.machine),
+            Err("block")
+        );
+    }
+
+    #[test]
+    fn every_block_state_is_reached_and_every_event_is_used() {
+        for state in [
+            BlockState::Body,
+            BlockState::Catch,
+            BlockState::Ensure,
+            BlockState::Settled,
+        ] {
+            assert!(
+                BLOCK_TRANSITIONS
+                    .iter()
+                    .any(|(from, _, to)| *from == state || *to == state),
+                "{state:?}"
+            );
+        }
+        for event in [
+            BlockEvent::CatchBegun,
+            BlockEvent::EnsureBegun,
+            BlockEvent::Closed,
+        ] {
+            assert!(
+                BLOCK_TRANSITIONS.iter().any(|(_, ev, _)| *ev == event),
+                "{event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_page_lists_every_block_edge() {
+        let page = markdown();
+        for (from, event, to) in BLOCK_TRANSITIONS {
+            let line = format!(
+                "| {from:?} | {} | {to:?} |",
+                diagram::words(&format!("{event:?}"))
+            );
+            assert!(page.contains(&line), "{line}");
+        }
+    }
 
     #[test]
     fn both_tables_are_well_formed() {
@@ -512,12 +680,32 @@ mod tests {
             BlockedReason::RequiredTaskFailed(TaskName("gate".into())),
             BlockedReason::BudgetCeiling,
             BlockedReason::WallClockCeiling,
+            BlockedReason::DispatchCeiling,
             BlockedReason::DependencyDidNotPass,
             BlockedReason::StagingRefused("no room".into()),
         ] {
             let ev = reason.event();
             assert!(TASK_TRANSITIONS.contains(&(TaskState::Pending, ev, TaskState::Blocked)));
+            assert_eq!(
+                BlockedReason::from_wire(reason.wire(), &reason.to_string()),
+                Some(reason.clone()),
+                "{reason:?} reads back from its wire form"
+            );
         }
+        assert_eq!(
+            BlockedReason::DispatchCeiling.to_string(),
+            "dispatch ceiling reached"
+        );
+        assert_eq!(
+            BlockedReason::from_wire(
+                TaskBlocked {
+                    reason: BlockedReasonKind::Unknown,
+                    task: None,
+                },
+                "vetoed"
+            ),
+            None
+        );
         assert_eq!(
             BlockedReason::RequiredTaskFailed(TaskName("gate".into())).to_string(),
             "required task gate failed"
@@ -555,6 +743,27 @@ mod tests {
         p.advance(PlanEvent::BudgetCeiling).unwrap();
         assert!(p.advance(PlanEvent::WallClockCeiling).is_err());
         assert_eq!(p.advance(PlanEvent::Settled), Ok(PlanState::Halted));
+    }
+
+    #[test]
+    fn the_dispatch_ceiling_drains_the_plan_and_reports_budget() {
+        let mut p = PlanMachine::new();
+        p.advance(PlanEvent::Started).unwrap();
+        assert_eq!(
+            p.advance(PlanEvent::DispatchCeiling),
+            Ok(PlanState::Draining)
+        );
+        assert_eq!(PlanEvent::DispatchCeiling.exit_token(), Some("budget"));
+        let mut p = PlanMachine::new();
+        p.advance(PlanEvent::Started).unwrap();
+        p.advance(PlanEvent::EarlyCompletion).unwrap();
+        assert_eq!(
+            p.advance(PlanEvent::DispatchCeiling),
+            Ok(PlanState::Concluding)
+        );
+        let mut t = TaskMachine::new();
+        assert_eq!(t.advance(TaskEvent::FanoutPastCeiling), Ok(TaskState::Fail));
+        assert!(markdown().contains("| `dispatch ceiling reached` |"));
     }
 
     #[test]

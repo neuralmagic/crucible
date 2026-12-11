@@ -362,6 +362,19 @@ pub(crate) struct PlanRunArgs {
     /// one, for the same reason.
     #[arg(long)]
     pub max_time: Option<String>,
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(crate::duration::EnsureGrace),
+        default_value_t = crate::duration::EnsureGrace::DEFAULT,
+        help = "How long tasks in a block's ensure list that cannot spend may still run once the wall-clock ceiling falls (`0s`, `90s`, `5m`)."
+    )]
+    pub ensure_grace: crate::duration::EnsureGrace,
+    #[arg(
+        long,
+        default_value_t = crate::plan::exec::DEFAULT_DISPATCH_CEILING,
+        help = "Most executions and block frames a playbook run, or a run of a plan with blocks, may start."
+    )]
+    pub max_dispatches: std::num::NonZeroU64,
     /// Substrate capabilities (repeatable). `any`-needs tasks always run.
     #[arg(long = "cap")]
     pub caps: Vec<String>,
@@ -849,6 +862,61 @@ mod tests {
                 "f.html",
             ])
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn plan_run_takes_a_dispatch_ceiling_above_zero() {
+        let ceiling = |extra: &[&str]| {
+            let argv = ["crucible", "plan", "run", "--file", "plan.json"]
+                .iter()
+                .chain(extra);
+            match Cli::try_parse_from(argv).map(|cli| cli.command) {
+                Ok(Some(Cmd::Plan {
+                    action: PlanAction::Run(args),
+                })) => Ok(args.max_dispatches.get()),
+                Ok(_) => panic!("plan run parses as its subcommand"),
+                Err(e) => Err(e.kind()),
+            }
+        };
+        assert_eq!(ceiling(&[]), Ok(10_000));
+        assert_eq!(ceiling(&["--max-dispatches", "40"]), Ok(40));
+        assert_eq!(
+            ceiling(&["--max-dispatches", "0"]),
+            Err(clap::error::ErrorKind::ValueValidation)
+        );
+        assert_eq!(
+            ceiling(&["--max-dispatches", "many"]),
+            Err(clap::error::ErrorKind::ValueValidation)
+        );
+    }
+
+    #[test]
+    fn plan_run_takes_an_ensure_grace_that_may_be_zero() {
+        let grace = |extra: &[&str]| {
+            let argv = ["crucible", "plan", "run", "--file", "plan.json"]
+                .iter()
+                .chain(extra);
+            match Cli::try_parse_from(argv).map(|cli| cli.command) {
+                Ok(Some(Cmd::Plan {
+                    action: PlanAction::Run(args),
+                })) => Ok(args.ensure_grace.get()),
+                Ok(_) => panic!("plan run parses as its subcommand"),
+                Err(e) => Err(e.kind()),
+            }
+        };
+        assert_eq!(grace(&[]), Ok(std::time::Duration::from_secs(300)));
+        assert_eq!(
+            grace(&["--ensure-grace", "0s"]),
+            Ok(std::time::Duration::ZERO)
+        );
+        assert_eq!(
+            grace(&["--ensure-grace", "2m"]),
+            Ok(std::time::Duration::from_secs(120))
+        );
+        assert_eq!(
+            grace(&["--ensure-grace", "later"]),
+            Err(clap::error::ErrorKind::ValueValidation)
         );
     }
 

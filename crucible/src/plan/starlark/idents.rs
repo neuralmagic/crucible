@@ -15,9 +15,10 @@ use starlark_syntax::syntax::module::AstModuleFields;
 use starlark_syntax::syntax::uniplate::Visit;
 
 use crate::plan::diag;
-use crate::plan::starlark::dsl_functions;
+use crate::plan::ir::error::PlanError;
 use crate::plan::starlark::error::CompileError;
-use crate::plan::workflow::WorkflowType;
+use crate::plan::starlark::state::{CompileState, dsl_functions};
+use crate::plan::workflow::{WorkflowError, WorkflowType};
 
 /// One call's named arguments, and where each was written.
 #[derive(Debug)]
@@ -135,6 +136,15 @@ pub(crate) fn narrow(error: CompileError, idents: &Idents) -> CompileError {
     let CompileError::At { at, inner } = error else {
         return error;
     };
+    if let Some(arguments) = block_arguments(inner.as_ref()) {
+        let narrower = arguments
+            .iter()
+            .find_map(|argument| idents.argument_in_call(&at, argument));
+        return CompileError::At {
+            at: narrower.unwrap_or(at),
+            inner,
+        };
+    }
     let (function, argument) = match inner.as_ref() {
         CompileError::UnknownArgument {
             function, argument, ..
@@ -177,7 +187,58 @@ pub(crate) fn narrow(error: CompileError, idents: &Idents) -> CompileError {
     }
 }
 
+pub(crate) fn block_arguments(error: &CompileError) -> Option<Vec<&'static str>> {
+    let arguments: &[&'static str] = match error {
+        CompileError::Workflow(WorkflowError::Plan(error)) => match error {
+            PlanError::BlockField { field, .. } => return Some(vec![*field]),
+            PlanError::BlockWithoutBody { .. } => &["tasks"],
+            PlanError::ResultNotInBody { .. } => &["result"],
+            PlanError::BlockLoopAndOver { .. }
+            | PlanError::AgainNotInBody { .. }
+            | PlanError::AgainMapped { .. } => &["loop"],
+            PlanError::FieldNotDeclared { .. }
+            | PlanError::PredicateType { .. }
+            | PlanError::PredicateRepeatedValue { .. } => &["when", "loop"],
+            PlanError::PredicateOnUnaligned { .. } => &["when"],
+            PlanError::OverItemsInvalid { .. } | PlanError::OverExceedsMaxFanout { .. } => {
+                &["over"]
+            }
+            PlanError::DependencyIntoBlock { .. }
+            | PlanError::DependencyOutOfScope { .. }
+            | PlanError::HandlerOnBody { .. }
+            | PlanError::LoopInputCollision { .. } => &["depends_on"],
+            PlanError::ShadowedName { .. } => &["name"],
+            PlanError::StageInBlock { .. } => &["stage"],
+            PlanError::HistoryInBlock { .. } => &["history"],
+            PlanError::SessionInMap { .. } | PlanError::SessionAcrossLists { .. } => &["session"],
+            _ => return None,
+        },
+        CompileError::BlockListNotTasks { argument } => return Some(vec![*argument]),
+        CompileError::OtherwiseOnFieldPredicate { .. }
+        | CompileError::UncertainOnFieldPredicate { .. } => &["when", "again"],
+        CompileError::LoopAgainNotField => &["again"],
+        CompileError::LoopRoundsOutOfRange { .. } => &["rounds"],
+        CompileError::LoopDurationInvalid { .. } => &["duration"],
+        CompileError::RepeatOutOfRange { .. } => &["times"],
+        CompileError::OverListEntryNotString => &["over", "list"],
+        _ => return None,
+    };
+    Some(arguments.to_vec())
+}
+
 impl Idents {
+    fn argument_in_call(&self, call: &FileSpan, argument: &str) -> Option<FileSpan> {
+        self.calls
+            .iter()
+            .filter(|c| {
+                c.call.file.filename() == call.file.filename()
+                    && c.call.span.begin() <= call.span.begin()
+                    && c.call.span.end() >= call.span.end()
+            })
+            .min_by_key(|c| c.call.span.end().get() - c.call.span.begin().get())
+            .and_then(|c| c.named.get(argument).cloned())
+    }
+
     pub(crate) fn argument_or_call(&self, call: FileSpan, argument: &str) -> FileSpan {
         self.argument_span(&call, None, argument).unwrap_or(call)
     }
@@ -265,6 +326,17 @@ pub(crate) fn map_error(error: &starlark::Error, idents: &Idents) -> CompileErro
 /// backtick-quoted run before any "did you mean" tail.
 fn undefined_name(text: &str) -> Option<&str> {
     text.split('`').nth(1)
+}
+
+pub(crate) fn narrow_state_from(state: &CompileState, from: (usize, usize), idents: &Idents) {
+    let mut context = state.context_mut();
+    for (at, kind) in context.warnings.iter_mut().skip(from.1) {
+        *at = idents.argument_or_call(at.clone(), kind.argument());
+    }
+    let recorded: Vec<CompileError> = context.errors.drain(from.0..).collect();
+    context
+        .errors
+        .extend(recorded.into_iter().map(|error| narrow(error, idents)));
 }
 
 #[cfg(test)]

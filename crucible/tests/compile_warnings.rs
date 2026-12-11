@@ -55,3 +55,36 @@ fn a_pack_in_the_current_forms_prints_no_warning() {
     assert!(ok, "{stderr}");
     assert!(!stderr.contains("warning: "), "{stderr}");
 }
+
+#[test]
+fn a_block_is_warned_at_the_argument_as_a_task_is() {
+    let line = "b = block(name = \"b\", tasks = [x], depends_on = [scan], over = scan.items, max_fanout = 4)";
+    let (ok, _, stderr) = compile(&format!(
+        "scan = command(name = \"scan\", run = \"true\", emits = [\"items\"])\n\
+         x = command(name = \"x\", run = \"true\")\n\
+         {line}\n\
+         workflow(type = \"playbook\", tasks = [scan, b])\n"
+    ));
+    assert!(ok, "{stderr}");
+    let warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("warning: "))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{stderr}");
+    let column = |argument: &str| line.find(argument).expect("argument") + 1;
+    for (argument, message) in [
+        (
+            "max_fanout",
+            "`max_fanout` is deprecated; write `over = each(producer.field, max = N)`",
+        ),
+        ("depends_on", "`over` already makes `scan` a dependency"),
+    ] {
+        let at = format!("workflow.star:3:{}: ", column(argument));
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains(&at) && warning.contains(message)),
+            "{argument}: {stderr}"
+        );
+    }
+}

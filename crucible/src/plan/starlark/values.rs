@@ -24,6 +24,8 @@ use crucible_contract::emits::{FieldType, JsonSchema};
 use crate::crucible::Direction;
 use crate::duration::TaskTimeout;
 use crate::knobs::{Harness, ReasoningEffort};
+use crate::plan::ir::block::Loop;
+use crate::plan::ir::predicate::PredValue;
 use crate::plan::ir::{
     Decider, Declared, Emits, OutputField, OutputRef, Revise, Task, TaskKind, TaskName,
 };
@@ -38,6 +40,12 @@ pub(crate) struct SessionDecl {
     pub(crate) harness: Option<Harness>,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<ReasoningEffort>,
+}
+
+impl SessionDecl {
+    pub(crate) fn has_defaults(&self) -> bool {
+        self.harness.is_some() || self.model.is_some() || self.effort.is_some()
+    }
 }
 
 #[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
@@ -95,17 +103,24 @@ impl<'v> StarlarkValue<'v> for TaskValue {
             });
         }
         if attribute == FILES_ATTRIBUTE {
-            return Some(heap.alloc(FilesValue {
-                task: self.0.name.clone(),
-                declared: self.0.emits_files.iter().map(|f| f.path.clone()).collect(),
-            }));
+            return Some(
+                heap.alloc(FilesValue {
+                    task: self.0.name.clone(),
+                    declared: self
+                        .0
+                        .effective_files()
+                        .iter()
+                        .map(|f| f.path.clone())
+                        .collect(),
+                }),
+            );
         }
         Some(heap.alloc(OutputRefValue {
             reference: OutputRef {
                 task: self.0.name.clone(),
                 field: OutputField(attribute.to_owned()),
             },
-            declared: self.0.emits.clone(),
+            declared: self.0.effective_emits().cloned().unwrap_or_default(),
         }))
     }
 }
@@ -233,7 +248,7 @@ impl<'v> StarlarkValue<'v> for AnswerRefValue {
 /// Which answers of a question a `when` runs on.
 #[derive(Clone, Debug)]
 pub(crate) enum Selection {
-    Answers(Vec<String>),
+    Answers(Vec<PredValue>),
     Otherwise,
     /// `.any_of(...)` was handed something other than strings.
     NotLabels,
@@ -274,7 +289,10 @@ impl Display for WhenValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let subject = &self.0.subject;
         match &self.0.selection {
-            Selection::Answers(labels) => write!(f, "{subject}.any_of({})", labels.join(", ")),
+            Selection::Answers(values) => {
+                let values: Vec<String> = values.iter().map(ToString::to_string).collect();
+                write!(f, "{subject}.any_of({})", values.join(", "))
+            }
             Selection::Otherwise => write!(f, "{subject}.otherwise()"),
             Selection::NotLabels => write!(f, "{subject}.any_of(...)"),
         }
@@ -340,7 +358,11 @@ impl<'v> StarlarkValue<'v> for AnswerMethod {
             }
             AnswerMethodKind::AnyOf => args
                 .positions(heap)?
-                .map(|label| label.unpack_str().map(str::to_owned))
+                .map(|value| match (value.unpack_str(), value.unpack_bool()) {
+                    (Some(text), _) => Some(PredValue::Text(text.to_owned())),
+                    (None, Some(flag)) => Some(PredValue::Bool(flag)),
+                    (None, None) => None,
+                })
                 .collect::<Option<Vec<_>>>()
                 .map_or(Selection::NotLabels, Selection::Answers),
         };
@@ -351,11 +373,19 @@ impl<'v> StarlarkValue<'v> for AnswerMethod {
     }
 }
 
-/// `each(producer.field, max = N)`.
+/// `each(producer.field)` or `each([...])`, with an optional `max`.
 #[derive(Clone, Debug)]
 pub(crate) struct Each {
-    pub(crate) output: DeclaredOutput,
-    pub(crate) max: u32,
+    pub(crate) list: EachList,
+    pub(crate) max: Option<u32>,
+}
+
+/// What `each()` maps over: a declared list field or items the source gives, or `repeat(N)`.
+#[derive(Clone, Debug)]
+pub(crate) enum EachList {
+    Field(DeclaredOutput),
+    Items(Vec<String>),
+    Repeat(std::num::NonZeroU32),
 }
 
 #[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
@@ -365,7 +395,15 @@ starlark_simple_value!(EachValue);
 
 impl Display for EachValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "each({}, max = {})", self.0.output.reference, self.0.max)
+        match &self.0.list {
+            EachList::Field(output) => write!(f, "each({}", output.reference)?,
+            EachList::Items(items) => write!(f, "each([{}]", items.join(", "))?,
+            EachList::Repeat(times) => return write!(f, "repeat({times})"),
+        }
+        match self.0.max {
+            Some(max) => write!(f, ", max = {max})"),
+            None => f.write_str(")"),
+        }
     }
 }
 
@@ -769,3 +807,18 @@ impl<'v> StarlarkValue<'v> for BrokenTask {
         Some(heap.alloc(PoisonValue))
     }
 }
+
+/// `loop(again = task.field, rounds = N, duration = "8h")`.
+#[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
+pub(crate) struct LoopValue(#[allocative(skip)] pub(crate) Loop);
+
+starlark_simple_value!(LoopValue);
+
+impl Display for LoopValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "loop(again = {})", self.0.again)
+    }
+}
+
+#[starlark_value(type = "loop")]
+impl<'v> StarlarkValue<'v> for LoopValue {}

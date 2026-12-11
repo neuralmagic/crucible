@@ -61,7 +61,7 @@ pub(crate) fn task_list(
     }
     let rerunnable = app.rerunnable().is_some();
     let editable = app.shown_preview().is_some_and(|p| p.source.is_some());
-    for task in tasks {
+    for task in ordered_tasks(tasks) {
         let open = app.run.expanded.as_deref() == Some(task.name.as_str());
         let rerun = rerunnable && !task.state().is_running();
         let link = open
@@ -103,13 +103,40 @@ fn card(task: &TaskView, tasks: &[TaskView], activity: &Activity, shown: Shown, 
     let name = task.name.clone();
 
     let mut title = row().w_full().gap(8.0).center_y().child(
-        text(task.name.clone())
+        text(task.short_name().to_string())
             .font(p.mono(12.5, 500.0))
             .color(p.c.text_base)
             .shrink()
             .truncate(),
     );
-    if task.is_fanout() {
+    if task.section == "catch" {
+        title = title.child(flag("catch", Tone::Warning, None, p));
+    } else if task.section == "ensure" {
+        title = title.child(tag("ensure", p));
+    }
+    if task.is_block() {
+        title = title.child(tag("block", p));
+        if let Some(loop_label) = task.loop_label(task.rounds.last().map(|r| r.n)) {
+            title = title.child(tag(&format!("loop {loop_label}"), p));
+        }
+        if task.is_fanout() {
+            let total = if !task.instances.is_empty() {
+                task.instances.len()
+            } else if !task.over_items.is_empty() {
+                task.over_items.len()
+            } else {
+                task.repeat.map_or(0, |r| usize::try_from(r).unwrap_or(0))
+            };
+            title = title.child(tag(
+                &if total > 0 {
+                    format!("\u{d7}{total}")
+                } else {
+                    "fan-out".to_string()
+                },
+                p,
+            ));
+        }
+    } else if task.is_fanout() {
         let total = task.instances.len();
         title = title.child(tag(
             &if total > 0 {
@@ -175,7 +202,7 @@ fn card(task: &TaskView, tasks: &[TaskView], activity: &Activity, shown: Shown, 
         body = body.child(expanded(task, tasks, rerun, editable, link, target, p));
     }
 
-    row()
+    let card = row()
         .key(format!("task-{}", task.name))
         .role("listitem")
         .label(format!("{} \u{2014} {}", task.name, state_label(state)))
@@ -198,7 +225,59 @@ fn card(task: &TaskView, tasks: &[TaskView], activity: &Activity, shown: Shown, 
         .focusable(true)
         .on_press(move |app: &mut App| app.toggle_task(&name))
         .child(row().size(16.0, 18.0).center().child(state_mark(state, p)))
-        .child(body.grow(1.0).min_w(0.0))
+        .child(body.grow(1.0).min_w(0.0));
+    let depth = task.depth();
+    if depth == 0 {
+        return card;
+    }
+    let indent = f32::from(u16::try_from(depth).unwrap_or(u16::MAX)) * 16.0;
+    row()
+        .key(format!("nested-{}", task.name))
+        .w_full()
+        .pl(indent)
+        .gap(8.0)
+        .child(el().w(2.0).h_full().radius(1.0).fill(p.c.border_base))
+        .child(card.grow(1.0).min_w(0.0))
+}
+
+fn ordered_tasks(tasks: &[TaskView]) -> Vec<&TaskView> {
+    let mut out = Vec::with_capacity(tasks.len());
+    let mut visited = vec![false; tasks.len()];
+    for (i, task) in tasks.iter().enumerate() {
+        if task.parent.is_empty() || !tasks.iter().any(|t| t.name == task.parent) {
+            push_tree(tasks, i, &mut visited, &mut out);
+        }
+    }
+    for (i, task) in tasks.iter().enumerate() {
+        if !visited[i] {
+            out.push(task);
+        }
+    }
+    out
+}
+
+fn push_tree<'a>(
+    tasks: &'a [TaskView],
+    i: usize,
+    visited: &mut [bool],
+    out: &mut Vec<&'a TaskView>,
+) {
+    if visited[i] {
+        return;
+    }
+    visited[i] = true;
+    let task = &tasks[i];
+    out.push(task);
+    if !task.is_block() {
+        return;
+    }
+    for section in ["", "task", "catch", "ensure"] {
+        for (c, child) in tasks.iter().enumerate() {
+            if child.parent == task.name && child.section == section {
+                push_tree(tasks, c, visited, out);
+            }
+        }
+    }
 }
 
 /// The task's state as an icon: a ring while pending, a turning arc while running, then a check, a
@@ -374,8 +453,10 @@ fn stopped_why(result: &Outcome) -> Option<String> {
             BlockedReasonKind::RequiredTaskFailed => "a required task failed",
             BlockedReasonKind::BudgetCeiling => "the budget ran out",
             BlockedReasonKind::WallClockCeiling => "the time cap ran out",
+            BlockedReasonKind::DispatchCeiling => "the dispatch cap ran out",
             BlockedReasonKind::DependencyDidNotPass => "a dependency did not pass",
             BlockedReasonKind::StagingRefused => "staging was refused",
+            BlockedReasonKind::Unknown => "a reason this build does not know",
         };
         return Some(match &blocked.task {
             Some(task) => format!("blocked: {reason} ({task})"),
@@ -559,7 +640,8 @@ pub(crate) fn count(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use crate::logline::LogLine;
-    use crate::ui::tasks::{count, duration, output_headline, streamed_tasks};
+    use crate::session::RunFold;
+    use crate::ui::tasks::{count, duration, ordered_tasks, output_headline, streamed_tasks};
     use serde_json::json;
 
     #[test]
@@ -617,5 +699,34 @@ mod tests {
         assert_eq!(duration(42.0), "42s");
         assert_eq!(duration(245.0), "4m 05s");
         assert_eq!(duration(7_380.0), "2h 03m");
+    }
+
+    #[test]
+    fn nested_tasks_order_under_their_parent_block_by_section() {
+        let mut fold = RunFold::default();
+        for line in include_str!("../../../crucible/tests/fixtures/blocks-session.jsonl").lines() {
+            fold.apply_line(line);
+        }
+        let names: Vec<&str> = ordered_tasks(&fold.tasks)
+            .into_iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "setup",
+                "search",
+                "search/step",
+                "trials",
+                "trials/build",
+                "trials/score",
+                "pick",
+                "ship",
+                "ship/submit",
+                "ship/wait",
+                "ship/diagnose",
+                "ship/cleanup",
+            ]
+        );
     }
 }

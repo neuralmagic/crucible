@@ -52,6 +52,40 @@ impl std::fmt::Display for MaxTime {
     }
 }
 
+/// How long ensure tasks may still run after the wall-clock ceiling falls; zero runs none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnsureGrace(Duration);
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("--ensure-grace {raw:?} is not a duration (try `0s`, `90s`, `5m`)")]
+pub struct BadEnsureGrace {
+    raw: String,
+}
+
+impl EnsureGrace {
+    pub const DEFAULT: EnsureGrace = EnsureGrace(Duration::from_secs(300));
+
+    pub const fn get(self) -> Duration {
+        self.0
+    }
+}
+
+impl std::fmt::Display for EnsureGrace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}s", self.0.as_secs())
+    }
+}
+
+impl std::str::FromStr for EnsureGrace {
+    type Err = BadEnsureGrace;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_duration(s)
+            .map(EnsureGrace)
+            .ok_or_else(|| BadEnsureGrace { raw: s.to_string() })
+    }
+}
+
 /// One task attempt's wall-clock limit (`timeout = "10m"`): positive, parsed like `--max-time`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TaskTimeout(Duration);
@@ -121,8 +155,34 @@ impl<'de> serde::Deserialize<'de> for TaskTimeout {
 
 #[cfg(test)]
 mod tests {
-    use crate::duration::{BadMaxTime, BadTimeout, MaxTime, TaskTimeout, parse_duration};
+    use crate::duration::{
+        BadEnsureGrace, BadMaxTime, BadTimeout, EnsureGrace, MaxTime, TaskTimeout, parse_duration,
+    };
     use std::time::Duration;
+
+    #[test]
+    fn an_ensure_grace_may_be_zero_and_must_be_a_duration() {
+        assert_eq!(
+            "0s".parse::<EnsureGrace>().map(EnsureGrace::get),
+            Ok(Duration::ZERO)
+        );
+        assert_eq!(
+            "5m".parse::<EnsureGrace>().map(EnsureGrace::get),
+            Ok(Duration::from_secs(300))
+        );
+        let bad = "soon".parse::<EnsureGrace>();
+        assert_eq!(
+            bad,
+            Err(BadEnsureGrace {
+                raw: "soon".to_string()
+            })
+        );
+        assert_eq!(
+            bad.err().map(|e| e.to_string()).as_deref(),
+            Some("--ensure-grace \"soon\" is not a duration (try `0s`, `90s`, `5m`)")
+        );
+        assert!("-1s".parse::<EnsureGrace>().is_err());
+    }
 
     #[test]
     fn parse_duration_handles_suffixes() {

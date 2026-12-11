@@ -8,12 +8,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crucible_contract::path::TaskPath;
 use crucible_contract::session::SessionEvent;
 use crucible_vcs::git_memory::TaskCommit;
 
 use crate::plan::exec::Prior;
 use crate::plan::files::CapturedFiles;
-use crate::plan::ir::{Stage, TaskName, ValidPlan};
+use crate::plan::ir::scope::resolve_path;
+use crate::plan::ir::{Stage, Task, TaskName, ValidPlan};
 use crate::plan::resume::{ResumeError, RunStart, settled_row};
 use crucible_contract::session::TaskStatus;
 
@@ -68,24 +70,49 @@ fn definitions_without_params(plan: &ValidPlan) -> BTreeMap<TaskName, String> {
 }
 
 fn digests(plan: &ValidPlan, with_params: bool) -> BTreeMap<TaskName, String> {
-    let params = &plan.plan().params;
     let mut out: BTreeMap<TaskName, String> = BTreeMap::new();
     for task in plan.tasks_topo() {
-        let mut bytes = serde_json::to_vec(task).unwrap_or_default();
-        if with_params && !params.is_empty() {
-            bytes.extend_from_slice(b"\nparams\n");
-            bytes.extend_from_slice(&serde_json::to_vec(params).unwrap_or_default());
-        }
-        for dep in &task.depends_on {
-            bytes.push(b'\n');
-            bytes.extend_from_slice(out.get(dep).map(String::as_bytes).unwrap_or_default());
-        }
-        out.insert(
-            task.name.clone(),
-            crucible_contract::artifact::content_digest(&bytes),
-        );
+        let deps = task.depends_on.iter().map(|dep| out.get(dep));
+        let digest = digest(plan, task, with_params, deps);
+        out.insert(task.name.clone(), digest);
     }
     out
+}
+
+pub fn nested_digests(plan: &ValidPlan) -> BTreeMap<String, String> {
+    let placed = plan.walk();
+    let every: BTreeSet<&str> = placed.iter().map(|p| p.path.as_str()).collect();
+    let mut out: BTreeMap<String, String> = definition_digests(plan)
+        .into_iter()
+        .map(|(name, digest)| (name.0, digest))
+        .collect();
+    for p in placed.iter().filter(|p| p.parent.is_some()) {
+        let deps = p.task.depends_on.iter().map(|dep| {
+            resolve_path(&every, p.parent.as_deref(), dep).and_then(|path| out.get(&path))
+        });
+        let digest = digest(plan, p.task, true, deps);
+        out.insert(p.path.clone(), digest);
+    }
+    out
+}
+
+fn digest<'a>(
+    plan: &ValidPlan,
+    task: &Task,
+    with_params: bool,
+    deps: impl Iterator<Item = Option<&'a String>>,
+) -> String {
+    let params = &plan.plan().params;
+    let mut bytes = serde_json::to_vec(task).unwrap_or_default();
+    if with_params && !params.is_empty() {
+        bytes.extend_from_slice(b"\nparams\n");
+        bytes.extend_from_slice(&serde_json::to_vec(params).unwrap_or_default());
+    }
+    for dep in deps {
+        bytes.push(b'\n');
+        bytes.extend_from_slice(dep.map(String::as_bytes).unwrap_or_default());
+    }
+    crucible_contract::artifact::content_digest(&bytes)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -162,14 +189,38 @@ impl Parent {
         self.rows
             .iter()
             .filter_map(|event| match event {
-                SessionEvent::TaskResult { task, status, .. }
-                    if TaskName(task.clone()).instance_of().is_none() =>
-                {
+                SessionEvent::TaskResult { task, status, .. } if root_of(task).0 == *task => {
                     Some((task.clone(), *status))
                 }
                 _ => None,
             })
             .collect()
+    }
+}
+
+fn captures(plan: &ValidPlan, row: &TaskName) -> bool {
+    let is_block = |template: &str| {
+        plan.by_template(template)
+            .is_some_and(|t| t.block().is_some())
+    };
+    let Ok(path) = TaskPath::parse(row.as_str(), is_block) else {
+        return false;
+    };
+    let Some(task) = plan.by_template(&path.template().to_string()) else {
+        return false;
+    };
+    let instance = path.last().key.is_some();
+    task.block().is_none() && !task.emits_files.is_empty() && task.over.is_some() == instance
+}
+
+fn root_of(path: &str) -> TaskName {
+    match TaskPath::parse(path, |_| true) {
+        Ok(path) => TaskName(
+            path.components()
+                .next()
+                .map_or_else(String::new, |c| c.name.clone()),
+        ),
+        Err(_) => TaskName(path.to_owned()).node(),
     }
 }
 
@@ -237,9 +288,20 @@ impl Rerun {
                 )));
             }
         }
+        for (row, r) in &self.prior.results {
+            let root = root_of(row.as_str());
+            let inside = self.reused.contains(&root)
+                && plan.get(&root).is_some_and(|t| t.block().is_some())
+                && r.status == TaskStatus::Pass;
+            if inside && captures(plan, row) && !parent.captured(row).is_dir() {
+                return Err(RerunError::MissingEvidence(format!(
+                    "captured files of {row}"
+                )));
+            }
+        }
         Ok(read_git_memory(&parent.dir)?
             .into_iter()
-            .filter(|c| self.reused.contains(&TaskName(c.task.clone()).node()))
+            .filter(|c| self.reused.contains(&root_of(&c.task)))
             .collect())
     }
 
@@ -331,12 +393,15 @@ pub fn plan(plan: &ValidPlan, parent: &Parent, from: &[TaskName]) -> Result<Reru
         return Err(RerunError::DefinitionsChanged(changed));
     }
 
-    let mut prior = Prior::default();
+    let mut prior = Prior {
+        blocks: crate::plan::exec::blocks_of(plan),
+        ..Prior::default()
+    };
     for event in &parent.rows {
         let SessionEvent::TaskResult { task, .. } = event else {
             continue;
         };
-        if !reused.contains(&TaskName(task.clone()).node()) {
+        if !reused.contains(&root_of(task)) {
             continue;
         }
         let Some(row) = settled_row(plan, event.clone())? else {
@@ -713,7 +778,7 @@ mod tests {
     #[test]
     fn a_parent_logged_before_parameter_values_were_digested_still_reruns() {
         let graph = with_target("3.6");
-        let legacy = super::definitions_without_params(&graph);
+        let legacy = crate::plan::rerun::definitions_without_params(&graph);
         let tasks: Vec<serde_json::Value> = graph
             .tasks_topo()
             .map(|t| serde_json::json!({"name": t.name.0, "kind": "command", "definition": legacy[&t.name]}))
@@ -992,5 +1057,47 @@ mod tests {
         );
         let err = "https://".parse::<ParentRef>().unwrap_err();
         assert!(err.to_string().contains("not a URL"), "{err}");
+    }
+
+    #[test]
+    fn a_reused_mapped_node_needs_no_captured_set_per_instance() {
+        let graph = compile(
+            r#"
+            version = 1
+            [budget]
+            usd = 10.0
+            [[task]]
+            name = "discover"
+            kind = "command"
+            command = "true"
+            emits = ["targets"]
+            [[task]]
+            name = "audit"
+            kind = "command"
+            command = "true"
+            depends_on = ["discover"]
+            over = { task = "discover", field = "targets" }
+            emits_files = ["out.json"]
+            [[task]]
+            name = "wrap"
+            kind = "command"
+            command = "true"
+            depends_on = ["audit"]
+            "#,
+        );
+        let dir = parent_dir(
+            &graph,
+            &[
+                row("discover", "pass", 0.1),
+                row("audit[a]", "pass", 0.2),
+                row("audit", "pass", 0.2),
+                row("wrap", "fail", 0.1),
+            ],
+            &[],
+        );
+        let parent = read(&dir);
+        let rerun = plan(&graph, &parent.parent, &[]).unwrap();
+        assert!(rerun.reused.contains(&TaskName::from("audit")));
+        rerun.evidence(&graph, &parent).unwrap();
     }
 }

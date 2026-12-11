@@ -7,12 +7,17 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::plan::exec::{Substrate, runnable_set};
+use crate::plan::cli::text::render;
+use crate::plan::exec::Substrate;
+use crate::plan::exec::runnable::runnable_set;
+use crate::plan::ir::predicate::Predicate;
 use crate::plan::ir::{TaskKind, TaskName, ValidPlan};
 pub(crate) use crate::plan::run::{Ceilings, NoValidVerdict, Rerun, load, parse_params};
 use crucible::crucible::Direction;
 use crucible_contract::session::TaskStatus;
 use xai_grok_mermaid::{MermaidTheme, RenderLimits, RenderParams, default_engine, render_checked};
+
+mod text;
 
 #[derive(Debug, thiserror::Error)]
 #[error("mermaid render failed: {detail}")]
@@ -94,102 +99,6 @@ pub fn migrate_workflow(file: &Path, write: bool, check: bool, skip_verify: bool
     Ok(())
 }
 
-/// Render the compiled plan: tasks in dependency-first order, plus the truncation verdict
-/// for the given substrate caps (fail-closed preview of what `execute` would refuse).
-pub fn render(plan: &ValidPlan, caps: &BTreeSet<String>) -> String {
-    let p = plan.plan();
-    let mut out = format!(
-        "plan v{} — {} tasks, budget ${}\n",
-        p.version,
-        p.tasks.len(),
-        p.budget.usd
-    );
-    if let Some(reason) = &p.reason {
-        out.push_str(&format!("reason: {reason}\n"));
-    }
-    let runnable = runnable_set(plan, &Substrate { caps: caps.clone() });
-    for t in plan.tasks_topo() {
-        let ok = runnable.contains(&t.name);
-        let deps = if t.depends_on.is_empty() {
-            "-".to_string()
-        } else {
-            t.depends_on
-                .iter()
-                .map(|d| d.0.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let mut detail = match &t.task {
-            TaskKind::Agent { model, harness, .. } => format!(
-                "agent[{}/{}]",
-                harness.map_or("default", Harness::as_str),
-                model.as_deref().unwrap_or("default")
-            ),
-            TaskKind::Command { command } => format!("command[{command}]"),
-            TaskKind::Evaluate {
-                command,
-                threshold,
-                direction,
-            } => format!(
-                "evaluate[{command}]{}",
-                threshold
-                    .zip(*direction)
-                    .map(|(value, direction)| format!(" {direction:?} {value}"))
-                    .unwrap_or_default()
-            ),
-            TaskKind::TopK { k, .. } => format!("top_k[k={k}]"),
-            TaskKind::Route { questions, decider } => format!(
-                "route[{}; {}]",
-                questions
-                    .keys()
-                    .map(|q| q.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                match decider {
-                    crate::plan::ir::Decider::Model { min_confidence, .. } =>
-                        format!("model >= {min_confidence}"),
-                    crate::plan::ir::Decider::Output { task } => format!("from {task}"),
-                    crate::plan::ir::Decider::Human { .. } => "human".to_string(),
-                }
-            ),
-            TaskKind::Report { .. } => "report".to_string(),
-            TaskKind::Call { alias, target, .. } => format!("call[{alias} {target}]"),
-            TaskKind::Engine { .. } => t.task.label().to_string(),
-        };
-        if let Some(session) = &t.session {
-            detail.push_str(&format!(" session={session}"));
-        }
-        if let Some(when) = &t.when {
-            detail.push_str(&format!(" when={when}"));
-        }
-        if let Some(timeout) = &t.timeout {
-            detail.push_str(&format!(" timeout={timeout}"));
-        }
-        out.push_str(&format!(
-            "  {:<20} {:<28} needs={:<8} {} deps: {}{}\n",
-            t.name.0,
-            detail,
-            t.needs,
-            if t.required { "required" } else { "advisory" },
-            deps,
-            if ok { "" } else { "  [UNRUNNABLE]" },
-        ));
-    }
-    match plan
-        .tasks_topo()
-        .find(|t| t.required && !runnable.contains(&t.name))
-    {
-        Some(t) => out.push_str(&format!(
-            "verdict: TRUNCATED — required task {} unrunnable with caps [{}]; execute would \
-             refuse fail-closed\n",
-            t.name,
-            caps.iter().cloned().collect::<Vec<_>>().join(", ")
-        )),
-        None => out.push_str("verdict: runnable\n"),
-    }
-    out
-}
-
 /// Fill and text color per task kind, shared by both styling forms.
 const CLASS_STYLES: [(&str, &str); 6] = [
     ("agent", "fill:#458588,color:#fbf1c7"),
@@ -264,7 +173,9 @@ fn render_mermaid_styled(
             TaskKind::TopK { .. } => ("{{", "}}", CLASS_STYLES[4]),
             TaskKind::Route { .. } => ("{", "}", CLASS_STYLES[4]),
             TaskKind::Report { .. } => ("[[", "]]", CLASS_STYLES[3]),
-            TaskKind::Call { .. } | TaskKind::Engine { .. } => ("[[", "]]", CLASS_STYLES[5]),
+            TaskKind::Call { .. } | TaskKind::Engine { .. } | TaskKind::Block(_) => {
+                ("[[", "]]", CLASS_STYLES[5])
+            }
         };
         let mut detail = match &t.task {
             TaskKind::Agent { harness, model, .. } => format!(
@@ -293,7 +204,8 @@ fn render_mermaid_styled(
             TaskKind::Command { .. }
             | TaskKind::Evaluate { .. }
             | TaskKind::Report { .. }
-            | TaskKind::Engine { .. } => String::new(),
+            | TaskKind::Engine { .. }
+            | TaskKind::Block(_) => String::new(),
             TaskKind::TopK { k, .. } => format!("<br/>k={k}"),
             TaskKind::Call { alias, target, .. } => {
                 format!("<br/>call {} ({target})", mermaid_label(alias.as_str()))
@@ -339,18 +251,22 @@ fn render_mermaid_styled(
             let aligned = t.over.is_some() && over.get(d).copied().flatten() == t.over.as_ref();
             let arrow = if aligned { "==>" } else { "-->" };
             let mut labels = Vec::new();
-            if let Some(when) = t.when.as_ref().filter(|when| &when.task == d) {
-                let answers: Vec<&str> = when
-                    .any_option
-                    .then_some("any option")
-                    .into_iter()
-                    .chain(when.is.iter().map(|l| l.as_str()))
-                    .collect();
-                labels.push(format!(
-                    "{}: {}",
-                    mermaid_label(when.question.as_str()),
-                    mermaid_label(&answers.join(" / "))
-                ));
+            match t.when.as_ref().filter(|when| when.task() == d) {
+                Some(Predicate::Route(when)) => {
+                    let answers: Vec<&str> = when
+                        .any_option
+                        .then_some("any option")
+                        .into_iter()
+                        .chain(when.is.iter().map(|l| l.as_str()))
+                        .collect();
+                    labels.push(format!(
+                        "{}: {}",
+                        mermaid_label(when.question.as_str()),
+                        mermaid_label(&answers.join(" / "))
+                    ));
+                }
+                Some(Predicate::Field(field)) => labels.push(mermaid_label(&field.to_string())),
+                None => {}
             }
             for keyed in t.keyed.iter().filter(|keyed| &keyed.task == d) {
                 labels.push(format!("{}[item]", mermaid_label(&keyed.field.0)));
@@ -708,6 +624,8 @@ fn render_live_graph_frame(
 #[derive(Debug, Clone, Default)]
 pub struct RunOpts {
     pub ceilings: Ceilings,
+    pub ensure_grace: Option<std::time::Duration>,
+    pub max_dispatches: Option<std::num::NonZeroU64>,
     pub compute_driver: crate::openshell::gateway::ComputeDriver,
     pub agent: AgentOverride,
     /// Continue the playbook run the manifest's state dir holds instead of starting one.
@@ -933,6 +851,8 @@ pub fn run(
     use crate::plan::run::{Launch, Source};
     let RunOpts {
         ceilings,
+        ensure_grace,
+        max_dispatches,
         compute_driver,
         agent,
         resume,
@@ -973,6 +893,8 @@ pub fn run(
         caps,
         Launch {
             ceilings,
+            ensure_grace,
+            max_dispatches,
             resume,
             variant,
             rerun,
@@ -1942,7 +1864,10 @@ workflow(type = "playbook", tasks = [pick, gate, a, b, lint, optional, publish])
         assert!(error.is::<crate::cli::setup::EndedAtSetup>(), "{error:#}");
         let log = std::fs::read_to_string(dir.join("state/session.jsonl")).unwrap();
         let last = log.lines().last().and_then(crate::report::session::decode);
-        let Some(crate::report::session::SessionEvent::Shutdown { outcome, reason }) = last else {
+        let Some(crate::report::session::SessionEvent::Shutdown {
+            outcome, reason, ..
+        }) = last
+        else {
             panic!("the session log does not end in a shutdown: {log}");
         };
         assert_eq!(outcome, "error");

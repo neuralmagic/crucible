@@ -113,7 +113,7 @@ pub struct PrLinkWire {
 }
 
 /// A validated plan task emitted for visualization.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlanTaskWire {
     pub name: String,
     /// Task kind label: `agent`, `command`, or a reducer name like `top_k`.
@@ -188,6 +188,22 @@ pub struct PlanTaskWire {
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<PlanCallWire>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub parent: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub section: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub result: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub loop_again: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_rounds: Option<u32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub loop_duration: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub over_items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<u32>,
 }
 
 /// A call task's target as the plan names it.
@@ -380,8 +396,11 @@ pub enum BlockedReasonKind {
     RequiredTaskFailed,
     BudgetCeiling,
     WallClockCeiling,
+    DispatchCeiling,
     DependencyDidNotPass,
     StagingRefused,
+    #[serde(other)]
+    Unknown,
 }
 
 /// Why an attempt died before the task could be judged. The executor retries these, bounded; the
@@ -404,6 +423,7 @@ pub enum TransportCause {
     /// The orchestrator holding a human-decided route's request could not be reached.
     Orchestrator,
     /// A transport failure this engine does not classify further.
+    #[serde(other)]
     Other,
 }
 
@@ -510,6 +530,8 @@ pub enum SessionEvent {
         /// none.
         #[serde(default)]
         history_record: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        nested: Vec<PlanTaskWire>,
     },
     /// What a task proposed for a receiving orchestrator to admit. Emitted once per task that
     /// emitted any, as it settles, so what a run proposed is auditable independently of what was
@@ -528,6 +550,10 @@ pub enum SessionEvent {
         /// When the attempt started, RFC 3339 UTC. Absent from logs written before it was kept.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<String>,
+    },
+    FrameStarted {
+        task: String,
+        at: String,
     },
     /// One event from a playbook agent task's attempt, so a reader can follow each task's turn
     /// on its own. `task` names a fan-out instance by its raw key. Text and thinking arrive as
@@ -636,6 +662,8 @@ pub enum SessionEvent {
     Shutdown {
         outcome: String,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatches: Option<u64>,
     },
     /// The loop began waiting on a mediated-provisioning approval. A dangling ApprovalWait
     /// means the run died or stopped with the approval outstanding; resume re-parks a
@@ -821,7 +849,7 @@ pub fn decode(line: &str) -> Option<SessionEvent> {
 
 #[cfg(test)]
 mod tests {
-    use super::encode_agent;
+    use crate::session::encode_agent;
 
     #[test]
     fn encode_agent_is_the_owned_agent_envelope_byte_for_byte() {
@@ -839,9 +867,9 @@ mod tests {
         );
     }
 
-    use super::*;
     use crate::event::{ModelUsage, RawStream, Tokens};
     use crate::identity::{ComponentIdentity, RigIdentity};
+    use crate::session::*;
 
     /// A task run (and a skipped-baseline codegen run) has no finite best/baseline; those
     /// lines carry `null` and must still decode instead of being silently dropped.
@@ -996,6 +1024,12 @@ mod tests {
             SessionEvent::Shutdown {
                 outcome: "finished".into(),
                 reason: "all iterations completed".into(),
+                dispatches: None,
+            },
+            SessionEvent::Shutdown {
+                outcome: "budget".into(),
+                reason: "dispatch ceiling reached".into(),
+                dispatches: Some(10_000),
             },
             SessionEvent::ApprovalWait {
                 handle: "https://github.com/wseaton/llm-d-router/pull/7".into(),
@@ -1231,8 +1265,10 @@ mod tests {
                     target: crate::calls::CallKind::GithubWorkflow,
                     params: [("version".to_string(), "build".to_string())].into(),
                 }),
+                ..PlanTaskWire::default()
             }],
             history_record: "propose-a".into(),
+            nested: Vec::new(),
         });
     }
 
@@ -1306,6 +1342,7 @@ mod tests {
             command: String::new(),
             optional: Vec::new(),
             call: None,
+            ..PlanTaskWire::default()
         };
         let written = |revise: Vec<String>| {
             serde_json::to_value(task(revise)).expect("encodes")["revise"].clone()
@@ -1361,6 +1398,23 @@ mod tests {
             estimate_usd: 0.125,
             at: Some("2026-11-08T13:30:00.25Z".into()),
         });
+    }
+
+    #[test]
+    fn frame_started_round_trips_and_reads_its_wire_form() {
+        let ev = SessionEvent::FrameStarted {
+            task: "search[round-2]".into(),
+            at: "2026-12-01T10:00:00Z".into(),
+        };
+        assert_eq!(
+            encode(&ev),
+            r#"{"v":1,"kind":"frame_started","task":"search[round-2]","at":"2026-12-01T10:00:00Z"}"#
+        );
+        assert_round_trips(ev);
+        assert!(
+            decode(r#"{"v":1,"kind":"frame_started","task":"search"}"#).is_none(),
+            "a frame without its start time decoded"
+        );
     }
 
     #[test]
@@ -1527,6 +1581,119 @@ mod tests {
                 format!("\"{token}\"")
             );
         }
+    }
+
+    #[test]
+    fn a_transport_cause_this_reader_does_not_know_reads_as_other() {
+        assert_eq!(
+            serde_json::from_str::<TransportCause>("\"evicted\"").unwrap(),
+            TransportCause::Other
+        );
+        let line = r#"{"v":1,"kind":"task_result","task":"scan","status":"transport","plan_version":1,"task_kind":"command","iter":0,"digest":"","job":"","attempts":1,"cost_usd":0.0,"note":"","transport":"evicted","secs":0.0,"trace_id":"","span_id":""}"#;
+        let Some(SessionEvent::TaskResult { transport, .. }) = decode(line) else {
+            panic!("not a task result: {line}");
+        };
+        assert_eq!(transport, Some(TransportCause::Other));
+    }
+
+    #[test]
+    fn a_blocked_reason_this_reader_does_not_know_reads_as_unknown() {
+        assert_eq!(
+            serde_json::from_str::<BlockedReasonKind>("\"dispatch_ceiling\"").unwrap(),
+            BlockedReasonKind::DispatchCeiling
+        );
+        assert_eq!(
+            serde_json::from_str::<BlockedReasonKind>("\"operator_veto\"").unwrap(),
+            BlockedReasonKind::Unknown
+        );
+        let line = r#"{"v":1,"kind":"task_result","task":"scan","status":"blocked","plan_version":1,"task_kind":"command","iter":0,"digest":"","job":"","attempts":0,"cost_usd":0.0,"note":"vetoed","blocked":{"reason":"operator_veto"},"secs":0.0,"trace_id":"","span_id":""}"#;
+        let Some(SessionEvent::TaskResult { blocked, .. }) = decode(line) else {
+            panic!("not a task result: {line}");
+        };
+        assert_eq!(blocked.map(|b| b.reason), Some(BlockedReasonKind::Unknown));
+    }
+
+    #[test]
+    fn a_shutdown_without_dispatches_writes_none_and_reads_back() {
+        let line = encode(&SessionEvent::Shutdown {
+            outcome: "finished".into(),
+            reason: "done".into(),
+            dispatches: None,
+        });
+        assert!(!line.contains("dispatches"), "{line}");
+        let Some(SessionEvent::Shutdown { dispatches, .. }) =
+            decode(r#"{"v":1,"kind":"shutdown","outcome":"budget","reason":"r","dispatches":7}"#)
+        else {
+            panic!("not a shutdown");
+        };
+        assert_eq!(dispatches, Some(7));
+    }
+
+    #[test]
+    fn a_plan_without_blocks_writes_no_nested_key_and_no_block_fields() {
+        let task = PlanTaskWire {
+            name: "scan".into(),
+            kind: "command".into(),
+            ..PlanTaskWire::default()
+        };
+        let line = encode(&SessionEvent::PlanAdmitted {
+            plan_version: 1,
+            reason: String::new(),
+            budget_usd: 1.0,
+            tasks: vec![task],
+            history_record: String::new(),
+            nested: Vec::new(),
+        });
+        assert_eq!(
+            line,
+            r#"{"v":1,"kind":"plan_admitted","plan_version":1,"reason":"","budget_usd":1.0,"tasks":[{"name":"scan","kind":"command","depends_on":[],"session":"","needs":"","required":false,"join":"","stage":"","over":"","max_fanout":0,"when":"","keyed":[],"revise":"","max_rounds":0,"timeout":"","history_depth":0,"definition":""}],"history_record":""}"#
+        );
+    }
+
+    #[test]
+    fn a_nested_task_round_trips_with_its_place_and_its_block_keys() {
+        let block = PlanTaskWire {
+            name: "search".into(),
+            kind: "block".into(),
+            result: "search/decide".into(),
+            loop_again: "search/decide.go".into(),
+            loop_rounds: Some(4),
+            loop_duration: "2h".into(),
+            ..PlanTaskWire::default()
+        };
+        let inner = PlanTaskWire {
+            name: "search/decide".into(),
+            kind: "command".into(),
+            depends_on: vec!["seed".into()],
+            parent: "search".into(),
+            section: "task".into(),
+            over_items: vec!["a".into(), "b".into()],
+            repeat: Some(3),
+            ..PlanTaskWire::default()
+        };
+        let event = SessionEvent::PlanAdmitted {
+            plan_version: 1,
+            reason: String::new(),
+            budget_usd: 1.0,
+            tasks: vec![block],
+            history_record: String::new(),
+            nested: vec![inner],
+        };
+        let line = encode(&event);
+        for key in [
+            r#""result":"search/decide""#,
+            r#""loop_again":"search/decide.go""#,
+            r#""loop_rounds":4"#,
+            r#""loop_duration":"2h""#,
+            r#""nested":[{"name":"search/decide""#,
+            r#""parent":"search""#,
+            r#""section":"task""#,
+            r#""over_items":["a","b"]"#,
+            r#""repeat":3"#,
+        ] {
+            assert!(line.contains(key), "{key} in {line}");
+        }
+        assert_round_trips(event);
     }
 
     #[test]

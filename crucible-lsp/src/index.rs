@@ -14,9 +14,11 @@ use starlark_syntax::syntax::ast::{
 
 /// Constructors that build a graph task, and so take `name` and may `emits`.
 pub const TASK_CONSTRUCTORS: &[&str] = &[
-    "agent", "apply", "command", "decide", "evaluate", "grade", "measure", "propose", "report",
-    "route", "skill", "top_k",
+    "agent", "apply", "block", "command", "decide", "evaluate", "grade", "measure", "propose",
+    "report", "route", "skill", "top_k",
 ];
+
+const MAX_RESULT_HOPS: usize = 16;
 
 #[derive(Debug, Default)]
 pub struct Index {
@@ -193,6 +195,20 @@ impl Index {
                 BindingKind::Assign { call: Some(call) } => self.calls.get(call),
                 _ => None,
             })
+    }
+
+    pub fn emitting_call(&self, name: &str) -> Option<&Call> {
+        let mut call = self.assigned_call(name)?;
+        for _ in 0..MAX_RESULT_HOPS {
+            if call.callee != "block" {
+                return Some(call);
+            }
+            let Some(ValueKind::Ident(result)) = call.kwarg("result").map(|v| &v.kind) else {
+                return None;
+            };
+            call = self.assigned_call(result)?;
+        }
+        None
     }
 
     /// The variable an expression starts with: `scan` of `scan.items` or `scan.items.any_of()`.

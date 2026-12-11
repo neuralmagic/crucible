@@ -433,6 +433,7 @@ impl PlanStageDto {
 
 dto! {
     /// One node of a run's admitted work graph, as the engine declared it.
+    #[derive(Clone)]
     pub struct PlanTaskDto: From<t: crucible_contract::session::PlanTaskWire> {
         pub name: String,
         /// `agent`, `command`, or a reducer name like `top_k`.
@@ -455,6 +456,88 @@ dto! {
         pub when: String,
         /// `producer.field` references each instance receives narrowed to its own entry.
         pub keyed: Vec<String>,
+    }
+}
+
+/// A task inside a block, as the run's admitted plan declares it, named by its template path.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct NestedTaskDto {
+    #[serde(flatten)]
+    pub task: PlanTaskDto,
+    pub parent: String,
+    pub section: PlanSectionDto,
+}
+
+impl NestedTaskDto {
+    pub(crate) fn from_wire(wire: crucible_contract::session::PlanTaskWire) -> Option<Self> {
+        let section = PlanSectionDto::from_wire(&wire.section)?;
+        let parent = wire.parent.clone();
+        (!parent.is_empty()).then(|| NestedTaskDto {
+            task: PlanTaskDto::from(wire),
+            parent,
+            section,
+        })
+    }
+}
+
+/// Which of its block's lists holds a nested plan task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanSectionDto {
+    Task,
+    Catch,
+    Ensure,
+}
+
+impl PlanSectionDto {
+    fn from_wire(section: &str) -> Option<Self> {
+        match section {
+            "task" => Some(PlanSectionDto::Task),
+            "catch" => Some(PlanSectionDto::Catch),
+            "ensure" => Some(PlanSectionDto::Ensure),
+            _ => None,
+        }
+    }
+}
+
+/// What a block or a task mapped over given items declares beyond a plain task, by template path.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TaskShapeDto {
+    pub task: String,
+    pub block: bool,
+    pub result: Option<String>,
+    #[serde(rename = "loop")]
+    pub looping: Option<PlanLoopDto>,
+    pub over_items: Vec<String>,
+    pub repeat: Option<u32>,
+}
+
+/// A loop as its block declares it: `again` names its task by template path.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PlanLoopDto {
+    pub again: String,
+    pub rounds: Option<u32>,
+    pub duration: Option<String>,
+}
+
+impl TaskShapeDto {
+    pub(crate) fn of(wire: &crucible_contract::session::PlanTaskWire) -> Option<Self> {
+        let block = wire.kind == crucible_contract::path::BLOCK_KIND;
+        if !block && wire.over_items.is_empty() && wire.repeat.is_none() {
+            return None;
+        }
+        Some(TaskShapeDto {
+            task: wire.name.clone(),
+            block,
+            result: (!wire.result.is_empty()).then(|| wire.result.clone()),
+            looping: (!wire.loop_again.is_empty()).then(|| PlanLoopDto {
+                again: wire.loop_again.clone(),
+                rounds: wire.loop_rounds,
+                duration: (!wire.loop_duration.is_empty()).then(|| wire.loop_duration.clone()),
+            }),
+            over_items: wire.over_items.clone(),
+            repeat: wire.repeat,
+        })
     }
 }
 
@@ -539,6 +622,8 @@ dto! {
 pub struct RunGraphDto {
     pub plan_version: i64,
     pub tasks: Vec<PlanTaskDto>,
+    pub nested: Vec<NestedTaskDto>,
+    pub shapes: Vec<TaskShapeDto>,
     /// Every iteration's results, oldest first; a task may appear once per iteration.
     pub results: Vec<TaskResultDto>,
     /// The resolved output bounds of the pack this run executes, one per kind: what the pack

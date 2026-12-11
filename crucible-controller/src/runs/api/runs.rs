@@ -258,9 +258,16 @@ pub(crate) async fn get_run_graph(
             )
         }
     };
-    let tasks: Vec<crucible_contract::session::PlanTaskWire> = serde_json::from_str(&graph_json)
+    let wires: Vec<crucible_contract::session::PlanTaskWire> = serde_json::from_str(&graph_json)
         .with_context(|| format!("decoding the stored task graph for run {run_id}"))?;
-    let tasks: Vec<PlanTaskDto> = tasks.into_iter().map(PlanTaskDto::from).collect();
+    let shapes: Vec<TaskShapeDto> = wires.iter().filter_map(TaskShapeDto::of).collect();
+    let (wires, nested_wires): (Vec<_>, Vec<_>) =
+        wires.into_iter().partition(|t| t.parent.is_empty());
+    let tasks: Vec<PlanTaskDto> = wires.into_iter().map(PlanTaskDto::from).collect();
+    let nested: Vec<NestedTaskDto> = nested_wires
+        .into_iter()
+        .filter_map(NestedTaskDto::from_wire)
+        .collect();
     // `None` here is a revision that stored no exposure, which the wire has to keep distinct from
     // a pack that declares no outputs.
     let exposure = match issue_key.as_deref() {
@@ -285,7 +292,8 @@ pub(crate) async fn get_run_graph(
             .map(|o| GraphOutputDto::from((o, names.as_slice())))
             .collect()
     });
-    let read = tasks.iter().any(|t| !t.over.is_empty() || t.kind == ROUTE);
+    let every: Vec<&PlanTaskDto> = tasks.iter().chain(nested.iter().map(|n| &n.task)).collect();
+    let read = !shapes.is_empty() || every.iter().any(|t| !t.over.is_empty() || t.kind == ROUTE);
     let session = match read {
         true if cached_session.is_some() => cached_session,
         true => {
@@ -294,11 +302,15 @@ pub(crate) async fn get_run_graph(
         }
         false => None,
     };
-    let fanout = mapped_widths(session.as_deref(), &tasks);
-    let decisions = route_decisions(session.as_deref(), &tasks);
+    let every: Vec<PlanTaskDto> = every.into_iter().cloned().collect();
+    let mut fanout = mapped_widths(session.as_deref(), &every);
+    fanout.extend(given_widths(session.as_deref(), &shapes));
+    let decisions = route_decisions(session.as_deref(), &every);
     Ok(Json(RunGraphDto {
         plan_version,
         tasks,
+        nested,
+        shapes,
         results: results.into_iter().map(TaskResultDto::from).collect(),
         outputs,
         fanout,
@@ -308,7 +320,7 @@ pub(crate) async fn get_run_graph(
 }
 
 /// How wide the session says each mapped task was spread. A run with no stored session reports
-/// none: the width is unknown, not zero.
+/// none: the width is unknown, not zero. A task inside a block reads its latest frame's fold.
 fn mapped_widths(session: Option<&str>, tasks: &[PlanTaskDto]) -> Vec<FanOutCountDto> {
     let Some(session) = session else {
         return Vec::new();
@@ -318,29 +330,61 @@ fn mapped_widths(session: Option<&str>, tasks: &[PlanTaskDto]) -> Vec<FanOutCoun
         .filter(|t| !t.over.is_empty())
         .filter_map(|t| {
             let items = crate::runs::task_evidence::fanout_width(session, &t.name, &t.over)?;
-            let not_taken = crate::runs::task_evidence::session_result(session, &t.name)
-                .and_then(|folded| folded.payload?.get("not_taken")?.as_i64())
-                .unwrap_or(0);
             Some(FanOutCountDto {
                 task: t.name.clone(),
                 items: i64::try_from(items).unwrap_or(i64::MAX),
-                not_taken,
+                not_taken: not_taken(session, &t.name),
             })
         })
         .collect()
 }
 
+fn given_widths(session: Option<&str>, shapes: &[TaskShapeDto]) -> Vec<FanOutCountDto> {
+    let Some(session) = session else {
+        return Vec::new();
+    };
+    shapes
+        .iter()
+        .filter_map(|shape| {
+            let given = match shape.repeat {
+                Some(n) => usize::try_from(n).ok()?,
+                None if shape.over_items.is_empty() => return None,
+                None => shape.over_items.len(),
+            };
+            let items = match crate::runs::task_evidence::settled_result(session, &shape.task) {
+                Some(folded) => crate::runs::task_evidence::folded_instances(&folded)?,
+                None => given,
+            };
+            Some(FanOutCountDto {
+                task: shape.task.clone(),
+                items: i64::try_from(items).unwrap_or(i64::MAX),
+                not_taken: not_taken(session, &shape.task),
+            })
+        })
+        .collect()
+}
+
+fn not_taken(session: &str, task: &str) -> i64 {
+    crate::runs::task_evidence::settled_result(session, task)
+        .and_then(|folded| folded.payload?.get("not_taken")?.as_i64())
+        .unwrap_or(0)
+}
+
 const ROUTE: &str = "route";
 
-/// The mapped node a `node[key]` instance name belongs to. A declared name may not hold a bracket.
-fn instance_node(task: &str) -> Option<&str> {
-    let (node, rest) = task.split_once('[')?;
-    (!node.is_empty() && rest.ends_with(']')).then_some(node)
+fn blocks_of(tasks: &[PlanTaskDto]) -> crucible_contract::path::Blocks {
+    crucible_contract::path::Blocks::of(
+        tasks
+            .iter()
+            .filter(|t| t.kind == crucible_contract::path::BLOCK_KIND)
+            .map(|t| t.name.as_str()),
+    )
 }
 
 /// What each route decided, by the last output the session recorded for each route task and each
 /// instance of a mapped route. A mapped route's node tallies its instances' labels; its own folded
 /// output is a count, not a decision.
+/// A route inside a block also tallies under its template path.
 fn route_decisions(session: Option<&str>, tasks: &[PlanTaskDto]) -> Vec<RouteDecisionDto> {
     use std::collections::BTreeMap;
     let Some(session) = session else {
@@ -354,7 +398,8 @@ fn route_decisions(session: Option<&str>, tasks: &[PlanTaskDto]) -> Vec<RouteDec
     if routes.is_empty() {
         return Vec::new();
     }
-    let mut last: BTreeMap<String, Option<serde_json::Value>> = BTreeMap::new();
+    let blocks = blocks_of(tasks);
+    let mut last: BTreeMap<String, (Vec<String>, Option<serde_json::Value>)> = BTreeMap::new();
     for line in session.lines() {
         let Ok(serde_json::Value::Object(event)) = serde_json::from_str(line) else {
             continue;
@@ -365,26 +410,35 @@ fn route_decisions(session: Option<&str>, tasks: &[PlanTaskDto]) -> Vec<RouteDec
         let Some(task) = event.get("task").and_then(serde_json::Value::as_str) else {
             continue;
         };
-        let decides = match instance_node(task) {
-            Some(node) => routes.get(node) == Some(&true),
-            None => routes.get(task) == Some(&false),
+        let Ok(path) = blocks.parse(task) else {
+            continue;
         };
-        if decides {
-            last.insert(task.to_string(), event.get("output").cloned());
+        let template = path.template().to_string();
+        let instance = match path.last().key {
+            Some(crucible_contract::path::Key::Item(_)) => true,
+            Some(crucible_contract::path::Key::Round(_)) => continue,
+            None => false,
+        };
+        if routes.get(template.as_str()) != Some(&instance) {
+            continue;
         }
+        let mut owners = vec![task.to_string()];
+        if instance || template != task {
+            owners.push(template);
+        }
+        last.insert(task.to_string(), (owners, event.get("output").cloned()));
     }
     let mut tallies: BTreeMap<(String, String), BTreeMap<String, i64>> = BTreeMap::new();
-    for (task, output) in last {
+    for (owners, output) in last.into_values() {
         let Some(decision) = output.and_then(|output| {
             serde_json::from_value::<crucible_contract::decision::Decision>(output).ok()
         }) else {
             continue;
         };
-        let node = instance_node(&task).map(str::to_string);
         for (question, answer) in decision.0 {
-            for owner in [Some(task.clone()), node.clone()].into_iter().flatten() {
+            for owner in &owners {
                 *tallies
-                    .entry((owner, question.to_string()))
+                    .entry((owner.clone(), question.to_string()))
                     .or_default()
                     .entry(answer.label.to_string())
                     .or_default() += 1;
@@ -879,6 +933,109 @@ mod tests {
         assert_eq!(widths.len(), 1, "{widths:?}");
         assert_eq!(widths[0].task, "triage");
         assert_eq!(widths[0].items, 3);
+    }
+
+    fn block(name: &str) -> PlanTaskDto {
+        PlanTaskDto {
+            kind: crucible_contract::path::BLOCK_KIND.to_string(),
+            ..task(name, "")
+        }
+    }
+
+    fn row(task: &str, output: serde_json::Value) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({"v":1,"kind":"task_result","task":task,"status":"pass","output":output})
+        )
+    }
+
+    #[test]
+    fn a_mapped_task_inside_a_loop_reads_its_producer_and_its_fold_by_template() {
+        let tasks = [
+            block("search"),
+            task("search/analyze", ""),
+            task("search/screen", "search/analyze.configs"),
+        ];
+        let producing = row(
+            "search[round-1]/analyze",
+            serde_json::json!({"configs": ["a", "b", "c"]}),
+        );
+        let widths = mapped_widths(Some(&producing), &tasks);
+        assert_eq!(widths.len(), 1, "{widths:?}");
+        assert_eq!(widths[0].task, "search/screen");
+        assert_eq!(widths[0].items, 3, "the producer's list before the fold");
+        let folded = [
+            producing,
+            row("search[round-1]/screen[a]", serde_json::json!({})),
+            row(
+                "search[round-1]/screen",
+                serde_json::json!({"instances": 2, "passed": 1, "failed": 0, "not_taken": 1}),
+            ),
+        ]
+        .concat();
+        let widths = mapped_widths(Some(&folded), &tasks);
+        assert_eq!((widths[0].items, widths[0].not_taken), (2, 1));
+    }
+
+    #[test]
+    fn a_task_mapped_over_given_items_is_as_wide_as_its_list_until_its_fold_counts() {
+        let shape = |task: &str, items: &[&str], repeat: Option<u32>| TaskShapeDto {
+            task: task.to_string(),
+            block: true,
+            result: None,
+            looping: None,
+            over_items: items.iter().map(ToString::to_string).collect(),
+            repeat,
+        };
+        let shapes = [
+            shape("trials", &["x", "y", "z"], None),
+            shape("again", &[], Some(4)),
+            shape("plain", &[], None),
+        ];
+        let widths = given_widths(Some(""), &shapes);
+        let seen: Vec<(&str, i64)> = widths.iter().map(|w| (w.task.as_str(), w.items)).collect();
+        assert_eq!(seen, [("trials", 3), ("again", 4)]);
+        let folded = row(
+            "trials",
+            serde_json::json!({"instances": 2, "passed": 2, "failed": 0, "not_taken": 0}),
+        );
+        assert_eq!(given_widths(Some(&folded), &shapes)[0].items, 2);
+        assert!(given_widths(None, &shapes).is_empty());
+    }
+
+    #[test]
+    fn a_route_inside_a_loop_reports_each_round_and_tallies_under_its_template() {
+        let session = [
+            decided("search[round-1]/gate", &[("ship", "no")]),
+            decided("search[round-2]/gate", &[("ship", "yes")]),
+            decided("fix[round-2]", &[("ship", "yes")]),
+        ]
+        .concat();
+        let tasks = [block("search"), route("search/gate", ""), route("fix", "")];
+        let decisions = route_decisions(Some(&session), &tasks);
+        let find = |task: &str| {
+            decisions
+                .iter()
+                .find(|d| d.task == task)
+                .unwrap_or_else(|| panic!("{task} decided: {decisions:?}"))
+        };
+        assert_eq!(
+            find("search[round-1]/gate").labels,
+            label_counts(&[("no", 1)])
+        );
+        assert_eq!(
+            find("search[round-2]/gate").labels,
+            label_counts(&[("yes", 1)])
+        );
+        assert_eq!(
+            find("search/gate").labels,
+            label_counts(&[("no", 1), ("yes", 1)])
+        );
+        assert_eq!(
+            decisions.len(),
+            3,
+            "a revise round is not a decision: {decisions:?}"
+        );
     }
 
     #[test]

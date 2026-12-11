@@ -11,15 +11,17 @@ use starlark::values::{Heap, NoSerialize, ProvidesStaticType, StarlarkValue, sta
 use crate::plan::diag;
 use crate::plan::ir::Binding;
 use crate::plan::ir::{Emits, OutputField, Task, TaskKind};
+use crate::plan::starlark::authored::{authored_join, authored_stage};
 use crate::plan::starlark::error::CompileError;
+use crate::plan::starlark::fanout::{check_fanout, take_fanout};
 use crate::plan::starlark::params::{ParamType, embedded, embedded_schema};
+use crate::plan::starlark::state::{
+    CompileState, Result, Value, imply_dependencies, note_explicit_knobs, take_bool_default,
+    take_declared_name, take_dependencies, take_string_default, wrong_type,
+};
 use crate::plan::starlark::targets;
 use crate::plan::starlark::values::{CONVERTED, ExternalText, Segment};
-use crate::plan::starlark::{
-    CompileState, Result, Value, check_fanout, imply_dependencies, note_explicit_knobs, parse_join,
-    parse_stage, take_bool_default, take_declared_name, take_dependencies, take_fanout,
-    take_string_default, take_when, wrong_type,
-};
+use crate::plan::starlark::when::take_when;
 use crucible_contract::calls::{
     CallBudget, CallKind, MAX_CALL_FANOUT, TargetInterface, WATCH_APPEAR_PARAM, WATCH_COMMIT_PARAM,
 };
@@ -82,28 +84,6 @@ impl<'v> StarlarkValue<'v> for ParamRefValue {
             heap.alloc(ExternalText::joined(&before, &self.segments()))
         ))
     }
-}
-
-pub(crate) fn param_text(name: &str, ty: ParamType, value: &serde_json::Value) -> String {
-    if ty != ParamType::File {
-        return serde_json::to_string_pretty(value).unwrap_or_default();
-    }
-    let path = value
-        .get("path")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    let mut text = format!(
-        "file parameter {name}, staged read-only at `{}`",
-        crate::plan::param_files::input_path(name, std::path::Path::new(path))
-    );
-    for (key, unit) in [("size", " bytes"), ("media_type", ""), ("digest", "")] {
-        match value.get(key) {
-            Some(serde_json::Value::Number(n)) => text.push_str(&format!(", {n}{unit}")),
-            Some(serde_json::Value::String(s)) => text.push_str(&format!(", {s}{unit}")),
-            _ => {}
-        }
-    }
-    text
 }
 
 /// `item()`: a mapped call's own item.
@@ -447,8 +427,8 @@ fn task(named: &mut BTreeMap<String, Value>, state: &CompileState, door: Door) -
     }
     note_explicit_knobs(named, state, &name);
     let required = take_bool_default(named, "required", true)?;
-    let join = parse_join(&take_string_default(named, "join", "all")?)?;
-    let stage = parse_stage(&take_string_default(named, "stage", "iteration")?)?;
+    let join = authored_join(&take_string_default(named, "join", "all")?, state)?;
+    let stage = authored_stage(&take_string_default(named, "stage", "iteration")?, state)?;
 
     let mut bindings = BTreeMap::new();
     let mut file_params = BTreeSet::new();

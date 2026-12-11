@@ -112,6 +112,7 @@ pub fn lanes(lane: Lane) -> &'static str {
         Lane::Common => "every lane",
         Lane::Scored => "autoresearch and custom lanes",
         Lane::Routed => "playbook and custom lanes",
+        Lane::Playbook => "playbooks only",
     }
 }
 

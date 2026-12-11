@@ -297,6 +297,7 @@ fn end_run_at_setup(p: &crate::args::Paths, error: anyhow::Error) -> anyhow::Err
     let shutdown = crate::report::session::SessionEvent::Shutdown {
         outcome: "error".to_string(),
         reason: format!("{error:#}"),
+        dispatches: None,
     };
     let appended = std::fs::OpenOptions::new()
         .create(true)
