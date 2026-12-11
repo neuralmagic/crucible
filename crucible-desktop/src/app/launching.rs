@@ -282,9 +282,16 @@ impl App {
             .and_then(|l| l.schedule.as_ref())
             .and_then(|s| s.stored.as_deref())
             .cloned();
+        let rerun = self
+            .remote
+            .launcher
+            .as_ref()
+            .is_some_and(|l| l.rerun.is_some());
         let shown = self
             .selected_live()
-            .filter(|live| live.id == prepared.target.id())
+            .filter(|live| {
+                prefills(self.selection.as_ref(), rerun) && live.id == prepared.target.id()
+            })
             .and(self.selected_detail())
             .and_then(|detail| detail.launch.as_ref());
         let previous = match &stored {
@@ -352,9 +359,39 @@ impl App {
     }
 }
 
+/// Whether a new form starts from the shown run's params: only when the user picked that run or
+/// reruns it, never from the newest run a playbook shows by default.
+fn prefills(selection: Option<&Selection>, rerun: bool) -> bool {
+    rerun
+        || matches!(
+            selection,
+            Some(Selection::Live {
+                launch: Some(_),
+                ..
+            })
+        )
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::app::launching::{Due, rerun_due};
+    use crate::Selection;
+    use crate::app::launching::{Due, prefills, rerun_due};
+
+    #[test]
+    fn a_form_starts_from_a_runs_params_only_when_that_run_was_picked_or_is_rerun() {
+        let playbook = Selection::playbook("backport");
+        let run = Selection::Live {
+            playbook: "backport".into(),
+            launch: Some("run-1".into()),
+        };
+        assert!(
+            !prefills(Some(&playbook), false),
+            "the playbook's newest run was not picked"
+        );
+        assert!(!prefills(None, false));
+        assert!(prefills(Some(&run), false));
+        assert!(prefills(Some(&playbook), true));
+    }
 
     #[test]
     fn a_rerun_asked_from_a_note_opens_once_its_run_is_read_and_is_dropped_otherwise() {
