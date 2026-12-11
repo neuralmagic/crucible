@@ -1,7 +1,7 @@
 import type { components } from '../api/schema';
 import { fileTree, firstFile } from '../editor/fileTree';
 import { agentPickFields, type AgentPick } from './agentPick';
-import { trimmedParams, type ParamFieldSpec } from './playbookLaunchForm';
+import { CHOICES_REFRESH, trimmedParams, type ParamFieldSpec } from './playbookLaunchForm';
 
 type DraftDiagnostic = components['schemas']['Diagnostic'];
 type LaunchDraftBody = components['schemas']['LaunchDraftBody'];
@@ -199,6 +199,20 @@ export function draftLaunchBody(
     max_time: ceilings.maxTime.trim(),
     schema_digest: ceilings.schemaDigest ?? undefined,
     ...agentPickFields(agent),
+  };
+}
+
+/// The POST body of a draft refresh: no params, only the setting that runs the option tasks.
+export function draftRefreshBody(ceilings: {
+  maxCost: number;
+  maxTime: string;
+  schemaDigest: string | null;
+}): LaunchDraftBody {
+  return {
+    params: { [CHOICES_REFRESH]: 'true' },
+    max_cost: ceilings.maxCost,
+    max_time: ceilings.maxTime.trim(),
+    schema_digest: ceilings.schemaDigest ?? undefined,
   };
 }
 

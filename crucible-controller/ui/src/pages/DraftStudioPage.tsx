@@ -50,12 +50,14 @@ import {
   initialValues,
   mapServerRejection,
   parseParamsSchema,
+  refreshable,
   type ParamFieldSpec,
 } from './playbookLaunchForm';
 import {
   anchorOf,
   cloneDraftBody,
   draftLaunchBody,
+  draftRefreshBody,
   EMPTY_CLONE,
   EMPTY_STUDIO,
   flaggedFiles,
@@ -314,6 +316,22 @@ function DraftStudio({ id }: { id: string }) {
       );
       setFieldErrors(rejection.fieldErrors);
       setLaunchError(rejection.general ?? formatError(err));
+    }
+  };
+
+  /// Launch only the tasks the form's options come from, with no params, so the form offers fresh
+  /// lists once it passes.
+  const handleRefresh = async () => {
+    setLaunchError(null);
+    setFieldErrors(NO_ERRORS);
+    try {
+      const ack = await launch.mutateAsync({
+        params: { path: { id } },
+        body: draftRefreshBody({ maxCost, maxTime, schemaDigest }),
+      });
+      void navigate(`/playbook-runs/${encodeURIComponent(ack.key)}`);
+    } catch (err: unknown) {
+      setLaunchError(formatError(err));
     }
   };
 
@@ -817,6 +835,19 @@ function DraftStudio({ id }: { id: string }) {
               >
                 {launch.isPending ? 'Launching…' : 'Launch draft'}
               </Button>
+              {refreshable(specs) ? (
+                <Button
+                  className="border border-rule-hard uppercase"
+                  disabled={
+                    !actions.includes('launch') || retired || isDirty(state) || launch.isPending
+                  }
+                  onClick={() => {
+                    void handleRefresh();
+                  }}
+                >
+                  Refresh options
+                </Button>
+              ) : null}
               {isDirty(state) && (
                 <Mono size="data" tone="ink-3">
                   save first
