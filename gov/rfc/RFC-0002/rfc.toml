@@ -78,5 +78,7 @@ changed = [
     "C-PLAYBOOK-BUDGET: a call to a playbook and a block can spend; the bound on lanes in flight applies across the run (RFC-0007)",
     "C-SETTLED-JOIN: prev and round are reserved inputs inside a loop only; an epilogue task's outcome covers root-scope tasks",
     "C-TASK-FILES: a task inside a block and an item of a mapped block are named by path; a mapped block's item key may not hold a bracket",
+    "C-SETTLED-JOIN, C-PLAYBOOK-RESUME: the join is spelled finished; settled is still accepted with a compiler warning and stays the compiled and admitted-plan form",
+    "C-PLAYBOOK-LANE: transient is a reserved output (RFC-0007:C-TRANSIENT-RETRY)",
 ]
 fixed = ["C-PLAYBOOK-LANE no longer claims git memory survives a resume; C-PLAYBOOK-RESUME governs the rebuilt workspace"]

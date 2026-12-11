@@ -12,7 +12,7 @@ refs = [
 ]
 
 [content]
-context = "A playbook graph is a flat list of tasks dispatched once. Work that repeats while its own output says to continue, work that runs once per item of a list as a group of tasks, and failure handling for part of a graph each had to be written around that: rounds unrolled at compile time against the task limit, the same mapping repeated on every stage of a per-item pipeline, and advisory tasks with settled joins over hand-kept task lists. [[RFC-0007]] states the contract that replaces those patterns. This record keeps the options weighed for it."
+context = "A playbook graph is a flat list of tasks dispatched once. Work that repeats while its own output says to continue, work that runs once per item of a list as a group of tasks, and failure handling for part of a graph each had to be written around that: rounds unrolled at compile time against the task limit, the same mapping repeated on every stage of a per-item pipeline, and advisory tasks with finished joins over hand-kept task lists. [[RFC-0007]] states the contract that replaces those patterns. This record keeps the options weighed for it."
 decision = """
 One task kind, the block, holds a list of tasks that runs as a scope of its own. Attributes of the block make its body run in rounds while a field holds, once per item of a list, only under a condition, or with catch and ensure handlers. Blocks nest, so the four compose, and every rule (scoping, failure, early completion, record, resume) is stated once for a frame rather than once per construct.
 

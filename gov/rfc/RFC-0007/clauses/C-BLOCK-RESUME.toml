@@ -14,7 +14,7 @@ The engine MUST decide whether to begin a loop's next round from the folded rows
 
 A mapped block's items MUST be those the interrupted run used: read from the folded producer output, or the given list, or the repeat.
 
-A resumed run MUST count spend as [[RFC-0007:C-BLOCK-RECORD]] sums it, and its dispatch count from every execution and frame the session log records as begun.
+A resumed run MUST count spend as [[RFC-0007:C-BLOCK-RECORD]] sums it, and its dispatch count as [[RFC-0007:C-DISPATCH-CEILING]] requires.
 
 The workspace is rebuilt as [[RFC-0002:C-PLAYBOOK-RESUME]] requires, from the declared files of every folded passing execution, restored in the order they settled, so a later round's file replaces an earlier round's.
 
