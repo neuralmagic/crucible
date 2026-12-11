@@ -13,6 +13,7 @@ use crucible_contract::decision::{
 };
 use crucible_contract::decision_request::DECISION_KEY;
 use crucible_contract::emits::{DeclaredFile, FieldType, FieldTypeError};
+use crucible_contract::path::{escape_key, unescape_key};
 use serde::{Deserialize, Serialize};
 
 /// The reserved input a task that declares a history depth receives its launch series' earlier
@@ -187,61 +188,6 @@ pub enum ItemKeyError {
          `node[item]`"
     )]
     Bracket { key: String },
-}
-
-/// What [`escape_key`] writes for each character it escapes; `.` only where it leads the key.
-const KEY_ESCAPES: [(char, &str); 5] = [
-    ('%', "%25"),
-    ('/', "%2F"),
-    ('\\', "%5C"),
-    ('\0', "%00"),
-    ('.', "%2E"),
-];
-
-/// A fan-out key as part of one path component. `%`, `/`, `\`, NUL, and a leading `.` become
-/// `%25`, `%2F`, `%5C`, `%00`, and `%2E`; every other character is kept. Every `%` in the result
-/// starts an escape, so two keys never escape to the same text.
-fn escape_key(key: &str) -> Cow<'_, str> {
-    if !key.starts_with('.') && !key.contains(['%', '/', '\\', '\0']) {
-        return Cow::Borrowed(key);
-    }
-    let mut escaped = String::with_capacity(key.len() + 6);
-    for (at, c) in key.char_indices() {
-        match KEY_ESCAPES.iter().find(|(raw, _)| *raw == c) {
-            Some((_, escape)) if c != '.' || at == 0 => escaped.push_str(escape),
-            _ => escaped.push(c),
-        }
-    }
-    Cow::Owned(escaped)
-}
-
-/// Undo [`escape_key`]. Every `%` it wrote starts one of [`KEY_ESCAPES`], so reading them left to
-/// right recovers the key exactly.
-fn unescape_key(escaped: &str) -> Cow<'_, str> {
-    if !escaped.contains('%') {
-        return Cow::Borrowed(escaped);
-    }
-    let mut key = String::with_capacity(escaped.len());
-    let mut rest = escaped;
-    while let Some(at) = rest.find('%') {
-        key.push_str(&rest[..at]);
-        let tail = &rest[at..];
-        match KEY_ESCAPES
-            .iter()
-            .find(|(_, escape)| tail.starts_with(escape))
-        {
-            Some((raw, escape)) => {
-                key.push(*raw);
-                rest = &tail[escape.len()..];
-            }
-            None => {
-                key.push('%');
-                rest = &tail[1..];
-            }
-        }
-    }
-    key.push_str(rest);
-    Cow::Owned(key)
 }
 
 fn path_component(raw: &str) -> Result<(), TaskNameError> {

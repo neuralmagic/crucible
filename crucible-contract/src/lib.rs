@@ -32,6 +32,7 @@ pub mod mcp_message;
 pub mod oauth;
 pub mod outputs;
 pub mod pack_tree;
+pub mod path;
 pub mod refine;
 pub mod report;
 pub mod sandbox;
