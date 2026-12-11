@@ -2094,16 +2094,34 @@ mod tests {
         );
     }
 
+    fn sort_keys(val: &serde_json::Value) -> serde_json::Value {
+        match val {
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(sort_keys).collect())
+            }
+            serde_json::Value::Object(map) => {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_by_key(|(k, _)| *k);
+                serde_json::Value::Object(
+                    entries
+                        .into_iter()
+                        .map(|(k, v)| (k.clone(), sort_keys(v)))
+                        .collect(),
+                )
+            }
+            _ => val.clone(),
+        }
+    }
+
     fn assert_iteration_golden(case: &str, t: &RunTrace) {
-        let record = serde_json::json!({
+        let record = sort_keys(&serde_json::json!({
             "events": t.plan_events,
             "kinds": t.kinds,
-        });
+        }));
         let mut actual = String::from("{\n");
-        let mut entries: Vec<_> = record.as_object().unwrap().iter().collect();
-        entries.sort_by_key(|(k, _)| *k);
-        for (idx, (key, val)) in entries.iter().enumerate() {
-            let comma = if idx + 1 < entries.len() { "," } else { "" };
+        let map = record.as_object().unwrap();
+        for (idx, (key, val)) in map.iter().enumerate() {
+            let comma = if idx + 1 < map.len() { "," } else { "" };
             let k = serde_json::to_string(key).unwrap();
             match val {
                 serde_json::Value::Array(items) if !items.is_empty() => {
