@@ -56,7 +56,7 @@ impl CapturedFiles {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if TaskName(name.to_string()).is_instance_of(&task.name) {
+            if TaskName::from_dir_name(name).is_instance_of(&task.name) {
                 let _ = std::fs::remove_dir_all(entry.path());
             }
         }

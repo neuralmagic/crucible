@@ -1,6 +1,7 @@
 //! One execution of a list of tasks, and the human-decided routes parked in it.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -12,6 +13,7 @@ use crate::plan::ir::limits::{PREV_INPUT, ROUND_INPUT};
 use crate::plan::ir::scope::ListId;
 use crate::plan::ir::{ITEM_INPUT, ItemKey, Task, TaskName, ValidPlan};
 use crate::plan::machine::{BlockedReason, TaskEvent, TaskMachine};
+use crate::plan::task_runner::Staged;
 use crucible_contract::TransportCause;
 use crucible_contract::decision::{CompiledQuestion, Question, QuestionId};
 use crucible_contract::decision_request::{OpenRequest, RunEvidence};
@@ -23,7 +25,8 @@ pub(crate) struct FrameId(pub(crate) usize);
 
 pub(crate) const ROOT: FrameId = FrameId(0);
 
-/// One execution of a list of tasks: the root list for the whole run, or a revise loop's body.
+/// One execution of a list of tasks: the root list for the whole run, a block's body, or a revise
+/// loop's body.
 pub(crate) struct Frame<'p> {
     pub(crate) parent: Option<FrameId>,
     pub(crate) prefix: String,
@@ -40,12 +43,21 @@ pub(crate) struct Frame<'p> {
     pub(crate) item: Option<ItemKey>,
     pub(crate) round: Option<u32>,
     pub(crate) prev: Option<Value>,
+    pub(crate) prev_files: Option<Staged>,
+    pub(crate) open: BTreeMap<TaskName, FrameId>,
 }
 
 /// What a frame runs.
 pub(crate) enum FrameKind<'p> {
     Root,
+    Body(Body<'p>),
     Revise(Box<ReviseFrame<'p>>),
+}
+
+/// A frame of a block's body: the block, and for a loop when its first round began.
+pub(crate) struct Body<'p> {
+    pub(crate) block: &'p Task,
+    pub(crate) first: Option<jiff::Timestamp>,
 }
 
 impl<'p> Frame<'p> {
@@ -63,6 +75,8 @@ impl<'p> Frame<'p> {
             item: None,
             round: None,
             prev: None,
+            prev_files: None,
+            open: BTreeMap::new(),
         }
     }
 
@@ -76,7 +90,36 @@ impl<'p> Frame<'p> {
             item: outer.item.clone(),
             round: outer.round,
             prev: outer.prev.clone(),
+            prev_files: outer.prev_files.clone(),
             ..Frame::root()
+        }
+    }
+
+    pub(crate) fn path(&self, name: &TaskName) -> TaskName {
+        TaskName(format!("{}{name}", self.prefix))
+    }
+
+    pub(crate) fn named<'t>(&self, t: &'t Task) -> Cow<'t, Task> {
+        if self.prefix.is_empty() {
+            return Cow::Borrowed(t);
+        }
+        Cow::Owned(Task {
+            name: self.path(&t.name),
+            ..t.clone()
+        })
+    }
+
+    pub(crate) fn template(&self, name: &TaskName) -> String {
+        match &self.list {
+            ListId::Root => name.0.clone(),
+            ListId::Block { path, .. } => format!("{path}/{name}"),
+        }
+    }
+
+    pub(crate) fn body(&self) -> Option<&Body<'p>> {
+        match &self.kind {
+            FrameKind::Body(body) => Some(body),
+            FrameKind::Root | FrameKind::Revise(_) => None,
         }
     }
 
@@ -97,6 +140,83 @@ impl<'p> Frame<'p> {
 
     pub(crate) fn task<'a>(&self, plan: &'a ValidPlan, name: &TaskName) -> Option<&'a Task> {
         plan.list(&self.list)?.iter().find(|t| &t.name == name)
+    }
+}
+
+/// The lists a frame reads names from, innermost first.
+pub(crate) struct Visible<'p> {
+    plan: &'p ValidPlan,
+    levels: Vec<Level<'p>>,
+}
+
+/// One list a frame reads names from.
+pub(crate) struct Level<'p> {
+    pub(crate) list: ListId,
+    pub(crate) block: Option<&'p Task>,
+    pub(crate) prefix: String,
+}
+
+impl<'p> Visible<'p> {
+    pub(crate) fn plan(&self) -> &'p ValidPlan {
+        self.plan
+    }
+
+    pub(crate) fn new(plan: &'p ValidPlan, levels: Vec<Level<'p>>) -> Self {
+        Visible { plan, levels }
+    }
+
+    fn found(&self, name: &TaskName) -> Option<(&'p Task, &Level<'p>)> {
+        for level in &self.levels {
+            if let Some(t) = self
+                .plan
+                .list(&level.list)
+                .and_then(|list| list.iter().find(|t| &t.name == name))
+            {
+                return Some((t, level));
+            }
+            if !level.block?.depends_on.contains(name) {
+                return None;
+            }
+        }
+        None
+    }
+
+    pub(crate) fn get(&self, name: &TaskName) -> Option<&'p Task> {
+        self.found(name).map(|(t, _)| t)
+    }
+
+    pub(crate) fn path(&self, name: &TaskName) -> TaskName {
+        match self.found(name) {
+            Some((_, level)) => TaskName(format!("{}{name}", level.prefix)),
+            None => name.clone(),
+        }
+    }
+
+    pub(crate) fn peers(&self) -> Vec<&'p Task> {
+        self.levels
+            .first()
+            .map(|level| self.plan.topo_of(&level.list).collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn ancestors(&self, t: &Task) -> Vec<(&'p Task, &str)> {
+        let mut wanted: BTreeSet<&TaskName> = t.depends_on.iter().collect();
+        let mut found: Vec<Vec<(&'p Task, &str)>> = Vec::new();
+        for level in &self.levels {
+            let mut here = Vec::new();
+            let tasks: Vec<&'p Task> = self.plan.topo_of(&level.list).collect();
+            for candidate in tasks.into_iter().rev() {
+                if wanted.contains(&candidate.name) {
+                    wanted.extend(candidate.depends_on.iter());
+                    here.push((candidate, level.prefix.as_str()));
+                }
+            }
+            here.reverse();
+            found.push(here);
+            let Some(block) = level.block else { break };
+            wanted = block.depends_on.iter().collect();
+        }
+        found.into_iter().rev().flatten().collect()
     }
 }
 
@@ -132,7 +252,7 @@ pub(crate) fn settled_event(r: &TaskResult) -> TaskEvent {
 /// landed while it was down) settles at once; an open one parks the route.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_decision(
-    plan: &ValidPlan,
+    visible: &Visible<'_>,
     t: &Task,
     questions: &BTreeMap<QuestionId, CompiledQuestion>,
     review: Option<&str>,
@@ -146,8 +266,8 @@ pub(crate) fn open_decision(
             "no orchestrator takes answers for this run".to_owned(),
         ));
     };
-    let producers = file_producers(plan, t, results, cfg.files);
-    let inputs = inputs_for(plan, t, results, &producers);
+    let producers = file_producers(visible, t, results, cfg.files);
+    let inputs = inputs_for(visible, t, results, &producers);
     let (questions, resolved) = match crate::plan::options::asked_questions(t, questions, &inputs) {
         Ok(asked) => asked,
         Err(note) => return Opened::Settled(decision_failed(note)),
@@ -167,10 +287,15 @@ pub(crate) fn open_decision(
             ))
         })
         .collect();
-    let captured =
-        |task: &Task, declared: &str| cfg.files.and_then(|files| files.read(&task.name, declared));
+    let captured = |task: &Task, declared: &str| {
+        cfg.files
+            .and_then(|files| files.read(&visible.path(&task.name), declared))
+    };
+    let producer = |name: &TaskName| visible.get(name);
+    let peers = visible.peers();
     let evidence = match crate::plan::decide::build_evidence(crate::plan::decide::EvidenceInputs {
-        plan,
+        producer: &producer,
+        peers: &peers,
         route: t,
         questions: &questions,
         dependencies: &dependencies,
@@ -197,7 +322,7 @@ pub(crate) fn open_decision(
     };
     let choices = evidence.choices.clone();
     let request = OpenRequest {
-        task: t.name.0.clone(),
+        task: visible.path(&t.name).0,
         questions: questions.clone(),
         evidence,
         evidence_digest,

@@ -9,8 +9,8 @@ use crate::plan::ir::error::PlanError;
 use crate::plan::ir::limits::LOOP_INPUTS;
 use crate::plan::ir::over::Over;
 use crate::plan::ir::{
-    EngineOp, Join, Plan, Task, TaskKind, TaskName, ValidPlan, aligned, may_settle_not_taken,
-    reads_keyed_source, typed_answers,
+    EngineOp, Join, Plan, ReviseLoop, Task, TaskKind, TaskName, ValidPlan, aligned,
+    may_settle_not_taken, reads_keyed_source, typed_answers,
 };
 
 pub(crate) type Located = Box<(Vec<TaskName>, PlanError)>;
@@ -614,6 +614,22 @@ impl ValidPlan {
                 })
             }
         }
+    }
+
+    pub fn revise_loops_in(&self, list: &ListId) -> Vec<ReviseLoop<'_>> {
+        self.topo_of(list)
+            .filter_map(|reviewer| {
+                let revise = reviewer.revise.as_ref()?;
+                Some(ReviseLoop {
+                    reviewer,
+                    body: self
+                        .topo_of(list)
+                        .filter(|t| t.name == reviewer.name || revise.tasks.contains(&t.name))
+                        .collect(),
+                    max_rounds: revise.max_rounds,
+                })
+            })
+            .collect()
     }
 
     pub fn by_template(&self, path: &str) -> Option<&Task> {

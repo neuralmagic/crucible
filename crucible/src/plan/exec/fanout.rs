@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::diagram::IllegalTransition;
 use crate::plan::attempt::BatchItem;
 use crate::plan::exec::dispatch::{run_batch_with_retries, run_one};
-use crate::plan::exec::frame::FrameId;
+use crate::plan::exec::frame::{FrameId, Visible};
 use crate::plan::exec::halt::RunHalt;
 use crate::plan::exec::inputs::{note_unparsed, route_files, settled_entry};
 use crate::plan::exec::run_ledger::{RunLedger, Settles};
@@ -17,11 +17,11 @@ use crate::plan::exec::{
 };
 use crate::plan::ir::over::Over;
 use crate::plan::ir::{
-    Decider, FILES_INPUT, ITEM_INPUT, ItemKey, Join, Task, TaskKind, TaskName, ValidPlan, aligned,
+    Decider, FILES_INPUT, ITEM_INPUT, ItemKey, Join, Task, TaskKind, TaskName, aligned,
     declared_questions,
 };
 use crate::plan::machine::{BlockedReason, TaskEvent};
-use crate::plan::task_runner::TaskRunner;
+use crate::plan::task_runner::{Staged, TaskRunner};
 use crucible_contract::decision::{Question, QuestionId};
 use crucible_contract::session::TaskStatus;
 
@@ -162,13 +162,13 @@ pub(crate) fn fold_instances(settled: Vec<(ItemKey, TaskResult)>) -> TaskResult 
 }
 
 /// The dependencies `t` reads per element: those mapped over the same list it maps over.
-pub(crate) fn per_element_deps(plan: &ValidPlan, t: &Task) -> BTreeSet<TaskName> {
+pub(crate) fn per_element_deps(visible: &Visible<'_>, t: &Task) -> BTreeSet<TaskName> {
     if t.over.is_none() {
         return BTreeSet::new();
     }
     t.depends_on
         .iter()
-        .filter(|d| plan.get(d).is_some_and(|dep| aligned(t, dep)))
+        .filter(|d| visible.get(d).is_some_and(|dep| aligned(t, dep)))
         .cloned()
         .collect()
 }
@@ -275,7 +275,7 @@ fn instance_inputs(
     base: &BTreeMap<TaskName, Value>,
     results: &BTreeMap<TaskName, TaskResult>,
     per_element: &BTreeSet<TaskName>,
-    staged: &[Task],
+    staged: &[Staged],
 ) -> Result<BTreeMap<TaskName, Value>, String> {
     let mut inputs = base.clone();
     for d in per_element {
@@ -434,7 +434,7 @@ pub(crate) fn settle_stopped(
 }
 
 pub(crate) fn dispatch_node(
-    plan: &ValidPlan,
+    visible: &Visible<'_>,
     cfg: ExecCfg<'_>,
     f: FrameId,
     node: &Task,
@@ -465,6 +465,11 @@ pub(crate) fn dispatch_node(
         Ok(keys) => keys,
     };
     let instances: Vec<Task> = keys.iter().map(|key| instance_task(node, key)).collect();
+    let frame = ledger.frame(f)?;
+    let runs: Vec<Task> = instances
+        .iter()
+        .map(|instance| frame.named(instance).into_owned())
+        .collect();
     // An instance an interrupted run already settled keeps that result and is
     // not dispatched again.
     let results = ledger.results(f)?;
@@ -474,14 +479,15 @@ pub(crate) fn dispatch_node(
         .collect();
     // An instance is staged under its own name: it runs in its own root, and
     // the node itself never runs.
-    let producers: Vec<&Task> = staged.iter().collect();
-    let aligned_deps = per_element_deps(plan, node);
+    let producers: Vec<&Staged> = staged.iter().collect();
+    let aligned_deps = per_element_deps(visible, node);
     let refused = instances
         .iter()
+        .zip(&runs)
         .zip(&keys)
-        .filter(|(instance, _)| !folded.contains_key(&instance.name))
-        .find_map(|(instance, key)| {
-            let own: Vec<&Task> = producers
+        .filter(|((instance, _), _)| !folded.contains_key(&instance.name))
+        .find_map(|((_, run), key)| {
+            let own: Vec<&Staged> = producers
                 .iter()
                 .copied()
                 .filter(|p| {
@@ -490,7 +496,7 @@ pub(crate) fn dispatch_node(
                         .all(|d| !p.name.is_instance_of(d) || p.name == TaskName::instance(d, key))
                 })
                 .collect();
-            runner.stage(instance, &own).err()
+            runner.stage(run, &own).err()
         });
     if let Some(why) = refused {
         ledger.blocked(f, node, BlockedReason::StagingRefused(why), Settles::Node)?;
@@ -500,7 +506,7 @@ pub(crate) fn dispatch_node(
         .machine(f, &node.name)?
         .advance(TaskEvent::FannedOut)?;
     let per_element = aligned_deps;
-    let staged: &[Task] = &staged;
+    let staged: &[Staged] = &staged;
     // An instance its aligned dependencies gate, whose keyed inputs do not
     // narrow, or that an output-decided route answers settles here, undispatched.
     let mut prepared: BTreeMap<TaskName, BTreeMap<TaskName, Value>> = BTreeMap::new();
@@ -579,10 +585,10 @@ pub(crate) fn dispatch_node(
     if node.isolation.is_some() || matches!(node.task, TaskKind::Call { .. }) {
         let batch: Vec<BatchItem<'_>> = instances
             .iter()
-            .zip(&keys)
+            .zip(&runs)
             .filter(|(task, _)| !folded.contains_key(&task.name))
-            .map(|(task, _)| BatchItem {
-                task,
+            .map(|(task, run)| BatchItem {
+                task: run,
                 attempt: 1,
                 inputs: item_inputs(&task.name),
             })
@@ -595,27 +601,27 @@ pub(crate) fn dispatch_node(
                 settled.push((key.clone(), result.clone()));
                 continue;
             }
-            let Some((task, result, event)) = live.next() else {
+            let Some((run, result, event)) = live.next() else {
                 break;
             };
             let result = if result.attempts > 0 {
                 ledger
-                    .machine(f, &task.name)?
+                    .machine(f, &instance.name)?
                     .advance(TaskEvent::Dispatched)?;
-                let result = noted(&task.name, result);
-                runner.settled(task, result.status == TaskStatus::Pass);
+                let result = noted(&instance.name, result);
+                runner.settled(run, result.status == TaskStatus::Pass);
                 result
             } else {
                 result
             };
             settled.push((key.clone(), result.clone()));
-            ledger.record(f, task, result, event, Settles::Item)?;
+            ledger.record(f, instance, result, event, Settles::Item)?;
         }
     } else {
         // Instances of a shared-workspace node are one serial task each: they
         // write the same tree and the same result file, so the next one is not
         // dispatched until this one has settled.
-        for (instance, key) in instances.iter().zip(&keys) {
+        for ((instance, run), key) in instances.iter().zip(&runs).zip(&keys) {
             if let Some(result) = folded.get(&instance.name) {
                 settled.push((key.clone(), result.clone()));
                 continue;
@@ -633,14 +639,14 @@ pub(crate) fn dispatch_node(
                 continue;
             }
             let (result, event, overrun) =
-                run_one(instance, item_inputs(&instance.name), cfg, runner, ledger);
+                run_one(run, item_inputs(&instance.name), cfg, runner, ledger);
             ledger.overrun(node.stage, overrun)?;
             let result = if result.attempts > 0 {
                 ledger
                     .machine(f, &instance.name)?
                     .advance(TaskEvent::Dispatched)?;
                 let result = noted(&instance.name, result);
-                runner.settled(instance, result.status == TaskStatus::Pass);
+                runner.settled(run, result.status == TaskStatus::Pass);
                 result
             } else {
                 result

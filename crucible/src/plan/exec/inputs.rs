@@ -4,62 +4,54 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
+use crate::plan::exec::frame::Visible;
 use crate::plan::exec::{PlanExit, TaskResult};
 use crate::plan::files::CapturedFiles;
 use crate::plan::ir::{
     Decider, ItemKey, Join, PARAMS_INPUT, Stage, Task, TaskKind, TaskName, ValidPlan,
 };
+use crate::plan::task_runner::Staged;
 use crucible_contract::session::TaskStatus;
 
-/// Every task reachable backwards from `task`, in topological order.
-///
-/// Declared files stage from every ancestor, not only direct dependencies: a pipeline whose
-/// third stage needs the first stage's artifact is the ordinary case, and requiring each hop to
-/// re-emit what it received would reproduce by hand the state files this replaces.
-fn ancestors<'a>(plan: &'a ValidPlan, task: &Task) -> Vec<&'a Task> {
-    let mut wanted: BTreeSet<&TaskName> = task.depends_on.iter().collect();
-    let mut found = Vec::new();
-    for candidate in plan.tasks_topo().collect::<Vec<_>>().into_iter().rev() {
-        if wanted.contains(&candidate.name) {
-            wanted.extend(candidate.depends_on.iter());
-            found.push(candidate);
-        }
-    }
-    found.reverse();
-    found
-}
-
-/// Which producers' declared files are staged into `t` for this dispatch.
+/// Which producers' declared files are staged into `t` for this dispatch, each under the name
+/// `t` reads it by.
 ///
 /// A passing ancestor contributes, as it always has. A direct dependency that settled failing
 /// contributes to a consumer joining `settled`, and to no one else: staging a failed
 /// grandparent's evidence into a consumer that has no envelope entry for it would read as the
 /// grandparent having passed.
 ///
+/// Declared files stage from every ancestor, not only direct dependencies: a pipeline whose
+/// third stage needs the first stage's artifact is the ordinary case, and requiring each hop to
+/// re-emit what it received would reproduce by hand the state files this replaces.
+///
 /// A mapped ancestor is expanded into one stand-in per contributing instance, so a consumer is
-/// handed `inputs/node[key]/<declared>` and the runner never has to know what `over` is.
+/// handed `inputs/node[key]/<declared>` and the runner never has to know what `over` is. A block
+/// stages its result's set from the block's last frame.
 pub(crate) fn file_producers(
-    plan: &ValidPlan,
+    visible: &Visible<'_>,
     t: &Task,
     results: &BTreeMap<TaskName, TaskResult>,
     files: Option<&CapturedFiles>,
-) -> Vec<Task> {
+) -> Vec<Staged> {
     let epilogue = t.stage == Stage::Epilogue;
-    let contributes = |node: &Task, candidate: &Task, r: &TaskResult| match r.status {
+    let contributes = |node: &Task, source: &TaskName, r: &TaskResult| match r.status {
         TaskStatus::Pass => true,
         TaskStatus::Fail => {
             let reads_failures = (t.join == Join::Finished && t.depends_on.contains(&node.name))
                 || (epilogue && node.stage == Stage::Iteration);
-            reads_failures && files.is_some_and(|files| files.has(&candidate.name))
+            reads_failures && files.is_some_and(|files| files.has(source))
         }
         _ => false,
     };
-    let main_graph = plan
+    let main_graph = visible
+        .plan()
         .tasks_topo()
-        .filter(|p| epilogue && p.stage == Stage::Iteration);
-    let mut producers: Vec<Task> = Vec::new();
-    for p in main_graph.chain(ancestors(plan, t)) {
-        if p.emits_files.is_empty() {
+        .filter(|p| epilogue && p.stage == Stage::Iteration)
+        .map(|p| (p, ""));
+    let mut producers: Vec<Staged> = Vec::new();
+    for (p, prefix) in main_graph.chain(visible.ancestors(t)) {
+        if p.effective_files().is_empty() {
             continue;
         }
         if p.over.is_some() {
@@ -68,35 +60,83 @@ pub(crate) fn file_producers(
                 .filter(|(name, _)| name.is_instance_of(&p.name))
             {
                 let instance = Task {
-                    name: name.clone(),
+                    name: TaskName(format!("{prefix}{name}")),
                     over: None,
                     max_fanout: None,
                     when: None,
                     revise: None,
                     ..p.clone()
                 };
-                if contributes(p, &instance, r) {
-                    producers.push(instance);
+                if contributes(p, &instance.name, r) {
+                    producers.push(Staged {
+                        name: name.clone(),
+                        task: instance,
+                    });
                 }
             }
-        } else if let Some(r) = results.get(&p.name)
-            && contributes(p, p, r)
-        {
-            producers.push(p.clone());
+        } else if let Some(r) = results.get(&p.name) {
+            let task = match p.block() {
+                Some(_) => match block_source(prefix, results, p) {
+                    Some(task) => task,
+                    None => continue,
+                },
+                None if prefix.is_empty() => p.clone(),
+                None => Task {
+                    name: TaskName(format!("{prefix}{}", p.name)),
+                    ..p.clone()
+                },
+            };
+            if contributes(p, &task.name, r) {
+                producers.push(Staged {
+                    name: p.name.clone(),
+                    task,
+                });
+            }
         }
     }
     producers
 }
 
+pub(crate) fn block_source(
+    prefix: &str,
+    results: &BTreeMap<TaskName, TaskResult>,
+    block: &Task,
+) -> Option<Task> {
+    let result = block.block()?.result_task()?;
+    let frame = match last_round(results, &block.name) {
+        Some(round) => TaskName::round(&block.name, round),
+        None => block.name.clone(),
+    };
+    Some(Task {
+        name: TaskName(format!("{prefix}{frame}/{}", result.name)),
+        ..result.clone()
+    })
+}
+
+pub(crate) fn last_round(
+    results: &BTreeMap<TaskName, TaskResult>,
+    block: &TaskName,
+) -> Option<u32> {
+    results
+        .keys()
+        .filter_map(|name| {
+            let (node, key) = name.instance_of()?;
+            (node == block.as_str()).then_some(())?;
+            key.strip_prefix("round-")?.parse::<u32>().ok()
+        })
+        .max()
+}
+
 /// What a dispatched task reads, as JSON: its dependencies' contributions and, for a command or
 /// evaluate task, the plan's bound parameters under [`PARAMS_INPUT`].
 pub(crate) fn inputs_for(
-    plan: &ValidPlan,
+    visible: &Visible<'_>,
     t: &Task,
     results: &BTreeMap<TaskName, TaskResult>,
-    staged: &[Task],
+    staged: &[Staged],
 ) -> BTreeMap<TaskName, Value> {
-    let mut inputs = dependency_inputs(plan, t, results, staged);
+    let plan = visible.plan();
+    let mut inputs = dependency_inputs(visible, t, results, staged);
     if matches!(
         t.task,
         TaskKind::Command { .. } | TaskKind::Evaluate { .. } | TaskKind::Call { .. }
@@ -123,10 +163,10 @@ pub(crate) fn inputs_for(
 /// dispatch is about to hand the runner, which is what makes the `files` flag mean "staged for
 /// this consumer, in this run".
 fn dependency_inputs(
-    plan: &ValidPlan,
+    visible: &Visible<'_>,
     t: &Task,
     results: &BTreeMap<TaskName, TaskResult>,
-    staged: &[Task],
+    staged: &[Staged],
 ) -> BTreeMap<TaskName, Value> {
     if t.join != Join::Finished {
         return t
@@ -148,21 +188,22 @@ fn dependency_inputs(
     t.depends_on
         .iter()
         .filter_map(|d| {
-            let entry = settled_node_entry(plan, d, results, staged)?;
+            let mapped = visible.get(d).is_some_and(|t| t.over.is_some());
+            let entry = settled_node_entry(mapped, d, results, staged)?;
             Some((d.clone(), Value::Object(entry)))
         })
         .collect()
 }
 
 fn settled_node_entry(
-    plan: &ValidPlan,
+    mapped: bool,
     node: &TaskName,
     results: &BTreeMap<TaskName, TaskResult>,
-    staged: &[Task],
+    staged: &[Staged],
 ) -> Option<serde_json::Map<String, Value>> {
     let r = results.get(node)?;
     let mut entry = settled_entry(r, node_staged(staged, node));
-    if plan.get(node).is_some_and(|t| t.over.is_some()) {
+    if mapped {
         let per_instance: serde_json::Map<String, Value> = results
             .iter()
             .filter_map(|(name, r)| {
@@ -176,7 +217,7 @@ fn settled_node_entry(
     Some(entry)
 }
 
-fn node_staged(staged: &[Task], node: &TaskName) -> bool {
+fn node_staged(staged: &[Staged], node: &TaskName) -> bool {
     staged
         .iter()
         .any(|p| &p.name == node || p.name.is_instance_of(node))
@@ -207,13 +248,13 @@ pub(crate) fn main_graph_outcome(
     plan: &ValidPlan,
     results: &BTreeMap<TaskName, TaskResult>,
     exit: &PlanExit,
-    staged: &[Task],
+    staged: &[Staged],
 ) -> Value {
     let tasks: serde_json::Map<String, Value> = plan
         .tasks_topo()
         .filter(|t| t.stage == Stage::Iteration)
         .filter_map(|t| {
-            let entry = settled_node_entry(plan, &t.name, results, staged)?;
+            let entry = settled_node_entry(t.over.is_some(), &t.name, results, staged)?;
             Some((t.name.0.clone(), Value::Object(entry)))
         })
         .collect();
@@ -229,7 +270,7 @@ pub(crate) fn route_files(
     t: &Task,
     key: Option<&ItemKey>,
     per_element: &BTreeSet<TaskName>,
-    staged: &[Task],
+    staged: &[Staged],
     captured: Option<&CapturedFiles>,
 ) -> Option<(Value, Vec<String>)> {
     let TaskKind::Route {
@@ -249,15 +290,16 @@ pub(crate) fn route_files(
             Some(key) if per_element.contains(d) => TaskName::instance(d, key),
             _ => d.clone(),
         };
-        let Some(staged_task) = staged.iter().find(|p| p.name == producer) else {
+        let Some(staged) = staged.iter().find(|p| p.name == producer) else {
             continue;
         };
         let mut entry = serde_json::Map::new();
         for path in files
             .iter()
-            .filter(|path| staged_task.emits_files.iter().any(|f| &f.path == *path))
+            .filter(|path| staged.task.emits_files.iter().any(|f| &f.path == *path))
         {
-            let Some(bytes) = captured.and_then(|captured| captured.read(&producer, path)) else {
+            let Some(bytes) = captured.and_then(|captured| captured.read(&staged.task.name, path))
+            else {
                 continue;
             };
             let value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {

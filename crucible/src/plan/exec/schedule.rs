@@ -16,18 +16,20 @@ use crate::plan::exec::halt::{Overrun, RunHalt};
 use crate::plan::exec::inputs::{
     file_producers, inputs_for, main_graph_outcome, note_unparsed, route_files,
 };
-use crate::plan::exec::revise;
 use crate::plan::exec::run_ledger::{RunLedger, Settles};
 use crate::plan::exec::{
     ExecCfg, TaskResult, completion_among, decide_from_output, dependencies_allow,
     measured_failure, not_taken, reduce_top_k,
 };
+use crate::plan::exec::{block, revise};
+use crate::plan::ir::block::Section;
+use crate::plan::ir::scope::ListId;
 use crate::plan::ir::{
     Decider, FILES_INPUT, OUTCOME_INPUT, ReviseLoop, Stage, Task, TaskKind, TaskName, ValidPlan,
     declared_questions,
 };
 use crate::plan::machine::{BlockedReason, TaskEvent};
-use crate::plan::task_runner::TaskRunner;
+use crate::plan::task_runner::{Staged, TaskRunner};
 use crucible_contract::decision_request::RunEvidence;
 use crucible_contract::session::TaskStatus;
 
@@ -35,53 +37,43 @@ use crucible_contract::session::TaskStatus;
 pub(crate) struct Schedule<'p, 'c> {
     pub(crate) plan: &'p ValidPlan,
     pub(crate) cfg: ExecCfg<'c>,
-    runnable: BTreeSet<&'p TaskName>,
-    loop_of: BTreeMap<&'p TaskName, ReviseLoop<'p>>,
+    runnable: BTreeSet<String>,
+    loop_of: BTreeMap<String, ReviseLoop<'p>>,
 }
 
 /// What a dispatched task is handed besides itself: the producers staged for it and its inputs.
 #[derive(Default)]
 pub(crate) struct Prepared {
-    pub(crate) producers: Vec<Task>,
+    pub(crate) producers: Vec<Staged>,
     pub(crate) inputs: BTreeMap<TaskName, Value>,
 }
 
 /// Whether the walk goes on past the task it reached.
 #[derive(PartialEq, Eq)]
-enum Walk {
+pub(crate) enum Walk {
     On,
     Stop,
 }
 
-type Unit<'p> = (FrameId, &'p Task);
+pub(crate) type Unit<'p> = (FrameId, &'p Task);
 
 impl<'p, 'c> Schedule<'p, 'c> {
-    pub(crate) fn new(
-        plan: &'p ValidPlan,
-        cfg: ExecCfg<'c>,
-        runnable: BTreeSet<&'p TaskName>,
-    ) -> Self {
-        let loop_of = plan
-            .revise_loops()
-            .into_iter()
-            .filter(|l| l.body.iter().all(|t| runnable.contains(&t.name)))
-            .flat_map(|l| {
-                l.body
-                    .iter()
-                    .map(|t| {
-                        let t: &'p Task = t;
-                        (
-                            &t.name,
-                            ReviseLoop {
-                                reviewer: l.reviewer,
-                                body: l.body.clone(),
-                                max_rounds: l.max_rounds,
-                            },
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+    pub(crate) fn new(plan: &'p ValidPlan, cfg: ExecCfg<'c>, runnable: BTreeSet<String>) -> Self {
+        let mut loop_of = BTreeMap::new();
+        for placed in plan.walk().iter().filter(|p| p.task.block().is_some()) {
+            let list = ListId::Block {
+                path: placed.path.clone(),
+                section: Section::Task,
+            };
+            Self::add_loops(
+                plan,
+                &list,
+                &format!("{}/", placed.path),
+                &runnable,
+                &mut loop_of,
+            );
+        }
+        Self::add_loops(plan, &ListId::Root, "", &runnable, &mut loop_of);
         Schedule {
             plan,
             cfg,
@@ -90,9 +82,38 @@ impl<'p, 'c> Schedule<'p, 'c> {
         }
     }
 
-    fn unit_spends(&self, t: &Task) -> bool {
-        self.loop_of
-            .get(&t.name)
+    fn add_loops(
+        plan: &'p ValidPlan,
+        list: &ListId,
+        prefix: &str,
+        runnable: &BTreeSet<String>,
+        loop_of: &mut BTreeMap<String, ReviseLoop<'p>>,
+    ) {
+        let path = |t: &Task| format!("{prefix}{}", t.name);
+        for l in plan.revise_loops_in(list) {
+            if !l.body.iter().all(|t| runnable.contains(&path(t))) {
+                continue;
+            }
+            for t in &l.body {
+                loop_of.insert(
+                    path(t),
+                    ReviseLoop {
+                        reviewer: l.reviewer,
+                        body: l.body.clone(),
+                        max_rounds: l.max_rounds,
+                    },
+                );
+            }
+        }
+    }
+
+    fn loop_at(&self, f: FrameId, t: &Task, ledger: &RunLedger<'p, '_>) -> Option<&ReviseLoop<'p>> {
+        let frame = ledger.frame(f).ok()?;
+        self.loop_of.get(&frame.template(&t.name))
+    }
+
+    fn unit_spends(&self, f: FrameId, t: &Task, ledger: &RunLedger<'p, '_>) -> bool {
+        self.loop_at(f, t, ledger)
             .map_or(t.task.spends(), |body| body.spends())
     }
 
@@ -116,7 +137,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
             self.walk(ROOT, ledger, &mut dispatch)?;
             dispatch.retain(|(f, t)| {
                 ledger
-                    .stop_reason(*f, t.stage, self.unit_spends(t))
+                    .stop_reason(*f, t.stage, self.unit_spends(*f, t, ledger))
                     .is_none()
             });
             if let Some(interval) = self.poll_parked(ledger, dispatch.is_empty(), settled_before)? {
@@ -131,7 +152,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 // Nothing dispatchable and nothing left to settle: done.
                 break;
             };
-            if let Some(body) = self.loop_of.get(&first.name) {
+            if let Some(body) = self.loop_at(f, first, ledger) {
                 revise::open(f, body, ledger)?;
                 continue;
             }
@@ -142,7 +163,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
         Ok(())
     }
 
-    fn walk(
+    pub(crate) fn walk(
         &self,
         f: FrameId,
         ledger: &mut RunLedger<'p, '_>,
@@ -174,6 +195,12 @@ impl<'p, 'c> Schedule<'p, 'c> {
         if concluded && t.stage == Stage::Iteration {
             return Ok(Walk::On);
         }
+        if let Some(&child) = frame.open.get(&t.name) {
+            return block::enter(self, f, t, child, ledger, dispatch);
+        }
+        if t.block().is_some() && block::resumed(self, f, t, ledger)? {
+            return block::reenter(self, f, t, ledger, dispatch);
+        }
         // An epilogue observes the settled main graph. Declaration order is not an
         // ordering primitive, so an independent epilogue task must not race ahead of it.
         if t.stage == Stage::Epilogue
@@ -184,18 +211,19 @@ impl<'p, 'c> Schedule<'p, 'c> {
         {
             return Ok(Walk::On);
         }
-        let spends = self.unit_spends(t);
+        let spends = self.unit_spends(f, t, ledger);
         if let Some(reason) = ledger.stop_reason(f, t.stage, spends) {
             settle_stopped(f, t, &reason, ledger)?;
             return Ok(Walk::On);
         }
-        if !self.runnable.contains(&t.name) {
+        if !self.runnable.contains(&ledger.frame(f)?.template(&t.name)) {
             let r = TaskResult::undispatched(TaskStatus::Skipped, "unrunnable on this substrate");
             ledger.record(f, t, r, TaskEvent::Unrunnable, Settles::Node)?;
             return Ok(Walk::On);
         }
+        let revise = self.loop_at(f, t, ledger);
         let results = ledger.results(f)?;
-        if let Some(body) = self.loop_of.get(&t.name) {
+        if let Some(body) = revise {
             // An interrupted run can have settled some of a loop's final rows and not the
             // rest, so the loop is entered at its first unsettled task.
             let ready = body
@@ -219,7 +247,11 @@ impl<'p, 'c> Schedule<'p, 'c> {
         if t.depends_on.iter().any(|d| !results.contains_key(d)) {
             return Ok(Walk::On);
         }
-        let per_element = per_element_deps(plan, t);
+        let per_element = match t.over {
+            Some(_) => per_element_deps(&ledger.visible(plan, f)?, t),
+            None => BTreeSet::new(),
+        };
+        let results = ledger.results(f)?;
         if let Some((event, note)) = not_taken(t, results, &per_element) {
             let r = TaskResult::undispatched(TaskStatus::NotTaken, note);
             ledger.record(f, t, r, event, Settles::Node)?;
@@ -243,6 +275,12 @@ impl<'p, 'c> Schedule<'p, 'c> {
             ledger.blocked(f, t, BlockedReason::WallClockCeiling, Settles::Node)?;
             return Ok(Walk::On);
         }
+        if t.block().is_some() {
+            if !dispatch.is_empty() {
+                return Ok(Walk::Stop);
+            }
+            return block::open(self, f, t, ledger, dispatch);
+        }
         if let TaskKind::Route {
             questions,
             decider: Decider::Human { review },
@@ -256,7 +294,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 max_time_secs: cfg.wall_clock.map(|d| d.as_secs()),
             };
             match open_decision(
-                plan,
+                &ledger.visible(plan, f)?,
                 t,
                 questions,
                 review.as_deref(),
@@ -360,19 +398,22 @@ impl<'p, 'c> Schedule<'p, 'c> {
         // A settled entry's `files` key is read off this list, so the list is built first.
         let mut prepared: Vec<Prepared> = Vec::with_capacity(dispatch.len());
         for &(f, t) in dispatch {
+            let visible = ledger.visible(plan, f)?;
             let results = ledger.results(f)?;
-            let producers = file_producers(plan, t, results, cfg.files);
-            let mut inputs = inputs_for(plan, t, results, &producers);
+            let frame = ledger.frame(f)?;
+            let mut producers = file_producers(&visible, t, results, cfg.files);
+            let mut inputs = inputs_for(&visible, t, results, &producers);
             cfg.add_run_inputs(t, &mut inputs);
-            ledger.frame(f)?.add_inputs(&mut inputs);
+            frame.add_inputs(&mut inputs);
             if t.stage == Stage::Epilogue {
                 inputs.insert(
                     TaskName::reserved(OUTCOME_INPUT),
                     main_graph_outcome(plan, results, &ledger.exit(), &producers),
                 );
             }
-            let staged: Vec<&Task> = producers.iter().collect();
-            if let Err(why) = runner.stage(t, &staged) {
+            producers.extend(frame.prev_files.clone());
+            let staged: Vec<&Staged> = producers.iter().collect();
+            if let Err(why) = runner.stage(&frame.named(t), &staged) {
                 ledger.blocked(f, t, BlockedReason::StagingRefused(why), Settles::Node)?;
                 return Ok(false);
             }
@@ -382,7 +423,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
         let mut prepared = prepared.into_iter();
         match dispatch {
             [(f, node)] if node.over.is_some() => dispatch_node(
-                plan,
+                &ledger.visible(plan, *f)?,
                 cfg,
                 *f,
                 node,
@@ -399,11 +440,15 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 // A concurrent batch of independent isolated tasks; results are recorded in
                 // declaration order regardless of completion order, so the event stream
                 // stays deterministic.
-                let batch: Vec<BatchItem<'_>> = dispatch
+                let mut runs: Vec<Task> = Vec::with_capacity(dispatch.len());
+                for &(f, t) in dispatch {
+                    runs.push(ledger.frame(f)?.named(t).into_owned());
+                }
+                let batch: Vec<BatchItem<'_>> = runs
                     .iter()
                     .zip(prepared)
-                    .map(|((_, t), p)| BatchItem {
-                        task: t,
+                    .map(|(run, p)| BatchItem {
+                        task: run,
                         attempt: 1,
                         inputs: p.inputs,
                     })
@@ -411,12 +456,12 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 let (batch_results, overrun) = run_batch_with_retries(batch, cfg, runner, ledger);
                 let stage = dispatch.first().map_or(Stage::Iteration, |(_, t)| t.stage);
                 ledger.overrun(stage, overrun)?;
-                for ((f, _), (t, result, event)) in dispatch.iter().zip(batch_results) {
+                for ((f, t), (run, result, event)) in dispatch.iter().zip(batch_results) {
                     if result.attempts > 0 {
                         ledger
                             .machine(*f, &t.name)?
                             .advance(TaskEvent::Dispatched)?;
-                        runner.settled(t, result.status == TaskStatus::Pass);
+                        runner.settled(run, result.status == TaskStatus::Pass);
                     }
                     ledger.record(*f, t, result, event, Settles::Node)?;
                 }
@@ -429,7 +474,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
         &self,
         f: FrameId,
         t: &Task,
-        producers: Vec<Task>,
+        producers: Vec<Staged>,
         mut inputs: BTreeMap<TaskName, Value>,
         runner: &mut dyn TaskRunner,
         ledger: &mut RunLedger<'p, '_>,
@@ -442,12 +487,19 @@ impl<'p, 'c> Schedule<'p, 'c> {
             }
             None => Vec::new(),
         };
+        let run = ledger.frame(f)?.named(t);
         let (result, event, overrun) = match &t.task {
             TaskKind::Block(_) => {
                 ledger.machine(f, &t.name)?.advance(TaskEvent::Dispatched)?;
-                let note = format!("{} is a block, and this engine does not run blocks", t.name);
-                let refused = TaskResult::undispatched(TaskStatus::Fail, note);
-                (refused, TaskEvent::Failed, Overrun::default())
+                let note = format!(
+                    "{} is a block, which runs as frames and never dispatches",
+                    run.name
+                );
+                (
+                    measured_failure(note),
+                    TaskEvent::Failed,
+                    Overrun::default(),
+                )
             }
             TaskKind::TopK { k, direction } => {
                 ledger.machine(f, &t.name)?.advance(TaskEvent::Dispatched)?;
@@ -485,7 +537,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
             | TaskKind::Report { .. }
             | TaskKind::Call { .. }
             | TaskKind::Engine { .. } => {
-                let dispatched = run_one(t, inputs, cfg, runner, ledger);
+                let dispatched = run_one(&run, inputs, cfg, runner, ledger);
                 if dispatched.0.attempts > 0 {
                     ledger.machine(f, &t.name)?.advance(TaskEvent::Dispatched)?;
                 }
@@ -504,7 +556,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 }
         );
         if engine_settled || result.attempts > 0 {
-            runner.settled(t, result.status == TaskStatus::Pass);
+            runner.settled(&run, result.status == TaskStatus::Pass);
         }
         ledger.record(f, t, result, event, Settles::Node)
     }

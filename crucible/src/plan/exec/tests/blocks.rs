@@ -145,33 +145,6 @@ fn a_task_is_held_only_when_every_block_around_it_is_required() {
 }
 
 #[test]
-fn a_block_settles_failed_without_reaching_the_runner() {
-    let plan = valid(
-        vec![
-            block("search", &[], false, vec![task("x", &[], "any", true)]),
-            task("tip", &[], "any", true),
-        ],
-        10.0,
-    );
-    let mut r = ScriptRunner::new();
-    let out = execute(
-        &plan,
-        &any_substrate(),
-        ExecCfg::default(),
-        &mut r,
-        |_, _| {},
-    );
-    let search = &out.results[&TaskName::from("search")];
-    assert_eq!(search.status, TaskStatus::Fail);
-    assert_eq!(search.attempts, 0);
-    assert_eq!(
-        search.note.as_deref(),
-        Some("search is a block, and this engine does not run blocks")
-    );
-    assert_eq!(r.dispatched, [("tip".to_owned(), 1)]);
-}
-
-#[test]
 fn a_field_predicate_gates_a_task_on_its_source_output() {
     let plan = valid(
         vec![

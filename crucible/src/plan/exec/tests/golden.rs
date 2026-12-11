@@ -9,14 +9,17 @@ use serde_json::{Value, json};
 
 use crate::plan::admission::{Admission, Lane, Refusal};
 use crate::plan::attempt::{Attempt, AttemptOutcome, BatchItem, TransportFailure};
+use crate::plan::exec::tests::frames::{advisory, plan_of};
+use crate::plan::exec::tests::loops::{decide, looping};
 use crate::plan::exec::tests::{
     Desk, ScriptRunner, agent, answered, any_substrate, approved, branching, broken, completes,
     drafted, epilogue, execute, human_gated, human_substrate, joining, mapped_node, open,
     passing_runner, rejected, reviewing, says_scheduler, spending, task, valid,
 };
 use crate::plan::exec::{ExecCfg, Prior, Substrate};
+use crate::plan::ir::scope::tests::{agent as agent_value, block, command, with};
 use crate::plan::ir::{Isolation, Join, Task, TaskName, ValidPlan};
-use crate::plan::task_runner::TaskRunner;
+use crate::plan::task_runner::{Staged, TaskRunner};
 use crucible_contract::TransportCause;
 use crucible_contract::session::SessionEvent;
 
@@ -42,10 +45,14 @@ impl TaskRunner for Traced<'_> {
         self.inner.run(task, attempt, inputs, lane)
     }
 
-    fn stage(&mut self, task: &Task, producers: &[&Task]) -> Result<(), String> {
+    fn stage(&mut self, task: &Task, producers: &[&Staged]) -> Result<(), String> {
         let names: Vec<&str> = producers.iter().map(|p| p.name.as_str()).collect();
-        self.trace
-            .push(json!({"stage": task.name.0, "producers": names}));
+        let mut staged = json!({"stage": task.name.0, "producers": names});
+        if producers.iter().any(|p| p.name != p.task.name) {
+            let from: Vec<&str> = producers.iter().map(|p| p.task.name.as_str()).collect();
+            staged["from"] = json!(from);
+        }
+        self.trace.push(staged);
         self.inner.stage(task, producers)
     }
 
@@ -75,8 +82,10 @@ impl TaskRunner for Traced<'_> {
 }
 
 fn line(mut event: SessionEvent) -> String {
-    if let SessionEvent::TaskStarted { at, .. } | SessionEvent::TaskResult { at, .. } = &mut event {
-        *at = None;
+    match &mut event {
+        SessionEvent::TaskStarted { at, .. } | SessionEvent::TaskResult { at, .. } => *at = None,
+        SessionEvent::FrameStarted { at, .. } => at.clear(),
+        _ => {}
     }
     crucible_contract::session::encode(&event)
 }
@@ -614,6 +623,92 @@ mod tests {
         let files = r.files();
         check(
             "short-circuit",
+            &plan,
+            &any_substrate(),
+            ExecCfg {
+                files: Some(&files),
+                ..ExecCfg::default()
+            },
+            &mut r,
+        );
+    }
+
+    #[test]
+    fn plain_block() {
+        let plan = plan_of(
+            10.0,
+            json!([
+                with(command("seed", &[]), json!({"emits_files": ["seed.json"]})),
+                with(
+                    block(
+                        "search",
+                        &["seed"],
+                        json!([
+                            with(command("a", &["seed"]), json!({"emits_files": ["a.json"]})),
+                            advisory(command("side", &[])),
+                            with(command("b", &["a"]), json!({"emits_files": ["b.json"]})),
+                        ]),
+                    ),
+                    json!({"result": "b"}),
+                ),
+                command("tip", &["search"]),
+            ]),
+        );
+        let mut r = ScriptRunner::new();
+        r.outputs.insert("seed".into(), json!({"n": 1}));
+        r.outputs.insert("search/a".into(), json!({"n": 2}));
+        r.outputs.insert("search/b".into(), json!({"n": 3}));
+        r.on("search/side", 1, broken, 0.0);
+        let files = r.files();
+        check(
+            "block-plain",
+            &plan,
+            &any_substrate(),
+            ExecCfg {
+                files: Some(&files),
+                ..ExecCfg::default()
+            },
+            &mut r,
+        );
+    }
+
+    #[test]
+    fn loop_block() {
+        let plan = plan_of(
+            10.0,
+            json!([
+                looping(
+                    "search",
+                    &[],
+                    json!([
+                        agent_value("work", &[]),
+                        with(decide(&["work"]), json!({"emits_files": ["notes.md"]})),
+                    ]),
+                    json!({"rounds": 4}),
+                ),
+                command("tip", &["search"]),
+            ]),
+        );
+        let mut r = ScriptRunner::new();
+        r.outputs
+            .insert("search[round-1]/decide".into(), json!({"go": true}));
+        r.outputs
+            .insert("search[round-2]/decide".into(), json!({"go": false}));
+        r.on(
+            "search[round-1]/work",
+            1,
+            || AttemptOutcome::Pass(json!({"tried": 1})),
+            0.25,
+        );
+        r.on(
+            "search[round-2]/work",
+            1,
+            || AttemptOutcome::Pass(json!({"tried": 2})),
+            0.5,
+        );
+        let files = r.files();
+        check(
+            "block-loop",
             &plan,
             &any_substrate(),
             ExecCfg {

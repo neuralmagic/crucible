@@ -1,7 +1,7 @@
 //! The session event a plan run opens with: the admitted graph, task by task. A viewer that folds
 //! a run's session can fold this to show a plan before anything runs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crucible_contract::session::PlanTaskWire;
 
@@ -32,7 +32,7 @@ pub fn plan_admitted(
             })
             .collect(),
         history_record: history_record.map(|t| t.0.clone()).unwrap_or_default(),
-        nested: nested(&plan.walk()),
+        nested: nested(&plan.walk(), &crate::plan::rerun::nested_digests(plan)),
     }
 }
 
@@ -46,11 +46,11 @@ pub fn plan_sketched(tasks: &[Task]) -> crucible_contract::session::SessionEvent
             .map(|t| wire(t, &t.name.0, String::new()))
             .collect(),
         history_record: String::new(),
-        nested: nested(&placed(tasks)),
+        nested: nested(&placed(tasks), &BTreeMap::new()),
     }
 }
 
-fn nested(placed: &[Placed<'_>]) -> Vec<PlanTaskWire> {
+fn nested(placed: &[Placed<'_>], definitions: &BTreeMap<String, String>) -> Vec<PlanTaskWire> {
     let every: BTreeSet<&str> = placed.iter().map(|p| p.path.as_str()).collect();
     placed
         .iter()
@@ -60,7 +60,8 @@ fn nested(placed: &[Placed<'_>]) -> Vec<PlanTaskWire> {
                 resolve_path(&every, Some(parent), name).unwrap_or_else(|| name.0.clone())
             };
             let paths = |names: &[TaskName]| names.iter().map(path).collect::<Vec<_>>();
-            let mut wire = wire(p.task, &p.path, String::new());
+            let definition = definitions.get(&p.path).cloned().unwrap_or_default();
+            let mut wire = wire(p.task, &p.path, definition);
             wire.depends_on = paths(&p.task.depends_on);
             wire.optional = paths(&p.task.optional);
             if let Some(revise) = &p.task.revise {

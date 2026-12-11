@@ -25,10 +25,12 @@ use crate::plan::exec::frame::ROOT;
 use crate::plan::exec::halt::RunHalt;
 use crate::plan::exec::revise::round_row;
 use crate::plan::exec::run_ledger::RunLedger;
-use crate::plan::exec::runnable::{runnable_paths, runnable_roots, truncated_at};
+use crate::plan::exec::runnable::{runnable_paths, truncated_at};
 use crate::plan::exec::schedule::Schedule;
 use crate::plan::files::CapturedFiles;
 use crate::plan::history::SeriesHistory;
+use crate::plan::ir::block::Section;
+use crate::plan::ir::scope::ListId;
 use crate::plan::ir::{
     COMPLETE_FIELD, HISTORY_INPUT, ItemKey, Join, REASON_FIELD, Stage, Task, TaskName, ValidPlan,
 };
@@ -39,8 +41,10 @@ use crucible_contract::decision::{
     Answer, Decision, Label, NOUL_NO, NOUL_YES, Question, QuestionId,
 };
 use crucible_contract::inference::{InferenceRole, ResolvedInference};
+use crucible_contract::path::{Blocks, Key, TaskPath, count_spend};
 use crucible_contract::session::{TaskRepair, TaskStatus};
 
+mod block;
 mod dispatch;
 mod fanout;
 mod frame;
@@ -145,6 +149,8 @@ pub struct Prior {
     /// before it could say what they spent.
     pub reserved_usd: f64,
     pub calls: BTreeMap<crate::plan::call_run::CallKey, crucible_contract::calls::CallId>,
+    pub frames: BTreeMap<TaskName, String>,
+    pub blocks: Blocks,
 }
 
 impl Prior {
@@ -157,21 +163,16 @@ impl Prior {
     }
 
     /// What the settled rows cost, plus what attempts that never settled are charged. A mapped
-    /// node's row and a revise loop's rows already total their items and rounds, so a task counts
-    /// its own row only when none of its items or rounds were logged.
+    /// node's, a revise loop's, or a block's row already totals the rows beneath it, so a row
+    /// counts only while none of the rows covering it has been logged.
     pub fn spent_usd(&self) -> f64 {
-        let parents: BTreeSet<&str> = self
-            .results
-            .keys()
-            .filter_map(|name| name.instance_of().map(|(node, _)| node))
-            .collect();
-        self.results
-            .iter()
-            .filter(|(name, _)| name.instance_of().is_some() || !parents.contains(name.as_str()))
-            .filter(|(name, _)| !self.reused.contains_key(*name))
-            .map(|(_, r)| r.cost_usd)
-            .sum::<f64>()
-            + self.reserved_usd
+        count_spend(
+            self.results
+                .iter()
+                .filter(|(name, _)| !self.reused.contains_key(*name))
+                .map(|(name, r)| (name.as_str(), r.cost_usd)),
+            &self.blocks,
+        ) + self.reserved_usd
     }
 
     /// What the rows a rerun reused had cost the runs that settled them.
@@ -184,10 +185,32 @@ impl Prior {
                 .filter(|(name, _)| self.reused.contains_key(*name))
                 .map(|(name, r)| (name.clone(), r.clone()))
                 .collect(),
+            blocks: self.blocks.clone(),
             ..Prior::default()
         }
         .spent_usd()
     }
+
+    pub(crate) fn rows_in(&self, prefix: &str) -> impl Iterator<Item = (TaskName, &TaskResult)> {
+        self.order.iter().filter_map(move |name| {
+            let local = local_name(prefix, name)?;
+            Some((local, self.results.get(name)?))
+        })
+    }
+}
+
+fn local_name(prefix: &str, name: &TaskName) -> Option<TaskName> {
+    let rest = name.as_str().strip_prefix(prefix)?;
+    let path = TaskPath::parse(rest, |_| true).ok()?;
+    path.parent().is_none().then(|| TaskName(rest.to_owned()))
+}
+
+pub fn blocks_of(plan: &ValidPlan) -> Blocks {
+    plan.walk()
+        .iter()
+        .filter(|placed| placed.task.block().is_some())
+        .filter_map(|placed| TaskPath::parse(&placed.path, |_| true).ok())
+        .collect()
 }
 
 /// How long the run has been going: this process's own time plus whatever the process it took
@@ -375,7 +398,6 @@ pub fn execute(
     let runner: &mut dyn TaskRunner = &mut with_calls;
     runner.prepare();
     let paths = runnable_paths(plan, substrate);
-    let runnable = runnable_roots(plan, &paths);
     let clock = Clock {
         started: Instant::now(),
         before: cfg.prior.map_or(Duration::ZERO, |prior| prior.elapsed),
@@ -412,9 +434,12 @@ pub fn execute(
     }
     ledger.plan.advance(PlanEvent::Started)?;
 
-    let schedule = Schedule::new(plan, cfg, runnable);
+    let schedule = Schedule::new(plan, cfg, paths);
     if let Some(prior) = cfg.prior {
-        ledger.frame_mut(ROOT)?.results = prior.results.clone();
+        ledger.frame_mut(ROOT)?.results = prior
+            .rows_in("")
+            .map(|(name, r)| (name, r.clone()))
+            .collect();
         ledger.spent = prior.spent_usd();
         ledger.replay(plan, prior, cfg.early_completion)?;
         if ledger.spent > ledger.budget {
@@ -542,27 +567,70 @@ fn settle(
 }
 
 /// The task a settled row names: a task of the plan, one item of a mapped node, or one round of
-/// a revise loop. `None` for a name the plan cannot have produced.
+/// a revise loop or a loop, at any depth. `None` for a name the plan cannot have produced.
 pub fn row_task(plan: &ValidPlan, name: &TaskName) -> Option<Task> {
     if let Some(task) = plan.get(name) {
         return Some(task.clone());
     }
-    let (_, key) = name.instance_of()?;
-    let node = plan.get(&name.node())?;
-    let round = key
-        .strip_prefix("round-")
-        .and_then(|round| round.parse::<u32>().ok())
-        .filter(|round| *round >= 1);
+    let looping = |template: &str| {
+        plan.by_template(template)
+            .and_then(Task::block)
+            .map(|block| block.looping.as_ref())
+    };
+    let path = TaskPath::parse(name.as_str(), |template| looping(template).is_some()).ok()?;
+    let (list, prefix) = match path.parent() {
+        None => (ListId::Root, String::new()),
+        Some(parent) => {
+            let mut above = String::new();
+            for component in parent.components() {
+                above.push_str(&component.name);
+                let loops = looping(&above)?;
+                match (&component.key, loops) {
+                    (None, None) => {}
+                    (Some(Key::Round(n)), Some(l))
+                        if l.rounds.is_none_or(|max| *n <= max.get()) => {}
+                    _ => return None,
+                }
+                above.push('/');
+            }
+            let list = ListId::Block {
+                path: parent.template().to_string(),
+                section: Section::Task,
+            };
+            (list, format!("{parent}/"))
+        }
+    };
+    let own = path.last();
+    let node = plan.list(&list)?.iter().find(|t| t.name.0 == own.name)?;
+    let Some(key) = &own.key else {
+        return Some(Task {
+            name: name.clone(),
+            ..node.clone()
+        });
+    };
+    if let (Key::Round(n), Some(Some(l))) = (key, looping(&path.template().to_string())) {
+        return l.rounds.is_none_or(|max| *n <= max.get()).then(|| Task {
+            name: name.clone(),
+            ..node.clone()
+        });
+    }
+    let round = match key {
+        Key::Round(n) => Some(*n),
+        Key::Item(_) => None,
+    };
     let in_loop = plan
-        .revise_loops()
+        .revise_loops_in(&list)
         .iter()
         .find(|l| l.body.iter().any(|t| t.name == node.name))
         .map(|l| l.max_rounds);
     match (round, in_loop, &node.over) {
         (Some(round), Some(max_rounds), _) if round <= max_rounds => {
-            Some(round_row("", node, round))
+            Some(round_row(&prefix, node, round))
         }
-        (_, None, Some(_)) => Some(instance_task(node, &ItemKey::new(key).ok()?)),
+        (_, None, Some(_)) => Some(Task {
+            name: name.clone(),
+            ..instance_task(node, &ItemKey::new(&key.to_string()).ok()?)
+        }),
         _ => None,
     }
 }
@@ -855,8 +923,11 @@ fn reduce_top_k(inputs: &BTreeMap<TaskName, Value>, k: u32, direction: Direction
 
 #[cfg(test)]
 mod tests {
+    mod block_resume;
     mod blocks;
+    mod frames;
     mod golden;
+    mod loops;
     mod stops;
 
     use crate::deadline::{Bound, Deadline};
@@ -870,6 +941,7 @@ mod tests {
     use crate::plan::ir::{
         Decider, FILES_INPUT, ITEM_INPUT, OUTCOME_INPUT, PARAMS_INPUT, REVISION_INPUT, TaskKind,
     };
+    use crate::plan::task_runner::Staged;
     use crucible_contract::decision::CompiledQuestion;
     use crucible_contract::decision_request::OpenRequest;
 
@@ -922,6 +994,7 @@ mod tests {
         seen_inputs: BTreeMap<String, Vec<String>>,
         seen_values: BTreeMap<String, BTreeMap<TaskName, Value>>,
         staged: BTreeMap<String, Vec<String>>,
+        sources: BTreeMap<String, Vec<String>>,
         /// Where this run's captured files are published.
         state: tempfile::TempDir,
         /// Outcomes consumed one per dispatch of a task, ahead of `script`: a revise loop runs
@@ -944,6 +1017,7 @@ mod tests {
                 seen_inputs: BTreeMap::new(),
                 seen_values: BTreeMap::new(),
                 staged: BTreeMap::new(),
+                sources: BTreeMap::new(),
                 state: tempfile::tempdir().unwrap(),
                 rounds: BTreeMap::new(),
                 runs: Vec::new(),
@@ -977,10 +1051,14 @@ mod tests {
     }
 
     impl TaskRunner for ScriptRunner {
-        fn stage(&mut self, task: &Task, producers: &[&Task]) -> Result<(), String> {
+        fn stage(&mut self, task: &Task, producers: &[&Staged]) -> Result<(), String> {
             self.staged.insert(
                 task.name.0.clone(),
                 producers.iter().map(|p| p.name.0.clone()).collect(),
+            );
+            self.sources.insert(
+                task.name.0.clone(),
+                producers.iter().map(|p| p.task.name.0.clone()).collect(),
             );
             Ok(())
         }
@@ -4078,7 +4156,7 @@ mod tests {
                 .collect()
         }
 
-        fn stage(&mut self, task: &Task, producers: &[&Task]) -> Result<(), String> {
+        fn stage(&mut self, task: &Task, producers: &[&Staged]) -> Result<(), String> {
             self.staged.insert(
                 task.name.0.clone(),
                 producers.iter().map(|p| p.name.0.clone()).collect(),
@@ -7173,7 +7251,7 @@ mod tests {
     }
 
     impl TaskRunner for GraphRunner {
-        fn stage(&mut self, _task: &Task, _producers: &[&Task]) -> Result<(), String> {
+        fn stage(&mut self, _task: &Task, _producers: &[&Staged]) -> Result<(), String> {
             Ok(())
         }
 

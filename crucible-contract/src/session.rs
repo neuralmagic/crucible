@@ -551,6 +551,10 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<String>,
     },
+    FrameStarted {
+        task: String,
+        at: String,
+    },
     /// One event from a playbook agent task's attempt, so a reader can follow each task's turn
     /// on its own. `task` names a fan-out instance by its raw key. Text and thinking arrive as
     /// whole blocks rather than deltas, each capped by the engine with the cut marked.
@@ -1386,6 +1390,23 @@ mod tests {
             estimate_usd: 0.125,
             at: Some("2026-11-08T13:30:00.25Z".into()),
         });
+    }
+
+    #[test]
+    fn frame_started_round_trips_and_reads_its_wire_form() {
+        let ev = SessionEvent::FrameStarted {
+            task: "search[round-2]".into(),
+            at: "2026-12-01T10:00:00Z".into(),
+        };
+        assert_eq!(
+            encode(&ev),
+            r#"{"v":1,"kind":"frame_started","task":"search[round-2]","at":"2026-12-01T10:00:00Z"}"#
+        );
+        assert_round_trips(ev);
+        assert!(
+            decode(r#"{"v":1,"kind":"frame_started","task":"search"}"#).is_none(),
+            "a frame without its start time decoded"
+        );
     }
 
     #[test]

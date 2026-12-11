@@ -25,7 +25,7 @@ use crate::plan::harness::CandidateEvent;
 use crate::plan::ir::{
     EngineOp, Isolation, Join, Plan, PlanBudget, Stage, Task, TaskKind, TaskName, ValidPlan,
 };
-use crate::plan::task_runner::TaskRunner;
+use crate::plan::task_runner::{Staged, TaskRunner};
 use crate::plan::workflow::{WorkflowCaps, WorkflowCfg};
 use crate::process::STOP;
 use crate::report::reporter::Reporter;
@@ -808,7 +808,7 @@ impl TaskRunner for LoopTaskRunner<'_> {
         self.workflow_runner.run_many(batch, admission)
     }
 
-    fn stage(&mut self, task: &Task, producers: &[&Task]) -> Result<(), String> {
+    fn stage(&mut self, task: &Task, producers: &[&Staged]) -> Result<(), String> {
         self.workflow_runner.stage(task, producers)
     }
 

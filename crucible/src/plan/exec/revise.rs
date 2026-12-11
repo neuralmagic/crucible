@@ -15,7 +15,7 @@ use crate::plan::exec::{
 };
 use crate::plan::ir::{OUTCOME_INPUT, REVISION_INPUT, ReviseLoop, Stage, Task, TaskName};
 use crate::plan::machine::{BlockedReason, TaskEvent};
-use crate::plan::task_runner::TaskRunner;
+use crate::plan::task_runner::{Staged, TaskRunner};
 use crucible_contract::session::TaskStatus;
 
 struct RoundRow<'p> {
@@ -71,7 +71,7 @@ pub(crate) fn open<'p>(
         stopped: false,
         entered: false,
     };
-    state.entered = state.resumed(&outer.prefix, 1);
+    state.entered = state.resumed(1);
     let frame = Frame::revise(parent, outer, state);
     if let FrameKind::Revise(state) = &frame.kind
         && state.entered
@@ -118,15 +118,15 @@ pub(crate) fn step<'p>(
 }
 
 impl<'p> ReviseFrame<'p> {
-    fn resumed(&self, prefix: &str, round: u32) -> bool {
+    fn resumed(&self, round: u32) -> bool {
         self.body
             .body
             .iter()
-            .any(|t| self.folded(prefix, t, round).is_some())
+            .any(|t| self.folded(t, round).is_some())
     }
 
-    fn folded(&self, prefix: &str, t: &Task, round: u32) -> Option<TaskResult> {
-        self.prior.get(&round_row(prefix, t, round).name).cloned()
+    fn folded(&self, t: &Task, round: u32) -> Option<TaskResult> {
+        self.prior.get(&TaskName::round(&t.name, round)).cloned()
     }
 
     fn step(
@@ -149,7 +149,7 @@ impl<'p> ReviseFrame<'p> {
                     .last()
                     .and_then(|rows| rows.iter().find(|row| row.task.name == reviewer.name))
                     .map(|row| row.result.clone());
-                if self.verdict.is_some() && !self.resumed(&frame.prefix, self.round) {
+                if self.verdict.is_some() && !self.resumed(self.round) {
                     if ledger
                         .stop_reason(parent, reviewer.stage, self.spends)
                         .is_some()
@@ -205,7 +205,7 @@ impl<'p> ReviseFrame<'p> {
         let parent = frame.parent.unwrap_or(ROOT);
         let reviewer = self.body.reviewer;
         let round = self.round;
-        if let Some(result) = self.folded(&frame.prefix, t, round) {
+        if let Some(result) = self.folded(t, round) {
             self.stopped |= cfg.early_completion
                 && t.stage == Stage::Iteration
                 && t.name != reviewer.name
@@ -238,21 +238,27 @@ impl<'p> ReviseFrame<'p> {
             Err((result, event)) => (result, event),
             Ok(()) => {
                 let is_target = t.name != reviewer.name;
-                let mut producers = file_producers(plan, t, view, ledger.files);
+                let visible = ledger.visible(plan, parent)?;
+                let mut producers = file_producers(&visible, t, view, ledger.files);
+                let review = frame.named(reviewer).into_owned();
                 let review_files = is_target
                     && self.verdict.is_some()
-                    && ledger.files.is_some_and(|files| files.has(&reviewer.name));
+                    && ledger.files.is_some_and(|files| files.has(&review.name));
                 if review_files {
-                    producers.push(reviewer.clone());
+                    producers.push(Staged {
+                        name: reviewer.name.clone(),
+                        task: review,
+                    });
                 }
-                let staged: Vec<&Task> = producers.iter().collect();
-                match runner.stage(t, &staged) {
+                let staged: Vec<&Staged> = producers.iter().collect();
+                let run = frame.named(t);
+                match runner.stage(&run, &staged) {
                     Err(why) => {
                         let reason = BlockedReason::StagingRefused(why);
                         (TaskResult::blocked(&reason), reason.event())
                     }
                     Ok(()) => {
-                        let mut inputs = inputs_for(plan, t, view, &producers);
+                        let mut inputs = inputs_for(&visible, t, view, &producers);
                         cfg.add_run_inputs(t, &mut inputs);
                         frame.add_inputs(&mut inputs);
                         if t.stage == Stage::Epilogue {
@@ -273,16 +279,16 @@ impl<'p> ReviseFrame<'p> {
                             );
                         }
                         if !self.entered {
-                            self.enter(&frame.prefix, parent, ledger)?;
+                            self.enter(parent, ledger)?;
                         }
-                        let name = round_row(&frame.prefix, t, round);
-                        let (result, event, overrun) = run_one(t, inputs, cfg, runner, ledger);
+                        let name = TaskName::round(&t.name, round);
+                        let (result, event, overrun) = run_one(&run, inputs, cfg, runner, ledger);
                         ledger.overrun(t.stage, overrun)?;
                         if result.attempts > 0 {
                             ledger
-                                .machine(parent, &name.name)?
+                                .machine(parent, &name)?
                                 .advance(TaskEvent::Dispatched)?;
-                            runner.settled(t, result.status == TaskStatus::Pass);
+                            runner.settled(&run, result.status == TaskStatus::Pass);
                         }
                         if cfg.early_completion
                             && t.stage == Stage::Iteration
@@ -301,7 +307,7 @@ impl<'p> ReviseFrame<'p> {
         if self.entered {
             ledger.record(
                 parent,
-                &round_row(&frame.prefix, t, round),
+                &round_row("", t, round),
                 result.clone(),
                 event,
                 Settles::Item,
@@ -319,7 +325,6 @@ impl<'p> ReviseFrame<'p> {
 
     fn enter(
         &mut self,
-        prefix: &str,
         parent: FrameId,
         ledger: &mut RunLedger<'p, '_>,
     ) -> Result<(), IllegalTransition> {
@@ -335,7 +340,7 @@ impl<'p> ReviseFrame<'p> {
         {
             ledger.record(
                 parent,
-                &round_row(prefix, row.task, self.round),
+                &round_row("", row.task, self.round),
                 row.result.clone(),
                 row.event,
                 Settles::Item,

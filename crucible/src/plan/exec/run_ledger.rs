@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crate::deadline::RunCeiling;
 use crate::diagram::IllegalTransition;
-use crate::plan::exec::frame::{Frame, FrameId, ROOT};
+use crate::plan::exec::frame::{Frame, FrameId, FrameKind, Level, ROOT, Visible};
 use crate::plan::exec::halt::{Overrun, RunHalt};
 use crate::plan::exec::{
     Clock, Completion, PlanExit, Prior, TaskResult, declared_completion, settle,
@@ -95,7 +95,7 @@ impl<'p, 'a> RunLedger<'p, 'a> {
     }
 
     /// Settle `t` on `r`: advance its cursor, drop a file set it did not earn, report it, and
-    /// short-circuit the plan when a required node failed.
+    /// stop its frame when a required node failed.
     pub(crate) fn record(
         &mut self,
         frame: FrameId,
@@ -105,7 +105,8 @@ impl<'p, 'a> RunLedger<'p, 'a> {
         settles: Settles,
     ) -> Result<(), IllegalTransition> {
         settle(self.machine(frame, &t.name)?, &r, event)?;
-        let failed = !matches!(r.status, TaskStatus::Pass | TaskStatus::NotTaken);
+        let failed = fails_frame(frame, r.status);
+        let path = self.frame(frame)?.named(t);
         if matches!(
             r.status,
             TaskStatus::Skipped
@@ -114,15 +115,40 @@ impl<'p, 'a> RunLedger<'p, 'a> {
                 | TaskStatus::Blocked
         ) && let Some(files) = self.files
         {
-            files.drop(t);
+            files.drop(&path);
         }
-        (self.on_result)(t, &r);
+        (self.on_result)(&path, &r);
         self.frame_mut(frame)?.results.insert(t.name.clone(), r);
         self.recorded += 1;
         if settles == Settles::Node && failed && t.required && t.stage == Stage::Iteration {
-            self.fail(frame, &t.name)?;
+            self.fail(frame, &path.name)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn visible<'v>(
+        &self,
+        plan: &'v ValidPlan,
+        frame: FrameId,
+    ) -> Result<Visible<'v>, IllegalTransition>
+    where
+        'p: 'v,
+    {
+        let mut levels = Vec::new();
+        let mut at = Some(frame);
+        while let Some(id) = at {
+            let f = self.frame(id)?;
+            at = f.parent;
+            if matches!(f.kind, FrameKind::Revise(_)) {
+                continue;
+            }
+            levels.push(Level {
+                list: f.list.clone(),
+                block: f.body().map(|body| body.block),
+                prefix: f.prefix.clone(),
+            });
+        }
+        Ok(Visible::new(plan, levels))
     }
 
     /// Settle `t` blocked on `reason`, undispatched.
@@ -312,6 +338,16 @@ impl<'p, 'a> RunLedger<'p, 'a> {
             None => Ok(()),
         }
     }
+}
+
+pub(crate) fn fails_frame(frame: FrameId, status: TaskStatus) -> bool {
+    if frame == ROOT {
+        return !matches!(status, TaskStatus::Pass | TaskStatus::NotTaken);
+    }
+    matches!(
+        status,
+        TaskStatus::Fail | TaskStatus::Transport | TaskStatus::Truncated | TaskStatus::Blocked
+    )
 }
 
 fn missing(id: FrameId) -> IllegalTransition {

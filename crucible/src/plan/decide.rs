@@ -8,7 +8,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use serde_json::Value;
 
-use crate::plan::ir::{Task, TaskName, ValidPlan};
+use crate::plan::ir::{Task, TaskName};
 use crate::plan::options::Resolved;
 use crucible_contract::decision::{Answer, Decision, Label, Question, QuestionId, QuestionKind};
 use crucible_contract::decision_request::{
@@ -45,7 +45,8 @@ pub struct Dependency<'a> {
 
 /// What a route's request carries beside its questions.
 pub struct EvidenceInputs<'a> {
-    pub plan: &'a ValidPlan,
+    pub producer: &'a dyn Fn(&TaskName) -> Option<&'a Task>,
+    pub peers: &'a [&'a Task],
     pub route: &'a Task,
     pub questions: &'a BTreeMap<QuestionId, Question>,
     pub dependencies: &'a BTreeMap<TaskName, Dependency<'a>>,
@@ -58,7 +59,8 @@ pub struct EvidenceInputs<'a> {
 
 pub fn build_evidence(inputs: EvidenceInputs<'_>) -> Result<Evidence, String> {
     let EvidenceInputs {
-        plan,
+        producer,
+        peers,
         route,
         questions,
         dependencies,
@@ -73,9 +75,9 @@ pub fn build_evidence(inputs: EvidenceInputs<'_>) -> Result<Evidence, String> {
             continue;
         };
         let passed = result.passed;
-        let files = match plan.get(dep).filter(|_| passed) {
+        let files = match producer(dep).filter(|_| passed) {
             Some(producer) => producer
-                .emits_files
+                .effective_files()
                 .iter()
                 .filter_map(|declared| {
                     captured(producer, &declared.path).map(|bytes| FileEvidence {
@@ -96,8 +98,8 @@ pub fn build_evidence(inputs: EvidenceInputs<'_>) -> Result<Evidence, String> {
             },
         );
     }
-    let gated = plan
-        .tasks_topo()
+    let gated = peers
+        .iter()
         .filter_map(|t| {
             let when = t
                 .when

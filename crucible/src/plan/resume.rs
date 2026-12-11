@@ -9,7 +9,7 @@ use crucible_contract::session::SessionEvent;
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::variant::VariantName;
-use crate::plan::exec::{FanoutSummary, Prior, TaskResult, row_task};
+use crate::plan::exec::{FanoutSummary, Prior, TaskResult, blocks_of, row_task};
 use crate::plan::ir::{TaskName, ValidPlan};
 use crate::plan::machine::BlockedReason;
 
@@ -190,6 +190,7 @@ impl RunStart {
 pub fn fold(log: &str, plan: &ValidPlan, elapsed: Duration) -> Result<Prior, ResumeError> {
     let mut prior = Prior {
         elapsed,
+        blocks: blocks_of(plan),
         ..Prior::default()
     };
     let mut held: BTreeMap<String, f64> = BTreeMap::new();
@@ -207,6 +208,9 @@ pub fn fold(log: &str, plan: &ValidPlan, elapsed: Duration) -> Result<Prior, Res
             SessionEvent::Recovery { .. } => {
                 prior.reserved_usd += held.values().sum::<f64>();
                 held.clear();
+            }
+            SessionEvent::FrameStarted { task, at } => {
+                prior.frames.entry(TaskName(task)).or_insert(at);
             }
             SessionEvent::TaskResult { ref task, .. } => {
                 if !prior.admitted {

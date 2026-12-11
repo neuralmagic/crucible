@@ -11,7 +11,7 @@ use crucible_contract::decision::{
     CompiledQuestion, Label, Question, QuestionId, QuestionKind, UNCERTAIN,
 };
 use crucible_contract::emits::{DeclaredFile, FieldType};
-use crucible_contract::path::{escape_key, unescape_key};
+use crucible_contract::path::TaskPath;
 use serde::{Deserialize, Serialize};
 
 use crate::plan::ir::block::{Block, every_task};
@@ -132,24 +132,28 @@ impl TaskName {
     }
 
     /// The one path component this task's captured and staged files live under: the name, with
-    /// an instance's key escaped by [`escape_key`]. Everything else names the task by its raw
-    /// name.
+    /// an instance's key escaped by [`crucible_contract::path::escape_key`] and each separator
+    /// of a path written as `%2F`. Everything else names the task by its raw name.
     pub fn dir_name(&self) -> Cow<'_, str> {
-        match self.instance_of() {
-            Some((node, key)) => match escape_key(key) {
-                Cow::Borrowed(_) => Cow::Borrowed(&self.0),
-                Cow::Owned(escaped) => Cow::Owned(format!("{node}[{escaped}]")),
-            },
-            None => Cow::Borrowed(&self.0),
+        match TaskPath::parse(&self.0, |_| true) {
+            Ok(path) => {
+                let dir = path.dir_name();
+                if dir == self.0 {
+                    Cow::Borrowed(&self.0)
+                } else {
+                    Cow::Owned(dir)
+                }
+            }
+            Err(_) => Cow::Borrowed(&self.0),
         }
     }
 
     /// The task whose files live under directory `dir`: the inverse of [`TaskName::dir_name`].
-    /// A `%` that starts none of [`escape_key`]'s escapes is kept as written.
+    /// A `%` that starts none of the key escapes is kept as written.
     pub fn from_dir_name(dir: &str) -> TaskName {
-        match TaskName(dir.to_owned()).instance_of() {
-            Some((node, key)) => TaskName(format!("{node}[{}]", unescape_key(key))),
-            None => TaskName(dir.to_owned()),
+        match TaskPath::from_dir_name(dir, |_| true) {
+            Ok(path) => TaskName(path.to_string()),
+            Err(_) => TaskName(dir.to_owned()),
         }
     }
 
@@ -1041,19 +1045,7 @@ impl ValidPlan {
     }
 
     pub fn revise_loops(&self) -> Vec<ReviseLoop<'_>> {
-        self.tasks_topo()
-            .filter_map(|reviewer| {
-                let revise = reviewer.revise.as_ref()?;
-                Some(ReviseLoop {
-                    reviewer,
-                    body: self
-                        .tasks_topo()
-                        .filter(|t| t.name == reviewer.name || revise.tasks.contains(&t.name))
-                        .collect(),
-                    max_rounds: revise.max_rounds,
-                })
-            })
-            .collect()
+        self.revise_loops_in(&ListId::Root)
     }
 
     /// Refuse a plan whose task declares a timeout the run's wall-clock ceiling does not allow.
@@ -3659,6 +3651,25 @@ emits = ["lines"]
             TaskName::from("audit[50%zz]"),
             "a % that starts no escape is kept as written"
         );
+    }
+
+    #[test]
+    fn a_path_directory_is_one_component_and_reads_back() {
+        for (name, dir) in [
+            ("search/a", "search%2Fa"),
+            ("search[round-2]/decide", "search[round-2]%2Fdecide"),
+            (
+                "outer/inner[round-3]/x[a/b]",
+                "outer%2Finner[round-3]%2Fx[a%2Fb]",
+            ),
+            ("search/fix[round-2]", "search%2Ffix[round-2]"),
+        ] {
+            let name = TaskName::from(name);
+            assert_eq!(name.dir_name(), dir);
+            assert_eq!(TaskName::from_dir_name(dir), name);
+            let root = std::path::Path::new("files");
+            assert_eq!(root.join(dir).parent(), Some(root), "{dir}");
+        }
     }
 
     #[test]
