@@ -6689,8 +6689,6 @@ async fn an_operator_proposes_and_registers_their_own_import(pool: PgPool) -> Re
     assert_eq!(rows[0]["source"]["path"], "packs/survey");
     assert_eq!(rows[0]["rev"], serde_json::Value::String(rev));
 
-    // A non-admin cannot overwrite a playbook owned by another principal by registering an import
-    // under its id.
     let (status, admin_import) = post_json_as(
         &app,
         "/api/playbooks/imports",
@@ -7435,8 +7433,6 @@ async fn import_endpoints_hold_their_roles(pool: PgPool) -> Result<()> {
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
     }
 
-    // Registration is decided by policy against the row's owner (`pack_import:approve`), not a
-    // platform-admin guard, so a missing row returns 404 for both operators and admins.
     for caller in ["dana", "wren"] {
         let (status, _) = post_json_as(
             &app,
