@@ -279,6 +279,7 @@ describe('the declared outputs a graph terminates in', () => {
     expect(folded.outputs.get(pr)).toEqual({
       kind: 'draft-pr',
       count: 1,
+      countParam: null,
       target: address('owner/repo'),
       attachedTo: 'publish',
       undeclared: false,
@@ -303,6 +304,11 @@ describe('the declared outputs a graph terminates in', () => {
     ]);
     expect(folded.graph.nodes.some((n) => n.name.startsWith('image-push'))).toBe(false);
     expect(folded.engineDefaults.map((o) => [o.kind, o.count])).toEqual([['image-push', 100]]);
+  });
+
+  it('carries the param a count binds onto its node', () => {
+    const folded = fold(plan, [], [{ ...output('draft-pr', 8, address('o/r'), 'publish'), count_param: 'batch_size' }]);
+    expect([...folded.outputs.values()].map((o) => [o.count, o.countParam])).toEqual([[8, 'batch_size']]);
   });
 
   it('draws nothing and lists everything for a pack that declares no outputs', () => {
@@ -358,6 +364,7 @@ describe('the declared outputs a graph terminates in', () => {
     expect(marker).toEqual({
       kind: 'outputs undeclared',
       count: 0,
+      countParam: null,
       target: null,
       attachedTo: null,
       undeclared: true,

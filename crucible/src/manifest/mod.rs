@@ -1026,6 +1026,11 @@ fn validate_common(c: CommonCfg<'_>) -> Result<()> {
     preflight::validate_preflight(c.preflight, c.measure)?;
     secret::validate_secrets(c.secrets)?;
     outputs::validate_outputs(c.outputs)?;
+    match c.workflow {
+        Some(w) if w.is_unresolved() => {}
+        Some(w) => outputs::validate_count_params(c.outputs, &w.params)?,
+        None => outputs::validate_count_params(c.outputs, &BTreeMap::new())?,
+    }
     capability::validate_capabilities(c.capabilities)?;
     Ok(())
 }

@@ -9,7 +9,7 @@ use crate::host_env::DeclaredEnv;
 use crate::manifest::edition::Edition;
 use crate::manifest::{CapabilitiesCfg, CredentialContext, Manifest};
 use crate::openshell::gateway::ComputeDriver;
-use crucible_contract::outputs::{BoundSource, ResolvedOutputs, ResolvedTarget};
+use crucible_contract::outputs::{BoundSource, ResolvedOutput, ResolvedTarget};
 use serde::Serialize;
 
 /// The exposure document's wire version.
@@ -88,8 +88,18 @@ pub enum EgressSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Exposure {
     pub version: u8,
-    pub outputs: Vec<crucible_contract::outputs::ResolvedOutput>,
+    pub outputs: Vec<ExposedOutput>,
     pub capabilities: Vec<Capability>,
+}
+
+/// One resolved output bound. A count bound to a workflow parameter names it, and holds that
+/// parameter's declared max: the most any launch can ask for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExposedOutput {
+    #[serde(flatten)]
+    pub bound: ResolvedOutput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count_param: Option<String>,
 }
 
 /// Values the engine itself provisions into every openshell turn: standing disclosed reach the
@@ -106,15 +116,6 @@ pub fn builtin_agent_credentials() -> Vec<&'static str> {
 /// `pr_repo` is the publish target the caller resolved (the manifest's `[publish].pr_repo` or the
 /// launcher's), used only for the `draft-pr` engine default.
 pub fn compute(m: &Manifest, pr_repo: Option<&str>) -> Exposure {
-    Exposure {
-        version: EXPOSURE_VERSION,
-        outputs: resolved_outputs(m, pr_repo).outputs,
-        capabilities: capabilities(m),
-    }
-}
-
-/// The run's resolved output bounds, the same value the broker is handed.
-pub fn resolved_outputs(m: &Manifest, pr_repo: Option<&str>) -> ResolvedOutputs {
     let defaults = crate::manifest::outputs::default_targets(
         m.publish
             .as_ref()
@@ -122,7 +123,29 @@ pub fn resolved_outputs(m: &Manifest, pr_repo: Option<&str>) -> ResolvedOutputs 
             .or(pr_repo),
         &m.build,
     );
-    crate::manifest::outputs::resolve(&m.outputs, &defaults)
+    Exposure {
+        version: EXPOSURE_VERSION,
+        outputs: exposed_outputs(&m.outputs, &defaults),
+        capabilities: capabilities(m),
+    }
+}
+
+/// The output bounds before launch: each parameter-bound count at its declared `max`.
+fn exposed_outputs(
+    cfg: &crate::manifest::OutputsCfg,
+    defaults: &crucible_contract::outputs::DefaultTargets,
+) -> Vec<ExposedOutput> {
+    crate::manifest::outputs::resolve(cfg, defaults)
+        .outputs
+        .into_iter()
+        .map(|bound| ExposedOutput {
+            count_param: cfg
+                .get(&bound.kind)
+                .and_then(|decl| decl.count.param())
+                .map(str::to_owned),
+            bound,
+        })
+        .collect()
 }
 
 /// Every disclosed capability, in a stable order: egress, credentials, relays, broker
@@ -205,7 +228,7 @@ pub fn compute_composite(m: &crate::manifest::CompositeManifest) -> Exposure {
     let defaults = crate::manifest::outputs::default_targets(None, &m.build);
     Exposure {
         version: EXPOSURE_VERSION,
-        outputs: crate::manifest::outputs::resolve(&m.outputs, &defaults).outputs,
+        outputs: exposed_outputs(&m.outputs, &defaults),
         capabilities: composite_capabilities(&m.agent, &m.capabilities, &m.mcp),
     }
 }
@@ -477,7 +500,8 @@ pub fn refuse_uncovered(
 /// Human-readable rendering for `crucible check`.
 pub fn render(exposure: &Exposure) -> Vec<String> {
     let mut lines = vec!["output bounds:".to_string()];
-    for out in &exposure.outputs {
+    for exposed in &exposure.outputs {
+        let out = &exposed.bound;
         let source = match out.source {
             BoundSource::Manifest => "manifest",
             BoundSource::EngineDefault => "engine default",
@@ -491,10 +515,13 @@ pub fn render(exposure: &Exposure) -> Vec<String> {
             None if out.kind.addresses_target() => "NO TARGET (every write refused)".to_string(),
             None => "addresses nothing".to_string(),
         };
+        let count = match &exposed.count_param {
+            Some(param) => format!("<{param}, max {}>", out.count),
+            None => out.count.to_string(),
+        };
         lines.push(format!(
-            "  {:<18} count {:<4} {target} ({source})",
+            "  {:<18} count {count:<4} {target} ({source})",
             out.kind.as_str(),
-            out.count
         ));
     }
     lines.push("capability disclosure:".to_string());
@@ -1065,5 +1092,28 @@ mod tests {
         }
         assert!(text.contains("capability disclosure:"));
         assert!(text.contains("egress"));
+    }
+
+    #[test]
+    fn a_param_bound_count_is_disclosed_at_its_max_and_names_the_param() {
+        let m = manifest(&format!(
+            "{OPENSHELL}
+            [outputs.draft-pr]
+            count = {{ max = 8, param = \"batch_size\" }}
+            target = {{ fixed = \"o/r\" }}
+            "
+        ));
+        let exposure = compute(&m, None);
+        let json = serde_json::to_value(&exposure).expect("serializes");
+        let draft_pr = json["outputs"]
+            .as_array()
+            .expect("array")
+            .iter()
+            .find(|o| o["kind"] == "draft-pr")
+            .expect("declared");
+        assert_eq!(draft_pr["count"], 8);
+        assert_eq!(draft_pr["count_param"], "batch_size");
+        let text = render(&exposure).join("\n");
+        assert!(text.contains("count <batch_size, max 8>"), "{text}");
     }
 }

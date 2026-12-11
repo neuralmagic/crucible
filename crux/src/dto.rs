@@ -396,6 +396,9 @@ pub struct GraphOutput {
     pub kind: String,
     #[serde(default)]
     pub count: u32,
+    /// The workflow param whose run value is the count; `count` is then its declared `max`.
+    #[serde(default)]
+    pub count_param: Option<String>,
     #[serde(default)]
     pub target: Option<OutputTarget>,
     /// The task this bound hangs off; null attaches it to the graph's sink.
@@ -412,6 +415,14 @@ impl GraphOutput {
     /// bound would show less than the pack may write.
     pub fn is_declared(&self) -> bool {
         self.source.as_deref() != Some("engine-default")
+    }
+
+    /// The count as drawn: `3`, or `<batch_size, max 8>` for a param-bound count.
+    pub fn count_label(&self) -> String {
+        match &self.count_param {
+            Some(param) => format!("<{param}, max {}>", self.count),
+            None => self.count.to_string(),
+        }
     }
 }
 

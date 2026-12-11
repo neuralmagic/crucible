@@ -283,12 +283,14 @@ fn run_composite(mut args: Args, manifest_path: PathBuf) -> Result<()> {
     )?;
 
     // A composite has no single-repo [publish]; its forks are per component.
+    let unbound = std::collections::BTreeMap::new();
     let bounds = crate::cli::setup::run_bounds(
         &m.outputs,
         &m.build,
         Some(args.pr_repo.as_str()),
         &std::collections::BTreeMap::new(),
-    );
+        m.workflow.as_ref().map_or(&unbound, |w| &w.params),
+    )?;
     let frozen = crate::cli::setup::FrozenProjection {
         broker_env: crate::cli::setup::broker_bounds_env(&bounds, &p.session_log)?,
         disclosure: Some(crate::exposure::covered_from(

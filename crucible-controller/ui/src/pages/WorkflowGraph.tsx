@@ -566,7 +566,9 @@ function TaskPill({ laid }: { laid: LaidOutNode }) {
 function OutputCard({ id, output }: { id: string; output: OutputNode }) {
   const view = useGraphView();
   const dim = view.lit !== null && !view.lit.has(id);
-  const label = output.undeclared ? `${output.kind}` : `${output.kind} \u00d7${output.count}`;
+  const count =
+    output.countParam === null ? `${output.count}` : `<${output.countParam}, max ${output.count}>`;
+  const label = output.undeclared ? `${output.kind}` : `${output.kind} \u00d7${count}`;
   const where = output.undeclared
     ? 'this revision stored no exposure'
     : (targetLabel(output.target) ?? 'no address');
