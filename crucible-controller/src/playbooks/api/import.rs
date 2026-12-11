@@ -195,6 +195,7 @@ pub struct PackImportDto {
     /// Present only on the response to the proposal that fetched them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ignored_paths: Option<Vec<String>>,
+    pub actions: Vec<crate::authz::action::Verb>,
 }
 
 impl PackImportDto {
@@ -203,6 +204,7 @@ impl PackImportDto {
         cap: &crate::playbooks::dispatch::DispatchCapability,
         profile_env: &[String],
         catalog: &[crate::images::model::CatalogImage],
+        actions: Vec<crate::authz::action::Verb>,
     ) -> Self {
         let dispatch = PackDispatchDto::new(i.agent.as_ref(), cap, catalog);
         let secrets = PackSecretsDto::new(&i.declared_secrets, profile_env);
@@ -231,8 +233,27 @@ impl PackImportDto {
             resolved_by: i.resolved_by,
             resolved_at: i.resolved_at,
             ignored_paths: None,
+            actions,
         }
     }
+}
+
+async fn import_actions(
+    state: &ApiState,
+    caller: &crate::authz::Caller,
+    import: &PackImport,
+) -> ApiResult<Vec<crate::authz::action::Verb>> {
+    crate::authz::owner::actions_on(
+        state,
+        caller,
+        crate::authz::decision::Resource::new(
+            crate::authz::action::ResourceType::PackImport,
+            &import.id,
+            import.owner.clone(),
+        ),
+    )
+    .await
+    .map_err(ApiError::from)
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -350,11 +371,21 @@ pub(crate) async fn propose_pack_import(
         Ok(c) => c,
         Err(refusal) => return refusal,
     };
+    let actions = match import_actions(&state, &caller, &import).await {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
     (
         StatusCode::CREATED,
         Json(PackImportDto {
             ignored_paths: Some(proposed.ignored),
-            ..PackImportDto::from_row(import, &state.dispatch, &state.profile_secret_env, &catalog)
+            ..PackImportDto::from_row(
+                import,
+                &state.dispatch,
+                &state.profile_secret_env,
+                &catalog,
+                actions,
+            )
         }),
     )
         .into_response()
@@ -406,12 +437,20 @@ pub(crate) async fn get_pack_import(
         Ok(import) => import,
         Err(refused) => return Ok(refused),
     };
-    let catalog = crate::images::store::list_images(state.db.pool()).await?;
+    let (catalog, actions) = tokio::try_join!(
+        async {
+            crate::images::store::list_images(state.db.pool())
+                .await
+                .map_err(ApiError::from)
+        },
+        import_actions(&state, &caller, &import),
+    )?;
     Ok(Json(PackImportDto::from_row(
         import,
         &state.dispatch,
         &state.profile_secret_env,
         &catalog,
+        actions,
     ))
     .into_response())
 }
@@ -502,8 +541,8 @@ pub(crate) struct RegisterImportBody {
     request_body = RegisterImportBody,
     responses(
         (status = 201, description = "Registered", body = RegisterAck),
-        (status = 403, description = "Caller is not a platform administrator", body = ErrorBody),
-        (status = 404, description = "No import with that id", body = ErrorBody),
+        (status = 403, description = "The active policy denies the caller this action", body = ErrorBody),
+        (status = 404, description = "No import with that id, or a target playbook the caller may not read", body = ErrorBody),
         (status = 409, description = "The import is already resolved, the ref moved, or a live draft holds the id", body = ErrorBody),
         (status = 422, description = "Bad registry id or description", body = ErrorBody),
         (status = 502, description = "Cloning the repo failed", body = ErrorBody)
@@ -512,7 +551,6 @@ pub(crate) struct RegisterImportBody {
 pub(crate) async fn register_pack_import(
     State(state): State<ApiState>,
     identity: crate::identity::session::Identity,
-    _admin: crate::authz::guard::AdminGuard,
     caller: crate::authz::Caller,
     Path(id): Path<String>,
     Json(body): Json<RegisterImportBody>,
@@ -525,6 +563,22 @@ pub(crate) async fn register_pack_import(
     if let Some(msg) = require_non_empty(&[("id", &body.id), ("description", &body.description)]) {
         return unprocessable(msg);
     }
+    let target = body.id.trim();
+    let replaces = match crate::playbooks::registry::get(state.db.pool(), target).await {
+        Ok(existing) => existing.is_some(),
+        Err(e) => return ApiError::from(e).into_response(),
+    };
+    if replaces
+        && let Err(refused) = crate::playbooks::api::registry::readable_playbook(
+            &state,
+            &caller,
+            target,
+            crate::authz::action::Verb::Update,
+        )
+        .await
+    {
+        return refused;
+    }
     let actor = identity.as_deref();
     let git = match crate::playbooks::registry::PackGit::resolve(state.pack_pr_app.as_ref()).await {
         Ok(g) => g,
@@ -534,7 +588,7 @@ pub(crate) async fn register_pack_import(
         state.db.pool(),
         &git,
         &id,
-        body.id.trim(),
+        target,
         body.description.trim(),
         actor,
     )
@@ -610,11 +664,16 @@ pub(crate) async fn discard_pack_import(
         Ok(c) => c,
         Err(refusal) => return refusal,
     };
+    let actions = match import_actions(&state, &caller, &import).await {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
     Json(PackImportDto::from_row(
         import,
         &state.dispatch,
         &state.profile_secret_env,
         &catalog,
+        actions,
     ))
     .into_response()
 }

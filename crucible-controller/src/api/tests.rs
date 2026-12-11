@@ -6567,10 +6567,11 @@ async fn post_json_as(
 }
 
 /// One import proposed by an operator: the wizard lists the pack dirs at a ref, proposes the one
-/// it picked, and an admin registers the row. What registers is what was proposed, and the row a
-/// shared link opens says so.
+/// An operator proposes an import, and policy (`pack_import:approve`) decides who may register it:
+/// the owner can self-register without platform-admin role, while a stranger cannot, and a non-admin
+/// cannot overwrite another owner's registered playbook.
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn an_operator_proposes_an_import_and_an_admin_registers_it(pool: PgPool) -> Result<()> {
+async fn an_operator_proposes_and_registers_their_own_import(pool: PgPool) -> Result<()> {
     let (db, dir) = db_with(pool);
     let repo = import_fixture(dir.path(), IMPORT_WORKFLOW);
     let app = app_with_roles(db, vec!["wren".to_string()], vec!["dana".to_string()]);
@@ -6639,21 +6640,36 @@ async fn an_operator_proposes_an_import_and_an_admin_registers_it(pool: PgPool) 
     assert_eq!(approvals["pending_imports"][0]["proposed_by"], "dana");
     assert_eq!(approvals["pending_imports"][0]["compiles"], true);
 
+    let actions: Vec<&str> = import["actions"]
+        .as_array()
+        .expect("actions")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        actions.contains(&"approve"),
+        "owner holds pack_import:approve: {import}"
+    );
+
     let registration =
         serde_json::json!({"id": "survey", "description": "reads a paper and files a spec"});
     let (status, _) = post_json_as(
         &app,
         &format!("/api/playbooks/imports/{id}/register"),
-        "dana",
+        "alex",
         registration.clone(),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "an operator proposes only");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a stranger cannot register dana's import"
+    );
 
     let (status, ack) = post_json_as(
         &app,
         &format!("/api/playbooks/imports/{id}/register"),
-        "wren",
+        "dana",
         registration,
     )
     .await;
@@ -6665,13 +6681,61 @@ async fn an_operator_proposes_an_import_and_an_admin_registers_it(pool: PgPool) 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(resolved["status"], "registered");
     assert_eq!(resolved["playbook"], "survey");
-    assert_eq!(resolved["resolved_by"], "wren");
+    assert_eq!(resolved["resolved_by"], "dana");
 
     let (status, rows) = get_json(&app, "/api/playbooks").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["source"]["path"], "packs/survey");
     assert_eq!(rows[0]["rev"], serde_json::Value::String(rev));
+
+    let (status, admin_import) = post_json_as(
+        &app,
+        "/api/playbooks/imports",
+        "wren",
+        serde_json::json!({"repo": &repo, "git_ref": "main", "path": "packs/nested/audit"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{admin_import}");
+    let admin_import_id = admin_import["id"].as_str().unwrap_or_default().to_string();
+    let (status, ack) = post_json_as(
+        &app,
+        &format!("/api/playbooks/imports/{admin_import_id}/register"),
+        "wren",
+        serde_json::json!({"id": "platform-audit", "description": "admin-owned"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ack}");
+
+    let (status, dana_import2) = post_json_as(
+        &app,
+        "/api/playbooks/imports",
+        "dana",
+        serde_json::json!({"repo": &repo, "git_ref": "main", "path": "packs/nested/audit"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{dana_import2}");
+    let dana_import2_id = dana_import2["id"].as_str().unwrap_or_default().to_string();
+    let (status, _) = post_json_as(
+        &app,
+        &format!("/api/playbooks/imports/{dana_import2_id}/register"),
+        "dana",
+        serde_json::json!({"id": "platform-audit", "description": "hijack attempt"}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "registering over an unowned playbook requires playbook:update on the target"
+    );
+    let (status, _) = post_json_as(
+        &app,
+        &format!("/api/playbooks/imports/{dana_import2_id}/discard"),
+        "dana",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 
     let (status, approvals) = get_json_object(&app, "/api/approvals").await;
     assert_eq!(status, StatusCode::OK);
@@ -7369,23 +7433,16 @@ async fn import_endpoints_hold_their_roles(pool: PgPool) -> Result<()> {
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
     }
 
-    // Admin-only, whatever the row: the guard runs before the lookup.
-    let (status, _) = post_json_as(
-        &app,
-        "/api/playbooks/imports/nope/register",
-        "dana",
-        serde_json::json!({"id": "survey", "description": "d"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _) = post_json_as(
-        &app,
-        "/api/playbooks/imports/nope/register",
-        "wren",
-        serde_json::json!({"id": "survey", "description": "d"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    for caller in ["dana", "wren"] {
+        let (status, _) = post_json_as(
+            &app,
+            "/api/playbooks/imports/nope/register",
+            caller,
+            serde_json::json!({"id": "survey", "description": "d"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{caller}");
+    }
     Ok(())
 }
 

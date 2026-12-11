@@ -68,13 +68,12 @@ function SchemaDiffView({ diff }: { diff: SchemaDiff }) {
 
 /// The preview gate for one proposed import. Everything it draws comes off the stored row, so a
 /// shared link and a refresh land on the same pack, pinned at the same commit, however far the
-/// branch has moved since. Registering is the admin's; proposing, discarding and forking the
-/// bytes into a draft are the operator's.
+/// branch has moved since. Registering is decided by policy (`pack_import:approve`); proposing,
+/// discarding and forking the bytes into a draft are the operator's.
 export function PlaybookImportReviewPage() {
   const navigate = useNavigate();
   const { id = '' } = useParams();
   const [search] = useSearchParams();
-  const whoami = $api.useQuery('get', '/api/whoami');
   const playbooks = $api.useQuery('get', '/api/playbooks');
   const importRow = $api.useQuery('get', '/api/playbooks/imports/{id}', {
     params: { path: { id } },
@@ -171,7 +170,7 @@ export function PlaybookImportReviewPage() {
     }
   };
 
-  if (whoami.isPending || importRow.isPending) return <LoadingBlock label="Loading the import" />;
+  if (importRow.isPending) return <LoadingBlock label="Loading the import" />;
   if (importRow.isError || row === null || preview === null) {
     return (
       <>
@@ -184,7 +183,7 @@ export function PlaybookImportReviewPage() {
     );
   }
 
-  const admin = whoami.data?.role === 'admin';
+  const canApprove = row.actions.includes('approve');
   const pending = row.status === 'pending';
   const registrable = canRegister(row, preview);
   const idError = registryId.trim().length === 0 ? 'id is required' : null;
@@ -333,15 +332,15 @@ export function PlaybookImportReviewPage() {
                 />
               </SectionBody>
             )}
-            {registrable && !admin && (
+            {registrable && !canApprove && (
               <SectionBody>
                 <Empty
-                  title="Admin access required"
-                  description="Operators propose imports; registering one into the launch registry is an admin's."
+                  title="Approval required"
+                  description="Your active policy does not allow registering this import into the launch registry."
                 />
               </SectionBody>
             )}
-            {registrable && admin && (
+            {registrable && canApprove && (
               <>
                 <SectionBody>
                   <FormGrid>
