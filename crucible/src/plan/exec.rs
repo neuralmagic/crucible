@@ -25,7 +25,7 @@ use crate::plan::exec::frame::ROOT;
 use crate::plan::exec::halt::RunHalt;
 use crate::plan::exec::revise::round_row;
 use crate::plan::exec::run_ledger::RunLedger;
-use crate::plan::exec::runnable::{runnable_paths, runnable_set, truncated_at};
+use crate::plan::exec::runnable::{runnable_paths, runnable_roots, truncated_at};
 use crate::plan::exec::schedule::Schedule;
 use crate::plan::files::CapturedFiles;
 use crate::plan::history::SeriesHistory;
@@ -374,7 +374,8 @@ pub fn execute(
     );
     let runner: &mut dyn TaskRunner = &mut with_calls;
     runner.prepare();
-    let runnable = runnable_set(plan, substrate);
+    let paths = runnable_paths(plan, substrate);
+    let runnable = runnable_roots(plan, &paths);
     let clock = Clock {
         started: Instant::now(),
         before: cfg.prior.map_or(Duration::ZERO, |prior| prior.elapsed),
@@ -387,7 +388,7 @@ pub fn execute(
         cfg.files,
         &mut on_result,
     );
-    if let Some(t) = truncated_at(plan, &runnable_paths(plan, substrate)) {
+    if let Some(t) = truncated_at(plan, &paths) {
         // A truncated DAG can never produce an honest pass: fail fast, dispatch nothing.
         ledger.plan.advance(PlanEvent::RequiredTaskUnrunnable)?;
         for task in plan.tasks_topo() {
@@ -862,6 +863,7 @@ mod tests {
     use crate::plan::admission::{Admission, Lane, Refusal};
     use crate::plan::attempt::{Attempt, AttemptOutcome, BatchItem, TransportFailure};
     use crate::plan::exec::fanout::fanout_items;
+    use crate::plan::exec::runnable::runnable_set;
     use crate::plan::exec::*;
     use crate::plan::ir::over::Over;
     use crate::plan::ir::predicate::Predicate;

@@ -10,7 +10,10 @@ use crate::plan::ir::{Join, Stage, TaskName, ValidPlan};
 /// every dependency runnable. Computed for the whole plan before anything dispatches, so
 /// truncation costs zero spend; the CLI preview folds the same set so it can't drift.
 pub fn runnable_set<'a>(plan: &'a ValidPlan, substrate: &Substrate) -> BTreeSet<&'a TaskName> {
-    let paths = runnable_paths(plan, substrate);
+    runnable_roots(plan, &runnable_paths(plan, substrate))
+}
+
+pub fn runnable_roots<'a>(plan: &'a ValidPlan, paths: &BTreeSet<String>) -> BTreeSet<&'a TaskName> {
     plan.tasks_topo()
         .filter(|t| paths.contains(t.name.as_str()))
         .map(|t| &t.name)

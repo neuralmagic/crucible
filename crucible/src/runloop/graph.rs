@@ -107,7 +107,7 @@ pub(crate) fn run_iteration(
     let task_states = Arc::clone(&runner.task_states);
     // The runner and the on_result hook both need the reporter; collect the wire lines
     // here and append them after the executor returns (they're additive either way).
-    let mut plan_events = Vec::new();
+    let mut task_events = Vec::new();
     let agent_args = runner.args.clone();
     let files = crate::plan::files::CapturedFiles::new(&runner.p.state);
     let clock = crate::plan::admission::TaskClock::default();
@@ -126,7 +126,7 @@ pub(crate) fn run_iteration(
         &mut *runner,
         |task, result| {
             states_of(&task_states).insert(task.name.clone(), (result.status, result.note.clone()));
-            plan_events.push(crate::plan::events::task_result_event(
+            task_events.push(crate::plan::events::task_result_event(
                 plan.plan().version,
                 cx.it,
                 task,
@@ -136,7 +136,7 @@ pub(crate) fn run_iteration(
             ));
         },
     )?;
-    for ev in &plan_events {
+    for ev in &task_events {
         runner.r.plan_event(ev);
     }
 
@@ -276,7 +276,7 @@ pub(crate) fn run_epilogue(
         TaskName::reserved(crate::plan::ir::KEPT_INPUT),
         kept.to_value(),
     )]);
-    let mut plan_events = Vec::new();
+    let mut task_events = Vec::new();
     let clock = crate::plan::admission::TaskClock::default();
     let outcome = execute(
         &plan,
@@ -292,7 +292,7 @@ pub(crate) fn run_epilogue(
         },
         &mut runner,
         |task, result| {
-            plan_events.push(crate::plan::events::task_result_event(
+            task_events.push(crate::plan::events::task_result_event(
                 plan.plan().version,
                 kept.iter,
                 task,
@@ -302,7 +302,7 @@ pub(crate) fn run_epilogue(
             ));
         },
     )?;
-    for ev in &plan_events {
+    for ev in &task_events {
         r.plan_event(ev);
     }
 
@@ -940,7 +940,7 @@ pub(crate) fn run_wide_tournament(
         rows: Vec::new(),
         fatal: None,
     };
-    let mut plan_events = Vec::new();
+    let mut task_events = Vec::new();
     let clock = crate::plan::admission::TaskClock::default();
     let outcome = execute(
         &plan,
@@ -955,7 +955,7 @@ pub(crate) fn run_wide_tournament(
         },
         &mut runner,
         |task, result| {
-            plan_events.push(crate::plan::events::task_result_event(
+            task_events.push(crate::plan::events::task_result_event(
                 plan.plan().version,
                 0,
                 task,
@@ -965,7 +965,7 @@ pub(crate) fn run_wide_tournament(
             ));
         },
     )?;
-    for ev in &plan_events {
+    for ev in &task_events {
         runner.r.plan_event(ev);
     }
     if let Some(e) = runner.fatal.take() {
