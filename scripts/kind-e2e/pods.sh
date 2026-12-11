@@ -365,7 +365,7 @@ log "[JP] a run pod uploads its evidence to its run under the run token"
 cp -R "$FIX/packs/rerun" "$WORK/rerun"
 new_draft "$DRAFT-rerun" "$WORK/rerun"
 watch_start JP
-launch JP draft-launch "$DRAFT-rerun" --params '{"mode":"broken"}'
+launch JP draft-launch "$DRAFT-rerun" --params '{"mode":"fixed"}'
 PARENT_KEY="$KEY"
 settle JP "$PARENT_KEY"
 PARENT=$(jq -r '.runs[0].run_id' "$WORK/run-JP.json")
