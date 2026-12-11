@@ -5,6 +5,7 @@ import {
   anchorOf,
   cloneDraftBody,
   draftLaunchBody,
+  draftRefreshBody,
   EMPTY_STUDIO,
   flaggedFiles,
   isDirty,
@@ -324,6 +325,17 @@ describe('cloneDraftBody', () => {
     expect(
       cloneDraftBody({ to: 'copy', description: ' a variant ', vaultToken: ' hvs.aaa ' })
     ).toEqual({ id: 'copy', description: 'a variant', vault_token: 'hvs.aaa' });
+  });
+});
+
+describe('draftRefreshBody', () => {
+  it('sends only the refresh setting, whatever the form holds', () => {
+    expect(draftRefreshBody({ maxCost: 1, maxTime: ' 10m ', schemaDigest: 'sha256:x' })).toEqual({
+      params: { 'choices.refresh': 'true' },
+      max_cost: 1,
+      max_time: '10m',
+      schema_digest: 'sha256:x',
+    });
   });
 });
 

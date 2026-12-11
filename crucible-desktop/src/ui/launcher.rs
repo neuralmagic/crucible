@@ -143,6 +143,17 @@ pub(crate) fn sheet(app: &App, p: &Paint, layer: &mut Vec<El>) {
             .disabled(!ready || blocked)
             .on_press(|app: &mut App| app.submit_launch())
     };
+    let refresh = (launcher.rerun.is_none()
+        && launcher.schedule.is_none()
+        && crate::form::refreshable(&launcher.fields))
+    .then(|| {
+        Button::new("Refresh options")
+            .variant(ButtonVariant::Neutral)
+            .disabled(!ready || sending)
+            .on_press(|app: &mut App| app.submit_refresh())
+            .build(p.k)
+            .key("launcher-refresh")
+    });
     let editing = launcher
         .schedule
         .as_ref()
@@ -192,6 +203,7 @@ pub(crate) fn sheet(app: &App, p: &Paint, layer: &mut Vec<El>) {
                 .px(PAD)
                 .pt(8.0)
                 .pb(16.0)
+                .children(refresh)
                 .child(el().grow(1.0))
                 .child(
                     Button::new("Cancel")

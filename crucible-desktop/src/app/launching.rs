@@ -207,6 +207,40 @@ impl App {
             .launch(launcher.target.clone(), body, uploads);
     }
 
+    /// Launch only the tasks the form's offers come from, with no params, so the next form offers
+    /// fresh values. The form's ceilings bound it like any launch.
+    pub fn submit_refresh(&mut self) {
+        let Some(launcher) = &mut self.remote.launcher else {
+            return;
+        };
+        let (max_cost, max_time) = match form::ceilings(
+            &launcher.cost.text,
+            &launcher.time.text,
+            launcher.caps.0,
+            &launcher.caps.1,
+        ) {
+            Ok(ceilings) => ceilings,
+            Err(why) => {
+                launcher.refusal = Some(why);
+                return;
+            }
+        };
+        launcher.refusal = None;
+        let body = studio::launch_body(
+            &launcher.target,
+            serde_json::json!({ crate::form::CHOICES_REFRESH: "true" }),
+            max_cost,
+            &max_time,
+            launcher.digest.as_deref(),
+            None,
+        );
+        launcher.stage = Stage::Sending;
+        launcher.after = self.remote.replies;
+        self.remote
+            .live_client
+            .launch(launcher.target.clone(), body, Vec::new());
+    }
+
     pub fn pick_param_file(&mut self, i: usize, path: &std::path::Path) {
         let Some(launcher) = &mut self.remote.launcher else {
             return;
