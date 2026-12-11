@@ -79,6 +79,7 @@ pub struct Ceilings {
 pub struct Launch {
     pub ceilings: Ceilings,
     pub ensure_grace: Option<std::time::Duration>,
+    pub max_dispatches: Option<std::num::NonZeroU64>,
     /// Continue the playbook run the manifest's state dir holds instead of starting one.
     pub resume: bool,
     /// The manifest variant the run reads.
@@ -296,6 +297,7 @@ pub fn run<E: Engine>(
     let Launch {
         ceilings,
         ensure_grace,
+        max_dispatches,
         resume,
         variant,
         rerun,
@@ -618,6 +620,7 @@ pub fn run<E: Engine>(
             decisions: desk.as_deref(),
             calls: calls.as_ref(),
             ensure_grace: ensure_grace.unwrap_or(crate::plan::exec::DEFAULT_ENSURE_GRACE),
+            dispatch_ceiling: max_dispatches.unwrap_or(crate::plan::exec::DEFAULT_DISPATCH_CEILING),
             ..ExecCfg::default()
         },
         runner.as_mut(),
@@ -656,6 +659,7 @@ pub fn run<E: Engine>(
         PlanExit::ShortCircuit { task } => format!("short-circuited at {task}"),
         PlanExit::BudgetExceeded => "budget exceeded".to_string(),
         PlanExit::TimeExceeded => "wall-clock ceiling reached".to_string(),
+        PlanExit::DispatchesExceeded => "dispatch ceiling reached".to_string(),
         PlanExit::CompletedEarly { task, reason } => match reason {
             Some(reason) => format!("completed early by {task}: {reason}"),
             None => format!("completed early by {task}"),
@@ -682,6 +686,7 @@ pub fn run<E: Engine>(
             &SessionEvent::Shutdown {
                 outcome: shutdown_outcome(&out).to_string(),
                 reason: exit.clone(),
+                dispatches: playbook.then_some(out.dispatches),
             },
         );
     }

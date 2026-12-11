@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
 use crate::plan::attempt::BatchItem;
-use crate::plan::exec::dispatch::{run_batch_with_retries, run_one};
+use crate::plan::exec::dispatch::{Exempt, Held, run_batch_with_retries, run_one};
 use crate::plan::exec::frame::{FrameId, Visible};
 use crate::plan::exec::halt::RunHalt;
 use crate::plan::exec::inputs::{note_unparsed, route_files, settled_entry};
@@ -397,6 +397,23 @@ fn decide_instance(
     )
 }
 
+pub(crate) fn past_ceiling(
+    ledger: &RunLedger<'_, '_>,
+    f: FrameId,
+    node: &Task,
+    items: usize,
+) -> Option<TaskResult> {
+    let items = u64::try_from(items).unwrap_or(u64::MAX);
+    if !ledger.capped(f, node) || ledger.fits(items) {
+        return None;
+    }
+    Some(measured_failure(format!(
+        "{} has {items} items to run, which would take the run past its dispatch ceiling of {} \
+         ({} dispatched so far)",
+        node.name, ledger.dispatch_ceiling, ledger.dispatches
+    )))
+}
+
 pub(crate) fn settle_stopped(
     f: FrameId,
     t: &Task,
@@ -466,6 +483,18 @@ pub(crate) fn dispatch_node(
         Ok(keys) => keys,
     };
     let instances: Vec<Task> = keys.iter().map(|key| instance_task(node, key)).collect();
+    let unsettled = instances
+        .iter()
+        .filter(|instance| {
+            !ledger
+                .results(f)
+                .is_ok_and(|r| r.contains_key(&instance.name))
+        })
+        .count();
+    if let Some(r) = past_ceiling(ledger, f, node, unsettled) {
+        ledger.record(f, node, r, TaskEvent::FanoutPastCeiling, Settles::Node)?;
+        return Ok(true);
+    }
     let frame = ledger.frame(f)?;
     let runs: Vec<Task> = instances
         .iter()
@@ -569,6 +598,7 @@ pub(crate) fn dispatch_node(
                 ledger
                     .machine(f, &instance.name)?
                     .advance(TaskEvent::Dispatched)?;
+                ledger.dispatches += 1;
             }
             ledger.record(f, instance, r.clone(), event, Settles::Item)?;
             folded.insert(&instance.name, r);
@@ -596,11 +626,15 @@ pub(crate) fn dispatch_node(
                 inputs: item_inputs(&task.name),
             })
             .collect();
-        let graced = match ledger.eligible(f, node, node.task.spends()) {
-            true => runs.iter().map(|run| run.name.clone()).collect(),
-            false => BTreeSet::new(),
+        let held = Held {
+            graced: ledger.eligible(f, node, node.task.spends()),
+            capped: ledger.capped(f, node),
         };
-        let (batch_results, overrun) = run_batch_with_retries(batch, cfg, runner, ledger, graced);
+        let mut exempt = Exempt::default();
+        for run in &runs {
+            exempt.hold(&run.name, held);
+        }
+        let (batch_results, overrun) = run_batch_with_retries(batch, cfg, runner, ledger, &exempt);
         ledger.overrun(node.stage, overrun)?;
         let mut live = batch_results.into_iter();
         for (instance, key) in instances.iter().zip(&keys) {
@@ -645,15 +679,12 @@ pub(crate) fn dispatch_node(
                 ledger.record(f, instance, r, reason.event(), Settles::Item)?;
                 continue;
             }
-            let graced = ledger.eligible(f, node, spends);
-            let (result, event, overrun) = run_one(
-                run,
-                item_inputs(&instance.name),
-                cfg,
-                runner,
-                ledger,
-                graced,
-            );
+            let held = Held {
+                graced: ledger.eligible(f, node, spends),
+                capped: ledger.capped(f, node),
+            };
+            let (result, event, overrun) =
+                run_one(run, item_inputs(&instance.name), cfg, runner, ledger, held);
             ledger.overrun(node.stage, overrun)?;
             let result = if result.attempts > 0 {
                 ledger

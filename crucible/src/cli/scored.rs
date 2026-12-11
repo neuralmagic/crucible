@@ -616,6 +616,7 @@ mod tests {
         let previous = SessionEvent::Shutdown {
             outcome: "done".to_string(),
             reason: "a previous run".to_string(),
+            dispatches: None,
         };
         std::fs::write(state.join("session.jsonl"), encode(&previous) + "\n").unwrap();
         let mut args = crate::args::Args::defaults().unwrap();
@@ -630,7 +631,9 @@ mod tests {
         let events: Vec<SessionEvent> = log.lines().filter_map(decode).collect();
         let [
             SessionEvent::Start { goal, gate, .. },
-            SessionEvent::Shutdown { outcome, reason },
+            SessionEvent::Shutdown {
+                outcome, reason, ..
+            },
         ] = &events[..]
         else {
             panic!("the log is not this run's header and shutdown: {log}");

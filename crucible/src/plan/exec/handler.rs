@@ -132,6 +132,7 @@ fn failed_itself(plan: &ValidPlan, id: FrameId, body: &Frame<'_>) -> bool {
                         BlockedReason::RequiredTaskFailed(_)
                             | BlockedReason::BudgetCeiling
                             | BlockedReason::WallClockCeiling
+                            | BlockedReason::DispatchCeiling
                     )
                 )
         })

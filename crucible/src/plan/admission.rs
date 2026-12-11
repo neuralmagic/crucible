@@ -149,6 +149,7 @@ pub fn estimate_usd(task: &Task, budget: f64, width: NonZeroUsize) -> f64 {
 pub enum Refusal {
     CostCeiling,
     WallClockCeiling,
+    DispatchCeiling,
 }
 
 impl From<Refusal> for BlockedReason {
@@ -156,6 +157,7 @@ impl From<Refusal> for BlockedReason {
         match refusal {
             Refusal::CostCeiling => BlockedReason::BudgetCeiling,
             Refusal::WallClockCeiling => BlockedReason::WallClockCeiling,
+            Refusal::DispatchCeiling => BlockedReason::DispatchCeiling,
         }
     }
 }
@@ -171,6 +173,9 @@ pub struct Admission<'j> {
     run_ceiling: Option<RunCeiling>,
     grace: Duration,
     graced: BTreeSet<TaskName>,
+    dispatch_ceiling: u64,
+    uncapped: BTreeSet<TaskName>,
+    preempted: BTreeSet<TaskName>,
     width: NonZeroUsize,
     tally: Mutex<Tally>,
     /// Lanes on several threads append to the one journal; the shared buffer keeps their lines
@@ -186,6 +191,7 @@ struct Tally {
     live: BTreeMap<u64, f64>,
     next: u64,
     closed: bool,
+    dispatches: u64,
 }
 
 impl Tally {
@@ -271,6 +277,9 @@ impl<'j> Admission<'j> {
             run_ceiling,
             grace: Duration::ZERO,
             graced: BTreeSet::new(),
+            dispatch_ceiling: u64::MAX,
+            uncapped: BTreeSet::new(),
+            preempted: BTreeSet::new(),
             width,
             tally: Mutex::new(Tally {
                 settled: spent,
@@ -303,13 +312,25 @@ impl<'j> Admission<'j> {
         }
     }
 
-    fn ceiling(&self, task: &TaskName) -> Option<RunCeiling> {
-        match self.graced.contains(task) {
-            true => self
-                .run_ceiling
-                .map(|ceiling| ceiling.graced(self.grace).unwrap_or(ceiling)),
-            false => self.run_ceiling,
+    pub fn counted(self, dispatches: u64, ceiling: u64, uncapped: BTreeSet<TaskName>) -> Self {
+        self.tally().dispatches = dispatches;
+        Admission {
+            dispatch_ceiling: ceiling,
+            uncapped,
+            ..self
         }
+    }
+
+    pub fn preempted(self, preempted: BTreeSet<TaskName>) -> Self {
+        Admission { preempted, ..self }
+    }
+
+    pub fn dispatches(&self) -> u64 {
+        self.tally().dispatches
+    }
+
+    fn ceiling(&self, task: &TaskName) -> Option<RunCeiling> {
+        lane_ceiling(self.run_ceiling, self.grace, self.graced.contains(task))
     }
 
     fn append(&self, event: &SessionEvent, sync: bool) -> std::io::Result<()> {
@@ -336,10 +357,21 @@ impl<'j> Admission<'j> {
             return Err(Refusal::WallClockCeiling);
         }
         let mut tally = self.tally();
+        let preempted = self.preempted.contains(&task.name);
+        let counts = lane.attempt == 1 || preempted;
+        if counts
+            && !self.uncapped.contains(&task.name)
+            && tally.dispatches >= self.dispatch_ceiling
+        {
+            return Err(Refusal::DispatchCeiling);
+        }
         let spends = task.task.spends();
         if spends && (tally.closed || tally.reached(self.budget)) {
             tally.closed = true;
             return Err(Refusal::CostCeiling);
+        }
+        if counts {
+            tally.dispatches += 1;
         }
         let id = tally.next;
         tally.next += 1;
@@ -354,6 +386,7 @@ impl<'j> Admission<'j> {
                 attempt: lane.attempt,
                 estimate_usd: estimate_usd(task, self.budget, self.width),
                 at: Some(stamp()),
+                preempted,
             },
             true,
         ) {
@@ -491,6 +524,17 @@ impl<'j> Admission<'j> {
             .into_iter()
             .map(|slot| slot.into_inner().unwrap_or_else(|| Ok(panicked())))
             .collect()
+    }
+}
+
+pub(crate) fn lane_ceiling(
+    run_ceiling: Option<RunCeiling>,
+    grace: Duration,
+    graced: bool,
+) -> Option<RunCeiling> {
+    match graced {
+        true => run_ceiling.map(|ceiling| ceiling.graced(grace).unwrap_or(ceiling)),
+        false => run_ceiling,
     }
 }
 
@@ -888,6 +932,85 @@ mod tests {
     }
 
     #[test]
+    fn the_dispatch_ceiling_counts_first_and_preempted_attempts_and_refuses_only_capped_ones() {
+        use crucible_contract::session::{SessionEvent, decode};
+
+        let journal = tempfile::NamedTempFile::new().unwrap();
+        let (probe, tidy, scan, again) = (
+            command("probe"),
+            command("tidy"),
+            command("scan"),
+            command("again"),
+        );
+        let attempt = |task, attempt| BatchItem {
+            task,
+            attempt,
+            inputs: BTreeMap::new(),
+        };
+        let admission = Admission::new(1.0, 0.0, None, width(4))
+            .journaled(Some(journal.as_file()))
+            .counted(1, 2, BTreeSet::from([TaskName::from("tidy")]))
+            .preempted(BTreeSet::from([TaskName::from("probe")]));
+        let ran = |item: &BatchItem<'_>| admission.run(item, |_| costing(0.0)).err();
+        assert_eq!(
+            ran(&attempt(&again, 2)),
+            None,
+            "a plain retry does not count"
+        );
+        assert_eq!(admission.dispatches(), 1);
+        assert_eq!(ran(&attempt(&probe, 2)), None);
+        assert_eq!(admission.dispatches(), 2);
+        assert_eq!(ran(&attempt(&probe, 3)), Some(Refusal::DispatchCeiling));
+        assert_eq!(ran(&one(&scan)), Some(Refusal::DispatchCeiling));
+        assert_eq!(ran(&one(&tidy)), None, "an uncapped lane still counts");
+        assert_eq!(admission.dispatches(), 3);
+        let started: Vec<(String, u32, bool)> = std::fs::read_to_string(journal.path())
+            .unwrap()
+            .lines()
+            .filter_map(decode)
+            .filter_map(|event| match event {
+                SessionEvent::TaskStarted {
+                    task,
+                    attempt,
+                    preempted,
+                    ..
+                } => Some((task, attempt, preempted)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            started,
+            [
+                ("again".to_owned(), 2, false),
+                ("probe".to_owned(), 2, true),
+                ("tidy".to_owned(), 1, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_wall_clock_refuses_before_the_dispatch_ceiling_and_that_before_the_cost_ceiling() {
+        let spent = agent("spent");
+        let past = RunCeiling::starting(Instant::now(), Duration::ZERO);
+        let admission = Admission::new(1.0, 1.0, past, width(1)).counted(5, 5, BTreeSet::new());
+        assert_eq!(
+            admission.run(&one(&spent), |_| costing(0.0)).err(),
+            Some(Refusal::WallClockCeiling)
+        );
+        let admission = Admission::new(1.0, 1.0, None, width(1)).counted(5, 5, BTreeSet::new());
+        assert_eq!(
+            admission.run(&one(&spent), |_| costing(0.0)).err(),
+            Some(Refusal::DispatchCeiling)
+        );
+        let admission = Admission::new(1.0, 1.0, None, width(1)).counted(4, 5, BTreeSet::new());
+        assert_eq!(
+            admission.run(&one(&spent), |_| costing(0.0)).err(),
+            Some(Refusal::CostCeiling)
+        );
+        assert_eq!(admission.dispatches(), 4, "a refused lane does not count");
+    }
+
+    #[test]
     fn an_admitted_lane_is_journaled_before_it_runs_and_a_refused_one_is_not() {
         use crucible_contract::session::{SessionEvent, decode};
 
@@ -902,6 +1025,7 @@ mod tests {
                         attempt,
                         estimate_usd,
                         at,
+                        preempted: false,
                     } => {
                         assert!(
                             at.as_deref()

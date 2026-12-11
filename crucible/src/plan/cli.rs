@@ -727,6 +727,7 @@ fn render_live_graph_frame(
 pub struct RunOpts {
     pub ceilings: Ceilings,
     pub ensure_grace: Option<std::time::Duration>,
+    pub max_dispatches: Option<std::num::NonZeroU64>,
     pub compute_driver: crate::openshell::gateway::ComputeDriver,
     pub agent: AgentOverride,
     /// Continue the playbook run the manifest's state dir holds instead of starting one.
@@ -953,6 +954,7 @@ pub fn run(
     let RunOpts {
         ceilings,
         ensure_grace,
+        max_dispatches,
         compute_driver,
         agent,
         resume,
@@ -994,6 +996,7 @@ pub fn run(
         Launch {
             ceilings,
             ensure_grace,
+            max_dispatches,
             resume,
             variant,
             rerun,
@@ -1963,7 +1966,10 @@ workflow(type = "playbook", tasks = [pick, gate, a, b, lint, optional, publish])
         assert!(error.is::<crate::cli::setup::EndedAtSetup>(), "{error:#}");
         let log = std::fs::read_to_string(dir.join("state/session.jsonl")).unwrap();
         let last = log.lines().last().and_then(crate::report::session::decode);
-        let Some(crate::report::session::SessionEvent::Shutdown { outcome, reason }) = last else {
+        let Some(crate::report::session::SessionEvent::Shutdown {
+            outcome, reason, ..
+        }) = last
+        else {
             panic!("the session log does not end in a shutdown: {log}");
         };
         assert_eq!(outcome, "error");

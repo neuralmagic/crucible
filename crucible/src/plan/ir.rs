@@ -664,6 +664,10 @@ impl TaskKind {
         matches!(self, TaskKind::Command { .. } | TaskKind::Evaluate { .. })
     }
 
+    pub fn may_report_transient(&self) -> bool {
+        matches!(self, TaskKind::Command { .. } | TaskKind::Evaluate { .. })
+    }
+
     pub fn spends(&self) -> bool {
         match self {
             TaskKind::Agent { .. }

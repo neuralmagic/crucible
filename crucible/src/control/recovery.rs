@@ -396,7 +396,9 @@ impl TailScan {
             self.shutdown = None;
         }
         match ev {
-            SessionEvent::Shutdown { outcome, reason } => {
+            SessionEvent::Shutdown {
+                outcome, reason, ..
+            } => {
                 self.shutdown = Some((outcome.clone(), reason.clone()));
             }
             SessionEvent::Phase { phase, iter } => {
@@ -796,6 +798,7 @@ mod tests {
             events.push(SessionEvent::Shutdown {
                 outcome: token.into(),
                 reason: "r".into(),
+                dispatches: None,
             });
             let got = classify(&format!("clean-{token}"), &events);
             match &got.classification {
@@ -817,6 +820,7 @@ mod tests {
         events.push(SessionEvent::Shutdown {
             outcome: "stopped".into(),
             reason: "ctrl-c".into(),
+            dispatches: None,
         });
         events.push(SessionEvent::Note {
             msg: "resumed".into(),
@@ -1165,6 +1169,7 @@ mod tests {
         events.push(SessionEvent::Shutdown {
             outcome: "stopped".into(),
             reason: "stop signal received".into(),
+            dispatches: None,
         });
         let got = classify("stop-parked", &events);
         assert!(matches!(

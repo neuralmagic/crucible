@@ -177,6 +177,7 @@ pub(crate) fn start<'p>(
         settled_before(&mut frame, id, tasks, prior, cfg);
     }
     if how == Start::Fresh {
+        ledger.dispatches += 1;
         journal(
             cfg,
             &SessionEvent::FrameStarted {
@@ -400,10 +401,10 @@ fn next_round(
         return Ok(false);
     }
     let spends = t.task.spends();
-    if ledger.stop_reason(f, Stage::Iteration, spends).is_some() || ledger.concluded(f) {
+    if ledger.stop_reason(f, t, spends).is_some() || ledger.concluded(f) {
         return Ok(false);
     }
-    if let Some(halt) = ledger.ceiling_reached(schedule.cfg.wall_clock, spends) {
+    if let Some(halt) = ledger.ceiling_reached(schedule.cfg.wall_clock, f, t, spends) {
         ledger.halt(halt)?;
         return Ok(false);
     }

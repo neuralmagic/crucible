@@ -398,8 +398,11 @@ pub enum BlockedReasonKind {
     RequiredTaskFailed,
     BudgetCeiling,
     WallClockCeiling,
+    DispatchCeiling,
     DependencyDidNotPass,
     StagingRefused,
+    #[serde(other)]
+    Unknown,
 }
 
 /// Why an attempt died before the task could be judged. The executor retries these, bounded; the
@@ -550,6 +553,8 @@ pub enum SessionEvent {
         /// When the attempt started, RFC 3339 UTC. Absent from logs written before it was kept.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        preempted: bool,
     },
     FrameStarted {
         task: String,
@@ -662,6 +667,8 @@ pub enum SessionEvent {
     Shutdown {
         outcome: String,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatches: Option<u64>,
     },
     /// The loop began waiting on a mediated-provisioning approval. A dangling ApprovalWait
     /// means the run died or stopped with the approval outstanding; resume re-parks a
@@ -1022,6 +1029,12 @@ mod tests {
             SessionEvent::Shutdown {
                 outcome: "finished".into(),
                 reason: "all iterations completed".into(),
+                dispatches: None,
+            },
+            SessionEvent::Shutdown {
+                outcome: "budget".into(),
+                reason: "dispatch ceiling reached".into(),
+                dispatches: Some(10_000),
             },
             SessionEvent::ApprovalWait {
                 handle: "https://github.com/wseaton/llm-d-router/pull/7".into(),
@@ -1189,11 +1202,13 @@ mod tests {
             attempt: 1,
             estimate_usd: 0.5,
             at: None,
+            preempted: false,
         });
         assert!(
             !line.contains("\"at\""),
             "an absent time is left out: {line}"
         );
+        assert!(!line.contains("preempted"), "{line}");
     }
 
     #[test]
@@ -1389,6 +1404,14 @@ mod tests {
             attempt: 2,
             estimate_usd: 0.125,
             at: Some("2026-11-08T13:30:00.25Z".into()),
+            preempted: false,
+        });
+        assert_round_trips(SessionEvent::TaskStarted {
+            task: "audit[a]".into(),
+            attempt: 3,
+            estimate_usd: 0.0,
+            at: None,
+            preempted: true,
         });
     }
 
@@ -1598,6 +1621,39 @@ mod tests {
             panic!("not a task result: {line}");
         };
         assert_eq!(transport, Some(TransportCause::Other));
+    }
+
+    #[test]
+    fn a_blocked_reason_this_reader_does_not_know_reads_as_unknown() {
+        assert_eq!(
+            serde_json::from_str::<BlockedReasonKind>("\"dispatch_ceiling\"").unwrap(),
+            BlockedReasonKind::DispatchCeiling
+        );
+        assert_eq!(
+            serde_json::from_str::<BlockedReasonKind>("\"operator_veto\"").unwrap(),
+            BlockedReasonKind::Unknown
+        );
+        let line = r#"{"v":1,"kind":"task_result","task":"scan","status":"blocked","plan_version":1,"task_kind":"command","iter":0,"digest":"","job":"","attempts":0,"cost_usd":0.0,"note":"vetoed","blocked":{"reason":"operator_veto"},"secs":0.0,"trace_id":"","span_id":""}"#;
+        let Some(SessionEvent::TaskResult { blocked, .. }) = decode(line) else {
+            panic!("not a task result: {line}");
+        };
+        assert_eq!(blocked.map(|b| b.reason), Some(BlockedReasonKind::Unknown));
+    }
+
+    #[test]
+    fn a_shutdown_without_dispatches_writes_none_and_reads_back() {
+        let line = encode(&SessionEvent::Shutdown {
+            outcome: "finished".into(),
+            reason: "done".into(),
+            dispatches: None,
+        });
+        assert!(!line.contains("dispatches"), "{line}");
+        let Some(SessionEvent::Shutdown { dispatches, .. }) =
+            decode(r#"{"v":1,"kind":"shutdown","outcome":"budget","reason":"r","dispatches":7}"#)
+        else {
+            panic!("not a shutdown");
+        };
+        assert_eq!(dispatches, Some(7));
     }
 
     #[test]

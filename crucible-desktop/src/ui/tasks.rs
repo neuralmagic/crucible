@@ -374,8 +374,10 @@ fn stopped_why(result: &Outcome) -> Option<String> {
             BlockedReasonKind::RequiredTaskFailed => "a required task failed",
             BlockedReasonKind::BudgetCeiling => "the budget ran out",
             BlockedReasonKind::WallClockCeiling => "the time cap ran out",
+            BlockedReasonKind::DispatchCeiling => "the dispatch cap ran out",
             BlockedReasonKind::DependencyDidNotPass => "a dependency did not pass",
             BlockedReasonKind::StagingRefused => "staging was refused",
+            BlockedReasonKind::Unknown => "a reason this build does not know",
         };
         return Some(match &blocked.task {
             Some(task) => format!("blocked: {reason} ({task})"),

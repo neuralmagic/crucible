@@ -677,7 +677,7 @@ fn prepare_and_run<D: Dispatch>(
     }
     let out = dispatch.run_in(paths, task, job);
     Attempt {
-        outcome: out.outcome.settle_declared(),
+        outcome: out.outcome.settle_declared(&task.task),
         cost_usd: out.cost_usd,
         repairs: out.repairs,
     }

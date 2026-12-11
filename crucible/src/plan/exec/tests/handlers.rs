@@ -43,7 +43,7 @@ fn blocked(ran: &Ran, path: &str) -> Option<BlockedReason> {
         .or_else(|| {
             ran.events().into_iter().find_map(|event| match event {
                 SessionEvent::TaskResult { task, blocked, .. } if task == path => {
-                    blocked.map(|b| BlockedReason::from_wire(b, ""))
+                    blocked.and_then(|b| BlockedReason::from_wire(b, ""))
                 }
                 _ => None,
             })

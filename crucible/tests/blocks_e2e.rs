@@ -1,0 +1,310 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+fn to_toml(value: &Value) -> toml::Value {
+    match value {
+        Value::Bool(b) => toml::Value::Boolean(*b),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => toml::Value::Integer(i),
+            None => toml::Value::Float(n.as_f64().unwrap()),
+        },
+        Value::String(s) => toml::Value::String(s.clone()),
+        Value::Array(items) => toml::Value::Array(items.iter().map(to_toml).collect()),
+        Value::Object(map) => {
+            toml::Value::Table(map.iter().map(|(k, v)| (k.clone(), to_toml(v))).collect())
+        }
+        Value::Null => panic!("TOML has no null"),
+    }
+}
+
+fn manifest(tasks: Value) -> String {
+    toml::to_string(&to_toml(&json!({
+        "edition": 2,
+        "repo": {"path": "."},
+        "workspace": {
+            "dir": "workspace",
+            "setup_cmd": "mkdir -p workspace && git -C workspace init -q && git -C workspace -c user.email=c@l -c user.name=c -c commit.gpgsign=false commit -q --allow-empty -m baseline",
+        },
+        "agent": {"backend": "command", "agent_cmd": "true", "goal": "run the blocks"},
+        "workflow": {"type": "playbook", "task": tasks},
+    })))
+    .unwrap()
+}
+
+fn pack(tag: &str, tasks: impl FnOnce(&Path) -> Value) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("crucible-blocks-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("crucible.toml"), manifest(tasks(&dir))).unwrap();
+    dir
+}
+
+fn run(dir: &Path, extra: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_crucible"))
+        .args([
+            "plan",
+            "run",
+            "--manifest",
+            "crucible.toml",
+            "--max-cost",
+            "1",
+            "--max-time",
+            "5m",
+        ])
+        .args(extra)
+        .current_dir(dir)
+        .output()
+        .expect("run crucible")
+}
+
+fn events(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join("state/session.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+fn of_kind(dir: &Path, kind: &str) -> Vec<Value> {
+    events(dir)
+        .into_iter()
+        .filter(|event| event["kind"] == kind)
+        .collect()
+}
+
+fn row(dir: &Path, task: &str) -> Value {
+    of_kind(dir, "task_result")
+        .into_iter()
+        .find(|event| event["task"] == task)
+        .unwrap_or_else(|| panic!("no row for {task}"))
+}
+
+fn rows(dir: &Path) -> Vec<String> {
+    of_kind(dir, "task_result")
+        .iter()
+        .map(|event| event["task"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn frames(dir: &Path) -> Vec<String> {
+    of_kind(dir, "frame_started")
+        .iter()
+        .map(|event| event["task"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn shutdown(dir: &Path) -> Value {
+    let lines = of_kind(dir, "shutdown");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    lines[0].clone()
+}
+
+fn command(name: &str, run: &str) -> Value {
+    json!({"name": name, "kind": "command", "command": run})
+}
+
+fn python(name: &str, script: &str) -> Value {
+    command(
+        name,
+        &format!(
+            "python3 -c 'import json, os; i = json.loads(os.environ[\"CRUCIBLE_INPUTS\"]); {script}'"
+        ),
+    )
+}
+
+fn with(mut task: Value, extra: Value) -> Value {
+    if let (Some(task), Value::Object(extra)) = (task.as_object_mut(), extra) {
+        task.extend(extra);
+    }
+    task
+}
+
+fn ok(out: &std::process::Output) -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+#[test]
+fn a_command_that_reports_transient_once_runs_again_and_passes_on_one_row() {
+    let dir = pack("transient", |dir| {
+        let marker = dir.join("tried");
+        json!([
+            command(
+                "probe",
+                &format!(
+                    "if [ -e {m} ]; then echo '{{\"ok\": true}}'; else touch {m}; echo '{{\"transient\": true, \"reason\": \"node drained\"}}'; exit 75; fi",
+                    m = marker.display()
+                ),
+            ),
+            with(
+                command("after", "echo '{}'"),
+                json!({"depends_on": ["probe"]})
+            ),
+        ])
+    });
+    let out = run(&dir, &[]);
+    assert!(out.status.success(), "{}", ok(&out));
+    let probe = row(&dir, "probe");
+    assert_eq!(probe["status"], "pass");
+    assert_eq!(probe["attempts"], 2);
+    assert_eq!(rows(&dir).iter().filter(|r| *r == "probe").count(), 1);
+    let started: Vec<(u64, bool)> = of_kind(&dir, "task_started")
+        .iter()
+        .filter(|event| event["task"] == "probe")
+        .map(|event| {
+            (
+                event["attempt"].as_u64().unwrap(),
+                event["preempted"].as_bool().unwrap_or(false),
+            )
+        })
+        .collect();
+    assert_eq!(started, [(1, false), (2, true)]);
+    assert!(
+        of_kind(&dir, "task_started")
+            .iter()
+            .filter(|event| event["preempted"] != json!(true))
+            .all(|event| event.get("preempted").is_none()),
+        "only the rerun carries the mark"
+    );
+    let shutdown = shutdown(&dir);
+    assert_eq!(shutdown["outcome"], "finished");
+    assert_eq!(shutdown["dispatches"], 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn counter() -> Value {
+    with(
+        python(
+            "step",
+            "p = i.get(\"prev\") or {}; n = p.get(\"n\", 0) + 1; print(json.dumps({\"n\": n, \"go\": n < 3, \"round\": i[\"round\"]}))",
+        ),
+        json!({"emits": {"go": "boolean", "n": "number"}}),
+    )
+}
+
+#[test]
+fn a_loop_of_real_commands_reads_the_round_before_under_prev() {
+    let dir = pack("loop", |_| {
+        json!([
+            {
+                "name": "count",
+                "kind": "block",
+                "task": [counter()],
+                "loop": {"again": {"task": "step", "field": "go"}, "rounds": 5},
+                "result": "step",
+            },
+            with(
+                python("tip", "print(json.dumps({\"total\": i[\"count\"][\"n\"]}))"),
+                json!({"depends_on": ["count"]}),
+            ),
+        ])
+    });
+    let out = run(&dir, &[]);
+    assert!(out.status.success(), "{}", ok(&out));
+    for n in 1..=3 {
+        let step = row(&dir, &format!("count[round-{n}]/step"));
+        assert_eq!(step["status"], "pass");
+        assert_eq!(step["output"]["n"], n);
+        assert_eq!(step["output"]["round"], n);
+    }
+    assert!(!rows(&dir).iter().any(|r| r.starts_with("count[round-4]")));
+    assert_eq!(row(&dir, "count")["output"]["n"], 3);
+    assert_eq!(row(&dir, "tip")["output"]["total"], 3);
+    assert_eq!(
+        frames(&dir),
+        ["count[round-1]", "count[round-2]", "count[round-3]"]
+    );
+    assert_eq!(shutdown(&dir)["dispatches"], 7);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_mapped_block_of_real_commands_runs_one_frame_per_item() {
+    let dir = pack("mapped", |_| {
+        json!([
+            {
+                "name": "each",
+                "kind": "block",
+                "over": ["a", "b"],
+                "task": [python("mark", "print(json.dumps({\"item\": i[\"item\"]}))")],
+            },
+            with(command("after", "echo '{}'"), json!({"depends_on": ["each"]})),
+        ])
+    });
+    let out = run(&dir, &[]);
+    assert!(out.status.success(), "{}", ok(&out));
+    for item in ["a", "b"] {
+        let mark = row(&dir, &format!("each[{item}]/mark"));
+        assert_eq!(mark["status"], "pass");
+        assert_eq!(mark["output"]["item"], item);
+    }
+    assert_eq!(row(&dir, "each")["status"], "pass");
+    assert_eq!(frames(&dir), ["each[a]", "each[b]"]);
+    let shutdown = shutdown(&dir);
+    assert_eq!(shutdown["outcome"], "finished");
+    assert_eq!(shutdown["dispatches"], 5);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn catch_and_ensure_run_real_commands_after_a_body_that_failed() {
+    let dir = pack("handlers", |_| {
+        json!([{
+            "name": "b",
+            "kind": "block",
+            "task": [command("fail", "echo '{\"why\": \"broke\"}'; exit 1")],
+            "catch": [python("undo", "print(json.dumps({\"saw\": i[\"outcome\"]}))")],
+            "ensure": [command("tidy", "echo '{\"tidied\": true}'")],
+        }])
+    });
+    let out = run(&dir, &[]);
+    assert_eq!(out.status.code(), Some(3), "{}", ok(&out));
+    assert_eq!(row(&dir, "b/fail")["status"], "fail");
+    assert_eq!(row(&dir, "b/undo")["status"], "pass");
+    assert!(row(&dir, "b/undo")["output"]["saw"].is_object());
+    assert_eq!(row(&dir, "b/tidy")["output"]["tidied"], true);
+    assert_eq!(row(&dir, "b")["status"], "fail");
+    let order = rows(&dir);
+    assert_eq!(order, ["b/fail", "b/undo", "b/tidy", "b"]);
+    let shutdown = shutdown(&dir);
+    assert_eq!(shutdown["outcome"], "error");
+    assert_eq!(shutdown["dispatches"], 4, "the body frame and three tasks");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_loop_with_no_bound_stops_on_the_dispatch_ceiling() {
+    let dir = pack("ceiling", |_| {
+        json!([
+            {
+                "name": "spin",
+                "kind": "block",
+                "task": [with(
+                    command("step", "echo '{\"go\": true}'"),
+                    json!({"emits": {"go": "boolean"}}),
+                )],
+                "loop": {"again": {"task": "step", "field": "go"}},
+                "result": "step",
+            },
+            with(command("after", "echo '{}'"), json!({"depends_on": ["spin"]})),
+        ])
+    });
+    let out = run(&dir, &["--max-dispatches", "5"]);
+    assert_eq!(out.status.code(), Some(3), "{}", ok(&out));
+    let shutdown = shutdown(&dir);
+    assert_eq!(shutdown["outcome"], "budget");
+    assert_eq!(shutdown["reason"], "dispatch ceiling reached");
+    assert_eq!(shutdown["dispatches"], 5);
+    assert_eq!(row(&dir, "spin[round-2]/step")["status"], "pass");
+    assert_eq!(
+        row(&dir, "spin[round-3]/step")["blocked"]["reason"],
+        "dispatch_ceiling"
+    );
+    assert_eq!(row(&dir, "after")["blocked"]["reason"], "dispatch_ceiling");
+    let _ = std::fs::remove_dir_all(&dir);
+}

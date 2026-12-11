@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
-use crate::plan::exec::dispatch::run_one;
+use crate::plan::exec::dispatch::{Held, run_one};
 use crate::plan::exec::frame::{Frame, FrameId, FrameKind, ROOT};
 use crate::plan::exec::handler;
 use crate::plan::exec::inputs::{file_producers, inputs_for, settled_entry};
@@ -151,15 +151,16 @@ impl<'p> ReviseFrame<'p> {
                     .and_then(|rows| rows.iter().find(|row| row.task.name == reviewer.name))
                     .map(|row| row.result.clone());
                 if self.verdict.is_some() && !self.resumed(self.round) {
-                    if ledger
-                        .stop_reason(parent, reviewer.stage, self.spends)
-                        .is_some()
-                    {
+                    if ledger.stop_reason(parent, reviewer, self.spends).is_some() {
                         self.finish(parent, schedule, ledger)?;
                         return Ok(false);
                     }
-                    if let Some(halt) = ledger.ceiling_reached(schedule.cfg.wall_clock, self.spends)
-                    {
+                    if let Some(halt) = ledger.ceiling_reached(
+                        schedule.cfg.wall_clock,
+                        parent,
+                        reviewer,
+                        self.spends,
+                    ) {
                         ledger.halt(halt)?;
                         self.finish(parent, schedule, ledger)?;
                         return Ok(false);
@@ -220,14 +221,14 @@ impl<'p> ReviseFrame<'p> {
             return Ok(false);
         }
         let view = &frame.results;
-        let settled = if let Some(reason) = ledger.stop_reason(parent, t.stage, self.spends) {
+        let settled = if let Some(reason) = ledger.stop_reason(parent, t, self.spends) {
             Err((TaskResult::blocked(&reason), reason.event()))
         } else if let Some((event, note)) = not_taken(t, view, &BTreeSet::new()) {
             Err((TaskResult::undispatched(TaskStatus::NotTaken, note), event))
         } else if !dependencies_allow(t, view, &BTreeSet::new()) {
             let reason = BlockedReason::DependencyDidNotPass;
             Err((TaskResult::blocked(&reason), reason.event()))
-        } else if let Some(halt) = ledger.ceiling_reached(cfg.wall_clock, self.spends) {
+        } else if let Some(halt) = ledger.ceiling_reached(cfg.wall_clock, parent, t, self.spends) {
             let reason = halt.blocked();
             ledger.halt(halt)?;
             Err((TaskResult::blocked(&reason), reason.event()))
@@ -285,8 +286,12 @@ impl<'p> ReviseFrame<'p> {
                             self.enter(parent, ledger)?;
                         }
                         let name = TaskName::round(&t.name, round);
+                        let held = Held {
+                            graced: false,
+                            capped: ledger.capped(parent, t),
+                        };
                         let (result, event, overrun) =
-                            run_one(&run, inputs, cfg, runner, ledger, false);
+                            run_one(&run, inputs, cfg, runner, ledger, held);
                         ledger.overrun(t.stage, overrun)?;
                         if result.attempts > 0 {
                             ledger
@@ -445,7 +450,15 @@ mod tests {
             started: Instant::now(),
             before: Duration::ZERO,
         };
-        let mut ledger = RunLedger::new(1.0, clock, None, Duration::ZERO, None, &mut on_result);
+        let mut ledger = RunLedger::new(
+            1.0,
+            clock,
+            None,
+            Duration::ZERO,
+            u64::MAX,
+            None,
+            &mut on_result,
+        );
         ledger.plan.advance(PlanEvent::Started).unwrap();
         let root = ledger.frame_mut(ROOT).unwrap();
         root.results = rows

@@ -12,6 +12,7 @@ use crate::plan::machine::{BlockedReason, PlanEvent};
 pub(crate) enum RunHalt {
     Budget,
     Time,
+    Dispatch,
 }
 
 impl RunHalt {
@@ -19,6 +20,7 @@ impl RunHalt {
         match self {
             RunHalt::Budget => PlanExit::BudgetExceeded,
             RunHalt::Time => PlanExit::TimeExceeded,
+            RunHalt::Dispatch => PlanExit::DispatchesExceeded,
         }
     }
 
@@ -26,6 +28,7 @@ impl RunHalt {
         match self {
             RunHalt::Budget => PlanEvent::BudgetCeiling,
             RunHalt::Time => PlanEvent::WallClockCeiling,
+            RunHalt::Dispatch => PlanEvent::DispatchCeiling,
         }
     }
 
@@ -33,13 +36,15 @@ impl RunHalt {
         match self {
             RunHalt::Budget => BlockedReason::BudgetCeiling,
             RunHalt::Time => BlockedReason::WallClockCeiling,
+            RunHalt::Dispatch => BlockedReason::DispatchCeiling,
         }
     }
 
-    pub(crate) fn stops(self, spends: bool) -> bool {
+    pub(crate) fn stops(self, spends: bool, capped: bool) -> bool {
         match self {
             RunHalt::Budget => spends,
             RunHalt::Time => true,
+            RunHalt::Dispatch => capped,
         }
     }
 }
@@ -51,6 +56,7 @@ impl RunHalt {
 pub(crate) struct Overrun {
     pub(crate) budget: bool,
     pub(crate) time: bool,
+    pub(crate) dispatch: bool,
 }
 
 impl Overrun {
@@ -64,6 +70,7 @@ impl Overrun {
                     ..
                 })
             ),
+            dispatch: false,
         }
     }
 
@@ -71,6 +78,7 @@ impl Overrun {
         match refusal {
             Refusal::CostCeiling => self.budget = true,
             Refusal::WallClockCeiling => self.time = true,
+            Refusal::DispatchCeiling => self.dispatch = true,
         }
     }
 }
@@ -83,11 +91,17 @@ mod tests {
     use crate::plan::machine::{BlockedReason, PlanEvent};
 
     #[test]
-    fn the_cost_ceiling_stops_only_what_can_spend() {
-        assert!(RunHalt::Budget.stops(true));
-        assert!(!RunHalt::Budget.stops(false));
-        assert!(RunHalt::Time.stops(true));
-        assert!(RunHalt::Time.stops(false));
+    fn the_cost_ceiling_stops_only_what_can_spend_and_the_dispatch_ceiling_what_it_caps() {
+        for capped in [true, false] {
+            assert!(RunHalt::Budget.stops(true, capped));
+            assert!(!RunHalt::Budget.stops(false, capped));
+            assert!(RunHalt::Time.stops(true, capped));
+            assert!(RunHalt::Time.stops(false, capped));
+        }
+        for spends in [true, false] {
+            assert!(RunHalt::Dispatch.stops(spends, true));
+            assert!(!RunHalt::Dispatch.stops(spends, false));
+        }
     }
 
     #[test]
@@ -98,6 +112,9 @@ mod tests {
         assert_eq!(RunHalt::Time.event(), PlanEvent::WallClockCeiling);
         assert_eq!(RunHalt::Budget.blocked(), BlockedReason::BudgetCeiling);
         assert_eq!(RunHalt::Time.blocked(), BlockedReason::WallClockCeiling);
+        assert_eq!(RunHalt::Dispatch.exit(), PlanExit::DispatchesExceeded);
+        assert_eq!(RunHalt::Dispatch.event(), PlanEvent::DispatchCeiling);
+        assert_eq!(RunHalt::Dispatch.blocked(), BlockedReason::DispatchCeiling);
     }
 
     #[test]
@@ -106,6 +123,8 @@ mod tests {
         overrun.refused(Refusal::CostCeiling);
         assert!(overrun.budget && !overrun.time);
         overrun.refused(Refusal::WallClockCeiling);
-        assert!(overrun.budget && overrun.time);
+        assert!(overrun.budget && overrun.time && !overrun.dispatch);
+        overrun.refused(Refusal::DispatchCeiling);
+        assert!(overrun.dispatch);
     }
 }

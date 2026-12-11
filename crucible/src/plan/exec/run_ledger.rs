@@ -27,6 +27,8 @@ pub(crate) struct RunLedger<'p, 'a> {
     pub(crate) clock: Clock,
     pub(crate) run_ceiling: Option<RunCeiling>,
     pub(crate) grace: Duration,
+    pub(crate) dispatches: u64,
+    pub(crate) dispatch_ceiling: u64,
     pub(crate) files: Option<&'a CapturedFiles>,
     pub(crate) on_result: &'a mut dyn FnMut(&Task, &TaskResult),
     pub(crate) recorded: usize,
@@ -48,6 +50,7 @@ impl<'p, 'a> RunLedger<'p, 'a> {
         clock: Clock,
         run_ceiling: Option<RunCeiling>,
         grace: Duration,
+        dispatch_ceiling: u64,
         files: Option<&'a CapturedFiles>,
         on_result: &'a mut dyn FnMut(&Task, &TaskResult),
     ) -> Self {
@@ -60,6 +63,8 @@ impl<'p, 'a> RunLedger<'p, 'a> {
             clock,
             run_ceiling,
             grace,
+            dispatches: 0,
+            dispatch_ceiling,
             files,
             on_result,
             recorded: 0,
@@ -220,6 +225,9 @@ impl<'p, 'a> RunLedger<'p, 'a> {
         if overrun.time && stage == Stage::Iteration {
             self.halt(RunHalt::Time)?;
         }
+        if overrun.dispatch {
+            self.halt(RunHalt::Dispatch)?;
+        }
         Ok(())
     }
 
@@ -236,19 +244,32 @@ impl<'p, 'a> RunLedger<'p, 'a> {
     }
 
     /// The ceiling a unit about to dispatch has reached. Only a unit that can spend is held to
-    /// the cost ceiling.
+    /// the cost ceiling, and only one the dispatch ceiling caps to that.
     pub(crate) fn ceiling_reached(
         &self,
         wall_clock: Option<Duration>,
+        frame: FrameId,
+        t: &Task,
         spends: bool,
     ) -> Option<RunHalt> {
         if spends && self.spent >= self.budget {
             Some(RunHalt::Budget)
         } else if self.clock.past(wall_clock) {
             Some(RunHalt::Time)
+        } else if self.capped(frame, t) && !self.fits(1) {
+            Some(RunHalt::Dispatch)
         } else {
             None
         }
+    }
+
+    pub(crate) fn capped(&self, frame: FrameId, t: &Task) -> bool {
+        t.stage == Stage::Iteration
+            && !(t.block().is_none() && self.frame(frame).is_ok_and(|f| f.ensures()))
+    }
+
+    pub(crate) fn fits(&self, more: u64) -> bool {
+        self.dispatches.saturating_add(more) <= self.dispatch_ceiling
     }
 
     fn enclosing(&self, frame: FrameId) -> impl Iterator<Item = &Frame<'p>> {
@@ -291,18 +312,18 @@ impl<'p, 'a> RunLedger<'p, 'a> {
     pub(crate) fn stop_reason(
         &self,
         frame: FrameId,
-        stage: Stage,
+        t: &Task,
         spends: bool,
     ) -> Option<BlockedReason> {
         let failed = self
             .enclosing(frame)
             .find_map(|f| f.failed.clone())
-            .filter(|_| stage != Stage::Epilogue);
+            .filter(|_| t.stage != Stage::Epilogue);
         match failed {
             Some(task) => Some(BlockedReason::RequiredTaskFailed(task)),
             None => self
                 .halt
-                .filter(|halt| halt.stops(spends) || self.in_catch(frame))
+                .filter(|halt| halt.stops(spends, self.capped(frame, t)) || self.in_catch(frame))
                 .map(RunHalt::blocked),
         }
     }
@@ -313,7 +334,7 @@ impl<'p, 'a> RunLedger<'p, 'a> {
         t: &Task,
         spends: bool,
     ) -> Option<BlockedReason> {
-        self.stop_reason(frame, t.stage, spends).filter(|reason| {
+        self.stop_reason(frame, t, spends).filter(|reason| {
             !(*reason == BlockedReason::WallClockCeiling && self.graced(frame, t, spends))
         })
     }
@@ -361,6 +382,7 @@ impl<'p, 'a> RunLedger<'p, 'a> {
             match r.blocked {
                 Some(BlockedReason::BudgetCeiling) => self.halt(RunHalt::Budget)?,
                 Some(BlockedReason::WallClockCeiling) => self.halt(RunHalt::Time)?,
+                Some(BlockedReason::DispatchCeiling) => self.halt(RunHalt::Dispatch)?,
                 _ => {}
             }
             let Some(t) = plan.get(name) else {
@@ -434,7 +456,15 @@ mod tests {
         budget: f64,
         on_result: &'a mut dyn FnMut(&Task, &TaskResult),
     ) -> RunLedger<'static, 'a> {
-        let mut ledger = RunLedger::new(budget, clock(), None, Duration::ZERO, None, on_result);
+        let mut ledger = RunLedger::new(
+            budget,
+            clock(),
+            None,
+            Duration::ZERO,
+            u64::MAX,
+            None,
+            on_result,
+        );
         ledger.plan.advance(PlanEvent::Started).unwrap();
         ledger
     }
@@ -572,10 +602,10 @@ mod tests {
         fail(&mut ledger, ROOT, &required("a"));
         fail(&mut ledger, ROOT, &required("b"));
         assert_eq!(
-            ledger.stop_reason(ROOT, Stage::Iteration, false),
+            ledger.stop_reason(ROOT, &required("t"), false),
             failed_on("a")
         );
-        assert_eq!(ledger.stop_reason(ROOT, Stage::Epilogue, true), None);
+        assert_eq!(ledger.stop_reason(ROOT, &epilogue("t"), true), None);
         assert_eq!(ledger.stop(ROOT), failed_on("a"));
         assert_eq!(ledger.exit(), PlanExit::ShortCircuit { task: "a".into() });
         assert_eq!(ledger.plan.state(), PlanState::Draining);
@@ -588,7 +618,7 @@ mod tests {
         fail(&mut ledger, ROOT, &required("a"));
         ledger.halt(RunHalt::Time).unwrap();
         assert_eq!(ledger.halt, None);
-        assert_eq!(ledger.stop_reason(ROOT, Stage::Epilogue, true), None);
+        assert_eq!(ledger.stop_reason(ROOT, &epilogue("t"), true), None);
         assert_eq!(ledger.exit(), PlanExit::ShortCircuit { task: "a".into() });
     }
 
@@ -600,9 +630,9 @@ mod tests {
         fail(&mut ledger, ROOT, &required("a"));
         ledger.halt(RunHalt::Time).unwrap();
         assert_eq!(ledger.halt, Some(RunHalt::Budget));
-        assert_eq!(ledger.stop_reason(ROOT, Stage::Iteration, false), None);
+        assert_eq!(ledger.stop_reason(ROOT, &required("t"), false), None);
         assert_eq!(
-            ledger.stop_reason(ROOT, Stage::Iteration, true),
+            ledger.stop_reason(ROOT, &required("t"), true),
             Some(BlockedReason::BudgetCeiling)
         );
         assert_eq!(ledger.stop(ROOT), Some(BlockedReason::BudgetCeiling));
@@ -621,7 +651,7 @@ mod tests {
         fail(&mut ledger, outer, &required("b"));
         for frame in [outer, inner] {
             assert_eq!(
-                ledger.stop_reason(frame, Stage::Iteration, false),
+                ledger.stop_reason(frame, &required("t"), false),
                 failed_on("a")
             );
         }
@@ -679,13 +709,13 @@ mod tests {
         fail(&mut ledger, outer, &required("a"));
         ledger.complete(outer, completion("a")).unwrap();
         for frame in [ensure, inside] {
-            assert_eq!(ledger.stop_reason(frame, Stage::Iteration, true), None);
+            assert_eq!(ledger.stop_reason(frame, &required("t"), true), None);
             assert_eq!(ledger.stop(frame), None);
             assert!(!ledger.concluded(frame));
         }
         for frame in [catch, below_catch] {
             assert_eq!(
-                ledger.stop_reason(frame, Stage::Iteration, false),
+                ledger.stop_reason(frame, &required("t"), false),
                 failed_on("a")
             );
             assert!(ledger.concluded(frame));
@@ -700,17 +730,17 @@ mod tests {
         ledger.halt(RunHalt::Budget).unwrap();
         for frame in [catch, below_catch] {
             assert_eq!(
-                ledger.stop_reason(frame, Stage::Iteration, false),
+                ledger.stop_reason(frame, &required("t"), false),
                 Some(BlockedReason::BudgetCeiling),
                 "the cost ceiling blocks every catch task"
             );
         }
-        assert_eq!(ledger.stop_reason(ensure, Stage::Iteration, false), None);
+        assert_eq!(ledger.stop_reason(ensure, &required("t"), false), None);
         assert_eq!(
-            ledger.stop_reason(ensure, Stage::Iteration, true),
+            ledger.stop_reason(ensure, &required("t"), true),
             Some(BlockedReason::BudgetCeiling)
         );
-        assert_eq!(ledger.stop_reason(outer, Stage::Iteration, false), None);
+        assert_eq!(ledger.stop_reason(outer, &required("t"), false), None);
     }
 
     #[test]
@@ -809,14 +839,67 @@ mod tests {
     fn the_cost_ceiling_holds_only_what_can_spend_and_the_clock_holds_everything() {
         let mut on_result = |_: &Task, _: &TaskResult| {};
         let mut ledger = fresh(1.0, &mut on_result);
-        assert_eq!(ledger.ceiling_reached(None, true), None);
+        let t = required("t");
+        assert_eq!(ledger.ceiling_reached(None, ROOT, &t, true), None);
         ledger.spent = 1.0;
-        assert_eq!(ledger.ceiling_reached(None, true), Some(RunHalt::Budget));
-        assert_eq!(ledger.ceiling_reached(None, false), None);
         assert_eq!(
-            ledger.ceiling_reached(Some(Duration::ZERO), false),
+            ledger.ceiling_reached(None, ROOT, &t, true),
+            Some(RunHalt::Budget)
+        );
+        assert_eq!(ledger.ceiling_reached(None, ROOT, &t, false), None);
+        assert_eq!(
+            ledger.ceiling_reached(Some(Duration::ZERO), ROOT, &t, false),
             Some(RunHalt::Time)
         );
+    }
+
+    #[test]
+    fn the_dispatch_ceiling_stops_all_but_ensure_and_epilogue_tasks() {
+        let task = |v| serde_json::from_value::<Task>(v).unwrap();
+        let (tidy, pay) = (task(command("tidy", &[])), task(agent("pay", &[])));
+        let nested_block = task(block("n", &[], serde_json::json!([command("x", &[])])));
+        let mut on_result = |_: &Task, _: &TaskResult| {};
+        let mut ledger = fresh(1.0, &mut on_result);
+        let outer = nested(&mut ledger, ROOT);
+        let ensure = handler(&mut ledger, outer, Section::Ensure);
+        let inside = nested(&mut ledger, ensure);
+        let catch = handler(&mut ledger, outer, Section::Catch);
+        ledger.dispatch_ceiling = 2;
+        assert!(ledger.fits(2) && !ledger.fits(3));
+        assert_eq!(ledger.ceiling_reached(None, ROOT, &tidy, false), None);
+        ledger.dispatches = 2;
+        assert!(ledger.fits(0) && !ledger.fits(1));
+        assert_eq!(
+            ledger.ceiling_reached(None, ROOT, &tidy, false),
+            Some(RunHalt::Dispatch)
+        );
+        assert_eq!(ledger.ceiling_reached(None, ensure, &pay, true), None);
+        assert_eq!(
+            ledger.ceiling_reached(None, ensure, &nested_block, false),
+            Some(RunHalt::Dispatch)
+        );
+        ledger
+            .overrun(
+                Stage::Iteration,
+                Overrun {
+                    dispatch: true,
+                    ..Overrun::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(ledger.halt, Some(RunHalt::Dispatch));
+        assert_eq!(ledger.exit(), PlanExit::DispatchesExceeded);
+        let reached = Some(BlockedReason::DispatchCeiling);
+        assert!(!ledger.capped(ensure, &tidy) && !ledger.capped(ensure, &pay));
+        assert!(!ledger.capped(ROOT, &epilogue("notify")));
+        assert_eq!(ledger.task_stop(ensure, &tidy, false), None);
+        assert_eq!(ledger.task_stop(ensure, &pay, true), None);
+        assert_eq!(ledger.task_stop(ROOT, &epilogue("notify"), false), None);
+        assert_eq!(ledger.task_stop(ensure, &nested_block, false), reached);
+        assert_eq!(ledger.task_stop(inside, &tidy, false), reached);
+        assert_eq!(ledger.task_stop(catch, &tidy, false), reached);
+        assert_eq!(ledger.task_stop(outer, &tidy, false), reached);
+        assert_eq!(ledger.task_stop(ROOT, &tidy, false), reached);
     }
 
     #[test]
@@ -824,13 +907,36 @@ mod tests {
         let mut on_result = |_: &Task, _: &TaskResult| {};
         let mut ledger = fresh(1.0, &mut on_result);
         let killed = Overrun {
-            budget: false,
             time: true,
+            ..Overrun::default()
         };
         ledger.overrun(Stage::Epilogue, killed).unwrap();
         assert_eq!(ledger.halt, None);
         ledger.overrun(Stage::Iteration, killed).unwrap();
         assert_eq!(ledger.halt, Some(RunHalt::Time));
+    }
+
+    #[test]
+    fn replay_restores_a_stop_on_the_dispatch_ceiling() {
+        let valid = plan(serde_json::json!([command("a", &[])]))
+            .validate()
+            .unwrap();
+        let prior = Prior {
+            results: BTreeMap::from([(
+                "a".into(),
+                TaskResult {
+                    blocked: Some(BlockedReason::DispatchCeiling),
+                    ..TaskResult::undispatched(TaskStatus::Blocked, "dispatch ceiling reached")
+                },
+            )]),
+            order: vec!["a".into()],
+            ..Prior::default()
+        };
+        let mut on_result = |_: &Task, _: &TaskResult| {};
+        let mut ledger = fresh(1.0, &mut on_result);
+        ledger.replay(&valid, &prior, false).unwrap();
+        assert_eq!(ledger.halt, Some(RunHalt::Dispatch));
+        assert_eq!(ledger.exit(), PlanExit::DispatchesExceeded);
     }
 
     #[test]

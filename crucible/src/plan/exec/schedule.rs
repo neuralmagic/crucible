@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
 use crate::plan::attempt::BatchItem;
-use crate::plan::exec::dispatch::{run_batch_with_retries, run_one};
+use crate::plan::exec::dispatch::{Exempt, Held, run_batch_with_retries, run_one};
 use crate::plan::exec::fanout::{dispatch_node, per_element_deps, settle_stopped};
 use crate::plan::exec::frame::{
     FrameId, Opened, ROOT, decision_failed, open_decision, poll_decision, settled_event,
@@ -121,9 +121,16 @@ impl<'p, 'c> Schedule<'p, 'c> {
         self.loop_at(f, t, ledger).is_none() && ledger.eligible(f, t, t.task.spends())
     }
 
+    fn held(&self, f: FrameId, t: &Task, ledger: &RunLedger<'p, '_>) -> Held {
+        Held {
+            graced: self.eligible(f, t, ledger),
+            capped: ledger.capped(f, t),
+        }
+    }
+
     fn stopped(&self, f: FrameId, t: &Task, ledger: &RunLedger<'p, '_>) -> Option<BlockedReason> {
         match self.loop_at(f, t, ledger) {
-            Some(body) => ledger.stop_reason(f, t.stage, body.spends()),
+            Some(body) => ledger.stop_reason(f, t, body.spends()),
             None => ledger.task_stop(f, t, t.task.spends()),
         }
     }
@@ -279,6 +286,11 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 return Ok(Walk::On);
             }
         }
+        if ledger.capped(f, t) && !ledger.fits(1) {
+            ledger.halt(RunHalt::Dispatch)?;
+            ledger.blocked(f, t, BlockedReason::DispatchCeiling, Settles::Node)?;
+            return Ok(Walk::On);
+        }
         if t.block().is_some() {
             if !dispatch.is_empty() {
                 return Ok(Walk::Stop);
@@ -291,6 +303,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
         } = &t.task
         {
             ledger.machine(f, &t.name)?.advance(TaskEvent::Dispatched)?;
+            ledger.dispatches += 1;
             let run = RunEvidence {
                 spent_usd: ledger.spent,
                 elapsed_secs: ledger.clock.elapsed().as_secs(),
@@ -469,12 +482,10 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 // declaration order regardless of completion order, so the event stream
                 // stays deterministic.
                 let mut runs: Vec<Task> = Vec::with_capacity(dispatch.len());
-                let mut graced = BTreeSet::new();
+                let mut exempt = Exempt::default();
                 for &(f, t) in dispatch {
                     let run = ledger.frame(f)?.named(t).into_owned();
-                    if self.eligible(f, t, ledger) {
-                        graced.insert(run.name.clone());
-                    }
+                    exempt.hold(&run.name, self.held(f, t, ledger));
                     runs.push(run);
                 }
                 let batch: Vec<BatchItem<'_>> = runs
@@ -487,7 +498,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
                     })
                     .collect();
                 let (batch_results, overrun) =
-                    run_batch_with_retries(batch, cfg, runner, ledger, graced);
+                    run_batch_with_retries(batch, cfg, runner, ledger, &exempt);
                 let stage = dispatch.first().map_or(Stage::Iteration, |(_, t)| t.stage);
                 ledger.overrun(stage, overrun)?;
                 for ((f, t), (run, result, event)) in dispatch.iter().zip(batch_results) {
@@ -539,6 +550,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
             }
             TaskKind::TopK { k, direction } => {
                 ledger.machine(f, &t.name)?.advance(TaskEvent::Dispatched)?;
+                ledger.dispatches += 1;
                 let reduced = reduce_top_k(&inputs, *k, *direction);
                 let event = if reduced.status == TaskStatus::Pass {
                     TaskEvent::Passed
@@ -552,6 +564,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 decider: Decider::Output { task: source },
             } => {
                 ledger.machine(f, &t.name)?.advance(TaskEvent::Dispatched)?;
+                ledger.dispatches += 1;
                 let decided = match declared_questions(&t.name, questions) {
                     Ok(questions) => decide_from_output(&inputs, &questions, source),
                     Err(e) => measured_failure(e.to_string()),
@@ -573,8 +586,8 @@ impl<'p, 'c> Schedule<'p, 'c> {
             | TaskKind::Report { .. }
             | TaskKind::Call { .. }
             | TaskKind::Engine { .. } => {
-                let graced = self.eligible(f, t, ledger);
-                let dispatched = run_one(&run, inputs, cfg, runner, ledger, graced);
+                let held = self.held(f, t, ledger);
+                let dispatched = run_one(&run, inputs, cfg, runner, ledger, held);
                 if dispatched.0.attempts > 0 {
                     ledger.machine(f, &t.name)?.advance(TaskEvent::Dispatched)?;
                 }

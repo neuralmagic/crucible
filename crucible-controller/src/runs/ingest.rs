@@ -344,8 +344,10 @@ fn blocked_cause(blocked: &TaskBlocked, note: &str) -> String {
         (BlockedReasonKind::RequiredTaskFailed, None) => "a required task failed".to_string(),
         (BlockedReasonKind::BudgetCeiling, _) => "budget ceiling reached".to_string(),
         (BlockedReasonKind::WallClockCeiling, _) => "wall-clock ceiling reached".to_string(),
+        (BlockedReasonKind::DispatchCeiling, _) => "dispatch ceiling reached".to_string(),
         (BlockedReasonKind::DependencyDidNotPass, _) => "dependency did not pass".to_string(),
         (BlockedReasonKind::StagingRefused, _) => format!("staging refused: {}", note.trim()),
+        (BlockedReasonKind::Unknown, _) => "a reason this controller does not know".to_string(),
     };
     format!("blocked: {why}")
 }
@@ -1313,6 +1315,22 @@ mod tests {
             5
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_task_the_dispatch_ceiling_blocked_names_it_and_an_unknown_reason_still_reads() {
+        for (reason, want) in [
+            ("dispatch_ceiling", "scan blocked: dispatch ceiling reached"),
+            (
+                "operator_veto",
+                "scan blocked: a reason this controller does not know",
+            ),
+        ] {
+            let log = format!(
+                r#"{{"v":1,"kind":"task_result","task":"scan","status":"blocked","iter":0,"note":"","blocked":{{"reason":"{reason}"}}}}"#
+            );
+            assert_eq!(parse_session(&log).failure_cause().as_deref(), Some(want));
+        }
     }
 
     #[test]

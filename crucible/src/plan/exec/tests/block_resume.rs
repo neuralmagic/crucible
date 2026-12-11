@@ -387,6 +387,7 @@ fn with_shutdown(log: &str) -> String {
     let shutdown = SessionEvent::Shutdown {
         outcome: "finished".into(),
         reason: "completed".into(),
+        dispatches: None,
     };
     format!("{log}{}\n", crucible_contract::session::encode(&shutdown))
 }

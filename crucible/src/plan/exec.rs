@@ -11,15 +11,15 @@
 //! admitted against the ceilings as it starts; the cost ceiling stops only work that can spend.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::crucible::Direction;
 use crate::deadline::RunCeiling;
 use crate::diagram::IllegalTransition;
+use crate::plan::exec::engine_settled::{decide_from_output, reduce_top_k};
 use crate::plan::exec::fanout::instance_task;
 use crate::plan::exec::frame::ROOT;
 use crate::plan::exec::halt::RunHalt;
@@ -37,15 +37,13 @@ use crate::plan::ir::{
 use crate::plan::machine::{BlockedReason, PlanEvent, TaskEvent, TaskMachine, TaskState};
 use crate::plan::task_runner::TaskRunner;
 use crucible_contract::TransportCause;
-use crucible_contract::decision::{
-    Answer, Decision, Label, NOUL_NO, NOUL_YES, Question, QuestionId,
-};
 use crucible_contract::inference::{InferenceRole, ResolvedInference};
 use crucible_contract::path::{Blocks, Key, TaskPath, count_spend};
 use crucible_contract::session::{TaskRepair, TaskStatus};
 
 mod block;
 mod dispatch;
+mod engine_settled;
 mod fanout;
 mod frame;
 mod halt;
@@ -56,6 +54,7 @@ mod revise;
 mod run_ledger;
 pub mod runnable;
 mod schedule;
+pub mod transient;
 
 /// What the substrate can measure. Missing caps truncate the plan fail-closed.
 #[derive(Clone, Debug, Default)]
@@ -110,9 +109,13 @@ pub struct ExecCfg<'a> {
     pub run_inputs: Option<&'a BTreeMap<TaskName, Value>>,
     pub calls: Option<&'a crate::plan::call_run::Controller>,
     pub ensure_grace: Duration,
+    pub dispatch_ceiling: NonZeroU64,
+    pub pause: &'a dyn crate::plan::exec::transient::Pause,
 }
 
 pub const DEFAULT_ENSURE_GRACE: Duration = Duration::from_secs(300);
+
+pub const DEFAULT_DISPATCH_CEILING: NonZeroU64 = NonZeroU64::MIN.saturating_add(9_999);
 
 impl Default for ExecCfg<'_> {
     fn default() -> Self {
@@ -130,6 +133,8 @@ impl Default for ExecCfg<'_> {
             run_inputs: None,
             calls: None,
             ensure_grace: DEFAULT_ENSURE_GRACE,
+            dispatch_ceiling: DEFAULT_DISPATCH_CEILING,
+            pause: &crate::plan::exec::transient::Sleep,
         }
     }
 }
@@ -157,6 +162,7 @@ pub struct Prior {
     pub calls: BTreeMap<crate::plan::call_run::CallKey, crucible_contract::calls::CallId>,
     pub frames: BTreeMap<TaskName, String>,
     pub blocks: Blocks,
+    pub dispatches: u64,
 }
 
 impl Prior {
@@ -358,6 +364,7 @@ pub enum PlanExit {
     BudgetExceeded,
     /// The wall-clock ceiling was reached; undispatched tasks were blocked.
     TimeExceeded,
+    DispatchesExceeded,
     CompletedEarly {
         task: TaskName,
         reason: Option<String>,
@@ -371,7 +378,9 @@ impl PlanExit {
     pub fn shutdown_token(&self) -> &'static str {
         match self {
             PlanExit::Completed => "finished",
-            PlanExit::BudgetExceeded | PlanExit::TimeExceeded => "budget",
+            PlanExit::BudgetExceeded | PlanExit::TimeExceeded | PlanExit::DispatchesExceeded => {
+                "budget"
+            }
             PlanExit::Truncated { .. } | PlanExit::ShortCircuit { .. } => "error",
             PlanExit::CompletedEarly { .. } => "complete",
         }
@@ -383,6 +392,7 @@ pub struct PlanOutcome {
     pub exit: PlanExit,
     pub spent_usd: f64,
     pub results: BTreeMap<TaskName, TaskResult>,
+    pub dispatches: u64,
 }
 
 /// Execute a plan; report each terminal result in dispatch order.
@@ -414,6 +424,7 @@ pub fn execute(
         cfg.wall_clock
             .and_then(|ceiling| RunCeiling::after(clock.started, ceiling, clock.before)),
         cfg.ensure_grace,
+        cfg.dispatch_ceiling.get(),
         cfg.files,
         &mut on_result,
     );
@@ -437,6 +448,7 @@ pub fn execute(
             exit: PlanExit::Truncated { task: t },
             spent_usd: 0.0,
             results: ledger.into_results()?,
+            dispatches: 0,
         });
     }
     ledger.plan.advance(PlanEvent::Started)?;
@@ -448,6 +460,7 @@ pub fn execute(
             .map(|(name, r)| (name, r.clone()))
             .collect();
         ledger.spent = prior.spent_usd();
+        ledger.dispatches = prior.dispatches;
         ledger.rows = prior.results.keys().cloned().collect();
         ledger.replay(plan, prior, cfg.early_completion)?;
         if ledger.spent > ledger.budget {
@@ -461,6 +474,7 @@ pub fn execute(
     let ceiling = ledger.halt.is_some();
     let completed = ledger.concluded(ROOT);
     let spent_usd = ledger.spent;
+    let dispatches = ledger.dispatches;
     let results = ledger.into_results()?;
     let valid = !ceiling
         && matches!(exit, PlanExit::Completed | PlanExit::CompletedEarly { .. })
@@ -473,6 +487,7 @@ pub fn execute(
         exit,
         spent_usd,
         results,
+        dispatches,
     })
 }
 
@@ -757,8 +772,6 @@ pub fn emits_violations(emits: &crate::plan::ir::Emits, value: &Value, echo: Ech
         .collect()
 }
 
-/// Engine-built-in fold: keep the k best inputs by their `score` field.
-/// Output: `{"kept": [{"task": ..., "score": ...}, ...]}`, best first.
 /// Why `t` settles not taken without dispatch, if it does. Every dependency holds a result.
 fn not_taken(
     t: &Task,
@@ -824,138 +837,11 @@ fn measured_failure(note: String) -> TaskResult {
     }
 }
 
-/// The deterministic decider: read one declared label per question from `source`'s output.
-fn decide_from_output(
-    inputs: &BTreeMap<TaskName, Value>,
-    questions: &BTreeMap<QuestionId, Question>,
-    source: &TaskName,
-) -> TaskResult {
-    let fail = |note: String| TaskResult {
-        status: TaskStatus::Fail,
-        attempts: 1,
-        cost_usd: 0.0,
-        output: None,
-        note: Some(note),
-        fanout: None,
-        blocked: None,
-        transport: None,
-        repairs: Vec::new(),
-    };
-    let Some(output) = inputs.get(source) else {
-        return fail(format!("source {source} contributed no output"));
-    };
-    let mut decision = BTreeMap::new();
-    for (id, question) in questions {
-        let is_score = matches!(
-            question.kind,
-            crucible_contract::decision::QuestionKind::Score { .. }
-        );
-        let raw = match output.get(id.as_str()) {
-            Some(Value::String(s)) => s.clone(),
-            Some(other @ Value::Bool(_)) if is_score => {
-                return fail(format!(
-                    "{source}.{id} is {other}, not one of the score's level labels"
-                ));
-            }
-            Some(Value::Bool(true)) => NOUL_YES.to_owned(),
-            Some(Value::Bool(false)) => NOUL_NO.to_owned(),
-            Some(other) => {
-                return fail(format!(
-                    "{source}.{id} is {other}, not a label string or boolean"
-                ));
-            }
-            None => return fail(format!("{source} emitted no field {id:?}")),
-        };
-        let label = match Label::new(raw) {
-            Ok(label) if question.resolves_to(&label) => label,
-            Ok(label) => {
-                return fail(format!(
-                    "{source}.{id} is {label:?}, which the question does not declare"
-                ));
-            }
-            Err(e) => return fail(format!("{source}.{id}: {e}")),
-        };
-        let probabilities = if label.is_uncertain() {
-            BTreeMap::new()
-        } else {
-            BTreeMap::from([(label.clone(), 1.0)])
-        };
-        let confidence = if label.is_uncertain() { 0.0 } else { 1.0 };
-        decision.insert(
-            id.clone(),
-            Answer {
-                score: question.level_score(&label),
-                label,
-                confidence,
-                probabilities,
-                labels: Vec::new(),
-                asked_as: None,
-                options: Vec::new(),
-            },
-        );
-    }
-    match serde_json::to_value(Decision(decision)) {
-        Ok(output) => TaskResult {
-            status: TaskStatus::Pass,
-            attempts: 1,
-            cost_usd: 0.0,
-            output: Some(output),
-            note: None,
-            fanout: None,
-            blocked: None,
-            transport: None,
-            repairs: Vec::new(),
-        },
-        Err(e) => fail(format!("encoding the decision: {e}")),
-    }
-}
-
-fn reduce_top_k(inputs: &BTreeMap<TaskName, Value>, k: u32, direction: Direction) -> TaskResult {
-    let mut scored: Vec<(&TaskName, f64)> = Vec::with_capacity(inputs.len());
-    for (name, v) in inputs {
-        match v.get("score").and_then(Value::as_f64) {
-            Some(s) if s.is_finite() => scored.push((name, s)),
-            _ => {
-                return TaskResult {
-                    status: TaskStatus::Fail,
-                    attempts: 1,
-                    cost_usd: 0.0,
-                    output: None,
-                    note: Some(format!("input {name} has no finite numeric `score` field")),
-                    fanout: None,
-                    blocked: None,
-                    transport: None,
-                    repairs: Vec::new(),
-                };
-            }
-        }
-    }
-    scored.sort_by(|a, b| match direction {
-        Direction::Lower => a.1.total_cmp(&b.1),
-        Direction::Higher => b.1.total_cmp(&a.1),
-    });
-    scored.truncate(k as usize);
-    let kept: Vec<Value> = scored
-        .iter()
-        .map(|(n, s)| serde_json::json!({"task": n.0, "score": s}))
-        .collect();
-    TaskResult {
-        status: TaskStatus::Pass,
-        attempts: 1,
-        cost_usd: 0.0,
-        output: Some(serde_json::json!({ "kept": kept })),
-        note: None,
-        fanout: None,
-        blocked: None,
-        transport: None,
-        repairs: Vec::new(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     mod block_resume;
     mod blocks;
+    mod ceiling;
     mod frames;
     mod golden;
     mod handler_resume;
@@ -963,7 +849,9 @@ mod tests {
     mod loops;
     mod mapped;
     mod stops;
+    mod transient;
 
+    use crate::crucible::Direction;
     use crate::deadline::{Bound, Deadline};
     use crate::plan::admission::{Admission, Lane, Refusal};
     use crate::plan::attempt::{Attempt, AttemptOutcome, BatchItem, TransportFailure};
@@ -976,7 +864,7 @@ mod tests {
         Decider, FILES_INPUT, ITEM_INPUT, OUTCOME_INPUT, PARAMS_INPUT, REVISION_INPUT, TaskKind,
     };
     use crate::plan::task_runner::Staged;
-    use crucible_contract::decision::CompiledQuestion;
+    use crucible_contract::decision::{CompiledQuestion, Label, Question, QuestionId};
     use crucible_contract::decision_request::OpenRequest;
 
     #[test]

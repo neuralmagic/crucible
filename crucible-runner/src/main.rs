@@ -77,6 +77,11 @@ struct RunArgs {
         help = "How long tasks in a block's ensure list that cannot spend may still run once the wall-clock ceiling falls (`0s`, `90s`, `5m`). Defaults to five minutes."
     )]
     ensure_grace: Option<crucible::duration::EnsureGrace>,
+    #[arg(
+        long,
+        help = "Most executions and block frames the run may start. Defaults to 10000."
+    )]
+    max_dispatches: Option<std::num::NonZeroU64>,
     /// Substrate capabilities (repeatable). `any`-needs tasks always run.
     #[arg(long = "cap")]
     caps: Vec<String>,
@@ -216,6 +221,7 @@ fn run(args: RunArgs) -> Result<()> {
                 wall_clock_raw: args.max_time.clone(),
             },
             ensure_grace: args.ensure_grace.map(crucible::duration::EnsureGrace::get),
+            max_dispatches: args.max_dispatches,
             resume: args.resume,
             variant: args.variant.clone(),
             rerun: args.rerun_of.map(|parent| Rerun {

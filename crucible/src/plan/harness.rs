@@ -662,7 +662,7 @@ fn repaired(
     budget_left: f64,
 ) -> Attempt {
     for round in 1..=task.repair {
-        attempt.outcome = attempt.outcome.settle_declared();
+        attempt.outcome = attempt.outcome.settle_declared(&task.task);
         let AttemptOutcome::Pass(output) = &attempt.outcome else {
             break;
         };

@@ -7,8 +7,8 @@ use serde_json::Value;
 use crate::diagram::IllegalTransition;
 use crate::plan::exec::block::{Opening, Start, finished, settled, start};
 use crate::plan::exec::fanout::{
-    fanout_items, fold_event, fold_instances, instance_gate, instance_task, per_element_deps,
-    status_for_instance,
+    fanout_items, fold_event, fold_instances, instance_gate, instance_task, past_ceiling,
+    per_element_deps, status_for_instance,
 };
 use crate::plan::exec::frame::{FrameId, Settling};
 use crate::plan::exec::handler;
@@ -37,6 +37,25 @@ pub(crate) fn open<'p>(
             return Ok(Walk::On);
         }
     };
+    let begun = |key: &ItemKey| {
+        let path = ledger
+            .frame(f)
+            .map(|frame| frame.path(&TaskName::instance(&t.name, key)));
+        schedule
+            .cfg
+            .prior
+            .zip(path.ok())
+            .is_some_and(|(prior, path)| prior.frames.contains_key(&path))
+    };
+    let results = ledger.results(f)?;
+    let fresh = keys
+        .iter()
+        .filter(|key| !results.contains_key(&TaskName::instance(&t.name, key)) && !begun(key))
+        .count();
+    if let Some(r) = past_ceiling(ledger, f, t, fresh) {
+        ledger.record(f, t, r, TaskEvent::FanoutPastCeiling, Settles::Node)?;
+        return Ok(Walk::On);
+    }
     ledger.machine(f, &t.name)?.advance(TaskEvent::FannedOut)?;
     let per_element = per_element_deps(&ledger.visible(schedule.plan, f)?, t);
     for key in &keys {
@@ -51,7 +70,7 @@ pub(crate) fn open<'p>(
             .prior
             .is_some_and(|prior| prior.frames.contains_key(&path));
         if !begun {
-            if let Some(reason) = ledger.stop_reason(f, t.stage, t.task.spends()) {
+            if let Some(reason) = ledger.stop_reason(f, t, t.task.spends()) {
                 let r = TaskResult::blocked(&reason);
                 ledger.record(f, &item, r, reason.event(), Settles::Item)?;
                 continue;

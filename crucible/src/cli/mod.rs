@@ -368,6 +368,11 @@ pub(crate) struct PlanRunArgs {
         help = "How long tasks in a block's ensure list that cannot spend may still run once the wall-clock ceiling falls (`0s`, `90s`, `5m`). Defaults to five minutes."
     )]
     pub ensure_grace: Option<crate::duration::EnsureGrace>,
+    #[arg(
+        long,
+        help = "Most executions and block frames the run may start. Defaults to 10000."
+    )]
+    pub max_dispatches: Option<std::num::NonZeroU64>,
     /// Substrate capabilities (repeatable). `any`-needs tasks always run.
     #[arg(long = "cap")]
     pub caps: Vec<String>,
@@ -855,6 +860,32 @@ mod tests {
                 "f.html",
             ])
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn plan_run_takes_a_dispatch_ceiling_above_zero() {
+        let ceiling = |extra: &[&str]| {
+            let argv = ["crucible", "plan", "run", "--file", "plan.json"]
+                .iter()
+                .chain(extra);
+            match Cli::try_parse_from(argv).map(|cli| cli.command) {
+                Ok(Some(Cmd::Plan {
+                    action: PlanAction::Run(args),
+                })) => Ok(args.max_dispatches.map(std::num::NonZeroU64::get)),
+                Ok(_) => panic!("plan run parses as its subcommand"),
+                Err(e) => Err(e.kind()),
+            }
+        };
+        assert_eq!(ceiling(&[]), Ok(None));
+        assert_eq!(ceiling(&["--max-dispatches", "40"]), Ok(Some(40)));
+        assert_eq!(
+            ceiling(&["--max-dispatches", "0"]),
+            Err(clap::error::ErrorKind::ValueValidation)
+        );
+        assert_eq!(
+            ceiling(&["--max-dispatches", "many"]),
+            Err(clap::error::ErrorKind::ValueValidation)
         );
     }
 

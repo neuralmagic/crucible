@@ -449,6 +449,7 @@ impl RunFold {
                 attempt,
                 estimate_usd,
                 at,
+                ..
             } => {
                 let attempt = Attempt {
                     number: attempt,
@@ -560,7 +561,9 @@ impl RunFold {
                 self.transcript.push(LogLine::dropped_output(&task, lines));
                 true
             }
-            SessionEvent::Shutdown { outcome, reason } => {
+            SessionEvent::Shutdown {
+                outcome, reason, ..
+            } => {
                 self.shutdown = Some(Shutdown { outcome, reason });
                 true
             }
