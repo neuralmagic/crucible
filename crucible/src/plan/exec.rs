@@ -689,10 +689,11 @@ pub fn execute(
                     break;
                 }
                 // Isolated: keep scanning for other ready isolated tasks to batch.
-            } else if t.isolation.is_some() {
+            } else if t.isolation.is_some() && t.over.is_none() {
                 dispatch.push(t);
             } else {
                 // A serial task is a barrier after the ready isolated prefix.
+                // So is a mapped node: its own instances are its batch.
                 break;
             }
         }
@@ -6416,6 +6417,45 @@ mod tests {
             "{:?}",
             runner.log
         );
+    }
+
+    #[test]
+    fn an_isolated_mapped_node_ready_behind_an_isolated_task_still_fans_out() {
+        let mut first = task("first", &["discover"], "any", true);
+        first.isolation = Some(Isolation::Worktree);
+        let mut node = mapped_node("audit", "discover", "targets", true);
+        node.isolation = Some(Isolation::Worktree);
+        let plan = valid(vec![task("discover", &[], "any", true), first, node], 5.0);
+        let mut runner = FanoutRunner::new(&["alpha", "beta"]);
+        let mut seen = Vec::new();
+        let out = execute(
+            &plan,
+            &any_substrate(),
+            ExecCfg::default(),
+            &mut runner,
+            |t, _| seen.push(t.name.0.clone()),
+        );
+        assert!(out.valid, "{:?}", out.results);
+        assert_eq!(
+            runner.log,
+            [
+                "run discover",
+                "settled discover true",
+                "run first",
+                "settled first true",
+                "batch of 2",
+                "run audit[alpha]",
+                "run audit[beta]",
+                "settled audit[alpha] true",
+                "settled audit[beta] true",
+            ]
+        );
+        assert_eq!(
+            seen,
+            ["discover", "first", "audit[alpha]", "audit[beta]", "audit"]
+        );
+        let fanout = out.results[&"audit".into()].fanout.clone().unwrap();
+        assert_eq!((fanout.instances, fanout.passed), (2, 2));
     }
 
     /// The batch path keeps a failing instance's object on its own row, and the fold still
