@@ -448,10 +448,7 @@ mod tests {
 
     #[test]
     fn a_real_runs_blocks_settle_its_verdict_on_its_root_rows() {
-        let fixture = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../crucible/tests/fixtures/blocks-session.jsonl"
-        ));
+        let fixture = include_str!("../../../crucible/tests/fixtures/blocks-session.jsonl");
         assert_eq!(verdict(fixture), Verdict::Valid);
         let failed: String = fixture
             .lines()

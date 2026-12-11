@@ -16396,10 +16396,7 @@ async fn rex_endpoints_enforce_cedar_ownership_and_refuse_anonymous(pool: PgPool
     Ok(())
 }
 
-const BLOCKS_SESSION: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../crucible/tests/fixtures/blocks-session.jsonl"
-));
+const BLOCKS_SESSION: &str = include_str!("../../../crucible/tests/fixtures/blocks-session.jsonl");
 
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn a_real_blocks_run_serves_its_graph_evidence_and_crux_views(pool: PgPool) -> Result<()> {

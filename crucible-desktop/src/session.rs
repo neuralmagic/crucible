@@ -749,7 +749,6 @@ impl RunFold {
         instance_slot(task, key)
     }
 
-    /// Spend across the plan's own tasks; covering rows (blocks, fan-outs) subsume their children.
     pub fn spent(&self) -> f64 {
         count_spend(
             self.tasks.iter().filter_map(|task| {

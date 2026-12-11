@@ -205,10 +205,7 @@ not json
 
     #[test]
     fn a_real_runs_blocks_fold_into_their_tasks_rounds_and_items() {
-        let session = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../crucible/tests/fixtures/blocks-session.jsonl"
-        ));
+        let session = include_str!("../../../crucible/tests/fixtures/blocks-session.jsonl");
         let graph = fold(session, "run-b", &ProgressGraph::default());
         let node = |id: &str| {
             graph
