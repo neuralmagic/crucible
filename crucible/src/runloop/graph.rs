@@ -1060,7 +1060,6 @@ fn wide_template(cfg: &WideConfig, prep: &Prepared, direction: Direction) -> Res
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         });
     }
@@ -1089,7 +1088,6 @@ fn wide_template(cfg: &WideConfig, prep: &Prepared, direction: Direction) -> Res
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         });
     }
@@ -1118,7 +1116,6 @@ fn wide_template(cfg: &WideConfig, prep: &Prepared, direction: Direction) -> Res
         timeout: None,
         history: None,
         repair: 0,
-        retry: None,
         optional: Vec::new(),
     });
     Plan {
@@ -2098,12 +2095,34 @@ mod tests {
     }
 
     fn assert_iteration_golden(case: &str, t: &RunTrace) {
-        let actual = serde_json::to_string_pretty(&serde_json::json!({
+        let record = serde_json::json!({
             "kinds": t.kinds,
             "events": t.plan_events,
-        }))
-        .unwrap()
-            + "\n";
+        });
+        let mut actual = String::from("{\n");
+        let map = record.as_object().unwrap();
+        for (idx, (key, val)) in map.iter().enumerate() {
+            let comma = if idx + 1 < map.len() { "," } else { "" };
+            let k = serde_json::to_string(key).unwrap();
+            match val {
+                serde_json::Value::Array(items) if !items.is_empty() => {
+                    actual.push_str(&format!("  {k}: [\n"));
+                    for (i, item) in items.iter().enumerate() {
+                        let c = if i + 1 < items.len() { "," } else { "" };
+                        actual.push_str(&format!(
+                            "    {}{c}\n",
+                            serde_json::to_string(item).unwrap()
+                        ));
+                    }
+                    actual.push_str(&format!("  ]{comma}\n"));
+                }
+                _ => actual.push_str(&format!(
+                    "  {k}: {}{comma}\n",
+                    serde_json::to_string(val).unwrap()
+                )),
+            }
+        }
+        actual.push_str("}\n");
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src/testdata/exec-golden")
             .join(format!("{case}.json"));

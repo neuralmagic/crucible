@@ -3,10 +3,9 @@
 use crucible_contract::decision::QuestionError;
 use crucible_contract::emits::{FieldType, FieldTypeError};
 
-use crate::plan::ir::limits::MAX_RETRY;
 use crate::plan::ir::{
-    FILES_INPUT, MAX_FANOUT_CEILING, MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING, Stage,
-    TRANSIENT_FIELD, TaskName, TaskNameError,
+    FILES_INPUT, MAX_FANOUT_CEILING, MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING, Stage, TaskName,
+    TaskNameError,
 };
 
 /// Everything [`Plan::validate`] can reject. Structural only: capability admission and
@@ -740,8 +739,6 @@ pub enum PlanError {
         block: String,
         field: String,
     },
-    #[error("task {task:?}: retry = {got} is outside 0..={MAX_RETRY}")]
-    RetryOutOfRange { task: String, got: u32 },
     #[error(
         "task {task:?} revises {target:?}, which is not in its list; a revise loop's body lies \
          in one list"
@@ -767,12 +764,8 @@ pub struct NeverAnswered {
     pub possible: Vec<String>,
 }
 
-fn reserved_use(field: &str) -> &'static str {
-    if field == TRANSIENT_FIELD {
-        "for an attempt that reached no verdict and asks to run again"
-    } else {
-        "for early completion and appears only on the attempt that ends the run"
-    }
+fn reserved_use(_field: &str) -> &'static str {
+    "for early completion and appears only on the attempt that ends the run"
 }
 
 impl PlanError {

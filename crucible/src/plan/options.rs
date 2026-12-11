@@ -54,7 +54,7 @@ fn option_list<'a>(
         .get(&TaskName(source.task.clone()))
         .ok_or_else(|| format!("options {source}: {} contributed no output", source.task))?;
     let output = match route.join {
-        Join::Finished => entry.get("output").unwrap_or(&Value::Null),
+        Join::Settled => entry.get("output").unwrap_or(&Value::Null),
         Join::All | Join::Passed => entry,
     };
     let field = output.get(&source.field).ok_or_else(|| {

@@ -6,7 +6,6 @@ use crucible_contract::emits::FieldType;
 
 use crate::plan::ir::block::{check_block, declared};
 use crate::plan::ir::error::PlanError;
-use crate::plan::ir::limits::MAX_RETRY;
 use crate::plan::ir::over::Over;
 use crate::plan::ir::scope::{Scope, check_placement};
 use crate::plan::ir::{
@@ -111,7 +110,7 @@ pub(crate) fn check_task(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
     if t.join == Join::Passed && t.depends_on.is_empty() {
         return Err(PlanError::JoinPassedWithoutDependencies { task: task() });
     }
-    if t.join == Join::Finished {
+    if t.join == Join::Settled {
         if t.depends_on.is_empty() {
             return Err(PlanError::JoinSettledWithoutDependencies { task: task() });
         }
@@ -359,10 +358,8 @@ pub(crate) fn check_task(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
             });
         }
     }
-    match (&t.over, t.max_fanout) {
-        (None, None) => {}
-        (None, Some(_)) => return Err(PlanError::FanoutWithoutOver { task: task() }),
-        (Some(Over::Ref(reference)), width) => {
+    if let Some(over) = &t.over {
+        if let Over::Ref(reference) = over {
             if !t.depends_on.contains(&reference.task) {
                 return Err(PlanError::OverNotADependency {
                     task: task(),
@@ -403,55 +400,40 @@ pub(crate) fn check_task(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
                     });
                 }
             }
-            if let Some(width) = width
-                && (width == 0 || width > MAX_FANOUT_CEILING)
-            {
-                return Err(PlanError::FanoutOutOfRange {
-                    task: task(),
-                    got: width,
-                });
-            }
-            if let Some(session) = &t.session {
-                return Err(PlanError::OverWithSession {
-                    task: task(),
-                    reference: reference.to_string(),
-                    session: session.clone(),
-                });
-            }
         }
-        (Some(over), width) => {
-            if let Some(width) = width
-                && (width == 0 || width > MAX_FANOUT_CEILING)
-            {
-                return Err(PlanError::FanoutOutOfRange {
-                    task: task(),
-                    got: width,
-                });
-            }
-            if let Some(Err(error)) = over.given() {
-                return Err(PlanError::OverItemsInvalid {
-                    task: task(),
-                    error,
-                });
-            }
-            if let (Some(width), Some(items)) = (width, over.given_len())
-                && items > width as usize
-            {
-                return Err(PlanError::OverExceedsMaxFanout {
-                    task: task(),
-                    over: over.to_string(),
-                    items,
-                    max: width,
-                });
-            }
-            if let Some(session) = &t.session {
-                return Err(PlanError::OverWithSession {
-                    task: task(),
-                    reference: over.to_string(),
-                    session: session.clone(),
-                });
-            }
+        if let Some(width) = t.max_fanout
+            && (width == 0 || width > MAX_FANOUT_CEILING)
+        {
+            return Err(PlanError::FanoutOutOfRange {
+                task: task(),
+                got: width,
+            });
         }
+        if let Some(Err(error)) = over.given() {
+            return Err(PlanError::OverItemsInvalid {
+                task: task(),
+                error,
+            });
+        }
+        if let (Some(width), Some(items)) = (t.max_fanout, over.given_len())
+            && usize::try_from(width).is_ok_and(|max| items > max)
+        {
+            return Err(PlanError::OverExceedsMaxFanout {
+                task: task(),
+                over: over.to_string(),
+                items,
+                max: width,
+            });
+        }
+        if let Some(session) = &t.session {
+            return Err(PlanError::OverWithSession {
+                task: task(),
+                reference: over.to_string(),
+                session: session.clone(),
+            });
+        }
+    } else if t.max_fanout.is_some() {
+        return Err(PlanError::FanoutWithoutOver { task: task() });
     }
     if !t.keyed.is_empty() && t.over.is_none() {
         return Err(PlanError::KeyedWithoutOver { task: task() });
@@ -540,14 +522,6 @@ pub(crate) fn check_task(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
             }
         }
     }
-    if let Some(retry) = t.retry
-        && retry > MAX_RETRY
-    {
-        return Err(PlanError::RetryOutOfRange {
-            task: task(),
-            got: retry,
-        });
-    }
     Ok(())
 }
 
@@ -556,7 +530,6 @@ mod tests {
     use serde_json::json;
 
     use crate::plan::ir::error::PlanError;
-    use crate::plan::ir::limits::MAX_RETRY;
     use crate::plan::ir::over::GivenItemError;
     use crate::plan::ir::scope::tests::{block, command, plan, refused, seed, with};
 
@@ -608,25 +581,6 @@ mod tests {
             PlanError::FanoutOutOfRange {
                 task: "each".into(),
                 got: 0,
-            }
-        );
-    }
-
-    #[test]
-    fn retry_is_bounded_by_the_engine_ceiling() {
-        for retry in [0, MAX_RETRY] {
-            plan(json!([with(command("a", &[]), json!({ "retry": retry }))]))
-                .validate()
-                .unwrap();
-        }
-        assert_eq!(
-            refused(json!([with(
-                command("a", &[]),
-                json!({"retry": MAX_RETRY + 1})
-            )])),
-            PlanError::RetryOutOfRange {
-                task: "a".into(),
-                got: MAX_RETRY + 1,
             }
         );
     }

@@ -179,7 +179,6 @@ fn task_knobs() -> Vec<Kwarg> {
         when_kwarg(),
         answers_kwarg(),
         otherwise_kwarg(),
-        blocks::retry_kwarg(),
     ]
 }
 
@@ -704,7 +703,6 @@ pub fn functions() -> Vec<Function> {
                 when_kwarg(),
                 answers_kwarg(),
                 otherwise_kwarg(),
-                blocks::retry_kwarg(),
             ],
         },
         Function {
@@ -758,7 +756,6 @@ pub fn functions() -> Vec<Function> {
                 when_kwarg(),
                 answers_kwarg(),
                 otherwise_kwarg(),
-                blocks::retry_kwarg(),
             ],
         },
         Function {
@@ -803,7 +800,6 @@ pub fn functions() -> Vec<Function> {
                 when_kwarg(),
                 answers_kwarg(),
                 otherwise_kwarg(),
-                blocks::retry_kwarg(),
             ],
         },
         Function {
@@ -1072,12 +1068,6 @@ pub fn reserved_result_fields() -> Vec<Reserved> {
             "str",
             "Why the run completed early, recorded with the shutdown. A task may not list it in \
              `emits`.",
-        ),
-        Reserved::new(
-            crate::plan::ir::TRANSIENT_FIELD,
-            "bool",
-            "Reserved for an attempt that reached no verdict and asks to run again. A task may \
-             not list it in `emits`.",
         ),
     ]
 }

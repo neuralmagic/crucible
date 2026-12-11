@@ -14,17 +14,15 @@ use starlark::{starlark_module, starlark_simple_value};
 use starlark_syntax::codemap::FileSpan;
 
 use crate::duration::TaskTimeout;
+use crate::plan::diag;
 use crate::plan::ir::block::{Block, Loop, every_task};
-use crate::plan::ir::{Emits, Join, NEEDS_ANY, Stage, Task, TaskKind};
-use crate::plan::starlark::authored::authored_join;
-use crate::plan::starlark::error::{CompileError, MAX_TASKS, Site};
-use crate::plan::starlark::fanout::{check_fanout, take_fanout, take_keyed};
+use crate::plan::ir::{Task, TaskKind};
+use crate::plan::starlark::error::{CompileError, Site};
 use crate::plan::starlark::values::{Selection, Subject, WhenSpec, resolve_output};
-use crate::plan::starlark::when::{field_predicate, take_when};
+use crate::plan::starlark::when::field_predicate;
 use crate::plan::starlark::{
-    CompileState, Result, Value, globals, imply_dependencies, isolation, take_bool_default,
-    take_declared_name, take_dependencies, take_optional_task_name, take_string_default,
-    take_value, task_list, wrong_type,
+    CompileState, Result, Value, dsl_task, globals, known_kwargs, take_declared_name,
+    take_optional_task_name, take_value, task_list, wrong_type,
 };
 
 pub(crate) const PLAYBOOK_FUNCTIONS: &[&str] = &["block", "loop"];
@@ -67,74 +65,45 @@ pub(crate) fn block_task(
     named: &mut BTreeMap<String, Value>,
     state: &CompileState,
 ) -> Result<Task> {
-    if let Some(legacy) = ["answers", "otherwise"]
-        .into_iter()
-        .find(|legacy| named.contains_key(*legacy))
-    {
+    let known = known_kwargs("block");
+    if let Some(unknown) = named.keys().find(|key| !known.contains(&key.as_str())) {
         return Err(CompileError::UnknownArgument {
             function: "block".to_owned(),
-            argument: legacy.to_owned(),
-            suggestion: None,
+            argument: unknown.clone(),
+            suggestion: diag::suggest(unknown, known.iter().copied()).map(str::to_owned),
         });
     }
     let name = take_declared_name(named, "name")?;
-    let body = match take_value(named, "tasks")? {
-        Value::List(items) => task_list("block", items)?,
-        _ => return Err(CompileError::BlockListNotTasks { argument: "tasks" }),
-    };
-    let catch = take_handlers(named, "catch")?;
-    let ensure = take_handlers(named, "ensure")?;
+    let body = take_task_list(named, "tasks", true)?;
+    let catch = take_task_list(named, "catch", false)?;
+    let ensure = take_task_list(named, "ensure", false)?;
     let result = take_optional_task_name(named, "result")?;
     let looping = match named.remove("loop") {
         None | Some(Value::None) => None,
         Some(Value::Loop(looping)) => Some(looping),
         Some(_) => return Err(wrong_type("loop", "loop(again = ...)")),
     };
-    let when = take_when(named, state, &name)?;
-    let (depends_on, optional) = take_dependencies(named, state, &name)?;
-    let (over, max_fanout) = take_fanout(named)?;
-    let mut task = Task {
-        task: TaskKind::Block(Block {
-            task: body,
-            catch,
-            ensure,
-            result,
-            looping,
-        }),
-        depends_on,
-        optional,
-        session: None,
-        needs: NEEDS_ANY.to_owned(),
-        required: take_bool_default(named, "required", true)?,
-        isolation: isolation(take_bool_default(named, "isolated", false)?),
-        join: authored_join(&take_string_default(named, "join", "all")?, state)?,
-        stage: Stage::Iteration,
-        emits: Emits::default(),
-        emits_files: Vec::new(),
-        over,
-        max_fanout,
-        keyed: take_keyed(named)?,
-        when,
-        revise: None,
-        timeout: None,
-        history: None,
-        repair: 0,
-        retry: None,
-        name,
-    };
-    imply_dependencies(&mut task, state);
-    check_fanout(&task)?;
-    if task.join == Join::Finished && task.depends_on.is_empty() {
-        return Err(CompileError::SettledJoinWithoutDependencies {
-            task: task.name.0.clone(),
-        });
-    }
-    Ok(task)
+    let kind = TaskKind::Block(Block {
+        task: body,
+        catch,
+        ensure,
+        result,
+        looping,
+    });
+    dsl_task(named, state, name, kind, None)
 }
 
-fn take_handlers(named: &mut BTreeMap<String, Value>, argument: &'static str) -> Result<Vec<Task>> {
+fn take_task_list(
+    named: &mut BTreeMap<String, Value>,
+    argument: &'static str,
+    required: bool,
+) -> Result<Vec<Task>> {
     match named.remove(argument) {
-        None | Some(Value::None) => Ok(Vec::new()),
+        None if required => Err(CompileError::MissingArgument {
+            argument: argument.to_owned(),
+        }),
+        None => Ok(Vec::new()),
+        Some(Value::None) if !required => Ok(Vec::new()),
         Some(Value::List(items)) => task_list("block", items),
         Some(_) => Err(CompileError::BlockListNotTasks { argument }),
     }
@@ -191,15 +160,25 @@ pub(crate) fn loop_value(named: &mut BTreeMap<String, Value>) -> Result<Value> {
     }))
 }
 
-pub(crate) fn each_task_mut(tasks: &mut [Task], visit: &mut dyn FnMut(&mut Task)) {
+pub(crate) fn each_task_mut(
+    tasks: &mut [Task],
+    prefix: &str,
+    visit: &mut dyn FnMut(&str, &mut Task) -> Result<()>,
+) -> Result<()> {
     for task in tasks.iter_mut() {
-        visit(task);
+        let path = if prefix.is_empty() {
+            task.name.0.clone()
+        } else {
+            format!("{prefix}/{}", task.name)
+        };
+        visit(&path, task)?;
         if let TaskKind::Block(block) = &mut task.task {
-            for list in [&mut block.task, &mut block.catch, &mut block.ensure] {
-                each_task_mut(list, visit);
+            for list in block.lists_mut() {
+                each_task_mut(list, &path, visit)?;
             }
         }
     }
+    Ok(())
 }
 
 pub(crate) fn each_list_mut(
@@ -209,40 +188,10 @@ pub(crate) fn each_list_mut(
     visit(tasks)?;
     for task in tasks.iter_mut() {
         if let TaskKind::Block(block) = &mut task.task {
-            for list in [&mut block.task, &mut block.catch, &mut block.ensure] {
+            for list in block.lists_mut() {
                 each_list_mut(list, visit)?;
             }
         }
-    }
-    Ok(())
-}
-
-pub(crate) fn task_at_mut<'a>(tasks: &'a mut [Task], path: &str) -> Option<&'a mut Task> {
-    let (head, rest) = match path.split_once('/') {
-        Some((head, rest)) => (head, Some(rest)),
-        None => (path, None),
-    };
-    let task = tasks.iter_mut().find(|task| task.name.0 == head)?;
-    let Some(rest) = rest else {
-        return Some(task);
-    };
-    let TaskKind::Block(block) = &mut task.task else {
-        return None;
-    };
-    let inner = rest.split('/').next().unwrap_or(rest);
-    let list = [&mut block.task, &mut block.catch, &mut block.ensure]
-        .into_iter()
-        .find(|list| list.iter().any(|task| task.name.0 == inner))?;
-    task_at_mut(list, rest)
-}
-
-pub(crate) fn count_tasks(tasks: &[Task]) -> Result<()> {
-    let count = every_task(tasks).len();
-    if count > MAX_TASKS {
-        return Err(CompileError::TooManyTasks {
-            function: "workflow".to_owned(),
-            count,
-        });
     }
     Ok(())
 }
@@ -711,53 +660,6 @@ workflow(type = "playbook", tasks = [a])
                 assert_refused_at(&source, needle, message);
             }
         }
-    }
-
-    #[test]
-    fn retry_compiles_on_a_task_and_is_refused_out_of_range_or_on_a_block() {
-        let compiled = compile(
-            r#"c = command(name = "c", run = "true", retry = 3)
-a = agent(name = "a", prompt = "p", retry = 0)
-plain = command(name = "plain", run = "true")
-inner = evaluate(name = "inner", run = "true", retry = 10)
-b = block(name = "b", tasks = [inner])
-workflow(type = "playbook", tasks = [c, a, plain, b])
-"#,
-        );
-        assert_eq!(json_of(&compiled, "c")["retry"], 3);
-        assert_eq!(json_of(&compiled, "a")["retry"], 0);
-        assert!(json_of(&compiled, "plain").get("retry").is_none());
-        assert_eq!(json_of(&compiled, "b/inner")["retry"], 10);
-
-        for (written, message) in [
-            ("retry = 11", "retry = 11 is outside 0..=10"),
-            ("retry = -1", "retry = -1 is outside 0..=10"),
-            ("retry = \"2\"", "\"retry\" must be an integer"),
-        ] {
-            let source = format!(
-                "c = command(name = \"c\", run = \"true\", {written})\nworkflow(type = \"playbook\", tasks = [c])\n"
-            );
-            assert_refused_at(&source, written, message);
-        }
-        let block = "x = command(name = \"x\", run = \"true\")\nb = block(name = \"b\", tasks = [x], retry = 1)\nworkflow(type = \"playbook\", tasks = [b])\n";
-        let report = crate::errors::report(&refused(block));
-        assert!(
-            report.contains("unknown argument \"retry\"") && report.contains("block()"),
-            "{report}"
-        );
-    }
-
-    #[test]
-    fn join_finished_and_join_settled_compile_to_one_graph() {
-        let source = |join: &str| {
-            format!(
-                "a = command(name = \"a\", run = \"true\")\nx = command(name = \"x\", run = \"true\")\nb = block(name = \"b\", depends_on = [a], tasks = [x], join = \"{join}\")\nc = command(name = \"c\", run = \"true\", depends_on = [b], join = \"{join}\")\nworkflow(type = \"playbook\", tasks = [a, b, c])\n"
-            )
-        };
-        let finished = compile(&source("finished"));
-        let settled = compile(&source("settled"));
-        assert_eq!(finished.canonical_json, settled.canonical_json);
-        assert_eq!(json_of(&finished, "b")["join"], "settled");
     }
 
     #[test]

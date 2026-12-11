@@ -428,13 +428,6 @@ fn evaluation_attempt(task: &Task, mut value: Value) -> Attempt {
             repairs: Vec::new(),
         };
     };
-    if let Some(failure) = crate::plan::attempt::transient(&value) {
-        return Attempt {
-            outcome: AttemptOutcome::Transport(failure),
-            cost_usd: 0.0,
-            repairs: Vec::new(),
-        };
-    }
     let Some(object) = value.as_object_mut() else {
         return Attempt::failed(0.0, "evaluate result must be a JSON object".to_string());
     };
@@ -562,7 +555,6 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         }
     }
@@ -590,7 +582,6 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         }
     }
@@ -1254,7 +1245,6 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         };
         let passed = run_plan(vec![evaluate("latency", 9.5)], None);
@@ -1293,7 +1283,6 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         };
         let over = run_plan(
@@ -1339,7 +1328,6 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         };
         let green = run_plan(vec![evaluate("green", r#"{"pass": true}"#)], None);
@@ -1374,7 +1362,6 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         };
         let out = run_plan(vec![task], None);
@@ -1420,7 +1407,6 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         };
         let mut r = ShellRunner {
@@ -1472,7 +1458,6 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         };
         let out = run_plan(vec![t], None);
@@ -1584,7 +1569,6 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         };
         let out = run_plan(
@@ -1632,7 +1616,6 @@ mod tests {
             history: Some(4),
             timeout: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         };
         let mut r = ShellRunner {
@@ -1715,7 +1698,6 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         };
         let measure = |name: &str, dep: &str| {
@@ -1751,7 +1733,6 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         };
         let out = run_plan(
@@ -2025,103 +2006,6 @@ mod tests {
             slow.note.as_deref(),
             Some("timed out: the task ran past its 0.3s limit")
         );
-    }
-
-    fn advisory(mut task: Task, retry: u32) -> Task {
-        task.required = false;
-        task.retry = Some(retry);
-        task
-    }
-
-    #[test]
-    fn a_process_reporting_transient_settles_preempted_whatever_its_exit_or_grade() {
-        let report = r#"echo '{"transient": true, "reason": "node drained", "pass": "maybe"}'"#;
-        let out = run_plan(
-            vec![
-                advisory(command("zero", report, &[]), 0),
-                advisory(command("nonzero", &format!("{report}; exit 3"), &[]), 0),
-                advisory(evaluate("graded", report, Some(1.0)), 0),
-                advisory(
-                    command(
-                        "complete",
-                        r#"echo '{"transient": true, "complete": true, "status": "pass"}'"#,
-                        &[],
-                    ),
-                    0,
-                ),
-            ],
-            None,
-        );
-        for name in ["zero", "nonzero", "graded", "complete"] {
-            let r = &out.results[&name.into()];
-            assert_eq!(
-                (r.status, r.attempts, r.transport),
-                (
-                    TaskStatus::Transport,
-                    1,
-                    Some(crucible_contract::TransportCause::Preempted)
-                ),
-                "{name}"
-            );
-            assert_eq!(r.output, None, "{name}");
-        }
-        assert_eq!(
-            out.results[&"zero".into()].note.as_deref(),
-            Some("transport retries exhausted (1 attempts): node drained")
-        );
-        assert_eq!(
-            out.results[&"complete".into()].note.as_deref(),
-            Some("transport retries exhausted (1 attempts): the attempt reached no verdict")
-        );
-        assert_eq!(out.exit, PlanExit::Completed);
-    }
-
-    #[test]
-    fn a_process_killed_at_its_timeout_is_not_transient_whatever_it_printed() {
-        let out = run_plan(
-            vec![limited(
-                command("hang", r#"echo '{"transient": true}'; sleep 30"#, &[]),
-                "0.3s",
-            )],
-            None,
-        );
-        let hang = &out.results[&"hang".into()];
-        assert_eq!((hang.status, hang.attempts), (TaskStatus::Fail, 1));
-        assert_eq!(hang.transport, None);
-    }
-
-    #[test]
-    fn a_process_that_reports_transient_once_reruns_and_passes() {
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("tried");
-        let cmd = format!(
-            r#"if [ -e {m} ]; then echo '{{"ok": 1}}'; else touch {m}; echo '{{"transient": true}}'; fi"#,
-            m = marker.display()
-        );
-        let plan = Plan {
-            version: 1,
-            reason: None,
-            budget: PlanBudget { usd: 1.0 },
-            params: std::collections::BTreeMap::new(),
-            tasks: vec![command("probe", &cmd, &[])],
-        }
-        .validate()
-        .unwrap();
-        let waits = crate::plan::exec::tests::transient::Skip::new();
-        let out = execute(
-            &plan,
-            &Substrate::default(),
-            ExecCfg {
-                pause: &waits,
-                ..ExecCfg::default()
-            },
-            &mut runner(),
-            |_, _| {},
-        );
-        let probe = &out.results[&"probe".into()];
-        assert_eq!((probe.status, probe.attempts), (TaskStatus::Pass, 2));
-        assert_eq!(probe.output, Some(serde_json::json!({"ok": 1})));
-        assert_eq!(waits.waits(), [30]);
     }
 
     #[test]

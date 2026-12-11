@@ -10,14 +10,14 @@ use serde_json::{Value, json};
 use crate::plan::admission::{Admission, Lane, Refusal};
 use crate::plan::attempt::{Attempt, AttemptOutcome, BatchItem, TransportFailure};
 use crate::plan::exec::tests::frames::{advisory, plan_of};
-use crate::plan::exec::tests::loops::{decide, looping};
+use crate::plan::exec::tests::loops::looping;
 use crate::plan::exec::tests::{
     Desk, ScriptRunner, agent, answered, any_substrate, approved, branching, broken, completes,
-    drafted, epilogue, execute, human_gated, human_substrate, joining, mapped_node, open,
-    passing_runner, rejected, reviewing, says_scheduler, spending, task, valid,
+    completing_cfg, drafted, epilogue, execute, human_gated, human_substrate, joining, mapped_node,
+    open, passing_runner, rejected, reviewing, says_scheduler, spending, task, valid,
 };
 use crate::plan::exec::{ExecCfg, Prior, Substrate};
-use crate::plan::ir::scope::tests::{agent as agent_value, block, command, with};
+use crate::plan::ir::scope::tests::{agent as agent_value, block, command, decide, with};
 use crate::plan::ir::{Isolation, Join, Task, TaskName, ValidPlan};
 use crate::plan::task_runner::{Staged, TaskRunner};
 use crucible_contract::TransportCause;
@@ -111,7 +111,8 @@ fn record(
     runner: &mut ScriptRunner,
 ) -> Recorded {
     let journal = tempfile::NamedTempFile::new().unwrap();
-    let mut results = Vec::new();
+    let default_files = cfg.files.is_none().then(|| runner.files());
+    let files = cfg.files.or(default_files.as_ref());
     let mut traced = Traced {
         inner: runner,
         trace: Vec::new(),
@@ -121,16 +122,11 @@ fn record(
         substrate,
         ExecCfg {
             journal: Some(journal.as_file()),
+            files,
             ..cfg
         },
         &mut traced,
         |t, r| {
-            results.push(json!({
-                "task": t.name.0,
-                "status": r.status.as_str(),
-                "attempts": r.attempts,
-                "blocked": r.blocked.as_ref().map(crate::plan::machine::BlockedReason::wire),
-            }));
             let event = crate::plan::session_events::task_result(
                 plan.plan().version,
                 0,
@@ -164,7 +160,6 @@ fn record(
             "valid": out.valid,
             "exit": format!("{:?}", out.exit),
             "spent_usd": out.spent_usd,
-            "on_result": results,
             "session_log": session_lines(&log),
             "runner": trace,
             "inputs": runs,
@@ -199,8 +194,50 @@ fn first_difference(expected: &str, actual: &str) -> String {
     }
 }
 
-fn assert_golden(case: &str, record: &Value) {
-    let actual = serde_json::to_string_pretty(record).unwrap() + "\n";
+fn golden_text(record: &Value) -> String {
+    let mut out = String::from("{\n");
+    let map = record.as_object().expect("golden record is a JSON object");
+    for (idx, (key, val)) in map.iter().enumerate() {
+        let comma = if idx + 1 < map.len() { "," } else { "" };
+        let k = serde_json::to_string(key).unwrap();
+        match val {
+            Value::Array(items) if !items.is_empty() => {
+                out.push_str(&format!("  {k}: [\n"));
+                for (i, item) in items.iter().enumerate() {
+                    let c = if i + 1 < items.len() { "," } else { "" };
+                    out.push_str(&format!(
+                        "    {}{c}\n",
+                        serde_json::to_string(item).unwrap()
+                    ));
+                }
+                out.push_str(&format!("  ]{comma}\n"));
+            }
+            Value::Object(entries) if !entries.is_empty() => {
+                out.push_str(&format!("  {k}: {{\n"));
+                for (i, (ek, ev)) in entries.iter().enumerate() {
+                    let c = if i + 1 < entries.len() { "," } else { "" };
+                    out.push_str(&format!(
+                        "    {}: {}{c}\n",
+                        serde_json::to_string(ek).unwrap(),
+                        serde_json::to_string(ev).unwrap()
+                    ));
+                }
+                out.push_str(&format!("  }}{comma}\n"));
+            }
+            _ => {
+                out.push_str(&format!(
+                    "  {k}: {}{comma}\n",
+                    serde_json::to_string(val).unwrap()
+                ));
+            }
+        }
+    }
+    out.push_str("}\n");
+    out
+}
+
+pub(crate) fn assert_golden(case: &str, record: &Value) {
+    let actual = golden_text(record);
     let path = golden_path(case);
     let golden = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("{case}: reading {}: {e}\n{actual}", path.display()));
@@ -212,7 +249,11 @@ fn assert_golden(case: &str, record: &Value) {
     );
 }
 
-fn check(
+fn check(case: &str, plan: &ValidPlan, r: &mut ScriptRunner) {
+    check_with(case, plan, &any_substrate(), ExecCfg::default(), r);
+}
+
+fn check_with(
     case: &str,
     plan: &ValidPlan,
     substrate: &Substrate,
@@ -294,26 +335,15 @@ fn resumable_runner() -> ScriptRunner {
 fn resume_from(case: &str, through: &str, remaining: fn(&mut ScriptRunner)) {
     let plan = resumable_plan();
     let mut live = resumable_runner();
-    let files = live.files();
-    let first = record(
-        &plan,
-        &any_substrate(),
-        ExecCfg {
-            files: Some(&files),
-            ..ExecCfg::default()
-        },
-        &mut live,
-    );
+    let first = record(&plan, &any_substrate(), ExecCfg::default(), &mut live);
     let kept = rows_from(&first.log, through);
     let prior: Prior = crate::plan::resume::fold(&kept, &plan, std::time::Duration::ZERO).unwrap();
     let mut resumed = resumable_runner();
     remaining(&mut resumed);
-    let files = resumed.files();
     let mut recorded = record(
         &plan,
         &any_substrate(),
         ExecCfg {
-            files: Some(&files),
             prior: Some(&prior),
             ..ExecCfg::default()
         },
@@ -355,17 +385,7 @@ mod tests {
         let mut r = ScriptRunner::new();
         r.on("lint-b", 1, blip, 0.0);
         r.on("lint-c", 1, broken, 0.0);
-        let files = r.files();
-        check(
-            "flat-isolated-batches",
-            &plan,
-            &any_substrate(),
-            ExecCfg {
-                files: Some(&files),
-                ..ExecCfg::default()
-            },
-            &mut r,
-        );
+        check("flat-isolated-batches", &plan, &mut r);
     }
 
     #[test]
@@ -392,17 +412,7 @@ mod tests {
             json!({"targets": ["alpha", "beta", "gamma"]}),
         );
         r.on("audit[beta]", 1, broken, 0.25);
-        let files = r.files();
-        check(
-            "mapped-nodes",
-            &plan,
-            &any_substrate(),
-            ExecCfg {
-                files: Some(&files),
-                ..ExecCfg::default()
-            },
-            &mut r,
-        );
+        check("mapped-nodes", &plan, &mut r);
     }
 
     #[test]
@@ -416,17 +426,7 @@ mod tests {
             10.0,
         );
         let mut r = ScriptRunner::new();
-        let files = r.files();
-        check(
-            "revise-first-round",
-            &plan,
-            &any_substrate(),
-            ExecCfg {
-                files: Some(&files),
-                ..ExecCfg::default()
-            },
-            &mut r,
-        );
+        check("revise-first-round", &plan, &mut r);
     }
 
     #[test]
@@ -442,17 +442,7 @@ mod tests {
         let mut r = ScriptRunner::new();
         r.rounds("author", &[drafted, drafted, drafted]);
         r.rounds("repro", &[rejected, rejected, approved]);
-        let files = r.files();
-        check(
-            "revise-rounds",
-            &plan,
-            &any_substrate(),
-            ExecCfg {
-                files: Some(&files),
-                ..ExecCfg::default()
-            },
-            &mut r,
-        );
+        check("revise-rounds", &plan, &mut r);
     }
 
     #[test]
@@ -470,17 +460,7 @@ mod tests {
         let mut r = ScriptRunner::new();
         r.rounds("author", &[drafted, drafted]);
         r.rounds("repro", &[rejected, rejected]);
-        let files = r.files();
-        check(
-            "revise-exhausted",
-            &plan,
-            &any_substrate(),
-            ExecCfg {
-                files: Some(&files),
-                ..ExecCfg::default()
-            },
-            &mut r,
-        );
+        check("revise-exhausted", &plan, &mut r);
     }
 
     #[test]
@@ -498,30 +478,18 @@ mod tests {
         );
         let mut r = ScriptRunner::new();
         r.on("b", 1, broken, 0.0);
-        let files = r.files();
-        check(
-            "epilogue",
-            &plan,
-            &any_substrate(),
-            ExecCfg {
-                files: Some(&files),
-                ..ExecCfg::default()
-            },
-            &mut r,
-        );
+        check("epilogue", &plan, &mut r);
     }
 
     #[test]
     fn parked_human_route() {
         let desk = Desk::scripted(vec![open(), open(), answered("approve")]);
         let mut r = passing_runner();
-        let files = r.files();
-        check(
+        check_with(
             "human-parked",
             &human_gated(None),
             &human_substrate(),
             ExecCfg {
-                files: Some(&files),
                 decisions: Some(&desk),
                 ..ExecCfg::default()
             },
@@ -533,17 +501,7 @@ mod tests {
     fn model_route() {
         let mut r = ScriptRunner::new();
         r.on("classify", 1, says_scheduler, 0.1);
-        let files = r.files();
-        check(
-            "model-route",
-            &branching(),
-            &any_substrate(),
-            ExecCfg {
-                files: Some(&files),
-                ..ExecCfg::default()
-            },
-            &mut r,
-        );
+        check("model-route", &branching(), &mut r);
     }
 
     #[test]
@@ -560,16 +518,11 @@ mod tests {
         );
         let mut r = ScriptRunner::new();
         r.rounds("b", &[completes]);
-        let files = r.files();
-        check(
+        check_with(
             "early-completion",
             &plan,
             &any_substrate(),
-            ExecCfg {
-                files: Some(&files),
-                early_completion: true,
-                ..ExecCfg::default()
-            },
+            completing_cfg(),
             &mut r,
         );
     }
@@ -592,17 +545,7 @@ mod tests {
         r.on("a", 1, || AttemptOutcome::Pass(json!({})), 0.4);
         r.on("b", 1, || AttemptOutcome::Pass(json!({})), 0.4);
         r.on("c", 1, || AttemptOutcome::Pass(json!({})), 0.4);
-        let files = r.files();
-        check(
-            "budget-halt",
-            &plan,
-            &any_substrate(),
-            ExecCfg {
-                files: Some(&files),
-                ..ExecCfg::default()
-            },
-            &mut r,
-        );
+        check("budget-halt", &plan, &mut r);
     }
 
     #[test]
@@ -620,17 +563,7 @@ mod tests {
         );
         let mut r = ScriptRunner::new();
         r.on("p", 1, broken, 0.0);
-        let files = r.files();
-        check(
-            "short-circuit",
-            &plan,
-            &any_substrate(),
-            ExecCfg {
-                files: Some(&files),
-                ..ExecCfg::default()
-            },
-            &mut r,
-        );
+        check("short-circuit", &plan, &mut r);
     }
 
     #[test]
@@ -659,17 +592,7 @@ mod tests {
         r.outputs.insert("search/a".into(), json!({"n": 2}));
         r.outputs.insert("search/b".into(), json!({"n": 3}));
         r.on("search/side", 1, broken, 0.0);
-        let files = r.files();
-        check(
-            "block-plain",
-            &plan,
-            &any_substrate(),
-            ExecCfg {
-                files: Some(&files),
-                ..ExecCfg::default()
-            },
-            &mut r,
-        );
+        check("block-plain", &plan, &mut r);
     }
 
     #[test]
@@ -706,17 +629,7 @@ mod tests {
             || AttemptOutcome::Pass(json!({"tried": 2})),
             0.5,
         );
-        let files = r.files();
-        check(
-            "block-loop",
-            &plan,
-            &any_substrate(),
-            ExecCfg {
-                files: Some(&files),
-                ..ExecCfg::default()
-            },
-            &mut r,
-        );
+        check("block-loop", &plan, &mut r);
     }
 
     #[test]
@@ -748,17 +661,7 @@ mod tests {
         r.outputs.insert("each[x]/a".into(), json!({"n": 1}));
         r.outputs.insert("each[y]/a".into(), json!({"n": 2}));
         r.on("each[y]/b", 1, broken, 0.0);
-        let files = r.files();
-        check(
-            "block-mapped",
-            &plan,
-            &any_substrate(),
-            ExecCfg {
-                files: Some(&files),
-                ..ExecCfg::default()
-            },
-            &mut r,
-        );
+        check("block-mapped", &plan, &mut r);
     }
 
     #[test]

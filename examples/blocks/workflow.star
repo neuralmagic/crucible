@@ -20,7 +20,7 @@ search = block(
     loop = loop(again = step.go, rounds = 5),
 )
 
-build = command(name = "build", run = "./task.sh build", retry = 1)
+build = command(name = "build", run = "./task.sh build")
 
 score = command(
     name = "score",
@@ -47,7 +47,6 @@ pick = command(
 submit = command(
     name = "submit",
     run = "./task.sh submit",
-    retry = 2,
     emits = {"job": "string"},
 )
 

@@ -65,11 +65,10 @@ pub const FILES_INPUT: &str = "files";
 pub const COMPLETE_FIELD: &str = "complete";
 /// The output field carrying an early completion's reason.
 pub const REASON_FIELD: &str = "reason";
-pub const TRANSIENT_FIELD: &str = "transient";
 /// The output field a failing or skipped task states its own reason in.
 pub const NOTE_FIELD: &str = "note";
 /// Output fields a task may not declare in `emits`.
-pub const RESERVED_OUTPUTS: [&str; 3] = [COMPLETE_FIELD, REASON_FIELD, TRANSIENT_FIELD];
+pub const RESERVED_OUTPUTS: [&str; 2] = [COMPLETE_FIELD, REASON_FIELD];
 
 /// Task identity: cache key component, wire label, UI label. Unique within a plan.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -461,7 +460,7 @@ impl Stage {
     }
 }
 
-/// How dependency outputs join into a task's inputs (`join = "all" | "passed" | "finished"`).
+/// How dependency outputs join into a task's inputs (`join = "all" | "passed" | "settled"`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Join {
@@ -476,8 +475,7 @@ pub enum Join {
     /// Dispatch once every dependency is terminal whatever it settled as, unless the run has
     /// halted, forwarding each one as an entry carrying its status, note, output, and whether
     /// a file set was staged for this consumer.
-    #[serde(rename = "settled", alias = "finished")]
-    Finished,
+    Settled,
 }
 
 impl Join {
@@ -485,7 +483,7 @@ impl Join {
         match self {
             Join::All => "all",
             Join::Passed => "passed",
-            Join::Finished => "settled",
+            Join::Settled => "settled",
         }
     }
 }
@@ -661,10 +659,6 @@ impl TaskKind {
     /// Whether a passing result of this kind may end a playbook run early: a command or evaluate
     /// task may, a model's output may not.
     pub fn may_complete_early(&self) -> bool {
-        matches!(self, TaskKind::Command { .. } | TaskKind::Evaluate { .. })
-    }
-
-    pub fn may_report_transient(&self) -> bool {
         matches!(self, TaskKind::Command { .. } | TaskKind::Evaluate { .. })
     }
 
@@ -911,8 +905,6 @@ pub struct Task {
     /// breaks its declared emits or files, within the attempt's deadline. Zero for none.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub repair: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry: Option<u32>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -1081,6 +1073,7 @@ pub struct TimeoutPastCeiling {
     pub ceiling: std::time::Duration,
 }
 
+#[derive(Clone)]
 pub struct ReviseLoop<'a> {
     pub reviewer: &'a Task,
     pub body: Vec<&'a Task>,
@@ -1268,7 +1261,6 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         }
     }
@@ -1421,7 +1413,7 @@ mod tests {
                 dependency: "fix".into(),
             }
         );
-        for join in [Join::Passed, Join::Finished] {
+        for join in [Join::Passed, Join::Settled] {
             let mut report = optional_on(agent("report", &["fix"]), &["fix"]);
             report.join = join;
             assert_eq!(
@@ -2318,7 +2310,6 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         };
         let err = plan(vec![t]).validate().unwrap_err();
@@ -2472,7 +2463,6 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         }
     }
@@ -3414,7 +3404,7 @@ emits = ["lines"]
     #[test]
     fn a_settled_join_needs_at_least_one_dependency() {
         let mut tip = agent("report", &[]);
-        tip.join = Join::Finished;
+        tip.join = Join::Settled;
         assert_eq!(
             plan(vec![tip]).validate().unwrap_err(),
             PlanError::JoinSettledWithoutDependencies {
@@ -3431,7 +3421,7 @@ emits = ["lines"]
         let settled = |kind: TaskKind| {
             let mut t = agent("tip", &["source"]);
             t.task = kind;
-            t.join = Join::Finished;
+            t.join = Join::Settled;
             let json = serde_json::to_string(&plan(vec![agent("source", &[]), t])).unwrap();
             Plan::from_json_str(&json)
                 .unwrap()
@@ -3479,7 +3469,7 @@ emits = ["lines"]
     #[test]
     fn a_required_settled_task_may_join_an_advisory_dependency() {
         let mut tip = agent("report", &["copy"]);
-        tip.join = Join::Finished;
+        tip.join = Join::Settled;
         assert!(plan(vec![advisory("copy", &[]), tip]).validate().is_ok());
     }
 
@@ -5303,7 +5293,6 @@ threshold = 1
 direction = "higher"
 depends_on = ["fix"]
 emits = { go = "boolean", score = "number" }
-retry = 2
 "#;
         let parsed = Plan::from_toml_str(authored).unwrap();
         let block = parsed.tasks[0].block().unwrap();
@@ -5322,7 +5311,6 @@ retry = 2
                 ..
             } if t == 1.0
         ));
-        assert_eq!(block.task[1].retry, Some(2));
         let json = serde_json::to_string(&parsed).unwrap();
         let text = toml::to_string(&parsed).unwrap();
         for back in [
@@ -5337,54 +5325,6 @@ retry = 2
             crate::plan::resume::plan_digest(
                 &Plan::from_json_str(&json).unwrap().validate().unwrap()
             )
-        );
-    }
-
-    #[test]
-    fn finished_and_settled_name_one_join_and_one_digest() {
-        assert_eq!(
-            serde_json::from_str::<Join>(r#""finished""#).unwrap(),
-            Join::Finished
-        );
-        assert_eq!(
-            serde_json::from_str::<Join>(r#""settled""#).unwrap(),
-            Join::Finished
-        );
-        assert_eq!(
-            serde_json::to_string(&Join::Finished).unwrap(),
-            r#""settled""#
-        );
-        assert_eq!(Join::Finished.as_str(), "settled");
-        let spelled = |join: &str| {
-            let text = format!(
-                "version = 1\n[budget]\nusd = 1.0\n[[task]]\nname = \"a\"\nkind = \"command\"\ncommand = \"true\"\n[[task]]\nname = \"b\"\nkind = \"command\"\ncommand = \"true\"\ndepends_on = [\"a\"]\njoin = \"{join}\"\n"
-            );
-            crate::plan::resume::plan_digest(
-                &Plan::from_toml_str(&text).unwrap().validate().unwrap(),
-            )
-        };
-        assert_eq!(spelled("finished"), spelled("settled"));
-        assert_ne!(spelled("finished"), spelled("all"));
-    }
-
-    #[test]
-    fn transient_is_a_reserved_output() {
-        assert!(RESERVED_OUTPUTS.contains(&TRANSIENT_FIELD));
-        let refused = plan(vec![emitting("done", &[], &[TRANSIENT_FIELD])])
-            .validate()
-            .unwrap_err();
-        assert_eq!(
-            refused,
-            PlanError::ReservedOutputField {
-                task: "done".into(),
-                field: TRANSIENT_FIELD.into(),
-            }
-        );
-        assert!(
-            refused
-                .to_string()
-                .contains("reserved for an attempt that reached no verdict"),
-            "{refused}"
         );
     }
 

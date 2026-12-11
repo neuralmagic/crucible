@@ -3,13 +3,13 @@
 use serde_json::{Value, json};
 
 use crate::plan::attempt::AttemptOutcome;
-use crate::plan::exec::tests::ScriptRunner;
-use crate::plan::exec::tests::frames::{advisory, broken, emitting, plan_of, run};
+use crate::plan::exec::tests::frames::{advisory, broken, emitting, failing_go, plan_of, run};
+use crate::plan::exec::tests::{ScriptRunner, completing_cfg};
 use crate::plan::exec::{ExecCfg, PlanExit};
 use crate::plan::ir::TaskName;
 use crate::plan::ir::limits::{PREV_INPUT, ROUND_INPUT};
-use crate::plan::ir::scope::tests::{agent, block, command, with};
-use crucible_contract::session::{SessionEvent, TaskStatus};
+use crate::plan::ir::scope::tests::{agent, block, command, decide, with};
+use crucible_contract::session::TaskStatus;
 
 pub(crate) fn looping(name: &str, deps: &[&str], body: Value, bounds: Value) -> Value {
     let mut spec = json!({"again": {"task": "decide", "field": "go"}});
@@ -20,10 +20,6 @@ pub(crate) fn looping(name: &str, deps: &[&str], body: Value, bounds: Value) -> 
         block(name, deps, body),
         json!({"loop": spec, "result": "decide"}),
     )
-}
-
-pub(crate) fn decide(deps: &[&str]) -> Value {
-    emitting(command("decide", deps), json!({"go": "boolean"}))
 }
 
 fn go(r: &mut ScriptRunner, path: &str, go: bool) {
@@ -78,7 +74,7 @@ fn a_loop_runs_rounds_while_again_holds_up_to_its_bound() {
             "tip",
         ]
     );
-    let search = &ran.out.results[&TaskName::from("search")];
+    let search = ran.row("search");
     assert_eq!(
         search.status,
         TaskStatus::Pass,
@@ -110,16 +106,8 @@ fn a_loop_runs_rounds_while_again_holds_up_to_its_bound() {
         !r.seen_values["tip"].contains_key(&TaskName::reserved(ROUND_INPUT)),
         "a task outside the loop gets no round"
     );
-    let started: Vec<String> = ran
-        .events()
-        .into_iter()
-        .filter_map(|event| match event {
-            SessionEvent::FrameStarted { task, .. } => Some(task),
-            _ => None,
-        })
-        .collect();
     assert_eq!(
-        started,
+        ran.frames_started(),
         ["search[round-1]", "search[round-2]", "search[round-3]"]
     );
     assert!(ran.out.valid);
@@ -170,12 +158,10 @@ fn a_failed_round_ends_the_loop_and_fails_the_block() {
     );
     assert_eq!(ran.status("search[round-2]"), Some(TaskStatus::Fail));
     assert_eq!(
-        ran.out.results[&TaskName::from("search[round-2]")]
-            .note
-            .as_deref(),
+        ran.row("search[round-2]").note.as_deref(),
         Some("required tasks failed: search[round-2]/work")
     );
-    let search = &ran.out.results[&TaskName::from("search")];
+    let search = ran.row("search");
     assert_eq!(search.status, TaskStatus::Fail);
     assert_eq!(
         search.note.as_deref(),
@@ -215,11 +201,7 @@ fn an_early_completion_ends_the_loop_with_its_round() {
         || AttemptOutcome::Pass(json!({"complete": true})),
         0.0,
     );
-    let cfg = ExecCfg {
-        early_completion: true,
-        ..ExecCfg::default()
-    };
-    let ran = run(&plan, cfg, &mut r);
+    let ran = run(&plan, completing_cfg(), &mut r);
     assert_eq!(
         ran.names(),
         [
@@ -574,11 +556,4 @@ fn again_never_holds_on_a_task_that_did_not_pass() {
         ]
     );
     assert_eq!(ran.status("search[round-1]/decide"), Some(TaskStatus::Fail));
-}
-
-fn failing_go() -> AttemptOutcome {
-    AttemptOutcome::Fail {
-        note: "measured".into(),
-        output: Some(json!({"go": true})),
-    }
 }

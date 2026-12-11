@@ -175,7 +175,6 @@ pub struct Admission<'j> {
     graced: BTreeSet<TaskName>,
     dispatch_ceiling: u64,
     uncapped: BTreeSet<TaskName>,
-    preempted: BTreeSet<TaskName>,
     width: NonZeroUsize,
     tally: Mutex<Tally>,
     /// Lanes on several threads append to the one journal; the shared buffer keeps their lines
@@ -279,7 +278,6 @@ impl<'j> Admission<'j> {
             graced: BTreeSet::new(),
             dispatch_ceiling: u64::MAX,
             uncapped: BTreeSet::new(),
-            preempted: BTreeSet::new(),
             width,
             tally: Mutex::new(Tally {
                 settled: spent,
@@ -321,10 +319,6 @@ impl<'j> Admission<'j> {
         }
     }
 
-    pub fn preempted(self, preempted: BTreeSet<TaskName>) -> Self {
-        Admission { preempted, ..self }
-    }
-
     pub fn dispatches(&self) -> u64 {
         self.tally().dispatches
     }
@@ -357,8 +351,7 @@ impl<'j> Admission<'j> {
             return Err(Refusal::WallClockCeiling);
         }
         let mut tally = self.tally();
-        let preempted = self.preempted.contains(&task.name);
-        let counts = lane.attempt == 1 || preempted;
+        let counts = lane.attempt == 1;
         if counts
             && !self.uncapped.contains(&task.name)
             && tally.dispatches >= self.dispatch_ceiling
@@ -386,7 +379,6 @@ impl<'j> Admission<'j> {
                 attempt: lane.attempt,
                 estimate_usd: estimate_usd(task, self.budget, self.width),
                 at: Some(stamp()),
-                preempted,
             },
             true,
         ) {
@@ -571,7 +563,6 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         }
     }
@@ -932,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn the_dispatch_ceiling_counts_first_and_preempted_attempts_and_refuses_only_capped_ones() {
+    fn the_dispatch_ceiling_counts_first_attempts_and_refuses_only_capped_ones() {
         use crucible_contract::session::{SessionEvent, decode};
 
         let journal = tempfile::NamedTempFile::new().unwrap();
@@ -949,8 +940,7 @@ mod tests {
         };
         let admission = Admission::new(1.0, 0.0, None, width(4))
             .journaled(Some(journal.as_file()))
-            .counted(1, 2, BTreeSet::from([TaskName::from("tidy")]))
-            .preempted(BTreeSet::from([TaskName::from("probe")]));
+            .counted(1, 2, BTreeSet::from([TaskName::from("tidy")]));
         let ran = |item: &BatchItem<'_>| admission.run(item, |_| costing(0.0)).err();
         assert_eq!(
             ran(&attempt(&again, 2)),
@@ -958,32 +948,26 @@ mod tests {
             "a plain retry does not count"
         );
         assert_eq!(admission.dispatches(), 1);
-        assert_eq!(ran(&attempt(&probe, 2)), None);
+        assert_eq!(ran(&one(&probe)), None);
         assert_eq!(admission.dispatches(), 2);
-        assert_eq!(ran(&attempt(&probe, 3)), Some(Refusal::DispatchCeiling));
         assert_eq!(ran(&one(&scan)), Some(Refusal::DispatchCeiling));
         assert_eq!(ran(&one(&tidy)), None, "an uncapped lane still counts");
         assert_eq!(admission.dispatches(), 3);
-        let started: Vec<(String, u32, bool)> = std::fs::read_to_string(journal.path())
+        let started: Vec<(String, u32)> = std::fs::read_to_string(journal.path())
             .unwrap()
             .lines()
             .filter_map(decode)
             .filter_map(|event| match event {
-                SessionEvent::TaskStarted {
-                    task,
-                    attempt,
-                    preempted,
-                    ..
-                } => Some((task, attempt, preempted)),
+                SessionEvent::TaskStarted { task, attempt, .. } => Some((task, attempt)),
                 _ => None,
             })
             .collect();
         assert_eq!(
             started,
             [
-                ("again".to_owned(), 2, false),
-                ("probe".to_owned(), 2, true),
-                ("tidy".to_owned(), 1, false),
+                ("again".to_owned(), 2),
+                ("probe".to_owned(), 1),
+                ("tidy".to_owned(), 1),
             ]
         );
     }
@@ -1025,7 +1009,6 @@ mod tests {
                         attempt,
                         estimate_usd,
                         at,
-                        preempted: false,
                     } => {
                         assert!(
                             at.as_deref()

@@ -188,8 +188,6 @@ pub struct PlanTaskWire {
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<PlanCallWire>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry: Option<u32>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub parent: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -424,7 +422,6 @@ pub enum TransportCause {
     Command,
     /// The orchestrator holding a human-decided route's request could not be reached.
     Orchestrator,
-    Preempted,
     /// A transport failure this engine does not classify further.
     #[serde(other)]
     Other,
@@ -553,8 +550,6 @@ pub enum SessionEvent {
         /// When the attempt started, RFC 3339 UTC. Absent from logs written before it was kept.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        preempted: bool,
     },
     FrameStarted {
         task: String,
@@ -1202,13 +1197,11 @@ mod tests {
             attempt: 1,
             estimate_usd: 0.5,
             at: None,
-            preempted: false,
         });
         assert!(
             !line.contains("\"at\""),
             "an absent time is left out: {line}"
         );
-        assert!(!line.contains("preempted"), "{line}");
     }
 
     #[test]
@@ -1404,14 +1397,6 @@ mod tests {
             attempt: 2,
             estimate_usd: 0.125,
             at: Some("2026-11-08T13:30:00.25Z".into()),
-            preempted: false,
-        });
-        assert_round_trips(SessionEvent::TaskStarted {
-            task: "audit[a]".into(),
-            attempt: 3,
-            estimate_usd: 0.0,
-            at: None,
-            preempted: true,
         });
     }
 
@@ -1599,18 +1584,6 @@ mod tests {
     }
 
     #[test]
-    fn a_preempted_cause_writes_its_own_token() {
-        assert_eq!(
-            serde_json::to_string(&TransportCause::Preempted).unwrap(),
-            "\"preempted\""
-        );
-        assert_eq!(
-            serde_json::from_str::<TransportCause>("\"preempted\"").unwrap(),
-            TransportCause::Preempted
-        );
-    }
-
-    #[test]
     fn a_transport_cause_this_reader_does_not_know_reads_as_other() {
         assert_eq!(
             serde_json::from_str::<TransportCause>("\"evicted\"").unwrap(),
@@ -1686,7 +1659,6 @@ mod tests {
             loop_again: "search/decide.go".into(),
             loop_rounds: Some(4),
             loop_duration: "2h".into(),
-            retry: Some(0),
             ..PlanTaskWire::default()
         };
         let inner = PlanTaskWire {
@@ -1709,7 +1681,6 @@ mod tests {
         };
         let line = encode(&event);
         for key in [
-            r#""retry":0"#,
             r#""result":"search/decide""#,
             r#""loop_again":"search/decide.go""#,
             r#""loop_rounds":4"#,

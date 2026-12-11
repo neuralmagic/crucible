@@ -1,249 +1,35 @@
 {
   "exit": "ShortCircuit { task: TaskName(\"p\") }",
   "inputs": [
-    {
-      "attempt": 1,
-      "inputs": {
-        "params": {}
-      },
-      "task": "a"
-    },
-    {
-      "attempt": 1,
-      "inputs": {
-        "a": {
-          "score": 1.0
-        },
-        "params": {}
-      },
-      "task": "p"
-    },
-    {
-      "attempt": 1,
-      "inputs": {
-        "a": {
-          "score": 1.0
-        },
-        "params": {}
-      },
-      "task": "q"
-    },
-    {
-      "attempt": 1,
-      "inputs": {
-        "outcome": {
-          "exit": "error",
-          "tasks": {
-            "a": {
-              "files": false,
-              "note": null,
-              "output": {
-                "score": 1.0
-              },
-              "status": "pass"
-            },
-            "p": {
-              "files": false,
-              "note": "measured",
-              "output": null,
-              "status": "fail"
-            },
-            "q": {
-              "files": false,
-              "note": null,
-              "output": {
-                "score": 1.0
-              },
-              "status": "pass"
-            },
-            "r": {
-              "files": false,
-              "note": "required task p failed",
-              "output": null,
-              "status": "blocked"
-            },
-            "s": {
-              "files": false,
-              "note": "required task p failed",
-              "output": null,
-              "status": "blocked"
-            }
-          }
-        },
-        "params": {}
-      },
-      "task": "report"
-    }
-  ],
-  "on_result": [
-    {
-      "attempts": 1,
-      "blocked": null,
-      "status": "pass",
-      "task": "a"
-    },
-    {
-      "attempts": 1,
-      "blocked": null,
-      "status": "fail",
-      "task": "p"
-    },
-    {
-      "attempts": 1,
-      "blocked": null,
-      "status": "pass",
-      "task": "q"
-    },
-    {
-      "attempts": 0,
-      "blocked": {
-        "reason": "required_task_failed",
-        "task": "p"
-      },
-      "status": "blocked",
-      "task": "r"
-    },
-    {
-      "attempts": 0,
-      "blocked": {
-        "reason": "required_task_failed",
-        "task": "p"
-      },
-      "status": "blocked",
-      "task": "s"
-    },
-    {
-      "attempts": 1,
-      "blocked": null,
-      "status": "pass",
-      "task": "report"
-    }
+    {"attempt":1,"inputs":{"params":{}},"task":"a"},
+    {"attempt":1,"inputs":{"a":{"score":1.0},"params":{}},"task":"p"},
+    {"attempt":1,"inputs":{"a":{"score":1.0},"params":{}},"task":"q"},
+    {"attempt":1,"inputs":{"outcome":{"exit":"error","tasks":{"a":{"files":false,"note":null,"output":{"score":1.0},"status":"pass"},"p":{"files":false,"note":"measured","output":null,"status":"fail"},"q":{"files":false,"note":null,"output":{"score":1.0},"status":"pass"},"r":{"files":false,"note":"required task p failed","output":null,"status":"blocked"},"s":{"files":false,"note":"required task p failed","output":null,"status":"blocked"}}},"params":{}},"task":"report"}
   ],
   "results": {
-    "a": {
-      "attempts": 1,
-      "cost_usd": 0.0,
-      "output": {
-        "score": 1.0
-      },
-      "status": "pass"
-    },
-    "p": {
-      "attempts": 1,
-      "cost_usd": 0.0,
-      "note": "measured",
-      "status": "fail"
-    },
-    "q": {
-      "attempts": 1,
-      "cost_usd": 0.0,
-      "output": {
-        "score": 1.0
-      },
-      "status": "pass"
-    },
-    "r": {
-      "attempts": 0,
-      "blocked": {
-        "reason": "required_task_failed",
-        "task": "p"
-      },
-      "cost_usd": 0.0,
-      "note": "required task p failed",
-      "status": "blocked"
-    },
-    "report": {
-      "attempts": 1,
-      "cost_usd": 0.0,
-      "output": {
-        "score": 1.0
-      },
-      "status": "pass"
-    },
-    "s": {
-      "attempts": 0,
-      "blocked": {
-        "reason": "required_task_failed",
-        "task": "p"
-      },
-      "cost_usd": 0.0,
-      "note": "required task p failed",
-      "status": "blocked"
-    }
+    "a": {"attempts":1,"cost_usd":0.0,"output":{"score":1.0},"status":"pass"},
+    "p": {"attempts":1,"cost_usd":0.0,"note":"measured","status":"fail"},
+    "q": {"attempts":1,"cost_usd":0.0,"output":{"score":1.0},"status":"pass"},
+    "r": {"attempts":0,"blocked":{"reason":"required_task_failed","task":"p"},"cost_usd":0.0,"note":"required task p failed","status":"blocked"},
+    "report": {"attempts":1,"cost_usd":0.0,"output":{"score":1.0},"status":"pass"},
+    "s": {"attempts":0,"blocked":{"reason":"required_task_failed","task":"p"},"cost_usd":0.0,"note":"required task p failed","status":"blocked"}
   },
   "runner": [
-    {
-      "prepare": true
-    },
-    {
-      "producers": [],
-      "stage": "a"
-    },
-    {
-      "budget_left": 10.0
-    },
-    {
-      "run": [
-        [
-          "a",
-          1
-        ]
-      ]
-    },
-    {
-      "passed": true,
-      "settled": "a"
-    },
-    {
-      "producers": [],
-      "stage": "p"
-    },
-    {
-      "producers": [],
-      "stage": "q"
-    },
-    {
-      "budget_left": 10.0
-    },
-    {
-      "run": [
-        [
-          "p",
-          1
-        ],
-        [
-          "q",
-          1
-        ]
-      ]
-    },
-    {
-      "passed": false,
-      "settled": "p"
-    },
-    {
-      "passed": true,
-      "settled": "q"
-    },
-    {
-      "producers": [],
-      "stage": "report"
-    },
-    {
-      "budget_left": 10.0
-    },
-    {
-      "run": [
-        [
-          "report",
-          1
-        ]
-      ]
-    },
-    {
-      "passed": true,
-      "settled": "report"
-    }
+    {"prepare":true},
+    {"producers":[],"stage":"a"},
+    {"budget_left":10.0},
+    {"run":[["a",1]]},
+    {"passed":true,"settled":"a"},
+    {"producers":[],"stage":"p"},
+    {"producers":[],"stage":"q"},
+    {"budget_left":10.0},
+    {"run":[["p",1],["q",1]]},
+    {"passed":false,"settled":"p"},
+    {"passed":true,"settled":"q"},
+    {"producers":[],"stage":"report"},
+    {"budget_left":10.0},
+    {"run":[["report",1]]},
+    {"passed":true,"settled":"report"}
   ],
   "session_log": [
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"a\",\"attempt\":1,\"estimate_usd\":0.0}",

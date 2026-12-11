@@ -26,8 +26,6 @@ clauses = [
     "clauses/C-BLOCK-FAILURE.toml",
     "clauses/C-BLOCK-HANDLERS.toml",
     "clauses/C-DISPATCH-CEILING.toml",
-    "clauses/C-TRANSIENT-RETRY.toml",
-    "clauses/C-TRANSIENT-REQUEUE.toml",
     "clauses/C-RECURSIVE-CALL.toml",
     "clauses/C-BLOCK-RECORD.toml",
     "clauses/C-BLOCK-RESUME.toml",

@@ -19,7 +19,6 @@ use serde_json::Value;
 
 use crate::deadline::RunCeiling;
 use crate::diagram::IllegalTransition;
-use crate::plan::attempt::transient;
 use crate::plan::exec::engine_settled::{decide_from_output, reduce_top_k};
 use crate::plan::exec::fanout::instance_task;
 use crate::plan::exec::frame::ROOT;
@@ -33,8 +32,7 @@ use crate::plan::history::SeriesHistory;
 use crate::plan::ir::block::Section;
 use crate::plan::ir::scope::ListId;
 use crate::plan::ir::{
-    COMPLETE_FIELD, HISTORY_INPUT, ItemKey, Join, REASON_FIELD, Stage, TRANSIENT_FIELD, Task,
-    TaskName, ValidPlan,
+    COMPLETE_FIELD, HISTORY_INPUT, ItemKey, Join, REASON_FIELD, Stage, Task, TaskName, ValidPlan,
 };
 use crate::plan::machine::{BlockedReason, PlanEvent, TaskEvent, TaskMachine, TaskState};
 use crate::plan::task_runner::TaskRunner;
@@ -51,12 +49,10 @@ mod frame;
 mod halt;
 mod handler;
 mod inputs;
-mod items;
 mod revise;
 mod run_ledger;
 pub mod runnable;
 mod schedule;
-pub mod transient;
 
 /// What the substrate can measure. Missing caps truncate the plan fail-closed.
 #[derive(Clone, Debug, Default)]
@@ -112,7 +108,6 @@ pub struct ExecCfg<'a> {
     pub calls: Option<&'a crate::plan::call_run::Controller>,
     pub ensure_grace: Duration,
     pub dispatch_ceiling: Option<NonZeroU64>,
-    pub pause: &'a dyn crate::plan::exec::transient::Pause,
 }
 
 pub const DEFAULT_DISPATCH_CEILING: NonZeroU64 = NonZeroU64::MIN.saturating_add(9_999);
@@ -134,7 +129,6 @@ impl Default for ExecCfg<'_> {
             calls: None,
             ensure_grace: crate::duration::EnsureGrace::DEFAULT.get(),
             dispatch_ceiling: None,
-            pause: &crate::plan::exec::transient::Sleep,
         }
     }
 }
@@ -327,6 +321,15 @@ impl TaskResult {
 }
 
 impl TaskResult {
+    fn passed(output: Value) -> Self {
+        TaskResult {
+            attempts: 1,
+            output: Some(output),
+            note: None,
+            ..Self::undispatched(TaskStatus::Pass, "")
+        }
+    }
+
     fn blocked(reason: &BlockedReason) -> Self {
         TaskResult {
             blocked: Some(reason.clone()),
@@ -568,22 +571,6 @@ fn note_refused_completion(cfg: ExecCfg<'_>, task: &Task, r: &mut TaskResult) {
     }
 }
 
-fn note_refused_transient(task: &Task, r: &mut TaskResult) {
-    if task.task.may_report_transient() || r.output.as_ref().and_then(transient).is_none() {
-        return;
-    }
-    let refusal = format!(
-        "{} task {} reported \"{TRANSIENT_FIELD}\": true, which only a command or evaluate task \
-         may do; the attempt settles as if it had not",
-        task.task.label(),
-        task.name
-    );
-    r.note = Some(match r.note.take() {
-        Some(note) => format!("{note}; {refusal}"),
-        None => refusal,
-    });
-}
-
 /// Settle one task's machine on its result: the retries its attempts imply, then the event
 /// that ends it, which must land on the status the result carries.
 fn settle(
@@ -723,7 +710,7 @@ fn dependencies_allow(
             .any(|d| results.get(d).is_some_and(TaskResult::contributed)),
         // Every dependency already holds a result by the caller's guard, so terminality is
         // established and no status blocks the dispatch.
-        Join::Finished => true,
+        Join::Settled => true,
     }
 }
 
@@ -841,15 +828,8 @@ fn not_taken(
 /// A measured failure decided without running anything.
 fn measured_failure(note: String) -> TaskResult {
     TaskResult {
-        status: TaskStatus::Fail,
         attempts: 1,
-        cost_usd: 0.0,
-        output: None,
-        note: Some(note),
-        fanout: None,
-        blocked: None,
-        transport: None,
-        repairs: Vec::new(),
+        ..TaskResult::undispatched(TaskStatus::Fail, note)
     }
 }
 
@@ -859,13 +839,12 @@ pub(crate) mod tests {
     mod blocks;
     mod ceiling;
     mod frames;
-    mod golden;
+    pub(crate) mod golden;
     mod handler_resume;
     mod handlers;
     mod loops;
     mod mapped;
     mod stops;
-    pub(crate) mod transient;
 
     use crate::crucible::Direction;
     use crate::deadline::{Bound, Deadline};
@@ -1098,7 +1077,6 @@ pub(crate) mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         }
     }
@@ -1958,7 +1936,6 @@ pub(crate) mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         });
         let plan = valid(tasks, 10.0);
@@ -2024,7 +2001,6 @@ pub(crate) mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         });
         let plan = valid(tasks, 10.0);
@@ -2237,7 +2213,6 @@ pub(crate) mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         };
         tasks.push(pick);
@@ -3838,7 +3813,7 @@ pub(crate) mod tests {
                 task("classify", &[], "any", true),
                 gate("area", area(&["frontend", "uncertain"]), true),
                 when(task("fix", &["gate"], "any", true), "area", &["scheduler"]),
-                joining(task("report", &["fix"], "any", true), Join::Finished),
+                joining(task("report", &["fix"], "any", true), Join::Settled),
             ],
             10.0,
         );
@@ -5117,7 +5092,7 @@ pub(crate) mod tests {
 
     fn settled_task(name: &str, deps: &[&str], required: bool) -> Task {
         let mut t = task(name, deps, "any", required);
-        t.join = Join::Finished;
+        t.join = Join::Settled;
         t
     }
 
@@ -5682,7 +5657,7 @@ pub(crate) mod tests {
     #[test]
     fn a_settled_epilogue_dispatches_after_a_required_failure() {
         let mut tip = epilogue("tip", &["wrap"], false);
-        tip.join = Join::Finished;
+        tip.join = Join::Settled;
         let plan = valid(
             vec![
                 task("gate", &[], "any", true),
@@ -5809,7 +5784,7 @@ pub(crate) mod tests {
             "targets".to_string(),
         )]);
         let mut node = mapped_node("audit", "discover", "targets", false);
-        node.join = Join::Finished;
+        node.join = Join::Settled;
         let plan = valid(
             vec![source, node, settled_task("roundup", &["audit"], true)],
             5.0,
@@ -6424,7 +6399,7 @@ pub(crate) mod tests {
     #[test]
     fn a_settled_reviewer_still_reviews_a_failed_revision() {
         let mut repro = reviewing("repro", &["author"], "author", 2);
-        repro.join = Join::Finished;
+        repro.join = Join::Settled;
         let plan = valid(vec![task("author", &[], "any", true), repro], 10.0);
         let mut r = ScriptRunner::new();
         r.rounds("author", &[drafted, || AttemptOutcome::fail("gave up")]);
@@ -6746,7 +6721,7 @@ pub(crate) mod tests {
         let mut r = ScriptRunner::new();
         r.rounds("build", &[broke, built]);
         r.rounds("confirm", &[rejected, approved]);
-        let (out, rows) = rows_of(&fix_chain(Join::Finished), &mut r);
+        let (out, rows) = rows_of(&fix_chain(Join::Settled), &mut r);
 
         assert!(out.valid, "{:?}", out.results);
         assert!(rows.contains(&row("build[round-1]", TaskStatus::Fail)));
@@ -7032,7 +7007,7 @@ pub(crate) mod tests {
             out
         };
         let mut second_rounds = 0;
-        for join in [Join::All, Join::Finished] {
+        for join in [Join::All, Join::Settled] {
             let plan = valid(
                 vec![
                     task("a", &[], "any", true),
@@ -7360,7 +7335,7 @@ pub(crate) mod tests {
         let pick = |outcome_pick: usize, t: usize| {
             outcome_pick / outcomes.len().pow(t as u32) % outcomes.len()
         };
-        let joins = [Join::All, Join::Passed, Join::Finished];
+        let joins = [Join::All, Join::Passed, Join::Settled];
         let name = |i: usize| format!("t{i}");
         let mut runs = 0usize;
         {
@@ -7527,7 +7502,7 @@ pub(crate) mod tests {
             let deps = match t.join {
                 Join::All => t.depends_on.iter().all(|d| runnable.contains(d)),
                 Join::Passed => t.depends_on.iter().any(|d| runnable.contains(d)),
-                Join::Finished => true,
+                Join::Settled => true,
             };
             if t.needs == "any" && deps {
                 runnable.insert(&t.name);
@@ -7894,7 +7869,7 @@ pub(crate) mod tests {
     fn a_settled_joins_params_is_not_wrapped_in_a_dependency_entry() {
         let plan = with_params(vec![
             task("probe", &[], "any", false),
-            joining(evaluate_task("verdict", &["probe"]), Join::Finished),
+            joining(evaluate_task("verdict", &["probe"]), Join::Settled),
         ]);
         let mut r = ScriptRunner::new();
         r.on("probe", 1, || AttemptOutcome::fail("no signal"), 0.1);
@@ -8748,7 +8723,7 @@ pub(crate) mod tests {
                 over_members(task("review", &["prepare", "quick"], "any", false)),
                 joining(
                     task("report", &["quick", "deep", "review"], "any", true),
-                    Join::Finished,
+                    Join::Settled,
                 ),
             ],
             10.0,
@@ -9064,7 +9039,7 @@ pub(crate) mod tests {
         let mut r = ScriptRunner::new();
         keyed_setup(&mut r);
         execute(
-            &keyed_plan(Join::Finished),
+            &keyed_plan(Join::Settled),
             &any_substrate(),
             ExecCfg::default(),
             &mut r,
@@ -9457,7 +9432,7 @@ pub(crate) mod tests {
                 ),
                 joining(
                     over_members(task("tally", &["prepare", "probe"], "any", true)),
-                    Join::Finished,
+                    Join::Settled,
                 ),
             ],
             10.0,

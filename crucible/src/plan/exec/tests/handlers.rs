@@ -7,11 +7,13 @@ use serde_json::{Value, json};
 use crate::deadline::Bound;
 use crate::plan::attempt::AttemptOutcome;
 use crate::plan::exec::tests::block_resume::{cut_after, fold, resume, row};
-use crate::plan::exec::tests::frames::{Ran, advisory, broken, emitting, plan_of, run};
-use crate::plan::exec::tests::loops::{decide, looping};
-use crate::plan::exec::tests::{ScriptRunner, Sleeper, any_substrate, execute};
+use crate::plan::exec::tests::frames::{
+    advisory, broken, dispatched, emitting, outcome, plan_of, run,
+};
+use crate::plan::exec::tests::loops::looping;
+use crate::plan::exec::tests::{ScriptRunner, Sleeper, any_substrate, completing_cfg, execute};
 use crate::plan::exec::{ExecCfg, PlanExit, row_task};
-use crate::plan::ir::scope::tests::{agent, block, command, with};
+use crate::plan::ir::scope::tests::{agent, block, command, decide, with};
 use crate::plan::ir::{OUTCOME_INPUT, TaskName, ValidPlan};
 use crate::plan::machine::BlockedReason;
 use crucible_contract::session::{SessionEvent, TaskStatus};
@@ -26,29 +28,6 @@ fn isolated(task: Value) -> Value {
 
 fn epilogue(task: Value) -> Value {
     with(task, json!({"stage": "epilogue"}))
-}
-
-fn dispatched(r: &ScriptRunner) -> Vec<&str> {
-    r.dispatched.iter().map(|(name, _)| name.as_str()).collect()
-}
-
-fn outcome(r: &ScriptRunner, task: &str) -> Value {
-    r.seen_values[task][&TaskName::reserved(OUTCOME_INPUT)].clone()
-}
-
-fn blocked(ran: &Ran, path: &str) -> Option<BlockedReason> {
-    ran.out
-        .results
-        .get(&TaskName::from(path))
-        .and_then(|r| r.blocked.clone())
-        .or_else(|| {
-            ran.events().into_iter().find_map(|event| match event {
-                SessionEvent::TaskResult { task, blocked, .. } if task == path => {
-                    blocked.and_then(|b| BlockedReason::from_wire(b, ""))
-                }
-                _ => None,
-            })
-        })
 }
 
 fn guarded() -> Value {
@@ -83,7 +62,7 @@ fn catch_runs_after_a_body_that_failed_of_itself_then_ensure_and_the_block_still
     let ran = run(&plan, ExecCfg::default(), &mut r);
     assert_eq!(dispatched(&r), ["seed", "b/a", "b/undo", "b/tidy"]);
     assert_eq!(ran.names(), ["seed", "b/a", "b/undo", "b/tidy", "b"]);
-    let row = &ran.out.results[&TaskName::from("b")];
+    let row = ran.row("b");
     assert_eq!(
         row.status,
         TaskStatus::Fail,
@@ -135,10 +114,7 @@ fn catch_never_runs_after_a_passing_body_and_ensure_reads_the_pass() {
     assert_eq!(dispatched(&r), ["seed", "b/a", "b/tidy"]);
     assert_eq!(ran.names(), ["seed", "b/a", "b/tidy", "b"]);
     assert_eq!(ran.status("b"), Some(TaskStatus::Pass));
-    assert_eq!(
-        ran.out.results[&TaskName::from("b")].output,
-        Some(json!({"kept": 1}))
-    );
+    assert_eq!(ran.row("b").output, Some(json!({"kept": 1})));
     assert_eq!(outcome(&r, "b/tidy")["status"], json!("pass"));
     assert_eq!(
         outcome(&r, "b/tidy")["tasks"],
@@ -170,7 +146,7 @@ fn a_handler_never_changes_its_blocks_status_or_output_or_the_verdict() {
         Some(TaskStatus::Pass),
         "an ensure task's failure stops no other ensure task"
     );
-    let row = &ran.out.results[&TaskName::from("b")];
+    let row = ran.row("b");
     assert_eq!(row.status, TaskStatus::Pass);
     assert_eq!(row.output, Some(json!({"kept": 1})));
     assert!(ran.out.valid);
@@ -198,7 +174,7 @@ fn a_required_catch_failure_stops_the_rest_of_catch_but_not_ensure() {
     assert_eq!(dispatched(&r), ["b/a", "b/undo", "b/tidy"]);
     assert_eq!(ran.status("b/again"), Some(TaskStatus::Blocked));
     assert_eq!(
-        blocked(&ran, "b/other"),
+        ran.blocked("b/other"),
         Some(BlockedReason::RequiredTaskFailed("b/undo".into()))
     );
     assert_eq!(ran.status("b/tidy"), Some(TaskStatus::Pass));
@@ -233,7 +209,7 @@ fn an_outer_stop_blocks_the_body_and_skips_catch_while_ensure_still_runs() {
         ["outer/inner/p", "outer/z", "outer/inner/tidy"]
     );
     assert_eq!(
-        blocked(&ran, "outer/inner/q"),
+        ran.blocked("outer/inner/q"),
         Some(BlockedReason::RequiredTaskFailed("outer/z".into()))
     );
     assert!(!ran.names().contains(&"outer/inner/undo"));
@@ -292,13 +268,13 @@ fn a_cost_ceiling_skips_catch_and_runs_only_the_ensure_tasks_that_cannot_spend()
     r.on("b/a", 1, || AttemptOutcome::Pass(json!({})), 0.2);
     let ran = run(&plan, ExecCfg::default(), &mut r);
     assert_eq!(dispatched(&r), ["b/a", "b/tidy"]);
-    assert_eq!(blocked(&ran, "b/more"), Some(BlockedReason::BudgetCeiling));
+    assert_eq!(ran.blocked("b/more"), Some(BlockedReason::BudgetCeiling));
     assert!(
         !ran.names().contains(&"b/undo"),
         "a body stopped run-wide gets no catch"
     );
     assert_eq!(ran.status("b/tidy"), Some(TaskStatus::Pass));
-    assert_eq!(blocked(&ran, "b/pay"), Some(BlockedReason::BudgetCeiling));
+    assert_eq!(ran.blocked("b/pay"), Some(BlockedReason::BudgetCeiling));
     assert_eq!(ran.out.exit, PlanExit::BudgetExceeded);
     assert_eq!(
         outcome(&r, "b/tidy"),
@@ -328,7 +304,7 @@ fn a_run_wide_stop_after_a_body_failed_of_itself_blocks_every_catch_task() {
     let ran = run(&plan, ExecCfg::default(), &mut r);
     assert_eq!(dispatched(&r), ["b/a", "b/tidy"]);
     assert_eq!(
-        blocked(&ran, "b/undo"),
+        ran.blocked("b/undo"),
         Some(BlockedReason::BudgetCeiling),
         "a catch task that cannot spend is blocked all the same"
     );
@@ -371,7 +347,7 @@ fn after_the_wall_clock_ceiling_only_ensure_tasks_that_cannot_spend_run_under_th
     assert_eq!(dispatched(&r), ["b/long", "b/tidy"]);
     for path in ["b/undo", "b/pay", "b/nested", "report"] {
         assert_eq!(
-            blocked(&ran, path),
+            ran.blocked(path),
             Some(BlockedReason::WallClockCeiling),
             "{path}"
         );
@@ -471,7 +447,7 @@ fn an_ensure_task_the_grace_ran_out_before_is_blocked_on_the_wall_clock() {
     assert_eq!(dispatched(&r), ["b/long", "b/slow"]);
     assert_eq!(ran.status("b/slow"), Some(TaskStatus::Pass));
     assert_eq!(
-        blocked(&ran, "b/after"),
+        ran.blocked("b/after"),
         Some(BlockedReason::WallClockCeiling)
     );
 
@@ -492,10 +468,7 @@ fn an_ensure_task_the_grace_ran_out_before_is_blocked_on_the_wall_clock() {
     };
     let ran = run(&plan, cfg, &mut r);
     assert_eq!(dispatched(&r), ["b/long"], "a zero grace runs nothing");
-    assert_eq!(
-        blocked(&ran, "b/slow"),
-        Some(BlockedReason::WallClockCeiling)
-    );
+    assert_eq!(ran.blocked("b/slow"), Some(BlockedReason::WallClockCeiling));
 }
 
 #[test]
@@ -521,14 +494,7 @@ fn an_enclosing_early_completion_concludes_the_body_and_ensure_still_runs() {
         "outer/done".into(),
         json!({"complete": true, "reason": "enough"}),
     );
-    let ran = run(
-        &plan,
-        ExecCfg {
-            early_completion: true,
-            ..ExecCfg::default()
-        },
-        &mut r,
-    );
+    let ran = run(&plan, completing_cfg(), &mut r);
     assert_eq!(
         dispatched(&r),
         ["outer/inner/p", "outer/done", "outer/inner/tidy", "tip"]
@@ -702,15 +668,10 @@ fn blocks_and_loops_inside_catch_run_as_frames_under_its_path() {
         ]
     );
     assert_eq!(ran.status("b"), Some(TaskStatus::Fail));
-    let started: Vec<String> = ran
-        .events()
-        .into_iter()
-        .filter_map(|event| match event {
-            SessionEvent::FrameStarted { task, .. } => Some(task),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(started, ["b", "b/rollback", "b/retry[round-1]"]);
+    assert_eq!(
+        ran.frames_started(),
+        ["b", "b/rollback", "b/retry[round-1]"]
+    );
     for inner in ["b/rollback/r1", "b/retry[round-1]/work"] {
         assert!(
             !r.seen_values[inner].contains_key(&TaskName::reserved(OUTCOME_INPUT)),
@@ -771,14 +732,7 @@ fn the_epilogue_waits_for_every_ensure_and_reads_root_scope_rows_only() {
     let mut r = ScriptRunner::new();
     r.outputs
         .insert("done".into(), json!({"complete": true, "reason": "enough"}));
-    let ran = run(
-        &plan,
-        ExecCfg {
-            early_completion: true,
-            ..ExecCfg::default()
-        },
-        &mut r,
-    );
+    let ran = run(&plan, completing_cfg(), &mut r);
     assert_eq!(dispatched(&r), ["b/p", "done", "b/tidy", "report"]);
     assert_eq!(ran.status("b"), Some(TaskStatus::Pass));
     let tasks = outcome(&r, "report")["tasks"].clone();

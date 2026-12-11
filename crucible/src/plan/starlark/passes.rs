@@ -7,7 +7,7 @@ use crucible_contract::decision::{CompiledQuestion, Label, Question, QuestionId}
 use crate::plan::ir::predicate::Predicate;
 use crate::plan::ir::scope::{Placed, placed, resolve_path};
 use crate::plan::ir::{Decider, EngineOp, Stage, Task, TaskKind, TaskName, When};
-use crate::plan::starlark::block::task_at_mut;
+use crate::plan::starlark::block::each_task_mut;
 use crate::plan::starlark::error::CompileError;
 use crate::plan::starlark::{CompileState, at_task, engine};
 
@@ -190,7 +190,7 @@ pub(crate) fn complete_revise_bodies(tasks: &mut [Task]) {
 
 /// Replace each `otherwise` with the labels no other `when` lists.
 pub(crate) fn expand_otherwise(tasks: &mut [Task], state: &CompileState) -> Result<()> {
-    let expanded = {
+    let mut expanded = {
         let context = state.context_mut();
         if context.otherwise.is_empty() {
             return Ok(());
@@ -211,7 +211,7 @@ pub(crate) fn expand_otherwise(tasks: &mut [Task], state: &CompileState) -> Resu
                 .or_default()
                 .extend(when.is.iter().cloned());
         }
-        let mut expanded: Vec<(String, Vec<Label>, bool)> = Vec::new();
+        let mut expanded: BTreeMap<String, (Vec<Label>, bool)> = BTreeMap::new();
         for reader in placed.iter().filter(|p| pending(p)) {
             let Some((path, when)) = read_route(&every, reader) else {
                 continue;
@@ -257,20 +257,19 @@ pub(crate) fn expand_otherwise(tasks: &mut [Task], state: &CompileState) -> Resu
                     None => error,
                 });
             }
-            expanded.push((reader.path.clone(), rest, any_option));
+            expanded.insert(reader.path.clone(), (rest, any_option));
         }
         expanded
     };
-    for (path, rest, any_option) in expanded {
-        if let Some(when) = task_at_mut(tasks, &path)
-            .and_then(|task| task.when.as_mut())
-            .and_then(Predicate::route_mut)
+    each_task_mut(tasks, "", &mut |path, task| {
+        if let Some((rest, any_option)) = expanded.remove(path)
+            && let Some(when) = task.when.as_mut().and_then(Predicate::route_mut)
         {
             when.is = rest;
             when.any_option = any_option;
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn read_route<'a>(every: &BTreeSet<&str>, reader: &Placed<'a>) -> Option<(String, &'a When)> {

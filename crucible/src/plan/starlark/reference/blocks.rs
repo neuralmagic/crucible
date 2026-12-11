@@ -1,26 +1,11 @@
-//! Reference entries for fan-out, blocks, loops, and transient retry.
+//! Reference entries for fan-out, blocks, and loops.
 
-use crate::plan::ir::limits::MAX_RETRY;
 use crate::plan::ir::{MAX_FANOUT_CEILING, OUTCOME_INPUT};
 use crate::plan::starlark::reference::{Function, Kwarg, Lane};
 
-pub(crate) const JOIN_TYPE: &str = "\"all\" | \"passed\" | \"finished\"";
+pub(crate) const JOIN_TYPE: &str = "\"all\" | \"passed\" | \"settled\"";
 
 pub(crate) const OVER_TYPE: &str = "each(...) | list[str] | repeat(N) | producer.field";
-
-pub(crate) fn retry_kwarg() -> Kwarg {
-    Kwarg::new(
-        "retry",
-        "int",
-        format!(
-            "How many times to run an execution again after a transport failure, from 0 to \
-             {MAX_RETRY}, in place of the run-wide count. A command or evaluate task whose final \
-             JSON object carries `\"transient\": true` (with an optional `\"reason\"`) reached no \
-             verdict and runs again under the same count, after a wait that starts at 30s and \
-             doubles up to 10m. Not on a block."
-        ),
-    )
-}
 
 pub(crate) fn functions() -> Vec<Function> {
     vec![

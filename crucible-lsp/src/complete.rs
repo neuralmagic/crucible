@@ -687,7 +687,7 @@ mod tests {
         let case = case();
         assert_eq!(
             case.labels("agent(join = \"|\")", ""),
-            ["all", "passed", "finished"]
+            ["all", "passed", "settled"]
         );
         assert_eq!(
             case.labels("workflow(type = \"p|\")", ""),

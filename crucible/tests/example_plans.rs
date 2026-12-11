@@ -94,50 +94,32 @@ fn compiled_examples() -> BTreeMap<String, Compiled> {
         .collect()
 }
 
+#[derive(serde::Deserialize)]
+struct Pinned {
+    json: String,
+    plan: String,
+}
+
 #[test]
 fn every_compiling_example_keeps_its_compiled_json_and_plan_digest() {
     let compiled = compiled_examples();
     let digests_path = fixtures().join("digests.json");
-    let digests: BTreeMap<String, String> =
+    let digests: BTreeMap<String, Pinned> =
         serde_json::from_str(&std::fs::read_to_string(&digests_path).unwrap()).unwrap();
     assert_eq!(
         compiled.keys().collect::<Vec<_>>(),
         digests.keys().collect::<Vec<_>>(),
         "the examples that compile are the examples with a digest"
     );
-    let mut goldens = Vec::new();
-    files(
-        &fixtures(),
-        &|path| path.extension().is_some_and(|ext| ext == "json") && path != digests_path,
-        &mut goldens,
-    );
-    let golden_names: std::collections::BTreeSet<String> = goldens
-        .iter()
-        .map(|path| {
-            path.strip_prefix(fixtures())
-                .unwrap()
-                .with_extension("")
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    assert_eq!(
-        compiled.keys().collect::<Vec<_>>(),
-        golden_names.iter().collect::<Vec<_>>(),
-        "the examples that compile are the examples with compiled JSON"
-    );
     for (name, example) in &compiled {
-        let path = fixtures().join(format!("{name}.json"));
-        let golden = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("{name}: reading {}: {e}", path.display()));
-        assert!(
-            example.json == golden,
-            "{name}: the compiled JSON differs from {}:\n{}",
-            path.display(),
+        let actual_json = crucible_contract::artifact::content_digest(example.json.as_bytes());
+        assert_eq!(
+            actual_json, digests[name].json,
+            "{name}: the compiled JSON digest changed:\n{}",
             example.json
         );
         assert_eq!(
-            example.digest, digests[name],
+            example.digest, digests[name].plan,
             "{name}: the admitted plan's digest changed"
         );
     }

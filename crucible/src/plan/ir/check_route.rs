@@ -247,12 +247,12 @@ pub(crate) fn check_when(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
     let Some(predicate) = &t.when else {
         return Ok(());
     };
-    let target = t
+    let target_found = t
         .depends_on
         .contains(predicate.task())
         .then(|| scope.lookup(predicate.task()))
         .flatten();
-    let Some(target) = target else {
+    let Some(target_found) = target_found else {
         return Err(PlanError::WhenNotADependency {
             task: task(),
             route: predicate.task().0.clone(),
@@ -260,11 +260,11 @@ pub(crate) fn check_when(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
     };
     let when = match predicate {
         Predicate::Field(field) => {
-            if target.task.over.is_some() && !scope.aligned(t, &target) {
+            if target_found.task.over.is_some() && !scope.aligned(t, &target_found) {
                 return Err(PlanError::PredicateOnUnaligned {
                     task: task(),
                     producer: field.task.0.clone(),
-                    over: target
+                    over: target_found
                         .task
                         .over
                         .as_ref()
@@ -272,15 +272,15 @@ pub(crate) fn check_when(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
                         .unwrap_or_default(),
                 });
             }
-            return check_field_predicate(&task(), field, target.task, &target.path);
+            return check_field_predicate(&task(), field, target_found.task, &target_found.path);
         }
         Predicate::Route(when) => when,
     };
     {
         let route = || when.task.0.clone();
         let question = || when.question.to_string();
-        let route_list = target.list;
-        let target = target.task;
+        let route_list = target_found.list;
+        let target = target_found.task;
         let TaskKind::Route { questions, .. } = &target.task else {
             return Err(PlanError::WhenNotARoute {
                 task: task(),
@@ -289,9 +289,7 @@ pub(crate) fn check_when(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
             });
         };
         if let Some(route_over) = &target.over
-            && scope
-                .lookup(&when.task)
-                .is_none_or(|found| !scope.aligned(t, &found))
+            && !scope.aligned(t, &target_found)
         {
             return Err(PlanError::WhenOnUnalignedRoute {
                 task: task(),

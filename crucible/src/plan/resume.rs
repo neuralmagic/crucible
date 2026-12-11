@@ -205,10 +205,9 @@ pub fn fold(log: &str, plan: &ValidPlan, elapsed: Duration) -> Result<Prior, Res
                 task,
                 attempt,
                 estimate_usd,
-                preempted,
                 ..
             } => {
-                if attempt == 1 || preempted {
+                if attempt == 1 {
                     prior.dispatches += 1;
                 }
                 if estimate_usd.is_finite() && estimate_usd > 0.0 {
@@ -542,32 +541,27 @@ mod tests {
     }
 
     #[test]
-    fn a_fold_counts_first_and_preempted_starts_and_reads_an_unknown_block_as_none() {
-        let started = |task: &str, attempt: u32, preempted: bool| {
-            let mut line = format!(
-                r#"{{"v":1,"kind":"task_started","task":"{task}","attempt":{attempt},"estimate_usd":0.0"#
-            );
-            if preempted {
-                line.push_str(r#","preempted":true"#);
-            }
-            line + "}"
+    fn a_fold_counts_first_starts_and_reads_an_unknown_block_as_none() {
+        let started = |task: &str, attempt: u32| {
+            format!(
+                r#"{{"v":1,"kind":"task_started","task":"{task}","attempt":{attempt},"estimate_usd":0.0}}"#
+            )
         };
         let vetoed = r#"{"v":1,"kind":"task_result","task":"wrap","status":"blocked","attempts":0,"note":"vetoed","blocked":{"reason":"operator_veto"}}"#;
         let prior = fold(
             &log(&[
                 ADMITTED,
-                &started("discover", 1, false),
-                &started("discover", 2, false),
-                &started("discover", 3, true),
+                &started("discover", 1),
+                &started("discover", 2),
                 &row("discover", "pass", 0.0),
-                &started("audit[a]", 1, false),
+                &started("audit[a]", 1),
                 vetoed,
             ]),
             &graph(1.0),
             Duration::ZERO,
         )
         .unwrap();
-        assert_eq!(prior.dispatches, 3);
+        assert_eq!(prior.dispatches, 2);
         let wrap = &prior.results[&"wrap".into()];
         assert_eq!(wrap.status, TaskStatus::Blocked);
         assert_eq!(wrap.blocked, None);

@@ -41,7 +41,7 @@ pub(crate) fn file_producers(
         TaskStatus::Pass => true,
         TaskStatus::Fail => {
             let reads_failures =
-                (t.join == Join::Finished && t.depends_on.contains(&node.name)) || reads;
+                (t.join == Join::Settled && t.depends_on.contains(&node.name)) || reads;
             reads_failures && files.is_some_and(|files| files.has(source))
         }
         _ => false,
@@ -210,7 +210,7 @@ fn dependency_inputs(
     results: &BTreeMap<TaskName, TaskResult>,
     staged: &[Staged],
 ) -> BTreeMap<TaskName, Value> {
-    if t.join != Join::Finished {
+    if t.join != Join::Settled {
         return t
             .depends_on
             .iter()

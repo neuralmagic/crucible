@@ -165,7 +165,6 @@ fn wire(t: &Task, path: &str, definition: String) -> PlanTaskWire {
             }),
             _ => None,
         },
-        retry: t.retry,
         parent: String::new(),
         section: String::new(),
         result: block
@@ -228,7 +227,7 @@ mod tests {
                     "search",
                     &["seed"],
                     json!([
-                        with(command("a", &["seed"]), json!({"retry": 0})),
+                        command("a", &["seed"]),
                         with(
                             looping(json!([decide(&["a"])])),
                             json!({"name": "inner", "depends_on": ["a"], "result": "decide"}),
@@ -274,7 +273,6 @@ mod tests {
                 ("search/c", "search", "catch", vec![]),
             ]
         );
-        assert_eq!(nested[0].retry, Some(0));
         let inner = &nested[1];
         assert_eq!(inner.result, "search/inner/decide");
         assert_eq!(inner.loop_again, "search/inner/decide.go");

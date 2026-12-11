@@ -57,12 +57,20 @@ impl Section {
 }
 
 impl Block {
+    pub fn list(&self, section: Section) -> &[Task] {
+        match section {
+            Section::Task => &self.task,
+            Section::Catch => &self.catch,
+            Section::Ensure => &self.ensure,
+        }
+    }
+
     pub fn lists(&self) -> [(Section, &[Task]); 3] {
-        [
-            (Section::Task, &self.task),
-            (Section::Catch, &self.catch),
-            (Section::Ensure, &self.ensure),
-        ]
+        [Section::Task, Section::Catch, Section::Ensure].map(|s| (s, self.list(s)))
+    }
+
+    pub(crate) fn lists_mut(&mut self) -> [&mut Vec<Task>; 3] {
+        [&mut self.task, &mut self.catch, &mut self.ensure]
     }
 
     pub fn members(&self) -> impl Iterator<Item = &Task> {
@@ -104,22 +112,6 @@ impl Task {
     }
 }
 
-pub fn every_list(root: &[Task]) -> Vec<(String, &[Task])> {
-    fn add<'a>(prefix: String, list: &'a [Task], out: &mut Vec<(String, &'a [Task])>) {
-        out.push((prefix.clone(), list));
-        for t in list {
-            if let Some(block) = t.block() {
-                for (_, inner) in block.lists().into_iter().filter(|(_, l)| !l.is_empty()) {
-                    add(format!("{prefix}{}/", t.name), inner, out);
-                }
-            }
-        }
-    }
-    let mut out = Vec::new();
-    add(String::new(), root, &mut out);
-    out
-}
-
 pub fn every_task(root: &[Task]) -> Vec<(String, &Task)> {
     crate::plan::ir::scope::placed(root)
         .into_iter()
@@ -154,41 +146,24 @@ pub(crate) fn declared<'a>(
 
 pub(crate) fn check_block(t: &Task, block: &Block, scope: &Scope<'_, '_>) -> Result<(), PlanError> {
     let task = || scope.path(t);
-    let refused = |field: &'static str| {
-        Err(PlanError::BlockField {
+    if let Some((field, _)) = [
+        ("emits", !t.emits.is_empty()),
+        ("session", t.session.is_some()),
+        ("needs", t.needs != NEEDS_ANY),
+        ("emits_files", !t.emits_files.is_empty()),
+        ("timeout", t.timeout.is_some()),
+        ("revise", t.revise.is_some()),
+        ("history", t.history.is_some()),
+        ("repair", t.repair > 0),
+        ("stage", t.stage != Stage::Iteration),
+    ]
+    .into_iter()
+    .find(|(_, set)| *set)
+    {
+        return Err(PlanError::BlockField {
             task: task(),
             field,
-        })
-    };
-    if !t.emits.is_empty() {
-        return refused("emits");
-    }
-    if t.session.is_some() {
-        return refused("session");
-    }
-    if t.needs != NEEDS_ANY {
-        return refused("needs");
-    }
-    if !t.emits_files.is_empty() {
-        return refused("emits_files");
-    }
-    if t.timeout.is_some() {
-        return refused("timeout");
-    }
-    if t.revise.is_some() {
-        return refused("revise");
-    }
-    if t.history.is_some() {
-        return refused("history");
-    }
-    if t.repair > 0 {
-        return refused("repair");
-    }
-    if t.retry.is_some() {
-        return refused("retry");
-    }
-    if t.stage != Stage::Iteration {
-        return refused("stage");
+        });
     }
     if block.looping.is_some() && t.over.is_some() {
         return Err(PlanError::BlockLoopAndOver { task: task() });
@@ -229,8 +204,9 @@ mod tests {
     use serde_json::json;
 
     use crate::plan::ir::Declared;
-    use crate::plan::ir::block::{every_list, every_task, refuse_blocks};
+    use crate::plan::ir::block::{every_task, refuse_blocks};
     use crate::plan::ir::error::PlanError;
+    use crate::plan::ir::scope::lists_of;
     use crate::plan::ir::scope::tests::{
         block, command, decide, looping, mapped, plan, refused, seed, with,
     };
@@ -247,7 +223,6 @@ mod tests {
             ("revise", json!({"task": "x", "max_rounds": 2})),
             ("history", json!(2)),
             ("repair", json!(1)),
-            ("retry", json!(1)),
             ("stage", json!("epilogue")),
         ] {
             let tasks = json!([with(
@@ -459,8 +434,12 @@ mod tests {
                 json!([block("inner", &[], json!([command("x", &[])]))])
             ),
         ]));
-        let lists: Vec<String> = every_list(&p.tasks).into_iter().map(|(p, _)| p).collect();
-        assert_eq!(lists, ["", "each/", "each/inner/"]);
+        let lists: Vec<String> = lists_of(&p.tasks)
+            .into_iter()
+            .filter(|level| !level.list.is_empty())
+            .map(|level| level.block_path)
+            .collect();
+        assert_eq!(lists, ["", "each", "each/inner"]);
         let tasks: Vec<String> = every_task(&p.tasks).into_iter().map(|(p, _)| p).collect();
         assert_eq!(tasks, ["seed", "each", "each/inner", "each/inner/x"]);
         assert_eq!(

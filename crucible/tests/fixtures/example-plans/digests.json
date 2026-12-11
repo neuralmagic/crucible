@@ -1,23 +1,86 @@
 {
-  "action-pins": "sha256:57a93047894cb2f31daeea243b62c51c74752fc92af973bf68326cb238f9a01d",
-  "adversarial-review": "sha256:1f3853f3ec4814ab64b00d6d5a001dcd23a30bc266caa32553d4f26fddfabe83",
-  "blocks": "sha256:14bf0f483dc8377dabd95bfde8d234fd4f4c6bd58f4b2a87fad8bb6a9e17aa5d",
-  "counter": "sha256:13007a1b2407c1154295f8467b8954f41b65b212b28ced9d91e380d2b6025f4d",
-  "fips-watch": "sha256:74e3cd190116106d1764aefba358351a793693c69d2b1f7cf0a173d5c775fb43",
-  "git-smoke": "sha256:f148bb4a98004a03ca753dca9344b71bc4188d06696fdaf7f613533d2e1054df",
-  "human-gate": "sha256:bc9de17c1e8062097726740c1c550a620ef27d53b7494cc0f66c0a5ec168ca56",
-  "optimize-loop": "sha256:7589f37d6a41649dd481dd767268b30b1790632a0863fcc128ae645f4bc5c442",
-  "paper": "sha256:89818a920caa389ae41159a3a9f8f1a06a48750c57e7bc0a95cf89f327b22d19",
-  "playbook": "sha256:52a8bfd92b9067a55ed077bfda34c7dc731c454cacbe19522ee4a68031f766e6",
-  "report": "sha256:bcaea4f039a71e74d60b68fc626d6f6c4f5624df5faae7f6239f10716d66e25d",
-  "report-ts": "sha256:bcaea4f039a71e74d60b68fc626d6f6c4f5624df5faae7f6239f10716d66e25d",
-  "revise-loop": "sha256:a230de2d2bc079d820ed499936939e3f49c8ce47171b62a62e8f6c1037c6c34b",
-  "route": "sha256:e5e4b332ae214440c9f53a9b764c678b1008ad40ce7932d33a801b5e76d16597",
-  "schema-repair": "sha256:b5d951984d86709c1986fd76bcf28dfb345fc6e9b43c6e12985aa0a7bef8ca25",
-  "selfhost": "sha256:feba7b61706d0bb600a5e669eb93b309e85cde3ebb4e915d0f67ee0d3cead9c2",
-  "stack": "sha256:288d0455300cd550e0b6e60cd60982c200ac587e807b21a698e3c1c71d5ec8ab",
-  "triage": "sha256:cdfe21613619b5d4a0f9aa3b3387e39a08be5cffa40f212a371ddb4d18d8ad10",
-  "vllm-agent-build": "sha256:5f696cf278cd22573724a191d5b639399db7c0804ad43639e8a7d44a4034345e",
-  "vllm-build-bench": "sha256:adfc8bb112b6ddbae58d53f8f5e3ed465899bd981f78e34e088726e66529292f",
-  "vllm-hill-climb": "sha256:736afc36db0d3fe1a518a069e55ba97d597fbf3d96630dee20b766413137b8ff"
+  "action-pins": {
+    "json": "sha256:632aa53ab1a7a0fa6cd1463591a18414c0c941ae51ee68abfb7de87c9eab3a8f",
+    "plan": "sha256:57a93047894cb2f31daeea243b62c51c74752fc92af973bf68326cb238f9a01d"
+  },
+  "adversarial-review": {
+    "json": "sha256:90585d4be99322908edc02b757156c8c3d7205c65ab0ce847b31ab53aa9dc90d",
+    "plan": "sha256:1f3853f3ec4814ab64b00d6d5a001dcd23a30bc266caa32553d4f26fddfabe83"
+  },
+  "blocks": {
+    "json": "sha256:d9e13d04c8f51731d228657952f64e979da2429d27b1a1c55950550b988a7c5f",
+    "plan": "sha256:af3a4df93fee3a0514be3500f7cb142bc4f8eb3277d1de8d5df85f4af1e0b051"
+  },
+  "counter": {
+    "json": "sha256:132551eeaf83eca82a7b787bf4d76d3734101eb4d9ed7b78a10a68465ae9a4e6",
+    "plan": "sha256:13007a1b2407c1154295f8467b8954f41b65b212b28ced9d91e380d2b6025f4d"
+  },
+  "fips-watch": {
+    "json": "sha256:aed75da46a4817830363b1c3b1b2c426d45c311385da089b5b1f61bf60189df4",
+    "plan": "sha256:74e3cd190116106d1764aefba358351a793693c69d2b1f7cf0a173d5c775fb43"
+  },
+  "git-smoke": {
+    "json": "sha256:4e948b5bb29e98951177c6795db453f8280f2c4c27aaa298d605ac8d8777d0db",
+    "plan": "sha256:f148bb4a98004a03ca753dca9344b71bc4188d06696fdaf7f613533d2e1054df"
+  },
+  "human-gate": {
+    "json": "sha256:59a5feadb7fe678b1e280041fbe20fa9975b38114314ac011b51508688396702",
+    "plan": "sha256:bc9de17c1e8062097726740c1c550a620ef27d53b7494cc0f66c0a5ec168ca56"
+  },
+  "optimize-loop": {
+    "json": "sha256:cc3c159b56e434917144720d080659482495b403d4dd7a456094bcc69860a5d5",
+    "plan": "sha256:7589f37d6a41649dd481dd767268b30b1790632a0863fcc128ae645f4bc5c442"
+  },
+  "paper": {
+    "json": "sha256:a72658ebcdd2c0aad9165a98dfbc945762a47f2e22f90430661ed901c52f1672",
+    "plan": "sha256:89818a920caa389ae41159a3a9f8f1a06a48750c57e7bc0a95cf89f327b22d19"
+  },
+  "playbook": {
+    "json": "sha256:f17466f9652d1be060965aaef4f0c08507ec0a894293b090c84b49a6941610ad",
+    "plan": "sha256:52a8bfd92b9067a55ed077bfda34c7dc731c454cacbe19522ee4a68031f766e6"
+  },
+  "report": {
+    "json": "sha256:99e035e7df28eb6215d5bb185003897c70e7d09f89c7e637210cf5e779b7582f",
+    "plan": "sha256:bcaea4f039a71e74d60b68fc626d6f6c4f5624df5faae7f6239f10716d66e25d"
+  },
+  "report-ts": {
+    "json": "sha256:99e035e7df28eb6215d5bb185003897c70e7d09f89c7e637210cf5e779b7582f",
+    "plan": "sha256:bcaea4f039a71e74d60b68fc626d6f6c4f5624df5faae7f6239f10716d66e25d"
+  },
+  "revise-loop": {
+    "json": "sha256:d1cfe7b68c04a2c3889876786175441c80279ee97623d6517b5cebb203162331",
+    "plan": "sha256:a230de2d2bc079d820ed499936939e3f49c8ce47171b62a62e8f6c1037c6c34b"
+  },
+  "route": {
+    "json": "sha256:06f200304f664ce32d48e68f354e5979991e5970e978af5820e75cc939e5ca14",
+    "plan": "sha256:e5e4b332ae214440c9f53a9b764c678b1008ad40ce7932d33a801b5e76d16597"
+  },
+  "schema-repair": {
+    "json": "sha256:d23bcb619d4849fa828fe416f5f1aa8a2fc4975a03223ef71f8da8040eecc45d",
+    "plan": "sha256:b5d951984d86709c1986fd76bcf28dfb345fc6e9b43c6e12985aa0a7bef8ca25"
+  },
+  "selfhost": {
+    "json": "sha256:308178c9880feb8bcf0af6c526e6ce0828d2ff677e55947edea925438591a721",
+    "plan": "sha256:feba7b61706d0bb600a5e669eb93b309e85cde3ebb4e915d0f67ee0d3cead9c2"
+  },
+  "stack": {
+    "json": "sha256:473da543a539f6afcae11307925c8d29983603859e2dd2c5734157058890b5be",
+    "plan": "sha256:288d0455300cd550e0b6e60cd60982c200ac587e807b21a698e3c1c71d5ec8ab"
+  },
+  "triage": {
+    "json": "sha256:acdafd2762ff9585c2ee958f6b0b0daa996307d098f45b155e99e592ef303e18",
+    "plan": "sha256:cdfe21613619b5d4a0f9aa3b3387e39a08be5cffa40f212a371ddb4d18d8ad10"
+  },
+  "vllm-agent-build": {
+    "json": "sha256:f05825711b637d0bc9c41529bacc6c55bf8356acdff50fe4a5b09ebaa3026302",
+    "plan": "sha256:5f696cf278cd22573724a191d5b639399db7c0804ad43639e8a7d44a4034345e"
+  },
+  "vllm-build-bench": {
+    "json": "sha256:f7a291c22d57df8cbdf4510271dec6c33a412f09da53fffa4e42e96771eaef15",
+    "plan": "sha256:adfc8bb112b6ddbae58d53f8f5e3ed465899bd981f78e34e088726e66529292f"
+  },
+  "vllm-hill-climb": {
+    "json": "sha256:e772804f6235d832651353da4761e3f25e46f75fb3298cec63f19058d0b2f3d8",
+    "plan": "sha256:736afc36db0d3fe1a518a069e55ba97d597fbf3d96630dee20b766413137b8ff"
+  }
 }

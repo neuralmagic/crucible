@@ -5,17 +5,17 @@ use std::num::NonZeroU64;
 use serde_json::{Value, json};
 
 use crate::plan::attempt::AttemptOutcome;
-use crate::plan::exec::tests::block_resume::{cut_after, dispatched, fold, frame, row};
-use crate::plan::exec::tests::frames::{Ran, advisory, broken, emitting, plan_of, run, run_on};
+use crate::plan::exec::tests::block_resume::{cut_after, fold, frame, row};
+use crate::plan::exec::tests::frames::{
+    advisory, broken, dispatched, emitting, plan_of, run, run_on,
+};
 use crate::plan::exec::tests::handlers::handled;
-use crate::plan::exec::tests::loops::{decide, looping};
-use crate::plan::exec::tests::transient::started;
+use crate::plan::exec::tests::loops::looping;
 use crate::plan::exec::tests::{
     Desk, ScriptRunner, answered, human_gated, human_substrate, open, passing_runner,
 };
 use crate::plan::exec::{ExecCfg, PlanExit, Prior};
-use crate::plan::ir::TaskName;
-use crate::plan::ir::scope::tests::{agent, block, command, with};
+use crate::plan::ir::scope::tests::{agent, block, command, decide, seed, with};
 use crate::plan::machine::BlockedReason;
 use crucible_contract::TransportCause;
 use crucible_contract::session::{SessionEvent, TaskStatus};
@@ -26,32 +26,6 @@ fn ceiling(n: u64) -> ExecCfg<'static> {
         early_completion: true,
         ..ExecCfg::default()
     }
-}
-
-fn blocked(ran: &Ran, path: &str) -> Option<BlockedReason> {
-    ran.out
-        .results
-        .get(&TaskName::from(path))
-        .and_then(|r| r.blocked.clone())
-        .or_else(|| {
-            ran.events().into_iter().find_map(|event| match event {
-                SessionEvent::TaskResult { task, blocked, .. } if task == path => {
-                    blocked.and_then(|b| BlockedReason::from_wire(b, ""))
-                }
-                _ => None,
-            })
-        })
-}
-
-fn note(ran: &Ran, path: &str) -> String {
-    ran.out.results[&TaskName::from(path)]
-        .note
-        .clone()
-        .unwrap_or_default()
-}
-
-fn seed() -> Value {
-    emitting(command("seed", &[]), json!({"items": "list"}))
 }
 
 fn seeded(r: &mut ScriptRunner, items: &[&str]) {
@@ -109,12 +83,15 @@ fn a_loop_with_no_bound_that_cannot_spend_stops_on_the_dispatch_ceiling() {
     );
     for path in ["search[round-4]/work", "tip"] {
         assert_eq!(
-            blocked(&ran, path),
+            ran.blocked(path),
             Some(BlockedReason::DispatchCeiling),
             "{path}"
         );
     }
-    assert_eq!(note(&ran, "tip"), "dispatch ceiling reached");
+    assert_eq!(
+        ran.row("tip").note.as_deref(),
+        Some("dispatch ceiling reached")
+    );
 }
 
 #[test]
@@ -165,12 +142,20 @@ fn every_execution_frame_and_engine_settled_task_counts_once_and_nothing_else_do
     let ran = run(&plan, ceiling(10_000), &mut r);
     assert!(ran.out.valid, "{:?}", ran.out.exit);
     assert_eq!(ran.status("punt"), Some(TaskStatus::NotTaken));
-    assert_eq!(ran.out.results[&TaskName::from("flaky")].attempts, 2);
+    assert_eq!(ran.row("flaky").attempts, 2);
     assert_eq!(
         ran.out.dispatches, 10,
         "seed, b's frame, b/a, pick, verdict, gate, ship, two fan items, and flaky once"
     );
-    assert_eq!(started(&ran, "flaky"), [(1, false), (2, false)]);
+    let starts: Vec<u32> = ran
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            SessionEvent::TaskStarted { task, attempt, .. } if task == "flaky" => Some(attempt),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts, [1, 2]);
 }
 
 #[test]
@@ -184,8 +169,8 @@ fn a_dispatch_ceiling_at_the_count_holds_the_last_wave_lane_and_halts() {
     let ran = run(&plan, ceiling(2), &mut r);
     assert_eq!(r.batches, [["a", "b", "c"]]);
     assert_eq!(dispatched(&r), ["a", "b"]);
-    assert_eq!(blocked(&ran, "c"), Some(BlockedReason::DispatchCeiling));
-    assert_eq!(blocked(&ran, "d"), Some(BlockedReason::DispatchCeiling));
+    assert_eq!(ran.blocked("c"), Some(BlockedReason::DispatchCeiling));
+    assert_eq!(ran.blocked("d"), Some(BlockedReason::DispatchCeiling));
     assert_eq!(ran.out.exit, PlanExit::DispatchesExceeded);
     assert_eq!(ran.out.dispatches, 2);
 }
@@ -206,9 +191,11 @@ fn a_mapped_task_whose_items_would_pass_the_ceiling_fails_up_front_and_the_run_g
     assert_eq!(dispatched(&r), ["seed", "after"]);
     assert_eq!(ran.status("fan"), Some(TaskStatus::Fail));
     assert_eq!(
-        note(&ran, "fan"),
-        "fan has 3 items to run, which would take the run past its dispatch ceiling of 3 (1 \
-         dispatched so far)"
+        ran.row("fan").note.as_deref(),
+        Some(
+            "fan has 3 items to run, which would take the run past its dispatch ceiling of 3 (1 \
+             dispatched so far)"
+        )
     );
     assert!(!ran.names().iter().any(|n| n.starts_with("fan[")));
     assert_eq!(ran.status("after"), Some(TaskStatus::Pass));
@@ -230,9 +217,11 @@ fn a_mapped_block_whose_items_would_pass_the_ceiling_fails_up_front_and_the_run_
     assert_eq!(dispatched(&r), ["after"]);
     assert_eq!(ran.status("each"), Some(TaskStatus::Fail));
     assert_eq!(
-        note(&ran, "each"),
-        "each has 3 items to run, which would take the run past its dispatch ceiling of 2 (0 \
-         dispatched so far)"
+        ran.row("each").note.as_deref(),
+        Some(
+            "each has 3 items to run, which would take the run past its dispatch ceiling of 2 (0 \
+             dispatched so far)"
+        )
     );
     assert_eq!(ran.out.exit, PlanExit::Completed);
 
@@ -244,7 +233,7 @@ fn a_mapped_block_whose_items_would_pass_the_ceiling_fails_up_front_and_the_run_
         "the check counts the item frames, and the tasks inside them count as they start"
     );
     assert_eq!(
-        blocked(&ran, "each[y]/a"),
+        ran.blocked("each[y]/a"),
         Some(BlockedReason::DispatchCeiling)
     );
     assert_eq!(ran.out.exit, PlanExit::DispatchesExceeded);
@@ -271,12 +260,9 @@ fn ensure_tasks_and_the_epilogue_run_past_the_dispatch_ceiling_and_nothing_else_
     r.on("b/a", 1, broken, 0.0);
     let ran = run(&plan, ceiling(2), &mut r);
     assert_eq!(dispatched(&r), ["b/a", "b/tidy", "b/pay", "report"]);
+    assert_eq!(ran.blocked("b/undo"), Some(BlockedReason::DispatchCeiling));
     assert_eq!(
-        blocked(&ran, "b/undo"),
-        Some(BlockedReason::DispatchCeiling)
-    );
-    assert_eq!(
-        blocked(&ran, "b/nested"),
+        ran.blocked("b/nested"),
         Some(BlockedReason::DispatchCeiling)
     );
     assert_eq!(ran.status("b"), Some(TaskStatus::Fail));
@@ -317,10 +303,7 @@ fn a_resumed_run_counts_what_the_log_began_and_stops_where_the_uncut_run_would()
         &mut r,
     );
     assert_eq!(dispatched(&r), ["b/c"]);
-    assert_eq!(
-        blocked(&resumed, "tip"),
-        Some(BlockedReason::DispatchCeiling)
-    );
+    assert_eq!(resumed.blocked("tip"), Some(BlockedReason::DispatchCeiling));
     assert_eq!(resumed.out.exit, PlanExit::DispatchesExceeded);
     assert_eq!(resumed.out.dispatches, 5);
 }
@@ -330,7 +313,7 @@ fn a_resumed_run_restores_a_stop_on_the_dispatch_ceiling() {
     let plan = plan_of(10.0, json!([command("a", &[]), command("b", &["a"])]));
     let mut r = ScriptRunner::new();
     let stopped = run(&plan, ceiling(1), &mut r);
-    assert_eq!(blocked(&stopped, "b"), Some(BlockedReason::DispatchCeiling));
+    assert_eq!(stopped.blocked("b"), Some(BlockedReason::DispatchCeiling));
     let prior = fold(&stopped.log, &plan);
     assert_eq!(prior.dispatches, 1);
     let mut r = ScriptRunner::new();
@@ -408,12 +391,9 @@ fn a_human_route_already_open_settles_on_its_answer_after_the_dispatch_ceiling()
         },
         &mut r,
     );
-    assert_eq!(blocked(&ran, "side"), Some(BlockedReason::DispatchCeiling));
+    assert_eq!(ran.blocked("side"), Some(BlockedReason::DispatchCeiling));
     assert_eq!(ran.status("gate"), Some(TaskStatus::Pass));
-    assert_eq!(
-        blocked(&ran, "launch"),
-        Some(BlockedReason::DispatchCeiling)
-    );
+    assert_eq!(ran.blocked("launch"), Some(BlockedReason::DispatchCeiling));
     assert_eq!(ran.out.exit, PlanExit::DispatchesExceeded);
     assert_eq!(ran.out.dispatches, 2);
 }

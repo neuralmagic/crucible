@@ -8,7 +8,6 @@ use serde_json::Value;
 
 use crate::plan::exec::handler::stopped_only;
 use crate::plan::exec::inputs::{file_producers, inputs_for};
-use crate::plan::exec::revise::ReviseFrame;
 use crate::plan::exec::run_ledger::Settles;
 use crate::plan::exec::run_ledger::fails_frame;
 use crate::plan::exec::{
@@ -31,8 +30,7 @@ pub(crate) struct FrameId(pub(crate) usize);
 
 pub(crate) const ROOT: FrameId = FrameId(0);
 
-/// One execution of a list of tasks: the root list for the whole run, a block's body, or a revise
-/// loop's body.
+/// One execution of a list of tasks: the root list for the whole run, or a block's body or handler.
 pub(crate) struct Frame<'p> {
     pub(crate) parent: Option<FrameId>,
     pub(crate) prefix: String,
@@ -61,7 +59,6 @@ pub(crate) enum FrameKind<'p> {
     Root,
     Body(Body<'p>),
     Handler(Box<Handler<'p>>),
-    Revise(Box<ReviseFrame<'p>>),
 }
 
 /// A frame of a block's body: the block, and for a loop when its first round began.
@@ -110,22 +107,6 @@ impl<'p> Frame<'p> {
         }
     }
 
-    pub(crate) fn revise(parent: FrameId, outer: &Frame<'_>, state: ReviseFrame<'p>) -> Self {
-        Frame {
-            parent: Some(parent),
-            prefix: outer.prefix.clone(),
-            list: outer.list.clone(),
-            kind: FrameKind::Revise(Box::new(state)),
-            results: outer.results.clone(),
-            item: outer.item.clone(),
-            round: outer.round,
-            prev: outer.prev.clone(),
-            prev_files: outer.prev_files.clone(),
-            isolation: outer.isolation,
-            ..Frame::root()
-        }
-    }
-
     pub(crate) fn path(&self, name: &TaskName) -> TaskName {
         TaskName(format!("{}{name}", self.prefix))
     }
@@ -155,14 +136,14 @@ impl<'p> Frame<'p> {
     pub(crate) fn body(&self) -> Option<&Body<'p>> {
         match &self.kind {
             FrameKind::Body(body) => Some(body),
-            FrameKind::Root | FrameKind::Handler(_) | FrameKind::Revise(_) => None,
+            FrameKind::Root | FrameKind::Handler(_) => None,
         }
     }
 
     pub(crate) fn handler(&self) -> Option<&Handler<'p>> {
         match &self.kind {
             FrameKind::Handler(handler) => Some(handler),
-            FrameKind::Root | FrameKind::Body(_) | FrameKind::Revise(_) => None,
+            FrameKind::Root | FrameKind::Body(_) => None,
         }
     }
 
@@ -170,7 +151,7 @@ impl<'p> Frame<'p> {
         match &self.kind {
             FrameKind::Body(body) => Some(body.block),
             FrameKind::Handler(handler) => Some(handler.settling.block),
-            FrameKind::Root | FrameKind::Revise(_) => None,
+            FrameKind::Root => None,
         }
     }
 
@@ -485,15 +466,12 @@ pub(crate) fn open_decision(
         }
     }
     Opened::Settled(TaskResult {
-        status: TaskStatus::Transport,
         attempts: cfg.transport_retries + 1,
-        cost_usd: 0.0,
-        output: None,
-        note: Some(format!("opening the decision request: {last}")),
-        fanout: None,
-        blocked: None,
         transport: Some(TransportCause::Orchestrator),
-        repairs: Vec::new(),
+        ..TaskResult::undispatched(
+            TaskStatus::Transport,
+            format!("opening the decision request: {last}"),
+        )
     })
 }
 
@@ -517,17 +495,7 @@ pub(crate) fn poll_decision(
 /// A human-decided route's result for how its request settled.
 fn decided(settled: crate::plan::decide::Settled) -> TaskResult {
     match settled {
-        crate::plan::decide::Settled::Pass(output) => TaskResult {
-            status: TaskStatus::Pass,
-            attempts: 1,
-            cost_usd: 0.0,
-            output: Some(output),
-            note: None,
-            fanout: None,
-            blocked: None,
-            transport: None,
-            repairs: Vec::new(),
-        },
+        crate::plan::decide::Settled::Pass(output) => TaskResult::passed(output),
         crate::plan::decide::Settled::Fail(note) => measured_failure(note),
     }
 }

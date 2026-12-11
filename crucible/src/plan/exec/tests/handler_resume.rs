@@ -1,18 +1,16 @@
 //! Resuming a run cut inside a block's catch or ensure.
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::plan::attempt::AttemptOutcome;
 use crate::plan::exec::ExecCfg;
-use crate::plan::exec::tests::ScriptRunner;
-use crate::plan::exec::tests::block_resume::{
-    cut_after, dispatched, fold, frames_started, resume, row,
-};
-use crate::plan::exec::tests::frames::{broken, plan_of, run};
+use crate::plan::exec::tests::block_resume::{cut_after, fold, resume, row};
+use crate::plan::exec::tests::frames::{broken, dispatched, outcome, plan_of, run};
 use crate::plan::exec::tests::handlers::handled;
-use crate::plan::exec::tests::loops::{decide, looping};
-use crate::plan::ir::scope::tests::{block, command, with};
-use crate::plan::ir::{OUTCOME_INPUT, TaskName, ValidPlan};
+use crate::plan::exec::tests::loops::looping;
+use crate::plan::exec::tests::{ScriptRunner, completing_cfg};
+use crate::plan::ir::ValidPlan;
+use crate::plan::ir::scope::tests::{block, command, decide, with};
 use crucible_contract::session::TaskStatus;
 
 fn guarded() -> ValidPlan {
@@ -37,22 +35,18 @@ fn failing() -> ScriptRunner {
     r
 }
 
-fn outcome(r: &ScriptRunner, task: &str) -> Value {
-    r.seen_values[task][&TaskName::reserved(OUTCOME_INPUT)].clone()
-}
-
 #[test]
 fn a_run_cut_inside_catch_runs_the_rest_of_catch_then_ensure() {
     let plan = guarded();
     let first = run(&plan, ExecCfg::default(), &mut failing());
-    let whole = first.out.results[&TaskName::from("b")].clone();
+    let whole = first.row("b").clone();
     let prior = fold(&cut_after(&first.log, row("b/undo")), &plan);
     let mut r = failing();
     let ran = resume(&plan, &prior, &mut r, false);
     assert_eq!(dispatched(&r), ["b/undo2", "b/tidy", "b/tidy2"]);
     assert_eq!(ran.names(), ["b/undo2", "b/tidy", "b/tidy2", "b", "tip"]);
-    assert!(frames_started(&ran).is_empty());
-    let row = &ran.out.results[&TaskName::from("b")];
+    assert!(ran.frames_started().is_empty());
+    let row = ran.row("b");
     assert_eq!(row.status, TaskStatus::Fail);
     assert_eq!(
         row.cost_usd, whole.cost_usd,
@@ -118,7 +112,7 @@ fn a_mapped_block_cut_inside_one_items_ensure_finishes_that_item_and_runs_the_re
         ["m[x]/tidy2", "m[y]/a", "m[y]/tidy", "m[y]/tidy2"]
     );
     assert!(
-        frames_started(&ran).is_empty(),
+        ran.frames_started().is_empty(),
         "every item's frame began in the first run"
     );
     assert_eq!(ran.status("m"), Some(TaskStatus::Pass));
@@ -148,7 +142,7 @@ fn a_loop_cut_after_its_last_round_or_inside_its_ensure_starts_no_round_again() 
         r
     };
     let first = run(&plan, ExecCfg::default(), &mut runner());
-    let whole = first.out.results[&TaskName::from("search")].clone();
+    let whole = first.row("search").clone();
     for (cut, left) in [
         ("search[round-2]", &["search/teardown", "search/after"][..]),
         ("search/teardown", &["search/after"][..]),
@@ -157,8 +151,8 @@ fn a_loop_cut_after_its_last_round_or_inside_its_ensure_starts_no_round_again() 
         let mut r = runner();
         let ran = resume(&plan, &prior, &mut r, false);
         assert_eq!(dispatched(&r), left, "{cut}");
-        assert!(frames_started(&ran).is_empty(), "{cut}");
-        let row = &ran.out.results[&TaskName::from("search")];
+        assert!(ran.frames_started().is_empty(), "{cut}");
+        let row = ran.row("search");
         assert_eq!(row.output, whole.output, "{cut}");
         assert_eq!(row.cost_usd, whole.cost_usd, "{cut}");
         assert_eq!(
@@ -195,14 +189,7 @@ fn a_block_in_flight_when_the_root_concluded_runs_its_ensure_on_resume() {
             .insert("done".into(), json!({"complete": true, "reason": "enough"}));
         r
     };
-    let first = run(
-        &plan,
-        ExecCfg {
-            early_completion: true,
-            ..ExecCfg::default()
-        },
-        &mut runner(),
-    );
+    let first = run(&plan, completing_cfg(), &mut runner());
     assert_eq!(first.names(), ["b/p", "done", "b/tidy", "b"]);
     let prior = fold(&cut_after(&first.log, row("done")), &plan);
     let mut r = runner();

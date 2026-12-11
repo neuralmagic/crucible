@@ -54,7 +54,6 @@ pub fn iteration_template(
                 timeout: None,
                 history: None,
                 repair: 0,
-                retry: None,
                 optional: Vec::new(),
             }
         };

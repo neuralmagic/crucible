@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::plan::ir::block::{every_list, every_task, refuse_blocks};
+use crate::plan::ir::block::{every_task, refuse_blocks};
 use crate::plan::ir::error::PlanError;
-use crate::plan::ir::scope::placed;
+use crate::plan::ir::scope::{lists_of, placed};
 use crate::plan::ir::{
     EngineOp, Join, KEPT_INPUT, Plan, PlanBudget, Stage, Task, TaskKind, TaskName,
 };
@@ -402,18 +402,18 @@ impl WorkflowCfg {
                 session: session.clone(),
             }));
         }
-        for (prefix, list) in every_list(&self.tasks) {
-            for reviewer in list {
+        for level in lists_of(&self.tasks) {
+            for reviewer in level.list {
                 let Some(revise) = &reviewer.revise else {
                     continue;
                 };
-                if let Some(task) = list.iter().find(|task| {
+                if let Some(task) = level.list.iter().find(|task| {
                     is_call(task)
                         && (task.name == reviewer.name || revise.tasks.contains(&task.name))
                 }) {
                     return Err(single(WorkflowError::CallInReviseLoop {
-                        task: format!("{prefix}{}", task.name),
-                        reviewer: format!("{prefix}{}", reviewer.name),
+                        task: level.path(&task.name),
+                        reviewer: level.path(&reviewer.name),
                     }));
                 }
             }

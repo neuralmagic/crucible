@@ -1170,7 +1170,6 @@ fn known_kwargs(function: &str) -> &'static [&'static str] {
             "answers",
             "otherwise",
             "repair",
-            "retry",
         ],
         "skill" => &[
             "name",
@@ -1200,7 +1199,6 @@ fn known_kwargs(function: &str) -> &'static [&'static str] {
             "answers",
             "otherwise",
             "repair",
-            "retry",
         ],
         "command" => &[
             "name",
@@ -1223,7 +1221,6 @@ fn known_kwargs(function: &str) -> &'static [&'static str] {
             "when",
             "answers",
             "otherwise",
-            "retry",
         ],
         "evaluate" => &[
             "name",
@@ -1248,7 +1245,6 @@ fn known_kwargs(function: &str) -> &'static [&'static str] {
             "when",
             "answers",
             "otherwise",
-            "retry",
         ],
         "top_k" => &["name", "k", "direction", "depends_on", "required"],
         "each" => &["list", "max"],
@@ -1295,7 +1291,6 @@ fn known_kwargs(function: &str) -> &'static [&'static str] {
             "when",
             "answers",
             "otherwise",
-            "retry",
         ],
         "call" => &[
             "name",
@@ -1311,7 +1306,6 @@ fn known_kwargs(function: &str) -> &'static [&'static str] {
             "when",
             "answers",
             "otherwise",
-            "retry",
         ],
         "watch" => &[
             "name",
@@ -1326,7 +1320,6 @@ fn known_kwargs(function: &str) -> &'static [&'static str] {
             "when",
             "answers",
             "otherwise",
-            "retry",
         ],
         "budget" => &["cost", "wall_clock"],
         "item" => &[],
@@ -1622,7 +1615,6 @@ fn constructor(
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         },
         "top_k" => {
@@ -1666,7 +1658,6 @@ fn constructor(
                 when: None,
                 history: None,
                 repair: 0,
-                retry: None,
                 optional: Vec::new(),
             }
         }
@@ -1681,7 +1672,6 @@ fn constructor(
             };
             let (depends_on, optional) = take_dependencies(&mut named, state, &name)?;
             let (over, max_fanout) = take_fanout(&mut named)?;
-            let retry = take_retry(&mut named)?;
             note_explicit_knobs(&named, state, &name);
             let mut task = Task {
                 task: TaskKind::Route { questions, decider },
@@ -1707,7 +1697,6 @@ fn constructor(
                 name,
                 history: None,
                 repair: 0,
-                retry,
             };
             imply_dependencies(&mut task, state);
             check_fanout(&task)?;
@@ -1754,7 +1743,7 @@ fn constructor(
             }
             task.join =
                 match authored_join(&take_string_default(&mut named, "join", "passed")?, state)? {
-                    Join::Finished => return Err(CompileError::SettledJoinOnGrade),
+                    Join::Settled => return Err(CompileError::SettledJoinOnGrade),
                     join => join,
                 };
             task
@@ -1974,13 +1963,18 @@ fn take_session(
     }
 }
 
-fn task_list(function: &str, tasks: Vec<Value>) -> Result<Vec<Task>> {
-    if tasks.len() > MAX_TASKS {
+fn check_task_count(function: &str, count: usize) -> Result<()> {
+    if count > MAX_TASKS {
         return Err(CompileError::TooManyTasks {
             function: function.to_owned(),
-            count: tasks.len(),
+            count,
         });
     }
+    Ok(())
+}
+
+fn task_list(function: &str, tasks: Vec<Value>) -> Result<Vec<Task>> {
+    check_task_count(function, tasks.len())?;
     tasks
         .into_iter()
         .map(|task| match task {
@@ -2029,12 +2023,7 @@ fn default_autoresearch(mut extras: Vec<Task>) -> Result<WorkflowCfg> {
         Some("measure".into()),
         vec!["measure".into()],
     ));
-    if tasks.len() > MAX_TASKS {
-        return Err(CompileError::TooManyTasks {
-            function: "default_autoresearch".to_owned(),
-            count: tasks.len(),
-        });
-    }
+    check_task_count("default_autoresearch", tasks.len())?;
     let workflow = WorkflowCfg {
         workflow_type: WorkflowType::Autoresearch,
         result: Some("decide".into()),
@@ -2097,12 +2086,11 @@ fn dsl_task(
         timeout: take_timeout(named)?,
         history: take_optional_history(named)?,
         repair,
-        retry: take_retry(named)?,
     };
     imply_dependencies(&mut task, state);
     check_fanout(&task)?;
     let others = state.context_mut().others.contains(&task.name.0);
-    if task.join == Join::Finished && task.depends_on.is_empty() && !others {
+    if task.join == Join::Settled && task.depends_on.is_empty() && !others {
         return Err(CompileError::SettledJoinWithoutDependencies {
             task: task.name.0.clone(),
         });
@@ -2336,7 +2324,7 @@ pub(crate) fn assemble(
     defaults: TaskDefaults,
     state: &CompileState,
 ) -> Result<Vec<Task>> {
-    block::count_tasks(&tasks)?;
+    check_task_count("workflow", crate::plan::ir::block::every_task(&tasks).len())?;
     apply_defaults(&mut tasks, defaults, state);
     when::place_field_predicates(&mut tasks, state)?;
     passes::add_field_routes(&mut tasks, state)?;
@@ -2352,7 +2340,7 @@ pub(crate) fn assemble(
 
 fn apply_defaults(tasks: &mut [Task], defaults: TaskDefaults, state: &CompileState) {
     let context = state.context_mut();
-    block::each_task_mut(tasks, &mut |task| {
+    let _ = block::each_task_mut(tasks, "", &mut |_, task| {
         let explicit = context
             .explicit_knobs
             .get(&task.name.0)
@@ -2400,6 +2388,7 @@ fn apply_defaults(tasks: &mut [Task], defaults: TaskDefaults, state: &CompileSta
                 *sandbox = Some(default_sandbox.clone());
             }
         }
+        Ok(())
     });
 }
 
@@ -2452,17 +2441,6 @@ fn take_repair(named: &mut BTreeMap<String, Value>, kind: &TaskKind) -> Result<u
             _ => Err(CompileError::RepairOutOfRange { got: n }),
         },
         _ => Err(CompileError::RepairNotInteger),
-    }
-}
-
-fn take_retry(named: &mut BTreeMap<String, Value>) -> Result<Option<u32>> {
-    match named.remove("retry") {
-        None | Some(Value::None) => Ok(None),
-        Some(Value::Int(n)) => match u32::try_from(n) {
-            Ok(retry) if retry <= crate::plan::ir::limits::MAX_RETRY => Ok(Some(retry)),
-            _ => Err(CompileError::RetryOutOfRange { got: n }),
-        },
-        Some(_) => Err(CompileError::RetryNotInteger),
     }
 }
 
@@ -2641,7 +2619,6 @@ fn engine(name: &str, op: EngineOp, source: Option<TaskName>, depends_on: Vec<Ta
         timeout: None,
         history: None,
         repair: 0,
-        retry: None,
         optional: Vec::new(),
     }
 }
@@ -6115,7 +6092,7 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
             ),
             (
                 "agent",
-                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\na = agent(name = \"a\", prompt = \"p\", harness = \"claude\", model = \"m\", effort = \"high\", sandbox = \"go\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\", repair = 1, retry = 2{extra})\nworkflow(type = \"custom\", tasks = [u, a], result = a)\n",
+                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\na = agent(name = \"a\", prompt = \"p\", harness = \"claude\", model = \"m\", effort = \"high\", sandbox = \"go\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\", repair = 1{extra})\nworkflow(type = \"custom\", tasks = [u, a], result = a)\n",
             ),
             (
                 "agent",
@@ -6123,15 +6100,15 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
             ),
             (
                 "command",
-                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\nc = command(name = \"c\", run = \"true\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\", retry = 2{extra})\nworkflow(type = \"custom\", tasks = [u, c], result = c)\n",
+                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\nc = command(name = \"c\", run = \"true\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\"{extra})\nworkflow(type = \"custom\", tasks = [u, c], result = c)\n",
             ),
             (
                 "evaluate",
-                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\ne = evaluate(name = \"e\", run = \"true\", threshold = 1, direction = \"higher\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = False, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\", retry = 0{extra})\nworkflow(type = \"custom\", tasks = [u, e], result = e)\n",
+                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\ne = evaluate(name = \"e\", run = \"true\", threshold = 1, direction = \"higher\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = False, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\"{extra})\nworkflow(type = \"custom\", tasks = [u, e], result = e)\n",
             ),
             (
                 "skill",
-                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\na = skill(name = \"a\", skill = \"skills/demo\", args = {\"k\": 1}, harness = \"claude\", model = \"m\", effort = \"high\", sandbox = \"go\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\", repair = 1, retry = 1{extra})\nworkflow(type = \"custom\", tasks = [u, a], result = a)\n",
+                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\na = skill(name = \"a\", skill = \"skills/demo\", args = {\"k\": 1}, harness = \"claude\", model = \"m\", effort = \"high\", sandbox = \"go\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\", repair = 1{extra})\nworkflow(type = \"custom\", tasks = [u, a], result = a)\n",
             ),
             (
                 "skill",
@@ -6211,11 +6188,11 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
             ),
             (
                 "route",
-                "u = command(name = \"u\", run = \"true\")\ng = route(name = \"g\", decider = human(), depends_on = [u], retry = 1, questions = {\"q\": noul(ask = \"q?\")}{extra})\nworkflow(type = \"playbook\", tasks = [u, g])\n",
+                "u = command(name = \"u\", run = \"true\")\ng = route(name = \"g\", decider = human(), depends_on = [u], questions = {\"q\": noul(ask = \"q?\")}{extra})\nworkflow(type = \"playbook\", tasks = [u, g])\n",
             ),
             (
                 "block",
-                "u = command(name = \"u\", run = \"true\", emits = {\"items\": \"list\", \"facts\": \"object\", \"go\": \"boolean\"})\nx = command(name = \"x\", run = \"true\", emits = {\"ok\": \"boolean\"})\nc = command(name = \"c\", run = \"true\")\nd = command(name = \"d\", run = \"true\")\nb = block(name = \"b\", tasks = [x], catch = [c], ensure = [d], result = x, depends_on = [u], when = u.go, over = u.items, max_fanout = 4, keyed = [u.facts], required = False, isolated = True, join = \"finished\"{extra})\nworkflow(type = \"playbook\", tasks = [u, b])\n",
+                "u = command(name = \"u\", run = \"true\", emits = {\"items\": \"list\", \"facts\": \"object\", \"go\": \"boolean\"})\nx = command(name = \"x\", run = \"true\", emits = {\"ok\": \"boolean\"})\nc = command(name = \"c\", run = \"true\")\nd = command(name = \"d\", run = \"true\")\nb = block(name = \"b\", tasks = [x], catch = [c], ensure = [d], result = x, depends_on = [u], when = u.go, over = u.items, max_fanout = 4, keyed = [u.facts], required = False, isolated = True, join = \"settled\"{extra})\nworkflow(type = \"playbook\", tasks = [u, b])\n",
             ),
             (
                 "block",
@@ -9155,7 +9132,7 @@ workflow(type = "playbook", tasks = [seed, turn, helper, sweep, probe, mapped])
                 .iter()
                 .find(|task| task.name.0 == name)
                 .unwrap_or_else(|| panic!("{name} is missing"));
-            assert_eq!(task.join, Join::Finished, "{name}");
+            assert_eq!(task.join, Join::Settled, "{name}");
         }
         let _ = std::fs::remove_dir_all(&pack);
     }
@@ -9199,63 +9176,16 @@ workflow(type = "playbook", tasks = [seed, turn, helper, sweep, probe, mapped])
         for (raw, join) in [
             ("all", Join::All),
             ("passed", Join::Passed),
-            ("settled", Join::Finished),
-            ("finished", Join::Finished),
+            ("settled", Join::Settled),
         ] {
             assert_eq!(parse_join(raw).unwrap(), join);
         }
         let error = parse_join("always").expect_err("`always` is not a join");
         let rendered = error.to_string();
         assert!(rendered.contains("settled"), "{rendered}");
-        assert!(rendered.contains("finished"), "{rendered}");
         assert!(rendered.contains("\"always\""), "{rendered}");
     }
 
-    #[test]
-    fn a_settled_join_compiles_as_finished_and_warns_at_the_join() {
-        let source = |spelling: &str| {
-            format!(
-                "seed = command(name = \"seed\", run = \"true\")\n\
-                 tip = command(name = \"tip\", run = \"true\", depends_on = [seed], join = \"{spelling}\")\n\
-                 workflow(type = \"playbook\", tasks = [seed, tip], defaults = task_defaults(join = \"{spelling}\"))\n"
-            )
-        };
-        let finished = checked("join-finished", &[], &source("finished"));
-        let settled = checked("join-settled", &[], &source("settled"));
-        let finished_json = &finished
-            .outcome
-            .as_ref()
-            .expect("join = \"finished\" compiles")
-            .canonical_json;
-        let settled_json = &settled
-            .outcome
-            .as_ref()
-            .expect("join = \"settled\" compiles")
-            .canonical_json;
-        assert_eq!(finished_json, settled_json);
-        assert!(
-            finished_json.contains(r#""join": "settled""#),
-            "{finished_json}"
-        );
-        assert!(!finished_json.contains("finished"), "{finished_json}");
-        assert!(finished.warnings.is_empty(), "{:?}", finished.warnings);
-        let message = "`join = \"settled\"` is deprecated; write `join = \"finished\"`".to_owned();
-        let source = source("settled");
-        let column = |line: usize| {
-            let text = source.lines().nth(line - 1).unwrap();
-            text.find("join = \"settled\"").unwrap() as u32 + 1
-        };
-        assert_eq!(
-            warned(&settled),
-            [(2, column(2), message.clone()), (3, column(3), message)]
-        );
-        assert!(
-            settled
-                .warnings
-                .iter()
-                .all(|w| w.kind.code() == "deprecated-value" && w.kind.is_deprecation())
-        );
-    }
     /// The reserved keys are refused where the graph is written, so the author reads the line
     /// that named the dependency rather than a plan-validation error with no source location.
     #[test]

@@ -55,13 +55,6 @@ impl Component {
         }
     }
 
-    pub fn keyed(name: impl Into<String>, key: Key) -> Component {
-        Component {
-            name: name.into(),
-            key: Some(key),
-        }
-    }
-
     fn bare(&self) -> Component {
         Component::new(self.name.clone())
     }
@@ -70,12 +63,13 @@ impl Component {
         out.push_str(&self.name);
         if let Some(key) = &self.key {
             out.push('[');
-            let text = key.text();
-            if escaped {
-                out.push_str(&escape_key(&text));
+            let raw = key.text();
+            let text = if escaped {
+                escape_key(&raw)
             } else {
-                out.push_str(&text);
-            }
+                Cow::Borrowed(raw.as_ref())
+            };
+            out.push_str(&text);
             out.push(']');
         }
     }
@@ -125,13 +119,6 @@ impl TaskPath {
     pub fn root(component: Component) -> TaskPath {
         TaskPath {
             above: Vec::new(),
-            own: component,
-        }
-    }
-
-    pub fn child(&self, component: Component) -> TaskPath {
-        TaskPath {
-            above: self.components().cloned().collect(),
             own: component,
         }
     }
@@ -334,10 +321,6 @@ impl Blocks {
         TaskPath::parse(raw, |template| self.contains(template))
     }
 
-    pub fn from_dir_name(&self, dir: &str) -> Result<TaskPath, PathError> {
-        TaskPath::from_dir_name(dir, |template| self.contains(template))
-    }
-
     pub fn from_admitted(tasks: &[PlanTaskWire], nested: &[PlanTaskWire]) -> Blocks {
         Blocks(
             tasks
@@ -351,13 +334,8 @@ impl Blocks {
 }
 
 impl FromIterator<TaskPath> for Blocks {
-    fn from_iter<I: IntoIterator<Item = TaskPath>>(blocks: I) -> Self {
-        Blocks(
-            blocks
-                .into_iter()
-                .map(|block| block.template().to_string())
-                .collect(),
-        )
+    fn from_iter<T: IntoIterator<Item = TaskPath>>(iter: T) -> Self {
+        Blocks(iter.into_iter().map(|p| p.template().to_string()).collect())
     }
 }
 
@@ -445,28 +423,25 @@ mod tests {
     use crate::session::PlanTaskWire;
 
     fn blocks(templates: &[&str]) -> Blocks {
-        templates
-            .iter()
-            .map(|template| path(template.split('/').map(Component::new).collect()))
-            .collect()
+        Blocks(templates.iter().map(|t| (*t).to_owned()).collect())
     }
 
     fn nested() -> Blocks {
-        let flat = Blocks::default();
-        [
-            flat.parse("search").unwrap(),
-            TaskPath::root(Component::new("search")).child(Component::new("screen")),
-        ]
-        .into_iter()
-        .collect()
+        blocks(&["search", "search/screen"])
     }
 
     fn item(name: &str, key: &str) -> Component {
-        Component::keyed(name, Key::Item(key.into()))
+        Component {
+            name: name.into(),
+            key: Some(Key::Item(key.into())),
+        }
     }
 
     fn round(name: &str, n: u32) -> Component {
-        Component::keyed(name, Key::Round(n))
+        Component {
+            name: name.into(),
+            key: Some(Key::Round(n)),
+        }
     }
 
     fn path(components: Vec<Component>) -> TaskPath {
@@ -700,7 +675,6 @@ mod tests {
         );
         assert_eq!(p.parent().unwrap().parent().unwrap().parent(), None);
         assert_eq!(p.components().count(), 3);
-        assert_eq!(p.parent().unwrap().child(Component::new("trial")), p);
         assert_eq!(TaskPath::new(Vec::new()), None);
         let root = TaskPath::root(item("audit", "a"));
         assert_eq!(root.template().to_string(), "audit");
@@ -827,17 +801,6 @@ mod tests {
         assert_eq!(count_spend([], &flat), 0.0);
     }
 
-    #[test]
-    fn blocks_hold_template_paths() {
-        let held: Blocks = [nested().parse("search[round-2]/screen[x]").unwrap()]
-            .into_iter()
-            .collect();
-        assert!(held.contains("search/screen"));
-        assert!(!held.contains("search/screen[x]"));
-        assert!(!held.contains("search"));
-        assert_eq!(blocks(&["search", "search/screen"]), nested());
-    }
-
     const TRICKY_KEYS: [&str; 14] = [
         "a", "a/b", "a%2Fb", "%2F", "/", ".", "..", ".a", "a.b", "%", "%zz", "a\\b", "nul\0",
         "round-1",
@@ -846,22 +809,16 @@ mod tests {
     fn every_path() -> Vec<TaskPath> {
         let mut paths = Vec::new();
         for key in TRICKY_KEYS {
-            let key = Key::Item(key.into());
-            paths.push(TaskPath::root(Component::keyed("audit", key.clone())));
-            paths.push(TaskPath::root(Component::keyed("search", key.clone())));
+            paths.push(TaskPath::root(item("audit", key)));
+            paths.push(TaskPath::root(item("search", key)));
             for (n, inner) in TRICKY_KEYS.iter().enumerate() {
-                let inner = Key::Item((*inner).into());
-                let outer = TaskPath::root(Component::keyed("search", key.clone()));
-                paths.push(outer.child(Component::keyed("audit", inner.clone())));
-                paths.push(outer.child(Component::keyed("screen", inner.clone())));
-                paths.push(
-                    outer
-                        .child(Component::keyed("screen", inner))
-                        .child(Component::keyed(
-                            "trial",
-                            Key::Round(u32::try_from(n).unwrap() + 1),
-                        )),
-                );
+                paths.push(path(vec![item("search", key), item("audit", inner)]));
+                paths.push(path(vec![item("search", key), item("screen", inner)]));
+                paths.push(path(vec![
+                    item("search", key),
+                    item("screen", inner),
+                    round("trial", u32::try_from(n).unwrap() + 1),
+                ]));
             }
         }
         paths.push(TaskPath::root(Component::new("search")));
@@ -876,7 +833,7 @@ mod tests {
             let dir = p.dir_name();
             assert!(!dir.contains(['/', '\\', '\0']), "{dir}");
             assert!(!dir.starts_with('.'), "{dir}");
-            let read = nested.from_dir_name(&dir).unwrap();
+            let read = TaskPath::from_dir_name(&dir, |t| nested.contains(t)).unwrap();
             assert_eq!(read.to_string(), p.to_string(), "{dir}");
             assert_eq!(read.dir_name(), dir);
             assert!(dirs.insert(dir.clone()), "{p} shares {dir}");
@@ -903,18 +860,18 @@ mod tests {
         ] {
             let p = flat.parse(raw).unwrap();
             assert_eq!(p.dir_name(), dir);
-            assert_eq!(flat.from_dir_name(dir), Ok(p));
+            assert_eq!(TaskPath::from_dir_name(dir, |_| false), Ok(p));
         }
         for dir in ["a%2Fb", "a%2Fb[k]"] {
             assert_eq!(
-                flat.from_dir_name(dir),
+                TaskPath::from_dir_name(dir, |_| false),
                 Err(PathError::NotABlock {
                     path: dir.into(),
                     task: "a".into()
                 })
             );
         }
-        let p = flat.from_dir_name("audit[50%zz]").unwrap();
+        let p = TaskPath::from_dir_name("audit[50%zz]", |_| false).unwrap();
         assert_eq!(
             p.last().key,
             Some(Key::Item("50%zz".into())),

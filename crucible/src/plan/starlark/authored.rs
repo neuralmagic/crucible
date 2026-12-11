@@ -23,14 +23,7 @@ fn parse_stage(value: &str) -> Result<Stage> {
     }
 }
 
-pub(crate) fn authored_join(join: &str, state: &CompileState) -> Result<Join> {
-    if join == "settled" {
-        state.warn(WarningKind::DeprecatedValue {
-            argument: "join",
-            value: "settled",
-            replacement: "finished",
-        });
-    }
+pub(crate) fn authored_join(join: &str, _state: &CompileState) -> Result<Join> {
     parse_join(join)
 }
 
@@ -38,7 +31,7 @@ pub(crate) fn parse_join(join: &str) -> Result<Join> {
     match join {
         "all" => Ok(Join::All),
         "passed" => Ok(Join::Passed),
-        "finished" | "settled" => Ok(Join::Finished),
+        "settled" => Ok(Join::Settled),
         other => Err(CompileError::UnknownJoin {
             got: other.to_owned(),
         }),

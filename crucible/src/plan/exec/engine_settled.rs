@@ -10,7 +10,6 @@ use crate::plan::ir::{Decider, TaskKind, TaskName};
 use crucible_contract::decision::{
     Answer, Decision, Label, NOUL_NO, NOUL_YES, Question, QuestionId,
 };
-use crucible_contract::session::TaskStatus;
 
 pub(crate) fn settles_in_engine(kind: &TaskKind) -> bool {
     matches!(
@@ -83,17 +82,7 @@ pub(crate) fn decide_from_output(
         );
     }
     match serde_json::to_value(Decision(decision)) {
-        Ok(output) => TaskResult {
-            status: TaskStatus::Pass,
-            attempts: 1,
-            cost_usd: 0.0,
-            output: Some(output),
-            note: None,
-            fanout: None,
-            blocked: None,
-            transport: None,
-            repairs: Vec::new(),
-        },
+        Ok(output) => TaskResult::passed(output),
         Err(e) => measured_failure(format!("encoding the decision: {e}")),
     }
 }
@@ -125,15 +114,5 @@ pub(crate) fn reduce_top_k(
         .iter()
         .map(|(n, s)| serde_json::json!({"task": n.0, "score": s}))
         .collect();
-    TaskResult {
-        status: TaskStatus::Pass,
-        attempts: 1,
-        cost_usd: 0.0,
-        output: Some(serde_json::json!({ "kept": kept })),
-        note: None,
-        fanout: None,
-        blocked: None,
-        transport: None,
-        repairs: Vec::new(),
-    }
+    TaskResult::passed(serde_json::json!({ "kept": kept }))
 }

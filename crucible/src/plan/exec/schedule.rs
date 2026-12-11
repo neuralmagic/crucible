@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
 use crate::plan::attempt::BatchItem;
-use crate::plan::exec::dispatch::{Exempt, Held, run_batch_with_retries, run_one};
+use crate::plan::exec::dispatch::{Exempt, run_batch_with_retries, run_one};
 use crate::plan::exec::engine_settled::settles_in_engine;
 use crate::plan::exec::fanout::{dispatch_node, per_element_deps, settle_stopped};
 use crate::plan::exec::frame::{
@@ -59,52 +59,39 @@ pub(crate) type Unit<'p> = (FrameId, &'p Task);
 impl<'p, 'c> Schedule<'p, 'c> {
     pub(crate) fn new(plan: &'p ValidPlan, cfg: ExecCfg<'c>, runnable: BTreeSet<String>) -> Self {
         let mut loop_of = BTreeMap::new();
-        for placed in plan.walk().iter().filter(|p| p.task.block().is_some()) {
-            for section in [Section::Task, Section::Catch, Section::Ensure] {
-                let list = ListId::Block {
-                    path: placed.path.clone(),
-                    section,
-                };
-                Self::add_loops(
-                    plan,
-                    &list,
-                    &format!("{}/", placed.path),
-                    &runnable,
-                    &mut loop_of,
-                );
+        let blocks = plan
+            .walk()
+            .into_iter()
+            .filter(|p| p.task.block().is_some())
+            .flat_map(|p| {
+                let prefix = format!("{}/", p.path);
+                let path = p.path;
+                [Section::Task, Section::Catch, Section::Ensure].map(move |section| {
+                    (
+                        ListId::Block {
+                            path: path.clone(),
+                            section,
+                        },
+                        prefix.clone(),
+                    )
+                })
+            });
+        for (list, prefix) in std::iter::once((ListId::Root, String::new())).chain(blocks) {
+            let path = |t: &Task| format!("{prefix}{}", t.name);
+            for l in plan.revise_loops_in(&list) {
+                if !l.body.iter().all(|t| runnable.contains(&path(t))) {
+                    continue;
+                }
+                for t in &l.body {
+                    loop_of.insert(path(t), l.clone());
+                }
             }
         }
-        Self::add_loops(plan, &ListId::Root, "", &runnable, &mut loop_of);
         Schedule {
             plan,
             cfg,
             runnable,
             loop_of,
-        }
-    }
-
-    fn add_loops(
-        plan: &'p ValidPlan,
-        list: &ListId,
-        prefix: &str,
-        runnable: &BTreeSet<String>,
-        loop_of: &mut BTreeMap<String, ReviseLoop<'p>>,
-    ) {
-        let path = |t: &Task| format!("{prefix}{}", t.name);
-        for l in plan.revise_loops_in(list) {
-            if !l.body.iter().all(|t| runnable.contains(&path(t))) {
-                continue;
-            }
-            for t in &l.body {
-                loop_of.insert(
-                    path(t),
-                    ReviseLoop {
-                        reviewer: l.reviewer,
-                        body: l.body.clone(),
-                        max_rounds: l.max_rounds,
-                    },
-                );
-            }
         }
     }
 
@@ -116,17 +103,6 @@ impl<'p, 'c> Schedule<'p, 'c> {
     fn unit_spends(&self, f: FrameId, t: &Task, ledger: &RunLedger<'p, '_>) -> bool {
         self.loop_at(f, t, ledger)
             .map_or(t.task.spends(), |body| body.spends())
-    }
-
-    fn eligible(&self, f: FrameId, t: &Task, ledger: &RunLedger<'p, '_>) -> bool {
-        self.loop_at(f, t, ledger).is_none() && ledger.eligible(f, t, t.task.spends())
-    }
-
-    fn held(&self, f: FrameId, t: &Task, ledger: &RunLedger<'p, '_>) -> Held {
-        Held {
-            graced: self.eligible(f, t, ledger),
-            capped: ledger.capped(f, t),
-        }
     }
 
     fn stopped(&self, f: FrameId, t: &Task, ledger: &RunLedger<'p, '_>) -> Option<BlockedReason> {
@@ -147,10 +123,6 @@ impl<'p, 'c> Schedule<'p, 'c> {
         // isolation-marked, the whole simultaneously-ready isolated set as one batch. For a
         // plan with no isolated tasks this reproduces the serial topo walk exactly.
         loop {
-            if revise::is_open(ledger) {
-                revise::step(self, runner, ledger)?;
-                continue;
-            }
             let settled_before = ledger.recorded;
             let mut dispatch: Vec<Unit<'p>> = Vec::new();
             self.walk(ROOT, ledger, &mut dispatch)?;
@@ -168,7 +140,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 break;
             };
             if let Some(body) = self.loop_at(f, first, ledger) {
-                revise::open(f, body, ledger)?;
+                revise::run(self, f, body, runner, ledger)?;
                 continue;
             }
             if self.dispatch(&dispatch, runner, ledger)? {
@@ -273,24 +245,12 @@ impl<'p, 'c> Schedule<'p, 'c> {
             ledger.blocked(f, t, BlockedReason::DependencyDidNotPass, Settles::Node)?;
             return Ok(Walk::On);
         }
-        if spends && ledger.spent >= ledger.budget {
-            ledger.halt(RunHalt::Budget)?;
-            ledger.blocked(f, t, BlockedReason::BudgetCeiling, Settles::Node)?;
-            return Ok(Walk::On);
-        }
-        // Elapsed time is known continuously, unlike a cost total, so the ceiling is
-        // checked before every dispatch rather than after an attempt settles.
-        if ledger.clock.past(cfg.wall_clock) {
-            ledger.halt(RunHalt::Time)?;
-            if !(self.eligible(f, t, ledger) && ledger.in_grace()) {
-                ledger.blocked(f, t, BlockedReason::WallClockCeiling, Settles::Node)?;
+        if let Some(halt) = ledger.ceiling_reached(cfg.wall_clock, f, t, spends) {
+            ledger.halt(halt)?;
+            if !(halt == RunHalt::Time && ledger.graced(f, t, spends)) {
+                ledger.blocked(f, t, halt.blocked(), Settles::Node)?;
                 return Ok(Walk::On);
             }
-        }
-        if ledger.capped(f, t) && !ledger.fits(1) {
-            ledger.halt(RunHalt::Dispatch)?;
-            ledger.blocked(f, t, BlockedReason::DispatchCeiling, Settles::Node)?;
-            return Ok(Walk::On);
         }
         if t.block().is_some() {
             if !dispatch.is_empty() {
@@ -401,7 +361,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 let Some(t) = ledger.frame(f)?.task(self.plan, &name) else {
                     continue;
                 };
-                let graced = self.eligible(f, t, ledger) && ledger.in_grace();
+                let graced = ledger.graced(f, t, t.task.spends());
                 let stop = ledger.stop(f).filter(|r| match r {
                     BlockedReason::WallClockCeiling => !graced,
                     BlockedReason::DispatchCeiling => false,
@@ -430,6 +390,36 @@ impl<'p, 'c> Schedule<'p, 'c> {
         Ok(waiting.then_some(interval))
     }
 
+    pub(crate) fn prepare(
+        &self,
+        f: FrameId,
+        t: &Task,
+        results: &BTreeMap<TaskName, TaskResult>,
+        extra: Vec<Staged>,
+        ledger: &RunLedger<'p, '_>,
+    ) -> Result<Prepared, IllegalTransition> {
+        let visible = ledger.visible(self.plan, f)?;
+        let frame = ledger.frame(f)?;
+        let reported = handler::reported(self.plan, ledger, f, t, results)?;
+        let mut producers = file_producers(
+            &visible,
+            t,
+            results,
+            self.cfg.files,
+            &ledger.rows,
+            &reported,
+        );
+        producers.extend(extra);
+        producers.extend(frame.prev_files.clone());
+        let mut inputs = inputs_for(&visible, t, results, &producers);
+        self.cfg.add_run_inputs(t, &mut inputs);
+        frame.add_inputs(&mut inputs);
+        if let Some(outcome) = handler::outcome(ledger, f, t, &reported, &producers)? {
+            inputs.insert(TaskName::reserved(OUTCOME_INPUT), outcome);
+        }
+        Ok(Prepared { producers, inputs })
+    }
+
     fn dispatch(
         &self,
         dispatch: &[Unit<'p>],
@@ -444,25 +434,13 @@ impl<'p, 'c> Schedule<'p, 'c> {
         // A settled entry's `files` key is read off this list, so the list is built first.
         let mut prepared: Vec<Prepared> = Vec::with_capacity(dispatch.len());
         for &(f, t) in dispatch {
-            let visible = ledger.visible(plan, f)?;
-            let results = ledger.results(f)?;
-            let frame = ledger.frame(f)?;
-            let reported = handler::reported(plan, ledger, f, t, results)?;
-            let mut producers =
-                file_producers(&visible, t, results, cfg.files, &ledger.rows, &reported);
-            let mut inputs = inputs_for(&visible, t, results, &producers);
-            cfg.add_run_inputs(t, &mut inputs);
-            frame.add_inputs(&mut inputs);
-            if let Some(outcome) = handler::outcome(ledger, f, t, &reported, &producers)? {
-                inputs.insert(TaskName::reserved(OUTCOME_INPUT), outcome);
-            }
-            producers.extend(frame.prev_files.clone());
-            let staged: Vec<&Staged> = producers.iter().collect();
-            if let Err(why) = runner.stage(&frame.named(t), &staged) {
+            let p = self.prepare(f, t, ledger.results(f)?, Vec::new(), ledger)?;
+            let staged: Vec<&Staged> = p.producers.iter().collect();
+            if let Err(why) = runner.stage(&ledger.frame(f)?.named(t), &staged) {
                 ledger.blocked(f, t, BlockedReason::StagingRefused(why), Settles::Node)?;
                 return Ok(false);
             }
-            prepared.push(Prepared { producers, inputs });
+            prepared.push(p);
         }
 
         let mut prepared = prepared.into_iter();
@@ -489,7 +467,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 let mut exempt = Exempt::default();
                 for &(f, t) in dispatch {
                     let run = ledger.frame(f)?.named(t).into_owned();
-                    exempt.hold(&run.name, self.held(f, t, ledger));
+                    exempt.hold(&run.name, ledger.held(f, t, t.task.spends()));
                     runs.push(run);
                 }
                 let batch: Vec<BatchItem<'_>> = runs
@@ -588,7 +566,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
             | TaskKind::Report { .. }
             | TaskKind::Call { .. }
             | TaskKind::Engine { .. } => {
-                let held = self.held(f, t, ledger);
+                let held = ledger.held(f, t, t.task.spends());
                 let dispatched = run_one(&run, inputs, cfg, runner, ledger, held);
                 if dispatched.0.attempts > 0 {
                     ledger.machine(f, &t.name)?.advance(TaskEvent::Dispatched)?;

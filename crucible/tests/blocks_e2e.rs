@@ -129,42 +129,6 @@ fn ok(out: &std::process::Output) -> String {
     )
 }
 
-#[test]
-fn a_command_that_reports_transient_with_no_rerun_left_settles_preempted_on_one_row() {
-    let dir = pack("transient", |_| {
-        json!([
-            with(
-                command(
-                    "probe",
-                    "echo '{\"transient\": true, \"reason\": \"node drained\"}'; exit 75",
-                ),
-                json!({"retry": 0, "required": false}),
-            ),
-            command("after", "echo '{}'"),
-        ])
-    });
-    let out = run(&dir, &[]);
-    assert!(out.status.success(), "{}", ok(&out));
-    let probe = row(&dir, "probe");
-    assert_eq!(probe["status"], "transport");
-    assert_eq!(probe["attempts"], 1);
-    assert_eq!(probe["transport"], "preempted");
-    assert_eq!(rows(&dir), ["probe", "after"]);
-    assert!(
-        of_kind(&dir, "task_started")
-            .iter()
-            .all(|event| event.get("preempted").is_none()),
-        "a first attempt carries no mark"
-    );
-    let shutdown = shutdown(&dir);
-    assert_eq!(shutdown["outcome"], "finished");
-    assert!(
-        shutdown.get("dispatches").is_none(),
-        "a plan without blocks keeps its shutdown line: {shutdown}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 fn counter() -> Value {
     with(
         python(

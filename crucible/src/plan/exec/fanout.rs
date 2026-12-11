@@ -1,14 +1,15 @@
 //! A mapped node's items, the instances it runs as, and the fold of what they did.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
 use crate::plan::attempt::BatchItem;
-use crate::plan::exec::dispatch::{Exempt, Held, run_batch_with_retries, run_one};
+use crate::plan::exec::dispatch::{Exempt, run_batch_with_retries, run_one};
 use crate::plan::exec::engine_settled::settles_in_engine;
-use crate::plan::exec::frame::{FrameId, Visible};
+use crate::plan::exec::frame::{Frame, FrameId, Visible};
 use crate::plan::exec::halt::RunHalt;
 use crate::plan::exec::inputs::{note_unparsed, route_files, settled_entry};
 use crate::plan::exec::run_ledger::{RunLedger, Settles};
@@ -18,7 +19,7 @@ use crate::plan::exec::{
 };
 use crate::plan::ir::over::Over;
 use crate::plan::ir::{
-    Decider, FILES_INPUT, ITEM_INPUT, ItemKey, Join, Task, TaskKind, TaskName, aligned,
+    Decider, FILES_INPUT, ITEM_INPUT, ItemKey, Join, OutputRef, Task, TaskKind, TaskName, aligned,
     declared_questions,
 };
 use crate::plan::machine::{BlockedReason, TaskEvent};
@@ -143,9 +144,6 @@ pub(crate) fn fold_instances(settled: Vec<(ItemKey, TaskResult)>) -> TaskResult 
         TaskStatus::Pass
     };
     TaskResult {
-        blocked: None,
-        transport: None,
-        status,
         attempts: 1,
         cost_usd: cost,
         output: Some(serde_json::json!({
@@ -162,7 +160,7 @@ pub(crate) fn fold_instances(settled: Vec<(ItemKey, TaskResult)>) -> TaskResult 
             failed,
             not_taken,
         }),
-        repairs: Vec::new(),
+        ..TaskResult::undispatched(status, "")
     }
 }
 
@@ -266,9 +264,50 @@ pub(crate) fn instance_gate(
                 return blocked();
             }
         }
-        Join::Finished => {}
+        Join::Settled => {}
     }
     None
+}
+
+pub(crate) fn instance_result<'a>(
+    d: &TaskName,
+    key: &ItemKey,
+    results: &'a BTreeMap<TaskName, TaskResult>,
+    per_element: &BTreeSet<TaskName>,
+) -> Cow<'a, TaskResult> {
+    match results.get(&TaskName::instance(d, key)) {
+        Some(r) => Cow::Borrowed(r),
+        None => Cow::Owned(TaskResult::undispatched(
+            status_for_instance(d, key, results, per_element),
+            format!("{d} has no instance for {:?}", key.as_str()),
+        )),
+    }
+}
+
+pub(crate) fn narrow_keyed(
+    fields: &mut serde_json::Map<String, Value>,
+    reference: &OutputRef,
+    key: &ItemKey,
+) -> Result<(), String> {
+    let Some(field) = fields.get_mut(&reference.field.0) else {
+        return Err(format!(
+            "keyed {reference} is absent from what {} emitted",
+            reference.task
+        ));
+    };
+    let Value::Object(by_key) = field else {
+        return Err(format!(
+            "keyed {reference} is not an object keyed by element"
+        ));
+    };
+    let Some(entry) = by_key.remove(key.as_str()) else {
+        return Err(format!(
+            "keyed {reference} has no entry for {:?}",
+            key.as_str()
+        ));
+    };
+    *field = entry;
+    Ok(())
 }
 
 /// What instance `key` of mapped `node` reads: the node's inputs with each aligned dependency
@@ -286,21 +325,11 @@ fn instance_inputs(
     for d in per_element {
         let instance = TaskName::instance(d, key);
         inputs.remove(d);
-        let absent;
-        let r = match results.get(&instance) {
-            Some(r) => r,
-            None => {
-                absent = TaskResult::undispatched(
-                    status_for_instance(d, key, results, per_element),
-                    format!("{d} has no instance for {:?}", key.as_str()),
-                );
-                &absent
-            }
-        };
+        let r = instance_result(d, key, results, per_element);
         match node.join {
-            Join::Finished => {
+            Join::Settled => {
                 let files = staged.iter().any(|p| p.name == instance);
-                inputs.insert(d.clone(), Value::Object(settled_entry(r, files)));
+                inputs.insert(d.clone(), Value::Object(settled_entry(&r, files)));
             }
             Join::All | Join::Passed => {
                 if matches!(r.status, TaskStatus::Pass | TaskStatus::Skipped)
@@ -316,30 +345,12 @@ fn instance_inputs(
             continue;
         };
         let output = match node.join {
-            Join::Finished => entry.get_mut("output"),
+            Join::Settled => entry.get_mut("output"),
             Join::All | Join::Passed => Some(entry),
         };
-        let Some(Value::Object(fields)) = output else {
-            continue;
-        };
-        let Some(field) = fields.get_mut(&reference.field.0) else {
-            return Err(format!(
-                "keyed {reference} is absent from what {} emitted",
-                reference.task
-            ));
-        };
-        let Value::Object(by_key) = field else {
-            return Err(format!(
-                "keyed {reference} is not an object keyed by element"
-            ));
-        };
-        let Some(narrowed) = by_key.remove(key.as_str()) else {
-            return Err(format!(
-                "keyed {reference} has no entry for {:?}",
-                key.as_str()
-            ));
-        };
-        *field = narrowed;
+        if let Some(Value::Object(fields)) = output {
+            narrow_keyed(fields, reference, key)?;
+        }
     }
     inputs.insert(
         TaskName::reserved(ITEM_INPUT),
@@ -359,7 +370,7 @@ fn decide_instance(
     join: Join,
 ) -> TaskResult {
     let output = match (inputs.get(source), join) {
-        (Some(entry), Join::Finished) => entry.get("output").cloned(),
+        (Some(entry), Join::Settled) => entry.get("output").cloned(),
         (output, _) => output.cloned(),
     };
     let Some(output) = output.filter(|o| !o.is_null()) else {
@@ -401,7 +412,7 @@ fn decide_instance(
     )
 }
 
-pub(crate) fn past_ceiling(
+fn past_ceiling(
     ledger: &RunLedger<'_, '_>,
     f: FrameId,
     node: &Task,
@@ -416,6 +427,28 @@ pub(crate) fn past_ceiling(
          ({} dispatched so far)",
         node.name, ledger.dispatch_ceiling, ledger.dispatches
     )))
+}
+
+pub(crate) fn fan_out_keys(
+    f: FrameId,
+    node: &Task,
+    ledger: &mut RunLedger<'_, '_>,
+    fresh: impl FnOnce(&[ItemKey], &Frame<'_>) -> usize,
+) -> Result<Option<Vec<ItemKey>>, IllegalTransition> {
+    let keys = match fanout_items(node, ledger.results(f)?) {
+        Ok(keys) => keys,
+        Err(why) => {
+            let r = measured_failure(why);
+            ledger.record(f, node, r, TaskEvent::FanoutItemsInvalid, Settles::Node)?;
+            return Ok(None);
+        }
+    };
+    let count = fresh(&keys, ledger.frame(f)?);
+    if let Some(r) = past_ceiling(ledger, f, node, count) {
+        ledger.record(f, node, r, TaskEvent::FanoutPastCeiling, Settles::Node)?;
+        return Ok(None);
+    }
+    Ok(Some(keys))
 }
 
 pub(crate) fn settle_stopped(
@@ -468,27 +501,19 @@ pub(crate) fn dispatch_node(
         producers: staged,
         inputs: base,
     } = prepared;
-    let keys = match fanout_items(node, ledger.results(f)?) {
-        Err(why) => {
-            let r = measured_failure(why);
-            ledger.record(f, node, r, TaskEvent::FanoutItemsInvalid, Settles::Node)?;
-            return Ok(true);
-        }
-        Ok(keys) => keys,
+    let Some(keys) = fan_out_keys(f, node, ledger, |keys, frame| {
+        keys.iter()
+            .filter(|key| {
+                !frame
+                    .results
+                    .contains_key(&TaskName::instance(&node.name, key))
+            })
+            .count()
+    })?
+    else {
+        return Ok(true);
     };
     let instances: Vec<Task> = keys.iter().map(|key| instance_task(node, key)).collect();
-    let unsettled = instances
-        .iter()
-        .filter(|instance| {
-            !ledger
-                .results(f)
-                .is_ok_and(|r| r.contains_key(&instance.name))
-        })
-        .count();
-    if let Some(r) = past_ceiling(ledger, f, node, unsettled) {
-        ledger.record(f, node, r, TaskEvent::FanoutPastCeiling, Settles::Node)?;
-        return Ok(true);
-    }
     let frame = ledger.frame(f)?;
     let runs: Vec<Task> = instances
         .iter()
@@ -601,13 +626,6 @@ pub(crate) fn dispatch_node(
         }
     }
     let item_inputs = |name: &TaskName| prepared.get(name).cloned().unwrap_or_default();
-    let noted = |name: &TaskName, mut result: TaskResult| {
-        note_unparsed(
-            &mut result,
-            unparsed.get(name).map(Vec::as_slice).unwrap_or_default(),
-        );
-        result
-    };
     // Each instance settles in its own right, so a reader sees one row per item
     // rather than one row standing for all of them.
     let mut settled: Vec<(ItemKey, TaskResult)> = Vec::new();
@@ -622,10 +640,7 @@ pub(crate) fn dispatch_node(
                 inputs: item_inputs(&task.name),
             })
             .collect();
-        let held = Held {
-            graced: ledger.eligible(f, node, node.task.spends()),
-            capped: ledger.capped(f, node),
-        };
+        let held = ledger.held(f, node, node.task.spends());
         let mut exempt = Exempt::default();
         for run in &runs {
             exempt.hold(&run.name, held);
@@ -641,18 +656,9 @@ pub(crate) fn dispatch_node(
             let Some((run, result, event)) = live.next() else {
                 break;
             };
-            let result = if result.attempts > 0 {
-                ledger
-                    .machine(f, &instance.name)?
-                    .advance(TaskEvent::Dispatched)?;
-                let result = noted(&instance.name, result);
-                runner.settled(run, result.status == TaskStatus::Pass);
-                result
-            } else {
-                result
-            };
-            settled.push((key.clone(), result.clone()));
-            ledger.record(f, instance, result, event, Settles::Item)?;
+            let result =
+                settle_instance(f, instance, run, (result, event), &unparsed, runner, ledger)?;
+            settled.push((key.clone(), result));
         }
     } else {
         // Instances of a shared-workspace node are one serial task each: they
@@ -675,29 +681,43 @@ pub(crate) fn dispatch_node(
                 ledger.record(f, instance, r, reason.event(), Settles::Item)?;
                 continue;
             }
-            let held = Held {
-                graced: ledger.eligible(f, node, spends),
-                capped: ledger.capped(f, node),
-            };
+            let held = ledger.held(f, node, spends);
             let (result, event, overrun) =
                 run_one(run, item_inputs(&instance.name), cfg, runner, ledger, held);
             ledger.overrun(node.stage, overrun)?;
-            let result = if result.attempts > 0 {
-                ledger
-                    .machine(f, &instance.name)?
-                    .advance(TaskEvent::Dispatched)?;
-                let result = noted(&instance.name, result);
-                runner.settled(run, result.status == TaskStatus::Pass);
-                result
-            } else {
-                result
-            };
-            settled.push((key.clone(), result.clone()));
-            ledger.record(f, instance, result, event, Settles::Item)?;
+            let result =
+                settle_instance(f, instance, run, (result, event), &unparsed, runner, ledger)?;
+            settled.push((key.clone(), result));
         }
     }
     let folded = fold_instances(settled);
     let event = fold_event(folded.status);
     ledger.record(f, node, folded, event, Settles::Node)?;
     Ok(true)
+}
+
+fn settle_instance(
+    f: FrameId,
+    instance: &Task,
+    run: &Task,
+    (mut result, event): (TaskResult, TaskEvent),
+    unparsed: &BTreeMap<TaskName, Vec<String>>,
+    runner: &mut dyn TaskRunner,
+    ledger: &mut RunLedger<'_, '_>,
+) -> Result<TaskResult, IllegalTransition> {
+    if result.attempts > 0 {
+        ledger
+            .machine(f, &instance.name)?
+            .advance(TaskEvent::Dispatched)?;
+        note_unparsed(
+            &mut result,
+            unparsed
+                .get(&instance.name)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        );
+        runner.settled(run, result.status == TaskStatus::Pass);
+    }
+    ledger.record(f, instance, result.clone(), event, Settles::Item)?;
+    Ok(result)
 }

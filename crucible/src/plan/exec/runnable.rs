@@ -36,7 +36,7 @@ pub fn runnable_paths(plan: &ValidPlan, substrate: &Substrate) -> BTreeSet<Strin
             Join::Passed => t.depends_on.iter().any(resolved),
             // A settled join imposes no runnability condition: a reporting tip stays reachable
             // on a substrate that cannot run the half of the graph it reports on.
-            Join::Finished => true,
+            Join::Settled => true,
         };
         let enclosing = p.parent.as_ref().is_none_or(|b| runnable.contains(b));
         if enclosing && substrate.supports(&t.needs) && deps_runnable {

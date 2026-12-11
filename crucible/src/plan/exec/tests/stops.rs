@@ -3,9 +3,10 @@
 use serde_json::json;
 
 use crate::plan::attempt::AttemptOutcome;
-use crate::plan::exec::tests::{ScriptRunner, agent, any_substrate, execute, task, valid};
+use crate::plan::exec::tests::frames::{dispatched, run};
+use crate::plan::exec::tests::{ScriptRunner, agent, task, valid};
 use crate::plan::exec::{ExecCfg, PlanExit};
-use crate::plan::ir::{Stage, Task, TaskName};
+use crate::plan::ir::{Stage, Task};
 use crate::plan::machine::BlockedReason;
 use crucible_contract::session::TaskStatus;
 
@@ -20,25 +21,12 @@ fn a_required_task_the_cost_ceiling_blocks_leaves_work_that_cannot_spend_running
         0.1,
     );
     let mut r = ScriptRunner::new();
-    let out = execute(
-        &plan,
-        &any_substrate(),
-        ExecCfg::default(),
-        &mut r,
-        |_, _| {},
-    );
-    assert_eq!(out.exit, PlanExit::BudgetExceeded);
-    assert!(!out.valid);
-    let dispatched: Vec<&str> = r.dispatched.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(dispatched, ["explore", "measure"]);
-    assert_eq!(
-        out.results[&TaskName::from("refine")].blocked,
-        Some(BlockedReason::BudgetCeiling)
-    );
-    assert_eq!(
-        out.results[&TaskName::from("measure")].status,
-        TaskStatus::Pass
-    );
+    let ran = run(&plan, ExecCfg::default(), &mut r);
+    assert_eq!(ran.out.exit, PlanExit::BudgetExceeded);
+    assert!(!ran.out.valid);
+    assert_eq!(dispatched(&r), ["explore", "measure"]);
+    assert_eq!(ran.blocked("refine"), Some(BlockedReason::BudgetCeiling));
+    assert_eq!(ran.status("measure"), Some(TaskStatus::Pass));
 }
 
 #[test]
@@ -59,27 +47,17 @@ fn a_ceiling_reached_after_a_short_circuit_does_not_change_how_the_run_ended() {
     let mut r = ScriptRunner::new();
     r.on("check", 1, || AttemptOutcome::fail("broken"), 0.0);
     r.on("report", 1, || AttemptOutcome::Pass(json!({})), 0.5);
-    let out = execute(
-        &plan,
-        &any_substrate(),
-        ExecCfg::default(),
-        &mut r,
-        |_, _| {},
-    );
+    let ran = run(&plan, ExecCfg::default(), &mut r);
     assert_eq!(
-        out.exit,
+        ran.out.exit,
         PlanExit::ShortCircuit {
             task: "check".into()
         }
     );
-    let dispatched: Vec<&str> = r.dispatched.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(dispatched, ["check", "report"]);
+    assert_eq!(dispatched(&r), ["check", "report"]);
     assert_eq!(
-        out.results[&TaskName::from("explore")].blocked,
+        ran.blocked("explore"),
         Some(BlockedReason::RequiredTaskFailed("check".into()))
     );
-    assert_eq!(
-        out.results[&TaskName::from("notify")].blocked,
-        Some(BlockedReason::BudgetCeiling)
-    );
+    assert_eq!(ran.blocked("notify"), Some(BlockedReason::BudgetCeiling));
 }

@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use crate::deadline::RunCeiling;
 use crate::diagram::IllegalTransition;
-use crate::plan::exec::frame::{Frame, FrameId, FrameKind, Level, ROOT, Visible};
+use crate::plan::exec::dispatch::Held;
+use crate::plan::exec::frame::{Frame, FrameId, Level, ROOT, Visible};
 use crate::plan::exec::halt::{Overrun, RunHalt};
 use crate::plan::exec::{
     Clock, Completion, PlanExit, Prior, TaskResult, declared_completion, settle,
@@ -156,9 +157,6 @@ impl<'p, 'a> RunLedger<'p, 'a> {
         while let Some(id) = at {
             let f = self.frame(id)?;
             at = f.parent;
-            if matches!(f.kind, FrameKind::Revise(_)) {
-                continue;
-            }
             levels.push(Level {
                 list: f.list.clone(),
                 block: f.block(),
@@ -304,6 +302,30 @@ impl<'p, 'a> RunLedger<'p, 'a> {
 
     pub(crate) fn graced(&self, frame: FrameId, t: &Task, spends: bool) -> bool {
         self.eligible(frame, t, spends) && self.in_grace()
+    }
+
+    pub(crate) fn held(&self, frame: FrameId, t: &Task, spends: bool) -> Held {
+        Held {
+            graced: self.eligible(frame, t, spends),
+            capped: self.capped(frame, t),
+        }
+    }
+
+    pub(crate) fn may_go_on(
+        &mut self,
+        wall_clock: Option<Duration>,
+        frame: FrameId,
+        t: &Task,
+        spends: bool,
+    ) -> Result<bool, IllegalTransition> {
+        if self.stop_reason(frame, t, spends).is_some() || self.concluded(frame) {
+            return Ok(false);
+        }
+        if let Some(halt) = self.ceiling_reached(wall_clock, frame, t, spends) {
+            self.halt(halt)?;
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     pub(crate) fn stop(&self, frame: FrameId) -> Option<BlockedReason> {
@@ -994,12 +1016,7 @@ mod tests {
         assert_eq!(ledger.halt, None);
         assert_eq!(ledger.exit(), PlanExit::ShortCircuit { task: "a".into() });
 
-        let complete = TaskResult {
-            output: Some(serde_json::json!({"complete": true, "reason": "done"})),
-            note: None,
-            attempts: 1,
-            ..TaskResult::undispatched(TaskStatus::Pass, "")
-        };
+        let complete = TaskResult::passed(serde_json::json!({"complete": true, "reason": "done"}));
         let prior = Prior {
             order: vec!["a".into()],
             results: BTreeMap::from([("a".into(), complete)]),

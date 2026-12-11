@@ -32,26 +32,39 @@ pub struct Placed<'a> {
 }
 
 pub fn placed(root: &[Task]) -> Vec<Placed<'_>> {
-    fn add<'a>(list: &'a [Task], parent: Option<(&str, Section)>, out: &mut Vec<Placed<'a>>) {
-        let prefix = parent.map_or(String::new(), |(path, _)| format!("{path}/"));
-        for task in list {
-            let path = format!("{prefix}{}", task.name);
-            out.push(Placed {
-                path: path.clone(),
-                parent: parent.map(|(path, _)| path.to_owned()),
-                section: parent.map(|(_, section)| section),
-                task,
-            });
-            if let Some(block) = task.block() {
-                for (section, inner) in block.lists() {
-                    add(inner, Some((&path, section)), out);
-                }
+    let mut out = Vec::new();
+    place(root, None, &|_, list| list.iter(), &mut out);
+    out
+}
+
+fn place<'a, I: Iterator<Item = &'a Task>>(
+    list: &'a [Task],
+    parent: Option<(&str, Section)>,
+    order: &impl Fn(&ListId, &'a [Task]) -> I,
+    out: &mut Vec<Placed<'a>>,
+) {
+    let id = match parent {
+        None => ListId::Root,
+        Some((path, section)) => ListId::Block {
+            path: path.to_owned(),
+            section,
+        },
+    };
+    let prefix = parent.map_or(String::new(), |(path, _)| format!("{path}/"));
+    for task in order(&id, list) {
+        let path = format!("{prefix}{}", task.name);
+        out.push(Placed {
+            path: path.clone(),
+            parent: parent.map(|(path, _)| path.to_owned()),
+            section: parent.map(|(_, section)| section),
+            task,
+        });
+        if let Some(block) = task.block() {
+            for (section, inner) in block.lists() {
+                place(inner, Some((&path, section)), order, out);
             }
         }
     }
-    let mut out = Vec::new();
-    add(root, None, &mut out);
-    out
 }
 
 pub fn resolve_path(
@@ -73,14 +86,31 @@ pub fn resolve_path(
 pub(crate) struct ListAt<'a> {
     id: ListId,
     block: Option<&'a Task>,
-    block_path: String,
-    list: &'a [Task],
+    pub(crate) block_path: String,
+    pub(crate) list: &'a [Task],
     index: BTreeMap<&'a TaskName, usize>,
-    prefix: String,
     parent: Option<usize>,
 }
 
-fn lists_of(root: &[Task]) -> Vec<ListAt<'_>> {
+impl ListAt<'_> {
+    pub(crate) fn prefix(&self) -> String {
+        if self.block_path.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", self.block_path)
+        }
+    }
+
+    pub(crate) fn path(&self, name: &TaskName) -> String {
+        if self.block_path.is_empty() {
+            name.0.clone()
+        } else {
+            format!("{}/{name}", self.block_path)
+        }
+    }
+}
+
+pub(crate) fn lists_of(root: &[Task]) -> Vec<ListAt<'_>> {
     fn add<'a>(
         out: &mut Vec<ListAt<'a>>,
         id: ListId,
@@ -89,24 +119,22 @@ fn lists_of(root: &[Task]) -> Vec<ListAt<'_>> {
         list: &'a [Task],
         parent: Option<usize>,
     ) {
-        let prefix = if block_path.is_empty() {
-            String::new()
-        } else {
-            format!("{block_path}/")
-        };
         let at = out.len();
         out.push(ListAt {
             id,
             block,
-            block_path,
+            block_path: block_path.clone(),
             list,
             index: list.iter().enumerate().map(|(i, t)| (&t.name, i)).collect(),
-            prefix: prefix.clone(),
             parent,
         });
         for t in list {
             let Some(inner) = t.block() else { continue };
-            let path = format!("{prefix}{}", t.name);
+            let path = if block_path.is_empty() {
+                t.name.0.clone()
+            } else {
+                format!("{block_path}/{}", t.name)
+            };
             for (section, tasks) in inner.lists() {
                 let id = ListId::Block {
                     path: path.clone(),
@@ -136,21 +164,19 @@ pub(crate) struct Scope<'c, 'a> {
     lists: &'c [ListAt<'a>],
     here: &'c ListAt<'a>,
     at: usize,
-    blocks: bool,
 }
 
 impl<'c, 'a> Scope<'c, 'a> {
-    fn new(lists: &'c [ListAt<'a>], at: usize, blocks: bool) -> Option<Self> {
+    fn new(lists: &'c [ListAt<'a>], at: usize) -> Option<Self> {
         Some(Scope {
             lists,
             here: lists.get(at)?,
             at,
-            blocks,
         })
     }
 
     pub fn path(&self, t: &Task) -> String {
-        format!("{}{}", self.here.prefix, t.name)
+        self.here.path(&t.name)
     }
 
     pub fn in_block(&self) -> bool {
@@ -162,7 +188,7 @@ impl<'c, 'a> Scope<'c, 'a> {
     }
 
     pub fn outer(&self, list: usize) -> Option<Scope<'c, 'a>> {
-        Scope::new(self.lists, list, self.blocks)
+        Scope::new(self.lists, list)
     }
 
     pub fn lookup(&self, name: &TaskName) -> Option<Found<'a>> {
@@ -173,7 +199,7 @@ impl<'c, 'a> Scope<'c, 'a> {
             if let Some(&k) = level.index.get(name) {
                 return Some(Found {
                     task: level.list.get(k)?,
-                    path: format!("{}{name}", level.prefix),
+                    path: level.path(name),
                     list: i,
                     through_map,
                 });
@@ -348,7 +374,6 @@ impl Plan {
 fn check_lists(root: &[Task]) -> Result<BTreeMap<ListId, Vec<usize>>, Located> {
     let lists = lists_of(root);
     let blocks = root.iter().any(|t| t.block().is_some());
-    let placed = |level: &ListAt<'_>, t: &Task| format!("{}{}", level.prefix, t.name);
     let mut session_sandbox: BTreeMap<&str, (String, Option<&str>)> = BTreeMap::new();
     for level in &lists {
         for t in level.list {
@@ -357,9 +382,9 @@ fn check_lists(root: &[Task]) -> Result<BTreeMap<ListId, Vec<usize>>, Located> {
             };
             let (first, theirs) = session_sandbox
                 .entry(session.as_str())
-                .or_insert((placed(level, t), sandbox));
+                .or_insert((level.path(&t.name), sandbox));
             if *theirs != sandbox {
-                let second = placed(level, t);
+                let second = level.path(&t.name);
                 return Err(Box::new((
                     vec![TaskName(first.clone()), TaskName(second.clone())],
                     PlanError::SessionSpansSandboxes {
@@ -376,7 +401,7 @@ fn check_lists(root: &[Task]) -> Result<BTreeMap<ListId, Vec<usize>>, Located> {
         for t in level.list {
             TaskName::declared(&t.name.0)
                 .map_err(|e| Box::new((Vec::new(), PlanError::from(e))))?;
-            let path = placed(level, t);
+            let path = level.path(&t.name);
             if scope_names
                 .entry(level.block_path.as_str())
                 .or_default()
@@ -393,31 +418,34 @@ fn check_lists(root: &[Task]) -> Result<BTreeMap<ListId, Vec<usize>>, Located> {
             }
         }
     }
-    for level in &lists {
+    for (at, level) in lists.iter().enumerate() {
+        let Some(scope) = Scope::new(&lists, at) else {
+            continue;
+        };
         for t in level.list {
-            let outer = std::iter::successors(level.parent.and_then(|p| lists.get(p)), |l| {
-                l.parent.and_then(|p| lists.get(p))
-            })
-            .find_map(|l| scope_names.get(l.block_path.as_str())?.get(&t.name));
-            if let Some(outer) = outer {
-                let path = placed(level, t);
-                return Err(Box::new((
-                    vec![TaskName(path.clone())],
+            if let Some(outer) = scope
+                .enclosing()
+                .skip(1)
+                .find_map(|l| scope_names.get(l.block_path.as_str())?.get(&t.name))
+            {
+                let path = level.path(&t.name);
+                return Err(one(
+                    path.clone(),
                     PlanError::ShadowedName {
                         task: path,
                         outer: outer.clone(),
                     },
-                )));
+                ));
             }
         }
     }
     let mut errors: Vec<(TaskName, PlanError)> = Vec::new();
     let mut conditional: Vec<BTreeSet<&TaskName>> = Vec::with_capacity(lists.len());
     for (at, level) in lists.iter().enumerate() {
-        if let Some(scope) = Scope::new(&lists, at, blocks) {
+        if let Some(scope) = Scope::new(&lists, at) {
             for t in level.list {
                 if let Err(error) = crate::plan::ir::check::check_task(t, &scope) {
-                    errors.push((TaskName(placed(level, t)), error));
+                    errors.push((TaskName(level.path(&t.name)), error));
                 }
             }
         }
@@ -434,7 +462,7 @@ fn check_lists(root: &[Task]) -> Result<BTreeMap<ListId, Vec<usize>>, Located> {
         let settles = may_settle_not_taken(level.list, seed);
         for t in level.list {
             if let Some(d) = t.optional.iter().find(|d| !settles.contains(d)) {
-                let path = placed(level, t);
+                let path = level.path(&t.name);
                 errors.push((
                     TaskName(path.clone()),
                     PlanError::OptionalNeverNotTaken {
@@ -447,16 +475,16 @@ fn check_lists(root: &[Task]) -> Result<BTreeMap<ListId, Vec<usize>>, Located> {
         conditional.push(settles);
     }
     PlanError::all_located(std::mem::take(&mut errors))?;
-    check_coverage(&lists, blocks)?;
+    check_coverage(&lists)?;
     let mut scopes = BTreeMap::new();
     let mut sessions: BTreeMap<&str, (usize, String)> = BTreeMap::new();
     for (at, level) in lists.iter().enumerate() {
-        let topo = crate::plan::ir::order::order_list(level.list, &level.prefix, &mut errors)?;
+        let topo = crate::plan::ir::order::order_list(level.list, &level.prefix(), &mut errors)?;
         for t in level.list {
             let Some(session) = t.session.as_deref() else {
                 continue;
             };
-            let path = placed(level, t);
+            let path = level.path(&t.name);
             let (list, first) = sessions.entry(session).or_insert((at, path.clone()));
             if *list != at {
                 errors.push((
@@ -475,10 +503,10 @@ fn check_lists(root: &[Task]) -> Result<BTreeMap<ListId, Vec<usize>>, Located> {
     Ok(scopes)
 }
 
-fn check_coverage(lists: &[ListAt<'_>], blocks: bool) -> Result<(), Located> {
+fn check_coverage(lists: &[ListAt<'_>]) -> Result<(), Located> {
     let mut handled: BTreeMap<(String, &QuestionId), Reader<'_>> = BTreeMap::new();
     for (at, level) in lists.iter().enumerate() {
-        let Some(scope) = Scope::new(lists, at, blocks) else {
+        let Some(scope) = Scope::new(lists, at) else {
             continue;
         };
         for t in level.list {
@@ -518,7 +546,7 @@ fn check_coverage(lists: &[ListAt<'_>], blocks: bool) -> Result<(), Located> {
             ));
             continue;
         }
-        let Some(scope) = Scope::new(lists, reader.list, blocks) else {
+        let Some(scope) = Scope::new(lists, reader.list) else {
             continue;
         };
         let lookup = |name: &TaskName| scope.find(name);
@@ -619,12 +647,7 @@ impl ValidPlan {
         match id {
             ListId::Root => Some(&self.plan.tasks),
             ListId::Block { path, section } => {
-                let block = self.by_template(path)?.block()?;
-                Some(match section {
-                    Section::Task => &block.task,
-                    Section::Catch => &block.catch,
-                    Section::Ensure => &block.ensure,
-                })
+                Some(self.by_template(path)?.block()?.list(*section))
             }
         }
     }
@@ -657,35 +680,19 @@ impl ValidPlan {
 
     pub fn walk(&self) -> Vec<Placed<'_>> {
         let mut out = Vec::new();
-        self.walk_list(&ListId::Root, None, &mut out);
+        place(
+            &self.plan.tasks,
+            None,
+            &|id, list| {
+                self.scopes
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(move |&i| list.get(i))
+            },
+            &mut out,
+        );
         out
-    }
-
-    fn walk_list<'a>(
-        &'a self,
-        id: &ListId,
-        parent: Option<(&str, Section)>,
-        out: &mut Vec<Placed<'a>>,
-    ) {
-        let prefix = parent.map_or(String::new(), |(path, _)| format!("{path}/"));
-        for task in self.topo_of(id) {
-            let path = format!("{prefix}{}", task.name);
-            out.push(Placed {
-                path: path.clone(),
-                parent: parent.map(|(path, _)| path.to_owned()),
-                section: parent.map(|(_, section)| section),
-                task,
-            });
-            if task.block().is_some() {
-                for section in [Section::Task, Section::Catch, Section::Ensure] {
-                    let id = ListId::Block {
-                        path: path.clone(),
-                        section,
-                    };
-                    self.walk_list(&id, Some((&path, section)), out);
-                }
-            }
-        }
     }
 }
 
@@ -1062,7 +1069,7 @@ pub(crate) mod tests {
             gate.clone(),
             fix.clone(),
             punt.clone(),
-            inside("finished")
+            inside("settled")
         ]))
         .validate()
         .unwrap();

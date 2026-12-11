@@ -211,10 +211,8 @@ pub(crate) fn block_arguments(error: &CompileError) -> Option<Vec<&'static str>>
             PlanError::StageInBlock { .. } => &["stage"],
             PlanError::HistoryInBlock { .. } => &["history"],
             PlanError::SessionInMap { .. } | PlanError::SessionAcrossLists { .. } => &["session"],
-            PlanError::RetryOutOfRange { .. } => &["retry"],
             _ => return None,
         },
-        CompileError::RetryNotInteger | CompileError::RetryOutOfRange { .. } => &["retry"],
         CompileError::BlockListNotTasks { argument } => return Some(vec![*argument]),
         CompileError::OtherwiseOnFieldPredicate { .. }
         | CompileError::UncertainOnFieldPredicate { .. } => &["when", "again"],

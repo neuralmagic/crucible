@@ -6,13 +6,13 @@ use serde_json::{Value, json};
 
 use crate::plan::attempt::AttemptOutcome;
 use crate::plan::exec::tests::{
-    Desk, ScriptRunner, answered, any_substrate, execute, human_gated, human_substrate,
-    passing_runner, task, valid,
+    Desk, ScriptRunner, answered, any_substrate, completing_cfg, execute, human_gated,
+    human_substrate, passing_runner, task, valid,
 };
-use crate::plan::exec::{ExecCfg, PlanExit, PlanOutcome, Substrate};
+use crate::plan::exec::{ExecCfg, PlanExit, PlanOutcome, Substrate, TaskResult};
 use crate::plan::ir::block::Block;
-use crate::plan::ir::scope::tests::{agent, block, command, with};
-use crate::plan::ir::{Plan, Task, TaskKind, TaskName, ValidPlan};
+use crate::plan::ir::scope::tests::{agent, block, command, decide, with};
+use crate::plan::ir::{OUTCOME_INPUT, Plan, Task, TaskKind, TaskName, ValidPlan};
 use crate::plan::machine::BlockedReason;
 use crucible_contract::session::{SessionEvent, TaskStatus};
 
@@ -55,6 +55,35 @@ impl Ran {
             .lines()
             .filter_map(crucible_contract::session::decode)
             .collect()
+    }
+
+    pub(super) fn frames_started(&self) -> Vec<String> {
+        self.events()
+            .into_iter()
+            .filter_map(|event| match event {
+                SessionEvent::FrameStarted { task, .. } => Some(task),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn blocked(&self, path: &str) -> Option<BlockedReason> {
+        self.out
+            .results
+            .get(&TaskName::from(path))
+            .and_then(|r| r.blocked.clone())
+            .or_else(|| {
+                self.events().into_iter().find_map(|event| match event {
+                    SessionEvent::TaskResult { task, blocked, .. } if task == path => {
+                        blocked.and_then(|b| BlockedReason::from_wire(b, ""))
+                    }
+                    _ => None,
+                })
+            })
+    }
+
+    pub(super) fn row(&self, path: &str) -> &TaskResult {
+        &self.out.results[&TaskName::from(path)]
     }
 }
 
@@ -115,8 +144,19 @@ fn search(deps: &[&str], body: Value) -> Value {
     with(block("search", deps, body), json!({"result": "b"}))
 }
 
-fn dispatched(r: &ScriptRunner) -> Vec<&str> {
+pub(super) fn dispatched(r: &ScriptRunner) -> Vec<&str> {
     r.dispatched.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+pub(super) fn outcome(r: &ScriptRunner, task: &str) -> Value {
+    r.seen_values[task][&TaskName::reserved(OUTCOME_INPUT)].clone()
+}
+
+pub(super) fn failing_go() -> AttemptOutcome {
+    AttemptOutcome::Fail {
+        note: "measured".into(),
+        output: Some(json!({"go": true})),
+    }
 }
 
 #[test]
@@ -144,7 +184,7 @@ fn a_block_runs_its_body_as_a_frame_and_settles_with_its_result() {
     );
     assert!(ran.out.valid);
     assert_eq!(ran.out.exit, PlanExit::Completed);
-    let row = &ran.out.results[&TaskName::from("search")];
+    let row = ran.row("search");
     assert_eq!(row.status, TaskStatus::Pass);
     assert_eq!(row.output, Some(json!({"n": 3})));
     assert_eq!(row.attempts, 1);
@@ -186,7 +226,7 @@ fn a_block_without_a_result_gives_its_dependents_nothing_to_read() {
     );
     let mut r = ScriptRunner::new();
     let ran = run(&plan, ExecCfg::default(), &mut r);
-    let row = &ran.out.results[&TaskName::from("search")];
+    let row = ran.row("search");
     assert_eq!(row.status, TaskStatus::Pass);
     assert_eq!(row.output, None);
     assert_eq!(ran.status("tip"), Some(TaskStatus::Pass));
@@ -226,7 +266,7 @@ fn a_block_row_carries_the_spend_of_every_row_beneath_it() {
             "outer"
         ]
     );
-    assert_eq!(ran.out.results[&TaskName::from("outer")].cost_usd, 0.875);
+    assert_eq!(ran.row("outer").cost_usd, 0.875);
     assert_eq!(ran.out.spent_usd, 0.875);
     let prior = crate::plan::resume::fold(&ran.log, &plan, std::time::Duration::ZERO).unwrap();
     assert_eq!(
@@ -253,10 +293,9 @@ fn a_required_failure_stops_its_own_frame_and_fails_the_block() {
     r.on("search/a", 1, broken, 0.0);
     let ran = run(&plan, ExecCfg::default(), &mut r);
     assert_eq!(dispatched(&r), ["search/a"]);
-    let blocked = |path: &str| ran.out.results.get(&TaskName::from(path)).cloned();
     assert_eq!(ran.status("search/b"), Some(TaskStatus::Blocked));
     assert_eq!(ran.status("search/c"), Some(TaskStatus::Blocked));
-    let search = blocked("search").unwrap();
+    let search = ran.row("search");
     assert_eq!(search.status, TaskStatus::Fail);
     assert_eq!(
         search.note.as_deref(),
@@ -270,7 +309,7 @@ fn a_required_failure_stops_its_own_frame_and_fails_the_block() {
         "the required block stops the root frame"
     );
     assert_eq!(
-        blocked("tip").and_then(|r| r.blocked),
+        ran.blocked("tip"),
         Some(BlockedReason::RequiredTaskFailed("search".into()))
     );
     let inner = ran.events().into_iter().find_map(|event| match event {
@@ -343,9 +382,7 @@ fn a_block_not_taken_or_blocked_writes_no_row_for_anything_in_it() {
     assert_eq!(ran.status("held"), Some(TaskStatus::Blocked));
     assert_eq!(dispatched(&r), ["probe", "flaky"]);
     assert!(
-        !ran.events()
-            .iter()
-            .any(|event| matches!(event, SessionEvent::FrameStarted { .. })),
+        ran.frames_started().is_empty(),
         "neither block began a frame"
     );
 }
@@ -424,15 +461,10 @@ fn blocks_nest_several_levels_deep_and_read_through_each_level() {
         r.seen_values["tip"][&TaskName::from("outer")],
         json!({"deep": true})
     );
-    let started: Vec<String> = ran
-        .events()
-        .into_iter()
-        .filter_map(|event| match event {
-            SessionEvent::FrameStarted { task, .. } => Some(task),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(started, ["outer", "outer/mid", "outer/mid/inner"]);
+    assert_eq!(
+        ran.frames_started(),
+        ["outer", "outer/mid", "outer/mid/inner"]
+    );
 }
 
 #[test]
@@ -446,14 +478,10 @@ fn an_early_completion_inside_a_block_concludes_only_its_frame() {
     );
     let mut r = ScriptRunner::new();
     r.on("search/a", 1, completes, 0.0);
-    let cfg = ExecCfg {
-        early_completion: true,
-        ..ExecCfg::default()
-    };
-    let ran = run(&plan, cfg, &mut r);
+    let ran = run(&plan, completing_cfg(), &mut r);
     assert_eq!(dispatched(&r), ["search/a", "tip"]);
     assert_eq!(ran.names(), ["search/a", "search", "tip"], "no row for b");
-    let search = &ran.out.results[&TaskName::from("search")];
+    let search = ran.row("search");
     assert_eq!(search.status, TaskStatus::Pass);
     assert_eq!(search.output, None, "concluded before its result settled");
     assert_eq!(ran.out.exit, PlanExit::Completed);
@@ -551,10 +579,7 @@ fn a_block_whose_result_is_a_block_stages_the_innermost_result_from_its_last_fra
                         crate::plan::exec::tests::loops::looping(
                             "inner",
                             &[],
-                            json!([with(
-                                crate::plan::exec::tests::loops::decide(&[]),
-                                json!({"emits_files": files}),
-                            )]),
+                            json!([with(decide(&[]), json!({"emits_files": files}))]),
                             json!({"rounds": 2}),
                         ),
                         json!({"result": "decide"}),
@@ -698,7 +723,7 @@ fn a_failing_result_gives_the_block_its_retained_output() {
     let mut r = ScriptRunner::new();
     r.on("search/b", 1, broken, 0.0);
     let ran = run(&plan, ExecCfg::default(), &mut r);
-    let search = &ran.out.results[&TaskName::from("search")];
+    let search = ran.row("search");
     assert_eq!(search.status, TaskStatus::Fail);
     assert_eq!(search.output, Some(json!({"why": "measured"})));
     assert_eq!(
@@ -727,6 +752,12 @@ fn an_unrunnable_task_required_through_every_enclosing_block_truncates_the_plan(
     );
     assert!(r.dispatched.is_empty());
     assert!(!ran.out.valid);
+    assert!(
+        ran.out
+            .results
+            .values()
+            .all(|t| t.status == TaskStatus::Truncated)
+    );
 }
 
 fn gated_blocks() -> ValidPlan {
@@ -811,15 +842,7 @@ fn a_field_predicate_gates_a_block_and_a_task_inside_one() {
     assert_eq!(ran.status("named"), Some(TaskStatus::NotTaken));
     assert_eq!(ran.status("inside/d"), Some(TaskStatus::NotTaken));
     assert_eq!(ran.status("inside"), Some(TaskStatus::Pass));
-    let started: Vec<String> = ran
-        .events()
-        .into_iter()
-        .filter_map(|event| match event {
-            SessionEvent::FrameStarted { task, .. } => Some(task),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(started, ["other", "inside", "empty"]);
+    assert_eq!(ran.frames_started(), ["other", "inside", "empty"]);
 }
 
 #[test]
@@ -830,7 +853,7 @@ fn a_field_predicate_on_a_failed_producer_never_holds() {
             advisory(emitting(command("probe", &[]), json!({"go": "boolean"}))),
             advisory(with(
                 block("on", &["probe"], json!([command("a", &[])])),
-                json!({"when": {"task": "probe", "field": "go"}, "join": "finished"}),
+                json!({"when": {"task": "probe", "field": "go"}, "join": "settled"}),
             )),
         ]),
     );
@@ -839,13 +862,6 @@ fn a_field_predicate_on_a_failed_producer_never_holds() {
     let ran = run(&plan, ExecCfg::default(), &mut r);
     assert_eq!(dispatched(&r), ["probe"]);
     assert_eq!(ran.status("on"), Some(TaskStatus::NotTaken));
-}
-
-fn failing_go() -> AttemptOutcome {
-    AttemptOutcome::Fail {
-        note: "measured".into(),
-        output: Some(json!({"go": true})),
-    }
 }
 
 #[test]

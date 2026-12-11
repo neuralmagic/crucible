@@ -3,12 +3,12 @@
 use serde_json::json;
 
 use crate::plan::attempt::AttemptOutcome;
-use crate::plan::exec::tests::ScriptRunner;
-use crate::plan::exec::tests::frames::{Ran, broken, plan_of, run};
-use crate::plan::exec::tests::loops::{decide, looping};
+use crate::plan::exec::tests::frames::{Ran, broken, dispatched, plan_of, run};
+use crate::plan::exec::tests::loops::looping;
+use crate::plan::exec::tests::{ScriptRunner, completing_cfg};
 use crate::plan::exec::{ExecCfg, Prior, row_task};
 use crate::plan::ir::limits::{PREV_INPUT, ROUND_INPUT};
-use crate::plan::ir::scope::tests::{agent, block, command, with};
+use crate::plan::ir::scope::tests::{agent, block, command, decide, with};
 use crate::plan::ir::{TaskName, ValidPlan};
 use crucible_contract::session::{SessionEvent, TaskStatus};
 
@@ -46,20 +46,6 @@ pub(crate) fn resume(plan: &ValidPlan, prior: &Prior, r: &mut ScriptRunner, earl
         },
         r,
     )
-}
-
-pub(crate) fn frames_started(ran: &Ran) -> Vec<String> {
-    ran.events()
-        .into_iter()
-        .filter_map(|event| match event {
-            SessionEvent::FrameStarted { task, .. } => Some(task),
-            _ => None,
-        })
-        .collect()
-}
-
-pub(crate) fn dispatched(r: &ScriptRunner) -> Vec<&str> {
-    r.dispatched.iter().map(|(name, _)| name.as_str()).collect()
 }
 
 fn plain() -> ValidPlan {
@@ -109,13 +95,10 @@ fn a_run_cut_inside_a_block_enters_its_frame_again_and_dispatches_only_what_is_l
         json!({"from": "a"})
     );
     assert!(
-        frames_started(&ran).is_empty(),
+        ran.frames_started().is_empty(),
         "the frame is not begun twice"
     );
-    assert_eq!(
-        ran.out.results[&TaskName::from("search")].output,
-        Some(json!({"from": "b"}))
-    );
+    assert_eq!(ran.row("search").output, Some(json!({"from": "b"})));
     assert!(ran.out.valid);
 }
 
@@ -127,7 +110,7 @@ fn a_frame_that_began_before_anything_in_it_settled_is_entered_again() {
     let mut r = plain_runner();
     let ran = resume(&plan, &prior, &mut r, false);
     assert_eq!(dispatched(&r), ["search/a", "search/b", "tip"]);
-    assert!(frames_started(&ran).is_empty());
+    assert!(ran.frames_started().is_empty());
 }
 
 #[test]
@@ -165,14 +148,7 @@ fn a_folded_early_completion_keeps_its_frame_concluded() {
         || AttemptOutcome::Pass(json!({"complete": true})),
         0.0,
     );
-    let first = run(
-        &plan,
-        ExecCfg {
-            early_completion: true,
-            ..ExecCfg::default()
-        },
-        &mut r,
-    );
+    let first = run(&plan, completing_cfg(), &mut r);
     let prior = fold(&cut_after(&first.log, row("search/a")), &plan);
     let mut r = plain_runner();
     let ran = resume(&plan, &prior, &mut r, true);
@@ -234,16 +210,16 @@ fn a_run_cut_between_rounds_begins_the_next_round_from_the_folded_rows() {
             "tip",
         ]
     );
-    assert_eq!(frames_started(&ran), ["search[round-2]", "search[round-3]"]);
+    assert_eq!(ran.frames_started(), ["search[round-2]", "search[round-3]"]);
     assert_eq!(
         round_and_prev(&r, "search[round-2]/work"),
         (Some(json!(2)), Some(json!({"go": true, "round": 1})))
     );
-    let search = &ran.out.results[&TaskName::from("search")];
+    let search = ran.row("search");
     assert_eq!(search.output, Some(json!({"go": true, "round": 3})));
     assert_eq!(
         search.cost_usd,
-        first.out.results[&TaskName::from("search")].cost_usd,
+        first.row("search").cost_usd,
         "the block row sums the folded round with the live ones"
     );
 }
@@ -264,7 +240,7 @@ fn a_run_cut_inside_a_round_finishes_that_round_with_the_same_round_and_prev() {
             "tip",
         ]
     );
-    assert_eq!(frames_started(&ran), ["search[round-3]"]);
+    assert_eq!(ran.frames_started(), ["search[round-3]"]);
     assert_eq!(
         round_and_prev(&r, "search[round-2]/decide"),
         (Some(json!(2)), Some(json!({"go": true, "round": 1})))
@@ -604,7 +580,7 @@ fn a_run_cut_mid_fanout_enters_each_begun_item_again_and_dispatches_only_what_is
             "tip"
         ]
     );
-    assert!(frames_started(&ran).is_empty());
+    assert!(ran.frames_started().is_empty());
     assert_eq!(
         r.seen_values["each[b]/y"][&TaskName::reserved(crate::plan::ir::ITEM_INPUT)],
         json!("b")
@@ -613,10 +589,7 @@ fn a_run_cut_mid_fanout_enters_each_begun_item_again_and_dispatches_only_what_is
         r.seen_values["tip"][&TaskName::from("each")]["outputs"],
         json!({"a": {"from": "a"}, "b": {"from": "b"}, "c": {"from": "c"}})
     );
-    assert_eq!(
-        ran.out.results[&TaskName::from("each")],
-        first.out.results[&TaskName::from("each")]
-    );
+    assert_eq!(ran.row("each"), first.row("each"));
 }
 
 #[test]
@@ -626,7 +599,7 @@ fn a_run_cut_after_the_first_item_began_starts_the_rest_anew() {
     let prior = fold(&cut_after(&first.log, frame("each[a]")), &plan);
     let mut r = mapped_runner();
     let ran = resume(&plan, &prior, &mut r, false);
-    assert_eq!(frames_started(&ran), ["each[b]", "each[c]"]);
+    assert_eq!(ran.frames_started(), ["each[b]", "each[c]"]);
     assert_eq!(
         dispatched(&r),
         [
@@ -666,11 +639,7 @@ fn a_resumed_frame_stays_concluded_by_an_item_that_completed_early() {
         r
     };
     let mut r = runner();
-    let early = ExecCfg {
-        early_completion: true,
-        ..ExecCfg::default()
-    };
-    let first = run(&plan, early, &mut r);
+    let first = run(&plan, completing_cfg(), &mut r);
     assert_eq!(dispatched(&r), ["b/x[a]", "b/x[b]", "b/tidy"]);
     let prior = fold(&cut_after(&first.log, row("b/x")), &plan);
     let mut r = runner();

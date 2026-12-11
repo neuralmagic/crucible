@@ -10,7 +10,7 @@ use crucible_contract::emits::FieldType;
 
 use crate::plan::diag;
 use crate::plan::ir::predicate::{FieldPredicate, PredValue, Predicate};
-use crate::plan::ir::{Declared, Emits, OutputField, OutputRef, Task, TaskKind, TaskName, When};
+use crate::plan::ir::{Declared, Emits, OutputField, OutputRef, Task, TaskName, When};
 use crate::plan::starlark::error::CompileError;
 use crate::plan::starlark::values::{
     AnswerRef, DeclaredOutput, Selection, Subject, resolve_output,
@@ -262,24 +262,10 @@ pub(crate) fn place_field_predicates(tasks: &mut [Task], state: &CompileState) -
         .filter(|task| task.block().is_none())
         .map(|task| (task.name.clone(), task.emits.clone()))
         .collect();
-    place(tasks, Some(&plain), state)
-}
-
-fn place(
-    tasks: &mut [Task],
-    root: Option<&BTreeMap<TaskName, Emits>>,
-    state: &CompileState,
-) -> Result<()> {
-    for task in tasks.iter_mut() {
-        let plain = root.filter(|_| task.block().is_none());
-        place_one(task, plain, state)?;
-        if let TaskKind::Block(block) = &mut task.task {
-            for list in [&mut block.task, &mut block.catch, &mut block.ensure] {
-                place(list, None, state)?;
-            }
-        }
-    }
-    Ok(())
+    crate::plan::starlark::block::each_task_mut(tasks, "", &mut |path, task| {
+        let root = (!path.contains('/') && task.block().is_none()).then_some(&plain);
+        place_one(task, root, state)
+    })
 }
 
 fn place_one(

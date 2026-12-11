@@ -1,362 +1,55 @@
 {
   "exit": "Completed",
   "inputs": [
-    {
-      "attempt": 1,
-      "inputs": {},
-      "task": "author"
-    },
-    {
-      "attempt": 1,
-      "inputs": {
-        "author": {
-          "draft": "probe"
-        }
-      },
-      "task": "repro"
-    },
-    {
-      "attempt": 1,
-      "inputs": {
-        "revision": {
-          "max_rounds": 4,
-          "review": {
-            "files": false,
-            "note": "probe hit an unrelated 400",
-            "output": {
-              "status": "fail",
-              "why": "wrong encoding"
-            },
-            "status": "fail"
-          },
-          "reviewer": "repro",
-          "round": 2
-        }
-      },
-      "task": "author"
-    },
-    {
-      "attempt": 1,
-      "inputs": {
-        "author": {
-          "draft": "probe"
-        }
-      },
-      "task": "repro"
-    },
-    {
-      "attempt": 1,
-      "inputs": {
-        "revision": {
-          "max_rounds": 4,
-          "review": {
-            "files": false,
-            "note": "probe hit an unrelated 400",
-            "output": {
-              "status": "fail",
-              "why": "wrong encoding"
-            },
-            "status": "fail"
-          },
-          "reviewer": "repro",
-          "round": 3
-        }
-      },
-      "task": "author"
-    },
-    {
-      "attempt": 1,
-      "inputs": {
-        "author": {
-          "draft": "probe"
-        }
-      },
-      "task": "repro"
-    },
-    {
-      "attempt": 1,
-      "inputs": {
-        "author": {
-          "draft": "probe"
-        },
-        "repro": {
-          "verdict": "reproduced"
-        }
-      },
-      "task": "pick"
-    }
-  ],
-  "on_result": [
-    {
-      "attempts": 1,
-      "blocked": null,
-      "status": "pass",
-      "task": "author[round-1]"
-    },
-    {
-      "attempts": 1,
-      "blocked": null,
-      "status": "fail",
-      "task": "repro[round-1]"
-    },
-    {
-      "attempts": 1,
-      "blocked": null,
-      "status": "pass",
-      "task": "author[round-2]"
-    },
-    {
-      "attempts": 1,
-      "blocked": null,
-      "status": "fail",
-      "task": "repro[round-2]"
-    },
-    {
-      "attempts": 1,
-      "blocked": null,
-      "status": "pass",
-      "task": "author[round-3]"
-    },
-    {
-      "attempts": 1,
-      "blocked": null,
-      "status": "pass",
-      "task": "repro[round-3]"
-    },
-    {
-      "attempts": 1,
-      "blocked": null,
-      "status": "pass",
-      "task": "author"
-    },
-    {
-      "attempts": 1,
-      "blocked": null,
-      "status": "pass",
-      "task": "repro"
-    },
-    {
-      "attempts": 1,
-      "blocked": null,
-      "status": "pass",
-      "task": "pick"
-    }
+    {"attempt":1,"inputs":{},"task":"author"},
+    {"attempt":1,"inputs":{"author":{"draft":"probe"}},"task":"repro"},
+    {"attempt":1,"inputs":{"revision":{"max_rounds":4,"review":{"files":false,"note":"probe hit an unrelated 400","output":{"status":"fail","why":"wrong encoding"},"status":"fail"},"reviewer":"repro","round":2}},"task":"author"},
+    {"attempt":1,"inputs":{"author":{"draft":"probe"}},"task":"repro"},
+    {"attempt":1,"inputs":{"revision":{"max_rounds":4,"review":{"files":false,"note":"probe hit an unrelated 400","output":{"status":"fail","why":"wrong encoding"},"status":"fail"},"reviewer":"repro","round":3}},"task":"author"},
+    {"attempt":1,"inputs":{"author":{"draft":"probe"}},"task":"repro"},
+    {"attempt":1,"inputs":{"author":{"draft":"probe"},"repro":{"verdict":"reproduced"}},"task":"pick"}
   ],
   "results": {
-    "author": {
-      "attempts": 1,
-      "cost_usd": 0.30000000000000004,
-      "output": {
-        "draft": "probe"
-      },
-      "status": "pass"
-    },
-    "author[round-1]": {
-      "attempts": 1,
-      "cost_usd": 0.1,
-      "output": {
-        "draft": "probe"
-      },
-      "status": "pass"
-    },
-    "author[round-2]": {
-      "attempts": 1,
-      "cost_usd": 0.1,
-      "output": {
-        "draft": "probe"
-      },
-      "status": "pass"
-    },
-    "author[round-3]": {
-      "attempts": 1,
-      "cost_usd": 0.1,
-      "output": {
-        "draft": "probe"
-      },
-      "status": "pass"
-    },
-    "pick": {
-      "attempts": 1,
-      "cost_usd": 0.1,
-      "output": {
-        "score": 1.0
-      },
-      "status": "pass"
-    },
-    "repro": {
-      "attempts": 1,
-      "cost_usd": 0.30000000000000004,
-      "output": {
-        "verdict": "reproduced"
-      },
-      "status": "pass"
-    },
-    "repro[round-1]": {
-      "attempts": 1,
-      "cost_usd": 0.1,
-      "note": "probe hit an unrelated 400",
-      "output": {
-        "status": "fail",
-        "why": "wrong encoding"
-      },
-      "status": "fail"
-    },
-    "repro[round-2]": {
-      "attempts": 1,
-      "cost_usd": 0.1,
-      "note": "probe hit an unrelated 400",
-      "output": {
-        "status": "fail",
-        "why": "wrong encoding"
-      },
-      "status": "fail"
-    },
-    "repro[round-3]": {
-      "attempts": 1,
-      "cost_usd": 0.1,
-      "output": {
-        "verdict": "reproduced"
-      },
-      "status": "pass"
-    }
+    "author": {"attempts":1,"cost_usd":0.30000000000000004,"output":{"draft":"probe"},"status":"pass"},
+    "author[round-1]": {"attempts":1,"cost_usd":0.1,"output":{"draft":"probe"},"status":"pass"},
+    "author[round-2]": {"attempts":1,"cost_usd":0.1,"output":{"draft":"probe"},"status":"pass"},
+    "author[round-3]": {"attempts":1,"cost_usd":0.1,"output":{"draft":"probe"},"status":"pass"},
+    "pick": {"attempts":1,"cost_usd":0.1,"output":{"score":1.0},"status":"pass"},
+    "repro": {"attempts":1,"cost_usd":0.30000000000000004,"output":{"verdict":"reproduced"},"status":"pass"},
+    "repro[round-1]": {"attempts":1,"cost_usd":0.1,"note":"probe hit an unrelated 400","output":{"status":"fail","why":"wrong encoding"},"status":"fail"},
+    "repro[round-2]": {"attempts":1,"cost_usd":0.1,"note":"probe hit an unrelated 400","output":{"status":"fail","why":"wrong encoding"},"status":"fail"},
+    "repro[round-3]": {"attempts":1,"cost_usd":0.1,"output":{"verdict":"reproduced"},"status":"pass"}
   },
   "runner": [
-    {
-      "prepare": true
-    },
-    {
-      "producers": [],
-      "stage": "author"
-    },
-    {
-      "budget_left": 10.0
-    },
-    {
-      "run": [
-        [
-          "author",
-          1
-        ]
-      ]
-    },
-    {
-      "passed": true,
-      "settled": "author"
-    },
-    {
-      "producers": [],
-      "stage": "repro"
-    },
-    {
-      "budget_left": 9.9
-    },
-    {
-      "run": [
-        [
-          "repro",
-          1
-        ]
-      ]
-    },
-    {
-      "passed": false,
-      "settled": "repro"
-    },
-    {
-      "producers": [],
-      "stage": "author"
-    },
-    {
-      "budget_left": 9.8
-    },
-    {
-      "run": [
-        [
-          "author",
-          1
-        ]
-      ]
-    },
-    {
-      "passed": true,
-      "settled": "author"
-    },
-    {
-      "producers": [],
-      "stage": "repro"
-    },
-    {
-      "budget_left": 9.7
-    },
-    {
-      "run": [
-        [
-          "repro",
-          1
-        ]
-      ]
-    },
-    {
-      "passed": false,
-      "settled": "repro"
-    },
-    {
-      "producers": [],
-      "stage": "author"
-    },
-    {
-      "budget_left": 9.6
-    },
-    {
-      "run": [
-        [
-          "author",
-          1
-        ]
-      ]
-    },
-    {
-      "passed": true,
-      "settled": "author"
-    },
-    {
-      "producers": [],
-      "stage": "repro"
-    },
-    {
-      "budget_left": 9.5
-    },
-    {
-      "run": [
-        [
-          "repro",
-          1
-        ]
-      ]
-    },
-    {
-      "passed": true,
-      "settled": "repro"
-    },
-    {
-      "producers": [],
-      "stage": "pick"
-    },
-    {
-      "budget_left": 9.4
-    },
-    {
-      "run": [
-        [
-          "pick",
-          1
-        ]
-      ]
-    },
-    {
-      "passed": true,
-      "settled": "pick"
-    }
+    {"prepare":true},
+    {"producers":[],"stage":"author"},
+    {"budget_left":10.0},
+    {"run":[["author",1]]},
+    {"passed":true,"settled":"author"},
+    {"producers":[],"stage":"repro"},
+    {"budget_left":9.9},
+    {"run":[["repro",1]]},
+    {"passed":false,"settled":"repro"},
+    {"producers":[],"stage":"author"},
+    {"budget_left":9.8},
+    {"run":[["author",1]]},
+    {"passed":true,"settled":"author"},
+    {"producers":[],"stage":"repro"},
+    {"budget_left":9.7},
+    {"run":[["repro",1]]},
+    {"passed":false,"settled":"repro"},
+    {"producers":[],"stage":"author"},
+    {"budget_left":9.6},
+    {"run":[["author",1]]},
+    {"passed":true,"settled":"author"},
+    {"producers":[],"stage":"repro"},
+    {"budget_left":9.5},
+    {"run":[["repro",1]]},
+    {"passed":true,"settled":"repro"},
+    {"producers":[],"stage":"pick"},
+    {"budget_left":9.4},
+    {"run":[["pick",1]]},
+    {"passed":true,"settled":"pick"}
   ],
   "session_log": [
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"author\",\"attempt\":1,\"estimate_usd\":1.25}",

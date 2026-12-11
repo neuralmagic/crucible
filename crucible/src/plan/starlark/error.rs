@@ -3,7 +3,6 @@
 use crate::errors::FileError;
 use crate::plan::deps::DepName;
 use crate::plan::diag;
-use crate::plan::ir::limits::MAX_RETRY;
 use crate::plan::ir::{MAX_FANOUT_CEILING, MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING};
 use crate::plan::workflow::WorkflowError;
 use starlark_syntax::codemap::FileSpan;
@@ -525,7 +524,7 @@ pub enum CompileError {
     TopKWithoutDependencies,
     #[error("stage must be `iteration` or `epilogue`, got {got:?}")]
     UnknownStage { got: String },
-    #[error("join must be `all`, `passed`, or `finished` (formerly `settled`), got {got:?}")]
+    #[error("join must be `all`, `passed`, or `settled`, got {got:?}")]
     UnknownJoin { got: String },
     #[error(
         "grade() folds the evidence that passed, so it does not accept join = \"settled\"; use \
@@ -659,10 +658,6 @@ pub enum CompileError {
     ReviseNamesNoTask,
     #[error("max_rounds without \"revise\"; there is no loop to bound")]
     RoundsWithoutRevise,
-    #[error("\"retry\" must be an integer")]
-    RetryNotInteger,
-    #[error("retry = {got} is outside 0..={MAX_RETRY}")]
-    RetryOutOfRange { got: i32 },
     #[error("block argument {argument:?} must be a list of tasks")]
     BlockListNotTasks { argument: &'static str },
     #[error(

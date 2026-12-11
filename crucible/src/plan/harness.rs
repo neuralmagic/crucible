@@ -662,7 +662,7 @@ fn repaired(
     budget_left: f64,
 ) -> Attempt {
     for round in 1..=task.repair {
-        attempt.outcome = attempt.outcome.settle_declared(&task.task);
+        attempt.outcome = attempt.outcome.settle_declared();
         let AttemptOutcome::Pass(output) = &attempt.outcome else {
             break;
         };
@@ -997,7 +997,6 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         };
         let mut runner = HarnessRunner {
@@ -1162,7 +1161,6 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         }
     }
@@ -5103,7 +5101,6 @@ pathlib.Path('PLAN_TASK_RESULT.json').write_text(
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         }
     }

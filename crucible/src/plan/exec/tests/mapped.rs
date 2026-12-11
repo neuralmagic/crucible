@@ -2,16 +2,19 @@
 
 use serde_json::{Value, json};
 
-use crate::plan::exec::tests::frames::{Ran, advisory, broken, emitting, plan_of, run};
-use crate::plan::exec::tests::loops::{decide, looping};
+use crate::plan::exec::tests::frames::{
+    advisory, broken, dispatched, emitting, plan_of, run, run_on,
+};
+use crate::plan::exec::tests::loops::looping;
 use crate::plan::exec::tests::{
-    Desk, ScriptRunner, answered, human_gated, human_substrate, open, passing_runner, valid,
+    Desk, ScriptRunner, answered, completing_cfg, human_gated, human_substrate, open,
+    passing_runner, valid,
 };
 use crate::plan::exec::{ExecCfg, PlanExit, row_task};
-use crate::plan::ir::scope::tests::{block, command, with};
+use crate::plan::ir::scope::tests::{block, command, decide, seed, with};
 use crate::plan::ir::{ITEM_INPUT, Task, TaskName};
 use crate::plan::machine::BlockedReason;
-use crucible_contract::session::{SessionEvent, TaskStatus};
+use crucible_contract::session::TaskStatus;
 
 fn each(over: Value, deps: &[&str], body: Value) -> Value {
     with(block("each", deps, body), json!({ "over": over }))
@@ -21,30 +24,8 @@ fn producer() -> Value {
     json!({"task": "seed", "field": "items"})
 }
 
-fn seed() -> Value {
-    emitting(command("seed", &[]), json!({"items": "list"}))
-}
-
-fn dispatched(r: &ScriptRunner) -> Vec<&str> {
-    r.dispatched.iter().map(|(name, _)| name.as_str()).collect()
-}
-
 fn item(r: &ScriptRunner, task: &str) -> Value {
     r.seen_values[task][&TaskName::reserved(ITEM_INPUT)].clone()
-}
-
-fn note(ran: &Ran, task: &str) -> Option<String> {
-    ran.out.results[&TaskName::from(task)].note.clone()
-}
-
-fn frames_started(ran: &Ran) -> Vec<String> {
-    ran.events()
-        .into_iter()
-        .filter_map(|event| match event {
-            SessionEvent::FrameStarted { task, .. } => Some(task),
-            _ => None,
-        })
-        .collect()
 }
 
 #[test]
@@ -84,7 +65,7 @@ fn a_mapped_block_runs_one_frame_per_item_in_list_order_and_folds_them() {
             "tip"
         ]
     );
-    assert_eq!(frames_started(&ran), ["each[a]", "each[b]"]);
+    assert_eq!(ran.frames_started(), ["each[a]", "each[b]"]);
     assert_eq!(item(&r, "each[a]/x"), json!("a"));
     assert_eq!(item(&r, "each[b]/y"), json!("b"));
     assert!(!r.seen_values["tip"].contains_key(&TaskName::reserved(ITEM_INPUT)));
@@ -98,7 +79,7 @@ fn a_mapped_block_runs_one_frame_per_item_in_list_order_and_folds_them() {
             "outputs": {"a": {"n": 1}, "b": {"n": 2}},
         })
     );
-    let node = &ran.out.results[&TaskName::from("each")];
+    let node = ran.row("each");
     assert_eq!(node.status, TaskStatus::Pass);
     assert_eq!(node.fanout.as_ref().map(|f| f.instances), Some(2));
     assert!(ran.out.valid);
@@ -137,11 +118,14 @@ fn a_mapped_block_maps_over_a_producer_list_with_or_without_a_width() {
     assert_eq!(ran.names(), ["seed", "each"]);
     assert_eq!(ran.status("each"), Some(TaskStatus::Fail));
     assert!(
-        note(&ran, "each").is_some_and(|n| n.contains("max_fanout is 1")),
+        ran.row("each")
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("max_fanout is 1")),
         "{:?}",
-        note(&ran, "each")
+        ran.row("each").note
     );
-    assert!(frames_started(&ran).is_empty());
+    assert!(ran.frames_started().is_empty());
 }
 
 #[test]
@@ -159,10 +143,10 @@ fn an_item_key_with_a_bracket_fails_the_mapped_block_naming_the_item() {
     let ran = run(&plan, ExecCfg::default(), &mut r);
     assert_eq!(dispatched(&r), ["seed"]);
     assert_eq!(ran.status("each"), Some(TaskStatus::Fail));
-    let why = note(&ran, "each").unwrap();
+    let why = ran.row("each").note.as_deref().unwrap();
     assert!(why.contains("\"a[b]\""), "{why}");
     assert!(why.contains("seed.items[1]"), "{why}");
-    assert!(frames_started(&ran).is_empty());
+    assert!(ran.frames_started().is_empty());
 }
 
 #[test]
@@ -193,7 +177,7 @@ fn a_repeat_runs_items_one_through_n_and_an_empty_list_passes_with_none() {
         r.seen_values["tip"][&TaskName::from("each")]["instances"],
         json!(0)
     );
-    assert!(frames_started(&ran).is_empty());
+    assert!(ran.frames_started().is_empty());
 }
 
 #[test]
@@ -253,12 +237,12 @@ fn a_keyed_field_narrows_to_the_items_entry_and_an_absent_entry_fails_that_item(
     );
     assert_eq!(ran.status("each[b]"), Some(TaskStatus::Fail));
     assert_eq!(
-        note(&ran, "each[b]").as_deref(),
+        ran.row("each[b]").note.as_deref(),
         Some("keyed seed.notes has no entry for \"b\"")
     );
     assert_eq!(ran.status("each"), Some(TaskStatus::Fail));
     assert_eq!(
-        note(&ran, "each").as_deref(),
+        ran.row("each").note.as_deref(),
         Some("1 of 2 instances failed: b")
     );
     assert!(ran.out.valid);
@@ -291,7 +275,7 @@ fn a_task_in_an_item_frame_reads_the_aligned_dependencys_instance_for_its_item()
         json!({}),
         json!([
             command("use", &["scan"]),
-            with(command("settle", &["scan"]), json!({"join": "finished"})),
+            with(command("settle", &["scan"]), json!({"join": "settled"})),
         ]),
     );
     let mut r = ScriptRunner::new();
@@ -347,11 +331,11 @@ fn an_item_whose_aligned_dependency_failed_settles_blocked_and_the_rest_run() {
     );
     assert_eq!(ran.status("each[b]"), Some(TaskStatus::Blocked));
     assert_eq!(
-        ran.out.results[&TaskName::from("each[b]")].blocked,
+        ran.blocked("each[b]"),
         Some(BlockedReason::DependencyDidNotPass)
     );
     assert_eq!(ran.status("each"), Some(TaskStatus::Fail));
-    assert!(!frames_started(&ran).contains(&"each[b]".to_owned()));
+    assert!(!ran.frames_started().contains(&"each[b]".to_owned()));
 }
 
 #[test]
@@ -432,7 +416,7 @@ fn a_parked_human_route_does_not_stall_the_item_frames() {
     let plan = valid(tasks, 10.0);
     let desk = Desk::scripted(vec![open(), open(), answered("approve")]);
     let mut r = passing_runner();
-    let ran = crate::plan::exec::tests::frames::run_on(
+    let ran = run_on(
         &plan,
         &human_substrate(),
         ExecCfg {
@@ -464,7 +448,7 @@ fn a_failed_item_fails_the_node_and_an_advisory_block_lets_the_run_go_on() {
     let ran = run(&advisory_plan, ExecCfg::default(), &mut r);
     assert_eq!(dispatched(&r), ["each[a]/x", "each[b]/x", "tip"]);
     assert_eq!(
-        note(&ran, "each[a]").as_deref(),
+        ran.row("each[a]").note.as_deref(),
         Some("required tasks failed: each[a]/x")
     );
     assert_eq!(ran.status("each[b]"), Some(TaskStatus::Pass));
@@ -508,14 +492,7 @@ fn an_early_completion_concludes_only_its_own_item() {
         "each[a]/x".into(),
         json!({"complete": true, "reason": "done"}),
     );
-    let ran = run(
-        &plan,
-        ExecCfg {
-            early_completion: true,
-            ..ExecCfg::default()
-        },
-        &mut r,
-    );
+    let ran = run(&plan, completing_cfg(), &mut r);
     assert_eq!(
         dispatched(&r),
         ["each[a]/x", "each[b]/x", "each[b]/y", "tip"]

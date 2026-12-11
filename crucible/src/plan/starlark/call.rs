@@ -19,7 +19,7 @@ use crate::plan::starlark::values::{CONVERTED, ExternalText, Segment};
 use crate::plan::starlark::when::take_when;
 use crate::plan::starlark::{
     CompileState, Result, Value, authored_join, authored_stage, imply_dependencies,
-    note_explicit_knobs, take_bool_default, take_declared_name, take_dependencies, take_retry,
+    note_explicit_knobs, take_bool_default, take_declared_name, take_dependencies,
     take_string_default, wrong_type,
 };
 use crucible_contract::calls::{
@@ -447,7 +447,6 @@ fn task(named: &mut BTreeMap<String, Value>, state: &CompileState, door: Door) -
             max: MAX_CALL_FANOUT,
         });
     }
-    let retry = take_retry(named)?;
     note_explicit_knobs(named, state, &name);
     let required = take_bool_default(named, "required", true)?;
     let join = authored_join(&take_string_default(named, "join", "all")?, state)?;
@@ -522,7 +521,6 @@ fn task(named: &mut BTreeMap<String, Value>, state: &CompileState, door: Door) -
         timeout: None,
         history: None,
         repair: 0,
-        retry,
         name,
     };
     imply_dependencies(&mut task, state);

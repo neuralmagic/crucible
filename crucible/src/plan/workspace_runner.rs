@@ -676,7 +676,7 @@ fn prepare_and_run<D: Dispatch>(
     }
     let out = dispatch.run_in(paths, task, job);
     Attempt {
-        outcome: out.outcome.settle_declared(&task.task),
+        outcome: out.outcome.settle_declared(),
         cost_usd: out.cost_usd,
         repairs: out.repairs,
     }
@@ -725,7 +725,6 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
-            retry: None,
             optional: Vec::new(),
         }
     }
