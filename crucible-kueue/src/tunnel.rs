@@ -9,10 +9,6 @@ use crate::caller::{Caller, OwnerKind};
 use crate::config::Config;
 use crate::manifest::{self, ManifestError, Normalized, WorkloadKind};
 use crucible_crypto::spiffe_mtls::{SpiffeId, SpiffeMtlsError, SvidStore, accept_mtls};
-pub use crucible_tunnel::{
-    DEFAULT_PROXY_PORT, DEFAULT_TUNNEL_PORT, ENV_TUNNEL_PROXY, STATUS_BAD_GATEWAY,
-    STATUS_FORBIDDEN, STATUS_OK, TunnelBackend, run_workloads_spiffe_id, workload_spiffe_id,
-};
 use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::sync::Arc;
@@ -21,11 +17,14 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::{SignalKind, signal};
 
 pub const SIDECAR_NAME: &str = "crucible-tunnel";
-pub const PROXY_SIDECAR_NAME: &str = "crucible-tunnel-proxy";
 pub const SPIFFE_VOLUME_NAME: &str = "crucible-spiffe-workload-api";
 pub const SPIFFE_CSI_DRIVER: &str = "csi.spiffe.io";
+pub const DEFAULT_TUNNEL_PORT: u16 = 8443;
 pub const DEFAULT_SPIFFE_SOCKET: &str = "/spiffe-workload-api/spire-agent.sock";
 pub const RUN_KUBE_USER_PREFIX: &str = "crucible:run:";
+pub const STATUS_OK: u8 = 0;
+pub const STATUS_FORBIDDEN: u8 = 1;
+pub const STATUS_BAD_GATEWAY: u8 = 2;
 
 /// How `expose` serves workload ports; defaults to `Tunnel`, refusing naked ClusterIP Services.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
@@ -54,6 +53,23 @@ impl ExposeMode {
     }
 }
 
+/// Workload-side tunnel sidecar implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum TunnelBackend {
+    #[default]
+    Crucible,
+    Ghostunnel,
+}
+
+impl TunnelBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Crucible => "crucible",
+            Self::Ghostunnel => "ghostunnel",
+        }
+    }
+}
+
 /// Server-wide configuration for injecting SPIRE mTLS tunnel sidecars into exposed workloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelConfig {
@@ -66,6 +82,17 @@ pub struct TunnelConfig {
 
 pub fn run_spiffe_id(trust_domain: &str, loop_pod: &str) -> Result<SpiffeId, SpiffeMtlsError> {
     SpiffeId::parse(&format!("spiffe://{trust_domain}/crucible/run/{loop_pod}"))
+}
+
+pub fn workload_spiffe_id(
+    trust_domain: &str,
+    namespace: &str,
+    run_id: &str,
+    workload: &str,
+) -> Result<SpiffeId, SpiffeMtlsError> {
+    SpiffeId::parse(&format!(
+        "spiffe://{trust_domain}/crucible/kueue/{namespace}/{run_id}/{workload}"
+    ))
 }
 
 pub fn loop_pod_from_caller(caller: &Caller) -> Option<&str> {
@@ -162,7 +189,7 @@ fn tunnel_sidecar(
     container
 }
 
-fn crucible_sidecar(tunnel: &TunnelConfig, allow_peers: &[SpiffeId], ports: &[u16]) -> Value {
+fn crucible_sidecar(tunnel: &TunnelConfig, allow_peer: &SpiffeId, ports: &[u16]) -> Value {
     let mut cmd = vec![
         "crucible-kueue".to_string(),
         "tunnel-server".to_string(),
@@ -170,11 +197,9 @@ fn crucible_sidecar(tunnel: &TunnelConfig, allow_peers: &[SpiffeId], ports: &[u1
         format!("0.0.0.0:{}", tunnel.port),
         "--spiffe-socket".to_string(),
         tunnel.spiffe_socket.clone(),
+        "--allow-peer".to_string(),
+        allow_peer.to_string(),
     ];
-    for peer in allow_peers {
-        cmd.push("--allow-peer".to_string());
-        cmd.push(peer.to_string());
-    }
     for port in ports {
         cmd.push("--allow-port".to_string());
         cmd.push(port.to_string());
@@ -283,18 +308,9 @@ impl Normalized {
         }));
         match tunnel.backend {
             TunnelBackend::Crucible => {
-                let run_workloads = run_workloads_spiffe_id(
-                    &tunnel.trust_domain,
-                    caller.namespace.as_str(),
-                    caller.run_id.as_str(),
-                )
-                .map_err(|_| ManifestError::Forbidden {
-                    path: "/metadata/name".to_string(),
-                    what: "an invalid run workload SPIFFE identity,",
-                })?;
                 array_mut(spec, spec_path, "initContainers")?.push(crucible_sidecar(
                     tunnel,
-                    &[peer_id.clone(), run_workloads],
+                    &peer_id,
                     &self.expose,
                 ));
             }
@@ -325,148 +341,6 @@ impl Normalized {
         ));
         self.server_changes
             .extend(manifest::add_pull_secrets(spec, spec_path, cfg)?);
-        self.pod_sets = manifest::pod_sets_of(self.kind, &self.object)?;
-        self.rehash();
-        Ok(self)
-    }
-}
-
-fn proxied_pod_spec_paths(kind: WorkloadKind) -> &'static [&'static str] {
-    match kind {
-        WorkloadKind::LeaderWorkerSet => &[
-            "/spec/leaderWorkerTemplate/leaderTemplate/spec",
-            "/spec/leaderWorkerTemplate/workerTemplate/spec",
-        ],
-        _ => &["/spec/template/spec"],
-    }
-}
-
-fn proxy_sidecar(tunnel: &TunnelConfig, caller: &Caller, cluster_domain: &str) -> Value {
-    let cmd = vec![
-        "crucible-kueue".to_string(),
-        "tunnel-proxy".to_string(),
-        "--bind".to_string(),
-        format!("127.0.0.1:{DEFAULT_PROXY_PORT}"),
-        "--spiffe-socket".to_string(),
-        tunnel.spiffe_socket.clone(),
-        "--trust-domain".to_string(),
-        tunnel.trust_domain.clone(),
-        "--run-id".to_string(),
-        caller.run_id.as_str().to_string(),
-        "--namespace".to_string(),
-        caller.namespace.as_str().to_string(),
-        "--cluster-domain".to_string(),
-        cluster_domain.to_string(),
-        "--workload-tunnel-port".to_string(),
-        tunnel.port.to_string(),
-    ];
-    let mut container = tunnel_sidecar(
-        PROXY_SIDECAR_NAME.to_string(),
-        tunnel,
-        "tunnel-proxy".to_string(),
-        DEFAULT_PROXY_PORT,
-        "command",
-        cmd,
-    );
-    container["startupProbe"] = json!({
-        "tcpSocket": {"host": "127.0.0.1", "port": DEFAULT_PROXY_PORT},
-        "periodSeconds": 1,
-        "failureThreshold": 60,
-    });
-    container
-}
-
-impl Normalized {
-    /// Give the workload's pods a `CONNECT` proxy sidecar holding their own SPIRE identity, so
-    /// their containers reach the workloads their run exposed through `$CRUCIBLE_KUEUE_TUNNEL_PROXY`,
-    /// as the run's loop pod does. It is each container's first variable, so the rest may refer to
-    /// it (`HTTP_PROXY: $(CRUCIBLE_KUEUE_TUNNEL_PROXY)`). The containers start once the proxy
-    /// listens.
-    pub fn proxying(
-        mut self,
-        enabled: bool,
-        caller: &Caller,
-        cfg: &Config,
-    ) -> Result<Self, ManifestError> {
-        if !enabled {
-            return Ok(self);
-        }
-        let refuse = |reason| Err(ManifestError::TunnelProxyUnavailable { reason });
-        let Some(tunnel) = cfg
-            .tunnel
-            .as_ref()
-            .filter(|_| cfg.expose_mode == ExposeMode::Tunnel)
-        else {
-            return refuse("this server exposes workloads without the crucible SPIRE tunnel");
-        };
-        if loop_pod_from_caller(caller).is_none() {
-            return refuse("only a run's workloads reach the workloads it exposed");
-        }
-        if caller.guest.is_some() {
-            return refuse("an environment's workloads reach each other directly");
-        }
-        if !self.kind.takes_service() {
-            return refuse("it takes a Job, Deployment, StatefulSet or LeaderWorkerSet");
-        }
-        let proxy_url = format!("http://127.0.0.1:{DEFAULT_PROXY_PORT}");
-        for &spec_path in proxied_pod_spec_paths(self.kind) {
-            let Some(spec) = self
-                .object
-                .pointer_mut(spec_path)
-                .and_then(Value::as_object_mut)
-            else {
-                continue;
-            };
-            ensure_name_free(
-                array_mut(spec, spec_path, "initContainers")?,
-                &format!("{spec_path}/initContainers"),
-                PROXY_SIDECAR_NAME,
-            )?;
-            ensure_name_free(
-                array_mut(spec, spec_path, "containers")?,
-                &format!("{spec_path}/containers"),
-                PROXY_SIDECAR_NAME,
-            )?;
-            for key in ["containers", "initContainers"] {
-                for container in array_mut(spec, spec_path, key)? {
-                    if container.get("restartPolicy").and_then(Value::as_str) == Some("Always") {
-                        continue;
-                    }
-                    let env = container
-                        .as_object_mut()
-                        .ok_or(ManifestError::Shape {
-                            path: format!("{spec_path}/{key}"),
-                            expected: "objects",
-                        })?
-                        .entry("env")
-                        .or_insert_with(|| Value::Array(Vec::new()));
-                    let env = env.as_array_mut().ok_or(ManifestError::Shape {
-                        path: format!("{spec_path}/{key}/env"),
-                        expected: "an array",
-                    })?;
-                    env.retain(|e| e.get("name").and_then(Value::as_str) != Some(ENV_TUNNEL_PROXY));
-                    env.insert(0, json!({"name": ENV_TUNNEL_PROXY, "value": proxy_url}));
-                }
-            }
-            let volumes = array_mut(spec, spec_path, "volumes")?;
-            if !volumes
-                .iter()
-                .any(|v| v.get("name").and_then(Value::as_str) == Some(SPIFFE_VOLUME_NAME))
-            {
-                ensure_name_free(volumes, &format!("{spec_path}/volumes"), SPIFFE_VOLUME_NAME)?;
-                volumes.push(json!({
-                    "name": SPIFFE_VOLUME_NAME,
-                    "csi": {"driver": SPIFFE_CSI_DRIVER, "readOnly": true},
-                }));
-            }
-            array_mut(spec, spec_path, "initContainers")?
-                .insert(0, proxy_sidecar(tunnel, caller, &cfg.cluster_domain));
-            self.server_changes.push(format!(
-                "{spec_path}: added the {PROXY_SIDECAR_NAME} sidecar and {ENV_TUNNEL_PROXY}={proxy_url}, reaching this run's exposed workloads over SPIRE mTLS"
-            ));
-            self.server_changes
-                .extend(manifest::add_pull_secrets(spec, spec_path, cfg)?);
-        }
         self.pod_sets = manifest::pod_sets_of(self.kind, &self.object)?;
         self.rehash();
         Ok(self)
@@ -565,9 +439,8 @@ mod tests {
     use crate::config::Config;
     use crate::manifest::normalize;
     use crate::tunnel::{
-        DEFAULT_SPIFFE_SOCKET, DEFAULT_TUNNEL_PORT, ENV_TUNNEL_PROXY, ExposeMode,
-        PROXY_SIDECAR_NAME, SIDECAR_NAME, SPIFFE_CSI_DRIVER, SPIFFE_VOLUME_NAME, STATUS_FORBIDDEN,
-        TunnelBackend, TunnelConfig, handle_tunnel_stream,
+        DEFAULT_SPIFFE_SOCKET, DEFAULT_TUNNEL_PORT, ExposeMode, SIDECAR_NAME, SPIFFE_CSI_DRIVER,
+        SPIFFE_VOLUME_NAME, STATUS_FORBIDDEN, TunnelBackend, TunnelConfig, handle_tunnel_stream,
     };
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
@@ -655,7 +528,6 @@ mod tests {
             .map(|v| v.as_str().unwrap())
             .collect();
         assert!(cmd.contains(&"spiffe://cluster.local/crucible/run/crucible-loop-42"));
-        assert!(cmd.contains(&"spiffe://cluster.local/crucible/kueue/team-a/run-42/"));
         assert!(cmd.contains(&"8000"));
         assert!(cmd.contains(&"9090"));
 
@@ -669,9 +541,35 @@ mod tests {
             .service("team-a", &cfg.labels.workload, Some("uid-1"))
             .unwrap();
         let svc_ports = svc["spec"]["ports"].as_array().unwrap();
-        assert_eq!(svc_ports.len(), 1);
-        assert_eq!(svc_ports[0]["port"], DEFAULT_TUNNEL_PORT);
-        assert_eq!(svc_ports[0]["name"], "tunnel");
+        let ports: Vec<(&str, u64)> = svc_ports
+            .iter()
+            .map(|p| (p["name"].as_str().unwrap(), p["port"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(
+            ports,
+            [
+                ("tunnel", u64::from(DEFAULT_TUNNEL_PORT)),
+                ("port-8000", 8000),
+                ("port-9090", 9090)
+            ]
+        );
+
+        let labels = &cfg.labels;
+        let policy = n.network_policy("team-a", labels, Some("uid-1")).unwrap();
+        assert_eq!(policy["metadata"]["ownerReferences"][0]["uid"], "uid-1");
+        assert_eq!(
+            policy["spec"]["podSelector"]["matchLabels"][&labels.workload],
+            "vllm"
+        );
+        assert_eq!(
+            policy["spec"]["ingress"],
+            json!([
+                {"ports": [{"protocol": "TCP", "port": DEFAULT_TUNNEL_PORT}]},
+                {"from": [{"podSelector": {"matchLabels": {(labels.run_id.as_str()): "run-42"}}}],
+                 "ports": [{"protocol": "TCP", "port": 8000}, {"protocol": "TCP", "port": 9090}]},
+                {"from": [{"podSelector": {"matchLabels": {(labels.workload.as_str()): "vllm"}}}]},
+            ])
+        );
     }
 
     #[test]
@@ -724,6 +622,7 @@ mod tests {
         assert_eq!(svc_ports[0]["targetPort"], 8443);
         assert_eq!(svc_ports[1]["port"], 9090);
         assert_eq!(svc_ports[1]["targetPort"], 8444);
+        assert!(n.network_policy("team-a", &cfg.labels, None).is_none());
     }
 
     #[test]
@@ -753,6 +652,11 @@ mod tests {
             .tunneling(&caller, &plain_cfg)
             .unwrap();
         assert_eq!(plain.tunnel_port, None);
+        assert!(
+            plain
+                .network_policy("team-a", &plain_cfg.labels, None)
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -768,103 +672,5 @@ mod tests {
         cli.read_exact(&mut status).await.unwrap();
         assert_eq!(status[0], STATUS_FORBIDDEN);
         task.await.unwrap();
-    }
-
-    fn job() -> Value {
-        json!({
-            "apiVersion": "batch/v1",
-            "kind": "Job",
-            "metadata": {"name": "lm-eval"},
-            "spec": {"template": {"spec": {
-                "restartPolicy": "Never",
-                "containers": [{
-                    "name": "eval",
-                    "image": "quay.io/crucible-ai/lm-eval:1",
-                    "env": [
-                        {"name": "HTTP_PROXY", "value": "$(CRUCIBLE_KUEUE_TUNNEL_PROXY)"},
-                        {"name": ENV_TUNNEL_PROXY, "value": "http://elsewhere:1"}
-                    ],
-                    "resources": {"requests": {"cpu": "1", "memory": "1Gi"}}
-                }]
-            }}}
-        })
-    }
-
-    #[test]
-    fn a_run_workload_with_tunnel_proxy_gets_a_proxy_sidecar_its_containers_wait_for() {
-        let cfg = tunnel_cfg();
-        let caller = run_caller();
-        let queue = QueueName::parse("cpu").unwrap();
-        let plain = normalize(job(), &caller, &queue, &cfg).unwrap();
-        let unproxied = plain.plan_hash.clone();
-        let n = plain.proxying(true, &caller, &cfg).unwrap();
-        assert_ne!(n.plan_hash, unproxied);
-
-        let spec = n.object.pointer("/spec/template/spec").unwrap();
-        let proxy = &spec["initContainers"][0];
-        assert_eq!(proxy["name"], PROXY_SIDECAR_NAME);
-        assert_eq!(proxy["restartPolicy"], "Always");
-        assert_eq!(proxy["startupProbe"]["tcpSocket"]["port"], 8854);
-        let cmd: Vec<&str> = proxy["command"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        for arg in [
-            "tunnel-proxy",
-            "127.0.0.1:8854",
-            "run-42",
-            "team-a",
-            "cluster.local",
-        ] {
-            assert!(cmd.contains(&arg), "{arg} missing from {cmd:?}");
-        }
-        assert!(spec["volumes"].as_array().unwrap().iter().any(|v| {
-            v["name"] == SPIFFE_VOLUME_NAME && v["csi"]["driver"] == SPIFFE_CSI_DRIVER
-        }));
-        let eval = &spec["containers"][0];
-        assert_eq!(
-            eval["env"],
-            json!([
-                {"name": ENV_TUNNEL_PROXY, "value": "http://127.0.0.1:8854"},
-                {"name": "HTTP_PROXY", "value": "$(CRUCIBLE_KUEUE_TUNNEL_PROXY)"}
-            ])
-        );
-        assert!(eval.get("volumeMounts").is_none());
-    }
-
-    #[test]
-    fn tunnel_proxy_is_refused_off_a_run_or_without_the_crucible_tunnel() {
-        let queue = QueueName::parse("cpu").unwrap();
-        let refused = |caller: &Caller, cfg: &Config| {
-            normalize(job(), caller, &queue, cfg)
-                .unwrap()
-                .proxying(true, caller, cfg)
-                .unwrap_err()
-        };
-        let person = Caller {
-            owner: OwnerKind::Person,
-            kube_user: "alice".into(),
-            ..run_caller()
-        };
-        assert!(matches!(
-            refused(&person, &tunnel_cfg()),
-            crate::manifest::ManifestError::TunnelProxyUnavailable { .. }
-        ));
-        let plain = Config {
-            expose_mode: ExposeMode::Plaintext,
-            ..tunnel_cfg()
-        };
-        assert!(matches!(
-            refused(&run_caller(), &plain),
-            crate::manifest::ManifestError::TunnelProxyUnavailable { .. }
-        ));
-        let unproxied = normalize(job(), &run_caller(), &queue, &Config::default()).unwrap();
-        let hash = unproxied.plan_hash.clone();
-        let off = unproxied
-            .proxying(false, &run_caller(), &Config::default())
-            .unwrap();
-        assert_eq!(off.plan_hash, hash);
     }
 }

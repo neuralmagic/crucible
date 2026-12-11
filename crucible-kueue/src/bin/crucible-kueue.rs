@@ -327,26 +327,6 @@ enum Command {
         #[arg(long = "allow-port", required = true)]
         allow_ports: Vec<u16>,
     },
-    #[command(
-        about = "Run in a workload's pod: an HTTP CONNECT proxy reaching the workloads its run exposed over SPIRE mTLS"
-    )]
-    TunnelProxy {
-        #[arg(long, default_value = "127.0.0.1:8854")]
-        bind: String,
-        #[arg(long, default_value = tunnel::DEFAULT_SPIFFE_SOCKET)]
-        spiffe_socket: PathBuf,
-        #[arg(long)]
-        trust_domain: String,
-        #[arg(long)]
-        run_id: String,
-        /// The only namespace whose workloads it reaches: its own.
-        #[arg(long)]
-        namespace: String,
-        #[arg(long, default_value = "cluster.local")]
-        cluster_domain: String,
-        #[arg(long, default_value_t = tunnel::DEFAULT_TUNNEL_PORT)]
-        workload_tunnel_port: u16,
-    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -452,16 +432,6 @@ enum KubeAuthz {
     Token,
 }
 
-fn init_sidecar_logging() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal())
-        .init();
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -470,34 +440,6 @@ async fn main() -> anyhow::Result<()> {
             .await
             .context("collecting results");
     }
-    if let Some(Command::TunnelProxy {
-        bind,
-        spiffe_socket,
-        trust_domain,
-        run_id,
-        namespace,
-        cluster_domain,
-        workload_tunnel_port,
-    }) = &cli.command
-    {
-        init_sidecar_logging();
-        let store =
-            crucible_crypto::spiffe_mtls::SvidStore::watch_workload_api(spiffe_socket, None)
-                .await
-                .context("loading workload X.509-SVID from SPIFFE Workload API")?;
-        let cfg = crucible_tunnel::proxy::ProxyConfig {
-            backend: tunnel::TunnelBackend::Crucible,
-            trust_domain: trust_domain.clone(),
-            run_id: run_id.clone(),
-            cluster_domain: cluster_domain.clone(),
-            workload_tunnel_port: *workload_tunnel_port,
-            allowed_namespaces: vec![namespace.clone()],
-            auth_token: None,
-        };
-        return crucible_tunnel::proxy::serve(bind, cfg, store)
-            .await
-            .context("running SPIRE tunnel proxy");
-    }
     if let Some(Command::TunnelServer {
         bind,
         spiffe_socket,
@@ -505,7 +447,14 @@ async fn main() -> anyhow::Result<()> {
         allow_ports,
     }) = &cli.command
     {
-        init_sidecar_logging();
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "info".into()),
+            )
+            .with_writer(std::io::stderr)
+            .with_ansi(std::io::stderr().is_terminal())
+            .init();
         let peers = allow_peers
             .iter()
             .map(|p| crucible_crypto::spiffe_mtls::SpiffeId::parse(p))

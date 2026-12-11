@@ -1776,7 +1776,6 @@ dependencies = [
  "crucible-kueue",
  "crucible-mcp-auth",
  "crucible-task",
- "crucible-tunnel",
  "crucible-vcs",
  "ctrlc",
  "flate2",
@@ -2090,7 +2089,6 @@ dependencies = [
  "crucible-kueue-client",
  "crucible-mcp-auth",
  "crucible-mcp-skills",
- "crucible-tunnel",
  "flate2",
  "futures-util",
  "hex",
@@ -2212,17 +2210,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "crucible-tunnel"
-version = "0.9.6"
-dependencies = [
- "base64 0.23.1",
- "clap",
- "crucible-crypto",
- "tokio",
- "tracing",
 ]
 
 [[package]]

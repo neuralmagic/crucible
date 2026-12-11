@@ -50,17 +50,14 @@ Plan, submit and `workload_status` answer `service`: its `name`, its `host`
 Service of that name that is not the workload's refuses the submit. A RayJob, JobSet or
 PyTorchJob is refused: its controller makes its own Services.
 
-On a server that tunnels exposed workloads (`--expose-mode tunnel`), the Service serves only the
-tunnel port and admits the run's loop pod and the run's own workloads in that namespace over SPIRE
-mTLS. A run's workload planned and submitted with `tunnel_proxy: true` gets a
-`crucible-tunnel-proxy` sidecar holding its own SPIRE identity, and every container gets
-`CRUCIBLE_KUEUE_TUNNEL_PROXY`: an HTTP proxy that reaches the run's exposed workloads in its
-namespace at the `host` and port plan reported, as the loop pod's proxy does. It takes `CONNECT`
-and plain-HTTP forwarding alike, so a client run with `HTTP_PROXY=$CRUCIBLE_KUEUE_TUNNEL_PROXY`
-reaches `http://<host>:<port>` unchanged. It is each container's first variable, so the manifest's
-own may refer to it: `{"name": "HTTP_PROXY", "value": "$(CRUCIBLE_KUEUE_TUNNEL_PROXY)"}`. The containers
-start once the proxy listens. It is refused for a person's workload, in an environment, and on a
-server without the crucible tunnel.
+When the server tunnels exposed workloads (`--expose-mode tunnel`, the crucible backend), the
+Service serves the tunnel port and the exposed ports both, and a NetworkPolicy of the workload's
+name, owned like the Service, decides who reaches which: anyone the tunnel port, whose SPIRE mTLS
+admits only the run's loop pod; the run's own workloads in the namespace (its `run-id` label) the
+exposed ports, directly at `host`; and the workload's pods each other, on any port. So a run's
+eval or benchmark Job reaches the server it exposed with no proxy, and nothing else in the cluster
+reaches its ports, its pods' addresses included. `service` says so in `connect_via` (the loop pod
+and its sandboxes) and `direct_from`. The cluster's network plugin must enforce NetworkPolicy.
 
 A server that must not outlive a time limit is a Job with `expose`: `activeDeadlineSeconds` ends
 it, and `ttlSecondsAfterFinished` deletes it and its Service. A Deployment has neither field.
@@ -347,7 +344,7 @@ crucible deploy apply --kueue --issuer <CONTROLLER_AGENT_ISSUER> --profile <prof
 The server's identity gets get/list on `clusterqueues`, `resourceflavors`, and `nodes`
 cluster-wide; in the workload namespace only, get/list on `localqueues`, get/list/patch on
 `workloads`, get/list on `localqueues/pendingworkloads` in `visibility.kueue.x-k8s.io`,
-create/get/list/patch/delete on each submittable kind under its own API group, get/create on services, and get/list on pods, `pods/log`, and
+create/get/list/patch/delete on each submittable kind under its own API group, get/create on services and `networkpolicies`, and get/list on pods, `pods/log`, and
 events (discovery of the kinds needs no grant); cluster-wide it may also create `subjectaccessreviews` and, with `kube_authz = "openshift"`,
 list `groups.user.openshift.io`. The server trusts runs' tokens from `--issuer` (the controller's
 `CONTROLLER_AGENT_ISSUER`) with keys from `run_jwks_uri` (default the issuer's

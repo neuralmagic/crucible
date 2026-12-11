@@ -27,7 +27,6 @@ autoresearch = ["publish"]
 kueue-environments = ["crucible-kueue/environments"]
 
 [dependencies]
-crucible-tunnel = { path = "../crucible-tunnel" }
 anyhow.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
