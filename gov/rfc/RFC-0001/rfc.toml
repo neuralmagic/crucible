@@ -106,9 +106,9 @@ changed = [
     "C-WORKFLOW: the playbook lane adds block, loop, and repeat (RFC-0007)",
     "C-ROUTE: a when may be a field predicate over a declared field; label, coverage, drop, and otherwise rules apply to route predicates only (RFC-0007:C-FIELD-PREDICATE)",
     "C-ROUTE-EACH: a mapped route's over takes any form RFC-0007:C-BLOCK-FANOUT admits, max_fanout optional",
-    "C-WIRE: block_expanded and frame_started are additive event kinds; plan_admitted carries root-scope tasks under tasks and tasks inside blocks under nested; a playbook shutdown carries dispatches",
     "C-WIRE: a transport result's cause may be preempted, and a reader treats an unknown cause as opaque; task_started marks a rerun after a transient attempt; plan_admitted carries a declared retry (RFC-0007:C-TRANSIENT-RETRY)",
     "C-WORKFLOW, C-ROUTE, C-ROUTE-EACH, C-ROUTE-FILES: the join on terminal dependencies is spelled finished (RFC-0002:C-SETTLED-JOIN)",
+    "C-WIRE: frame_started is an additive event kind; plan_admitted carries root-scope tasks under tasks and tasks inside blocks under nested; a playbook shutdown carries dispatches",
 ]
 
 [[changelog]]

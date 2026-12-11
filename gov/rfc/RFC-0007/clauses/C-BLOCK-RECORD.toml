@@ -20,8 +20,7 @@ The admitted-plan event's tasks MUST be the root-scope tasks, each block among t
 - "parent": the template path of the block whose list holds the task;
 - "section": which of that block's lists holds it, "task", "catch", or "ensure";
 - "result": on a block, its result's template path;
-- "loop_again", "loop_rounds", "loop_duration": on a loop, its again in the form a when takes, its rounds, and its duration in the form a timeout takes;
-- "expand", "expand_commands": on an expanding block, its reference as "producer.field" and its commands;
+- "loop_again", "loop_rounds", "loop_duration": on a loop, its again in the form [[RFC-0007:C-FIELD-PREDICATE]] gives a field predicate on this event, its task named by its template path, such as "search/decide.go", its rounds, and its duration in the form a timeout takes;
 - "over_items", "repeat": a given list, or a repeat's N.
 "over" keeps carrying "producer.field" for that form and is empty for the other two, and a reader MUST treat a task as mapped where any of "over", "over_items", or "repeat" is set.
 

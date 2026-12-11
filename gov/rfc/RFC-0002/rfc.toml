@@ -71,7 +71,6 @@ changed = [
     '''C-TASK-FILES: a mapped instance's key may hold a separator or a dot; its captured and staged directory escapes %, /, \, NUL, and a leading . as %25, %2F, %5C, %00, and %2E, and the key stays raw in names, rows, inputs, and resume''',
     "C-SETTLED-JOIN: an instance is staged under its own name with its key escaped",
     "C-PLAYBOOK-RERUN: a run on a partial clone keeps the identities of the file contents it fetched, and a rerun fetches those its clone lacks before restoring its workspace",
-    "C-SCOPE, C-PLAYBOOK-SHAPE: a discovered item set maps inside the run as a mapped task or block; blocks repeat a body in rounds or per item, bounds optional; an expanding block is the one graph read at run time (RFC-0007)",
     "C-PLAYBOOK-LANE: the verdict and early completion are decided by root-scope tasks; an early completion inside a block concludes its frame; the dispatch ceiling invalidates a run; rows inside a block are named by path; ensure replaces the epilogue in a playbook, with a compile warning",
     "C-PLAYBOOK-RESUME, C-PLAYBOOK-RERUN: only a root-scope early completion stops a resume's main graph; a block is reused or rerun as one node",
     "C-REVISE-LOOP: a revise loop may lie in one list of a block and runs in every frame of it",
@@ -80,5 +79,7 @@ changed = [
     "C-TASK-FILES: a task inside a block and an item of a mapped block are named by path; a mapped block's item key may not hold a bracket",
     "C-SETTLED-JOIN, C-PLAYBOOK-RESUME: the join is spelled finished; settled is still accepted with a compiler warning and stays the compiled and admitted-plan form",
     "C-PLAYBOOK-LANE: transient is a reserved output (RFC-0007:C-TRANSIENT-RETRY)",
+    "C-SCOPE, C-PLAYBOOK-SHAPE: a discovered item set maps inside the run as a mapped task or block; blocks repeat a body in rounds or per item, bounds optional; the graph is never read from a task's output (RFC-0007)",
+    "C-PLAYBOOK-BUDGET: after the wall-clock ceiling, a task directly in an ensure list that cannot spend runs under an ensure grace the launcher sets, 5 minutes by default (--ensure-grace); a controller caps it, and any bound on a run's lifetime exceeds the ceiling plus the grace (RFC-0007:C-BLOCK-HANDLERS)",
 ]
 fixed = ["C-PLAYBOOK-LANE no longer claims git memory survives a resume; C-PLAYBOOK-RESUME governs the rebuilt workspace"]

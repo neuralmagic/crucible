@@ -29,11 +29,11 @@ clauses = [
     "clauses/C-TRANSIENT-RETRY.toml",
     "clauses/C-TRANSIENT-REQUEUE.toml",
     "clauses/C-RECURSIVE-CALL.toml",
-    "clauses/C-BLOCK-EXPAND.toml",
     "clauses/C-BLOCK-RECORD.toml",
     "clauses/C-BLOCK-RESUME.toml",
     "clauses/C-BLOCK-GRAPH.toml",
     "clauses/C-BLOCK-COMPAT.toml",
+    "clauses/C-DIRECT-AUTHORING.toml",
 ]
 
 [[sections]]

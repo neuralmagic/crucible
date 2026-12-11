@@ -22,7 +22,10 @@ One task kind, the block, holds a list of tasks that runs as a scope of its own.
 - **One capture directory per execution.** A file key is a directory followed by a declared path, and declared paths hold "/", so one directory per path component would leave a reader unable to tell where the task's directories end. Separators between components are escaped instead.
 - **prev and round are reserved inside loops only,** so no existing plan with a dependency so named is refused.
 - **Round bounds and fan-out caps are optional.** They bounded work the cost and wall-clock ceilings already bound, except work that spends nothing, which a dispatch ceiling now bounds.
-- **An expanded body gets plan validation plus its own allowlist and bounds.** Plan validation alone would admit agent settings, commands, and prompts chosen by a task's output.
+- **The graph is never read from a task's output.** Every block's body is fixed when the plan is admitted, so the compiled graph stays renderable before any spend.
+- **The root frame keeps first-stop-wins.** A plan without blocks stops, records, and ends as it did before; a nested frame always records its own failure and stops.
+- **Ensure outlives the wall-clock ceiling only where it cannot spend, and only for a bounded grace.** A run that ran out of time is the run most likely to leave something running, and a task that cannot spend costs nothing to let finish; the grace keeps the window bounded and belongs to the operator.
+- **The compiled form may be written directly.** Every rule the compiler enforces is also enforced at admission, so a task list written as JSON or TOML is held to what a compiled source is.
 - **Mapped blocks are for items that share the run's verdict and ceilings.** One run per item under [[RFC-0002:C-ASKS]] remains right when each item needs its own verdict, ceilings, and publication.
 - **Names.** block is the established name for a scoped group of statements with its own handlers. A loop's condition is again, because while is a reserved word in Starlark."""
 consequences = """
@@ -65,3 +68,13 @@ rejection_reason = "A task in one item's frame that finds nothing to do for its 
 text = "One capture directory per path component"
 status = "rejected"
 rejection_reason = "Declared file paths hold a slash, so a reader could not tell where the task's directories end and the declared path begins."
+
+[[content.alternatives]]
+text = "A block that reads its body from a task's output at run time"
+status = "rejected"
+rejection_reason = "Deferred. The graph would then depend on what a task finds, which needs an allowlist, bounds, and a replay of the body on resume of its own; writing the compiled form directly covers authoring a graph without it."
+
+[[content.alternatives]]
+text = "Block every ensure task after the wall-clock ceiling, as the epilogue is blocked"
+status = "rejected"
+rejection_reason = "Teardown that cannot spend would be skipped on exactly the runs that ran out of time."
