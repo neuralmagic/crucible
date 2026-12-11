@@ -113,7 +113,7 @@ pub struct PrLinkWire {
 }
 
 /// A validated plan task emitted for visualization.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlanTaskWire {
     pub name: String,
     /// Task kind label: `agent`, `command`, or a reducer name like `top_k`.
@@ -188,6 +188,28 @@ pub struct PlanTaskWire {
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<PlanCallWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<u32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub parent: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub section: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub result: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub loop_again: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_rounds: Option<u32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub loop_duration: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub expand: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expand_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub over_items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<u32>,
 }
 
 /// A call task's target as the plan names it.
@@ -403,6 +425,7 @@ pub enum TransportCause {
     Command,
     /// The orchestrator holding a human-decided route's request could not be reached.
     Orchestrator,
+    Preempted,
     /// A transport failure this engine does not classify further.
     Other,
 }
@@ -510,6 +533,8 @@ pub enum SessionEvent {
         /// none.
         #[serde(default)]
         history_record: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        nested: Vec<PlanTaskWire>,
     },
     /// What a task proposed for a receiving orchestrator to admit. Emitted once per task that
     /// emitted any, as it settles, so what a run proposed is auditable independently of what was
@@ -1231,8 +1256,10 @@ mod tests {
                     target: crate::calls::CallKind::GithubWorkflow,
                     params: [("version".to_string(), "build".to_string())].into(),
                 }),
+                ..PlanTaskWire::default()
             }],
             history_record: "propose-a".into(),
+            nested: Vec::new(),
         });
     }
 
@@ -1306,6 +1333,7 @@ mod tests {
             command: String::new(),
             optional: Vec::new(),
             call: None,
+            ..PlanTaskWire::default()
         };
         let written = |revise: Vec<String>| {
             serde_json::to_value(task(revise)).expect("encodes")["revise"].clone()
@@ -1527,6 +1555,91 @@ mod tests {
                 format!("\"{token}\"")
             );
         }
+    }
+
+    #[test]
+    fn a_preempted_cause_writes_its_own_token() {
+        assert_eq!(
+            serde_json::to_string(&TransportCause::Preempted).unwrap(),
+            "\"preempted\""
+        );
+        assert_eq!(
+            serde_json::from_str::<TransportCause>("\"preempted\"").unwrap(),
+            TransportCause::Preempted
+        );
+    }
+
+    #[test]
+    fn a_plan_without_blocks_writes_no_nested_key_and_no_block_fields() {
+        let task = PlanTaskWire {
+            name: "scan".into(),
+            kind: "command".into(),
+            ..PlanTaskWire::default()
+        };
+        let line = encode(&SessionEvent::PlanAdmitted {
+            plan_version: 1,
+            reason: String::new(),
+            budget_usd: 1.0,
+            tasks: vec![task],
+            history_record: String::new(),
+            nested: Vec::new(),
+        });
+        assert_eq!(
+            line,
+            r#"{"v":1,"kind":"plan_admitted","plan_version":1,"reason":"","budget_usd":1.0,"tasks":[{"name":"scan","kind":"command","depends_on":[],"session":"","needs":"","required":false,"join":"","stage":"","over":"","max_fanout":0,"when":"","keyed":[],"revise":"","max_rounds":0,"timeout":"","history_depth":0,"definition":""}],"history_record":""}"#
+        );
+    }
+
+    #[test]
+    fn a_nested_task_round_trips_with_its_place_and_its_block_keys() {
+        let block = PlanTaskWire {
+            name: "search".into(),
+            kind: "block".into(),
+            result: "search/decide".into(),
+            loop_again: "search/decide.go".into(),
+            loop_rounds: Some(4),
+            loop_duration: "2h".into(),
+            retry: Some(0),
+            ..PlanTaskWire::default()
+        };
+        let inner = PlanTaskWire {
+            name: "search/decide".into(),
+            kind: "command".into(),
+            depends_on: vec!["seed".into()],
+            parent: "search".into(),
+            section: "task".into(),
+            over_items: vec!["a".into(), "b".into()],
+            repeat: Some(3),
+            expand: "seed.body".into(),
+            expand_commands: vec!["make".into()],
+            ..PlanTaskWire::default()
+        };
+        let event = SessionEvent::PlanAdmitted {
+            plan_version: 1,
+            reason: String::new(),
+            budget_usd: 1.0,
+            tasks: vec![block],
+            history_record: String::new(),
+            nested: vec![inner],
+        };
+        let line = encode(&event);
+        for key in [
+            r#""retry":0"#,
+            r#""result":"search/decide""#,
+            r#""loop_again":"search/decide.go""#,
+            r#""loop_rounds":4"#,
+            r#""loop_duration":"2h""#,
+            r#""nested":[{"name":"search/decide""#,
+            r#""parent":"search""#,
+            r#""section":"task""#,
+            r#""over_items":["a","b"]"#,
+            r#""repeat":3"#,
+            r#""expand":"seed.body""#,
+            r#""expand_commands":["make"]"#,
+        ] {
+            assert!(line.contains(key), "{key} in {line}");
+        }
+        assert_round_trips(event);
     }
 
     #[test]

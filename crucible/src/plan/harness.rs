@@ -318,6 +318,9 @@ fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
         TaskKind::Engine { .. } => {
             return Attempt::failed(0.0, "engine task reached a non-loop runner".to_string());
         }
+        TaskKind::Block(_) => {
+            return Attempt::failed(0.0, "block task reached the runner".to_string());
+        }
         TaskKind::Call { alias, .. } => {
             return Attempt::failed(
                 0.0,
@@ -994,6 +997,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         };
         let mut runner = HarnessRunner {
@@ -1158,6 +1162,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         }
     }
@@ -5098,6 +5103,7 @@ pathlib.Path('PLAN_TASK_RESULT.json').write_text(
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         }
     }

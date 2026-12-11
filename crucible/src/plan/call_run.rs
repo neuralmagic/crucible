@@ -294,7 +294,7 @@ pub fn resolve(
     let output_of = |producer: &TaskName| {
         let read = inputs.get(producer)?;
         match task.join {
-            Join::Settled => read.get("output"),
+            Join::Finished => read.get("output"),
             Join::All | Join::Passed => Some(read),
         }
     };
@@ -863,6 +863,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         }
     }
@@ -943,7 +944,7 @@ mod tests {
         let task = call(
             BTreeMap::from([("version".into(), field("plan", "version"))]),
             &[],
-            Join::Settled,
+            Join::Finished,
         );
         let settled = BTreeMap::from([(
             TaskName("plan".into()),

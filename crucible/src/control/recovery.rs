@@ -944,6 +944,7 @@ mod tests {
                     command: String::new(),
                     optional: Vec::new(),
                     call: None,
+                    ..PlanTaskWire::default()
                 },
                 PlanTaskWire {
                     name: "measure".into(),
@@ -968,9 +969,11 @@ mod tests {
                     command: String::new(),
                     optional: Vec::new(),
                     call: None,
+                    ..PlanTaskWire::default()
                 },
             ],
             history_record: String::new(),
+            nested: Vec::new(),
         });
         let got = classify("plan-task", &events);
         match &got.classification {
@@ -994,6 +997,7 @@ mod tests {
             budget_usd: 5.0,
             tasks: vec![],
             history_record: String::new(),
+            nested: Vec::new(),
         });
         events.push(row(1, "discard", 260.0));
         let got = classify("plan-closed", &events);
@@ -1022,6 +1026,7 @@ mod tests {
                 budget_usd: 5.0,
                 tasks: vec![],
                 history_record: String::new(),
+                nested: Vec::new(),
             },
         ];
         let got = classify("wide-phased", &events);
@@ -1045,6 +1050,7 @@ mod tests {
                 budget_usd: 5.0,
                 tasks: vec![],
                 history_record: String::new(),
+                nested: Vec::new(),
             },
         ];
         let got = classify("wide", &events);
@@ -1191,6 +1197,7 @@ mod tests {
             budget_usd: 5.0,
             tasks: vec![],
             history_record: String::new(),
+            nested: Vec::new(),
         });
         events.push(SessionEvent::ApprovalWait {
             handle: "h".into(),

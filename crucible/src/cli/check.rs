@@ -420,8 +420,8 @@ fn sandbox_finding(e: &anyhow::Error) -> Option<String> {
             cause.downcast_ref::<manifest::ManifestError>(),
             Some(manifest::ManifestError::UnknownSandbox { .. })
         ) || matches!(
-            cause.downcast_ref::<crate::plan::ir::PlanError>(),
-            Some(crate::plan::ir::PlanError::SessionSpansSandboxes { .. })
+            cause.downcast_ref::<crate::plan::ir::error::PlanError>(),
+            Some(crate::plan::ir::error::PlanError::SessionSpansSandboxes { .. })
         );
         sandbox.then(|| cause.to_string())
     })

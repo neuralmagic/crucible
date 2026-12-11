@@ -22,8 +22,10 @@ use crate::deadline::{Bound, Deadline, RunCeiling};
 use crate::diagram::IllegalTransition;
 use crate::plan::admission::{Admission, Refusal};
 use crate::plan::attempt::{AttemptOutcome, BatchItem, TransportFailure};
+use crate::plan::exec::runnable::{runnable_paths, runnable_set, truncated_at};
 use crate::plan::files::CapturedFiles;
 use crate::plan::history::SeriesHistory;
+use crate::plan::ir::over::Over;
 use crate::plan::ir::{
     COMPLETE_FIELD, Decider, FILES_INPUT, HISTORY_INPUT, ITEM_INPUT, ItemKey, Join, OUTCOME_INPUT,
     PARAMS_INPUT, REASON_FIELD, REVISION_INPUT, ReviseLoop, Stage, Task, TaskKind, TaskName,
@@ -40,6 +42,8 @@ use crucible_contract::decision::{
 use crucible_contract::decision_request::{OpenRequest, RunEvidence};
 use crucible_contract::inference::{InferenceRole, ResolvedInference};
 use crucible_contract::session::{TaskRepair, TaskStatus};
+
+pub mod runnable;
 
 /// What the substrate can measure. Missing caps truncate the plan fail-closed.
 #[derive(Clone, Debug, Default)]
@@ -391,9 +395,6 @@ pub struct PlanOutcome {
     pub results: BTreeMap<TaskName, TaskResult>,
 }
 
-/// The tasks that can run on this substrate. Runnability is transitive: `needs` satisfied and
-/// every dependency runnable. Computed for the whole plan before anything dispatches, so
-/// truncation costs zero spend; the CLI preview folds the same set so it can't drift.
 /// Every task reachable backwards from `task`, in topological order.
 ///
 /// Declared files stage from every ancestor, not only direct dependencies: a pipeline whose
@@ -410,24 +411,6 @@ fn ancestors<'a>(plan: &'a ValidPlan, task: &Task) -> Vec<&'a Task> {
     }
     found.reverse();
     found
-}
-
-pub fn runnable_set<'a>(plan: &'a ValidPlan, substrate: &Substrate) -> BTreeSet<&'a TaskName> {
-    let mut runnable: BTreeSet<&TaskName> = BTreeSet::new();
-    for t in plan.tasks_topo() {
-        let deps_runnable = match t.join {
-            Join::All => t.depends_on.iter().all(|d| runnable.contains(d)),
-            // A lossy join remains runnable if any dependency can run.
-            Join::Passed => t.depends_on.iter().any(|d| runnable.contains(d)),
-            // A settled join imposes no runnability condition: a reporting tip stays reachable
-            // on a substrate that cannot run the half of the graph it reports on.
-            Join::Settled => true,
-        };
-        if substrate.supports(&t.needs) && deps_runnable {
-            runnable.insert(&t.name);
-        }
-    }
-    runnable
 }
 
 /// Execute a plan; report each terminal result in dispatch order.
@@ -468,10 +451,7 @@ pub fn execute(
         files: cfg.files,
         on_result: &mut on_result,
     };
-    if let Some(t) = plan
-        .tasks_topo()
-        .find(|t| t.required && t.stage == Stage::Iteration && !runnable.contains(&t.name))
-    {
+    if let Some(t) = truncated_at(plan, &runnable_paths(plan, substrate)) {
         // A truncated DAG can never produce an honest pass: fail fast, dispatch nothing.
         ledger.plan.advance(PlanEvent::RequiredTaskUnrunnable)?;
         for task in plan.tasks_topo() {
@@ -480,7 +460,7 @@ pub fn execute(
                 .advance(TaskEvent::PlanTruncated)?;
             let r = TaskResult::undispatched(
                 TaskStatus::Truncated,
-                format!("required task {} unrunnable on this substrate", t.name),
+                format!("required task {t} unrunnable on this substrate"),
             );
             cfg.drop_captured(task);
             (ledger.on_result)(task, &r);
@@ -488,9 +468,7 @@ pub fn execute(
         }
         return Ok(PlanOutcome {
             valid: false,
-            exit: PlanExit::Truncated {
-                task: t.name.clone(),
-            },
+            exit: PlanExit::Truncated { task: t },
             spent_usd: 0.0,
             results: ledger.results,
         });
@@ -1038,6 +1016,13 @@ pub fn execute(
                 None => Vec::new(),
             };
             let (result, event, overrun) = match &t.task {
+                TaskKind::Block(_) => {
+                    ledger.machine(&t.name).advance(TaskEvent::Dispatched)?;
+                    let note =
+                        format!("{} is a block, and this engine does not run blocks", t.name);
+                    let refused = TaskResult::undispatched(TaskStatus::Fail, note);
+                    (refused, TaskEvent::Failed, Overrun::default())
+                }
                 TaskKind::TopK { k, direction } => {
                     ledger.machine(&t.name).advance(TaskEvent::Dispatched)?;
                     let reduced = reduce_top_k(&inputs, *k, *direction);
@@ -1303,7 +1288,7 @@ fn file_producers(
     let contributes = |node: &Task, candidate: &Task, r: &TaskResult| match r.status {
         TaskStatus::Pass => true,
         TaskStatus::Fail => {
-            let reads_failures = (t.join == Join::Settled && t.depends_on.contains(&node.name))
+            let reads_failures = (t.join == Join::Finished && t.depends_on.contains(&node.name))
                 || (epilogue && node.stage == Stage::Iteration);
             reads_failures && files.is_some_and(|files| files.has(&candidate.name))
         }
@@ -1383,7 +1368,7 @@ fn dependency_inputs(
     results: &BTreeMap<TaskName, TaskResult>,
     staged: &[Task],
 ) -> BTreeMap<TaskName, Value> {
-    if t.join != Join::Settled {
+    if t.join != Join::Finished {
         return t
             .depends_on
             .iter()
@@ -1483,8 +1468,15 @@ fn fanout_items(
     node: &Task,
     results: &BTreeMap<TaskName, TaskResult>,
 ) -> Result<Vec<ItemKey>, String> {
-    let Some(reference) = node.over.as_ref() else {
-        return Err("not a mapped task".to_string());
+    let reference = match node.over.as_ref() {
+        None => return Err("not a mapped task".to_string()),
+        Some(Over::Ref(reference)) => reference,
+        Some(given) => {
+            return given
+                .given()
+                .unwrap_or_else(|| Ok(Vec::new()))
+                .map_err(|error| error.to_string());
+        }
     };
     let bound = node.max_fanout.unwrap_or(0) as usize;
     // A failure keeps its output, and a list read off a failed discovery is not a list.
@@ -2016,7 +2008,7 @@ fn dependencies_allow(
             .any(|d| results.get(d).is_some_and(TaskResult::contributed)),
         // Every dependency already holds a result by the caller's guard, so terminality is
         // established and no status blocks the dispatch.
-        Join::Settled => true,
+        Join::Finished => true,
     }
 }
 
@@ -2301,7 +2293,7 @@ fn run_batch_with_retries<'a>(
     runner: &mut dyn TaskRunner,
     ledger: &mut Ledger<'_>,
 ) -> (Vec<(&'a Task, TaskResult, TaskEvent)>, Overrun) {
-    let max_attempts = 1 + cfg.transport_retries;
+    let max_attempts = |t: &Task| 1 + t.retry.unwrap_or(cfg.transport_retries);
     let single = batch.len() == 1;
     let mut done: BTreeMap<usize, (TaskResult, TaskEvent)> = BTreeMap::new();
     let mut cost_so_far: Vec<f64> = vec![0.0; batch.len()];
@@ -2340,7 +2332,7 @@ fn run_batch_with_retries<'a>(
                     let settled = match &previous {
                         Some(failure) => transport_result(
                             item.attempt.saturating_sub(1),
-                            max_attempts,
+                            max_attempts(item.task),
                             cost_so_far[idx],
                             failure,
                             Some(refusal),
@@ -2372,7 +2364,7 @@ fn run_batch_with_retries<'a>(
                 }
                 Err(failure) => {
                     let cut_by_budget = item.task.task.spends() && retry_budget_blocked;
-                    let retryable = item.attempt < max_attempts && !failure.permanent;
+                    let retryable = item.attempt < max_attempts(item.task) && !failure.permanent;
                     if retryable && !cut_by_budget {
                         next.push((
                             idx,
@@ -2390,7 +2382,7 @@ fn run_batch_with_retries<'a>(
                             idx,
                             transport_result(
                                 item.attempt,
-                                max_attempts,
+                                max_attempts(item.task),
                                 cost_so_far[idx],
                                 &failure,
                                 cut,
@@ -2422,33 +2414,26 @@ fn not_taken(
     if let Some(when) = t
         .when
         .as_ref()
-        .filter(|when| !per_element.contains(&when.task))
+        .filter(|when| !per_element.contains(when.task()))
     {
-        match status(&when.task) {
+        let source = when.task();
+        match status(source) {
             Some(TaskStatus::NotTaken) => {
                 return Some((
                     TaskEvent::BranchNotTaken,
-                    format!("route {} was not taken", when.task),
+                    format!("{} {source} was not taken", when.source_noun()),
                 ));
             }
             Some(TaskStatus::Pass) => {
-                let answer = results
-                    .get(&when.task)
-                    .and_then(|r| r.output.as_ref())
-                    .and_then(|o| o.get(when.question.as_str()))
-                    .and_then(|a| serde_json::from_value::<Answer>(a.clone()).ok());
-                if !answer.as_ref().is_some_and(|a| when.admitted_by(a)) {
-                    let chosen = chosen_labels(answer.as_ref());
-                    return Some((
-                        TaskEvent::ConditionUnmet,
-                        format!("{}.{} resolved to {chosen}", when.task, when.question),
-                    ));
+                let output = results.get(source).and_then(|r| r.output.as_ref());
+                if let Some(note) = when.unmet(output, source.as_str()) {
+                    return Some((TaskEvent::ConditionUnmet, note));
                 }
             }
             _ if t.join != Join::All => {
                 return Some((
                     TaskEvent::ConditionUnmet,
-                    format!("route {} did not decide", when.task),
+                    format!("{} {source} did not decide", when.source_noun()),
                 ));
             }
             _ => {}
@@ -2482,20 +2467,6 @@ struct Parked {
 enum Opened {
     Parked(Parked),
     Settled(TaskResult),
-}
-
-/// The labels a recorded answer chose, for a condition-unmet note.
-fn chosen_labels(answer: Option<&Answer>) -> String {
-    match answer {
-        Some(a) if a.labels.is_empty() => a.label.to_string(),
-        Some(a) => a
-            .labels
-            .iter()
-            .map(Label::as_str)
-            .collect::<Vec<_>>()
-            .join(", "),
-        None => "nothing".to_owned(),
-    }
 }
 
 /// The state machine event a settled human-decided route reports.
@@ -2717,36 +2688,25 @@ fn instance_gate(
     let status = |d: &TaskName| status_for_instance(d, key, results, per_element);
     let not_taken =
         |event, note: String| Some((TaskResult::undispatched(TaskStatus::NotTaken, note), event));
-    if let Some(when) = t.when.as_ref().filter(|w| per_element.contains(&w.task)) {
-        let route = TaskName::instance(&when.task, key);
-        match status(&when.task) {
+    if let Some(when) = t.when.as_ref().filter(|w| per_element.contains(w.task())) {
+        let source = TaskName::instance(when.task(), key);
+        match status(when.task()) {
             TaskStatus::NotTaken => {
                 return not_taken(
                     TaskEvent::BranchNotTaken,
-                    format!("route {route} was not taken"),
+                    format!("{} {source} was not taken", when.source_noun()),
                 );
             }
             TaskStatus::Pass => {
-                let answer = results
-                    .get(&route)
-                    .and_then(|r| r.output.as_ref())
-                    .and_then(|o| o.get(when.question.as_str()))
-                    .and_then(|a| serde_json::from_value::<Answer>(a.clone()).ok());
-                if !answer.as_ref().is_some_and(|a| when.admitted_by(a)) {
-                    return not_taken(
-                        TaskEvent::ConditionUnmet,
-                        format!(
-                            "{route}.{} resolved to {}",
-                            when.question,
-                            chosen_labels(answer.as_ref())
-                        ),
-                    );
+                let output = results.get(&source).and_then(|r| r.output.as_ref());
+                if let Some(note) = when.unmet(output, source.as_str()) {
+                    return not_taken(TaskEvent::ConditionUnmet, note);
                 }
             }
             _ if t.join != Join::All => {
                 return not_taken(
                     TaskEvent::ConditionUnmet,
-                    format!("route {route} did not decide"),
+                    format!("{} {source} did not decide", when.source_noun()),
                 );
             }
             _ => {}
@@ -2783,7 +2743,7 @@ fn instance_gate(
                 return blocked();
             }
         }
-        Join::Settled => {}
+        Join::Finished => {}
     }
     None
 }
@@ -2815,7 +2775,7 @@ fn instance_inputs(
             }
         };
         match node.join {
-            Join::Settled => {
+            Join::Finished => {
                 let files = staged.iter().any(|p| p.name == instance);
                 inputs.insert(d.clone(), Value::Object(settled_entry(r, files)));
             }
@@ -2833,7 +2793,7 @@ fn instance_inputs(
             continue;
         };
         let output = match node.join {
-            Join::Settled => entry.get_mut("output"),
+            Join::Finished => entry.get_mut("output"),
             Join::All | Join::Passed => Some(entry),
         };
         let Some(Value::Object(fields)) = output else {
@@ -2953,7 +2913,7 @@ fn decide_instance(
     join: Join,
 ) -> TaskResult {
     let output = match (inputs.get(source), join) {
-        (Some(entry), Join::Settled) => entry.get("output").cloned(),
+        (Some(entry), Join::Finished) => entry.get("output").cloned(),
         (output, _) => output.cloned(),
     };
     let Some(output) = output.filter(|o| !o.is_null()) else {
@@ -3125,11 +3085,13 @@ fn reduce_top_k(inputs: &BTreeMap<TaskName, Value>, k: u32, direction: Direction
 
 #[cfg(test)]
 mod tests {
+    mod blocks;
     mod golden;
 
     use crate::plan::admission::Lane;
     use crate::plan::attempt::Attempt;
     use crate::plan::exec::*;
+    use crate::plan::ir::predicate::Predicate;
 
     #[test]
     fn every_task_status_is_a_settled_state_the_table_reaches() {
@@ -3318,6 +3280,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         }
     }
@@ -4177,6 +4140,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         });
         let plan = valid(tasks, 10.0);
@@ -4242,6 +4206,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         });
         let plan = valid(tasks, 10.0);
@@ -4454,6 +4419,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         };
         tasks.push(pick);
@@ -5087,12 +5053,12 @@ mod tests {
     }
 
     fn when(mut t: Task, id: &str, is: &[&str]) -> Task {
-        t.when = Some(crate::plan::ir::When {
+        t.when = Some(Predicate::Route(crate::plan::ir::When {
             task: "gate".into(),
             question: QuestionId::new(id).unwrap(),
             is: is.iter().map(|l| label(l)).collect(),
             any_option: false,
-        });
+        }));
         t
     }
 
@@ -5588,7 +5554,7 @@ mod tests {
             drop: Vec::new(),
         };
         let mut fix = when(task("fix", &["gate"], "any", false), "package", &[]);
-        if let Some(w) = fix.when.as_mut() {
+        if let Some(w) = fix.when.as_mut().and_then(Predicate::route_mut) {
             w.any_option = true;
         }
         valid(
@@ -6054,7 +6020,7 @@ mod tests {
                 task("classify", &[], "any", true),
                 gate("area", area(&["frontend", "uncertain"]), true),
                 when(task("fix", &["gate"], "any", true), "area", &["scheduler"]),
-                joining(task("report", &["fix"], "any", true), Join::Settled),
+                joining(task("report", &["fix"], "any", true), Join::Finished),
             ],
             10.0,
         );
@@ -6347,10 +6313,10 @@ mod tests {
 
     fn mapped_node(name: &str, producer: &str, field: &str, required: bool) -> Task {
         let mut t = task(name, &[producer], "any", required);
-        t.over = Some(crate::plan::ir::OutputRef {
+        t.over = Some(Over::Ref(crate::plan::ir::OutputRef {
             task: producer.into(),
             field: crate::plan::ir::OutputField(field.to_string()),
-        });
+        }));
         t.max_fanout = Some(8);
         t
     }
@@ -7333,7 +7299,7 @@ mod tests {
 
     fn settled_task(name: &str, deps: &[&str], required: bool) -> Task {
         let mut t = task(name, deps, "any", required);
-        t.join = Join::Settled;
+        t.join = Join::Finished;
         t
     }
 
@@ -7898,7 +7864,7 @@ mod tests {
     #[test]
     fn a_settled_epilogue_dispatches_after_a_required_failure() {
         let mut tip = epilogue("tip", &["wrap"], false);
-        tip.join = Join::Settled;
+        tip.join = Join::Finished;
         let plan = valid(
             vec![
                 task("gate", &[], "any", true),
@@ -8025,7 +7991,7 @@ mod tests {
             "targets".to_string(),
         )]);
         let mut node = mapped_node("audit", "discover", "targets", false);
-        node.join = Join::Settled;
+        node.join = Join::Finished;
         let plan = valid(
             vec![source, node, settled_task("roundup", &["audit"], true)],
             5.0,
@@ -8640,7 +8606,7 @@ mod tests {
     #[test]
     fn a_settled_reviewer_still_reviews_a_failed_revision() {
         let mut repro = reviewing("repro", &["author"], "author", 2);
-        repro.join = Join::Settled;
+        repro.join = Join::Finished;
         let plan = valid(vec![task("author", &[], "any", true), repro], 10.0);
         let mut r = ScriptRunner::new();
         r.rounds("author", &[drafted, || AttemptOutcome::fail("gave up")]);
@@ -8962,7 +8928,7 @@ mod tests {
         let mut r = ScriptRunner::new();
         r.rounds("build", &[broke, built]);
         r.rounds("confirm", &[rejected, approved]);
-        let (out, rows) = rows_of(&fix_chain(Join::Settled), &mut r);
+        let (out, rows) = rows_of(&fix_chain(Join::Finished), &mut r);
 
         assert!(out.valid, "{:?}", out.results);
         assert!(rows.contains(&row("build[round-1]", TaskStatus::Fail)));
@@ -9248,7 +9214,7 @@ mod tests {
             out
         };
         let mut second_rounds = 0;
-        for join in [Join::All, Join::Settled] {
+        for join in [Join::All, Join::Finished] {
             let plan = valid(
                 vec![
                     task("a", &[], "any", true),
@@ -9576,7 +9542,7 @@ mod tests {
         let pick = |outcome_pick: usize, t: usize| {
             outcome_pick / outcomes.len().pow(t as u32) % outcomes.len()
         };
-        let joins = [Join::All, Join::Passed, Join::Settled];
+        let joins = [Join::All, Join::Passed, Join::Finished];
         let name = |i: usize| format!("t{i}");
         let mut runs = 0usize;
         {
@@ -9743,7 +9709,7 @@ mod tests {
             let deps = match t.join {
                 Join::All => t.depends_on.iter().all(|d| runnable.contains(d)),
                 Join::Passed => t.depends_on.iter().any(|d| runnable.contains(d)),
-                Join::Settled => true,
+                Join::Finished => true,
             };
             if t.needs == "any" && deps {
                 runnable.insert(&t.name);
@@ -10110,7 +10076,7 @@ mod tests {
     fn a_settled_joins_params_is_not_wrapped_in_a_dependency_entry() {
         let plan = with_params(vec![
             task("probe", &[], "any", false),
-            joining(evaluate_task("verdict", &["probe"]), Join::Settled),
+            joining(evaluate_task("verdict", &["probe"]), Join::Finished),
         ]);
         let mut r = ScriptRunner::new();
         r.on("probe", 1, || AttemptOutcome::fail("no signal"), 0.1);
@@ -10894,18 +10860,18 @@ mod tests {
     }
 
     fn over_members(mut t: Task) -> Task {
-        t.over = Some(members());
+        t.over = Some(Over::Ref(members()));
         t.max_fanout = Some(8);
         t
     }
 
     fn when_on(mut t: Task, route: &str, question: &str, is: &[&str]) -> Task {
-        t.when = Some(crate::plan::ir::When {
+        t.when = Some(Predicate::Route(crate::plan::ir::When {
             task: route.into(),
             question: QuestionId::new(question).unwrap(),
             is: is.iter().map(|l| label(l)).collect(),
             any_option: false,
-        });
+        }));
         t
     }
 
@@ -10964,7 +10930,7 @@ mod tests {
                 over_members(task("review", &["prepare", "quick"], "any", false)),
                 joining(
                     task("report", &["quick", "deep", "review"], "any", true),
-                    Join::Settled,
+                    Join::Finished,
                 ),
             ],
             10.0,
@@ -11280,7 +11246,7 @@ mod tests {
         let mut r = ScriptRunner::new();
         keyed_setup(&mut r);
         execute(
-            &keyed_plan(Join::Settled),
+            &keyed_plan(Join::Finished),
             &any_substrate(),
             ExecCfg::default(),
             &mut r,
@@ -11673,7 +11639,7 @@ mod tests {
                 ),
                 joining(
                     over_members(task("tally", &["prepare", "probe"], "any", true)),
-                    Join::Settled,
+                    Join::Finished,
                 ),
             ],
             10.0,

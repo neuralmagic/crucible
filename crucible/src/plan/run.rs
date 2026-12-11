@@ -42,6 +42,13 @@ pub fn load(path: &Path) -> Result<ValidPlan> {
         .with_context(|| format!("validating plan {}", path.display()))
 }
 
+fn load_flat(path: &Path) -> Result<ValidPlan> {
+    let plan = load(path)?;
+    crate::plan::ir::block::refuse_blocks(&plan.plan().tasks)
+        .with_context(|| format!("validating plan {}", path.display()))?;
+    Ok(plan)
+}
+
 /// The `Shutdown.outcome` token a finished plan reports, in the vocabulary
 /// the engine's recovery parses. Only a plan that ran its whole graph is
 /// `finished`.
@@ -357,7 +364,7 @@ pub fn run<E: Engine>(
                     }
                 }
                 let mut plan = match path {
-                    Some(p) => load(p)?,
+                    Some(p) => load_flat(p)?,
                     None => {
                         let workflow = loaded.workflow.as_ref().ok_or_else(|| NoGraph {
                             manifest: m.display().to_string(),
@@ -413,7 +420,7 @@ pub fn run<E: Engine>(
                 (plan, Box::new(prepared), Some(f))
             }
             Source::Plan { plan: p, runner } => {
-                let mut plan = load(p)?;
+                let mut plan = load_flat(p)?;
                 if let Some(usd) = ceilings.usd {
                     plan = plan.with_budget(usd)?;
                 }

@@ -511,14 +511,15 @@ fn task(named: &mut BTreeMap<String, Value>, state: &CompileState, door: Door) -
         stage,
         emits: result_emits(interface),
         emits_files: interface.result_files.clone(),
-        over,
+        over: over.map(crate::plan::ir::over::Over::Ref),
         max_fanout,
         keyed: Vec::new(),
-        when,
+        when: when.map(crate::plan::ir::predicate::Predicate::Route),
         revise: None,
         timeout: None,
         history: None,
         repair: 0,
+        retry: None,
         name,
     };
     imply_dependencies(&mut task, state);

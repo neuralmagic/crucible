@@ -1093,6 +1093,12 @@ pub fn reserved_result_fields() -> Vec<Reserved> {
             "Why the run completed early, recorded with the shutdown. A task may not list it in \
              `emits`.",
         ),
+        Reserved::new(
+            crate::plan::ir::TRANSIENT_FIELD,
+            "bool",
+            "Reserved for an attempt that reached no verdict and asks to run again. A task may \
+             not list it in `emits`.",
+        ),
     ]
 }
 

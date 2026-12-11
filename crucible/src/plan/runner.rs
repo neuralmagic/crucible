@@ -231,6 +231,15 @@ impl ShellRunner {
                     format!("call {alias} refused: this runner does not dispatch call targets"),
                 );
             }
+            TaskKind::Block(_) => {
+                return Attempt::failed(
+                    0.0,
+                    format!(
+                        "block {} refused: a runner runs the tasks a block holds",
+                        task.name
+                    ),
+                );
+            }
             TaskKind::Report {
                 template,
                 result,
@@ -546,6 +555,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         }
     }
@@ -573,6 +583,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         }
     }
@@ -1236,6 +1247,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         };
         let passed = run_plan(vec![evaluate("latency", 9.5)], None);
@@ -1274,6 +1286,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         };
         let over = run_plan(
@@ -1319,6 +1332,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         };
         let green = run_plan(vec![evaluate("green", r#"{"pass": true}"#)], None);
@@ -1353,6 +1367,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         };
         let out = run_plan(vec![task], None);
@@ -1398,6 +1413,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         };
         let mut r = ShellRunner {
@@ -1449,6 +1465,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         };
         let out = run_plan(vec![t], None);
@@ -1560,6 +1577,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         };
         let out = run_plan(
@@ -1607,6 +1625,7 @@ mod tests {
             history: Some(4),
             timeout: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         };
         let mut r = ShellRunner {
@@ -1689,6 +1708,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         };
         let measure = |name: &str, dep: &str| {
@@ -1724,6 +1744,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         };
         let out = run_plan(

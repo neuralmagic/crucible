@@ -4,6 +4,9 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 
+use crate::session::PlanTaskWire;
+
+pub const BLOCK_KIND: &str = "block";
 const SEPARATOR: &str = "/";
 const DIR_SEPARATOR: &str = "%2F";
 const ROUND_PREFIX: &str = "round-";
@@ -334,6 +337,17 @@ impl Blocks {
     pub fn from_dir_name(&self, dir: &str) -> Result<TaskPath, PathError> {
         TaskPath::from_dir_name(dir, |template| self.contains(template))
     }
+
+    pub fn from_admitted(tasks: &[PlanTaskWire], nested: &[PlanTaskWire]) -> Blocks {
+        Blocks(
+            tasks
+                .iter()
+                .chain(nested)
+                .filter(|task| task.kind == BLOCK_KIND)
+                .map(|task| task.name.clone())
+                .collect(),
+        )
+    }
 }
 
 impl FromIterator<TaskPath> for Blocks {
@@ -428,6 +442,7 @@ mod tests {
     use crate::path::{
         Blocks, Component, Key, PathError, TaskPath, count_spend, escape_key, unescape_key,
     };
+    use crate::session::PlanTaskWire;
 
     fn blocks(templates: &[&str]) -> Blocks {
         templates
@@ -943,5 +958,26 @@ mod tests {
             assert!(seen.insert(escaped.into_owned()), "{key:?}");
         }
         assert_eq!(seen.len(), 1 + 12 + 144 + 1728 + 20736);
+    }
+
+    #[test]
+    fn the_admitted_plan_names_its_blocks_at_every_depth() {
+        let wire = |name: &str, kind: &str| PlanTaskWire {
+            name: name.into(),
+            kind: kind.into(),
+            ..PlanTaskWire::default()
+        };
+        let blocks = Blocks::from_admitted(
+            &[wire("search", "block"), wire("seed", "command")],
+            &[
+                wire("search/screen", "block"),
+                wire("search/screen/trial", "agent"),
+            ],
+        );
+        assert!(blocks.contains("search"));
+        assert!(blocks.contains("search/screen"));
+        assert!(!blocks.contains("seed"));
+        assert!(!blocks.contains("search/screen/trial"));
+        assert_eq!(blocks, nested());
     }
 }

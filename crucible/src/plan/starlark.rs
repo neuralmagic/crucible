@@ -10,6 +10,7 @@ pub mod idents;
 mod loader;
 pub mod migrate;
 pub mod params;
+mod passes;
 pub mod placeholder;
 pub mod reference;
 pub(crate) mod targets;
@@ -31,6 +32,8 @@ use crate::errors::FileError;
 use crate::knobs::{Harness, ReasoningEffort};
 use crate::plan::deps::{self, DepName, Root};
 use crate::plan::diag;
+use crate::plan::ir::over::Over;
+use crate::plan::ir::predicate::Predicate;
 use crate::plan::ir::{
     Decider, Emits, EngineOp, Isolation, Join, MAX_FANOUT_CEILING, MAX_REPAIR_CEILING,
     MAX_ROUNDS_CEILING, OutputField, OutputRef, ReportDestination, Revise, SlackDestination, Stage,
@@ -826,7 +829,7 @@ impl CompileState {
         if tasks.is_empty() {
             return None;
         }
-        if let Err(error) = add_field_routes(&mut tasks, self) {
+        if let Err(error) = passes::add_field_routes(&mut tasks, self) {
             tracing::debug!(%error, "sketch drawn without its field routes");
         }
         let known: BTreeSet<TaskName> = tasks.iter().map(|task| task.name.clone()).collect();
@@ -1580,6 +1583,7 @@ fn constructor(
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         },
         "top_k" => {
@@ -1623,6 +1627,7 @@ fn constructor(
                 when: None,
                 history: None,
                 repair: 0,
+                retry: None,
                 optional: Vec::new(),
             }
         }
@@ -1650,15 +1655,16 @@ fn constructor(
                 stage: parse_stage(&take_string_default(&mut named, "stage", "iteration")?)?,
                 emits: crate::plan::ir::Emits::default(),
                 emits_files: Vec::new(),
-                over,
+                over: over.map(Over::Ref),
                 max_fanout,
                 keyed: take_keyed(&mut named)?,
                 revise: None,
                 timeout,
-                when: take_when(&mut named, state, &name)?,
+                when: take_when(&mut named, state, &name)?.map(Predicate::Route),
                 name,
                 history: None,
                 repair: 0,
+                retry: None,
             };
             imply_dependencies(&mut task, state);
             check_fanout(&task)?;
@@ -1704,7 +1710,7 @@ fn constructor(
                 *slot = tiebreak;
             }
             task.join = match parse_join(&take_string_default(&mut named, "join", "passed")?)? {
-                Join::Settled => return Err(CompileError::SettledJoinOnGrade),
+                Join::Finished => return Err(CompileError::SettledJoinOnGrade),
                 join => join,
             };
             task
@@ -2048,19 +2054,20 @@ fn dsl_task(
         stage: parse_stage(&take_string_default(named, "stage", "iteration")?)?,
         emits: take_output_fields(named)?,
         emits_files: take_emitted_files(named)?,
-        over,
+        over: over.map(Over::Ref),
         max_fanout,
         keyed: take_keyed(named)?,
-        when,
+        when: when.map(Predicate::Route),
         revise: take_revise(named)?,
         timeout: take_timeout(named)?,
         history: take_optional_history(named)?,
         repair,
+        retry: None,
     };
     imply_dependencies(&mut task, state);
     check_fanout(&task)?;
     let others = state.context_mut().others.contains(&task.name.0);
-    if task.join == Join::Settled && task.depends_on.is_empty() && !others {
+    if task.join == Join::Finished && task.depends_on.is_empty() && !others {
         return Err(CompileError::SettledJoinWithoutDependencies {
             task: task.name.0.clone(),
         });
@@ -2105,9 +2112,14 @@ fn note_explicit_knobs(named: &BTreeMap<String, Value>, state: &CompileState, na
 /// to its dependencies, and warn about one `depends_on` lists anyway.
 fn imply_dependencies(task: &mut Task, state: &CompileState) {
     let mut implied: Vec<(TaskName, &'static str)> = Vec::new();
-    implied.extend(task.over.iter().map(|r| (r.task.clone(), "over")));
+    implied.extend(
+        task.over
+            .iter()
+            .filter_map(Over::reference)
+            .map(|r| (r.task.clone(), "over")),
+    );
     implied.extend(task.keyed.iter().map(|r| (r.task.clone(), "keyed")));
-    implied.extend(task.when.iter().map(|when| (when.task.clone(), "when")));
+    implied.extend(task.when.iter().map(|when| (when.task().clone(), "when")));
     if let TaskKind::Route { questions, decider } = &task.task {
         if let Decider::Output { task: source } = decider {
             implied.push((source.clone(), "decider"));
@@ -2430,7 +2442,7 @@ fn field_question(output: DeclaredOutput, state: &CompileState) -> Result<Answer
 }
 
 fn validated(workflow: WorkflowCfg, state: &CompileState) -> Result<Value> {
-    use crate::plan::ir::PlanError;
+    use crate::plan::ir::error::PlanError;
     use crate::plan::workflow::WorkflowError;
     let (tasks, error) = match workflow.validate_located() {
         Ok(()) => return Ok(Value::Workflow(workflow)),
@@ -2461,11 +2473,11 @@ pub(crate) fn assemble(
     state: &CompileState,
 ) -> Result<Vec<Task>> {
     apply_defaults(&mut tasks, defaults, state);
-    add_field_routes(&mut tasks, state)?;
-    expand_others(&mut tasks, state)?;
-    expand_otherwise(&mut tasks, state)?;
-    drop_unread_answers(&mut tasks, state);
-    complete_revise_bodies(&mut tasks);
+    passes::add_field_routes(&mut tasks, state)?;
+    passes::expand_others(&mut tasks, state)?;
+    passes::expand_otherwise(&mut tasks, state)?;
+    passes::drop_unread_answers(&mut tasks, state);
+    passes::complete_revise_bodies(&mut tasks);
     Ok(tasks)
 }
 
@@ -2535,251 +2547,6 @@ fn at_task(state: &CompileState, task: &TaskName, error: CompileError) -> Compil
         },
         None => error,
     }
-}
-
-/// Add the route behind each `when` that reads a task's field, right after its producer.
-fn add_field_routes(tasks: &mut Vec<Task>, state: &CompileState) -> Result<()> {
-    let read: BTreeSet<TaskName> = tasks
-        .iter()
-        .filter_map(|task| task.when.as_ref().map(|when| when.task.clone()))
-        .collect();
-    let routes: Vec<(TaskName, TaskName, QuestionId, Question)> = state
-        .context_mut()
-        .field_routes
-        .iter()
-        .filter(|(name, _)| read.contains(*name))
-        .map(|(name, route)| {
-            (
-                name.clone(),
-                route.producer.clone(),
-                route.question.clone(),
-                route.asked.clone(),
-            )
-        })
-        .collect();
-    for (name, producer, question, asked) in routes.into_iter().rev() {
-        let Some(at) = tasks.iter().position(|task| task.name == producer) else {
-            continue;
-        };
-        if tasks[at].over.is_some() {
-            let reader = tasks
-                .iter()
-                .find(|task| task.when.as_ref().is_some_and(|when| when.task == name))
-                .map_or_else(|| producer.clone(), |task| task.name.clone());
-            return Err(at_task(
-                state,
-                &reader,
-                CompileError::WhenFieldOfMappedTask {
-                    reference: format!("{producer}.{question}"),
-                },
-            ));
-        }
-        let route = Task {
-            task: TaskKind::Route {
-                questions: BTreeMap::from([(question, CompiledQuestion::Declared(asked))]),
-                decider: Decider::Output {
-                    task: producer.clone(),
-                },
-            },
-            depends_on: vec![producer],
-            required: tasks[at].required,
-            stage: tasks[at].stage,
-            ..engine(&name.0, EngineOp::Propose, None, Vec::new())
-        };
-        tasks.insert(at + 1, route);
-    }
-    Ok(())
-}
-
-/// Replace `others()` with every main-graph task that no `others()` task feeds.
-fn expand_others(tasks: &mut [Task], state: &CompileState) -> Result<()> {
-    let others: BTreeSet<TaskName> = {
-        let context = state.context_mut();
-        tasks
-            .iter()
-            .filter(|task| context.others.contains(&task.name.0))
-            .map(|task| task.name.clone())
-            .collect()
-    };
-    if others.is_empty() {
-        return Ok(());
-    }
-    if let Some(task) = tasks
-        .iter()
-        .find(|task| others.contains(&task.name) && task.stage == Stage::Epilogue)
-    {
-        return Err(at_task(
-            state,
-            &task.name,
-            CompileError::OthersInEpilogue {
-                task: task.name.0.clone(),
-            },
-        ));
-    }
-    let mut fed = others.clone();
-    loop {
-        let more: Vec<TaskName> = tasks
-            .iter()
-            .filter(|task| !fed.contains(&task.name))
-            .filter(|task| task.depends_on.iter().any(|d| fed.contains(d)))
-            .map(|task| task.name.clone())
-            .collect();
-        if more.is_empty() {
-            break;
-        }
-        fed.extend(more);
-    }
-    let rest: Vec<TaskName> = tasks
-        .iter()
-        .filter(|task| task.stage == Stage::Iteration && !fed.contains(&task.name))
-        .map(|task| task.name.clone())
-        .collect();
-    for task in tasks.iter_mut().filter(|task| others.contains(&task.name)) {
-        for name in &rest {
-            if !task.depends_on.contains(name) {
-                task.depends_on.push(name.clone());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// A field's route drops every answer no `when` reads.
-fn drop_unread_answers(tasks: &mut [Task], state: &CompileState) {
-    let context = state.context_mut();
-    let mut read: BTreeMap<TaskName, BTreeSet<Label>> = BTreeMap::new();
-    for when in tasks.iter().filter_map(|task| task.when.as_ref()) {
-        if context.field_routes.contains_key(&when.task) {
-            read.entry(when.task.clone())
-                .or_default()
-                .extend(when.is.iter().cloned());
-        }
-    }
-    for task in tasks.iter_mut() {
-        let Some(read) = read.get(&task.name) else {
-            continue;
-        };
-        let TaskKind::Route { questions, .. } = &mut task.task else {
-            continue;
-        };
-        for asked in questions.values_mut() {
-            if let CompiledQuestion::Declared(question) = asked {
-                question.drop = question
-                    .labels()
-                    .into_iter()
-                    .filter(|label| !read.contains(label))
-                    .collect();
-            }
-        }
-    }
-}
-
-/// Add to each `revise` every task on a path from one it names to the reviewer.
-fn complete_revise_bodies(tasks: &mut [Task]) {
-    let depends: BTreeMap<TaskName, Vec<TaskName>> = tasks
-        .iter()
-        .map(|task| (task.name.clone(), task.depends_on.clone()))
-        .collect();
-    let ancestors = |of: &TaskName| -> BTreeSet<TaskName> {
-        let mut seen = BTreeSet::new();
-        let mut pending = vec![of.clone()];
-        while let Some(next) = pending.pop() {
-            for dependency in depends.get(&next).into_iter().flatten() {
-                if seen.insert(dependency.clone()) {
-                    pending.push(dependency.clone());
-                }
-            }
-        }
-        seen
-    };
-    let order: Vec<TaskName> = tasks.iter().map(|task| task.name.clone()).collect();
-    for task in tasks.iter_mut() {
-        let Some(revise) = &mut task.revise else {
-            continue;
-        };
-        let before_reviewer = ancestors(&task.name);
-        let between: Vec<TaskName> = order
-            .iter()
-            .filter(|name| before_reviewer.contains(*name) && !revise.tasks.contains(name))
-            .filter(|name| ancestors(name).iter().any(|a| revise.tasks.contains(a)))
-            .cloned()
-            .collect();
-        revise.tasks.extend(between);
-    }
-}
-
-/// Replace each `otherwise` with the labels no other `when` lists.
-fn expand_otherwise(tasks: &mut [Task], state: &CompileState) -> Result<()> {
-    let context = state.context_mut();
-    if context.otherwise.is_empty() {
-        return Ok(());
-    }
-    let pending = |task: &Task| context.otherwise.contains(&task.name.0);
-    let mut listed: BTreeMap<(TaskName, QuestionId), BTreeSet<Label>> = BTreeMap::new();
-    for task in tasks.iter().filter(|task| !pending(task)) {
-        if let Some(when) = &task.when {
-            listed
-                .entry((when.task.clone(), when.question.clone()))
-                .or_default()
-                .extend(when.is.iter().cloned());
-        }
-    }
-    let mut expanded: Vec<(usize, Vec<Label>, bool)> = Vec::new();
-    for (index, task) in tasks.iter().enumerate().filter(|(_, task)| pending(task)) {
-        let Some(when) = &task.when else { continue };
-        let asked = tasks.iter().find_map(|route| match &route.task {
-            TaskKind::Route { questions, .. } if route.name == when.task => {
-                questions.get(&when.question)
-            }
-            _ => None,
-        });
-        let Some(asked) = asked else { continue };
-        let listed_here = listed.get(&(when.task.clone(), when.question.clone()));
-        let possible = tasks
-            .iter()
-            .find(|route| route.name == when.task)
-            .and_then(|route| {
-                crate::plan::ir::typed_answers(route, &when.question, |name| {
-                    tasks.iter().find(|task| &task.name == name)
-                })
-            })
-            .map(|(_, _, possible)| possible);
-        let rest: Vec<Label> = asked
-            .labels()
-            .into_iter()
-            .chain([Label::uncertain()])
-            .filter(|label| {
-                possible
-                    .as_ref()
-                    .is_none_or(|possible| possible.contains(label))
-            })
-            .filter(|label| !listed_here.is_some_and(|l| l.contains(label)))
-            .filter(|label| !asked.drop().contains(label))
-            .collect();
-        let any_option = asked.options_from().is_some();
-        if rest.is_empty() && !any_option {
-            let error = CompileError::UnreachableOtherwise {
-                task: task.name.0.clone(),
-                asked: format!("{}.{}", when.task, when.question),
-            };
-            return Err(match context.constructed_tasks.get(&task.name.0) {
-                Some(site) => CompileError::At {
-                    at: site.clone(),
-                    inner: Box::new(error),
-                },
-                None => error,
-            });
-        }
-        expanded.push((index, rest, any_option));
-    }
-    drop(context);
-    for (index, rest, any_option) in expanded {
-        if let Some(when) = &mut tasks[index].when {
-            when.is = rest;
-            when.any_option = any_option;
-        }
-    }
-    Ok(())
 }
 
 /// `over = each(producer.field, max = N)`, or the deprecated `over = producer.field` beside
@@ -3063,6 +2830,7 @@ fn engine(name: &str, op: EngineOp, source: Option<TaskName>, depends_on: Vec<Ta
         timeout: None,
         history: None,
         repair: 0,
+        retry: None,
         optional: Vec::new(),
     }
 }
@@ -3581,7 +3349,7 @@ fn parse_join(join: &str) -> Result<Join> {
     match join {
         "all" => Ok(Join::All),
         "passed" => Ok(Join::Passed),
-        "settled" => Ok(Join::Settled),
+        "settled" => Ok(Join::Finished),
         other => Err(CompileError::UnknownJoin {
             got: other.to_owned(),
         }),
@@ -5273,7 +5041,7 @@ workflow(type = "playbook", tasks = [scan, gate, lint, unit, launch])
             })
         );
         assert!(questions[&QuestionId::new("checks").unwrap()].multiple());
-        let over = task("launch").over.as_ref().unwrap();
+        let over = task("launch").over.as_ref().unwrap().reference().unwrap();
         assert_eq!(
             (over.task.0.as_str(), over.field.0.as_str()),
             ("gate", "nodes")
@@ -6402,7 +6170,7 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
                 .tasks
                 .iter()
                 .find(|t| t.name.0 == name)
-                .and_then(|t| t.when.as_ref())
+                .and_then(|t| t.when.as_ref().and_then(Predicate::route))
                 .map(|w| w.is.iter().map(ToString::to_string).collect::<Vec<_>>())
                 .unwrap_or_default()
         };
@@ -7096,7 +6864,7 @@ workflow(type = "playbook", tasks = [discover, audit])
             .iter()
             .find(|t| t.name.0 == "audit")
             .expect("audit");
-        let reference = audit.over.as_ref().expect("over");
+        let reference = audit.over.as_ref().and_then(Over::reference).expect("over");
         assert_eq!(reference.task.0, "discover");
         assert_eq!(reference.field.0, "targets");
         assert_eq!(audit.max_fanout, Some(16));
@@ -9571,7 +9339,7 @@ workflow(type = "playbook", tasks = [seed, turn, helper, sweep, probe, mapped])
                 .iter()
                 .find(|task| task.name.0 == name)
                 .unwrap_or_else(|| panic!("{name} is missing"));
-            assert_eq!(task.join, Join::Settled, "{name}");
+            assert_eq!(task.join, Join::Finished, "{name}");
         }
         let _ = std::fs::remove_dir_all(&pack);
     }
@@ -9615,7 +9383,7 @@ workflow(type = "playbook", tasks = [seed, turn, helper, sweep, probe, mapped])
         for (raw, join) in [
             ("all", Join::All),
             ("passed", Join::Passed),
-            ("settled", Join::Settled),
+            ("settled", Join::Finished),
         ] {
             assert_eq!(parse_join(raw).unwrap(), join);
         }
@@ -9948,7 +9716,7 @@ analyze = agent(name = "analyze", prompt = "p", depends_on = [prepare, match], o
                 .tasks
                 .iter()
                 .find(|t| t.name.0 == name)
-                .and_then(|t| t.when.clone())
+                .and_then(|t| t.when.as_ref().and_then(Predicate::route).cloned())
                 .expect("a when")
         };
         assert!(when("analyze").is.is_empty());
@@ -10096,7 +9864,7 @@ src = route(name = "src", decider = output(scan), depends_on = [scan], questions
                 .unwrap()
         };
         let labels = |name: &str| -> Vec<String> {
-            let when = task(name).when.as_ref().unwrap();
+            let when = task(name).when.as_ref().and_then(Predicate::route).unwrap();
             when.is.iter().map(ToString::to_string).collect()
         };
         assert_eq!(labels("a"), ["x", "y"]);
@@ -10434,7 +10202,11 @@ workflow(type = "playbook", tasks = [check, go, ship, rest, done])
         assert!(asked.drop.is_empty(), "otherwise reads the rest");
 
         let when = |name: &str| {
-            let when = named(&compiled, name).when.as_ref().unwrap();
+            let when = named(&compiled, name)
+                .when
+                .as_ref()
+                .and_then(Predicate::route)
+                .unwrap();
             let labels: Vec<String> = when.is.iter().map(ToString::to_string).collect();
             (when.task.0.clone(), when.question.to_string(), labels)
         };

@@ -8,13 +8,27 @@ use crate::knobs::{Harness, ReasoningEffort};
 use crate::plan::param::ParamValue;
 use anyhow::{Context, Result};
 use crucible_contract::decision::{
-    CompiledQuestion, Label, OptionSource, Question, QuestionError, QuestionId, QuestionKind,
-    UNCERTAIN,
+    CompiledQuestion, Label, Question, QuestionId, QuestionKind, UNCERTAIN,
 };
-use crucible_contract::decision_request::DECISION_KEY;
-use crucible_contract::emits::{DeclaredFile, FieldType, FieldTypeError};
+use crucible_contract::emits::{DeclaredFile, FieldType};
 use crucible_contract::path::{escape_key, unescape_key};
 use serde::{Deserialize, Serialize};
+
+use crate::plan::ir::block::{Block, every_task};
+use crate::plan::ir::error::PlanError;
+use crate::plan::ir::over::Over;
+use crate::plan::ir::predicate::Predicate;
+use crate::plan::ir::scope::ListId;
+
+pub mod block;
+mod check;
+mod check_route;
+pub mod error;
+pub mod limits;
+mod order;
+pub mod over;
+pub mod predicate;
+pub mod scope;
 
 /// The reserved input a task that declares a history depth receives its launch series' earlier
 /// runs under.
@@ -51,10 +65,11 @@ pub const FILES_INPUT: &str = "files";
 pub const COMPLETE_FIELD: &str = "complete";
 /// The output field carrying an early completion's reason.
 pub const REASON_FIELD: &str = "reason";
+pub const TRANSIENT_FIELD: &str = "transient";
 /// The output field a failing or skipped task states its own reason in.
 pub const NOTE_FIELD: &str = "note";
 /// Output fields a task may not declare in `emits`.
-pub const RESERVED_OUTPUTS: [&str; 2] = [COMPLETE_FIELD, REASON_FIELD];
+pub const RESERVED_OUTPUTS: [&str; 3] = [COMPLETE_FIELD, REASON_FIELD, TRANSIENT_FIELD];
 
 /// Task identity: cache key component, wire label, UI label. Unique within a plan.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -179,7 +194,7 @@ impl fmt::Display for ItemKey {
 }
 
 /// Why [`ItemKey::new`] refused an item.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum ItemKeyError {
     #[error("an empty item names no instance")]
     Empty,
@@ -442,7 +457,7 @@ impl Stage {
     }
 }
 
-/// How dependency outputs join into a task's inputs (`join = "all" | "passed" | "settled"`).
+/// How dependency outputs join into a task's inputs (`join = "all" | "passed" | "finished"`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Join {
@@ -457,7 +472,8 @@ pub enum Join {
     /// Dispatch once every dependency is terminal whatever it settled as, unless the run has
     /// halted, forwarding each one as an entry carrying its status, note, output, and whether
     /// a file set was staged for this consumer.
-    Settled,
+    #[serde(rename = "settled", alias = "finished")]
+    Finished,
 }
 
 impl Join {
@@ -465,7 +481,7 @@ impl Join {
         match self {
             Join::All => "all",
             Join::Passed => "passed",
-            Join::Settled => "settled",
+            Join::Finished => "settled",
         }
     }
 }
@@ -552,7 +568,9 @@ pub enum TaskKind {
         keep_open: bool,
     },
     /// A plan-authored command. Trusted scripts require frozen manifest injects.
-    Command { command: String },
+    Command {
+        command: String,
+    },
     /// A command whose final JSON object is graded by `pass` or a threshold.
     Evaluate {
         command: String,
@@ -577,7 +595,10 @@ pub enum TaskKind {
         severity_field: Option<OutputField>,
     },
     /// Engine-builtin deterministic fold: keep the k best upstream outputs by `score`.
-    TopK { k: u32, direction: Direction },
+    TopK {
+        k: u32,
+        direction: Direction,
+    },
     /// Engine-owned call to a decision model; the output is one typed answer per question.
     Route {
         questions: BTreeMap<QuestionId, CompiledQuestion>,
@@ -595,6 +616,7 @@ pub enum TaskKind {
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         file_params: BTreeSet<String>,
     },
+    Block(Block),
     /// A capability-owned engine operation.
     Engine {
         op: EngineOp,
@@ -619,6 +641,7 @@ impl TaskKind {
             TaskKind::TopK { .. } => "top_k",
             TaskKind::Route { .. } => "route",
             TaskKind::Call { .. } => "call",
+            TaskKind::Block(_) => crucible_contract::path::BLOCK_KIND,
             TaskKind::Engine { op, .. } => match op {
                 EngineOp::Propose => "engine_propose",
                 EngineOp::Apply => "engine_apply",
@@ -648,6 +671,7 @@ impl TaskKind {
                 op: EngineOp::Propose,
                 ..
             } => true,
+            TaskKind::Block(block) => block.spends(),
             TaskKind::Command { .. }
             | TaskKind::Evaluate { .. }
             | TaskKind::Report { .. }
@@ -670,6 +694,7 @@ impl TaskKind {
     }
 
     /// What this task asks a model for, if it asks one. Agrees with [`TaskKind::spends`].
+    /// A block asks nothing itself and spends through the tasks it holds.
     pub fn model_ask(&self) -> Option<ModelAsk> {
         match self {
             TaskKind::Agent { .. } => Some(ModelAsk::AgentTurn),
@@ -773,12 +798,15 @@ impl fmt::Display for When {
 
 /// Whether two tasks map over the same producer field, so their instances pair by item key.
 pub fn aligned(a: &Task, b: &Task) -> bool {
-    matches!((&a.over, &b.over), (Some(x), Some(y)) if x == y)
+    matches!((&a.over, &b.over), (Some(Over::Ref(x)), Some(Over::Ref(y))) if x == y)
 }
 
 /// Whether `route` is a mapped output-decided route whose source is not aligned with it, so each
 /// element's answer is read out of an object keyed by element rather than a label field.
-fn reads_keyed_source<'a>(route: &Task, lookup: impl Fn(&TaskName) -> Option<&'a Task>) -> bool {
+pub(crate) fn reads_keyed_source<'a>(
+    route: &Task,
+    lookup: impl Fn(&TaskName) -> Option<&'a Task>,
+) -> bool {
     let TaskKind::Route {
         decider: Decider::Output { task: source },
         ..
@@ -795,8 +823,10 @@ pub const NEEDS_DECISION: &str = "decision";
 /// The capability a human-decided route task needs: an orchestrator that takes answers.
 pub const NEEDS_HUMAN: &str = "human";
 
+pub const NEEDS_ANY: &str = "any";
+
 fn default_needs() -> String {
-    "any".to_string()
+    NEEDS_ANY.to_string()
 }
 fn default_required() -> bool {
     true
@@ -844,7 +874,7 @@ pub struct Task {
     /// however many elements arrive, so the graph stays renderable before any spend; only the
     /// number of instances is decided at run time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub over: Option<OutputRef>,
+    pub over: Option<Over>,
     /// The most instances `over` may produce. Required alongside it and never defaulted: an
     /// author who has not said how wide their fan-out gets has not thought about it, and a
     /// discovery task that returns more than expected should fail loudly rather than fan out to
@@ -855,7 +885,7 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keyed: Vec<OutputRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub when: Option<When>,
+    pub when: Option<Predicate>,
     /// Dependencies that satisfy an `all` join by settling not taken. Such a dependency gives the
     /// task no input entry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -873,6 +903,8 @@ pub struct Task {
     /// breaks its declared emits or files, within the attempt's deadline. Zero for none.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub repair: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<u32>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -881,12 +913,11 @@ fn is_zero(n: &u32) -> bool {
 
 /// Tasks that carry a `when`, or reach one through `all` joins on dependencies not declared
 /// optional.
-pub(crate) fn may_settle_not_taken(tasks: &[Task]) -> BTreeSet<&TaskName> {
-    let mut conditional: BTreeSet<&TaskName> = tasks
-        .iter()
-        .filter(|t| t.when.is_some())
-        .map(|t| &t.name)
-        .collect();
+pub(crate) fn may_settle_not_taken<'a>(
+    tasks: &'a [Task],
+    mut conditional: BTreeSet<&'a TaskName>,
+) -> BTreeSet<&'a TaskName> {
+    conditional.extend(tasks.iter().filter(|t| t.when.is_some()).map(|t| &t.name));
     loop {
         let grown: Vec<&TaskName> = tasks
             .iter()
@@ -986,8 +1017,7 @@ pub struct Plan {
 #[derive(Debug)]
 pub struct ValidPlan {
     plan: Plan,
-    /// Indices into `plan.tasks`, dependency-first.
-    topo: Vec<usize>,
+    scopes: BTreeMap<ListId, Vec<usize>>,
 }
 
 impl ValidPlan {
@@ -1003,7 +1033,7 @@ impl ValidPlan {
     }
 
     pub fn tasks_topo(&self) -> impl Iterator<Item = &Task> {
-        self.topo.iter().map(|&i| &self.plan.tasks[i])
+        self.topo_of(&ListId::Root)
     }
 
     pub fn get(&self, name: &TaskName) -> Option<&Task> {
@@ -1028,12 +1058,11 @@ impl ValidPlan {
 
     /// Refuse a plan whose task declares a timeout the run's wall-clock ceiling does not allow.
     pub fn check_timeouts(&self, ceiling: std::time::Duration) -> Result<(), TimeoutPastCeiling> {
-        match self
-            .tasks_topo()
-            .find_map(|t| Some((t, t.timeout?)).filter(|(_, limit)| limit.get() > ceiling))
-        {
+        match self.walk().into_iter().find_map(|placed| {
+            Some((placed.path, placed.task.timeout?)).filter(|(_, limit)| limit.get() > ceiling)
+        }) {
             Some((task, timeout)) => Err(TimeoutPastCeiling {
-                task: task.name.clone(),
+                task: TaskName(task),
                 timeout,
                 ceiling,
             }),
@@ -1077,634 +1106,10 @@ impl ReviseLoop<'_> {
 /// pack could raise is not a bound.
 pub const MAX_FANOUT_CEILING: u32 = 256;
 
-/// Everything [`Plan::validate`] can reject. Structural only: capability admission and
-/// autoresearch shape live in [`crate::plan::workflow::WorkflowCfg`].
-#[derive(Debug, thiserror::Error, PartialEq)]
-pub enum PlanError {
-    #[error("{}", .errors.iter().map(|(_, error)| error.to_string()).collect::<Vec<_>>().join("\n"))]
-    Many { errors: Vec<(TaskName, PlanError)> },
-    #[error("unsupported plan version {version}; this build supports only version 1")]
-    UnsupportedVersion { version: u32 },
-    #[error("plan declares no tasks")]
-    NoTasks,
-    #[error("plan budget.usd must be a positive number, got {usd}")]
-    NonPositiveBudget { usd: f64 },
-    #[error(transparent)]
-    TaskName(#[from] TaskNameError),
-    #[error("duplicate task name {task:?}")]
-    DuplicateTask { task: String },
-    #[error("task {task:?} depends on itself")]
-    SelfDependency { task: String },
-    #[error("task {task:?} depends on unknown task {dependency:?}")]
-    UnknownDependency { task: String, dependency: String },
-    #[error("report task {task:?} selects unknown result task {result:?}")]
-    UnknownReportResult { task: String, result: String },
-    #[error(
-        "report task {task:?} selects epilogue task {result:?}; report results must come from the main graph"
-    )]
-    EpilogueReportResult { task: String, result: String },
-    #[error("report task {task:?} names severity_field {field:?} but selects no result task")]
-    SeverityWithoutResult { task: String, field: String },
-    #[error(
-        "report task {task:?} names severity_field {field:?}, which result task {result:?} does not declare in emits; declared: {declared:?}"
-    )]
-    UndeclaredSeverityField {
-        task: String,
-        result: String,
-        field: String,
-        declared: Vec<String>,
-    },
-    #[error("task {task:?} lists dependency {dependency:?} twice")]
-    RepeatedDependency { task: String, dependency: String },
-    #[error("task {task:?}: optional names {dependency:?}, which is not one of its dependencies")]
-    OptionalNotADependency { task: String, dependency: String },
-    #[error("task {task:?} lists optional dependency {dependency:?} twice")]
-    RepeatedOptional { task: String, dependency: String },
-    #[error(
-        "task {task:?}: an optional dependency needs join = \"all\"; a {join:?} join already \
-         dispatches past a dependency that was not taken"
-    )]
-    OptionalOutsideAllJoin { task: String, join: &'static str },
-    #[error(
-        "task {task:?}: optional dependency {dependency:?} can never settle not taken: it has \
-         no when and joins no conditional task with join = \"all\""
-    )]
-    OptionalNeverNotTaken { task: String, dependency: String },
-    #[error(
-        "task {task:?}: optional names {target:?}, which it revises; a reviewer reviews what its \
-         targets produced"
-    )]
-    OptionalReviseTarget { task: String, target: String },
-    #[error("task {task:?}: join = \"passed\" needs at least one dependency")]
-    JoinPassedWithoutDependencies { task: String },
-    #[error("task {task:?}: join = \"settled\" needs at least one dependency")]
-    JoinSettledWithoutDependencies { task: String },
-    #[error(
-        "task {task:?}: join = \"settled\" is not accepted on {kind} tasks, whose inputs are a \
-         fixed typed context rather than one entry per dependency. Use join = \"all\" or \
-         join = \"passed\""
-    )]
-    SettledJoinOnFixedContext { task: String, kind: &'static str },
-    #[error(
-        "task {task:?} is required and joins on {dependency:?} with join = \"all\", but \
-         {dependency:?} is advisory and allowed to fail. Set join = \"passed\" on {task:?}, or \
-         make {dependency:?} required"
-    )]
-    AdvisoryGatesRequired { task: String, dependency: String },
-    #[error("task {task:?}: top_k k must be >= 1")]
-    TopKZero { task: String },
-    #[error("task {task:?}: top_k needs at least one dependency to fold")]
-    TopKWithoutDependencies { task: String },
-    #[error("task {task:?}: evaluate threshold and direction must be set together")]
-    ThresholdWithoutDirection { task: String },
-    #[error("task {task:?}: evaluate threshold must be finite")]
-    NonFiniteThreshold { task: String },
-    #[error(
-        "task {task:?}: emits is not accepted on {kind} tasks; their outputs are engine-defined"
-    )]
-    EmitsOnEngineTask { task: String, kind: &'static str },
-    #[error(
-        "task {task:?} declares invalid output field {field:?}; use 1-64 ASCII letters, digits, or `_`"
-    )]
-    InvalidOutputField { task: String, field: String },
-    #[error("task {task:?} declares output field {field:?} twice")]
-    DuplicateOutputField { task: String, field: String },
-    #[error(
-        "task {task:?}: top_k ranks by `score`, but dependency {dependency:?} declares emits without it"
-    )]
-    TopKSourceOmitsScore { task: String, dependency: String },
-    #[error("task {task:?}: grade reads `score` from {from:?}, which declares emits without it")]
-    GradeSourceOmitsScore { task: String, from: String },
-    #[error("task {task:?}: a thresholded evaluate grades `score`, but its emits omits it")]
-    ThresholdedEvaluateOmitsScore { task: String },
-    #[error("task {task:?} declares output field {field:?} with an invalid type: {error}")]
-    InvalidFieldType {
-        task: String,
-        field: String,
-        error: FieldTypeError,
-    },
-    #[error(
-        "task {task:?} reads a numeric `score` from {source_task:?}, which declares it {declared}; \
-         declare it \"number\""
-    )]
-    ScoreNotNumeric {
-        task: String,
-        source_task: String,
-        declared: FieldType,
-    },
-    #[error(
-        "task {task:?} has invalid session {session:?}; use 1-64 ASCII letters, digits, `.`, `_`, or `-`"
-    )]
-    InvalidSessionName { task: String, session: String },
-    #[error(
-        "task {task:?} sets session, but only agent and engine propose tasks can resume an agent"
-    )]
-    SessionOnUnsupportedTask { task: String },
-    #[error(
-        "task {task:?} sets session {session:?}, but durable sessions cannot use disposable isolation"
-    )]
-    SessionWithIsolation { task: String, session: String },
-    #[error(
-        "tasks {first:?} and {second:?} share session {session:?} but run in different \
-         sandboxes; a session's transcript would carry one sandbox's secrets into the other"
-    )]
-    SessionSpansSandboxes {
-        session: String,
-        first: String,
-        second: String,
-    },
-    #[error(
-        "task {task:?} maps over {reference} but does not depend on {producer:?}; a fan-out \
-         reads its items from a dependency's output"
-    )]
-    OverNotADependency {
-        task: String,
-        reference: String,
-        producer: String,
-    },
-    #[error(
-        "task {task:?} maps over {reference} without max_fanout; a fan-out states how wide it \
-         may get before it runs, not after"
-    )]
-    OverWithoutFanout { task: String, reference: String },
-    #[error("task {task:?} declares max_fanout without `over`; there is nothing to bound")]
-    FanoutWithoutOver { task: String },
-    #[error("task {task:?}: max_fanout = {got} is outside 1..={MAX_FANOUT_CEILING}")]
-    FanoutOutOfRange { task: String, got: u32 },
-    #[error(
-        "task {task:?} maps over {reference} and resumes session {session:?}; instances run one \
-         at a time and would interleave a single transcript"
-    )]
-    OverWithSession {
-        task: String,
-        reference: String,
-        session: String,
-    },
-    #[error(
-        "task {task:?} depends on {dependency:?}, which is a key the engine writes into a task's \
-         inputs itself and would overwrite the dependency's entry with; rename the dependency"
-    )]
-    ReservedDependencyName { task: String, dependency: String },
-    #[error(
-        "task {task:?} declares {field:?} in emits, but {field:?} is reserved for early \
-         completion and appears only on the attempt that ends the run; drop it from emits"
-    )]
-    ReservedOutputField { task: String, field: String },
-    #[error(
-        "task {task:?} (stage {stage:?}) depends on {dependency:?} (stage {dependency_stage:?}); \
-         dependencies cannot cross stages, and each would wait for the other forever"
-    )]
-    CrossStageDependency {
-        task: String,
-        stage: Stage,
-        dependency: String,
-        dependency_stage: Stage,
-    },
-    #[error("route task {task:?} declares no questions")]
-    RouteWithoutQuestions { task: String },
-    #[error("route task {task:?}, question {question:?}: {error}")]
-    InvalidQuestion {
-        task: String,
-        question: String,
-        error: QuestionError,
-    },
-    #[error("route task {task:?}: min_confidence must be in (0, 1], got {got}")]
-    MinConfidenceOutOfRange { task: String, got: f64 },
-    #[error("{decider}-decided route task {task:?} must declare needs = \"{want}\", got {got:?}")]
-    RouteNeeds {
-        task: String,
-        decider: &'static str,
-        want: &'static str,
-        got: String,
-    },
-    #[error(
-        "route task {task:?} decides from {source_task:?}, which is not one of its dependencies"
-    )]
-    RouteSourceNotADependency { task: String, source_task: String },
-    #[error(
-        "route task {task:?} reads question {question:?} from {source_task:?}, which declares emits without it"
-    )]
-    RouteSourceOmitsQuestion {
-        task: String,
-        source_task: String,
-        question: String,
-    },
-    #[error(
-        "route task {task:?} reads question {question:?} from {source_task:?}, which declares it \
-         {declared}; {question:?} answers {expected}"
-    )]
-    RouteSourceUnanswerable {
-        task: String,
-        source_task: String,
-        question: String,
-        declared: Box<FieldType>,
-        expected: String,
-    },
-    #[error(
-        "task {task:?} maps over {reference}, but {producer:?} declares emits without {field:?}"
-    )]
-    OverFieldOmitted {
-        task: String,
-        reference: String,
-        producer: String,
-        field: String,
-    },
-    #[error(
-        "task {task:?} maps over {reference}, which {producer:?} declares {declared}; `over` \
-         needs a list"
-    )]
-    OverNotAList {
-        task: String,
-        reference: String,
-        producer: String,
-        declared: FieldType,
-    },
-    #[error(
-        "task {task:?} maps over {reference}, which {producer:?} declares {declared}, but {why}; a \
-         mapped instance is named by its item, so `over` needs a list of strings"
-    )]
-    OverItemsNotStrings {
-        task: String,
-        reference: String,
-        producer: String,
-        declared: Box<FieldType>,
-        why: String,
-    },
-    #[error("{0}")]
-    WhenNeverAnswered(Box<NeverAnswered>),
-    #[error(
-        "task {task:?}: when names {route:?}, which maps over {route_over}, so only a task mapped \
-         over {route_over} can read its answer for each element; {task:?} {task_over}"
-    )]
-    WhenOnUnalignedRoute {
-        task: String,
-        route: String,
-        route_over: String,
-        task_over: String,
-    },
-    #[error("task {task:?} declares keyed without `over`; there is no element to narrow to")]
-    KeyedWithoutOver { task: String },
-    #[error("task {task:?}: keyed {reference} is not read from one of its dependencies")]
-    KeyedNotADependency { task: String, reference: String },
-    #[error(
-        "task {task:?}: keyed {reference} reads a mapped task; only an unmapped dependency's field \
-         is narrowed to the element"
-    )]
-    KeyedFromMapped { task: String, reference: String },
-    #[error(
-        "task {task:?}: keyed {reference}, but {producer:?} does not declare {field:?} in emits"
-    )]
-    KeyedUndeclared {
-        task: String,
-        reference: String,
-        producer: String,
-        field: String,
-    },
-    #[error(
-        "task {task:?}: keyed {reference} is declared {declared}; keyed needs an object keyed by \
-         element"
-    )]
-    KeyedNotObject {
-        task: String,
-        reference: String,
-        declared: Box<FieldType>,
-    },
-    #[error(
-        "route task {task:?} reads its answers from {source_task:?}, which maps over a different \
-         list; a mapped route's source is either aligned with it or not mapped"
-    )]
-    RouteSourceMappedUnaligned { task: String, source_task: String },
-    #[error(
-        "route task {task:?} depends on a task named {FILES_INPUT:?}, the key its declared files arrive under"
-    )]
-    RouteDependsOnFiles { task: String },
-    #[error(
-        "route task {task:?} reads file {path:?}, which none of its dependencies declares in \
-         emits_files"
-    )]
-    RouteFileUndeclared { task: String, path: String },
-    #[error(
-        "route task {task:?} reads file {path:?}, which its dependencies declare without a schema; \
-         the model reads files as JSON"
-    )]
-    RouteFileWithoutSchema { task: String, path: String },
-    #[error(
-        "route task {task:?} reads file {path:?}, declared only by a mapped task the route is not \
-         aligned with; it would not know which element's file to read"
-    )]
-    RouteFileFromUnaligned { task: String, path: String },
-    #[error(
-        "route task {task:?} maps over {route_over} and reads question {question:?} from \
-         {source_task:?}, which declares it {declared}; an unaligned source answers each element \
-         from an object keyed by element"
-    )]
-    RouteSourceNotKeyed {
-        task: String,
-        route_over: String,
-        source_task: String,
-        question: String,
-        declared: Box<FieldType>,
-    },
-    #[error(
-        "human-decided route task {task:?} declares `over`; a person answers one request per \
-         route, not one per element"
-    )]
-    HumanRouteWithOver { task: String },
-    #[error(
-        "human-decided route task {task:?} declares question {question:?}; the route files its \
-         answer record under that key"
-    )]
-    ReservedQuestion { task: String, question: String },
-    #[error("route task {task:?}, question {question:?}: only a person answers a {what} question")]
-    HumanOnlyQuestion {
-        task: String,
-        question: String,
-        what: &'static str,
-    },
-    #[error(
-        "route task {task:?}, question {question:?} picks from {field}, but does not depend on \
-         its producer"
-    )]
-    PickNotADependency {
-        task: String,
-        question: String,
-        field: String,
-    },
-    #[error(
-        "route task {task:?}, question {question:?} picks from {field}, which its producer's \
-         emits omits"
-    )]
-    PickFieldOmitted {
-        task: String,
-        question: String,
-        field: String,
-    },
-    #[error(
-        "route task {task:?}, question {question:?} picks from {field}, which is declared \
-         {declared}; a pick needs a list of strings"
-    )]
-    PickNotAList {
-        task: String,
-        question: String,
-        field: String,
-        declared: Box<FieldType>,
-    },
-    #[error(
-        "route task {task:?}, question {question:?} picks from {field}, which is declared \
-         {declared}, but {why}; a pick needs a list of strings"
-    )]
-    PickItemsNotStrings {
-        task: String,
-        question: String,
-        field: String,
-        declared: Box<FieldType>,
-        why: String,
-    },
-    #[error(
-        "task {task:?}: when names {route}.{question}, a pick question; a pick has no labels to \
-         route on"
-    )]
-    WhenOnPick {
-        task: String,
-        route: String,
-        question: String,
-    },
-    #[error("task {task:?}: when names {route:?}, which is not one of its dependencies")]
-    WhenNotADependency { task: String, route: String },
-    #[error("task {task:?}: when names {route:?}, which is a {kind} task, not a route")]
-    WhenNotARoute {
-        task: String,
-        route: String,
-        kind: &'static str,
-    },
-    #[error(
-        "task {task:?}: route {route:?} has no question {question:?}; it declares: {}",
-        .declared.join(", ")
-    )]
-    WhenUnknownQuestion {
-        task: String,
-        route: String,
-        question: String,
-        declared: Vec<String>,
-    },
-    #[error("task {task:?}: when on {route}.{question} lists no labels")]
-    WhenWithoutLabels {
-        task: String,
-        route: String,
-        question: String,
-    },
-    #[error("task {task:?}: when on {route}.{question} lists {label:?} twice")]
-    WhenRepeatedLabel {
-        task: String,
-        route: String,
-        question: String,
-        label: String,
-    },
-    #[error(
-        "task {task:?}: {route}.{question} cannot answer {label:?}; its labels are: {}",
-        .declared.join(", ")
-    )]
-    WhenUnknownLabel {
-        task: String,
-        route: String,
-        question: String,
-        label: String,
-        declared: Vec<String>,
-    },
-    #[error(
-        "route {route:?}, question {question:?}: no task runs on {}. Add a task with a matching \
-         when, or list them under the question's drop",
-        .labels.join(", ")
-    )]
-    UnroutedLabels {
-        route: String,
-        question: String,
-        labels: Vec<String>,
-    },
-    #[error(
-        "route {route:?}, question {question:?} is a dynamic choice and no task runs on its \
-         options. Add a task with when = {route}.{question} and otherwise = True"
-    )]
-    UnroutedOptions { route: String, question: String },
-    #[error(
-        "task {task:?}: when on {route}.{question} lists {label:?}, but that question's options \
-         arrive at run time; list only \"uncertain\", or use otherwise = True"
-    )]
-    WhenNamesDynamicOption {
-        task: String,
-        route: String,
-        question: String,
-        label: String,
-    },
-    #[error(
-        "task {task:?}: when on {route}.{question} stands for any option, but that question \
-         declares its options; list them"
-    )]
-    WhenAnyOptionOnDeclared {
-        task: String,
-        route: String,
-        question: String,
-    },
-    #[error(
-        "route task {task:?}, question {question:?}: options = {reference} needs a decision \
-         model; a route with a source reads its answers, it does not choose among options"
-    )]
-    DynamicOptionsOnOutputRoute {
-        task: String,
-        question: String,
-        reference: String,
-    },
-    #[error(
-        "route task {task:?}, question {question:?}: options = {reference} is not read from one \
-         of its dependencies"
-    )]
-    DynamicOptionsNotADependency {
-        task: String,
-        question: String,
-        reference: String,
-    },
-    #[error(
-        "route task {task:?}, question {question:?}: options = {reference} reads a mapped task; \
-         options come from an unmapped dependency's field"
-    )]
-    DynamicOptionsFromMapped {
-        task: String,
-        question: String,
-        reference: String,
-    },
-    #[error(
-        "route task {task:?}, question {question:?}: options = {producer}.{field}, but \
-         {producer:?} does not declare {field:?} in emits"
-    )]
-    DynamicOptionsUndeclared {
-        task: String,
-        question: String,
-        producer: String,
-        field: String,
-    },
-    #[error(
-        "route task {task:?}, question {question:?}: options = {reference} is declared \
-         {declared}; {expected}"
-    )]
-    DynamicOptionsWrongType {
-        task: String,
-        question: String,
-        reference: String,
-        declared: Box<FieldType>,
-        expected: &'static str,
-    },
-    #[error("task {task:?} declares revise but names no task")]
-    ReviseNamesNoTask { task: String },
-    #[error("task {task:?} revises unknown task {target:?}")]
-    ReviseUnknownTarget { task: String, target: String },
-    #[error("task {task:?} names {target:?} twice in revise")]
-    ReviseTargetRepeated { task: String, target: String },
-    #[error(
-        "task {task:?} revises {target:?} but does not depend on it, directly or through other \
-         tasks; a reviewer reads the work it sends back"
-    )]
-    ReviseTargetUnreachable { task: String, target: String },
-    #[error("task {task:?}: max_rounds = {got} is outside 2..={MAX_ROUNDS_CEILING}")]
-    RoundsOutOfRange { task: String, got: u32 },
-    #[error("task {task:?}: repair = {got} is outside 0..={MAX_REPAIR_CEILING}")]
-    RepairOutOfRange { task: String, got: u32 },
-    #[error(
-        "task {task:?} is a {kind} task and declares repair; only an agent task's session can be \
-         resumed to fix its output, and a {kind} task would produce the same output again"
-    )]
-    RepairOnUnsupportedTask { task: String, kind: &'static str },
-    #[error(
-        "task {task:?}'s revise loop includes {member:?}, a {kind} task; only agent, command, and \
-         evaluate tasks take part in a revise loop"
-    )]
-    ReviseOnUnsupportedTask {
-        task: String,
-        member: String,
-        kind: &'static str,
-    },
-    #[error(
-        "task {task:?}'s revise loop includes {member:?}, which maps over a list; a round re-runs \
-         tasks, not a fan-out"
-    )]
-    ReviseWithFanout { task: String, member: String },
-    #[error(
-        "task {task:?} declares revise and when; a reviewer runs whenever what it revises does, so \
-         put the when on a target"
-    )]
-    WhenOnReviewer { task: String },
-    #[error(
-        "tasks {left:?} and {right:?} both revise through {member:?}; a task is in at most one \
-         revise loop"
-    )]
-    ReviseBodiesOverlap {
-        left: String,
-        right: String,
-        member: String,
-    },
-    #[error(
-        "task {task:?} revises {target:?}, which is itself a reviewer; revise loops do not nest or \
-         chain"
-    )]
-    NestedRevise { task: String, target: String },
-    #[error(
-        "task {task:?}'s revise loop runs {}, but {skipped:?} lies between two of them; list \
-         {skipped:?} in revise, or a round would leave it reading a result the loop replaces",
-        .body.join(", ")
-    )]
-    ReviseSkipsATask {
-        task: String,
-        skipped: String,
-        body: Vec<String>,
-    },
-    #[error(
-        "task {task:?}: history = {got} is outside 1..={MAX_HISTORY_DEPTH}",
-        MAX_HISTORY_DEPTH = crucible_contract::history::MAX_HISTORY_DEPTH
-    )]
-    HistoryDepthOutOfRange { task: String, got: u32 },
-    #[error(
-        "task {task:?} declares history, but it is a {kind} task; only agent, command, and \
-         evaluate tasks read history"
-    )]
-    HistoryOnUnsupportedTask { task: String, kind: &'static str },
-    #[error(
-        "task {task:?} declares a timeout, but {kind} tasks are engine work the runner does not \
-         time; only agent, command, and evaluate tasks take one"
-    )]
-    TimeoutOnUntimedTask { task: String, kind: &'static str },
-    #[error("plan has a dependency cycle involving: {}", .tasks.join(", "))]
-    DependencyCycle { tasks: Vec<String> },
-    #[error(
-        "tasks {left:?} and {right:?} share session {session:?} but are not dependency-ordered"
-    )]
-    UnorderedSession {
-        left: String,
-        right: String,
-        session: String,
-    },
-}
-
-/// A `when` naming a label its route can never give, because the route's source bounds that
-/// question's field to other answers.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-#[error(
-    "task {task:?}: {route}.{question} can never be answered {label:?}; {route:?} reads it from \
-     {source_task:?}, which declares it {declared}, so it answers only {}",
-    .possible.join(", ")
-)]
-pub struct NeverAnswered {
-    pub task: String,
-    pub route: String,
-    pub question: String,
-    pub label: String,
-    pub source_task: String,
-    pub declared: FieldType,
-    pub possible: Vec<String>,
-}
-
 /// Whether every value of `declared` is an answer an output-decided route accepts for
 /// `question`: one of its labels or `uncertain`, where a boolean answers `yes` or `no` for
 /// anything but a score.
-fn answers(question: &Question, declared: &FieldType) -> bool {
+pub(crate) fn answers(question: &Question, declared: &FieldType) -> bool {
     declared
         .answers_to(&question.kind)
         .is_some_and(|labels| labels.iter().all(|l| question.resolves_to(l)))
@@ -1729,7 +1134,7 @@ pub(crate) fn typed_answers<'a>(
     };
     let asked = questions.get(question)?.declared()?;
     let source = find(source)?;
-    let Declared::Typed(declared) = source.emits.field(question.as_str()) else {
+    let Declared::Typed(declared) = source.effective_emits()?.field(question.as_str()) else {
         return None;
     };
     let possible = declared.answers_to(&asked.kind)?;
@@ -1739,7 +1144,7 @@ pub(crate) fn typed_answers<'a>(
         .then_some((&source.name, declared, possible))
 }
 
-fn answerable_types(question: &Question) -> String {
+pub(crate) fn answerable_types(question: &Question) -> String {
     let labels: Vec<String> = question
         .labels()
         .iter()
@@ -1774,44 +1179,15 @@ pub fn declared_questions(
         .collect()
 }
 
-impl PlanError {
-    fn all_located(
-        mut errors: Vec<(TaskName, PlanError)>,
-    ) -> Result<(), Box<(Vec<TaskName>, PlanError)>> {
-        match errors.len() {
-            0 => Ok(()),
-            1 => {
-                let (task, error) = errors.remove(0);
-                Err(Box::new((vec![task], error)))
-            }
-            _ => {
-                let tasks = errors.iter().map(|(task, _)| task.clone()).collect();
-                Err(Box::new((tasks, PlanError::Many { errors })))
-            }
-        }
-    }
-}
-
 impl Plan {
     pub fn has_interactive_tasks(&self) -> bool {
-        self.tasks.iter().any(|t| {
-            matches!(
-                t.task,
-                TaskKind::Agent {
-                    interactive: true,
-                    ..
-                } | TaskKind::Agent {
-                    keep_open: true,
-                    ..
-                }
-            )
-        })
+        !self.interactive_task_names().is_empty()
     }
 
     pub fn interactive_task_names(&self) -> Vec<String> {
-        self.tasks
-            .iter()
-            .filter(|t| {
+        every_task(&self.tasks)
+            .into_iter()
+            .filter(|(_, t)| {
                 matches!(
                     t.task,
                     TaskKind::Agent {
@@ -1823,14 +1199,14 @@ impl Plan {
                     }
                 )
             })
-            .map(|t| t.name.0.clone())
+            .map(|(path, _)| path)
             .collect()
     }
 
     pub fn keep_open_task_names(&self) -> Vec<String> {
-        self.tasks
-            .iter()
-            .filter(|t| {
+        every_task(&self.tasks)
+            .into_iter()
+            .filter(|(_, t)| {
                 matches!(
                     t.task,
                     TaskKind::Agent {
@@ -1839,70 +1215,8 @@ impl Plan {
                     }
                 )
             })
-            .map(|t| t.name.0.clone())
+            .map(|(path, _)| path)
             .collect()
-    }
-
-    /// A dynamic choice's `options_from`: a field of an unmapped dependency, typed as a list, or
-    /// for a mapped route as an object keyed by element.
-    fn validate_options_from(
-        &self,
-        route: &Task,
-        question: &QuestionId,
-        source: &OptionSource,
-        index: &BTreeMap<&TaskName, usize>,
-    ) -> Result<(), PlanError> {
-        let task = || route.name.0.clone();
-        let question = || question.to_string();
-        let reference = || source.to_string();
-        let Some(producer) = route
-            .depends_on
-            .iter()
-            .find(|d| d.0 == source.task)
-            .and_then(|d| index.get(d))
-            .map(|&i| &self.tasks[i])
-        else {
-            return Err(PlanError::DynamicOptionsNotADependency {
-                task: task(),
-                question: question(),
-                reference: reference(),
-            });
-        };
-        if producer.over.is_some() {
-            return Err(PlanError::DynamicOptionsFromMapped {
-                task: task(),
-                question: question(),
-                reference: reference(),
-            });
-        }
-        let (fits, expected): (fn(&FieldType) -> bool, &'static str) = if route.over.is_some() {
-            (
-                FieldType::is_object,
-                "a mapped route reads each element's options from an object keyed by element",
-            )
-        } else {
-            (
-                FieldType::is_list,
-                "an unmapped route reads its options from a list",
-            )
-        };
-        match producer.emits.field(&source.field) {
-            Declared::Unchecked | Declared::Untyped => Ok(()),
-            Declared::Omitted => Err(PlanError::DynamicOptionsUndeclared {
-                task: task(),
-                question: question(),
-                producer: producer.name.0.clone(),
-                field: source.field.clone(),
-            }),
-            Declared::Typed(declared) if fits(declared) => Ok(()),
-            Declared::Typed(declared) => Err(PlanError::DynamicOptionsWrongType {
-                task: task(),
-                question: question(),
-                reference: reference(),
-                declared: Box::new(declared.clone()),
-                expected,
-            }),
-        }
     }
 
     /// Parse JSON without validating it.
@@ -1919,1096 +1233,14 @@ impl Plan {
     pub fn validate(self) -> Result<ValidPlan, PlanError> {
         self.validate_located().map_err(|boxed| boxed.1)
     }
-
-    pub(crate) fn validate_located(self) -> Result<ValidPlan, Box<(Vec<TaskName>, PlanError)>> {
-        if self.version != 1 {
-            return Err(Box::new((
-                Vec::new(),
-                PlanError::UnsupportedVersion {
-                    version: self.version,
-                },
-            )));
-        }
-        if self.tasks.is_empty() {
-            return Err(Box::new((Vec::new(), PlanError::NoTasks)));
-        }
-        if !self.budget.usd.is_finite() || self.budget.usd <= 0.0 {
-            return Err(Box::new((
-                Vec::new(),
-                PlanError::NonPositiveBudget {
-                    usd: self.budget.usd,
-                },
-            )));
-        }
-        let mut index: BTreeMap<&TaskName, usize> = BTreeMap::new();
-        let mut session_sandbox: BTreeMap<&str, (&TaskName, Option<&str>)> = BTreeMap::new();
-        for t in &self.tasks {
-            let Some(session) = &t.session else {
-                continue;
-            };
-            let sandbox = match &t.task {
-                TaskKind::Agent { sandbox, .. } => sandbox.as_deref(),
-                TaskKind::Engine {
-                    op: EngineOp::Propose,
-                    ..
-                } => None,
-                _ => continue,
-            };
-            let (first, theirs) = *session_sandbox
-                .entry(session.as_str())
-                .or_insert((&t.name, sandbox));
-            if theirs != sandbox {
-                return Err(Box::new((
-                    vec![first.clone(), t.name.clone()],
-                    PlanError::SessionSpansSandboxes {
-                        session: session.clone(),
-                        first: first.0.clone(),
-                        second: t.name.0.clone(),
-                    },
-                )));
-            }
-        }
-        for (i, t) in self.tasks.iter().enumerate() {
-            TaskName::declared(&t.name.0)
-                .map_err(|e| Box::new((Vec::new(), PlanError::from(e))))?;
-            if index.insert(&t.name, i).is_some() {
-                return Err(Box::new((
-                    vec![t.name.clone()],
-                    PlanError::DuplicateTask {
-                        task: t.name.0.clone(),
-                    },
-                )));
-            }
-        }
-        let mut errors: Vec<(TaskName, PlanError)> = Vec::new();
-        for t in &self.tasks {
-            let checked = (|| -> Result<(), PlanError> {
-                let task = || t.name.0.clone();
-                let mut seen = BTreeSet::new();
-                for d in &t.depends_on {
-                    if d == &t.name {
-                        return Err(PlanError::SelfDependency { task: task() });
-                    }
-                    if !index.contains_key(d) {
-                        return Err(PlanError::UnknownDependency {
-                            task: task(),
-                            dependency: d.0.clone(),
-                        });
-                    }
-                    if !seen.insert(d) {
-                        return Err(PlanError::RepeatedDependency {
-                            task: task(),
-                            dependency: d.0.clone(),
-                        });
-                    }
-                    if crate::plan::ir::RESERVED_INPUTS.contains(&d.0.as_str()) {
-                        return Err(PlanError::ReservedDependencyName {
-                            task: task(),
-                            dependency: d.0.clone(),
-                        });
-                    }
-                    let dependency_stage = index.get(d).map_or(t.stage, |&i| self.tasks[i].stage);
-                    if dependency_stage != t.stage {
-                        return Err(PlanError::CrossStageDependency {
-                            task: task(),
-                            stage: t.stage,
-                            dependency: d.0.clone(),
-                            dependency_stage,
-                        });
-                    }
-                }
-                let mut optional = BTreeSet::new();
-                for d in &t.optional {
-                    if !t.depends_on.contains(d) {
-                        return Err(PlanError::OptionalNotADependency {
-                            task: task(),
-                            dependency: d.0.clone(),
-                        });
-                    }
-                    if !optional.insert(d) {
-                        return Err(PlanError::RepeatedOptional {
-                            task: task(),
-                            dependency: d.0.clone(),
-                        });
-                    }
-                    if let Some(revise) = &t.revise
-                        && revise.tasks.contains(d)
-                    {
-                        return Err(PlanError::OptionalReviseTarget {
-                            task: task(),
-                            target: d.0.clone(),
-                        });
-                    }
-                }
-                if !t.optional.is_empty() && t.join != Join::All {
-                    return Err(PlanError::OptionalOutsideAllJoin {
-                        task: task(),
-                        join: t.join.as_str(),
-                    });
-                }
-                if let Some(depth) = t.history {
-                    if !(1..=crucible_contract::history::MAX_HISTORY_DEPTH).contains(&depth) {
-                        return Err(PlanError::HistoryDepthOutOfRange {
-                            task: task(),
-                            got: depth,
-                        });
-                    }
-                    if !matches!(
-                        t.task,
-                        TaskKind::Agent { .. }
-                            | TaskKind::Command { .. }
-                            | TaskKind::Evaluate { .. }
-                    ) {
-                        return Err(PlanError::HistoryOnUnsupportedTask {
-                            task: task(),
-                            kind: t.task.label(),
-                        });
-                    }
-                }
-                if let Some(field) = t
-                    .emits
-                    .names()
-                    .into_iter()
-                    .find(|field| RESERVED_OUTPUTS.contains(&field.as_str()))
-                {
-                    return Err(PlanError::ReservedOutputField {
-                        task: task(),
-                        field,
-                    });
-                }
-                if t.join == Join::Passed && t.depends_on.is_empty() {
-                    return Err(PlanError::JoinPassedWithoutDependencies { task: task() });
-                }
-                if t.join == Join::Settled {
-                    if t.depends_on.is_empty() {
-                        return Err(PlanError::JoinSettledWithoutDependencies { task: task() });
-                    }
-                    if matches!(
-                        t.task,
-                        TaskKind::TopK { .. } | TaskKind::Report { .. } | TaskKind::Engine { .. }
-                    ) {
-                        return Err(PlanError::SettledJoinOnFixedContext {
-                            task: task(),
-                            kind: t.task.label(),
-                        });
-                    }
-                }
-                if t.required && t.join == Join::All {
-                    for d in &t.depends_on {
-                        if index.get(d).is_some_and(|&i| !self.tasks[i].required) {
-                            return Err(PlanError::AdvisoryGatesRequired {
-                                task: task(),
-                                dependency: d.0.clone(),
-                            });
-                        }
-                    }
-                }
-                if t.timeout.is_some()
-                    && !matches!(
-                        t.task,
-                        TaskKind::Agent { .. }
-                            | TaskKind::Command { .. }
-                            | TaskKind::Evaluate { .. }
-                            | TaskKind::Route {
-                                decider: Decider::Human { .. },
-                                ..
-                            }
-                    )
-                {
-                    return Err(PlanError::TimeoutOnUntimedTask {
-                        task: task(),
-                        kind: t.task.label(),
-                    });
-                }
-                if let TaskKind::TopK { k, .. } = &t.task {
-                    if *k == 0 {
-                        return Err(PlanError::TopKZero { task: task() });
-                    }
-                    if t.depends_on.is_empty() {
-                        return Err(PlanError::TopKWithoutDependencies { task: task() });
-                    }
-                }
-                if let TaskKind::Evaluate {
-                    threshold,
-                    direction,
-                    ..
-                } = &t.task
-                {
-                    if threshold.is_some() != direction.is_some() {
-                        return Err(PlanError::ThresholdWithoutDirection { task: task() });
-                    }
-                    if threshold.is_some_and(|value| !value.is_finite()) {
-                        return Err(PlanError::NonFiniteThreshold { task: task() });
-                    }
-                }
-                if let TaskKind::Report {
-                    result,
-                    severity_field,
-                    ..
-                } = &t.task
-                {
-                    match (result, severity_field) {
-                        (None, Some(field)) => {
-                            return Err(PlanError::SeverityWithoutResult {
-                                task: task(),
-                                field: field.0.clone(),
-                            });
-                        }
-                        (None, None) => {}
-                        (Some(result), severity_field) => {
-                            let Some(&result_index) = index.get(result) else {
-                                return Err(PlanError::UnknownReportResult {
-                                    task: task(),
-                                    result: result.0.clone(),
-                                });
-                            };
-                            let selected = &self.tasks[result_index];
-                            if selected.stage == Stage::Epilogue {
-                                return Err(PlanError::EpilogueReportResult {
-                                    task: task(),
-                                    result: result.0.clone(),
-                                });
-                            }
-                            if let Some(field) = severity_field
-                                && !selected.emits.names().contains(&field.0)
-                            {
-                                return Err(PlanError::UndeclaredSeverityField {
-                                    task: task(),
-                                    result: result.0.clone(),
-                                    field: field.0.clone(),
-                                    declared: selected.emits.names(),
-                                });
-                            }
-                        }
-                    }
-                }
-                if let TaskKind::Route { questions, decider } = &t.task {
-                    if questions.is_empty() {
-                        return Err(PlanError::RouteWithoutQuestions { task: task() });
-                    }
-                    for (id, question) in questions {
-                        question
-                            .validate()
-                            .map_err(|error| PlanError::InvalidQuestion {
-                                task: task(),
-                                question: id.to_string(),
-                                error,
-                            })?;
-                        let human = matches!(decider, Decider::Human { .. });
-                        if human && id.as_str() == DECISION_KEY {
-                            return Err(PlanError::ReservedQuestion {
-                                task: task(),
-                                question: id.to_string(),
-                            });
-                        }
-                        if let Some(what) = match question.declared().map(|q| &q.kind) {
-                            Some(QuestionKind::Pick { .. }) => Some("pick"),
-                            Some(QuestionKind::Choice { multiple: true, .. }) => {
-                                Some("multiple choice")
-                            }
-                            _ => None,
-                        }
-                        .filter(|_| !human)
-                        {
-                            return Err(PlanError::HumanOnlyQuestion {
-                                task: task(),
-                                question: id.to_string(),
-                                what,
-                            });
-                        }
-                        if let Some(source) = question.pick_source() {
-                            let reference = format!("{}.{}", source.task, source.field);
-                            let producer = TaskName(source.task.clone());
-                            if !t.depends_on.contains(&producer) {
-                                return Err(PlanError::PickNotADependency {
-                                    task: task(),
-                                    question: id.to_string(),
-                                    field: reference,
-                                });
-                            }
-                            match self.tasks[index[&producer]].emits.field(&source.field) {
-                                Declared::Unchecked | Declared::Untyped => {}
-                                Declared::Typed(declared) if declared.is_list() => {
-                                    if let Some(why) = declared.item_refusal() {
-                                        return Err(PlanError::PickItemsNotStrings {
-                                            task: task(),
-                                            question: id.to_string(),
-                                            field: reference,
-                                            declared: Box::new(declared.clone()),
-                                            why,
-                                        });
-                                    }
-                                }
-                                Declared::Omitted => {
-                                    return Err(PlanError::PickFieldOmitted {
-                                        task: task(),
-                                        question: id.to_string(),
-                                        field: reference,
-                                    });
-                                }
-                                Declared::Typed(declared) => {
-                                    return Err(PlanError::PickNotAList {
-                                        task: task(),
-                                        question: id.to_string(),
-                                        field: reference,
-                                        declared: Box::new(declared.clone()),
-                                    });
-                                }
-                            }
-                        }
-                        if let Some(source) = question.options_from() {
-                            self.validate_options_from(t, id, source, &index)?;
-                        }
-                    }
-                    match decider {
-                        Decider::Model { min_confidence, .. } => {
-                            if !(*min_confidence > 0.0 && *min_confidence <= 1.0) {
-                                return Err(PlanError::MinConfidenceOutOfRange {
-                                    task: task(),
-                                    got: *min_confidence,
-                                });
-                            }
-                            if t.needs != NEEDS_DECISION {
-                                return Err(PlanError::RouteNeeds {
-                                    task: task(),
-                                    decider: "model",
-                                    want: NEEDS_DECISION,
-                                    got: t.needs.clone(),
-                                });
-                            }
-                        }
-                        Decider::Human { .. } => {
-                            if t.needs != NEEDS_HUMAN {
-                                return Err(PlanError::RouteNeeds {
-                                    task: task(),
-                                    decider: "human",
-                                    want: NEEDS_HUMAN,
-                                    got: t.needs.clone(),
-                                });
-                            }
-                            if t.over.is_some() {
-                                return Err(PlanError::HumanRouteWithOver { task: task() });
-                            }
-                        }
-                        Decider::Output { task: source } => {
-                            if !t.depends_on.contains(source) {
-                                return Err(PlanError::RouteSourceNotADependency {
-                                    task: task(),
-                                    source_task: source.0.clone(),
-                                });
-                            }
-                            let source_task = &self.tasks[index[source]];
-                            let emits = &source_task.emits;
-                            let keyed_source = t.over.is_some() && !aligned(t, source_task);
-                            if keyed_source && source_task.over.is_some() {
-                                return Err(PlanError::RouteSourceMappedUnaligned {
-                                    task: task(),
-                                    source_task: source.0.clone(),
-                                });
-                            }
-                            for (id, question) in &declared_questions(&t.name, questions)? {
-                                if keyed_source {
-                                    if let Declared::Typed(declared) = emits.field(id.as_str())
-                                        && !declared.is_object()
-                                    {
-                                        return Err(PlanError::RouteSourceNotKeyed {
-                                            task: task(),
-                                            route_over: t
-                                                .over
-                                                .as_ref()
-                                                .map(ToString::to_string)
-                                                .unwrap_or_default(),
-                                            source_task: source.0.clone(),
-                                            question: id.to_string(),
-                                            declared: Box::new(declared.clone()),
-                                        });
-                                    }
-                                    if emits.field(id.as_str()) != Declared::Omitted {
-                                        continue;
-                                    }
-                                }
-                                match emits.field(id.as_str()) {
-                                    Declared::Unchecked | Declared::Untyped => {}
-                                    Declared::Omitted => {
-                                        return Err(PlanError::RouteSourceOmitsQuestion {
-                                            task: task(),
-                                            source_task: source.0.clone(),
-                                            question: id.to_string(),
-                                        });
-                                    }
-                                    Declared::Typed(declared) if answers(question, declared) => {}
-                                    Declared::Typed(declared) => {
-                                        return Err(PlanError::RouteSourceUnanswerable {
-                                            task: task(),
-                                            source_task: source.0.clone(),
-                                            question: id.to_string(),
-                                            declared: Box::new(declared.clone()),
-                                            expected: answerable_types(question),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if t.depends_on.iter().any(|d| d.0 == FILES_INPUT) {
-                        return Err(PlanError::RouteDependsOnFiles { task: task() });
-                    }
-                    if let Decider::Model { files, .. } = decider {
-                        for path in files {
-                            let declaring: Vec<(&Task, &DeclaredFile)> = t
-                                .depends_on
-                                .iter()
-                                .map(|d| &self.tasks[index[d]])
-                                .filter_map(|d| {
-                                    Some((d, d.emits_files.iter().find(|f| &f.path == path)?))
-                                })
-                                .collect();
-                            if declaring.is_empty() {
-                                return Err(PlanError::RouteFileUndeclared {
-                                    task: task(),
-                                    path: path.clone(),
-                                });
-                            }
-                            if declaring.iter().all(|(_, f)| f.schema.is_none()) {
-                                return Err(PlanError::RouteFileWithoutSchema {
-                                    task: task(),
-                                    path: path.clone(),
-                                });
-                            }
-                            if declaring
-                                .iter()
-                                .all(|(d, _)| d.over.is_some() && !aligned(t, d))
-                            {
-                                return Err(PlanError::RouteFileFromUnaligned {
-                                    task: task(),
-                                    path: path.clone(),
-                                });
-                            }
-                        }
-                    }
-                }
-                if let Some(when) = &t.when {
-                    let route = || when.task.0.clone();
-                    let question = || when.question.to_string();
-                    if !t.depends_on.contains(&when.task) {
-                        return Err(PlanError::WhenNotADependency {
-                            task: task(),
-                            route: route(),
-                        });
-                    }
-                    let target = &self.tasks[index[&when.task]];
-                    let TaskKind::Route { questions, .. } = &target.task else {
-                        return Err(PlanError::WhenNotARoute {
-                            task: task(),
-                            route: route(),
-                            kind: target.task.label(),
-                        });
-                    };
-                    if let Some(route_over) = &target.over
-                        && !aligned(t, target)
-                    {
-                        return Err(PlanError::WhenOnUnalignedRoute {
-                            task: task(),
-                            route: route(),
-                            route_over: route_over.to_string(),
-                            task_over: match &t.over {
-                                Some(over) => format!("maps over {over}"),
-                                None => "is not mapped".to_string(),
-                            },
-                        });
-                    }
-                    let Some(asked) = questions.get(&when.question) else {
-                        return Err(PlanError::WhenUnknownQuestion {
-                            task: task(),
-                            route: route(),
-                            question: question(),
-                            declared: questions.keys().map(ToString::to_string).collect(),
-                        });
-                    };
-                    if asked.pick_source().is_some() {
-                        return Err(PlanError::WhenOnPick {
-                            task: task(),
-                            route: route(),
-                            question: question(),
-                        });
-                    }
-                    if when.is.is_empty() && !when.any_option {
-                        return Err(PlanError::WhenWithoutLabels {
-                            task: task(),
-                            route: route(),
-                            question: question(),
-                        });
-                    }
-                    let dynamic = asked.options_from().is_some();
-                    if when.any_option && !dynamic {
-                        return Err(PlanError::WhenAnyOptionOnDeclared {
-                            task: task(),
-                            route: route(),
-                            question: question(),
-                        });
-                    }
-                    if dynamic && let Some(label) = when.is.iter().find(|l| !l.is_uncertain()) {
-                        return Err(PlanError::WhenNamesDynamicOption {
-                            task: task(),
-                            route: route(),
-                            question: question(),
-                            label: label.to_string(),
-                        });
-                    }
-                    let lookup = |name: &TaskName| index.get(name).map(|&i| &self.tasks[i]);
-                    let typed = typed_answers(target, &when.question, lookup)
-                        .filter(|_| !reads_keyed_source(target, lookup));
-                    let mut listed = BTreeSet::new();
-                    for label in &when.is {
-                        if let Some((source, declared, possible)) = &typed
-                            && asked.resolves_to(label)
-                            && !possible.contains(label)
-                        {
-                            return Err(PlanError::WhenNeverAnswered(Box::new(NeverAnswered {
-                                task: task(),
-                                route: route(),
-                                question: question(),
-                                label: label.to_string(),
-                                source_task: source.0.clone(),
-                                declared: (*declared).clone(),
-                                possible: possible.iter().map(ToString::to_string).collect(),
-                            })));
-                        }
-                        if !asked.resolves_to(label) {
-                            return Err(PlanError::WhenUnknownLabel {
-                                task: task(),
-                                route: route(),
-                                question: question(),
-                                label: label.to_string(),
-                                declared: asked
-                                    .labels()
-                                    .iter()
-                                    .map(ToString::to_string)
-                                    .chain([UNCERTAIN.to_owned()])
-                                    .collect(),
-                            });
-                        }
-                        if !listed.insert(label) {
-                            return Err(PlanError::WhenRepeatedLabel {
-                                task: task(),
-                                route: route(),
-                                question: question(),
-                                label: label.to_string(),
-                            });
-                        }
-                    }
-                }
-                if !t.emits.is_empty() {
-                    if matches!(
-                        t.task,
-                        TaskKind::TopK { .. } | TaskKind::Route { .. } | TaskKind::Engine { .. }
-                    ) {
-                        return Err(PlanError::EmitsOnEngineTask {
-                            task: task(),
-                            kind: t.task.label(),
-                        });
-                    }
-                    let mut fields = BTreeSet::new();
-                    for (field, ty) in t.emits.fields() {
-                        if field.0.is_empty()
-                            || field.0.len() > 64
-                            || !field
-                                .0
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                        {
-                            return Err(PlanError::InvalidOutputField {
-                                task: task(),
-                                field: field.0.clone(),
-                            });
-                        }
-                        if !fields.insert(&field.0) {
-                            return Err(PlanError::DuplicateOutputField {
-                                task: task(),
-                                field: field.0.clone(),
-                            });
-                        }
-                        if let Some(ty) = ty {
-                            ty.validate().map_err(|error| PlanError::InvalidFieldType {
-                                task: task(),
-                                field: field.0.clone(),
-                                error,
-                            })?;
-                        }
-                    }
-                }
-                // A declared emits that omits `score`, or types it as something other than a number,
-                // where a score is read is a wiring bug worth failing before any spend.
-                let score = |name: &TaskName| {
-                    index
-                        .get(name)
-                        .map_or(Declared::Unchecked, |&i| self.tasks[i].emits.field("score"))
-                };
-                let not_numeric =
-                    |source: &TaskName, declared: &FieldType| PlanError::ScoreNotNumeric {
-                        task: task(),
-                        source_task: source.0.clone(),
-                        declared: declared.clone(),
-                    };
-                if matches!(t.task, TaskKind::TopK { .. }) {
-                    for d in &t.depends_on {
-                        let fixed_without_score = index.get(d).is_some_and(|&i| {
-                            matches!(
-                                self.tasks[i].task,
-                                TaskKind::Engine {
-                                    op: EngineOp::Propose | EngineOp::Apply,
-                                    ..
-                                }
-                            )
-                        });
-                        let declared = if fixed_without_score {
-                            Declared::Omitted
-                        } else {
-                            score(d)
-                        };
-                        match declared {
-                            Declared::Omitted => {
-                                return Err(PlanError::TopKSourceOmitsScore {
-                                    task: task(),
-                                    dependency: d.0.clone(),
-                                });
-                            }
-                            Declared::Typed(declared) if !declared.is_numeric() => {
-                                return Err(not_numeric(d, declared));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if let TaskKind::Engine {
-                    op: EngineOp::Grade,
-                    source,
-                    tiebreak,
-                } = &t.task
-                {
-                    for source in source.iter().chain(tiebreak) {
-                        match score(source) {
-                            Declared::Omitted => {
-                                return Err(PlanError::GradeSourceOmitsScore {
-                                    task: task(),
-                                    from: source.0.clone(),
-                                });
-                            }
-                            Declared::Typed(declared) if !declared.is_numeric() => {
-                                return Err(not_numeric(source, declared));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if let TaskKind::Evaluate {
-                    threshold: Some(_), ..
-                } = &t.task
-                {
-                    match t.emits.field("score") {
-                        Declared::Omitted => {
-                            return Err(PlanError::ThresholdedEvaluateOmitsScore { task: task() });
-                        }
-                        Declared::Typed(declared) if !declared.is_numeric() => {
-                            return Err(not_numeric(&t.name, declared));
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some(session) = &t.session {
-                    if session.is_empty()
-                        || session.len() > 64
-                        || !session
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                    {
-                        return Err(PlanError::InvalidSessionName {
-                            task: task(),
-                            session: session.clone(),
-                        });
-                    }
-                    if !matches!(
-                        t.task,
-                        TaskKind::Agent { .. }
-                            | TaskKind::Engine {
-                                op: EngineOp::Propose,
-                                ..
-                            }
-                    ) {
-                        return Err(PlanError::SessionOnUnsupportedTask { task: task() });
-                    }
-                    if t.isolation.is_some() {
-                        return Err(PlanError::SessionWithIsolation {
-                            task: task(),
-                            session: session.clone(),
-                        });
-                    }
-                }
-                match (&t.over, t.max_fanout) {
-                    (None, None) => {}
-                    (None, Some(_)) => return Err(PlanError::FanoutWithoutOver { task: task() }),
-                    (Some(reference), None) => {
-                        return Err(PlanError::OverWithoutFanout {
-                            task: task(),
-                            reference: reference.to_string(),
-                        });
-                    }
-                    (Some(reference), Some(width)) => {
-                        if !t.depends_on.contains(&reference.task) {
-                            return Err(PlanError::OverNotADependency {
-                                task: task(),
-                                reference: reference.to_string(),
-                                producer: reference.task.0.clone(),
-                            });
-                        }
-                        let producer = &self.tasks[index[&reference.task]];
-                        match producer.emits.field(&reference.field.0) {
-                            Declared::Unchecked | Declared::Untyped => {}
-                            Declared::Typed(declared) if declared.is_list() => {
-                                if let Some(why) = declared.item_refusal() {
-                                    return Err(PlanError::OverItemsNotStrings {
-                                        task: task(),
-                                        reference: reference.to_string(),
-                                        producer: reference.task.0.clone(),
-                                        declared: Box::new(declared.clone()),
-                                        why,
-                                    });
-                                }
-                            }
-                            Declared::Omitted => {
-                                return Err(PlanError::OverFieldOmitted {
-                                    task: task(),
-                                    reference: reference.to_string(),
-                                    producer: reference.task.0.clone(),
-                                    field: reference.field.0.clone(),
-                                });
-                            }
-                            Declared::Typed(declared) => {
-                                return Err(PlanError::OverNotAList {
-                                    task: task(),
-                                    reference: reference.to_string(),
-                                    producer: reference.task.0.clone(),
-                                    declared: declared.clone(),
-                                });
-                            }
-                        }
-                        if width == 0 || width > MAX_FANOUT_CEILING {
-                            return Err(PlanError::FanoutOutOfRange {
-                                task: task(),
-                                got: width,
-                            });
-                        }
-                        if let Some(session) = &t.session {
-                            return Err(PlanError::OverWithSession {
-                                task: task(),
-                                reference: reference.to_string(),
-                                session: session.clone(),
-                            });
-                        }
-                    }
-                }
-                if !t.keyed.is_empty() && t.over.is_none() {
-                    return Err(PlanError::KeyedWithoutOver { task: task() });
-                }
-                for reference in &t.keyed {
-                    let keyed = || reference.to_string();
-                    if !t.depends_on.contains(&reference.task) {
-                        return Err(PlanError::KeyedNotADependency {
-                            task: task(),
-                            reference: keyed(),
-                        });
-                    }
-                    let producer = &self.tasks[index[&reference.task]];
-                    if producer.over.is_some() {
-                        return Err(PlanError::KeyedFromMapped {
-                            task: task(),
-                            reference: keyed(),
-                        });
-                    }
-                    match producer.emits.field(&reference.field.0) {
-                        Declared::Untyped => {}
-                        Declared::Typed(declared) if declared.is_object() => {}
-                        Declared::Typed(declared) => {
-                            return Err(PlanError::KeyedNotObject {
-                                task: task(),
-                                reference: keyed(),
-                                declared: Box::new(declared.clone()),
-                            });
-                        }
-                        Declared::Unchecked | Declared::Omitted => {
-                            return Err(PlanError::KeyedUndeclared {
-                                task: task(),
-                                reference: keyed(),
-                                producer: reference.task.0.clone(),
-                                field: reference.field.0.clone(),
-                            });
-                        }
-                    }
-                }
-                if t.repair > MAX_REPAIR_CEILING {
-                    return Err(PlanError::RepairOutOfRange {
-                        task: task(),
-                        got: t.repair,
-                    });
-                }
-                if t.repair > 0 && !matches!(t.task, TaskKind::Agent { .. }) {
-                    return Err(PlanError::RepairOnUnsupportedTask {
-                        task: task(),
-                        kind: t.task.label(),
-                    });
-                }
-                if let Some(revise) = &t.revise {
-                    if t.when.is_some() {
-                        return Err(PlanError::WhenOnReviewer { task: task() });
-                    }
-                    if !(2..=MAX_ROUNDS_CEILING).contains(&revise.max_rounds) {
-                        return Err(PlanError::RoundsOutOfRange {
-                            task: task(),
-                            got: revise.max_rounds,
-                        });
-                    }
-                    if revise.tasks.is_empty() {
-                        return Err(PlanError::ReviseNamesNoTask { task: task() });
-                    }
-                    for (i, target) in revise.tasks.iter().enumerate() {
-                        if revise.tasks[..i].contains(target) {
-                            return Err(PlanError::ReviseTargetRepeated {
-                                task: task(),
-                                target: target.0.clone(),
-                            });
-                        }
-                        if !index.contains_key(target) {
-                            return Err(PlanError::ReviseUnknownTarget {
-                                task: task(),
-                                target: target.0.clone(),
-                            });
-                        }
-                    }
-                }
-                Ok(())
-            })();
-            if let Err(error) = checked {
-                errors.push((t.name.clone(), error));
-            }
-        }
-        let conditional = may_settle_not_taken(&self.tasks);
-        for t in &self.tasks {
-            if let Some(d) = t.optional.iter().find(|d| !conditional.contains(d)) {
-                errors.push((
-                    t.name.clone(),
-                    PlanError::OptionalNeverNotTaken {
-                        task: t.name.0.clone(),
-                        dependency: d.0.clone(),
-                    },
-                ));
-            }
-        }
-        PlanError::all_located(std::mem::take(&mut errors))?;
-        let mut handled: BTreeMap<(&TaskName, &QuestionId), (BTreeSet<&Label>, bool)> =
-            BTreeMap::new();
-        for t in &self.tasks {
-            if let Some(when) = &t.when {
-                let (labels, any_option) = handled.entry((&when.task, &when.question)).or_default();
-                labels.extend(&when.is);
-                *any_option |= when.any_option;
-            }
-        }
-        for ((route, question), (listed, any_option)) in &handled {
-            let route_task = &self.tasks[index[route]];
-            let TaskKind::Route { questions, .. } = &route_task.task else {
-                continue;
-            };
-            let Some(asked) = questions.get(question) else {
-                continue;
-            };
-            if asked.options_from().is_some() && !any_option {
-                errors.push((
-                    (*route).clone(),
-                    PlanError::UnroutedOptions {
-                        route: route.0.clone(),
-                        question: question.to_string(),
-                    },
-                ));
-                continue;
-            }
-            let lookup = |name: &TaskName| index.get(name).map(|&i| &self.tasks[i]);
-            let possible = typed_answers(route_task, question, lookup)
-                .filter(|_| !reads_keyed_source(route_task, lookup))
-                .map(|(_, _, possible)| possible);
-            let unrouted: Vec<String> = asked
-                .labels()
-                .into_iter()
-                .chain([Label::uncertain()])
-                .filter(|l| {
-                    possible
-                        .as_ref()
-                        .is_none_or(|possible| possible.contains(l))
-                })
-                .filter(|l| !listed.contains(l) && !asked.drop().contains(l))
-                .map(|l| l.to_string())
-                .collect();
-            if !unrouted.is_empty() {
-                errors.push((
-                    (*route).clone(),
-                    PlanError::UnroutedLabels {
-                        route: route.0.clone(),
-                        question: question.to_string(),
-                        labels: unrouted,
-                    },
-                ));
-            }
-        }
-        PlanError::all_located(std::mem::take(&mut errors))?;
-        // Kahn's algorithm; leftovers mean a cycle. The ready set is a min-heap on the
-        // declaration index so the order is deterministic and declaration-stable: ties
-        // dispatch in the order the author wrote them, which the UI, the cache, and the
-        // budget cutoff all depend on.
-        let n = self.tasks.len();
-        let mut indegree = vec![0usize; n];
-        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for (i, t) in self.tasks.iter().enumerate() {
-            indegree[i] = t.depends_on.len();
-            for d in &t.depends_on {
-                dependents[index[d]].push(i);
-            }
-        }
-        use std::cmp::Reverse;
-        use std::collections::BinaryHeap;
-        let mut ready: BinaryHeap<Reverse<usize>> =
-            (0..n).filter(|&i| indegree[i] == 0).map(Reverse).collect();
-        let mut topo = Vec::with_capacity(n);
-        while let Some(Reverse(i)) = ready.pop() {
-            topo.push(i);
-            for &j in &dependents[i] {
-                indegree[j] -= 1;
-                if indegree[j] == 0 {
-                    ready.push(Reverse(j));
-                }
-            }
-        }
-        if topo.len() != n {
-            let tasks: Vec<String> = (0..n)
-                .filter(|&i| indegree[i] > 0)
-                .map(|i| self.tasks[i].name.0.clone())
-                .collect();
-            let names = tasks.iter().cloned().map(TaskName).collect();
-            return Err(Box::new((names, PlanError::DependencyCycle { tasks })));
-        }
-        // One native conversation is serial, so shared sessions require an ordering path.
-        let reaches = |from: usize, to: usize| {
-            let mut stack = vec![from];
-            let mut seen = BTreeSet::new();
-            while let Some(i) = stack.pop() {
-                if !seen.insert(i) {
-                    continue;
-                }
-                for dependent in &dependents[i] {
-                    if *dependent == to {
-                        return true;
-                    }
-                    stack.push(*dependent);
-                }
-            }
-            false
-        };
-        let mut sessions: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-        for (i, task) in self.tasks.iter().enumerate() {
-            if let Some(session) = task.session.as_deref() {
-                sessions.entry(session).or_default().push(i);
-            }
-        }
-        for (session, tasks) in sessions {
-            for (offset, left) in tasks.iter().enumerate() {
-                for right in &tasks[offset + 1..] {
-                    if !reaches(*left, *right) && !reaches(*right, *left) {
-                        errors.push((
-                            self.tasks[*right].name.clone(),
-                            PlanError::UnorderedSession {
-                                left: self.tasks[*left].name.0.clone(),
-                                right: self.tasks[*right].name.0.clone(),
-                                session: session.to_owned(),
-                            },
-                        ));
-                    }
-                }
-            }
-        }
-        let mut loop_of: BTreeMap<&TaskName, &TaskName> = BTreeMap::new();
-        for t in &self.tasks {
-            let Some(revise) = &t.revise else { continue };
-            let checked = (|| -> Result<(), PlanError> {
-                let reviewer = index[&t.name];
-                let body: Vec<usize> = revise
-                    .tasks
-                    .iter()
-                    .map(|target| index[target])
-                    .chain([reviewer])
-                    .collect();
-                for &target in &body[..body.len() - 1] {
-                    if !reaches(target, reviewer) {
-                        return Err(PlanError::ReviseTargetUnreachable {
-                            task: t.name.0.clone(),
-                            target: self.tasks[target].name.0.clone(),
-                        });
-                    }
-                }
-                for &m in &body {
-                    let member = &self.tasks[m];
-                    let offending = || (t.name.0.clone(), member.name.0.clone());
-                    if !matches!(
-                        member.task,
-                        TaskKind::Agent { .. }
-                            | TaskKind::Command { .. }
-                            | TaskKind::Evaluate { .. }
-                    ) {
-                        let (task, member_name) = offending();
-                        return Err(PlanError::ReviseOnUnsupportedTask {
-                            task,
-                            member: member_name,
-                            kind: member.task.label(),
-                        });
-                    }
-                    if member.over.is_some() {
-                        let (task, member) = offending();
-                        return Err(PlanError::ReviseWithFanout { task, member });
-                    }
-                    if m != reviewer && member.revise.is_some() {
-                        let (task, target) = offending();
-                        return Err(PlanError::NestedRevise { task, target });
-                    }
-                    if let Some(other) = loop_of.insert(&member.name, &t.name) {
-                        return Err(PlanError::ReviseBodiesOverlap {
-                            left: other.0.clone(),
-                            right: t.name.0.clone(),
-                            member: member.name.0.clone(),
-                        });
-                    }
-                }
-                if let Some(skipped) = (0..n).find(|&x| {
-                    !body.contains(&x)
-                        && body.iter().any(|&from| reaches(from, x))
-                        && body.iter().any(|&to| reaches(x, to))
-                }) {
-                    return Err(PlanError::ReviseSkipsATask {
-                        task: t.name.0.clone(),
-                        skipped: self.tasks[skipped].name.0.clone(),
-                        body: body.iter().map(|&m| self.tasks[m].name.0.clone()).collect(),
-                    });
-                }
-                Ok(())
-            })();
-            if let Err(error) = checked {
-                errors.push((t.name.clone(), error));
-            }
-        }
-        PlanError::all_located(errors)?;
-        Ok(ValidPlan { plan: self, topo })
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::plan::ir::error::{NeverAnswered, PlanError};
     use crate::plan::ir::*;
+    use crucible_contract::decision::QuestionError;
+    use crucible_contract::emits::FieldTypeError;
     use serde_json::json;
 
     fn agent(name: &str, deps: &[&str]) -> Task {
@@ -3040,6 +1272,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         }
     }
@@ -3107,12 +1340,12 @@ mod tests {
     }
 
     fn on(mut task: Task, route: &str, question: &str, is: &[&str]) -> Task {
-        task.when = Some(When {
+        task.when = Some(Predicate::Route(When {
             task: route.into(),
             question: qid(question),
             is: is.iter().map(|l| label(l)).collect(),
             any_option: false,
-        });
+        }));
         task
     }
 
@@ -3192,7 +1425,7 @@ mod tests {
                 dependency: "fix".into(),
             }
         );
-        for join in [Join::Passed, Join::Settled] {
+        for join in [Join::Passed, Join::Finished] {
             let mut report = optional_on(agent("report", &["fix"]), &["fix"]);
             report.join = join;
             assert_eq!(
@@ -3570,10 +1803,10 @@ mod tests {
         let mut scan = agent("scan", &[]);
         scan.emits = typed(&[("items", FieldType::List)]);
         let mut gate = human_route("gate", &["scan"], &[("area", area_question(&[]))]);
-        gate.over = Some(OutputRef {
+        gate.over = Some(Over::Ref(OutputRef {
             task: "scan".into(),
             field: OutputField("items".into()),
-        });
+        }));
         gate.max_fanout = Some(4);
         assert_eq!(
             plan(vec![scan, gate]).validate().unwrap_err(),
@@ -3712,10 +1945,10 @@ mod tests {
     #[test]
     fn a_route_may_map_over_a_list_but_not_declare_emits() {
         let mut gate = model_route("gate", &["scan"], &[]);
-        gate.over = Some(OutputRef {
+        gate.over = Some(Over::Ref(OutputRef {
             task: "scan".into(),
             field: OutputField("issues".into()),
-        });
+        }));
         gate.max_fanout = Some(4);
         plan(vec![agent("scan", &[]), gate]).validate().unwrap();
         let mut gate = model_route("gate", &[], &[]);
@@ -4089,6 +2322,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         };
         let err = plan(vec![t]).validate().unwrap_err();
@@ -4242,6 +2476,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         }
     }
@@ -4760,7 +2995,7 @@ emits = ["lines"]
         };
         let audit = || {
             let mut t = agent("audit", &["discover"]);
-            t.over = Some(targets.clone());
+            t.over = Some(Over::Ref(targets.clone()));
             t.max_fanout = Some(4);
             t
         };
@@ -4810,7 +3045,7 @@ emits = ["lines"]
             let mut discover = agent("discover", &[]);
             discover.emits = typed(&[("targets", ty)]);
             let mut audit = agent("audit", &["discover"]);
-            audit.over = Some(targets.clone());
+            audit.over = Some(Over::Ref(targets.clone()));
             audit.max_fanout = Some(4);
             plan(vec![discover, audit]).validate()
         };
@@ -4890,7 +3125,7 @@ emits = ["lines"]
             let mut discover = agent("discover", &[]);
             discover.emits = typed(&[("targets", schema(document))]);
             let mut audit = agent("audit", &["discover"]);
-            audit.over = Some(targets.clone());
+            audit.over = Some(Over::Ref(targets.clone()));
             audit.max_fanout = Some(4);
             plan(vec![discover, audit]).validate()
         };
@@ -5183,7 +3418,7 @@ emits = ["lines"]
     #[test]
     fn a_settled_join_needs_at_least_one_dependency() {
         let mut tip = agent("report", &[]);
-        tip.join = Join::Settled;
+        tip.join = Join::Finished;
         assert_eq!(
             plan(vec![tip]).validate().unwrap_err(),
             PlanError::JoinSettledWithoutDependencies {
@@ -5200,7 +3435,7 @@ emits = ["lines"]
         let settled = |kind: TaskKind| {
             let mut t = agent("tip", &["source"]);
             t.task = kind;
-            t.join = Join::Settled;
+            t.join = Join::Finished;
             let json = serde_json::to_string(&plan(vec![agent("source", &[]), t])).unwrap();
             Plan::from_json_str(&json)
                 .unwrap()
@@ -5248,7 +3483,7 @@ emits = ["lines"]
     #[test]
     fn a_required_settled_task_may_join_an_advisory_dependency() {
         let mut tip = agent("report", &["copy"]);
-        tip.join = Join::Settled;
+        tip.join = Join::Finished;
         assert!(plan(vec![advisory("copy", &[]), tip]).validate().is_ok());
     }
 
@@ -5430,7 +3665,7 @@ emits = ["lines"]
     fn validate_checks_a_mapped_node_on_the_json_route() {
         let mapped = |over: Option<OutputRef>, max_fanout: Option<u32>, deps: &[&str]| {
             let mut t = agent("audit", deps);
-            t.over = over;
+            t.over = over.map(Over::Ref);
             t.max_fanout = max_fanout;
             t
         };
@@ -5852,7 +4087,7 @@ emits = ["lines"]
             field: OutputField("targets".into()),
         };
         let mut mapped = agent("audit", &["discover"]);
-        mapped.over = Some(targets);
+        mapped.over = Some(Over::Ref(targets));
         mapped.max_fanout = Some(4);
         assert_eq!(
             refused(vec![
@@ -6072,10 +4307,10 @@ emits = ["lines"]
     }
 
     fn mapped(mut task: Task, producer: &str, field: &str) -> Task {
-        task.over = Some(OutputRef {
+        task.over = Some(Over::Ref(OutputRef {
             task: producer.into(),
             field: OutputField(field.into()),
-        });
+        }));
         task.max_fanout = Some(8);
         task
     }
@@ -6561,7 +4796,7 @@ emits = ["lines"]
 
     fn any_option(mut task: Task, is: &[&str]) -> Task {
         task = on(task, "match", "package", is);
-        if let Some(when) = &mut task.when {
+        if let Some(when) = task.when.as_mut().and_then(Predicate::route_mut) {
             when.any_option = true;
         }
         task
@@ -6759,7 +4994,7 @@ emits = ["lines"]
 
         let mut tasks = routed();
         tasks[2] = any_option(agent("fix", &["gate"]), &["scheduler"]);
-        if let Some(when) = &mut tasks[2].when {
+        if let Some(when) = tasks[2].when.as_mut().and_then(Predicate::route_mut) {
             when.task = "gate".into();
             when.question = qid("area");
         }
@@ -6818,7 +5053,10 @@ emits = ["lines"]
 
     #[test]
     fn an_any_option_when_admits_every_label_but_uncertain() {
-        let when = any_option(agent("analyze", &["match"]), &[]).when.unwrap();
+        let when = any_option(agent("analyze", &["match"]), &[])
+            .when
+            .and_then(|w| w.route().cloned())
+            .unwrap();
         assert!(when.admits("p1"));
         assert!(when.admits("none"));
         assert!(!when.admits("uncertain"));
@@ -6826,11 +5064,13 @@ emits = ["lines"]
         assert_eq!(when.to_string(), "match.package in *");
         let both = any_option(agent("analyze", &["match"]), &["uncertain"])
             .when
+            .and_then(|w| w.route().cloned())
             .unwrap();
         assert!(both.admits("uncertain"));
         assert_eq!(both.to_string(), "match.package in *|uncertain");
         let listed = on(agent("fix", &["gate"]), "gate", "area", &["scheduler"])
             .when
+            .and_then(|w| w.route().cloned())
             .unwrap();
         assert!(listed.admits("scheduler"));
         assert!(!listed.admits("frontend"));
@@ -7003,5 +5243,151 @@ emits = ["lines"]
             matches!(error, PlanError::DependencyCycle { .. }),
             "{error}"
         );
+    }
+
+    const EVERY_FIELD: &str = r#"{"name":"fix","kind":"agent","prompt":"fix it","harness":"codex","model":"m","effort":"high","sandbox":"gpu","interactive":true,"keep_open":true,"depends_on":["scan","gate"],"session":"s","needs":"gpu","required":false,"isolation":"worktree","join":"passed","stage":"epilogue","emits":{"note":"string"},"emits_files":["out.json"],"over":{"task":"scan","field":"items"},"max_fanout":4,"keyed":[{"task":"scan","field":"notes"}],"when":{"task":"gate","question":"area","is":["scheduler"],"any_option":true},"optional":["gate"],"revise":{"task":"scan","max_rounds":3},"timeout":"10m","history":3,"repair":2}"#;
+
+    #[test]
+    fn a_task_with_every_field_set_writes_back_byte_for_byte() {
+        let task: Task = serde_json::from_str(EVERY_FIELD).unwrap();
+        assert_eq!(serde_json::to_string(&task).unwrap(), EVERY_FIELD);
+        let original = Plan {
+            tasks: vec![task],
+            ..plan(Vec::new())
+        };
+        let text = toml::to_string(&original).unwrap();
+        let back = Plan::from_toml_str(&text).unwrap();
+        assert_eq!(toml::to_string(&back).unwrap(), text);
+        assert_eq!(serde_json::to_string(&back.tasks[0]).unwrap(), EVERY_FIELD);
+    }
+
+    #[test]
+    fn a_nested_task_reads_its_knobs_and_numbers_as_a_root_task_does() {
+        let authored = r#"
+version = 1
+[budget]
+usd = 1.0
+
+[[task]]
+name = "search"
+kind = "block"
+result = "grade"
+loop = { again = { task = "grade", field = "go" }, rounds = 3 }
+
+[[task.task]]
+name = "fix"
+kind = "agent"
+prompt = "go"
+harness = "codex"
+effort = "high"
+
+[[task.task]]
+name = "grade"
+kind = "evaluate"
+command = "make score"
+threshold = 1
+direction = "higher"
+depends_on = ["fix"]
+emits = { go = "boolean", score = "number" }
+retry = 2
+"#;
+        let parsed = Plan::from_toml_str(authored).unwrap();
+        let block = parsed.tasks[0].block().unwrap();
+        assert!(matches!(
+            block.task[0].task,
+            TaskKind::Agent {
+                harness: Some(Harness::Codex),
+                effort: Some(crate::knobs::ReasoningEffort::High),
+                ..
+            }
+        ));
+        assert!(matches!(
+            block.task[1].task,
+            TaskKind::Evaluate {
+                threshold: Some(t),
+                ..
+            } if t == 1.0
+        ));
+        assert_eq!(block.task[1].retry, Some(2));
+        let json = serde_json::to_string(&parsed).unwrap();
+        let text = toml::to_string(&parsed).unwrap();
+        for back in [
+            Plan::from_json_str(&json).unwrap(),
+            Plan::from_toml_str(&text).unwrap(),
+        ] {
+            assert_eq!(serde_json::to_string(&back).unwrap(), json);
+        }
+        let valid = parsed.validate().unwrap();
+        assert_eq!(
+            crate::plan::resume::plan_digest(&valid),
+            crate::plan::resume::plan_digest(
+                &Plan::from_json_str(&json).unwrap().validate().unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn finished_and_settled_name_one_join_and_one_digest() {
+        assert_eq!(
+            serde_json::from_str::<Join>(r#""finished""#).unwrap(),
+            Join::Finished
+        );
+        assert_eq!(
+            serde_json::from_str::<Join>(r#""settled""#).unwrap(),
+            Join::Finished
+        );
+        assert_eq!(
+            serde_json::to_string(&Join::Finished).unwrap(),
+            r#""settled""#
+        );
+        assert_eq!(Join::Finished.as_str(), "settled");
+        let spelled = |join: &str| {
+            let text = format!(
+                "version = 1\n[budget]\nusd = 1.0\n[[task]]\nname = \"a\"\nkind = \"command\"\ncommand = \"true\"\n[[task]]\nname = \"b\"\nkind = \"command\"\ncommand = \"true\"\ndepends_on = [\"a\"]\njoin = \"{join}\"\n"
+            );
+            crate::plan::resume::plan_digest(
+                &Plan::from_toml_str(&text).unwrap().validate().unwrap(),
+            )
+        };
+        assert_eq!(spelled("finished"), spelled("settled"));
+        assert_ne!(spelled("finished"), spelled("all"));
+    }
+
+    #[test]
+    fn transient_is_a_reserved_output() {
+        assert!(RESERVED_OUTPUTS.contains(&TRANSIENT_FIELD));
+        let refused = plan(vec![emitting("done", &[], &[TRANSIENT_FIELD])])
+            .validate()
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            PlanError::ReservedOutputField {
+                task: "done".into(),
+                field: TRANSIENT_FIELD.into(),
+            }
+        );
+        assert!(
+            refused
+                .to_string()
+                .contains("reserved for an attempt that reached no verdict"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn interactive_names_reach_into_blocks() {
+        let mut inner = agent("talk", &[]);
+        if let TaskKind::Agent { keep_open, .. } = &mut inner.task {
+            *keep_open = true;
+        }
+        let mut outer = agent("search", &[]);
+        outer.task = TaskKind::Block(crate::plan::ir::block::Block {
+            task: vec![inner],
+            ..Default::default()
+        });
+        let p = plan(vec![outer]);
+        assert!(p.has_interactive_tasks());
+        assert_eq!(p.interactive_task_names(), ["search/talk"]);
+        assert_eq!(p.keep_open_task_names(), ["search/talk"]);
     }
 }

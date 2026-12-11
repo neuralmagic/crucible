@@ -7,7 +7,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::plan::exec::{Substrate, runnable_set};
+use crate::plan::exec::Substrate;
+use crate::plan::exec::runnable::runnable_set;
+use crate::plan::ir::predicate::Predicate;
 use crate::plan::ir::{TaskKind, TaskName, ValidPlan};
 pub(crate) use crate::plan::run::{Ceilings, NoValidVerdict, Rerun, load, parse_params};
 use crucible::crucible::Direction;
@@ -155,6 +157,15 @@ pub fn render(plan: &ValidPlan, caps: &BTreeSet<String>) -> String {
             TaskKind::Report { .. } => "report".to_string(),
             TaskKind::Call { alias, target, .. } => format!("call[{alias} {target}]"),
             TaskKind::Engine { .. } => t.task.label().to_string(),
+            TaskKind::Block(block) => format!(
+                "block[{}]",
+                block
+                    .lists()
+                    .into_iter()
+                    .flat_map(|(_, list)| list.iter().map(|t| t.name.0.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         };
         if let Some(session) = &t.session {
             detail.push_str(&format!(" session={session}"));
@@ -264,7 +275,9 @@ fn render_mermaid_styled(
             TaskKind::TopK { .. } => ("{{", "}}", CLASS_STYLES[4]),
             TaskKind::Route { .. } => ("{", "}", CLASS_STYLES[4]),
             TaskKind::Report { .. } => ("[[", "]]", CLASS_STYLES[3]),
-            TaskKind::Call { .. } | TaskKind::Engine { .. } => ("[[", "]]", CLASS_STYLES[5]),
+            TaskKind::Call { .. } | TaskKind::Engine { .. } | TaskKind::Block(_) => {
+                ("[[", "]]", CLASS_STYLES[5])
+            }
         };
         let mut detail = match &t.task {
             TaskKind::Agent { harness, model, .. } => format!(
@@ -293,7 +306,8 @@ fn render_mermaid_styled(
             TaskKind::Command { .. }
             | TaskKind::Evaluate { .. }
             | TaskKind::Report { .. }
-            | TaskKind::Engine { .. } => String::new(),
+            | TaskKind::Engine { .. }
+            | TaskKind::Block(_) => String::new(),
             TaskKind::TopK { k, .. } => format!("<br/>k={k}"),
             TaskKind::Call { alias, target, .. } => {
                 format!("<br/>call {} ({target})", mermaid_label(alias.as_str()))
@@ -339,18 +353,22 @@ fn render_mermaid_styled(
             let aligned = t.over.is_some() && over.get(d).copied().flatten() == t.over.as_ref();
             let arrow = if aligned { "==>" } else { "-->" };
             let mut labels = Vec::new();
-            if let Some(when) = t.when.as_ref().filter(|when| &when.task == d) {
-                let answers: Vec<&str> = when
-                    .any_option
-                    .then_some("any option")
-                    .into_iter()
-                    .chain(when.is.iter().map(|l| l.as_str()))
-                    .collect();
-                labels.push(format!(
-                    "{}: {}",
-                    mermaid_label(when.question.as_str()),
-                    mermaid_label(&answers.join(" / "))
-                ));
+            match t.when.as_ref().filter(|when| when.task() == d) {
+                Some(Predicate::Route(when)) => {
+                    let answers: Vec<&str> = when
+                        .any_option
+                        .then_some("any option")
+                        .into_iter()
+                        .chain(when.is.iter().map(|l| l.as_str()))
+                        .collect();
+                    labels.push(format!(
+                        "{}: {}",
+                        mermaid_label(when.question.as_str()),
+                        mermaid_label(&answers.join(" / "))
+                    ));
+                }
+                Some(Predicate::Field(field)) => labels.push(mermaid_label(&field.to_string())),
+                None => {}
             }
             for keyed in t.keyed.iter().filter(|keyed| &keyed.task == d) {
                 labels.push(format!("{}[item]", mermaid_label(&keyed.field.0)));

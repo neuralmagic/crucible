@@ -1,7 +1,13 @@
 //! The session event a plan run opens with: the admitted graph, task by task. A viewer that folds
 //! a run's session can fold this to show a plan before anything runs.
 
-use crate::plan::ir::{Task, TaskName, ValidPlan};
+use std::collections::BTreeSet;
+
+use crucible_contract::session::PlanTaskWire;
+
+use crate::plan::ir::over::Over;
+use crate::plan::ir::scope::{Placed, placed, resolve_path};
+use crate::plan::ir::{Task, TaskKind, TaskName, ValidPlan};
 
 /// `history_record` is the playbook's record task, which lives on the workflow rather than the
 /// plan; a scored loop has none.
@@ -17,9 +23,16 @@ pub fn plan_admitted(
         budget_usd: p.budget.usd,
         tasks: plan
             .tasks_topo()
-            .map(|t| wire(t, definitions.get(&t.name).cloned().unwrap_or_default()))
+            .map(|t| {
+                wire(
+                    t,
+                    &t.name.0,
+                    definitions.get(&t.name).cloned().unwrap_or_default(),
+                )
+            })
             .collect(),
         history_record: history_record.map(|t| t.0.clone()).unwrap_or_default(),
+        nested: nested(&plan.walk()),
     }
 }
 
@@ -28,14 +41,46 @@ pub fn plan_sketched(tasks: &[Task]) -> crucible_contract::session::SessionEvent
         plan_version: 1,
         reason: String::new(),
         budget_usd: 0.0,
-        tasks: tasks.iter().map(|t| wire(t, String::new())).collect(),
+        tasks: tasks
+            .iter()
+            .map(|t| wire(t, &t.name.0, String::new()))
+            .collect(),
         history_record: String::new(),
+        nested: nested(&placed(tasks)),
     }
 }
 
-fn wire(t: &Task, definition: String) -> crucible_contract::session::PlanTaskWire {
-    crucible_contract::session::PlanTaskWire {
-        name: t.name.0.clone(),
+fn nested(placed: &[Placed<'_>]) -> Vec<PlanTaskWire> {
+    let every: BTreeSet<&str> = placed.iter().map(|p| p.path.as_str()).collect();
+    placed
+        .iter()
+        .filter_map(|p| {
+            let parent = p.parent.as_deref()?;
+            let path = |name: &TaskName| {
+                resolve_path(&every, Some(parent), name).unwrap_or_else(|| name.0.clone())
+            };
+            let paths = |names: &[TaskName]| names.iter().map(path).collect::<Vec<_>>();
+            let mut wire = wire(p.task, &p.path, String::new());
+            wire.depends_on = paths(&p.task.depends_on);
+            wire.optional = paths(&p.task.optional);
+            if let Some(revise) = &p.task.revise {
+                wire.revise = paths(&revise.tasks);
+            }
+            if let Some(expand) = p.task.block().and_then(|b| b.expand.as_ref()) {
+                wire.expand = format!("{}.{}", path(&expand.task), expand.field.0);
+            }
+            wire.parent = parent.to_owned();
+            wire.section = p.section.map(|s| s.as_str().to_owned()).unwrap_or_default();
+            Some(wire)
+        })
+        .collect()
+}
+
+fn wire(t: &Task, path: &str, definition: String) -> PlanTaskWire {
+    let block = t.block();
+    let looping = block.and_then(|b| b.looping.as_ref());
+    PlanTaskWire {
+        name: path.to_owned(),
         kind: t.task.label().to_string(),
         depends_on: t.depends_on.iter().map(|d| d.0.clone()).collect(),
         optional: t.optional.iter().map(|d| d.0.clone()).collect(),
@@ -47,7 +92,8 @@ fn wire(t: &Task, definition: String) -> crucible_contract::session::PlanTaskWir
         over: t
             .over
             .as_ref()
-            .map(crate::plan::ir::OutputRef::to_string)
+            .and_then(Over::reference)
+            .map(ToString::to_string)
             .unwrap_or_default(),
         max_fanout: t.max_fanout.unwrap_or_default(),
         when: t.when.as_ref().map(ToString::to_string).unwrap_or_default(),
@@ -76,12 +122,11 @@ fn wire(t: &Task, definition: String) -> crucible_contract::session::PlanTaskWir
         history_depth: t.history.unwrap_or_default(),
         definition,
         command: match &t.task {
-            crate::plan::ir::TaskKind::Command { command }
-            | crate::plan::ir::TaskKind::Evaluate { command, .. } => command.clone(),
+            TaskKind::Command { command } | TaskKind::Evaluate { command, .. } => command.clone(),
             _ => String::new(),
         },
         call: match &t.task {
-            crate::plan::ir::TaskKind::Call {
+            TaskKind::Call {
                 alias,
                 target,
                 bindings,
@@ -100,5 +145,161 @@ fn wire(t: &Task, definition: String) -> crucible_contract::session::PlanTaskWir
             }),
             _ => None,
         },
+        retry: t.retry,
+        parent: String::new(),
+        section: String::new(),
+        result: block
+            .and_then(|b| b.result.as_ref())
+            .map(|result| format!("{path}/{result}"))
+            .unwrap_or_default(),
+        loop_again: looping
+            .map(|l| format!("{path}/{}", l.again))
+            .unwrap_or_default(),
+        loop_rounds: looping.and_then(|l| l.rounds).map(|n| n.get()),
+        loop_duration: looping
+            .and_then(|l| l.duration.as_ref())
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+        expand: block
+            .and_then(|b| b.expand.as_ref())
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+        expand_commands: block.map(|b| b.commands.clone()).unwrap_or_default(),
+        over_items: match &t.over {
+            Some(Over::Items(items)) => items.clone(),
+            _ => Vec::new(),
+        },
+        repeat: match &t.over {
+            Some(Over::Repeat(n)) => Some(n.repeat.get()),
+            _ => None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crucible_contract::path::Blocks;
+    use crucible_contract::session::{PlanTaskWire, SessionEvent};
+    use serde_json::json;
+
+    use crate::plan::admitted::{plan_admitted, plan_sketched};
+    use crate::plan::ir::scope::tests::{block, command, decide, looping, plan, seed, with};
+
+    fn admitted(event: SessionEvent) -> (Vec<PlanTaskWire>, Vec<PlanTaskWire>) {
+        match event {
+            SessionEvent::PlanAdmitted { tasks, nested, .. } => (tasks, nested),
+            other => panic!("not a plan_admitted event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_plan_without_blocks_admits_no_nested_tasks() {
+        let valid = plan(json!([seed(), command("tip", &["seed"])]))
+            .validate()
+            .unwrap();
+        let (tasks, nested) = admitted(plan_admitted(&valid, None));
+        assert_eq!(tasks.len(), 2);
+        assert!(nested.is_empty());
+        let line = crucible_contract::session::encode(&plan_admitted(&valid, None));
+        assert!(!line.contains("nested"), "{line}");
+    }
+
+    #[test]
+    fn tasks_inside_blocks_are_admitted_under_nested_by_template_path() {
+        let valid = plan(json!([
+            seed(),
+            with(
+                block(
+                    "search",
+                    &["seed"],
+                    json!([
+                        with(command("a", &["seed"]), json!({"retry": 0})),
+                        with(
+                            looping(json!([decide(&["a"])])),
+                            json!({"name": "inner", "depends_on": ["a"], "result": "decide"}),
+                        ),
+                    ]),
+                ),
+                json!({"catch": [command("c", &[])], "over": ["x", "y"]}),
+            ),
+            with(command("tip", &["search"]), json!({"over": {"repeat": 2}})),
+        ]))
+        .validate()
+        .unwrap();
+        let (tasks, nested) = admitted(plan_admitted(&valid, None));
+        let names: Vec<&str> = tasks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["seed", "search", "tip"]);
+        let search = &tasks[1];
+        assert_eq!(search.kind, "block");
+        assert_eq!(search.over, "");
+        assert_eq!(search.over_items, ["x", "y"]);
+        assert_eq!(tasks[2].repeat, Some(2));
+        let placed: Vec<(&str, &str, &str, Vec<&str>)> = nested
+            .iter()
+            .map(|t| {
+                (
+                    t.name.as_str(),
+                    t.parent.as_str(),
+                    t.section.as_str(),
+                    t.depends_on.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            placed,
+            [
+                ("search/a", "search", "task", vec!["seed"]),
+                ("search/inner", "search", "task", vec!["search/a"]),
+                (
+                    "search/inner/decide",
+                    "search/inner",
+                    "task",
+                    vec!["search/a"]
+                ),
+                ("search/c", "search", "catch", vec![]),
+            ]
+        );
+        assert_eq!(nested[0].retry, Some(0));
+        let inner = &nested[1];
+        assert_eq!(inner.result, "search/inner/decide");
+        assert_eq!(inner.loop_again, "search/inner/decide.go");
+        assert_eq!(inner.loop_rounds, Some(3));
+        let blocks = Blocks::from_admitted(&tasks, &nested);
+        assert!(blocks.contains("search"));
+        assert!(blocks.contains("search/inner"));
+        assert!(!blocks.contains("search/a"));
+        let (_, sketched) = admitted(plan_sketched(&valid.plan().tasks));
+        let sketched: Vec<&str> = sketched.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            sketched,
+            [
+                "search/a",
+                "search/inner",
+                "search/inner/decide",
+                "search/c"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_expanding_block_names_its_producer_and_its_commands() {
+        let valid = plan(json!([
+            with(command("plan", &[]), json!({"emits": {"body": "object"}})),
+            {
+                "name": "run",
+                "kind": "block",
+                "depends_on": ["plan"],
+                "expand": {"task": "plan", "field": "body"},
+                "result": "verdict",
+                "emits": ["ok"],
+                "commands": ["make check"],
+            },
+        ]))
+        .validate()
+        .unwrap();
+        let (tasks, _) = admitted(plan_admitted(&valid, None));
+        assert_eq!(tasks[1].expand, "plan.body");
+        assert_eq!(tasks[1].expand_commands, ["make check"]);
+        assert_eq!(tasks[1].result, "run/verdict");
     }
 }

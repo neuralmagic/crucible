@@ -83,10 +83,12 @@ mod tests {
             stage: Stage::Iteration,
             emits: crate::plan::ir::Emits::default(),
             emits_files: Vec::new(),
-            over: Some(crate::plan::ir::OutputRef {
-                task: "discover".into(),
-                field: crate::plan::ir::OutputField("items".into()),
-            }),
+            over: Some(crate::plan::ir::over::Over::Ref(
+                crate::plan::ir::OutputRef {
+                    task: "discover".into(),
+                    field: crate::plan::ir::OutputField("items".into()),
+                },
+            )),
             max_fanout: Some(4),
             keyed: Vec::new(),
             when: None,
@@ -94,6 +96,7 @@ mod tests {
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         }
     }

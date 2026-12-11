@@ -99,7 +99,11 @@ pub fn build_evidence(inputs: EvidenceInputs<'_>) -> Result<Evidence, String> {
     let gated = plan
         .tasks_topo()
         .filter_map(|t| {
-            let when = t.when.as_ref().filter(|w| w.task == route.name)?;
+            let when = t
+                .when
+                .as_ref()
+                .and_then(|w| w.route())
+                .filter(|w| w.task == route.name)?;
             Some(GatedTask {
                 name: t.name.0.clone(),
                 kind: t.task.label().to_owned(),

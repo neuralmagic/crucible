@@ -789,7 +789,8 @@ impl TaskRunner for LoopTaskRunner<'_> {
                 ..
             }
             | TaskKind::TopK { .. }
-            | TaskKind::Call { .. } => Attempt::failed(
+            | TaskKind::Call { .. }
+            | TaskKind::Block(_) => Attempt::failed(
                 0.0,
                 format!(
                     "unexpected task kind in the loop template: {}",
@@ -1059,6 +1060,7 @@ fn wide_template(cfg: &WideConfig, prep: &Prepared, direction: Direction) -> Res
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         });
     }
@@ -1087,6 +1089,7 @@ fn wide_template(cfg: &WideConfig, prep: &Prepared, direction: Direction) -> Res
             timeout: None,
             history: None,
             repair: 0,
+            retry: None,
             optional: Vec::new(),
         });
     }
@@ -1115,6 +1118,7 @@ fn wide_template(cfg: &WideConfig, prep: &Prepared, direction: Direction) -> Res
         timeout: None,
         history: None,
         repair: 0,
+        retry: None,
         optional: Vec::new(),
     });
     Plan {

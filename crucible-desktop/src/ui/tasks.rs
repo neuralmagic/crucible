@@ -391,6 +391,7 @@ fn stopped_why(result: &Outcome) -> Option<String> {
         TransportCause::Workspace => "preparing the workspace",
         TransportCause::Command => "spawning the command",
         TransportCause::Orchestrator => "the orchestrator",
+        TransportCause::Preempted => "preemption",
         TransportCause::Other => "the transport",
     };
     Some(if result.note.is_empty() {
