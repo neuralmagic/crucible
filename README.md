@@ -221,13 +221,15 @@ in yours). By hand, on macOS:
 
 ```bash
 v=0.9.6
+brew install openssl@4
 curl -LO "https://github.com/neuralmagic/crucible/releases/download/v$v/Crucible-Playbooks-v$v-aarch64-apple-darwin.zip"
 ditto -x -k "Crucible-Playbooks-v$v-aarch64-apple-darwin.zip" /Applications
 xattr -d com.apple.quarantine "/Applications/Crucible Playbooks.app"
 open "/Applications/Crucible Playbooks.app"
 ```
 
-The app is signed ad hoc, so without the `xattr` step macOS blocks its first launch; System
+The app links Homebrew's OpenSSL, so it crashes at launch without `openssl@4`. The app is
+signed ad hoc, so without the `xattr` step macOS blocks its first launch; System
 Settings, Privacy & Security, Open Anyway allows it too.
 
 And on Fedora (x86_64 or aarch64):
