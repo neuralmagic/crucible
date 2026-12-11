@@ -85,6 +85,18 @@ impl SpiffeId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Whether `peer` is this ID or, when this one ends in `/`, one path segment under it:
+    /// `spiffe://td/crucible/kueue/ns/run/` covers every workload of that run.
+    pub fn covers(&self, peer: &SpiffeId) -> bool {
+        match self.0.strip_suffix('/') {
+            None => self == peer,
+            Some(_) => peer
+                .0
+                .strip_prefix(&self.0)
+                .is_some_and(|rest| !rest.is_empty() && !rest.contains('/')),
+        }
+    }
 }
 
 impl fmt::Display for SpiffeId {
@@ -351,7 +363,7 @@ pub fn verify_peer_spiffe_id(
         return Err(SpiffeMtlsError::InvalidPeerSan { found: uris });
     }
     let peer = SpiffeId::parse(&uris[0])?;
-    if !allowed.contains(&peer) {
+    if !allowed.iter().any(|a| a.covers(&peer)) {
         return Err(SpiffeMtlsError::UnauthorizedPeer {
             got: peer.to_string(),
             allowed: allowed.iter().map(ToString::to_string).collect(),
@@ -662,5 +674,18 @@ mod tests {
         });
         let _cli2 = connect_mtls(&intruder_store, cli_io2, &server_id).await;
         srv_task2.await.unwrap();
+    }
+
+    #[test]
+    fn a_trailing_slash_id_covers_exactly_one_segment_under_it() {
+        let run = SpiffeId::parse("spiffe://td/crucible/kueue/ns/run-1/").unwrap();
+        let id = |raw: &str| SpiffeId::parse(raw).unwrap();
+        assert!(run.covers(&id("spiffe://td/crucible/kueue/ns/run-1/lm-eval")));
+        assert!(!run.covers(&id("spiffe://td/crucible/kueue/ns/run-12/lm-eval")));
+        assert!(!run.covers(&id("spiffe://td/crucible/kueue/ns/run-1/a/b")));
+        assert!(!run.covers(&run));
+        let exact = id("spiffe://td/crucible/run/loop-1");
+        assert!(exact.covers(&exact));
+        assert!(!exact.covers(&id("spiffe://td/crucible/run/loop-1x")));
     }
 }

@@ -448,6 +448,7 @@ class _Tools(Generic[R]):
         expose: Optional[list[int]] = None,
         results: Optional[str] = None,
         environment: Optional[str] = None,
+        tunnel_proxy: Optional[bool] = None,
     ) -> R:
         return self.call(
             "workload_plan",
@@ -457,6 +458,7 @@ class _Tools(Generic[R]):
             expose=expose,
             results=results,
             environment=environment,
+            tunnel_proxy=tunnel_proxy,
         )
 
     def workload_submit(
@@ -468,6 +470,7 @@ class _Tools(Generic[R]):
         expose: Optional[list[int]] = None,
         results: Optional[str] = None,
         environment: Optional[str] = None,
+        tunnel_proxy: Optional[bool] = None,
     ) -> R:
         return self.call(
             "workload_submit",
@@ -478,6 +481,7 @@ class _Tools(Generic[R]):
             expose=expose,
             results=results,
             environment=environment,
+            tunnel_proxy=tunnel_proxy,
         )
 
     def workload_status(
@@ -681,6 +685,7 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         expose: Optional[list[int]] = None,
         results: Optional[str] = None,
         environment: Optional[str] = None,
+        tunnel_proxy: Optional[bool] = None,
     ) -> Json:
         """Plan ``manifest`` and submit it under the hash the plan answered.
 
@@ -690,12 +695,22 @@ class AsyncClient(_Tools[Awaitable[Json]]):
 
         ``results`` names a directory in a Job's containers whose files
         ``results()`` fetches once the Job has finished.
+
+        ``tunnel_proxy`` gives a run's workload a proxy to the workloads the run
+        exposed: its containers reach them through ``$CRUCIBLE_KUEUE_TUNNEL_PROXY``.
         """
         plan = await self.workload_plan(
-            queue, manifest, namespace, expose, results, environment
+            queue, manifest, namespace, expose, results, environment, tunnel_proxy
         )
         return await self.workload_submit(
-            queue, manifest, plan["plan_hash"], namespace, expose, results, environment
+            queue,
+            manifest,
+            plan["plan_hash"],
+            namespace,
+            expose,
+            results,
+            environment,
+            tunnel_proxy,
         )
 
     async def results(
@@ -1014,6 +1029,7 @@ class Client(_Tools[Json]):
         expose: Optional[list[int]] = None,
         results: Optional[str] = None,
         environment: Optional[str] = None,
+        tunnel_proxy: Optional[bool] = None,
     ) -> Json:
         """Plan ``manifest`` and submit it under the hash the plan answered.
 
@@ -1023,12 +1039,22 @@ class Client(_Tools[Json]):
 
         ``results`` names a directory in a Job's containers whose files
         ``results()`` fetches once the Job has finished.
+
+        ``tunnel_proxy`` gives a run's workload a proxy to the workloads the run
+        exposed: its containers reach them through ``$CRUCIBLE_KUEUE_TUNNEL_PROXY``.
         """
         plan = self.workload_plan(
-            queue, manifest, namespace, expose, results, environment
+            queue, manifest, namespace, expose, results, environment, tunnel_proxy
         )
         return self.workload_submit(
-            queue, manifest, plan["plan_hash"], namespace, expose, results, environment
+            queue,
+            manifest,
+            plan["plan_hash"],
+            namespace,
+            expose,
+            results,
+            environment,
+            tunnel_proxy,
         )
 
     def results(

@@ -1,0 +1,17 @@
+[package]
+name = "crucible-tunnel"
+description = "The SPIRE mTLS tunnel between a run and its exposed Kueue workloads: wire protocol and the CONNECT proxy that dials it."
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64 = "0.23"
+clap = { workspace = true, optional = true }
+crucible-crypto = { path = "../crucible-crypto", features = ["spiffe-mtls"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }

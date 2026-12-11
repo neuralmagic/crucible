@@ -601,6 +601,12 @@ pub struct PlanArgs {
     /// may total; larger artifacts belong in a registry.
     #[serde(default)]
     pub results: Option<String>,
+    /// Give the workload's pods their run's SPIRE identity and a CONNECT proxy, so their
+    /// containers reach the workloads this run exposed at the host and port plan reported
+    /// (`curl --proxy "$CRUCIBLE_KUEUE_TUNNEL_PROXY" http://<host>:<port>/...`). A run's
+    /// workloads only, on a server that tunnels exposed workloads.
+    #[serde(default)]
+    pub tunnel_proxy: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -619,7 +625,7 @@ pub struct SubmitArgs {
     pub queue: String,
     /// The manifest exactly as passed to workload_plan.
     pub manifest: Map<String, Value>,
-    /// plan_hash returned by workload_plan for this queue, manifest, expose and results.
+    /// plan_hash returned by workload_plan for this queue, manifest, expose, results and tunnel_proxy.
     pub plan_hash: String,
     /// The ports exactly as passed to workload_plan.
     #[serde(default)]
@@ -627,6 +633,9 @@ pub struct SubmitArgs {
     /// The results directory exactly as passed to workload_plan.
     #[serde(default)]
     pub results: Option<String>,
+    /// tunnel_proxy exactly as passed to workload_plan.
+    #[serde(default)]
+    pub tunnel_proxy: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1233,6 +1242,7 @@ impl KueueMcp {
         manifest: Value,
         expose: &[u16],
         results: Option<&str>,
+        tunnel_proxy: bool,
     ) -> Result<(Normalized, ClusterQueue), ToolError> {
         let queue = match &caller.guest {
             None => queue,
@@ -1251,7 +1261,8 @@ impl KueueMcp {
         let normalized = manifest::normalize(manifest, caller, &queue, &self.config)?
             .collecting(results.as_ref(), &self.config)?
             .exposing(expose)?
-            .tunneling(caller, &self.config)?;
+            .tunneling(caller, &self.config)?
+            .proxying(tunnel_proxy, caller, &self.config)?;
         let cq = self.cluster_queue(&lq).await?;
         Ok((normalized, cq))
     }
@@ -2405,6 +2416,7 @@ impl KueueMcp {
                         Value::Object(args.manifest),
                         &args.expose,
                         args.results.as_deref(),
+                        args.tunnel_proxy,
                     )
                     .await?;
                 let pull_sources = self.pull_sources(&n).await?;
@@ -2502,6 +2514,7 @@ impl KueueMcp {
                         Value::Object(args.manifest),
                         &args.expose,
                         args.results.as_deref(),
+                        args.tunnel_proxy,
                     )
                     .await?;
                 let pull_sources = self.pull_sources(&n).await?;

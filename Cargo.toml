@@ -14,6 +14,7 @@ members = [
     "crucible-lsp",
     "crucible-kueue",
     "crucible-kueue-client",
+    "crucible-tunnel",
     "crucible-mcp-auth",
     "crucible-mcp-skills",
     "buildit",

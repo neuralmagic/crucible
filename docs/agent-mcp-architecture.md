@@ -1655,6 +1655,13 @@ On the run side, the loop pod runs an HTTP `CONNECT` proxy on `:8854`
 sandboxed agents (`host.openshell.internal:8854`) connect through that single proxy without needing
 SPIFFE credentials or wildcard egress to workload namespaces.
 
+The workload sidecar admits the loop pod and every workload of the same run in that namespace
+(`spiffe://<td>/crucible/kueue/<ns>/<run-id>/`, one path segment under it). A workload submitted
+with `tunnel_proxy` runs the same `CONNECT` proxy (`crucible-tunnel`) as a native
+`crucible-tunnel-proxy` sidecar on `127.0.0.1:8854`, with its own workload SVID, and its containers
+get `CRUCIBLE_KUEUE_TUNNEL_PROXY`. So a run's eval and benchmark Jobs reach the server it exposed
+from inside the cluster, pinned to that run's workload IDs.
+
 ```mermaid
 flowchart LR
     subgraph SPIRE["SPIRE (spire-server namespace)"]

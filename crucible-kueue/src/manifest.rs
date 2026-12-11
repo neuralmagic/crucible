@@ -171,6 +171,8 @@ pub enum ManifestError {
         mode: &'static str,
         reason: &'static str,
     },
+    #[error("tunnel_proxy is refused: {reason}")]
+    TunnelProxyUnavailable { reason: &'static str },
     #[error("results takes a Job, whose pods end; a {kind}'s files are not collected")]
     ResultsKind { kind: &'static str },
     #[error(

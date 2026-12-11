@@ -50,6 +50,17 @@ Plan, submit and `workload_status` answer `service`: its `name`, its `host`
 Service of that name that is not the workload's refuses the submit. A RayJob, JobSet or
 PyTorchJob is refused: its controller makes its own Services.
 
+On a server that tunnels exposed workloads (`--expose-mode tunnel`), the Service serves only the
+tunnel port and admits the run's loop pod and the run's own workloads in that namespace over SPIRE
+mTLS. A run's workload planned and submitted with `tunnel_proxy: true` gets a
+`crucible-tunnel-proxy` sidecar holding its own SPIRE identity, and every container gets
+`CRUCIBLE_KUEUE_TUNNEL_PROXY`: an HTTP proxy that reaches the run's exposed workloads in its
+namespace at the `host` and port plan reported, as the loop pod's proxy does. It takes `CONNECT`
+and plain-HTTP forwarding alike, so a client run with `HTTP_PROXY=$CRUCIBLE_KUEUE_TUNNEL_PROXY`
+reaches `http://<host>:<port>` unchanged. The containers
+start once the proxy listens. It is refused for a person's workload, in an environment, and on a
+server without the crucible tunnel.
+
 A server that must not outlive a time limit is a Job with `expose`: `activeDeadlineSeconds` ends
 it, and `ttlSecondsAfterFinished` deletes it and its Service. A Deployment has neither field.
 
