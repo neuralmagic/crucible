@@ -282,6 +282,14 @@ pub struct PlanTask {
     pub needs: String,
     #[serde(default)]
     pub required: bool,
+    #[serde(default)]
+    pub r#loop: Vec<String>,
+    #[serde(default)]
+    pub again: String,
+    #[serde(default)]
+    pub loop_rounds: u32,
+    #[serde(default)]
+    pub loop_duration: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

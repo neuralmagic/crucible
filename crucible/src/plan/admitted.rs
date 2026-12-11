@@ -17,7 +17,13 @@ pub fn plan_admitted(
         budget_usd: p.budget.usd,
         tasks: plan
             .tasks_topo()
-            .map(|t| wire(t, definitions.get(&t.name).cloned().unwrap_or_default()))
+            .map(|t| {
+                wire(
+                    t,
+                    definitions.get(&t.name).cloned().unwrap_or_default(),
+                    plan.tasks_topo().map(|member| &member.name),
+                )
+            })
             .collect(),
         history_record: history_record.map(|t| t.0.clone()).unwrap_or_default(),
     }
@@ -28,12 +34,19 @@ pub fn plan_sketched(tasks: &[Task]) -> crucible_contract::session::SessionEvent
         plan_version: 1,
         reason: String::new(),
         budget_usd: 0.0,
-        tasks: tasks.iter().map(|t| wire(t, String::new())).collect(),
+        tasks: tasks
+            .iter()
+            .map(|t| wire(t, String::new(), tasks.iter().map(|member| &member.name)))
+            .collect(),
         history_record: String::new(),
     }
 }
 
-fn wire(t: &Task, definition: String) -> crucible_contract::session::PlanTaskWire {
+fn wire<'a>(
+    t: &Task,
+    definition: String,
+    order: impl Iterator<Item = &'a TaskName>,
+) -> crucible_contract::session::PlanTaskWire {
     crucible_contract::session::PlanTaskWire {
         name: t.name.0.clone(),
         kind: t.task.label().to_string(),
@@ -58,6 +71,24 @@ fn wire(t: &Task, definition: String) -> crucible_contract::session::PlanTaskWir
             .map(|r| r.tasks.iter().map(|task| task.0.clone()).collect())
             .unwrap_or_default(),
         max_rounds: t.revise.as_ref().map_or(0, |r| r.max_rounds),
+        r#loop: t.loop_while.as_ref().map_or_else(Vec::new, |looped| {
+            order
+                .filter(|member| looped.body.contains(member))
+                .map(|member| member.0.clone())
+                .collect()
+        }),
+        again: t
+            .loop_while
+            .as_ref()
+            .map(|looped| looped.again.wire(&t.name))
+            .unwrap_or_default(),
+        loop_rounds: t.loop_while.as_ref().map_or(0, |looped| looped.rounds),
+        loop_duration: t
+            .loop_while
+            .as_ref()
+            .and_then(|looped| looped.duration)
+            .map(|duration| duration.to_string())
+            .unwrap_or_default(),
         emits: t
             .emits
             .fields()

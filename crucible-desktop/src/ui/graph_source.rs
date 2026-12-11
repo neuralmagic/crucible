@@ -261,7 +261,12 @@ fn taken(tasks: &[TaskView], calls: usize) -> usize {
         .map(|task| 2 * task.depends_on.len() + task.revise.len())
         .sum();
     let framed = tasks.iter().filter(|task| !task.instances.is_empty());
-    tasks.len() + edges + 3 * framed.count() + calls
+    let looped: usize = tasks
+        .iter()
+        .filter(|task| !task.looped.is_empty())
+        .map(|task| 2 + task.looped.len())
+        .sum();
+    tasks.len() + edges + 3 * framed.count() + looped + calls
 }
 
 fn answer(instance: &Instance, question: &str) -> Option<String> {
@@ -690,6 +695,39 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
             revise.push(edge.to_string());
             edge += 1;
         }
+    }
+    for (decider, task) in tasks.iter().enumerate() {
+        let Some(first) = task.looped.first() else {
+            continue;
+        };
+        source.push_str(&format!("  subgraph l{decider} [\"loop\"]\n"));
+        for member in &task.looped {
+            source.push_str(&format!("    {}\n", id(member)));
+        }
+        source.push_str("  end\n");
+        let (asked, values) = task.again.split_once(" in ").unwrap_or((&task.again, ""));
+        let field = asked.split_once('.').map_or(asked, |(_, field)| field);
+        let begun = tasks
+            .iter()
+            .filter(|t| task.looped.contains(&t.name))
+            .filter_map(|t| t.rounds.last())
+            .map(|round| round.n)
+            .max();
+        let mut rounds = match begun {
+            Some(n) => format!("{n}/{}", task.loop_rounds),
+            None => format!("\u{2264}{}", task.loop_rounds),
+        };
+        if !task.loop_duration.is_empty() {
+            rounds.push_str(&format!(" {}", clean(&task.loop_duration)));
+        }
+        source.push_str(&format!(
+            "  t{decider} -.->|{}: {} {rounds}| {}\n",
+            clean(field),
+            clean(&values.replace('|', " / ")),
+            id(first)
+        ));
+        revise.push(edge.to_string());
+        edge += 1;
     }
     if !revise.is_empty() {
         source.push_str(&format!(
@@ -1239,6 +1277,49 @@ mod tests {
         assert!(
             source.contains(&format!("style t{b} stroke:#000000ff")),
             "{source}"
+        );
+    }
+
+    const LOOPED: &str = concat!(
+        r#"{"v":1,"kind":"plan_admitted","plan_version":1,"budget_usd":1.0,"tasks":["#,
+        r#"{"name":"turn","kind":"agent","required":true},"#,
+        r#"{"name":"score","kind":"command","depends_on":["turn"],"required":true,"loop":["turn","score"],"again":"score.go in yes","loop_rounds":5,"loop_duration":"8h"},"#,
+        r#"{"name":"last","kind":"command","depends_on":["score"],"required":true}"#,
+        r#"]}"#,
+        "\n",
+        r#"{"v":1,"kind":"task_result","task":"turn[round-1]","status":"pass","attempts":1,"cost_usd":0.1,"secs":1.0,"note":""}"#,
+        "\n",
+        r#"{"v":1,"kind":"task_result","task":"score[round-1]","status":"pass","attempts":1,"cost_usd":0.0,"secs":1.0,"note":""}"#,
+        "\n",
+        r#"{"v":1,"kind":"task_result","task":"turn[round-2]","status":"pass","attempts":1,"cost_usd":0.1,"secs":1.0,"note":""}"#,
+        "\n",
+    );
+
+    #[test]
+    fn a_loop_is_framed_and_draws_one_edge_back_with_its_condition_and_rounds() {
+        let plan = LOOPED.lines().next().unwrap();
+        let before = source(&fold(plan), None, &[]);
+        contains_all(
+            &before,
+            &[
+                "t0(\"\u{2726} turn\")",
+                "  subgraph l1 [\"loop\"]\n    t0\n    t1\n  end\n",
+                "t1 -.->|go: yes \u{2264}5 8h| t0",
+                "t0 --> t1",
+                "t1 --> t2",
+            ],
+        );
+        assert_eq!(before.matches("-.->").count(), 1, "{before}");
+
+        let ran = source(&fold(LOOPED), None, &[]);
+        contains_all(
+            &ran,
+            &[
+                "t0(\"\u{2726} turn r2/5\")",
+                "t1[\"\u{203a} score r1/5\"]",
+                "t2[\"\u{203a} last\"]",
+                "t1 -.->|go: yes 2/5 8h| t0",
+            ],
         );
     }
 

@@ -455,6 +455,10 @@ dto! {
         pub when: String,
         /// `producer.field` references each instance receives narrowed to its own entry.
         pub keyed: Vec<String>,
+        pub r#loop: Vec<String>,
+        pub again: String,
+        pub loop_rounds: u32,
+        pub loop_duration: String,
     }
 }
 

@@ -164,6 +164,14 @@ pub struct PlanTaskWire {
     /// The most rounds `revise` may run, the first included; 0 when the task revises nothing.
     #[serde(default)]
     pub max_rounds: u32,
+    #[serde(default)]
+    pub r#loop: Vec<String>,
+    #[serde(default)]
+    pub again: String,
+    #[serde(default)]
+    pub loop_rounds: u32,
+    #[serde(default)]
+    pub loop_duration: String,
     /// The fields the task's output promises, each with its type when the declaration gave one.
     /// Empty when the task declares none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1192,6 +1200,10 @@ mod tests {
                 keyed: Vec::new(),
                 revise: vec!["draft".into(), "check".into()],
                 max_rounds: 3,
+                r#loop: Vec::new(),
+                again: String::new(),
+                loop_rounds: 0,
+                loop_duration: String::new(),
                 emits: vec![
                     crate::emits::EmitWire {
                         field: "targets".into(),
@@ -1298,6 +1310,10 @@ mod tests {
             keyed: Vec::new(),
             revise,
             max_rounds: 0,
+            r#loop: Vec::new(),
+            again: String::new(),
+            loop_rounds: 0,
+            loop_duration: String::new(),
             emits: Vec::new(),
             emits_files: Vec::new(),
             timeout: String::new(),

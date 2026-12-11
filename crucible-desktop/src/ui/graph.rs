@@ -125,6 +125,9 @@ pub(crate) fn graph_view(pane: &Pane, app: &App, p: &Paint) -> El {
                 } else if from.revise.contains(&task.name) {
                     pointer(spot, format!("{name}'s rounds, each sent back by {by}"))
                         .on_press(move |app: &mut App| app.pick_task(&name, None))
+                } else if from.looped.contains(&task.name) {
+                    pointer(spot, format!("{by}'s rounds, while {}", from.again))
+                        .on_press(move |app: &mut App| app.pick_task(&by, None))
                 } else {
                     spot
                 }

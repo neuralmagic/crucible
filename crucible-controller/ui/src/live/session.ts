@@ -42,6 +42,10 @@ export interface LivePlanTask {
   max_fanout: number;
   when: string;
   keyed: string[];
+  loop: string[];
+  again: string;
+  loop_rounds: number;
+  loop_duration: string;
 }
 
 /// One task attempt's terminal result, as the engine emits it.
@@ -133,6 +137,10 @@ function parsePlanTask(v: unknown): LivePlanTask | null {
     max_fanout: numOr(v, 'max_fanout', 0),
     when: str(v, 'when'),
     keyed: strArray(v.keyed),
+    loop: strArray(v.loop),
+    again: str(v, 'again'),
+    loop_rounds: numOr(v, 'loop_rounds', 0),
+    loop_duration: str(v, 'loop_duration'),
   };
 }
 

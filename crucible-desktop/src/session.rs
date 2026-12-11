@@ -87,7 +87,12 @@ pub struct TaskView {
     pub revise: Vec<String>,
     /// The most rounds `revise` may run, the first included.
     pub max_rounds: u32,
+    pub looped: Vec<String>,
+    pub again: String,
+    pub loop_rounds: u32,
+    pub loop_duration: String,
     /// The revise loop it runs in, as the reviser or one of its targets.
+    /// For a loop's body task, the loop.
     pub revised: Option<Revised>,
     pub rounds: Vec<Round>,
     /// When its first attempt started, from logs that record it.
@@ -95,10 +100,11 @@ pub struct TaskView {
     pub call: Option<CallTask>,
 }
 
-/// A revise loop as one of its tasks sees it.
+/// A revise loop or a loop as one of its tasks sees it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Revised {
     /// The task whose failing result starts another round.
+    /// For a loop, the deciding task, whose passing result does.
     pub by: String,
     pub max_rounds: u32,
 }
@@ -215,6 +221,10 @@ impl TaskView {
             revise: task.revise,
             max_rounds: task.max_rounds,
             revised: None,
+            looped: task.r#loop,
+            again: task.again,
+            loop_rounds: task.loop_rounds,
+            loop_duration: task.loop_duration,
             rounds: Vec::new(),
             call: task.call.map(CallTask::from_wire),
         }
@@ -386,11 +396,18 @@ pub fn round_key(key: &str) -> Option<u32> {
 }
 
 /// Each loop task's reviser and round cap, from the revisers' `revise` lists.
+/// A loop's body tasks take its deciding task and round bound.
 fn loops(tasks: &mut [TaskView]) {
     let revisers: Vec<(String, Vec<String>, u32)> = tasks
         .iter()
         .filter(|task| !task.revise.is_empty())
         .map(|task| (task.name.clone(), task.revise.clone(), task.max_rounds))
+        .chain(
+            tasks
+                .iter()
+                .filter(|task| !task.looped.is_empty())
+                .map(|task| (task.name.clone(), task.looped.clone(), task.loop_rounds)),
+        )
         .collect();
     for task in tasks.iter_mut() {
         task.revised = revisers

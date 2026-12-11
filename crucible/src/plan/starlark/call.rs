@@ -516,6 +516,7 @@ fn task(named: &mut BTreeMap<String, Value>, state: &CompileState, door: Door) -
         keyed: Vec::new(),
         when,
         revise: None,
+        loop_while: None,
         timeout: None,
         history: None,
         repair: 0,
