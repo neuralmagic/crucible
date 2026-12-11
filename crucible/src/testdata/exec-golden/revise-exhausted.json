@@ -1,0 +1,358 @@
+{
+  "exit": "ShortCircuit { task: TaskName(\"repro\") }",
+  "inputs": [
+    {
+      "attempt": 1,
+      "inputs": {
+        "params": {}
+      },
+      "task": "author"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "author": {
+          "draft": "probe"
+        },
+        "params": {}
+      },
+      "task": "repro"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "params": {},
+        "revision": {
+          "max_rounds": 2,
+          "review": {
+            "files": false,
+            "note": "probe hit an unrelated 400",
+            "output": {
+              "status": "fail",
+              "why": "wrong encoding"
+            },
+            "status": "fail"
+          },
+          "reviewer": "repro",
+          "round": 2
+        }
+      },
+      "task": "author"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "author": {
+          "draft": "probe"
+        },
+        "params": {}
+      },
+      "task": "repro"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "outcome": {
+          "exit": "error",
+          "tasks": {
+            "author": {
+              "files": false,
+              "note": null,
+              "output": {
+                "draft": "probe"
+              },
+              "status": "pass"
+            },
+            "pick": {
+              "files": false,
+              "note": "required task repro failed",
+              "output": null,
+              "status": "blocked"
+            },
+            "repro": {
+              "files": false,
+              "note": "probe hit an unrelated 400",
+              "output": {
+                "status": "fail",
+                "why": "wrong encoding"
+              },
+              "status": "fail"
+            },
+            "side": {
+              "files": false,
+              "note": "required task repro failed",
+              "output": null,
+              "status": "blocked"
+            }
+          }
+        },
+        "params": {}
+      },
+      "task": "report"
+    }
+  ],
+  "on_result": [
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "author[round-1]"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "fail",
+      "task": "repro[round-1]"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "author[round-2]"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "fail",
+      "task": "repro[round-2]"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "author"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "fail",
+      "task": "repro"
+    },
+    {
+      "attempts": 0,
+      "blocked": {
+        "reason": "required_task_failed",
+        "task": "repro"
+      },
+      "status": "blocked",
+      "task": "pick"
+    },
+    {
+      "attempts": 0,
+      "blocked": {
+        "reason": "required_task_failed",
+        "task": "repro"
+      },
+      "status": "blocked",
+      "task": "side"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "report"
+    }
+  ],
+  "results": {
+    "author": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "output": {
+        "draft": "probe"
+      },
+      "status": "pass"
+    },
+    "author[round-1]": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "output": {
+        "draft": "probe"
+      },
+      "status": "pass"
+    },
+    "author[round-2]": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "output": {
+        "draft": "probe"
+      },
+      "status": "pass"
+    },
+    "pick": {
+      "attempts": 0,
+      "blocked": {
+        "reason": "required_task_failed",
+        "task": "repro"
+      },
+      "cost_usd": 0.0,
+      "note": "required task repro failed",
+      "status": "blocked"
+    },
+    "report": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "output": {
+        "score": 1.0
+      },
+      "status": "pass"
+    },
+    "repro": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "note": "probe hit an unrelated 400",
+      "output": {
+        "status": "fail",
+        "why": "wrong encoding"
+      },
+      "status": "fail"
+    },
+    "repro[round-1]": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "note": "probe hit an unrelated 400",
+      "output": {
+        "status": "fail",
+        "why": "wrong encoding"
+      },
+      "status": "fail"
+    },
+    "repro[round-2]": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "note": "probe hit an unrelated 400",
+      "output": {
+        "status": "fail",
+        "why": "wrong encoding"
+      },
+      "status": "fail"
+    },
+    "side": {
+      "attempts": 0,
+      "blocked": {
+        "reason": "required_task_failed",
+        "task": "repro"
+      },
+      "cost_usd": 0.0,
+      "note": "required task repro failed",
+      "status": "blocked"
+    }
+  },
+  "runner": [
+    {
+      "prepare": true
+    },
+    {
+      "producers": [],
+      "stage": "author"
+    },
+    {
+      "budget_left": 10.0
+    },
+    {
+      "run": [
+        [
+          "author",
+          1
+        ]
+      ]
+    },
+    {
+      "passed": true,
+      "settled": "author"
+    },
+    {
+      "producers": [],
+      "stage": "repro"
+    },
+    {
+      "budget_left": 10.0
+    },
+    {
+      "run": [
+        [
+          "repro",
+          1
+        ]
+      ]
+    },
+    {
+      "passed": false,
+      "settled": "repro"
+    },
+    {
+      "producers": [],
+      "stage": "author"
+    },
+    {
+      "budget_left": 10.0
+    },
+    {
+      "run": [
+        [
+          "author",
+          1
+        ]
+      ]
+    },
+    {
+      "passed": true,
+      "settled": "author"
+    },
+    {
+      "producers": [],
+      "stage": "repro"
+    },
+    {
+      "budget_left": 10.0
+    },
+    {
+      "run": [
+        [
+          "repro",
+          1
+        ]
+      ]
+    },
+    {
+      "passed": false,
+      "settled": "repro"
+    },
+    {
+      "producers": [],
+      "stage": "report"
+    },
+    {
+      "budget_left": 10.0
+    },
+    {
+      "run": [
+        [
+          "report",
+          1
+        ]
+      ]
+    },
+    {
+      "passed": true,
+      "settled": "report"
+    }
+  ],
+  "session_log": [
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"author\",\"attempt\":1,\"estimate_usd\":0.0}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"author[round-1]\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"draft\":\"probe\"},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"repro\",\"attempt\":1,\"estimate_usd\":0.0}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"repro[round-1]\",\"status\":\"fail\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"status\":\"fail\",\"why\":\"wrong encoding\"},\"note\":\"probe hit an unrelated 400\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"author\",\"attempt\":1,\"estimate_usd\":0.0}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"author[round-2]\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"draft\":\"probe\"},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"repro\",\"attempt\":1,\"estimate_usd\":0.0}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"repro[round-2]\",\"status\":\"fail\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"status\":\"fail\",\"why\":\"wrong encoding\"},\"note\":\"probe hit an unrelated 400\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"author\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"draft\":\"probe\"},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"repro\",\"status\":\"fail\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"status\":\"fail\",\"why\":\"wrong encoding\"},\"note\":\"probe hit an unrelated 400\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"pick\",\"status\":\"blocked\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":0,\"cost_usd\":0.0,\"note\":\"required task repro failed\",\"blocked\":{\"reason\":\"required_task_failed\",\"task\":\"repro\"},\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"side\",\"status\":\"blocked\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":0,\"cost_usd\":0.0,\"note\":\"required task repro failed\",\"blocked\":{\"reason\":\"required_task_failed\",\"task\":\"repro\"},\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"report\",\"attempt\":1,\"estimate_usd\":0.0}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"report\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}"
+  ],
+  "spent_usd": 0.0,
+  "valid": false
+}

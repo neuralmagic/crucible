@@ -3125,6 +3125,8 @@ fn reduce_top_k(inputs: &BTreeMap<TaskName, Value>, k: u32, direction: Direction
 
 #[cfg(test)]
 mod tests {
+    mod golden;
+
     use crate::plan::admission::Lane;
     use crate::plan::attempt::Attempt;
     use crate::plan::exec::*;

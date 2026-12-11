@@ -1,0 +1,322 @@
+{
+  "exit": "BudgetExceeded",
+  "inputs": [
+    {
+      "attempt": 1,
+      "inputs": {},
+      "task": "a"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "a": {}
+      },
+      "task": "b"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "a": {}
+      },
+      "task": "c"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "a": {},
+        "params": {}
+      },
+      "task": "d"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "d": {
+          "score": 1.0
+        },
+        "params": {}
+      },
+      "task": "f"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "outcome": {
+          "exit": "budget",
+          "tasks": {
+            "a": {
+              "files": false,
+              "note": null,
+              "output": {},
+              "status": "pass"
+            },
+            "b": {
+              "files": false,
+              "note": null,
+              "output": {},
+              "status": "pass"
+            },
+            "c": {
+              "files": false,
+              "note": null,
+              "output": {},
+              "status": "pass"
+            },
+            "d": {
+              "files": false,
+              "note": null,
+              "output": {
+                "score": 1.0
+              },
+              "status": "pass"
+            },
+            "e": {
+              "files": false,
+              "note": "budget ceiling reached",
+              "output": null,
+              "status": "blocked"
+            },
+            "f": {
+              "files": false,
+              "note": null,
+              "output": {
+                "score": 1.0
+              },
+              "status": "pass"
+            }
+          }
+        },
+        "params": {}
+      },
+      "task": "report"
+    }
+  ],
+  "on_result": [
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "a"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "b"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "c"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "d"
+    },
+    {
+      "attempts": 0,
+      "blocked": {
+        "reason": "budget_ceiling"
+      },
+      "status": "blocked",
+      "task": "e"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "f"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "report"
+    }
+  ],
+  "results": {
+    "a": {
+      "attempts": 1,
+      "cost_usd": 0.4,
+      "output": {},
+      "status": "pass"
+    },
+    "b": {
+      "attempts": 1,
+      "cost_usd": 0.4,
+      "output": {},
+      "status": "pass"
+    },
+    "c": {
+      "attempts": 1,
+      "cost_usd": 0.4,
+      "output": {},
+      "status": "pass"
+    },
+    "d": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "output": {
+        "score": 1.0
+      },
+      "status": "pass"
+    },
+    "e": {
+      "attempts": 0,
+      "blocked": {
+        "reason": "budget_ceiling"
+      },
+      "cost_usd": 0.0,
+      "note": "budget ceiling reached",
+      "status": "blocked"
+    },
+    "f": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "output": {
+        "score": 1.0
+      },
+      "status": "pass"
+    },
+    "report": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "output": {
+        "score": 1.0
+      },
+      "status": "pass"
+    }
+  },
+  "runner": [
+    {
+      "prepare": true
+    },
+    {
+      "producers": [],
+      "stage": "a"
+    },
+    {
+      "budget_left": 1.0
+    },
+    {
+      "run": [
+        [
+          "a",
+          1
+        ]
+      ]
+    },
+    {
+      "passed": true,
+      "settled": "a"
+    },
+    {
+      "producers": [],
+      "stage": "b"
+    },
+    {
+      "producers": [],
+      "stage": "c"
+    },
+    {
+      "budget_left": 0.6
+    },
+    {
+      "run": [
+        [
+          "b",
+          1
+        ],
+        [
+          "c",
+          1
+        ]
+      ]
+    },
+    {
+      "passed": true,
+      "settled": "b"
+    },
+    {
+      "passed": true,
+      "settled": "c"
+    },
+    {
+      "producers": [],
+      "stage": "d"
+    },
+    {
+      "budget_left": -0.20000000000000018
+    },
+    {
+      "run": [
+        [
+          "d",
+          1
+        ]
+      ]
+    },
+    {
+      "passed": true,
+      "settled": "d"
+    },
+    {
+      "producers": [],
+      "stage": "f"
+    },
+    {
+      "budget_left": -0.20000000000000018
+    },
+    {
+      "run": [
+        [
+          "f",
+          1
+        ]
+      ]
+    },
+    {
+      "passed": true,
+      "settled": "f"
+    },
+    {
+      "producers": [],
+      "stage": "report"
+    },
+    {
+      "budget_left": -0.20000000000000018
+    },
+    {
+      "run": [
+        [
+          "report",
+          1
+        ]
+      ]
+    },
+    {
+      "passed": true,
+      "settled": "report"
+    }
+  ],
+  "session_log": [
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"a\",\"attempt\":1,\"estimate_usd\":0.125}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"a\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.4,\"output\":{},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"b\",\"attempt\":1,\"estimate_usd\":0.125}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"c\",\"attempt\":1,\"estimate_usd\":0.125}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"b\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.4,\"output\":{},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"c\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.4,\"output\":{},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"d\",\"attempt\":1,\"estimate_usd\":0.0}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"d\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"e\",\"status\":\"blocked\",\"plan_version\":1,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":0,\"cost_usd\":0.0,\"note\":\"budget ceiling reached\",\"blocked\":{\"reason\":\"budget_ceiling\"},\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"f\",\"attempt\":1,\"estimate_usd\":0.0}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"f\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"report\",\"attempt\":1,\"estimate_usd\":0.0}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"report\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}"
+  ],
+  "spent_usd": 1.2000000000000002,
+  "valid": false
+}

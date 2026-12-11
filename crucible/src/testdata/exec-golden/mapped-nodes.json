@@ -1,0 +1,701 @@
+{
+  "exit": "Completed",
+  "inputs": [
+    {
+      "attempt": 1,
+      "inputs": {
+        "params": {}
+      },
+      "task": "discover"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "discover": {
+          "targets": [
+            "alpha",
+            "beta",
+            "gamma"
+          ]
+        },
+        "item": "alpha"
+      },
+      "task": "audit[alpha]"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "discover": {
+          "targets": [
+            "alpha",
+            "beta",
+            "gamma"
+          ]
+        },
+        "item": "beta"
+      },
+      "task": "audit[beta]"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "discover": {
+          "targets": [
+            "alpha",
+            "beta",
+            "gamma"
+          ]
+        },
+        "item": "gamma"
+      },
+      "task": "audit[gamma]"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "audit": {
+          "score": 1.0
+        },
+        "discover": {
+          "targets": [
+            "alpha",
+            "beta",
+            "gamma"
+          ]
+        },
+        "item": "alpha",
+        "params": {}
+      },
+      "task": "check[alpha]"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "audit": {
+          "score": 1.0
+        },
+        "discover": {
+          "targets": [
+            "alpha",
+            "beta",
+            "gamma"
+          ]
+        },
+        "item": "gamma",
+        "params": {}
+      },
+      "task": "check[gamma]"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "discover": {
+          "targets": [
+            "alpha",
+            "beta",
+            "gamma"
+          ]
+        },
+        "params": {}
+      },
+      "task": "first"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "discover": {
+          "targets": [
+            "alpha",
+            "beta",
+            "gamma"
+          ]
+        },
+        "item": "alpha",
+        "params": {}
+      },
+      "task": "scan[alpha]"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "discover": {
+          "targets": [
+            "alpha",
+            "beta",
+            "gamma"
+          ]
+        },
+        "item": "beta",
+        "params": {}
+      },
+      "task": "scan[beta]"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "discover": {
+          "targets": [
+            "alpha",
+            "beta",
+            "gamma"
+          ]
+        },
+        "item": "gamma",
+        "params": {}
+      },
+      "task": "scan[gamma]"
+    },
+    {
+      "attempt": 1,
+      "inputs": {
+        "check": {
+          "failed": 1,
+          "instances": 3,
+          "not_taken": 0,
+          "outputs": {
+            "alpha": {
+              "score": 1.0
+            },
+            "gamma": {
+              "score": 1.0
+            }
+          },
+          "passed": 2
+        },
+        "params": {},
+        "scan": {
+          "failed": 0,
+          "instances": 3,
+          "not_taken": 0,
+          "outputs": {
+            "alpha": {
+              "score": 1.0
+            },
+            "beta": {
+              "score": 1.0
+            },
+            "gamma": {
+              "score": 1.0
+            }
+          },
+          "passed": 3
+        }
+      },
+      "task": "summary"
+    }
+  ],
+  "on_result": [
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "discover"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "audit[alpha]"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "fail",
+      "task": "audit[beta]"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "audit[gamma]"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "fail",
+      "task": "audit"
+    },
+    {
+      "attempts": 0,
+      "blocked": {
+        "reason": "dependency_did_not_pass"
+      },
+      "status": "blocked",
+      "task": "check[beta]"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "check[alpha]"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "check[gamma]"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "fail",
+      "task": "check"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "first"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "scan[alpha]"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "scan[beta]"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "scan[gamma]"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "scan"
+    },
+    {
+      "attempts": 1,
+      "blocked": null,
+      "status": "pass",
+      "task": "summary"
+    }
+  ],
+  "results": {
+    "audit": {
+      "attempts": 1,
+      "cost_usd": 0.44999999999999996,
+      "fanout": {
+        "failed": 1,
+        "instances": 3,
+        "not_taken": 0,
+        "passed": 2
+      },
+      "note": "1 of 3 instances failed: beta",
+      "output": {
+        "failed": 1,
+        "instances": 3,
+        "not_taken": 0,
+        "outputs": {
+          "alpha": {
+            "score": 1.0
+          },
+          "gamma": {
+            "score": 1.0
+          }
+        },
+        "passed": 2
+      },
+      "status": "fail"
+    },
+    "audit[alpha]": {
+      "attempts": 1,
+      "cost_usd": 0.1,
+      "output": {
+        "score": 1.0
+      },
+      "status": "pass"
+    },
+    "audit[beta]": {
+      "attempts": 1,
+      "cost_usd": 0.25,
+      "note": "measured",
+      "status": "fail"
+    },
+    "audit[gamma]": {
+      "attempts": 1,
+      "cost_usd": 0.1,
+      "output": {
+        "score": 1.0
+      },
+      "status": "pass"
+    },
+    "check": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "fanout": {
+        "failed": 1,
+        "instances": 3,
+        "not_taken": 0,
+        "passed": 2
+      },
+      "note": "1 of 3 instances failed: beta",
+      "output": {
+        "failed": 1,
+        "instances": 3,
+        "not_taken": 0,
+        "outputs": {
+          "alpha": {
+            "score": 1.0
+          },
+          "gamma": {
+            "score": 1.0
+          }
+        },
+        "passed": 2
+      },
+      "status": "fail"
+    },
+    "check[alpha]": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "output": {
+        "score": 1.0
+      },
+      "status": "pass"
+    },
+    "check[beta]": {
+      "attempts": 0,
+      "blocked": {
+        "reason": "dependency_did_not_pass"
+      },
+      "cost_usd": 0.0,
+      "note": "dependency did not pass",
+      "status": "blocked"
+    },
+    "check[gamma]": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "output": {
+        "score": 1.0
+      },
+      "status": "pass"
+    },
+    "discover": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "output": {
+        "targets": [
+          "alpha",
+          "beta",
+          "gamma"
+        ]
+      },
+      "status": "pass"
+    },
+    "first": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "output": {
+        "score": 1.0
+      },
+      "status": "pass"
+    },
+    "scan": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "fanout": {
+        "failed": 0,
+        "instances": 3,
+        "not_taken": 0,
+        "passed": 3
+      },
+      "output": {
+        "failed": 0,
+        "instances": 3,
+        "not_taken": 0,
+        "outputs": {
+          "alpha": {
+            "score": 1.0
+          },
+          "beta": {
+            "score": 1.0
+          },
+          "gamma": {
+            "score": 1.0
+          }
+        },
+        "passed": 3
+      },
+      "status": "pass"
+    },
+    "scan[alpha]": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "output": {
+        "score": 1.0
+      },
+      "status": "pass"
+    },
+    "scan[beta]": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "output": {
+        "score": 1.0
+      },
+      "status": "pass"
+    },
+    "scan[gamma]": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "output": {
+        "score": 1.0
+      },
+      "status": "pass"
+    },
+    "summary": {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "output": {
+        "score": 1.0
+      },
+      "status": "pass"
+    }
+  },
+  "runner": [
+    {
+      "prepare": true
+    },
+    {
+      "producers": [],
+      "stage": "discover"
+    },
+    {
+      "budget_left": 10.0
+    },
+    {
+      "run": [
+        [
+          "discover",
+          1
+        ]
+      ]
+    },
+    {
+      "passed": true,
+      "settled": "discover"
+    },
+    {
+      "producers": [],
+      "stage": "audit"
+    },
+    {
+      "producers": [],
+      "stage": "audit[alpha]"
+    },
+    {
+      "producers": [],
+      "stage": "audit[beta]"
+    },
+    {
+      "producers": [],
+      "stage": "audit[gamma]"
+    },
+    {
+      "budget_left": 10.0
+    },
+    {
+      "run": [
+        [
+          "audit[alpha]",
+          1
+        ]
+      ]
+    },
+    {
+      "passed": true,
+      "settled": "audit[alpha]"
+    },
+    {
+      "budget_left": 9.9
+    },
+    {
+      "run": [
+        [
+          "audit[beta]",
+          1
+        ]
+      ]
+    },
+    {
+      "passed": false,
+      "settled": "audit[beta]"
+    },
+    {
+      "budget_left": 9.65
+    },
+    {
+      "run": [
+        [
+          "audit[gamma]",
+          1
+        ]
+      ]
+    },
+    {
+      "passed": true,
+      "settled": "audit[gamma]"
+    },
+    {
+      "producers": [],
+      "stage": "check"
+    },
+    {
+      "producers": [],
+      "stage": "check[alpha]"
+    },
+    {
+      "producers": [],
+      "stage": "check[beta]"
+    },
+    {
+      "producers": [],
+      "stage": "check[gamma]"
+    },
+    {
+      "budget_left": 9.55
+    },
+    {
+      "run": [
+        [
+          "check[alpha]",
+          1
+        ],
+        [
+          "check[gamma]",
+          1
+        ]
+      ]
+    },
+    {
+      "passed": true,
+      "settled": "check[alpha]"
+    },
+    {
+      "passed": true,
+      "settled": "check[gamma]"
+    },
+    {
+      "producers": [],
+      "stage": "first"
+    },
+    {
+      "budget_left": 9.55
+    },
+    {
+      "run": [
+        [
+          "first",
+          1
+        ]
+      ]
+    },
+    {
+      "passed": true,
+      "settled": "first"
+    },
+    {
+      "producers": [],
+      "stage": "scan"
+    },
+    {
+      "producers": [],
+      "stage": "scan[alpha]"
+    },
+    {
+      "producers": [],
+      "stage": "scan[beta]"
+    },
+    {
+      "producers": [],
+      "stage": "scan[gamma]"
+    },
+    {
+      "budget_left": 9.55
+    },
+    {
+      "run": [
+        [
+          "scan[alpha]",
+          1
+        ],
+        [
+          "scan[beta]",
+          1
+        ],
+        [
+          "scan[gamma]",
+          1
+        ]
+      ]
+    },
+    {
+      "passed": true,
+      "settled": "scan[alpha]"
+    },
+    {
+      "passed": true,
+      "settled": "scan[beta]"
+    },
+    {
+      "passed": true,
+      "settled": "scan[gamma]"
+    },
+    {
+      "producers": [],
+      "stage": "summary"
+    },
+    {
+      "budget_left": 9.55
+    },
+    {
+      "run": [
+        [
+          "summary",
+          1
+        ]
+      ]
+    },
+    {
+      "passed": true,
+      "settled": "summary"
+    }
+  ],
+  "session_log": [
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"discover\",\"attempt\":1,\"estimate_usd\":0.0}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"discover\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"targets\":[\"alpha\",\"beta\",\"gamma\"]},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"audit[alpha]\",\"attempt\":1,\"estimate_usd\":1.25}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"audit[alpha]\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.1,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"audit[beta]\",\"attempt\":1,\"estimate_usd\":1.25}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"audit[beta]\",\"status\":\"fail\",\"plan_version\":1,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.25,\"note\":\"measured\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"audit[gamma]\",\"attempt\":1,\"estimate_usd\":1.25}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"audit[gamma]\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.1,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"audit\",\"status\":\"fail\",\"plan_version\":1,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.44999999999999996,\"output\":{\"failed\":1,\"instances\":3,\"not_taken\":0,\"outputs\":{\"alpha\":{\"score\":1.0},\"gamma\":{\"score\":1.0}},\"passed\":2},\"note\":\"1 of 3 instances failed: beta\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"check[beta]\",\"status\":\"blocked\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":0,\"cost_usd\":0.0,\"note\":\"dependency did not pass\",\"blocked\":{\"reason\":\"dependency_did_not_pass\"},\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"check[alpha]\",\"attempt\":1,\"estimate_usd\":0.0}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"check[gamma]\",\"attempt\":1,\"estimate_usd\":0.0}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"check[alpha]\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"check[gamma]\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"check\",\"status\":\"fail\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"failed\":1,\"instances\":3,\"not_taken\":0,\"outputs\":{\"alpha\":{\"score\":1.0},\"gamma\":{\"score\":1.0}},\"passed\":2},\"note\":\"1 of 3 instances failed: beta\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"first\",\"attempt\":1,\"estimate_usd\":0.0}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"first\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"scan[alpha]\",\"attempt\":1,\"estimate_usd\":0.0}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"scan[beta]\",\"attempt\":1,\"estimate_usd\":0.0}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"scan[gamma]\",\"attempt\":1,\"estimate_usd\":0.0}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"scan[alpha]\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"scan[beta]\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"scan[gamma]\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"scan\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"failed\":0,\"instances\":3,\"not_taken\":0,\"outputs\":{\"alpha\":{\"score\":1.0},\"beta\":{\"score\":1.0},\"gamma\":{\"score\":1.0}},\"passed\":3},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_started\",\"task\":\"summary\",\"attempt\":1,\"estimate_usd\":0.0}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"summary\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}"
+  ],
+  "spent_usd": 0.44999999999999996,
+  "valid": true
+}

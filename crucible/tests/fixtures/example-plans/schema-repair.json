@@ -1,0 +1,80 @@
+{
+  "type": "playbook",
+  "task": [
+    {
+      "name": "probe",
+      "kind": "command",
+      "command": "printf '{\"ok\": true}' > PROBE.json && printf '{\"lanes\": [\"a\", \"b\"]}\n'",
+      "depends_on": [],
+      "needs": "any",
+      "required": true,
+      "isolation": null,
+      "join": "all",
+      "emits": {
+        "lanes": {
+          "schema": "{\"items\":{\"type\":\"string\"},\"minItems\":1,\"type\":\"array\"}"
+        }
+      },
+      "emits_files": [
+        {
+          "path": "PROBE.json",
+          "schema": "{\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"type\":\"object\"}"
+        }
+      ]
+    },
+    {
+      "name": "plan",
+      "kind": "agent",
+      "prompt": "Write PLAN.json and name the lanes to audit.",
+      "harness": null,
+      "model": null,
+      "effort": null,
+      "depends_on": [
+        "probe"
+      ],
+      "needs": "any",
+      "required": true,
+      "isolation": null,
+      "join": "all",
+      "emits": {
+        "lanes": {
+          "schema": "{\"items\":{\"type\":\"string\"},\"minItems\":1,\"type\":\"array\"}"
+        }
+      },
+      "emits_files": [
+        {
+          "path": "PLAN.json",
+          "schema": "{\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"type\":\"object\"}"
+        }
+      ],
+      "repair": 1
+    },
+    {
+      "name": "audit",
+      "kind": "agent",
+      "prompt": "Audit one lane and write AUDIT.json.",
+      "harness": null,
+      "model": null,
+      "effort": null,
+      "depends_on": [
+        "plan"
+      ],
+      "needs": "any",
+      "required": false,
+      "isolation": null,
+      "join": "all",
+      "emits_files": [
+        {
+          "path": "AUDIT.json",
+          "schema": "{\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"required\":[\"ok\"],\"type\":\"object\"}"
+        }
+      ],
+      "over": {
+        "task": "plan",
+        "field": "lanes"
+      },
+      "max_fanout": 4,
+      "repair": 1
+    }
+  ]
+}

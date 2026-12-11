@@ -1,0 +1,184 @@
+{
+  "type": "playbook",
+  "result": "roundup",
+  "params": {
+    "downstream_repo": "opendatahub-io/modelexpress"
+  },
+  "task": [
+    {
+      "name": "scan",
+      "kind": "command",
+      "command": "python3 scan.py",
+      "depends_on": [],
+      "needs": "any",
+      "required": true,
+      "isolation": null,
+      "join": "all",
+      "emits": {
+        "variants": "list"
+      },
+      "emits_files": [
+        "VARIANTS.md"
+      ]
+    },
+    {
+      "name": "probe",
+      "kind": "command",
+      "command": "python3 probe.py",
+      "depends_on": [
+        "scan"
+      ],
+      "needs": "any",
+      "required": false,
+      "isolation": "worktree",
+      "join": "all",
+      "emits": {
+        "blockers": "string",
+        "status": [
+          "clean",
+          "dirty"
+        ]
+      },
+      "emits_files": [
+        "PROBE.md"
+      ],
+      "over": {
+        "task": "scan",
+        "field": "variants"
+      },
+      "max_fanout": 12
+    },
+    {
+      "name": "select",
+      "kind": "command",
+      "command": "python3 pick_dirty.py",
+      "depends_on": [
+        "probe"
+      ],
+      "needs": "any",
+      "required": true,
+      "isolation": null,
+      "join": "passed",
+      "emits": {
+        "dirty": "list"
+      },
+      "emits_files": [
+        "DIRTY.md"
+      ]
+    },
+    {
+      "name": "triage",
+      "kind": "agent",
+      "prompt": "# Triage a FIPS blocker\n\nA deterministic probe has already decided this variant is dirty. Your job is the part a rule\ncannot do: say **which dependency edge** put the blocker in the compiled graph, propose the\n**smallest change** that removes it without breaking the other variants, and draft the tracking\nissue for the fork that has not synced yet.\n\nYou are given `repo` (the watched repository) and `downstream_repo` (the fork that inherits this\ncode on the next sync). The variant you are triaging is your task's item.\n\n## What you have\n\n- `inputs/probe[<variant>]/PROBE.md` — the probe's finding: the blocker crates and the head of\n  each `cargo tree -i` path.\n- `checkout/` — the repository at the watched commit.\n- `variants.json` — every variant's package, target and feature set.\n\n## Step 1: Find the edge, not just the crate\n\nRead the manifests. `cargo tree -e normal -i <blocker> -p <package> --target <target>` with the\nvariant's feature flags reproduces the probe. Two questions decide the fix:\n\n- Which feature enables the dependency that carries the blocker? A feature named for storage or\n  auth often enables a TLS backend four levels down.\n- Is the enabling **unconditional** (a plain feature list on a workspace dependency) or **gated**\n  behind a feature the FIPS variant does not select? Unconditional is the common cause and the\n  easy fix; gated means the variant selects it deliberately and the fix is larger.\n\nBeware two traps that make a wrong answer look right:\n\n- **The lockfile is not the build graph.** A crate in `Cargo.lock` may be an optional dependency\n  nothing enables. Only `cargo tree -e normal` counts.\n- **The host target is not the shipped target.** `native-tls` resolves to Security.framework on\n  macOS and to OpenSSL on Linux. Always pass the variant's `--target`.\n\n## Step 2: Propose the smallest fix, and check it\n\nPrefer moving a feature onto the path that needs it over removing functionality. Then **verify**:\nre-run the probe's `cargo tree` with your change applied and confirm the blocker is gone from the\ndirty variant AND still present (unchanged) for the variants that legitimately use it. Revert the\ncheckout afterwards. If you cannot make the blocker disappear without breaking another variant,\nsay so plainly — an honest \"this needs a real decision\" beats a fix that moves the problem.\n\n## Step 3: Write your output\n\nNothing you print is read. Three files are your entire output:\n\n1. `TRIAGE.md` — the edge, the root cause, the proposed diff, and what you verified. Say\n   \"verified\" only for a `cargo tree` you actually ran.\n2. `ISSUE.json` in the workspace root — exactly:\n\n   {\"repo\": \"<downstream_repo>\", \"title\": \"...\", \"body\": \"...\", \"dedupe_key\": \"<variant>:<blocker>\"}\n\n   The title names the variant and the blocker. The body explains the edge, the proposed fix, and\n   why it matters for the fork — it inherits this on the next sync. The `dedupe_key` must be\n   stable across runs so a schedule updates one issue instead of opening a new one each firing.\n3. `PLAN_TASK_RESULT.json` — exactly:\n\n   {\"blocker\": \"<crate>\", \"root_cause\": \"<one line>\", \"confidence\": \"high|medium|low\"}\n\nWrite all three before you finish. Do not ask for approval and do not stop to confirm anything.\n\n\n## Inputs\n\n- downstream_repo: opendatahub-io/modelexpress\n",
+      "harness": null,
+      "model": null,
+      "effort": null,
+      "depends_on": [
+        "select"
+      ],
+      "needs": "any",
+      "required": false,
+      "isolation": "worktree",
+      "join": "all",
+      "emits": {
+        "blocker": "string",
+        "confidence": [
+          "high",
+          "medium",
+          "low"
+        ],
+        "root_cause": "string"
+      },
+      "emits_files": [
+        "TRIAGE.md",
+        "ISSUE.json"
+      ],
+      "over": {
+        "task": "select",
+        "field": "dirty"
+      },
+      "max_fanout": 6
+    },
+    {
+      "name": "roundup",
+      "kind": "command",
+      "command": "python3 roundup.py",
+      "depends_on": [
+        "scan",
+        "probe",
+        "select",
+        "triage"
+      ],
+      "needs": "any",
+      "required": true,
+      "isolation": null,
+      "join": "passed",
+      "emits": {
+        "blockers": "list",
+        "clean": "integer",
+        "dirty": "integer",
+        "revision": "string"
+      },
+      "emits_files": [
+        "REPORT.md",
+        "ISSUES.json"
+      ]
+    },
+    {
+      "name": "file",
+      "kind": "command",
+      "command": "python3 file_issues.py",
+      "depends_on": [
+        "roundup"
+      ],
+      "needs": "any",
+      "required": false,
+      "isolation": null,
+      "join": "passed",
+      "emits": {
+        "filed": "integer",
+        "skipped": "integer"
+      },
+      "emits_files": [
+        "FILED.md"
+      ]
+    },
+    {
+      "name": "card",
+      "kind": "command",
+      "command": "python3 card.py",
+      "depends_on": [
+        "roundup",
+        "file"
+      ],
+      "needs": "any",
+      "required": true,
+      "isolation": null,
+      "join": "passed",
+      "emits": {
+        "clean_variants": "integer",
+        "crypto_blockers": "list",
+        "dirty_variants": "integer",
+        "issues_filed": "integer",
+        "issues_skipped": "integer",
+        "revision": "string",
+        "verdict": "string"
+      }
+    },
+    {
+      "name": "publish-report",
+      "kind": "report",
+      "destination": {
+        "slack": {}
+      },
+      "template": "*FIPS dependency watch* — {{ passed }} tasks passed, {{ failed }} non-passing · ${{ \"%.4f\"|format(spent_usd) }}\n",
+      "result": "card",
+      "depends_on": [],
+      "needs": "any",
+      "required": true,
+      "isolation": null,
+      "join": "all",
+      "stage": "epilogue"
+    }
+  ]
+}

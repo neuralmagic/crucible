@@ -1,0 +1,71 @@
+{
+  "type": "autoresearch",
+  "result": "decide",
+  "task": [
+    {
+      "name": "propose",
+      "kind": "engine",
+      "op": "propose",
+      "depends_on": [],
+      "session": "solver",
+      "needs": "any",
+      "required": true,
+      "isolation": null,
+      "join": "all"
+    },
+    {
+      "name": "apply",
+      "kind": "engine",
+      "op": "apply",
+      "depends_on": [
+        "propose"
+      ],
+      "needs": "any",
+      "required": true,
+      "isolation": null,
+      "join": "all"
+    },
+    {
+      "name": "score",
+      "kind": "evaluate",
+      "command": "./measure.sh",
+      "depends_on": [
+        "apply"
+      ],
+      "needs": "any",
+      "required": true,
+      "isolation": "worktree",
+      "join": "all",
+      "emits": [
+        "score",
+        "pass"
+      ]
+    },
+    {
+      "name": "grade",
+      "kind": "engine",
+      "op": "grade",
+      "source": "score",
+      "depends_on": [
+        "score"
+      ],
+      "needs": "any",
+      "required": true,
+      "isolation": null,
+      "join": "passed"
+    },
+    {
+      "name": "decide",
+      "kind": "engine",
+      "op": "decide",
+      "source": "grade",
+      "depends_on": [
+        "grade"
+      ],
+      "needs": "any",
+      "required": true,
+      "isolation": null,
+      "join": "all"
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "type": "playbook",
+  "task": [
+    {
+      "name": "idle",
+      "kind": "command",
+      "command": "true",
+      "depends_on": [],
+      "needs": "any",
+      "required": true,
+      "isolation": null,
+      "join": "all"
+    }
+  ]
+}

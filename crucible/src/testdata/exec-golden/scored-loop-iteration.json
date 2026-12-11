@@ -1,0 +1,201 @@
+{
+  "events": [
+    {
+      "budget_usd": 1.7976931348623157e+308,
+      "history_record": "",
+      "kind": "plan_admitted",
+      "plan_version": 1,
+      "reason": "",
+      "tasks": [
+        {
+          "definition": "sha256:f2c8bc3ced32c0c2906e6f8869dac924c973e9590c924c2819ad0b0905b44ff1",
+          "depends_on": [],
+          "history_depth": 0,
+          "join": "all",
+          "keyed": [],
+          "kind": "engine_propose",
+          "max_fanout": 0,
+          "max_rounds": 0,
+          "name": "propose",
+          "needs": "any",
+          "over": "",
+          "required": true,
+          "revise": "",
+          "session": "",
+          "stage": "iteration",
+          "timeout": "",
+          "when": ""
+        },
+        {
+          "definition": "sha256:d6f74bb1c85bfae8c70b0573670bd6e1183ea4286a9765ad872a35bbd0ea8310",
+          "depends_on": [
+            "propose"
+          ],
+          "history_depth": 0,
+          "join": "all",
+          "keyed": [],
+          "kind": "engine_apply",
+          "max_fanout": 0,
+          "max_rounds": 0,
+          "name": "apply",
+          "needs": "any",
+          "over": "",
+          "required": true,
+          "revise": "",
+          "session": "",
+          "stage": "iteration",
+          "timeout": "",
+          "when": ""
+        },
+        {
+          "definition": "sha256:071e9c838ee7506c45687d46331615d8fddcd2ac2471716dd92bf571fed58375",
+          "depends_on": [
+            "apply"
+          ],
+          "history_depth": 0,
+          "join": "all",
+          "keyed": [],
+          "kind": "engine_measure",
+          "max_fanout": 0,
+          "max_rounds": 0,
+          "name": "measure",
+          "needs": "any",
+          "over": "",
+          "required": true,
+          "revise": "",
+          "session": "",
+          "stage": "iteration",
+          "timeout": "",
+          "when": ""
+        },
+        {
+          "definition": "sha256:d28c7877f752ba115c456cbc472c808c529c16d401f84139e5f1f188de387a5c",
+          "depends_on": [
+            "measure"
+          ],
+          "history_depth": 0,
+          "join": "all",
+          "keyed": [],
+          "kind": "engine_decide",
+          "max_fanout": 0,
+          "max_rounds": 0,
+          "name": "decide",
+          "needs": "any",
+          "over": "",
+          "required": true,
+          "revise": "",
+          "session": "",
+          "stage": "iteration",
+          "timeout": "",
+          "when": ""
+        }
+      ],
+      "v": 1
+    },
+    {
+      "agent": {
+        "effort": "",
+        "harness": "claude",
+        "model": "claude-opus-4-6"
+      },
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "digest": "",
+      "iter": 1,
+      "job": "",
+      "kind": "task_result",
+      "note": "",
+      "output": {
+        "cost_usd": 0.0
+      },
+      "plan_version": 1,
+      "span_id": "",
+      "status": "pass",
+      "task": "propose",
+      "task_kind": "engine_propose",
+      "trace_id": "",
+      "v": 1
+    },
+    {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "digest": "",
+      "iter": 1,
+      "job": "",
+      "kind": "task_result",
+      "note": "",
+      "output": {},
+      "plan_version": 1,
+      "span_id": "",
+      "status": "pass",
+      "task": "apply",
+      "task_kind": "engine_apply",
+      "trace_id": "",
+      "v": 1
+    },
+    {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "digest": "",
+      "iter": 1,
+      "job": "",
+      "kind": "task_result",
+      "note": "",
+      "output": {
+        "score": 2.0,
+        "valid": true
+      },
+      "plan_version": 1,
+      "span_id": "",
+      "status": "pass",
+      "task": "measure",
+      "task_kind": "engine_measure",
+      "trace_id": "",
+      "v": 1
+    },
+    {
+      "attempts": 1,
+      "cost_usd": 0.0,
+      "digest": "",
+      "iter": 1,
+      "job": "",
+      "kind": "task_result",
+      "note": "",
+      "output": {
+        "keep": true,
+        "score": 2.0,
+        "solved": false
+      },
+      "plan_version": 1,
+      "span_id": "",
+      "status": "pass",
+      "task": "decide",
+      "task_kind": "engine_decide",
+      "trace_id": "",
+      "v": 1
+    }
+  ],
+  "kinds": [
+    "start",
+    "identity",
+    "phase",
+    "row",
+    "phase",
+    "segment",
+    "phase",
+    "plan_admitted",
+    "agent_start",
+    "agent",
+    "agent_done",
+    "budget",
+    "task_result",
+    "task_result",
+    "task_result",
+    "task_result",
+    "row",
+    "phase",
+    "summary",
+    "finished",
+    "shutdown"
+  ]
+}
