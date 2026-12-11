@@ -258,6 +258,9 @@ impl Normalized {
                 reason: "caller has no run loop-pod SPIFFE identity (naked ClusterIP is disabled in tunnel mode)",
             });
         };
+        if tunnel.backend == TunnelBackend::Crucible && self.expose.contains(&tunnel.port) {
+            return Err(ManifestError::ExposeTunnelPort { port: tunnel.port });
+        }
         let peer_id = run_spiffe_id(&tunnel.trust_domain, loop_pod).map_err(|_| {
             ManifestError::Forbidden {
                 path: "/metadata/name".to_string(),
@@ -541,9 +544,44 @@ mod tests {
             .service("team-a", &cfg.labels.workload, Some("uid-1"))
             .unwrap();
         let svc_ports = svc["spec"]["ports"].as_array().unwrap();
-        assert_eq!(svc_ports.len(), 1);
-        assert_eq!(svc_ports[0]["port"], DEFAULT_TUNNEL_PORT);
-        assert_eq!(svc_ports[0]["name"], "tunnel");
+        let ports: Vec<(&str, u64)> = svc_ports
+            .iter()
+            .map(|p| (p["name"].as_str().unwrap(), p["port"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(
+            ports,
+            [
+                ("tunnel", u64::from(DEFAULT_TUNNEL_PORT)),
+                ("port-8000", 8000),
+                ("port-9090", 9090)
+            ]
+        );
+
+        let labels = &cfg.labels;
+        let policy = n
+            .network_policy("team-a", labels, Some("uid-1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(policy["metadata"]["ownerReferences"][0]["uid"], "uid-1");
+        assert_eq!(
+            policy["spec"]["podSelector"]["matchLabels"],
+            json!({
+                (labels.workload.as_str()): "vllm",
+                (labels.run_id.as_str()): "run-42",
+            })
+        );
+        assert_eq!(
+            policy["spec"]["ingress"],
+            json!([
+                {"ports": [{"protocol": "TCP", "port": DEFAULT_TUNNEL_PORT}]},
+                {"from": [{"podSelector": {"matchLabels": {(labels.run_id.as_str()): "run-42"}}}],
+                 "ports": [{"protocol": "TCP", "port": 8000}, {"protocol": "TCP", "port": 9090}]},
+                {"from": [{"podSelector": {"matchLabels": {
+                    (labels.workload.as_str()): "vllm",
+                    (labels.run_id.as_str()): "run-42",
+                }}}]},
+            ])
+        );
     }
 
     #[test]
@@ -596,6 +634,11 @@ mod tests {
         assert_eq!(svc_ports[0]["targetPort"], 8443);
         assert_eq!(svc_ports[1]["port"], 9090);
         assert_eq!(svc_ports[1]["targetPort"], 8444);
+        assert!(
+            n.network_policy("team-a", &cfg.labels, None)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -625,6 +668,73 @@ mod tests {
             .tunneling(&caller, &plain_cfg)
             .unwrap();
         assert_eq!(plain.tunnel_port, None);
+        assert!(
+            plain
+                .network_policy("team-a", &plain_cfg.labels, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn tunnel_mode_refuses_exposing_the_tunnel_port() {
+        let cfg = Config {
+            expose_mode: ExposeMode::Tunnel,
+            tunnel: Some(TunnelConfig {
+                backend: TunnelBackend::Crucible,
+                image: "ghcr.io/neuralmagic/crucible-kueue:latest".into(),
+                trust_domain: "cluster.local".into(),
+                spiffe_socket: DEFAULT_SPIFFE_SOCKET.into(),
+                port: DEFAULT_TUNNEL_PORT,
+            }),
+            ..Config::default()
+        };
+        let caller = run_caller();
+        let queue = QueueName::parse("gpu").unwrap();
+        let err = normalize(deployment(), &caller, &queue, &cfg)
+            .unwrap()
+            .exposing(&[DEFAULT_TUNNEL_PORT])
+            .unwrap()
+            .tunneling(&caller, &cfg)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            crate::manifest::ManifestError::ExposeTunnelPort {
+                port: DEFAULT_TUNNEL_PORT
+            }
+        );
+    }
+
+    #[test]
+    fn network_policy_fails_closed_when_run_id_label_is_missing() {
+        let cfg = Config {
+            expose_mode: ExposeMode::Tunnel,
+            tunnel: Some(TunnelConfig {
+                backend: TunnelBackend::Crucible,
+                image: "ghcr.io/neuralmagic/crucible-kueue:latest".into(),
+                trust_domain: "cluster.local".into(),
+                spiffe_socket: DEFAULT_SPIFFE_SOCKET.into(),
+                port: DEFAULT_TUNNEL_PORT,
+            }),
+            ..Config::default()
+        };
+        let caller = run_caller();
+        let queue = QueueName::parse("gpu").unwrap();
+        let mut n = normalize(deployment(), &caller, &queue, &cfg)
+            .unwrap()
+            .exposing(&[8000])
+            .unwrap()
+            .tunneling(&caller, &cfg)
+            .unwrap();
+        n.object["metadata"]["labels"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&cfg.labels.run_id);
+        let err = n.network_policy("team-a", &cfg.labels, None).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::manifest::ManifestError::ExposeTunnelUnavailable { mode: "tunnel", .. }
+        ));
     }
 
     #[tokio::test]

@@ -1655,6 +1655,13 @@ On the run side, the loop pod runs an HTTP `CONNECT` proxy on `:8854`
 sandboxed agents (`host.openshell.internal:8854`) connect through that single proxy without needing
 SPIFFE credentials or wildcard egress to workload namespaces.
 
+The run's own workloads in that namespace (an eval or benchmark Job beside the server) reach the
+exposed ports directly: the Service also serves them, and a NetworkPolicy of the workload's name,
+owned by it, admits them only from pods carrying the run's `crucible.dev/run-id` label (plus the
+workload's own pods, on any port, and anyone on the tunnel port). SPIRE issues workload SVIDs from
+those same labels, so mTLS between a run's workloads would prove nothing the label selector does
+not, and the benchmark path keeps no proxy in it.
+
 ```mermaid
 flowchart LR
     subgraph SPIRE["SPIRE (spire-server namespace)"]

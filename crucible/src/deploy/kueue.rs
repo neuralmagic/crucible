@@ -641,6 +641,11 @@ fn workload_cluster_role(cfg: &KueueCfg) -> rbac::ClusterRole {
                 ),
                 rule(&[""], &["pods", "pods/log", "events"], &["get", "list"]),
                 rule(&[""], &["services"], &["get", "create"]),
+                rule(
+                    &["networking.k8s.io"],
+                    &["networkpolicies"],
+                    &["get", "create"],
+                ),
             ]
             .into_iter()
             .chain(environment_rule(&["create", "get", "list", "delete"]))
@@ -1699,7 +1704,7 @@ mod tests {
             .collect();
         let mut expected: Vec<(String, String)> = crucible_kueue_kinds()
             .into_iter()
-            .chain([("", "services")])
+            .chain([("", "services"), ("networking.k8s.io", "networkpolicies")])
             .chain(
                 cfg!(feature = "kueue-environments").then_some((ENVIRONMENT_GROUP, ENVIRONMENTS)),
             )

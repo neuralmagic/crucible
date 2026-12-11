@@ -171,6 +171,8 @@ pub enum ManifestError {
         mode: &'static str,
         reason: &'static str,
     },
+    #[error("port {port} is reserved for the SPIRE tunnel sidecar; expose another port")]
+    ExposeTunnelPort { port: u16 },
     #[error("results takes a Job, whose pods end; a {kind}'s files are not collected")]
     ResultsKind { kind: &'static str },
     #[error(
@@ -386,9 +388,13 @@ impl Normalized {
                     json!({"name": format!("tunnel-{port}"), "port": port, "targetPort": target, "protocol": "TCP"})
                 })
                 .collect(),
-            (Some(port), _) => vec![
+            (Some(port), _) => std::iter::once(
                 json!({"name": "tunnel", "port": port, "targetPort": port, "protocol": "TCP"}),
-            ],
+            )
+            .chain(self.expose.iter().map(|port| {
+                json!({"name": format!("port-{port}"), "port": port, "targetPort": port, "protocol": "TCP"})
+            }))
+            .collect(),
             (None, _) => self
                 .expose
                 .iter()
@@ -429,6 +435,73 @@ impl Normalized {
             "metadata": metadata,
             "spec": {"type": "ClusterIP", "selector": selector, "ports": ports},
         }))
+    }
+
+    /// The NetworkPolicy beside a tunneled Service, owned like it: anyone may reach the tunnel
+    /// port (its mTLS admits only the run's loop pod), the run's own workloads in the namespace
+    /// reach the exposed ports directly, and the workload's pods reach each other on any port.
+    /// None reaches the exposed ports otherwise, the pods' own addresses included.
+    pub fn network_policy(
+        &self,
+        namespace: &str,
+        labels: &crate::config::Labels,
+        owner_uid: Option<&str>,
+    ) -> Result<Option<Value>, ManifestError> {
+        let Some(tunnel) = self.tunnel_port.filter(|_| {
+            self.tunnel_backend == Some(crate::tunnel::TunnelBackend::Crucible)
+                && !self.expose.is_empty()
+        }) else {
+            return Ok(None);
+        };
+        let Some(run) = self
+            .object
+            .pointer("/metadata/labels")
+            .and_then(|l| l.get(&labels.run_id))
+            .cloned()
+        else {
+            return Err(ManifestError::ExposeTunnelUnavailable {
+                mode: "tunnel",
+                reason: "workload is missing its run-id label, so its exposed ports cannot be isolated",
+            });
+        };
+        let mut metadata = json!({
+            "name": self.name,
+            "namespace": namespace,
+            "labels": self.object.pointer("/metadata/labels").cloned().unwrap_or_else(|| json!({})),
+        });
+        if let Some(uid) = owner_uid {
+            metadata["ownerReferences"] = json!([{
+                "apiVersion": self.kind.api_version(),
+                "kind": self.kind.kind(),
+                "name": self.name,
+                "uid": uid,
+            }]);
+        }
+        let ports: Vec<Value> = self
+            .expose
+            .iter()
+            .map(|port| json!({"protocol": "TCP", "port": port}))
+            .collect();
+        Ok(Some(json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": metadata,
+            "spec": {
+                "podSelector": {"matchLabels": {
+                    (labels.workload.as_str()): self.name,
+                    (labels.run_id.as_str()): &run,
+                }},
+                "policyTypes": ["Ingress"],
+                "ingress": [
+                    {"ports": [{"protocol": "TCP", "port": tunnel}]},
+                    {"from": [{"podSelector": {"matchLabels": {(labels.run_id.as_str()): &run}}}], "ports": ports},
+                    {"from": [{"podSelector": {"matchLabels": {
+                        (labels.workload.as_str()): self.name,
+                        (labels.run_id.as_str()): &run,
+                    }}}]},
+                ],
+            },
+        })))
     }
 
     /// How long Kubernetes keeps the object after it finishes, when it is deleted then.

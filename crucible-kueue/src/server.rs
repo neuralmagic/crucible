@@ -21,6 +21,7 @@ use crucible_mcp_auth::access::AccessReview;
 use crucible_mcp_auth::kube::USER_CLAIM;
 use crucible_mcp_auth::principal::Principal;
 use k8s_openapi::api::core::v1::{Event, Node, Pod, Secret, Service};
+use k8s_openapi::api::networking::v1::NetworkPolicy;
 use kube::ResourceExt;
 use kube::api::{
     Api, DeleteParams, DynamicObject, ListParams, LogParams, Patch, PatchParams, PostParams,
@@ -116,6 +117,10 @@ pub enum ToolError {
     )]
     ServiceTaken { kind: &'static str, name: String },
     #[error(
+        "a NetworkPolicy named {name} already exists and is not this {kind}'s; delete it or pick another name"
+    )]
+    NetworkPolicyTaken { kind: &'static str, name: String },
+    #[error(
         "a Secret named {name} already exists and is not this {kind}'s, so its pods cannot pull \
          with the run's own pull secret; delete the {kind} and that Secret, or pick another name"
     )]
@@ -202,6 +207,7 @@ impl ToolError {
             | Self::HashMismatch { .. }
             | Self::Conflict { .. }
             | Self::ServiceTaken { .. }
+            | Self::NetworkPolicyTaken { .. }
             | Self::PullSecretTaken { .. }
             | Self::PullSecretGone { .. }
             | Self::EnvSecretGone { .. }
@@ -1472,6 +1478,14 @@ impl KueueMcp {
                 "connect_via".to_string(),
                 json!("CRUCIBLE_KUEUE_TUNNEL_PROXY"),
             );
+            if tunnel.backend == crate::tunnel::TunnelBackend::Crucible {
+                obj.insert(
+                    "direct_from".to_string(),
+                    json!(
+                        "this run's own workloads in the namespace, at host and ports without a proxy"
+                    ),
+                );
+            }
         }
         body
     }
@@ -1494,6 +1508,7 @@ impl KueueMcp {
         let Some(wanted) = n.service(namespace, &self.config.labels.workload, owner_uid) else {
             return Ok(None);
         };
+        self.isolate(namespace, n, owner_uid, dry_run).await?;
         let service: Service =
             serde_json::from_value(wanted).map_err(|source| KubeError::Decode {
                 what: format!("the Service of {} {}", n.kind.kind(), n.name),
@@ -1537,6 +1552,61 @@ impl KueueMcp {
         Ok(Some(self.endpoint(namespace, &n.name, &n.expose)))
     }
 
+    /// Create the NetworkPolicy that keeps a tunneled workload's exposed ports to its run's own
+    /// workloads; nothing for a workload whose ports are not tunneled.
+    async fn isolate(
+        &self,
+        namespace: &str,
+        n: &Normalized,
+        owner_uid: Option<&str>,
+        dry_run: bool,
+    ) -> Result<(), ToolError> {
+        let Some(wanted) = n.network_policy(namespace, &self.config.labels, owner_uid)? else {
+            return Ok(());
+        };
+        let policy: NetworkPolicy =
+            serde_json::from_value(wanted).map_err(|source| KubeError::Decode {
+                what: format!("the NetworkPolicy of {} {}", n.kind.kind(), n.name),
+                source,
+            })?;
+        let policies: Api<NetworkPolicy> = Api::namespaced(self.client.clone(), namespace);
+        let pp = PostParams {
+            dry_run,
+            field_manager: Some(self.config.labels.manager.to_string()),
+        };
+        match policies.create(&pp, &policy).await {
+            Ok(_) => Ok(()),
+            Err(kube::Error::Api(e)) if e.code == 409 => {
+                let existing = policies.get(&n.name).await.map_err(|source| {
+                    KubeError::api("get", format!("NetworkPolicy {}", n.name), source)
+                })?;
+                let owned = existing
+                    .metadata
+                    .owner_references
+                    .iter()
+                    .flatten()
+                    .any(|r| owner_uid == Some(r.uid.as_str()));
+                match owned {
+                    true => Ok(()),
+                    false => Err(ToolError::NetworkPolicyTaken {
+                        kind: n.kind.kind(),
+                        name: n.name.clone(),
+                    }),
+                }
+            }
+            Err(kube::Error::Api(e)) if (400..500).contains(&e.code) && e.code != 404 => {
+                Err(ToolError::Rejected {
+                    kind: "NetworkPolicy",
+                    code: e.code,
+                    message: e.message,
+                })
+            }
+            Err(source) => {
+                Err(KubeError::api("create", format!("NetworkPolicy {}", n.name), source).into())
+            }
+        }
+    }
+
     /// Where `object`'s own Service is reached, when it has one.
     async fn exposed(
         &self,
@@ -1566,6 +1636,7 @@ impl KueueMcp {
             .spec
             .iter()
             .flat_map(|spec| spec.ports.iter().flatten())
+            .filter(|port| port.name.as_deref() != Some("tunnel"))
             .filter_map(|port| u16::try_from(port.port).ok())
             .collect();
         Ok(Some(self.endpoint(namespace, name, &ports)))
