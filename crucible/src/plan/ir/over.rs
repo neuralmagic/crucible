@@ -4,12 +4,14 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::num::NonZeroU32;
 
-use serde::{Deserialize, Serialize};
+use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
+use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::plan::ir::{ItemKey, ItemKeyError, OutputRef};
+use crate::plan::ir::{ItemKey, ItemKeyError, OutputField, OutputRef, TaskName};
 
 /// What a mapped task runs over: a dependency's list field, a list the source gives, or a count.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum Over {
     Items(Vec<String>),
@@ -18,9 +20,63 @@ pub enum Over {
 }
 
 /// `repeat(N)`, whose items are "1" through "N".
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct RepeatN {
     pub repeat: NonZeroU32,
+}
+
+/// The keys an `over` table may hold, before they are read as one form.
+#[derive(Deserialize)]
+struct OverTable {
+    #[serde(default)]
+    task: Option<TaskName>,
+    #[serde(default)]
+    field: Option<OutputField>,
+    #[serde(default)]
+    repeat: Option<NonZeroU32>,
+}
+
+struct OverVisitor;
+
+impl<'de> Visitor<'de> for OverVisitor {
+    type Value = Over;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a list of items, a table with `task` and `field`, or a table with `repeat`")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Over, A::Error> {
+        Vec::<String>::deserialize(SeqAccessDeserializer::new(seq)).map(Over::Items)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Over, A::Error> {
+        let table = OverTable::deserialize(MapAccessDeserializer::new(map))?;
+        match table {
+            OverTable {
+                task: Some(task),
+                field: Some(field),
+                repeat: None,
+            } => Ok(Over::Ref(OutputRef { task, field })),
+            OverTable {
+                task: None,
+                field: None,
+                repeat: Some(repeat),
+            } => Ok(Over::Repeat(RepeatN { repeat })),
+            OverTable {
+                repeat: Some(_), ..
+            } => Err(A::Error::custom(
+                "`repeat` cannot be combined with `task` or `field`",
+            )),
+            OverTable { task: None, .. } => Err(A::Error::missing_field("task")),
+            OverTable { field: None, .. } => Err(A::Error::missing_field("field")),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Over {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Over, D::Error> {
+        deserializer.deserialize_any(OverVisitor)
+    }
 }
 
 /// Why a given list cannot name a mapped task's instances.
@@ -160,6 +216,52 @@ mod tests {
     #[test]
     fn a_zero_repeat_does_not_parse() {
         assert!(serde_json::from_str::<Over>(r#"{"repeat":0}"#).is_err());
+    }
+
+    #[test]
+    fn a_malformed_over_names_what_is_wrong_with_it() {
+        let refused = |raw: &str| {
+            serde_json::from_str::<Over>(raw)
+                .expect_err(raw)
+                .to_string()
+        };
+        for (raw, wanted) in [
+            (r#"{"task":"scan"}"#, "missing field `field`"),
+            (r#"{"field":"items"}"#, "missing field `task`"),
+            (r#"{}"#, "missing field `task`"),
+            (
+                r#"{"task":"scan","field":"items","repeat":2}"#,
+                "`repeat` cannot be combined with `task` or `field`",
+            ),
+            (r#"{"repeat":0}"#, "nonzero"),
+            (r#"{"task":"scan","field":7}"#, "invalid type: integer `7`"),
+            (r#"[1, 2]"#, "invalid type: integer `1`, expected a string"),
+            (
+                "7",
+                "expected a list of items, a table with `task` and `field`, or a table with `repeat`",
+            ),
+            (
+                r#""scan.items""#,
+                "expected a list of items, a table with `task` and `field`, or a table with `repeat`",
+            ),
+        ] {
+            let error = refused(raw);
+            assert!(error.contains(wanted), "{raw}: {error}");
+        }
+        assert_eq!(
+            serde_json::from_str::<Over>(r#"{"task":"scan","field":"items","note":"x"}"#).unwrap(),
+            reference(),
+            "an unknown key beside a reference is ignored, as it always was"
+        );
+        #[derive(Debug, serde::Deserialize)]
+        struct Holder {
+            over: Over,
+        }
+        let error = toml::from_str::<Holder>("over = { task = \"scan\" }\n")
+            .map(|holder| holder.over)
+            .expect_err("a reference without a field")
+            .to_string();
+        assert!(error.contains("missing field `field`"), "{error}");
     }
 
     #[test]

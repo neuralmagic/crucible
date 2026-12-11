@@ -13,6 +13,7 @@ use crate::plan::ir::{Declared, Emits, NEEDS_ANY, OutputRef, Stage, Task, TaskKi
 
 /// What a block runs: its body, its handlers, and how often the body runs.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Block {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task: Vec<Task>,
@@ -333,6 +334,58 @@ mod tests {
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn a_block_refuses_the_fields_of_other_kinds_by_name() {
+        for (field, value) in [
+            ("command", json!("make")),
+            ("model", json!("m")),
+            ("harness", json!("claude")),
+            ("sandbox", json!("box")),
+            ("threshold", json!(0.5)),
+            ("template", json!("done")),
+            ("k", json!(2)),
+            ("decider", json!({"kind": "output", "task": "x"})),
+            ("op", json!("measure")),
+            ("alias", json!("x")),
+            ("bogus", json!(true)),
+        ] {
+            let task = with(
+                block("search", &[], json!([command("x", &[])])),
+                json!({ field: value }),
+            );
+            let plan = json!({"version": 1, "budget": {"usd": 1.0}, "task": [task]}).to_string();
+            let error = format!(
+                "{:#}",
+                crate::plan::ir::Plan::from_json_str(&plan)
+                    .expect_err("a block kept a field of another kind")
+            );
+            assert!(
+                error.contains(&format!("unknown field `{field}`")),
+                "{field}: {error}"
+            );
+        }
+        let nested = json!({"version": 1, "budget": {"usd": 1.0}, "task": [block(
+            "outer",
+            &[],
+            json!([with(block("inner", &[], json!([command("x", &[])])), json!({"command": "make"}))]),
+        )]})
+        .to_string();
+        let error = format!(
+            "{:#}",
+            crate::plan::ir::Plan::from_json_str(&nested)
+                .expect_err("a nested block kept a field of another kind")
+        );
+        assert!(error.contains("unknown field `command`"), "{error}");
+        let toml = "version = 1\nbudget = { usd = 1.0 }\n[[task]]\nname = \"search\"\nkind = \"block\"\ncommand = \"make\"\n\
+                    [[task.task]]\nname = \"x\"\nkind = \"command\"\ncommand = \"true\"\n";
+        let error = format!(
+            "{:#}",
+            crate::plan::ir::Plan::from_toml_str(toml)
+                .expect_err("a TOML block kept a field of another kind")
+        );
+        assert!(error.contains("unknown field `command`"), "{error}");
     }
 
     #[test]
