@@ -257,6 +257,7 @@ pub(crate) fn open_decision(
     questions: &BTreeMap<QuestionId, CompiledQuestion>,
     review: Option<&str>,
     results: &BTreeMap<TaskName, TaskResult>,
+    rows: &BTreeSet<TaskName>,
     run: RunEvidence,
     clock: &Clock,
     cfg: ExecCfg<'_>,
@@ -266,7 +267,7 @@ pub(crate) fn open_decision(
             "no orchestrator takes answers for this run".to_owned(),
         ));
     };
-    let producers = file_producers(visible, t, results, cfg.files);
+    let producers = file_producers(visible, t, results, cfg.files, rows);
     let inputs = inputs_for(visible, t, results, &producers);
     let (questions, resolved) = match crate::plan::options::asked_questions(t, questions, &inputs) {
         Ok(asked) => asked,

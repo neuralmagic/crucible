@@ -463,3 +463,89 @@ fn an_exhausted_cost_ceiling_leaves_a_loop_that_cannot_spend_running() {
     assert_eq!(ran.status("search[round-2]"), Some(TaskStatus::Pass));
     assert_eq!(ran.status("search"), Some(TaskStatus::Pass));
 }
+
+#[test]
+fn a_revise_loop_in_a_round_is_staged_the_round_befores_files_under_prev() {
+    let plan = plan_of(
+        10.0,
+        json!([looping(
+            "search",
+            &[],
+            json!([
+                command("draft", &[]),
+                with(
+                    command("check", &["draft"]),
+                    json!({"revise": {"task": "draft", "max_rounds": 2}}),
+                ),
+                with(decide(&["check"]), json!({"emits_files": ["notes.md"]})),
+            ]),
+            json!({"rounds": 2}),
+        )]),
+    );
+    let mut r = ScriptRunner::new();
+    go(&mut r, "search[round-1]/decide", true);
+    go(&mut r, "search[round-2]/decide", true);
+    let captured = r.files();
+    let ran = run(
+        &plan,
+        ExecCfg {
+            files: Some(&captured),
+            ..ExecCfg::default()
+        },
+        &mut r,
+    );
+    assert_eq!(ran.status("search[round-2]/draft"), Some(TaskStatus::Pass));
+    assert!(r.staged["search[round-1]/draft"].is_empty());
+    for task in ["draft", "check"] {
+        let run = format!("search[round-2]/{task}");
+        assert_eq!(r.staged[&run], [PREV_INPUT], "{run}");
+        assert_eq!(r.sources[&run], ["search[round-1]/decide"], "{run}");
+        assert_eq!(
+            r.seen_values[&run][&TaskName::reserved(PREV_INPUT)],
+            json!({"go": true, "at": "search[round-1]/decide"}),
+            "{run}"
+        );
+    }
+}
+
+#[test]
+fn a_loop_whose_result_is_a_block_stages_that_blocks_result_under_prev() {
+    let plan = plan_of(
+        10.0,
+        json!([with(
+            looping(
+                "search",
+                &[],
+                json!([
+                    with(
+                        block(
+                            "inner",
+                            &[],
+                            json!([with(command("b", &[]), json!({"emits_files": ["b.json"]}))]),
+                        ),
+                        json!({"result": "b"}),
+                    ),
+                    decide(&["inner"]),
+                ]),
+                json!({"rounds": 2}),
+            ),
+            json!({"result": "inner"}),
+        )]),
+    );
+    let mut r = ScriptRunner::new();
+    go(&mut r, "search[round-1]/decide", true);
+    let captured = r.files();
+    run(
+        &plan,
+        ExecCfg {
+            files: Some(&captured),
+            ..ExecCfg::default()
+        },
+        &mut r,
+    );
+    assert_eq!(r.staged["search[round-2]/inner/b"], [PREV_INPUT]);
+    assert_eq!(
+        r.sources["search[round-2]/inner/b"],
+        ["search[round-1]/inner/b"]
+    );
+}

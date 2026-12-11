@@ -299,6 +299,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 questions,
                 review.as_deref(),
                 ledger.results(f)?,
+                &ledger.rows,
                 run,
                 &ledger.clock,
                 cfg,
@@ -401,7 +402,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
             let visible = ledger.visible(plan, f)?;
             let results = ledger.results(f)?;
             let frame = ledger.frame(f)?;
-            let mut producers = file_producers(&visible, t, results, cfg.files);
+            let mut producers = file_producers(&visible, t, results, cfg.files, &ledger.rows);
             let mut inputs = inputs_for(&visible, t, results, &producers);
             cfg.add_run_inputs(t, &mut inputs);
             frame.add_inputs(&mut inputs);

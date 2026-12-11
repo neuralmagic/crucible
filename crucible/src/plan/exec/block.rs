@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
 use crate::plan::exec::frame::{Body, Frame, FrameId, FrameKind};
+use crate::plan::exec::inputs::result_source;
 use crate::plan::exec::run_ledger::{RunLedger, Settles, fails_frame};
 use crate::plan::exec::schedule::{Schedule, Unit, Walk};
 use crate::plan::exec::{
@@ -256,7 +257,8 @@ fn close<'p>(
             .results
             .get(&result.name)
             .is_some_and(|r| r.status == TaskStatus::Pass);
-        prev_set(result, frame.path(&result.name), passed, ledger.files)
+        let source = result_source(t, frame.prefix.trim_end_matches('/'), &ledger.rows)?;
+        prev_set(source, passed, ledger.files)
     });
     ledger.frame_mut(f)?.open.remove(&t.name);
     let (Some(looping), Some(number)) = (looping, round) else {
@@ -347,19 +349,11 @@ fn round_task(t: &Task, round: u32) -> Task {
     }
 }
 
-fn prev_set(
-    result: &Task,
-    path: TaskName,
-    passed: bool,
-    files: Option<&CapturedFiles>,
-) -> Option<Staged> {
-    let captured = files.is_some_and(|files| files.has(&path));
-    (!result.effective_files().is_empty() && (passed || captured)).then(|| Staged {
+fn prev_set(source: Task, passed: bool, files: Option<&CapturedFiles>) -> Option<Staged> {
+    let captured = files.is_some_and(|files| files.has(&source.name));
+    (!source.emits_files.is_empty() && (passed || captured)).then(|| Staged {
         name: TaskName::reserved(PREV_INPUT),
-        task: Task {
-            name: path,
-            ..result.clone()
-        },
+        task: source,
     })
 }
 
@@ -473,12 +467,13 @@ pub(crate) fn reenter<'p>(
     };
     let files_of = |n: u32| {
         block.result_task().and_then(|result| {
-            let path = TaskName(format!("{}/{}", frame_of(n), result.name));
+            let frame = frame_of(n);
             let passed = prior
                 .results
-                .get(&path)
+                .get(&TaskName(format!("{frame}/{}", result.name)))
                 .is_some_and(|r| r.status == TaskStatus::Pass);
-            prev_set(result, path, passed, ledger.files)
+            let source = result_source(t, frame.as_str(), &ledger.rows)?;
+            prev_set(source, passed, ledger.files)
         })
     };
     let Some(row) = prior.results.get(&frame_of(begun)).cloned() else {

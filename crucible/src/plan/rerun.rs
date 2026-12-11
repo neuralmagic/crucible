@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crucible_contract::path::TaskPath;
 use crucible_contract::session::SessionEvent;
 use crucible_vcs::git_memory::TaskCommit;
 
@@ -197,6 +198,21 @@ impl Parent {
     }
 }
 
+fn captures(plan: &ValidPlan, row: &TaskName) -> bool {
+    let is_block = |template: &str| {
+        plan.by_template(template)
+            .is_some_and(|t| t.block().is_some())
+    };
+    let Ok(path) = TaskPath::parse(row.as_str(), is_block) else {
+        return false;
+    };
+    let Some(task) = plan.by_template(&path.template().to_string()) else {
+        return false;
+    };
+    let instance = path.last().key.is_some();
+    task.block().is_none() && !task.emits_files.is_empty() && task.over.is_some() == instance
+}
+
 fn root_of(path: &str) -> TaskName {
     let first = path.find(['[', '/']).unwrap_or(path.len());
     TaskName(path[..first].to_owned())
@@ -263,6 +279,16 @@ impl Rerun {
             if declares && !parent.captured(name).is_dir() {
                 return Err(RerunError::MissingEvidence(format!(
                     "captured files of {name}"
+                )));
+            }
+        }
+        for (row, r) in &self.prior.results {
+            let inside = self.reused.contains(&root_of(row.as_str()))
+                && !self.reused.contains(row)
+                && r.status == TaskStatus::Pass;
+            if inside && captures(plan, row) && !parent.captured(row).is_dir() {
+                return Err(RerunError::MissingEvidence(format!(
+                    "captured files of {row}"
                 )));
             }
         }

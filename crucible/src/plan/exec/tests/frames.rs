@@ -526,6 +526,68 @@ fn a_task_inside_a_block_stages_its_producers_under_the_names_it_reads_them_by()
 }
 
 #[test]
+fn a_block_whose_result_is_a_block_stages_the_innermost_result_from_its_last_frame() {
+    let files = json!(["out.json"]);
+    let inner = |name: &str, body: Value| with(block(name, &[], body), json!({"result": "b"}));
+    let plan = plan_of(
+        10.0,
+        json!([
+            with(
+                block(
+                    "plain",
+                    &[],
+                    json!([inner(
+                        "inner",
+                        json!([with(command("b", &[]), json!({"emits_files": files}))]),
+                    )]),
+                ),
+                json!({"result": "inner"}),
+            ),
+            with(
+                block(
+                    "outer",
+                    &[],
+                    json!([with(
+                        crate::plan::exec::tests::loops::looping(
+                            "inner",
+                            &[],
+                            json!([with(
+                                crate::plan::exec::tests::loops::decide(&[]),
+                                json!({"emits_files": files}),
+                            )]),
+                            json!({"rounds": 2}),
+                        ),
+                        json!({"result": "decide"}),
+                    )]),
+                ),
+                json!({"result": "inner"}),
+            ),
+            command("tip", &["plain", "outer"]),
+        ]),
+    );
+    let mut r = ScriptRunner::new();
+    r.outputs
+        .insert("outer/inner[round-1]/decide".into(), json!({"go": true}));
+    r.outputs
+        .insert("outer/inner[round-2]/decide".into(), json!({"go": true}));
+    let captured = r.files();
+    let ran = run(
+        &plan,
+        ExecCfg {
+            files: Some(&captured),
+            ..ExecCfg::default()
+        },
+        &mut r,
+    );
+    assert!(ran.out.valid);
+    assert_eq!(r.staged["tip"], ["plain", "outer"]);
+    assert_eq!(
+        r.sources["tip"],
+        ["plain/inner/b", "outer/inner[round-2]/decide"]
+    );
+}
+
+#[test]
 fn a_nested_capture_directory_is_one_component_and_is_dropped_on_a_skip() {
     let plan = plan_of(
         10.0,

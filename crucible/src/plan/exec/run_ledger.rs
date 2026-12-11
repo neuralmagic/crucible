@@ -1,6 +1,6 @@
 //! What a run settles as it goes: its frames, its spend and clock, and how dispatch stopped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use crate::deadline::RunCeiling;
@@ -28,6 +28,7 @@ pub(crate) struct RunLedger<'p, 'a> {
     pub(crate) files: Option<&'a CapturedFiles>,
     pub(crate) on_result: &'a mut dyn FnMut(&Task, &TaskResult),
     pub(crate) recorded: usize,
+    pub(crate) rows: BTreeSet<TaskName>,
 }
 
 /// What a recorded result settles: a node of the graph, whose failure can short-circuit the
@@ -58,6 +59,7 @@ impl<'p, 'a> RunLedger<'p, 'a> {
             files,
             on_result,
             recorded: 0,
+            rows: BTreeSet::new(),
         }
     }
 
@@ -118,6 +120,7 @@ impl<'p, 'a> RunLedger<'p, 'a> {
             files.drop(&path);
         }
         (self.on_result)(&path, &r);
+        self.rows.insert(path.name.clone());
         self.frame_mut(frame)?.results.insert(t.name.clone(), r);
         self.recorded += 1;
         if settles == Settles::Node && failed && t.required && t.stage == Stage::Iteration {

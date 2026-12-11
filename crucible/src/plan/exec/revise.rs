@@ -239,7 +239,7 @@ impl<'p> ReviseFrame<'p> {
             Ok(()) => {
                 let is_target = t.name != reviewer.name;
                 let visible = ledger.visible(plan, parent)?;
-                let mut producers = file_producers(&visible, t, view, ledger.files);
+                let mut producers = file_producers(&visible, t, view, ledger.files, &ledger.rows);
                 let review = frame.named(reviewer).into_owned();
                 let review_files = is_target
                     && self.verdict.is_some()
@@ -250,6 +250,7 @@ impl<'p> ReviseFrame<'p> {
                         task: review,
                     });
                 }
+                producers.extend(frame.prev_files.clone());
                 let staged: Vec<&Staged> = producers.iter().collect();
                 let run = frame.named(t);
                 match runner.stage(&run, &staged) {

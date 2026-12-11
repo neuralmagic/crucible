@@ -485,3 +485,63 @@ fn a_nested_task_carries_a_definition_digest_that_its_root_block_covers() {
         "a nested dependent's digest follows its dependency"
     );
 }
+
+#[test]
+fn a_rerun_that_reuses_a_block_needs_the_captured_sets_of_the_tasks_inside_it() {
+    let plan = plan_of(
+        10.0,
+        json!([
+            with(
+                block(
+                    "search",
+                    &[],
+                    json!([
+                        with(command("a", &[]), json!({"emits_files": ["a.json"]})),
+                        with(
+                            command("m", &["a"]),
+                            json!({"over": ["x"], "emits_files": ["m.json"]}),
+                        ),
+                        with(
+                            command("b", &["a"]),
+                            json!({"revise": {"task": "a", "max_rounds": 2}}),
+                        ),
+                    ]),
+                ),
+                json!({"result": "a"}),
+            ),
+            command("tip", &["search"]),
+        ]),
+    );
+    let first = run(&plan, ExecCfg::default(), &mut ScriptRunner::new());
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("session.jsonl"), with_shutdown(&first.log)).unwrap();
+    let start =
+        crate::plan::resume::RunStart::begin("parent", "abc".into(), "tree".into(), &plan, None);
+    crate::plan::rerun::write_git_memory(dir.path(), &start, &[], &[]).unwrap();
+    let parent = crate::plan::rerun::ParentDir::read(dir.path()).unwrap();
+    let rerun = crate::plan::rerun::plan(&plan, &parent.parent, &["tip".into()]).unwrap();
+    assert!(rerun.reused.contains(&TaskName::from("search")));
+    let missing = |rerun: &crate::plan::rerun::Rerun| match rerun.evidence(&plan, &parent) {
+        Err(crate::plan::rerun::RerunError::MissingEvidence(what)) => Some(what),
+        Err(other) => panic!("{other}"),
+        Ok(_) => None,
+    };
+    let captured = crate::plan::files::CapturedFiles::new(dir.path());
+    assert_eq!(
+        missing(&rerun).as_deref(),
+        Some("captured files of search/a")
+    );
+    std::fs::create_dir_all(captured.dir(&"search/a".into())).unwrap();
+    assert_eq!(
+        missing(&rerun).as_deref(),
+        Some("captured files of search/m[x]"),
+        "an instance inside a block owes its set; a revise round row and a mapped node do not"
+    );
+    std::fs::create_dir_all(captured.dir(&"search/m[x]".into())).unwrap();
+    assert_eq!(missing(&rerun), None);
+    let state = tempfile::tempdir().unwrap();
+    rerun.restore_captured(&parent, state.path()).unwrap();
+    let restored = crate::plan::files::CapturedFiles::new(state.path());
+    assert!(restored.has(&"search/a".into()));
+    assert!(restored.has(&"search/m[x]".into()));
+}

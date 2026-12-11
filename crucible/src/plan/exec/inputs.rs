@@ -33,6 +33,7 @@ pub(crate) fn file_producers(
     t: &Task,
     results: &BTreeMap<TaskName, TaskResult>,
     files: Option<&CapturedFiles>,
+    rows: &BTreeSet<TaskName>,
 ) -> Vec<Staged> {
     let epilogue = t.stage == Stage::Epilogue;
     let contributes = |node: &Task, source: &TaskName, r: &TaskResult| match r.status {
@@ -59,13 +60,20 @@ pub(crate) fn file_producers(
                 .iter()
                 .filter(|(name, _)| name.is_instance_of(&p.name))
             {
-                let instance = Task {
-                    name: TaskName(format!("{prefix}{name}")),
-                    over: None,
-                    max_fanout: None,
-                    when: None,
-                    revise: None,
-                    ..p.clone()
+                let row = format!("{prefix}{name}");
+                let instance = match p.block() {
+                    Some(_) => match result_source(p, &row, rows) {
+                        Some(task) => task,
+                        None => continue,
+                    },
+                    None => Task {
+                        name: TaskName(row),
+                        over: None,
+                        max_fanout: None,
+                        when: None,
+                        revise: None,
+                        ..p.clone()
+                    },
                 };
                 if contributes(p, &instance.name, r) {
                     producers.push(Staged {
@@ -76,10 +84,16 @@ pub(crate) fn file_producers(
             }
         } else if let Some(r) = results.get(&p.name) {
             let task = match p.block() {
-                Some(_) => match block_source(prefix, results, p) {
-                    Some(task) => task,
-                    None => continue,
-                },
+                Some(_) => {
+                    let frame = match last_round(results, &p.name) {
+                        Some(round) => TaskName::round(&p.name, round),
+                        None => p.name.clone(),
+                    };
+                    match result_source(p, &format!("{prefix}{frame}"), rows) {
+                        Some(task) => task,
+                        None => continue,
+                    }
+                }
                 None if prefix.is_empty() => p.clone(),
                 None => Task {
                     name: TaskName(format!("{prefix}{}", p.name)),
@@ -97,20 +111,37 @@ pub(crate) fn file_producers(
     producers
 }
 
-pub(crate) fn block_source(
-    prefix: &str,
-    results: &BTreeMap<TaskName, TaskResult>,
-    block: &Task,
-) -> Option<Task> {
+pub(crate) fn result_source(block: &Task, frame: &str, rows: &BTreeSet<TaskName>) -> Option<Task> {
     let result = block.block()?.result_task()?;
-    let frame = match last_round(results, &block.name) {
-        Some(round) => TaskName::round(&block.name, round),
-        None => block.name.clone(),
+    if result.over.is_some() {
+        return None;
+    }
+    let path = format!("{frame}/{}", result.name);
+    let Some(inner) = result.block() else {
+        return Some(Task {
+            name: TaskName(path),
+            ..result.clone()
+        });
     };
-    Some(Task {
-        name: TaskName(format!("{prefix}{frame}/{}", result.name)),
-        ..result.clone()
-    })
+    let frame = match inner.looping {
+        Some(_) => {
+            let first = TaskName(format!("{path}[round-"));
+            let last = rows
+                .range(first.clone()..)
+                .take_while(|row| row.as_str().starts_with(first.as_str()))
+                .filter_map(|row| {
+                    row.as_str()
+                        .strip_prefix(first.as_str())?
+                        .strip_suffix(']')?
+                        .parse::<u32>()
+                        .ok()
+                })
+                .max()?;
+            format!("{path}[round-{last}]")
+        }
+        None => path,
+    };
+    result_source(result, &frame, rows)
 }
 
 pub(crate) fn last_round(

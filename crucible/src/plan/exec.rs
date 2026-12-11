@@ -441,6 +441,7 @@ pub fn execute(
             .map(|(name, r)| (name, r.clone()))
             .collect();
         ledger.spent = prior.spent_usd();
+        ledger.rows = prior.results.keys().cloned().collect();
         ledger.replay(plan, prior, cfg.early_completion)?;
         if ledger.spent > ledger.budget {
             ledger.halt(RunHalt::Budget)?;
