@@ -47,6 +47,14 @@ claude-install:
     claude plugin marketplace add ./editors/claude-code
     claude plugin install crucible-lsp@crucible
 
+# Remove build artifacts, including the nested workspaces that keep their own target dir.
+clean:
+    cargo clean
+    cargo clean --manifest-path crucible-desktop/Cargo.toml
+    cargo clean --manifest-path crucible-kueue-py/Cargo.toml
+    cargo clean --manifest-path examples/report/ui/report/Cargo.toml
+    cargo clean --manifest-path examples/stack/ui/stack/Cargo.toml
+
 # Build the whole Rust workspace, the scored loop included.
 build-loop:
     cd crucible-controller/ui && bun install --frozen-lockfile && bun run build
