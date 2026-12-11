@@ -1,0 +1,358 @@
+//! One execution of a list of tasks, and the human-decided routes parked in it.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::plan::exec::inputs::{file_producers, inputs_for};
+use crate::plan::exec::revise::ReviseFrame;
+use crate::plan::exec::{Clock, Completion, ExecCfg, TaskResult};
+use crate::plan::ir::limits::{PREV_INPUT, ROUND_INPUT};
+use crate::plan::ir::scope::ListId;
+use crate::plan::ir::{ITEM_INPUT, ItemKey, Task, TaskName, ValidPlan};
+use crate::plan::machine::{BlockedReason, TaskEvent, TaskMachine};
+use crucible_contract::TransportCause;
+use crucible_contract::decision::{CompiledQuestion, Question, QuestionId};
+use crucible_contract::decision_request::{OpenRequest, RunEvidence};
+use crucible_contract::session::TaskStatus;
+
+/// Where a frame sits in its run's arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FrameId(pub(crate) usize);
+
+pub(crate) const ROOT: FrameId = FrameId(0);
+
+/// One execution of a list of tasks: the root list for the whole run, or a revise loop's body.
+pub(crate) struct Frame<'p> {
+    pub(crate) parent: Option<FrameId>,
+    pub(crate) prefix: String,
+    pub(crate) list: ListId,
+    pub(crate) kind: FrameKind<'p>,
+    pub(crate) results: BTreeMap<TaskName, TaskResult>,
+    pub(crate) machines: BTreeMap<TaskName, TaskMachine>,
+    // Human-decided routes waiting on their requests, by route: request id and when it was last
+    // polled. A parked route is neither dispatchable nor settled, so its dependents wait while
+    // everything independent of it keeps dispatching.
+    pub(crate) parked: BTreeMap<TaskName, Parked>,
+    pub(crate) failed: Option<TaskName>,
+    pub(crate) concluded: Option<Completion>,
+    pub(crate) item: Option<ItemKey>,
+    pub(crate) round: Option<u32>,
+    pub(crate) prev: Option<Value>,
+}
+
+/// What a frame runs.
+pub(crate) enum FrameKind<'p> {
+    Root,
+    Revise(Box<ReviseFrame<'p>>),
+}
+
+impl<'p> Frame<'p> {
+    pub(crate) fn root() -> Self {
+        Frame {
+            parent: None,
+            prefix: String::new(),
+            list: ListId::Root,
+            kind: FrameKind::Root,
+            results: BTreeMap::new(),
+            machines: BTreeMap::new(),
+            parked: BTreeMap::new(),
+            failed: None,
+            concluded: None,
+            item: None,
+            round: None,
+            prev: None,
+        }
+    }
+
+    pub(crate) fn revise(parent: FrameId, outer: &Frame<'_>, state: ReviseFrame<'p>) -> Self {
+        Frame {
+            parent: Some(parent),
+            prefix: outer.prefix.clone(),
+            list: outer.list.clone(),
+            kind: FrameKind::Revise(Box::new(state)),
+            results: outer.results.clone(),
+            item: outer.item.clone(),
+            round: outer.round,
+            prev: outer.prev.clone(),
+            ..Frame::root()
+        }
+    }
+
+    pub(crate) fn add_inputs(&self, inputs: &mut BTreeMap<TaskName, Value>) {
+        if let Some(item) = &self.item {
+            inputs.insert(
+                TaskName::reserved(ITEM_INPUT),
+                Value::String(item.to_string()),
+            );
+        }
+        if let Some(round) = self.round {
+            inputs.insert(TaskName::reserved(ROUND_INPUT), Value::from(round));
+        }
+        if let Some(prev) = &self.prev {
+            inputs.insert(TaskName::reserved(PREV_INPUT), prev.clone());
+        }
+    }
+
+    pub(crate) fn task<'a>(&self, plan: &'a ValidPlan, name: &TaskName) -> Option<&'a Task> {
+        plan.list(&self.list)?.iter().find(|t| &t.name == name)
+    }
+}
+
+/// A human-decided route waiting on its request.
+pub(crate) struct Parked {
+    id: String,
+    polled: Instant,
+    /// The questions as the request asked them, each dynamic choice over its resolved options.
+    questions: BTreeMap<QuestionId, Question>,
+    choices: BTreeMap<QuestionId, Vec<String>>,
+    resolved: crate::plan::options::Resolved,
+}
+
+pub(crate) enum Opened {
+    Parked(Parked),
+    Settled(TaskResult),
+}
+
+/// The state machine event a settled human-decided route reports.
+pub(crate) fn settled_event(r: &TaskResult) -> TaskEvent {
+    match r.status {
+        TaskStatus::Pass => TaskEvent::Passed,
+        TaskStatus::Transport => TaskEvent::TransportExhausted,
+        TaskStatus::Blocked => r
+            .blocked
+            .as_ref()
+            .map_or(TaskEvent::Failed, BlockedReason::event),
+        _ => TaskEvent::Failed,
+    }
+}
+
+/// Open a human-decided route's request. A request already answered (a resumed run whose answer
+/// landed while it was down) settles at once; an open one parks the route.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_decision(
+    plan: &ValidPlan,
+    t: &Task,
+    questions: &BTreeMap<QuestionId, CompiledQuestion>,
+    review: Option<&str>,
+    results: &BTreeMap<TaskName, TaskResult>,
+    run: RunEvidence,
+    clock: &Clock,
+    cfg: ExecCfg<'_>,
+) -> Opened {
+    let Some(desk) = cfg.decisions else {
+        return Opened::Settled(decision_failed(
+            "no orchestrator takes answers for this run".to_owned(),
+        ));
+    };
+    let producers = file_producers(plan, t, results, cfg.files);
+    let inputs = inputs_for(plan, t, results, &producers);
+    let (questions, resolved) = match crate::plan::options::asked_questions(t, questions, &inputs) {
+        Ok(asked) => asked,
+        Err(note) => return Opened::Settled(decision_failed(note)),
+    };
+    let dependencies = t
+        .depends_on
+        .iter()
+        .filter_map(|dep| {
+            let r = results.get(dep)?;
+            Some((
+                dep.clone(),
+                crate::plan::decide::Dependency {
+                    status: r.status.as_str(),
+                    passed: r.status == TaskStatus::Pass,
+                    output: r.output.as_ref(),
+                },
+            ))
+        })
+        .collect();
+    let captured =
+        |task: &Task, declared: &str| cfg.files.and_then(|files| files.read(&task.name, declared));
+    let evidence = match crate::plan::decide::build_evidence(crate::plan::decide::EvidenceInputs {
+        plan,
+        route: t,
+        questions: &questions,
+        dependencies: &dependencies,
+        captured: &captured,
+        run,
+        review,
+        max_bytes: crate::plan::decide::evidence_limit(),
+    }) {
+        Ok(evidence) => evidence,
+        Err(note) => return Opened::Settled(decision_failed(note)),
+    };
+    let evidence_digest = match evidence.digest() {
+        Ok(digest) => digest,
+        Err(e) => return Opened::Settled(decision_failed(e.to_string())),
+    };
+    let remaining = cfg
+        .wall_clock
+        .map(|ceiling| ceiling.saturating_sub(clock.elapsed()));
+    let timeout = match (t.timeout.map(|t| t.get()), remaining) {
+        (Some(declared), Some(left)) => declared.min(left),
+        (Some(declared), None) => declared,
+        (None, Some(left)) => left,
+        (None, None) => DECISION_TIMEOUT_UNBOUNDED,
+    };
+    let choices = evidence.choices.clone();
+    let request = OpenRequest {
+        task: t.name.0.clone(),
+        questions: questions.clone(),
+        evidence,
+        evidence_digest,
+        timeout_secs: timeout.as_secs().max(1),
+    };
+    let mut last = String::new();
+    for attempt in 0..=cfg.transport_retries {
+        if attempt > 0 {
+            std::thread::sleep(desk.interval());
+        }
+        match desk.open(&request) {
+            Ok(state) => {
+                return match crate::plan::decide::settle(&questions, &choices, &resolved, &state) {
+                    Some(settled) => Opened::Settled(decided(settled)),
+                    None => Opened::Parked(Parked {
+                        id: state.id,
+                        polled: Instant::now(),
+                        questions,
+                        choices,
+                        resolved,
+                    }),
+                };
+            }
+            Err(e) => last = e,
+        }
+    }
+    Opened::Settled(TaskResult {
+        status: TaskStatus::Transport,
+        attempts: cfg.transport_retries + 1,
+        cost_usd: 0.0,
+        output: None,
+        note: Some(format!("opening the decision request: {last}")),
+        fanout: None,
+        blocked: None,
+        transport: Some(TransportCause::Orchestrator),
+        repairs: Vec::new(),
+    })
+}
+
+/// Poll a parked route at most once per interval. An unreachable orchestrator neither answers
+/// nor expires the request: the route stays parked and the next poll tries again.
+pub(crate) fn poll_decision(
+    t: &Task,
+    parked: &mut BTreeMap<TaskName, Parked>,
+    cfg: ExecCfg<'_>,
+    interval: Duration,
+) -> Option<TaskResult> {
+    let p = parked.get_mut(&t.name)?;
+    if p.polled.elapsed() < interval {
+        return None;
+    }
+    p.polled = Instant::now();
+    let state = cfg.decisions?.poll(&p.id).ok()?;
+    crate::plan::decide::settle(&p.questions, &p.choices, &p.resolved, &state).map(decided)
+}
+
+/// A human-decided route's result for how its request settled.
+fn decided(settled: crate::plan::decide::Settled) -> TaskResult {
+    match settled {
+        crate::plan::decide::Settled::Pass(output) => TaskResult {
+            status: TaskStatus::Pass,
+            attempts: 1,
+            cost_usd: 0.0,
+            output: Some(output),
+            note: None,
+            fanout: None,
+            blocked: None,
+            transport: None,
+            repairs: Vec::new(),
+        },
+        crate::plan::decide::Settled::Fail(note) => decision_failed(note),
+    }
+}
+
+pub(crate) fn decision_failed(note: String) -> TaskResult {
+    TaskResult {
+        status: TaskStatus::Fail,
+        attempts: 1,
+        cost_usd: 0.0,
+        output: None,
+        note: Some(note),
+        fanout: None,
+        blocked: None,
+        transport: None,
+        repairs: Vec::new(),
+    }
+}
+
+/// A human-decided route's timeout in a run with no wall-clock ceiling and none declared.
+const DECISION_TIMEOUT_UNBOUNDED: Duration = Duration::from_secs(7 * 24 * 3600);
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use crate::plan::exec::frame::Frame;
+    use crate::plan::ir::block::Section;
+    use crate::plan::ir::limits::{PREV_INPUT, ROUND_INPUT};
+    use crate::plan::ir::scope::ListId;
+    use crate::plan::ir::scope::tests::{block, command, plan};
+    use crate::plan::ir::{ITEM_INPUT, ItemKey, TaskName};
+
+    #[test]
+    fn the_root_frame_adds_no_inputs() {
+        let mut inputs = BTreeMap::from([(TaskName::from("a"), json!(1))]);
+        Frame::root().add_inputs(&mut inputs);
+        assert_eq!(inputs, BTreeMap::from([(TaskName::from("a"), json!(1))]));
+    }
+
+    #[test]
+    fn a_frame_hands_its_item_round_and_prev_to_each_task_in_it() {
+        let frame = Frame {
+            item: Some(ItemKey::new("cfg-a").unwrap()),
+            round: Some(3),
+            prev: Some(json!({"go": true})),
+            ..Frame::root()
+        };
+        let mut inputs = BTreeMap::from([(TaskName::reserved(ITEM_INPUT), json!("stale"))]);
+        frame.add_inputs(&mut inputs);
+        assert_eq!(
+            inputs,
+            BTreeMap::from([
+                (TaskName::reserved(ITEM_INPUT), json!("cfg-a")),
+                (TaskName::reserved(ROUND_INPUT), json!(3)),
+                (TaskName::reserved(PREV_INPUT), json!({"go": true})),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_frame_finds_only_the_tasks_of_its_own_list() {
+        let valid = plan(json!([
+            command("seed", &[]),
+            block("search", &["seed"], json!([command("a", &[])])),
+        ]))
+        .validate()
+        .unwrap();
+        let root = Frame::root();
+        let body = Frame {
+            list: ListId::Block {
+                path: "search".into(),
+                section: Section::Task,
+            },
+            ..Frame::root()
+        };
+        let named = |frame: &Frame<'_>, name: &str| {
+            frame
+                .task(&valid, &TaskName::from(name))
+                .map(|t| t.name.0.clone())
+        };
+        assert_eq!(named(&root, "search").as_deref(), Some("search"));
+        assert_eq!(named(&root, "a"), None);
+        assert_eq!(named(&body, "a").as_deref(), Some("a"));
+        assert_eq!(named(&body, "seed"), None);
+    }
+}
