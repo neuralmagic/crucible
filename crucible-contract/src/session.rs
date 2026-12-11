@@ -427,6 +427,7 @@ pub enum TransportCause {
     Orchestrator,
     Preempted,
     /// A transport failure this engine does not classify further.
+    #[serde(other)]
     Other,
 }
 
@@ -846,7 +847,7 @@ pub fn decode(line: &str) -> Option<SessionEvent> {
 
 #[cfg(test)]
 mod tests {
-    use super::encode_agent;
+    use crate::session::encode_agent;
 
     #[test]
     fn encode_agent_is_the_owned_agent_envelope_byte_for_byte() {
@@ -864,9 +865,9 @@ mod tests {
         );
     }
 
-    use super::*;
     use crate::event::{ModelUsage, RawStream, Tokens};
     use crate::identity::{ComponentIdentity, RigIdentity};
+    use crate::session::*;
 
     /// A task run (and a skipped-baseline codegen run) has no finite best/baseline; those
     /// lines carry `null` and must still decode instead of being silently dropped.
@@ -1567,6 +1568,19 @@ mod tests {
             serde_json::from_str::<TransportCause>("\"preempted\"").unwrap(),
             TransportCause::Preempted
         );
+    }
+
+    #[test]
+    fn a_transport_cause_this_reader_does_not_know_reads_as_other() {
+        assert_eq!(
+            serde_json::from_str::<TransportCause>("\"evicted\"").unwrap(),
+            TransportCause::Other
+        );
+        let line = r#"{"v":1,"kind":"task_result","task":"scan","status":"transport","plan_version":1,"task_kind":"command","iter":0,"digest":"","job":"","attempts":1,"cost_usd":0.0,"note":"","transport":"evicted","secs":0.0,"trace_id":"","span_id":""}"#;
+        let Some(SessionEvent::TaskResult { transport, .. }) = decode(line) else {
+            panic!("not a task result: {line}");
+        };
+        assert_eq!(transport, Some(TransportCause::Other));
     }
 
     #[test]
