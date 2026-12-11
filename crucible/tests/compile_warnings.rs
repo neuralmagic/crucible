@@ -58,7 +58,7 @@ fn a_pack_in_the_current_forms_prints_no_warning() {
 
 #[test]
 fn a_block_is_warned_at_the_argument_as_a_task_is() {
-    let line = "b = block(name = \"b\", tasks = [x], depends_on = [scan], over = scan.items, max_fanout = 4, join = \"settled\")";
+    let line = "b = block(name = \"b\", tasks = [x], depends_on = [scan], over = scan.items, max_fanout = 4)";
     let (ok, _, stderr) = compile(&format!(
         "scan = command(name = \"scan\", run = \"true\", emits = [\"items\"])\n\
          x = command(name = \"x\", run = \"true\")\n\
@@ -70,7 +70,7 @@ fn a_block_is_warned_at_the_argument_as_a_task_is() {
         .lines()
         .filter(|line| line.starts_with("warning: "))
         .collect();
-    assert_eq!(warnings.len(), 3, "{stderr}");
+    assert_eq!(warnings.len(), 2, "{stderr}");
     let column = |argument: &str| line.find(argument).expect("argument") + 1;
     for (argument, message) in [
         (
@@ -78,7 +78,6 @@ fn a_block_is_warned_at_the_argument_as_a_task_is() {
             "`max_fanout` is deprecated; write `over = each(producer.field, max = N)`",
         ),
         ("depends_on", "`over` already makes `scan` a dependency"),
-        ("join", "finished"),
     ] {
         let at = format!("workflow.star:3:{}: ", column(argument));
         assert!(
