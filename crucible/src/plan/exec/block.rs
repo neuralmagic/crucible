@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::diagram::IllegalTransition;
 use crate::plan::exec::frame::{Body, Frame, FrameId, FrameKind};
 use crate::plan::exec::inputs::result_source;
+use crate::plan::exec::items;
 use crate::plan::exec::run_ledger::{RunLedger, Settles, fails_frame};
 use crate::plan::exec::schedule::{Schedule, Unit, Walk};
 use crate::plan::exec::{
@@ -19,24 +20,27 @@ use crate::plan::files::CapturedFiles;
 use crate::plan::ir::block::{Block, Loop, Section};
 use crate::plan::ir::limits::PREV_INPUT;
 use crate::plan::ir::scope::ListId;
-use crate::plan::ir::{Stage, Task, TaskName, ValidPlan};
+use crate::plan::ir::{ItemKey, Stage, Task, TaskName, ValidPlan};
 use crate::plan::machine::{BlockedReason, TaskEvent};
 use crate::plan::task_runner::Staged;
 use crucible_contract::session::{SessionEvent, TaskStatus};
 
 /// Whether a frame starts anew, writing its start, or is entered again on resume.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Start {
+pub(crate) enum Start {
     Fresh,
     Resumed,
 }
 
-/// The frame of a block a start opens: a loop's round, the round before's output and files, and
-/// when the loop's first round began.
-struct Opening {
-    round: Option<u32>,
-    prev: Option<(Value, Option<Staged>)>,
-    first: Option<jiff::Timestamp>,
+/// The frame of a block a start opens: a loop's round or a mapped block's item, the round
+/// before's output and files, when the loop's first round began, and what an item reads.
+#[derive(Default)]
+pub(crate) struct Opening {
+    pub(crate) round: Option<u32>,
+    pub(crate) item: Option<ItemKey>,
+    pub(crate) prev: Option<(Value, Option<Staged>)>,
+    pub(crate) first: Option<jiff::Timestamp>,
+    pub(crate) outer: Option<BTreeMap<TaskName, TaskResult>>,
 }
 
 /// What a settled round decides the next one on.
@@ -58,8 +62,12 @@ pub(crate) fn open<'p>(
     let Some(block) = t.block() else {
         return Ok(Walk::On);
     };
+    let refused = unsupported(block);
+    if t.over.is_some() && refused.is_none() {
+        return items::open(schedule, f, t, ledger, dispatch);
+    }
     ledger.machine(f, &t.name)?.advance(TaskEvent::Dispatched)?;
-    if let Some(why) = unsupported(t, block) {
+    if let Some(why) = refused {
         let note = format!(
             "{} {why}, which this engine does not run",
             ledger.frame(f)?.path(&t.name)
@@ -75,17 +83,14 @@ pub(crate) fn open<'p>(
     }
     let opening = Opening {
         round: block.looping.as_ref().map(|_| 1),
-        prev: None,
-        first: None,
+        ..Opening::default()
     };
-    let child = start(schedule, f, t, opening, Start::Fresh, ledger)?;
-    enter(schedule, f, t, child, ledger, dispatch)
+    start(schedule, f, t, opening, Start::Fresh, ledger)?;
+    enter(schedule, f, t, ledger, dispatch)
 }
 
-fn unsupported(t: &Task, block: &Block) -> Option<&'static str> {
-    if t.over.is_some() {
-        Some("is mapped")
-    } else if !block.catch.is_empty() {
+fn unsupported(block: &Block) -> Option<&'static str> {
+    if !block.catch.is_empty() {
         Some("declares catch")
     } else if !block.ensure.is_empty() {
         Some("declares ensure")
@@ -98,10 +103,21 @@ pub(crate) fn enter<'p>(
     schedule: &Schedule<'p, '_>,
     f: FrameId,
     t: &'p Task,
-    mut child: FrameId,
     ledger: &mut RunLedger<'p, '_>,
     dispatch: &mut Vec<Unit<'p>>,
 ) -> Result<Walk, IllegalTransition> {
+    if t.over.is_some() {
+        return items::enter(schedule, f, t, ledger, dispatch);
+    }
+    let Some(&first) = ledger
+        .frame(f)?
+        .open
+        .get(&t.name)
+        .and_then(|open| open.first())
+    else {
+        return Ok(Walk::On);
+    };
+    let mut child = first;
     loop {
         if schedule.walk(child, ledger, dispatch)? == Walk::Stop {
             return Ok(Walk::Stop);
@@ -116,7 +132,7 @@ pub(crate) fn enter<'p>(
     }
 }
 
-fn finished(plan: &ValidPlan, frame: &Frame<'_>) -> bool {
+pub(crate) fn finished(plan: &ValidPlan, frame: &Frame<'_>) -> bool {
     frame.parked.is_empty()
         && (frame.concluded.is_some()
             || (frame.open.is_empty()
@@ -125,7 +141,7 @@ fn finished(plan: &ValidPlan, frame: &Frame<'_>) -> bool {
                     .all(|t| frame.results.contains_key(&t.name))))
 }
 
-fn start<'p>(
+pub(crate) fn start<'p>(
     schedule: &Schedule<'p, '_>,
     f: FrameId,
     t: &'p Task,
@@ -136,9 +152,10 @@ fn start<'p>(
     let (plan, cfg) = (schedule.plan, schedule.cfg);
     let id = FrameId(ledger.frames.len());
     let parent = ledger.frame(f)?;
-    let name = match opening.round {
-        Some(n) => TaskName::round(&t.name, n),
-        None => t.name.clone(),
+    let name = match (opening.round, &opening.item) {
+        (Some(n), _) => TaskName::round(&t.name, n),
+        (None, Some(key)) => TaskName::instance(&t.name, key),
+        (None, None) => t.name.clone(),
     };
     let path = parent.path(&name);
     let list = ListId::Block {
@@ -147,8 +164,10 @@ fn start<'p>(
     };
     let tasks = plan.list(&list).unwrap_or_default();
     let own: BTreeSet<&TaskName> = tasks.iter().map(|t| &t.name).collect();
-    let results: BTreeMap<TaskName, TaskResult> = parent
-        .results
+    let results: BTreeMap<TaskName, TaskResult> = opening
+        .outer
+        .as_ref()
+        .unwrap_or(&parent.results)
         .iter()
         .filter(|(name, _)| !own.contains(&name.node()))
         .map(|(name, r)| (name.clone(), r.clone()))
@@ -170,7 +189,7 @@ fn start<'p>(
         list,
         kind: FrameKind::Body(Body { block: t, first }),
         results,
-        item: parent.item.clone(),
+        item: opening.item.clone().or_else(|| parent.item.clone()),
         round: opening.round.or(parent.round),
         prev,
         prev_files,
@@ -188,11 +207,16 @@ fn start<'p>(
             },
         );
     }
-    if opening.round.is_some() {
+    if opening.round.is_some() || opening.item.is_some() {
         ledger.machine(f, &name)?.advance(TaskEvent::Dispatched)?;
     }
     ledger.frames.push(frame);
-    ledger.frame_mut(f)?.open.insert(t.name.clone(), id);
+    ledger
+        .frame_mut(f)?
+        .open
+        .entry(t.name.clone())
+        .or_default()
+        .push(id);
     Ok(id)
 }
 
@@ -242,12 +266,8 @@ fn close<'p>(
     let r = settled(schedule.plan, block, child, frame);
     let looping = block.looping.as_ref();
     let again = looping.is_some_and(|l| {
-        l.again.holds(
-            frame
-                .results
-                .get(&l.again.task)
-                .and_then(|r| r.output.as_ref()),
-        )
+        l.again
+            .holds(passed_output(frame.results.get(&l.again.task)))
     });
     let concluded = frame.concluded.is_some();
     let first = frame.body().and_then(|body| body.first);
@@ -288,11 +308,22 @@ fn close<'p>(
         round: Some(number + 1),
         prev: Some((r.output.clone().unwrap_or(Value::Null), prev_files)),
         first,
+        ..Opening::default()
     };
     start(schedule, f, t, opening, Start::Fresh, ledger).map(Some)
 }
 
-fn settled(plan: &ValidPlan, block: &Block, id: FrameId, frame: &Frame<'_>) -> TaskResult {
+fn passed_output(r: Option<&TaskResult>) -> Option<&Value> {
+    r.filter(|r| r.status == TaskStatus::Pass)
+        .and_then(|r| r.output.as_ref())
+}
+
+pub(crate) fn settled(
+    plan: &ValidPlan,
+    block: &Block,
+    id: FrameId,
+    frame: &Frame<'_>,
+) -> TaskResult {
     let tasks: Vec<&Task> = plan.topo_of(&frame.list).collect();
     let failing: Vec<(&Task, &TaskResult)> = tasks
         .iter()
@@ -335,7 +366,7 @@ fn settled(plan: &ValidPlan, block: &Block, id: FrameId, frame: &Frame<'_>) -> T
     }
 }
 
-fn settled_event(status: TaskStatus) -> TaskEvent {
+pub(crate) fn settled_event(status: TaskStatus) -> TaskEvent {
     match status {
         TaskStatus::Pass => TaskEvent::Passed,
         _ => TaskEvent::Failed,
@@ -421,6 +452,9 @@ pub(crate) fn resumed(
     let Some(prior) = schedule.cfg.prior else {
         return Ok(false);
     };
+    if t.over.is_some() {
+        return items::resumed(prior, f, t, ledger);
+    }
     let first = match t.block().and_then(|block| block.looping.as_ref()) {
         Some(_) => TaskName::round(&t.name, 1),
         None => t.name.clone(),
@@ -438,15 +472,13 @@ pub(crate) fn reenter<'p>(
     let (Some(prior), Some(block)) = (schedule.cfg.prior, t.block()) else {
         return Ok(Walk::On);
     };
+    if t.over.is_some() {
+        return items::open(schedule, f, t, ledger, dispatch);
+    }
     ledger.machine(f, &t.name)?.advance(TaskEvent::Dispatched)?;
     let Some(looping) = &block.looping else {
-        let opening = Opening {
-            round: None,
-            prev: None,
-            first: None,
-        };
-        let child = start(schedule, f, t, opening, Start::Resumed, ledger)?;
-        return enter(schedule, f, t, child, ledger, dispatch);
+        start(schedule, f, t, Opening::default(), Start::Resumed, ledger)?;
+        return enter(schedule, f, t, ledger, dispatch);
     };
     let parent = ledger.frame(f)?;
     let frame_of = |n: u32| parent.path(&TaskName::round(&t.name, n));
@@ -481,17 +513,17 @@ pub(crate) fn reenter<'p>(
             round: Some(begun),
             prev: (begun > 1).then(|| (output_of(begun - 1), files_of(begun - 1))),
             first,
+            ..Opening::default()
         };
-        let child = start(schedule, f, t, opening, Start::Resumed, ledger)?;
-        return enter(schedule, f, t, child, ledger, dispatch);
+        start(schedule, f, t, opening, Start::Resumed, ledger)?;
+        return enter(schedule, f, t, ledger, dispatch);
     };
     let prefix = format!("{}/", frame_of(begun));
-    let again = looping.again.holds(
+    let again = looping.again.holds(passed_output(
         prior
             .results
-            .get(&TaskName(format!("{prefix}{}", looping.again.task)))
-            .and_then(|r| r.output.as_ref()),
-    );
+            .get(&TaskName(format!("{prefix}{}", looping.again.task))),
+    ));
     let tasks = schedule
         .plan
         .list(&ListId::Block {
@@ -523,7 +555,8 @@ pub(crate) fn reenter<'p>(
         round: Some(begun + 1),
         prev: Some(prev),
         first,
+        ..Opening::default()
     };
-    let child = start(schedule, f, t, opening, Start::Fresh, ledger)?;
-    enter(schedule, f, t, child, ledger, dispatch)
+    start(schedule, f, t, opening, Start::Fresh, ledger)?;
+    enter(schedule, f, t, ledger, dispatch)
 }

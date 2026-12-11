@@ -549,3 +549,36 @@ fn a_loop_whose_result_is_a_block_stages_that_blocks_result_under_prev() {
         ["search[round-1]/inner/b"]
     );
 }
+
+#[test]
+fn again_never_holds_on_a_task_that_did_not_pass() {
+    let plan = plan_of(
+        10.0,
+        json!([looping(
+            "search",
+            &[],
+            json!([command("work", &[]), advisory(decide(&["work"]))]),
+            json!({"rounds": 3}),
+        )]),
+    );
+    let mut r = ScriptRunner::new();
+    r.on("search[round-1]/decide", 1, failing_go, 0.0);
+    let ran = run(&plan, ExecCfg::default(), &mut r);
+    assert_eq!(
+        ran.names(),
+        [
+            "search[round-1]/work",
+            "search[round-1]/decide",
+            "search[round-1]",
+            "search",
+        ]
+    );
+    assert_eq!(ran.status("search[round-1]/decide"), Some(TaskStatus::Fail));
+}
+
+fn failing_go() -> AttemptOutcome {
+    AttemptOutcome::Fail {
+        note: "measured".into(),
+        output: Some(json!({"go": true})),
+    }
+}

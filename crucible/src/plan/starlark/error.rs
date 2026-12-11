@@ -609,11 +609,6 @@ pub enum CompileError {
     #[error("max_fanout = {got} is outside 1..={MAX_FANOUT_CEILING}")]
     FanoutOutOfRange { got: i32 },
     #[error(
-        "task {task:?} maps over {reference} without a width; write `over = each({reference}, \
-         max = N)`. A fan-out states how wide it may get before it runs, not after"
-    )]
-    OverWithoutFanout { task: String, reference: String },
-    #[error(
         "task {task:?} maps over a list and resumes session {session:?}. Instances of a \
          shared-workspace node run one at a time, and resuming one named session from each of \
          them interleaves a single transcript."

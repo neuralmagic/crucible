@@ -40,7 +40,6 @@ pub(crate) fn fanout_items(
                 .map_err(|error| error.to_string());
         }
     };
-    let bound = node.max_fanout.unwrap_or(0) as usize;
     // A failure keeps its output, and a list read off a failed discovery is not a list.
     let produced = results
         .get(&reference.task)
@@ -52,7 +51,9 @@ pub(crate) fn fanout_items(
         .ok_or_else(|| format!("{reference} is absent from what {} emitted", reference.task))?
         .as_array()
         .ok_or_else(|| format!("{reference} is not a list"))?;
-    if list.len() > bound {
+    if let Some(bound) = node.max_fanout
+        && list.len() > bound as usize
+    {
         return Err(format!(
             "{reference} has {} items; max_fanout is {bound}. A discovery that returns more than \
              expected is a fact about the discovery, not a licence to run wider",
@@ -175,7 +176,7 @@ pub(crate) fn per_element_deps(visible: &Visible<'_>, t: &Task) -> BTreeSet<Task
 
 /// The status of `d` as instance `key` of a mapped task sees it: an aligned dependency's
 /// instance for the same key, read as blocked when it has none unless its node was not taken.
-fn status_for_instance(
+pub(crate) fn status_for_instance(
     d: &TaskName,
     key: &ItemKey,
     results: &BTreeMap<TaskName, TaskResult>,
@@ -194,7 +195,7 @@ fn status_for_instance(
 
 /// What instance `key` of mapped `t` settles as without dispatch, read against the instances of
 /// its aligned dependencies for the same key. `None` when it runs.
-fn instance_gate(
+pub(crate) fn instance_gate(
     t: &Task,
     key: &ItemKey,
     results: &BTreeMap<TaskName, TaskResult>,
@@ -549,9 +550,11 @@ pub(crate) fn dispatch_node(
                         Some((r, event))
                     }
                     _ => {
-                        if let Some((files, bad)) =
-                            route_files(node, Some(key), &per_element, staged, cfg.files)
-                        {
+                        let read_as = |d: &TaskName| match per_element.contains(d) {
+                            true => TaskName::instance(d, key),
+                            false => d.clone(),
+                        };
+                        if let Some((files, bad)) = route_files(node, &read_as, staged, cfg.files) {
                             inputs.insert(TaskName::reserved(FILES_INPUT), files);
                             unparsed.insert(instance.name.clone(), bad);
                         }

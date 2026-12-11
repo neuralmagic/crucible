@@ -720,6 +720,48 @@ mod tests {
     }
 
     #[test]
+    fn mapped_block() {
+        let plan = plan_of(
+            10.0,
+            json!([
+                with(
+                    command("seed", &[]),
+                    json!({"emits": {"items": "list"}, "emits_files": ["seed.json"]}),
+                ),
+                advisory(with(
+                    block(
+                        "each",
+                        &["seed"],
+                        json!([
+                            with(command("a", &["seed"]), json!({"emits_files": ["a.json"]})),
+                            with(command("b", &["a"]), json!({"isolation": "worktree"})),
+                        ]),
+                    ),
+                    json!({"over": {"task": "seed", "field": "items"}, "result": "a"}),
+                )),
+                advisory(with(command("tip", &["each"]), json!({"join": "passed"}))),
+            ]),
+        );
+        let mut r = ScriptRunner::new();
+        r.outputs
+            .insert("seed".into(), json!({"items": ["x", "y"]}));
+        r.outputs.insert("each[x]/a".into(), json!({"n": 1}));
+        r.outputs.insert("each[y]/a".into(), json!({"n": 2}));
+        r.on("each[y]/b", 1, broken, 0.0);
+        let files = r.files();
+        check(
+            "block-mapped",
+            &plan,
+            &any_substrate(),
+            ExecCfg {
+                files: Some(&files),
+                ..ExecCfg::default()
+            },
+            &mut r,
+        );
+    }
+
+    #[test]
     fn resume_partway_through_a_fanout() {
         resume_from("resume-mid-fanout", "audit[beta]", |_| {});
     }

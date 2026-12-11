@@ -362,13 +362,7 @@ pub(crate) fn check_task(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
     match (&t.over, t.max_fanout) {
         (None, None) => {}
         (None, Some(_)) => return Err(PlanError::FanoutWithoutOver { task: task() }),
-        (Some(Over::Ref(reference)), None) => {
-            return Err(PlanError::OverWithoutFanout {
-                task: task(),
-                reference: reference.to_string(),
-            });
-        }
-        (Some(Over::Ref(reference)), Some(width)) => {
+        (Some(Over::Ref(reference)), width) => {
             if !t.depends_on.contains(&reference.task) {
                 return Err(PlanError::OverNotADependency {
                     task: task(),
@@ -409,7 +403,9 @@ pub(crate) fn check_task(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
                     });
                 }
             }
-            if width == 0 || width > MAX_FANOUT_CEILING {
+            if let Some(width) = width
+                && (width == 0 || width > MAX_FANOUT_CEILING)
+            {
                 return Err(PlanError::FanoutOutOfRange {
                     task: task(),
                     got: width,

@@ -658,7 +658,7 @@ fn a_frame_start_is_journaled_before_anything_in_the_frame_starts() {
 }
 
 #[test]
-fn a_mapped_block_or_one_with_handlers_fails_with_a_refusal_and_runs_nothing() {
+fn a_block_with_handlers_fails_with_a_refusal_and_runs_nothing() {
     let plan = plan_of(
         10.0,
         json!([
@@ -669,6 +669,10 @@ fn a_mapped_block_or_one_with_handlers_fails_with_a_refusal_and_runs_nothing() {
             advisory(with(
                 block("cleaned", &[], json!([command("b", &[])])),
                 json!({"ensure": [command("tidy", &[])]}),
+            )),
+            advisory(with(
+                block("mapped", &[], json!([command("c", &[])])),
+                json!({"over": ["x"], "ensure": [command("tidy", &[])]}),
             )),
         ]),
     );
@@ -684,7 +688,12 @@ fn a_mapped_block_or_one_with_handlers_fails_with_a_refusal_and_runs_nothing() {
         note("cleaned").as_deref(),
         Some("cleaned declares ensure, which this engine does not run")
     );
+    assert_eq!(
+        note("mapped").as_deref(),
+        Some("mapped declares ensure, which this engine does not run")
+    );
     assert_eq!(ran.status("guarded"), Some(TaskStatus::Fail));
+    assert_eq!(ran.status("mapped"), Some(TaskStatus::Fail));
 }
 
 #[test]
@@ -757,4 +766,123 @@ fn an_unrunnable_task_required_through_every_enclosing_block_truncates_the_plan(
     );
     assert!(r.dispatched.is_empty());
     assert!(!ran.out.valid);
+}
+
+fn gated_blocks() -> ValidPlan {
+    let when = |field: &str, is: &[&str]| match is {
+        [] => json!({"task": "probe", "field": field}),
+        _ => json!({"task": "probe", "field": field, "is": is}),
+    };
+    plan_of(
+        10.0,
+        json!([
+            emitting(
+                command("probe", &[]),
+                json!({"go": "boolean", "area": "string"})
+            ),
+            with(
+                block("on", &["probe"], json!([command("a", &[])])),
+                json!({"when": when("go", &[])}),
+            ),
+            with(
+                block("named", &["probe"], json!([command("b", &[])])),
+                json!({"when": when("area", &["sched"])}),
+            ),
+            with(
+                block("other", &["probe"], json!([command("c", &[])])),
+                json!({"when": when("area", &["gpu", "net"])}),
+            ),
+            block(
+                "inside",
+                &["probe"],
+                json!([
+                    with(command("d", &["probe"]), json!({"when": when("go", &[])})),
+                    command("e", &[]),
+                ]),
+            ),
+            with(
+                block(
+                    "empty",
+                    &["probe"],
+                    json!([with(
+                        emitting(command("r", &["probe"]), json!({"go": "boolean"})),
+                        json!({"when": when("area", &["gpu"])}),
+                    )]),
+                ),
+                json!({"result": "r"}),
+            ),
+            with(
+                command("tip", &["empty"]),
+                json!({"when": {"task": "empty", "field": "go"}}),
+            ),
+        ]),
+    )
+}
+
+#[test]
+fn a_field_predicate_gates_a_block_and_a_task_inside_one() {
+    let plan = gated_blocks();
+    let mut r = ScriptRunner::new();
+    r.outputs
+        .insert("probe".into(), json!({"go": true, "area": "sched"}));
+    let ran = run(&plan, ExecCfg::default(), &mut r);
+    assert_eq!(
+        dispatched(&r),
+        ["probe", "on/a", "named/b", "inside/d", "inside/e"]
+    );
+    assert_eq!(ran.status("other"), Some(TaskStatus::NotTaken));
+    assert!(!ran.names().contains(&"other/c"));
+    assert_eq!(ran.status("empty/r"), Some(TaskStatus::NotTaken));
+    assert_eq!(ran.status("empty"), Some(TaskStatus::Pass));
+    assert_eq!(
+        ran.status("tip"),
+        Some(TaskStatus::NotTaken),
+        "a block whose result was not taken has no field to read"
+    );
+    assert!(ran.out.valid);
+
+    let mut r = ScriptRunner::new();
+    r.outputs
+        .insert("probe".into(), json!({"go": false, "area": "net"}));
+    let ran = run(&plan, ExecCfg::default(), &mut r);
+    assert_eq!(dispatched(&r), ["probe", "other/c", "inside/e"]);
+    assert_eq!(ran.status("on"), Some(TaskStatus::NotTaken));
+    assert_eq!(ran.status("named"), Some(TaskStatus::NotTaken));
+    assert_eq!(ran.status("inside/d"), Some(TaskStatus::NotTaken));
+    assert_eq!(ran.status("inside"), Some(TaskStatus::Pass));
+    let started: Vec<String> = ran
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            SessionEvent::FrameStarted { task, .. } => Some(task),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started, ["other", "inside", "empty"]);
+}
+
+#[test]
+fn a_field_predicate_on_a_failed_producer_never_holds() {
+    let plan = plan_of(
+        10.0,
+        json!([
+            advisory(emitting(command("probe", &[]), json!({"go": "boolean"}))),
+            advisory(with(
+                block("on", &["probe"], json!([command("a", &[])])),
+                json!({"when": {"task": "probe", "field": "go"}, "join": "finished"}),
+            )),
+        ]),
+    );
+    let mut r = ScriptRunner::new();
+    r.on("probe", 1, failing_go, 0.0);
+    let ran = run(&plan, ExecCfg::default(), &mut r);
+    assert_eq!(dispatched(&r), ["probe"]);
+    assert_eq!(ran.status("on"), Some(TaskStatus::NotTaken));
+}
+
+fn failing_go() -> AttemptOutcome {
+    AttemptOutcome::Fail {
+        note: "measured".into(),
+        output: Some(json!({"go": true})),
+    }
 }

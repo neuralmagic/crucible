@@ -2146,7 +2146,7 @@ fn imply_dependencies(task: &mut Task, state: &CompileState) {
     }
 }
 
-/// A fan-out states its width before it runs. Checked here, where the task is whole, rather
+/// A fan-out's session and width. Checked here, where the task is whole, rather
 /// than at plan validation, so the diagnostic carries the source location the constructor was
 /// written at.
 fn check_fanout(task: &Task) -> Result<()> {
@@ -2155,11 +2155,7 @@ fn check_fanout(task: &Task) -> Result<()> {
         (None, Some(_)) => Err(CompileError::FanoutWithoutOver {
             task: task.name.0.clone(),
         }),
-        (Some(reference), None) => Err(CompileError::OverWithoutFanout {
-            task: task.name.0.clone(),
-            reference: reference.to_string(),
-        }),
-        (Some(_), Some(_)) => {
+        (Some(_), _) => {
             if let Some(session) = &task.session {
                 return Err(CompileError::OverWithSession {
                     task: task.name.0.clone(),
@@ -7026,20 +7022,23 @@ workflow(type = "playbook", tasks = [discover, audit])
         let _ = std::fs::remove_dir_all(&pack);
     }
 
-    /// A fan-out reads its items from a dependency, and says how wide it may get before it runs.
     #[test]
     fn a_fanout_declares_its_width() {
         let pack = temp_pack("over-coherence");
-        let cases = [
-            (
-                "depends_on = [discover],\n    over = discover.targets",
-                "without a width",
-            ),
-            (
-                "depends_on = [discover],\n    max_fanout = 4",
-                "without \"over\"",
-            ),
-        ];
+        let unbounded = "discover = command(name = \"discover\", run = \"./f.sh\", emits = [\"targets\"])\naudit = agent(\n    name = \"audit\",\n    prompt = \"p\",\n    depends_on = [discover],\n    over = discover.targets,\n)\nworkflow(type = \"playbook\", tasks = [discover, audit])\n";
+        let compiled = compile_source(unbounded, &pack.join("workflow.star"), &pack)
+            .unwrap_or_else(|e| panic!("{}", crate::errors::report(&e)));
+        let audit = compiled
+            .workflow
+            .tasks
+            .iter()
+            .find(|t| t.name.0 == "audit")
+            .unwrap();
+        assert_eq!(audit.max_fanout, None);
+        let cases = [(
+            "depends_on = [discover],\n    max_fanout = 4",
+            "without \"over\"",
+        )];
         for (clause, expected) in cases {
             let source = format!(
                 "discover = command(name = \"discover\", run = \"./f.sh\", emits = [\"targets\"])\naudit = agent(\n    name = \"audit\",\n    prompt = \"p\",\n    {clause},\n)\nworkflow(type = \"playbook\", tasks = [discover, audit])\n"

@@ -3709,16 +3709,15 @@ emits = ["lines"]
                 producer: "discover".into(),
             }
         );
-        assert_eq!(
-            refuse(vec![
-                emitting("discover", &[], &["targets"]),
-                mapped(Some(targets.clone()), None, &["discover"]),
-            ]),
-            PlanError::OverWithoutFanout {
-                task: "audit".into(),
-                reference: "discover.targets".into(),
-            }
-        );
+        let unbounded = serde_json::to_string(&plan(vec![
+            emitting("discover", &[], &["targets"]),
+            mapped(Some(targets.clone()), None, &["discover"]),
+        ]))
+        .unwrap();
+        Plan::from_json_str(&unbounded)
+            .unwrap()
+            .validate()
+            .expect("a fan-out over a producer may omit max_fanout");
         assert_eq!(
             refuse(vec![agent("a", &[]), mapped(None, Some(4), &["a"])]),
             PlanError::FanoutWithoutOver {

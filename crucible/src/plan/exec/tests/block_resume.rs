@@ -545,3 +545,98 @@ fn a_rerun_that_reuses_a_block_needs_the_captured_sets_of_the_tasks_inside_it() 
     assert!(restored.has(&"search/a".into()));
     assert!(restored.has(&"search/m[x]".into()));
 }
+
+fn mapped() -> ValidPlan {
+    plan_of(
+        10.0,
+        json!([
+            with(
+                block(
+                    "each",
+                    &[],
+                    json!([command("x", &[]), command("y", &["x"])])
+                ),
+                json!({"over": ["a", "b", "c"], "result": "y"}),
+            ),
+            command("tip", &["each"]),
+        ]),
+    )
+}
+
+fn mapped_runner() -> ScriptRunner {
+    let mut r = ScriptRunner::new();
+    for key in ["a", "b", "c"] {
+        r.outputs
+            .insert(format!("each[{key}]/y"), json!({ "from": key }));
+    }
+    r
+}
+
+#[test]
+fn a_run_cut_mid_fanout_enters_each_begun_item_again_and_dispatches_only_what_is_left() {
+    let plan = mapped();
+    let first = run(&plan, ExecCfg::default(), &mut mapped_runner());
+    let prior = fold(&cut_after(&first.log, row("each[b]/x")), &plan);
+    assert_eq!(
+        prior
+            .frames
+            .keys()
+            .map(TaskName::as_str)
+            .collect::<Vec<_>>(),
+        ["each[a]", "each[b]", "each[c]"]
+    );
+    let mut r = mapped_runner();
+    let ran = resume(&plan, &prior, &mut r, false);
+    assert_eq!(
+        dispatched(&r),
+        ["each[b]/y", "each[c]/x", "each[c]/y", "tip"]
+    );
+    assert_eq!(
+        ran.names(),
+        [
+            "each[b]/y",
+            "each[b]",
+            "each[c]/x",
+            "each[c]/y",
+            "each[c]",
+            "each",
+            "tip"
+        ]
+    );
+    assert!(frames_started(&ran).is_empty());
+    assert_eq!(
+        r.seen_values["each[b]/y"][&TaskName::reserved(crate::plan::ir::ITEM_INPUT)],
+        json!("b")
+    );
+    assert_eq!(
+        r.seen_values["tip"][&TaskName::from("each")]["outputs"],
+        json!({"a": {"from": "a"}, "b": {"from": "b"}, "c": {"from": "c"}})
+    );
+    assert_eq!(
+        ran.out.results[&TaskName::from("each")],
+        first.out.results[&TaskName::from("each")]
+    );
+}
+
+#[test]
+fn a_run_cut_after_the_first_item_began_starts_the_rest_anew() {
+    let plan = mapped();
+    let first = run(&plan, ExecCfg::default(), &mut mapped_runner());
+    let prior = fold(&cut_after(&first.log, frame("each[a]")), &plan);
+    let mut r = mapped_runner();
+    let ran = resume(&plan, &prior, &mut r, false);
+    assert_eq!(frames_started(&ran), ["each[b]", "each[c]"]);
+    assert_eq!(
+        dispatched(&r),
+        [
+            "each[a]/x",
+            "each[a]/y",
+            "each[b]/x",
+            "each[b]/y",
+            "each[c]/x",
+            "each[c]/y",
+            "tip"
+        ]
+    );
+    assert!(ran.out.valid);
+}

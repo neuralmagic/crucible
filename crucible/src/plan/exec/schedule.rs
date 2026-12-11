@@ -195,8 +195,8 @@ impl<'p, 'c> Schedule<'p, 'c> {
         if concluded && t.stage == Stage::Iteration {
             return Ok(Walk::On);
         }
-        if let Some(&child) = frame.open.get(&t.name) {
-            return block::enter(self, f, t, child, ledger, dispatch);
+        if frame.open.contains_key(&t.name) {
+            return block::enter(self, f, t, ledger, dispatch);
         }
         if t.block().is_some() && block::resumed(self, f, t, ledger)? {
             return block::reenter(self, f, t, ledger, dispatch);
@@ -481,7 +481,9 @@ impl<'p, 'c> Schedule<'p, 'c> {
         ledger: &mut RunLedger<'p, '_>,
     ) -> Result<(), IllegalTransition> {
         let cfg = self.cfg;
-        let unparsed = match route_files(t, None, &BTreeSet::new(), &producers, cfg.files) {
+        let visible = ledger.visible(self.plan, f)?;
+        let read_as = |d: &TaskName| visible.read_as(d);
+        let unparsed = match route_files(t, &read_as, &producers, cfg.files) {
             Some((files, unparsed)) => {
                 inputs.insert(TaskName::reserved(FILES_INPUT), files);
                 unparsed

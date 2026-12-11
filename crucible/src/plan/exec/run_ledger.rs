@@ -149,6 +149,7 @@ impl<'p, 'a> RunLedger<'p, 'a> {
                 list: f.list.clone(),
                 block: f.body().map(|body| body.block),
                 prefix: f.prefix.clone(),
+                item: f.item.clone(),
             });
         }
         Ok(Visible::new(plan, levels))

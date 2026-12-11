@@ -154,11 +154,6 @@ pub enum PlanError {
         reference: String,
         producer: String,
     },
-    #[error(
-        "task {task:?} maps over {reference} without max_fanout; a fan-out states how wide it \
-         may get before it runs, not after"
-    )]
-    OverWithoutFanout { task: String, reference: String },
     #[error("task {task:?} declares max_fanout without `over`; there is nothing to bound")]
     FanoutWithoutOver { task: String },
     #[error("task {task:?}: max_fanout = {got} is outside 1..={MAX_FANOUT_CEILING}")]

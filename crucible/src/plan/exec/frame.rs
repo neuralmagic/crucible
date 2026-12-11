@@ -11,7 +11,7 @@ use crate::plan::exec::revise::ReviseFrame;
 use crate::plan::exec::{Clock, Completion, ExecCfg, TaskResult};
 use crate::plan::ir::limits::{PREV_INPUT, ROUND_INPUT};
 use crate::plan::ir::scope::ListId;
-use crate::plan::ir::{ITEM_INPUT, ItemKey, Task, TaskName, ValidPlan};
+use crate::plan::ir::{ITEM_INPUT, ItemKey, Task, TaskName, ValidPlan, aligned};
 use crate::plan::machine::{BlockedReason, TaskEvent, TaskMachine};
 use crate::plan::task_runner::Staged;
 use crucible_contract::TransportCause;
@@ -44,7 +44,7 @@ pub(crate) struct Frame<'p> {
     pub(crate) round: Option<u32>,
     pub(crate) prev: Option<Value>,
     pub(crate) prev_files: Option<Staged>,
-    pub(crate) open: BTreeMap<TaskName, FrameId>,
+    pub(crate) open: BTreeMap<TaskName, Vec<FrameId>>,
 }
 
 /// What a frame runs.
@@ -154,6 +154,7 @@ pub(crate) struct Level<'p> {
     pub(crate) list: ListId,
     pub(crate) block: Option<&'p Task>,
     pub(crate) prefix: String,
+    pub(crate) item: Option<ItemKey>,
 }
 
 impl<'p> Visible<'p> {
@@ -183,6 +184,34 @@ impl<'p> Visible<'p> {
 
     pub(crate) fn get(&self, name: &TaskName) -> Option<&'p Task> {
         self.found(name).map(|(t, _)| t)
+    }
+
+    pub(crate) fn narrowed(&self, name: &TaskName) -> Option<&ItemKey> {
+        let mut through: Vec<&Level<'p>> = Vec::new();
+        for level in &self.levels {
+            if let Some(t) = self
+                .plan
+                .list(&level.list)
+                .and_then(|list| list.iter().find(|t| &t.name == name))
+            {
+                return through
+                    .iter()
+                    .find(|passed| passed.block.is_some_and(|block| aligned(block, t)))
+                    .and_then(|passed| passed.item.as_ref());
+            }
+            if !level.block?.depends_on.contains(name) {
+                return None;
+            }
+            through.push(level);
+        }
+        None
+    }
+
+    pub(crate) fn read_as(&self, d: &TaskName) -> TaskName {
+        match self.narrowed(d) {
+            Some(key) => TaskName::instance(d, key),
+            None => d.clone(),
+        }
     }
 
     pub(crate) fn path(&self, name: &TaskName) -> TaskName {

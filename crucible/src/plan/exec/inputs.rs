@@ -7,9 +7,7 @@ use serde_json::Value;
 use crate::plan::exec::frame::Visible;
 use crate::plan::exec::{PlanExit, TaskResult};
 use crate::plan::files::CapturedFiles;
-use crate::plan::ir::{
-    Decider, ItemKey, Join, PARAMS_INPUT, Stage, Task, TaskKind, TaskName, ValidPlan,
-};
+use crate::plan::ir::{Decider, Join, PARAMS_INPUT, Stage, Task, TaskKind, TaskName, ValidPlan};
 use crate::plan::task_runner::Staged;
 use crucible_contract::session::TaskStatus;
 
@@ -50,35 +48,42 @@ pub(crate) fn file_producers(
         .tasks_topo()
         .filter(|p| epilogue && p.stage == Stage::Iteration)
         .map(|p| (p, ""));
+    let instance = |p: &Task, row: String| match p.block() {
+        Some(_) => result_source(p, &row, rows),
+        None => Some(Task {
+            name: TaskName(row),
+            over: None,
+            max_fanout: None,
+            when: None,
+            revise: None,
+            ..p.clone()
+        }),
+    };
     let mut producers: Vec<Staged> = Vec::new();
     for (p, prefix) in main_graph.chain(visible.ancestors(t)) {
         if p.effective_files().is_empty() {
             continue;
         }
-        if p.over.is_some() {
+        if let Some(key) = visible.narrowed(&p.name) {
+            let name = TaskName::instance(&p.name, key);
+            if let Some(r) = results.get(&p.name)
+                && let Some(task) = instance(p, format!("{prefix}{name}"))
+                && contributes(p, &task.name, r)
+            {
+                producers.push(Staged { name, task });
+            }
+        } else if p.over.is_some() {
             for (name, r) in results
                 .iter()
                 .filter(|(name, _)| name.is_instance_of(&p.name))
             {
-                let row = format!("{prefix}{name}");
-                let instance = match p.block() {
-                    Some(_) => match result_source(p, &row, rows) {
-                        Some(task) => task,
-                        None => continue,
-                    },
-                    None => Task {
-                        name: TaskName(row),
-                        over: None,
-                        max_fanout: None,
-                        when: None,
-                        revise: None,
-                        ..p.clone()
-                    },
+                let Some(task) = instance(p, format!("{prefix}{name}")) else {
+                    continue;
                 };
-                if contributes(p, &instance.name, r) {
+                if contributes(p, &task.name, r) {
                     producers.push(Staged {
                         name: name.clone(),
-                        task: instance,
+                        task,
                     });
                 }
             }
@@ -219,7 +224,8 @@ fn dependency_inputs(
     t.depends_on
         .iter()
         .filter_map(|d| {
-            let mapped = visible.get(d).is_some_and(|t| t.over.is_some());
+            let mapped =
+                visible.get(d).is_some_and(|t| t.over.is_some()) && visible.narrowed(d).is_none();
             let entry = settled_node_entry(mapped, d, results, staged)?;
             Some((d.clone(), Value::Object(entry)))
         })
@@ -299,8 +305,7 @@ pub(crate) fn main_graph_outcome(
 /// staged for it, and the files that did not parse. `None` for a task that reads no files.
 pub(crate) fn route_files(
     t: &Task,
-    key: Option<&ItemKey>,
-    per_element: &BTreeSet<TaskName>,
+    read_as: &dyn Fn(&TaskName) -> TaskName,
     staged: &[Staged],
     captured: Option<&CapturedFiles>,
 ) -> Option<(Value, Vec<String>)> {
@@ -317,10 +322,7 @@ pub(crate) fn route_files(
     let mut by_task = serde_json::Map::new();
     let mut unparsed = Vec::new();
     for d in &t.depends_on {
-        let producer = match key {
-            Some(key) if per_element.contains(d) => TaskName::instance(d, key),
-            _ => d.clone(),
-        };
+        let producer = read_as(d);
         let Some(staged) = staged.iter().find(|p| p.name == producer) else {
             continue;
         };

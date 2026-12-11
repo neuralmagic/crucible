@@ -50,6 +50,7 @@ mod fanout;
 mod frame;
 mod halt;
 mod inputs;
+mod items;
 mod revise;
 mod run_ledger;
 pub mod runnable;
@@ -578,6 +579,7 @@ pub fn row_task(plan: &ValidPlan, name: &TaskName) -> Option<Task> {
             .and_then(Task::block)
             .map(|block| block.looping.as_ref())
     };
+    let mapped = |template: &str| plan.by_template(template).is_some_and(|t| t.over.is_some());
     let path = TaskPath::parse(name.as_str(), |template| looping(template).is_some()).ok()?;
     let (list, prefix) = match path.parent() {
         None => (ListId::Root, String::new()),
@@ -586,9 +588,9 @@ pub fn row_task(plan: &ValidPlan, name: &TaskName) -> Option<Task> {
             for component in parent.components() {
                 above.push_str(&component.name);
                 let loops = looping(&above)?;
-                match (&component.key, loops) {
-                    (None, None) => {}
-                    (Some(Key::Round(n)), Some(l))
+                match (&component.key, loops, mapped(&above)) {
+                    (None, None, false) | (Some(_), None, true) => {}
+                    (Some(Key::Round(n)), Some(l), false)
                         if l.rounds.is_none_or(|max| *n <= max.get()) => {}
                     _ => return None,
                 }
@@ -929,6 +931,7 @@ mod tests {
     mod frames;
     mod golden;
     mod loops;
+    mod mapped;
     mod stops;
 
     use crate::deadline::{Bound, Deadline};
@@ -1007,6 +1010,7 @@ mod tests {
         outputs: BTreeMap<String, Value>,
         /// The deadline every dispatch was handed, in order.
         deadlines: Vec<(String, Option<Deadline>)>,
+        batches: Vec<Vec<String>>,
     }
 
     impl ScriptRunner {
@@ -1024,6 +1028,7 @@ mod tests {
                 runs: Vec::new(),
                 outputs: BTreeMap::new(),
                 deadlines: Vec::new(),
+                batches: Vec::new(),
             }
         }
         /// The run's captured files, under this runner's own state directory.
@@ -1052,6 +1057,21 @@ mod tests {
     }
 
     impl TaskRunner for ScriptRunner {
+        fn run_many(
+            &mut self,
+            batch: &[BatchItem<'_>],
+            admission: &Admission,
+        ) -> Vec<Result<Attempt, Refusal>> {
+            self.batches
+                .push(batch.iter().map(|b| b.task.name.0.clone()).collect());
+            batch
+                .iter()
+                .map(|b| {
+                    admission.run(b, |lane| self.run(b.task, b.attempt, &b.inputs, Some(lane)))
+                })
+                .collect()
+        }
+
         fn stage(&mut self, task: &Task, producers: &[&Staged]) -> Result<(), String> {
             self.staged.insert(
                 task.name.0.clone(),
