@@ -567,9 +567,12 @@ kubectl -n "$BC_NS" get job bc-cancel-done >/dev/null 2>&1 ||
 wait_for 90 "the cancelled run pod to disappear" no_run_objects
 pass "[BC] cancelling a run deletes its active buildit Job and preserves its completed Job"
 
-bc_apply_job bc-orphan-active crucible-run-bc-orphan "sleep 300"
+stop_controller
+
 bc_apply_job bc-orphan-done crucible-run-bc-orphan "true"
 kubectl -n "$BC_NS" wait --for=condition=complete job/bc-orphan-done --timeout=90s >/dev/null
+bc_apply_job bc-orphan-active crucible-run-bc-orphan "sleep 300"
+start_controller "$WORK/profile-buildit.toml"
 wait_for 90 "BuilditSweep to reap the orphaned active buildit Job" bc_job_gone bc-orphan-active
 kubectl -n "$BC_NS" get job bc-orphan-done >/dev/null 2>&1 ||
     fail "[BC] BuilditSweep deleted the completed buildit Job bc-orphan-done"
