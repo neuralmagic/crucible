@@ -334,6 +334,12 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
             s.stroke.hex(),
             s.text.hex()
         ));
+        source.push_str(&format!(
+            "  classDef block_{class} fill:{},stroke:{},color:{}\n",
+            s.fill.alpha(0.18).hex(),
+            s.stroke.alpha(0.65).hex(),
+            s.text.hex()
+        ));
     }
     for kind in crucible_contract::calls::CallKind::ALL {
         if kind.presentation().nodes != crucible_contract::calls::NodeLook::Jobs {
@@ -455,7 +461,11 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
                     .map(|(_, field)| clean(field))
             };
             let over = field(&task.over);
-            let mut labels: Vec<String> = over.iter().map(|f| format!("each .{f}")).collect();
+            let mut labels: Vec<String> = if task.is_block() {
+                Vec::new()
+            } else {
+                over.iter().map(|f| format!("each .{f}")).collect()
+            };
             labels.extend(
                 task.keyed
                     .iter()
@@ -726,7 +736,9 @@ fn state_class(state: TaskState) -> Option<&'static str> {
         TaskState::Pending => return None,
         TaskState::Running(_) => "running",
         TaskState::Settled(status) if status.passed() => "pass",
-        TaskState::Settled(TaskStatus::Skipped | TaskStatus::NotTaken) => "skipped",
+        TaskState::Settled(TaskStatus::Skipped | TaskStatus::NotTaken | TaskStatus::Blocked) => {
+            "skipped"
+        }
         TaskState::Settled(_) => "fail",
     })
 }
@@ -775,10 +787,6 @@ fn block_title(task: &TaskView) -> String {
         };
         parts.push(format!("repeat \u{d7}{n}"));
     }
-    match task.state() {
-        TaskState::Pending => {}
-        state => parts.push(state.label().replace('_', " ")),
-    }
     parts.join(" \u{b7} ")
 }
 
@@ -814,6 +822,13 @@ impl Emitter<'_, '_> {
                     _ => body.push(c),
                 }
             }
+            let last_body = body.last().copied().map(|c| {
+                if self.tasks[c].is_block() {
+                    format!("b{c}")
+                } else {
+                    format!("t{c}")
+                }
+            });
             for c in body {
                 self.emit_task(c, indent + 2);
             }
@@ -824,6 +839,11 @@ impl Emitter<'_, '_> {
                     self.emit_task(c, indent + 4);
                 }
                 self.source.push_str(&format!("{pad}  end\n"));
+                if let Some(anchor) = &last_body {
+                    self.source
+                        .push_str(&format!("{pad}  {anchor} -.-> b{i}_catch\n"));
+                    self.edge += 1;
+                }
             }
             if !ensure.is_empty() {
                 self.source
@@ -832,8 +852,17 @@ impl Emitter<'_, '_> {
                     self.emit_task(c, indent + 4);
                 }
                 self.source.push_str(&format!("{pad}  end\n"));
+                if let Some(anchor) = &last_body {
+                    self.source
+                        .push_str(&format!("{pad}  {anchor} -.-> b{i}_ensure\n"));
+                    self.edge += 1;
+                }
             }
             self.source.push_str(&format!("{pad}end\n"));
+            if let Some(class) = state_class(task.state()) {
+                self.classes
+                    .push((format!("b{i}"), format!("block_{class}")));
+            }
             return;
         }
         let named = graph_call::label(task, self.shown.targets.call(task, None))
@@ -1936,25 +1965,27 @@ mod tests {
         contains_all(
             &out,
             &[
-                "  subgraph b1 [\"search \u{b7} loop step.go 3/5 \u{b7} pass\"]\n",
+                "  subgraph b1 [\"search \u{b7} loop step.go 3/5\"]\n",
                 "    t5[\"\u{203a} step\"]\n",
-                "  subgraph b2 [\"trials \u{b7} each setup.configs \u{d7}3 \u{b7} pass\"]\n",
+                "  subgraph b2 [\"trials \u{b7} each setup.configs \u{d7}3\"]\n",
                 "    t6[\"\u{203a} build\"]\n",
                 "    t7[\"\u{203a} score\"]\n",
-                "  subgraph b4 [\"ship \u{b7} pass\"]\n",
+                "  subgraph b4 [\"ship\"]\n",
                 "    t8[\"\u{203a} submit\"]\n",
                 "    t9[\"\u{203a} wait\"]\n",
                 "    subgraph b4_catch [\"catch\"]\n",
                 "      t10[\"\u{203a} diagnose\"]\n",
+                "    t9 -.-> b4_catch\n",
                 "    subgraph b4_ensure [\"ensure\"]\n",
                 "      t11[\"\u{203a} cleanup\"]\n",
+                "    t9 -.-> b4_ensure\n",
                 "  t0 --> b1\n",
                 "  b1 --> b2\n",
-                "  t0 ==>|each .configs| b2\n",
                 "  b2 --> t3\n",
                 "  t3 --> b4\n",
                 "  t6 --> t7\n",
                 "  t8 --> t9\n",
+                "  class b1 block_pass\n",
             ],
         );
         assert!(!out.contains("class t1 "), "{out}");
