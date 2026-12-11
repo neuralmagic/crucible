@@ -1478,12 +1478,14 @@ impl KueueMcp {
                 "connect_via".to_string(),
                 json!("CRUCIBLE_KUEUE_TUNNEL_PROXY"),
             );
-            obj.insert(
-                "direct_from".to_string(),
-                json!(
-                    "this run's own workloads in the namespace, at host and ports without a proxy"
-                ),
-            );
+            if tunnel.backend == crate::tunnel::TunnelBackend::Crucible {
+                obj.insert(
+                    "direct_from".to_string(),
+                    json!(
+                        "this run's own workloads in the namespace, at host and ports without a proxy"
+                    ),
+                );
+            }
         }
         body
     }
@@ -1506,6 +1508,7 @@ impl KueueMcp {
         let Some(wanted) = n.service(namespace, &self.config.labels.workload, owner_uid) else {
             return Ok(None);
         };
+        self.isolate(namespace, n, owner_uid, dry_run).await?;
         let service: Service =
             serde_json::from_value(wanted).map_err(|source| KubeError::Decode {
                 what: format!("the Service of {} {}", n.kind.kind(), n.name),
@@ -1546,7 +1549,6 @@ impl KueueMcp {
                 return Err(KubeError::api("create", format!("Service {}", n.name), source).into());
             }
         }
-        self.isolate(namespace, n, owner_uid, dry_run).await?;
         Ok(Some(self.endpoint(namespace, &n.name, &n.expose)))
     }
 
@@ -1559,7 +1561,7 @@ impl KueueMcp {
         owner_uid: Option<&str>,
         dry_run: bool,
     ) -> Result<(), ToolError> {
-        let Some(wanted) = n.network_policy(namespace, &self.config.labels, owner_uid) else {
+        let Some(wanted) = n.network_policy(namespace, &self.config.labels, owner_uid)? else {
             return Ok(());
         };
         let policy: NetworkPolicy =

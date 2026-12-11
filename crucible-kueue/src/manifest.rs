@@ -171,6 +171,8 @@ pub enum ManifestError {
         mode: &'static str,
         reason: &'static str,
     },
+    #[error("port {port} is reserved for the SPIRE tunnel sidecar; expose another port")]
+    ExposeTunnelPort { port: u16 },
     #[error("results takes a Job, whose pods end; a {kind}'s files are not collected")]
     ResultsKind { kind: &'static str },
     #[error(
@@ -444,16 +446,24 @@ impl Normalized {
         namespace: &str,
         labels: &crate::config::Labels,
         owner_uid: Option<&str>,
-    ) -> Option<Value> {
-        let tunnel = self.tunnel_port.filter(|_| {
+    ) -> Result<Option<Value>, ManifestError> {
+        let Some(tunnel) = self.tunnel_port.filter(|_| {
             self.tunnel_backend == Some(crate::tunnel::TunnelBackend::Crucible)
                 && !self.expose.is_empty()
-        })?;
-        let run = self
+        }) else {
+            return Ok(None);
+        };
+        let Some(run) = self
             .object
             .pointer("/metadata/labels")
             .and_then(|l| l.get(&labels.run_id))
-            .cloned()?;
+            .cloned()
+        else {
+            return Err(ManifestError::ExposeTunnelUnavailable {
+                mode: "tunnel",
+                reason: "workload is missing its run-id label, so its exposed ports cannot be isolated",
+            });
+        };
         let mut metadata = json!({
             "name": self.name,
             "namespace": namespace,
@@ -472,20 +482,26 @@ impl Normalized {
             .iter()
             .map(|port| json!({"protocol": "TCP", "port": port}))
             .collect();
-        Some(json!({
+        Ok(Some(json!({
             "apiVersion": "networking.k8s.io/v1",
             "kind": "NetworkPolicy",
             "metadata": metadata,
             "spec": {
-                "podSelector": {"matchLabels": {(labels.workload.as_str()): self.name}},
+                "podSelector": {"matchLabels": {
+                    (labels.workload.as_str()): self.name,
+                    (labels.run_id.as_str()): &run,
+                }},
                 "policyTypes": ["Ingress"],
                 "ingress": [
                     {"ports": [{"protocol": "TCP", "port": tunnel}]},
-                    {"from": [{"podSelector": {"matchLabels": {(labels.run_id.as_str()): run}}}], "ports": ports},
-                    {"from": [{"podSelector": {"matchLabels": {(labels.workload.as_str()): self.name}}}]},
+                    {"from": [{"podSelector": {"matchLabels": {(labels.run_id.as_str()): &run}}}], "ports": ports},
+                    {"from": [{"podSelector": {"matchLabels": {
+                        (labels.workload.as_str()): self.name,
+                        (labels.run_id.as_str()): &run,
+                    }}}]},
                 ],
             },
-        }))
+        })))
     }
 
     /// How long Kubernetes keeps the object after it finishes, when it is deleted then.
