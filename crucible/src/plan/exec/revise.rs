@@ -5,15 +5,16 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
-use crate::plan::exec::dispatch::{Held, run_one};
+use crate::plan::exec::dispatch::run_one;
 use crate::plan::exec::frame::FrameId;
+use crate::plan::exec::handler;
 use crate::plan::exec::inputs::settled_entry;
-use crate::plan::exec::run_ledger::{RunLedger, Settles};
-use crate::plan::exec::schedule::Schedule;
-use crate::plan::exec::{
-    TaskResult, completion_among, declared_completion, dependencies_allow, not_taken,
+use crate::plan::exec::run_ledger::RunLedger;
+use crate::plan::exec::types::{
+    ExecCfg, Held, Settles, TaskResult, completion_among, declared_completion, dependencies_allow,
+    not_taken, round_row,
 };
-use crate::plan::ir::{REVISION_INPUT, ReviseLoop, Stage, Task, TaskName};
+use crate::plan::ir::{REVISION_INPUT, ReviseLoop, Stage, Task, TaskName, ValidPlan};
 use crate::plan::machine::{BlockedReason, TaskEvent};
 use crate::plan::task_runner::{Staged, TaskRunner};
 use crucible_contract::session::TaskStatus;
@@ -24,22 +25,14 @@ struct RoundRow<'p> {
     event: TaskEvent,
 }
 
-pub(crate) fn round_row(prefix: &str, t: &Task, round: u32) -> Task {
-    Task {
-        name: TaskName(format!("{prefix}{}", TaskName::round(&t.name, round))),
-        revise: None,
-        ..t.clone()
-    }
-}
-
 pub(crate) fn run<'p>(
-    schedule: &Schedule<'p, '_>,
+    plan: &'p ValidPlan,
+    cfg: ExecCfg<'_>,
     parent: FrameId,
     body: &ReviseLoop<'p>,
     runner: &mut dyn TaskRunner,
     ledger: &mut RunLedger<'p, '_>,
 ) -> Result<(), IllegalTransition> {
-    let cfg = schedule.cfg;
     let reviewer = body.reviewer;
     let spends = body.spends();
     // A round an interrupted run settled is replayed from its rows rather than run again.
@@ -119,7 +112,7 @@ pub(crate) fn run<'p>(
                         })
                         .into_iter()
                         .collect();
-                    let mut p = schedule.prepare(parent, t, &view, extra, ledger)?;
+                    let mut p = handler::prepare(plan, cfg, parent, t, &view, extra, ledger)?;
                     let staged: Vec<&Staged> = p.producers.iter().collect();
                     let run = ledger.frame(parent)?.named(t).into_owned();
                     match runner.stage(&run, &staged) {
@@ -264,7 +257,7 @@ fn rounds_event(status: TaskStatus) -> TaskEvent {
 mod tests {
     use serde_json::json;
 
-    use crate::plan::exec::revise::round_row;
+    use crate::plan::exec::types::round_row;
     use crate::plan::ir::scope::tests::command;
     use crate::plan::ir::{Task, TaskName};
 

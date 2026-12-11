@@ -1,24 +1,25 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
-use crate::crucible::Direction;
-use crate::duration::TaskTimeout;
-use crate::knobs::{Harness, ReasoningEffort};
-use crate::plan::param::ParamValue;
-use anyhow::{Context, Result};
-use crucible_contract::decision::{
-    CompiledQuestion, Label, Question, QuestionId, QuestionKind, UNCERTAIN,
+use crucible_contract::decision::{Label, QuestionId};
+
+use crate::plan::ir::block::every_task;
+use crate::plan::ir::check::check_task;
+use crate::plan::ir::error::{Located, PlanError};
+use crate::plan::ir::order::order_list;
+use crate::plan::ir::scope::{ListAt, ListId, Placed, Scope, lists_of, place};
+use crate::plan::ir::task::reads_keyed_source;
+
+pub use crate::plan::ir::error::declared_questions;
+pub use crate::plan::ir::task::{Plan, ReviseLoop, Task, TaskKind, aligned};
+pub(crate) use crate::plan::ir::task::{may_settle_not_taken, typed_answers};
+pub use crate::plan::ir::types::{
+    ANY_OPTION, Binding, COMPLETE_FIELD, Decider, Declared, Emits, EngineOp, FILES_INPUT,
+    HISTORY_INPUT, ITEM_INPUT, Isolation, ItemKey, ItemKeyError, Join, KEPT_INPUT,
+    MAX_FANOUT_CEILING, MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING, ModelAsk, NEEDS_ANY,
+    NEEDS_DECISION, NEEDS_HUMAN, NOTE_FIELD, OUTCOME_INPUT, OutputField, OutputRef, PARAMS_INPUT,
+    PlanBudget, REASON_FIELD, RESERVED_INPUTS, RESERVED_OUTPUTS, REVISION_INPUT, ReportDestination,
+    Revise, SlackDestination, Stage, TaskName, TaskNameError, TimeoutPastCeiling, When,
 };
-use crucible_contract::emits::{DeclaredFile, FieldType};
-use crucible_contract::path::TaskPath;
-use serde::{Deserialize, Serialize};
-
-use crate::plan::ir::block::{Block, every_task};
-use crate::plan::ir::error::PlanError;
-use crate::plan::ir::over::Over;
-use crate::plan::ir::predicate::Predicate;
-use crate::plan::ir::scope::ListId;
 
 pub mod block;
 mod check;
@@ -29,988 +30,8 @@ mod order;
 pub mod over;
 pub mod predicate;
 pub mod scope;
-
-/// The reserved input a task that declares a history depth receives its launch series' earlier
-/// runs under.
-pub const HISTORY_INPUT: &str = "history";
-/// The reserved input a mapped instance receives its own item under. Reserved like the
-/// epilogue's kept-candidate input: a task may not declare a dependency by this name.
-pub const ITEM_INPUT: &str = "item";
-/// Reserved epilogue input key: `loop_graph` injects the kept candidate's
-/// context into every epilogue task's inputs under this name.
-pub const KEPT_INPUT: &str = "kept";
-/// The reserved input every epilogue task receives the main graph's outcome under.
-pub const OUTCOME_INPUT: &str = "outcome";
-/// The reserved input every command and evaluate task receives the plan's bound parameter values
-/// under.
-pub const PARAMS_INPUT: &str = "params";
-/// The reserved input a revised task receives its reviewer's last verdict under, from its second
-/// round on.
-pub const REVISION_INPUT: &str = "revision";
-/// Every key the engine writes into a task's inputs itself. A dependency named after one of
-/// them would have its entry overwritten, so [`crate::plan::ir::Plan::validate`] refuses it.
-pub const RESERVED_INPUTS: [&str; 6] = [
-    HISTORY_INPUT,
-    ITEM_INPUT,
-    KEPT_INPUT,
-    OUTCOME_INPUT,
-    PARAMS_INPUT,
-    REVISION_INPUT,
-];
-
-/// The reserved key a route's decision state carries its declared files under.
-pub const FILES_INPUT: &str = "files";
-
-/// The output field a task declares early completion with.
-pub const COMPLETE_FIELD: &str = "complete";
-/// The output field carrying an early completion's reason.
-pub const REASON_FIELD: &str = "reason";
-/// The output field a failing or skipped task states its own reason in.
-pub const NOTE_FIELD: &str = "note";
-/// Output fields a task may not declare in `emits`.
-pub const RESERVED_OUTPUTS: [&str; 2] = [COMPLETE_FIELD, REASON_FIELD];
-
-/// Task identity: cache key component, wire label, UI label. Unique within a plan.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct TaskName(pub String);
-
-impl fmt::Display for TaskName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl From<&str> for TaskName {
-    fn from(s: &str) -> Self {
-        TaskName(s.to_string())
-    }
-}
-
-impl TaskName {
-    /// A name as an author wrote it. It must be one path component, since a task's files live
-    /// under `state/files/<name>` and are staged under `inputs/<name>`, and free of the brackets
-    /// a mapped node's instance names are made of.
-    pub fn declared(raw: &str) -> Result<TaskName, TaskNameError> {
-        path_component(raw)?;
-        Ok(TaskName(raw.to_owned()))
-    }
-
-    /// One item of the mapped node `node`, named `node[key]`. The key is the item, never its
-    /// position: a list that comes back reordered or shorter still names the same work the same
-    /// way, which is what makes a folded result on resume safe to match.
-    pub fn instance(node: &TaskName, key: &ItemKey) -> TaskName {
-        TaskName(format!("{}[{}]", node.0, key.0))
-    }
-
-    /// One round of a revise loop, `task[round-N]`. It shares the instance naming, so a reader
-    /// groups rounds under their task the way it groups a fan-out's items.
-    pub fn round(task: &TaskName, round: u32) -> TaskName {
-        TaskName(format!("{}[round-{round}]", task.0))
-    }
-
-    /// One of the executor's reserved input keys ([`RESERVED_INPUTS`], [`FILES_INPUT`]), which
-    /// no declared task may be named after.
-    pub fn reserved(key: &'static str) -> TaskName {
-        TaskName(key.to_owned())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// The node and bracketed key this name is an instance or round of; `None` for a declared
-    /// name. A declared name may not contain a bracket, so the split is exact.
-    pub fn instance_of(&self) -> Option<(&str, &str)> {
-        let (node, rest) = self.0.split_once('[')?;
-        Some((node, rest.strip_suffix(']')?))
-    }
-
-    pub fn is_instance_of(&self, node: &TaskName) -> bool {
-        self.instance_of().is_some_and(|(n, _)| n == node.0)
-    }
-
-    /// The one path component this task's captured and staged files live under: the name, with
-    /// an instance's key escaped by [`crucible_contract::path::escape_key`] and each separator
-    /// of a path written as `%2F`. Everything else names the task by its raw name.
-    pub fn dir_name(&self) -> Cow<'_, str> {
-        match TaskPath::parse(&self.0, |_| true) {
-            Ok(path) => {
-                let dir = path.dir_name();
-                if dir == self.0 {
-                    Cow::Borrowed(&self.0)
-                } else {
-                    Cow::Owned(dir)
-                }
-            }
-            Err(_) => Cow::Borrowed(&self.0),
-        }
-    }
-
-    /// The task whose files live under directory `dir`: the inverse of [`TaskName::dir_name`].
-    /// A `%` that starts none of the key escapes is kept as written.
-    pub fn from_dir_name(dir: &str) -> TaskName {
-        match TaskPath::from_dir_name(dir, |_| true) {
-            Ok(path) => TaskName(path.to_string()),
-            Err(_) => TaskName(dir.to_owned()),
-        }
-    }
-
-    /// The node a settled row belongs to: a mapped instance `x[key]` and a revise round
-    /// `x[round-N]` both belong to `x`; a declared name belongs to itself.
-    pub fn node(&self) -> TaskName {
-        match self.instance_of() {
-            Some((node, _)) => TaskName(node.to_owned()),
-            None => self.clone(),
-        }
-    }
-}
-
-/// One item of a mapped node's list, as the key its instance is named with. Any string but an
-/// empty one or one holding the brackets an instance's name is made of; where the key forms a
-/// directory it is escaped ([`TaskName::dir_name`]).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ItemKey(String);
-
-impl ItemKey {
-    pub fn new(raw: &str) -> Result<ItemKey, ItemKeyError> {
-        if raw.is_empty() {
-            return Err(ItemKeyError::Empty);
-        }
-        if raw.contains(['[', ']']) {
-            return Err(ItemKeyError::Bracket {
-                key: raw.to_owned(),
-            });
-        }
-        Ok(ItemKey(raw.to_owned()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for ItemKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// Why [`ItemKey::new`] refused an item.
-#[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
-pub enum ItemKeyError {
-    #[error("an empty item names no instance")]
-    Empty,
-    #[error(
-        "item {key:?} contains `[` or `]`, which delimit the key in an instance's name \
-         `node[item]`"
-    )]
-    Bracket { key: String },
-}
-
-fn path_component(raw: &str) -> Result<(), TaskNameError> {
-    if raw.trim().is_empty() {
-        return Err(TaskNameError::Empty);
-    }
-    if raw.contains(['[', ']']) {
-        return Err(TaskNameError::Bracket {
-            name: raw.to_owned(),
-        });
-    }
-    if matches!(raw, "." | "..") {
-        return Err(TaskNameError::DotComponent {
-            name: raw.to_owned(),
-        });
-    }
-    if let Some(separator) = raw.chars().find(|c| matches!(c, '/' | '\\')) {
-        return Err(TaskNameError::Separator {
-            name: raw.to_owned(),
-            separator,
-            suggest: raw.replace(['/', '\\'], "-"),
-        });
-    }
-    Ok(())
-}
-
-/// Why [`TaskName::declared`] refused a name.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum TaskNameError {
-    #[error("a task has an empty name")]
-    Empty,
-    #[error(
-        "task name {name:?} contains `[` or `]`. Those are reserved for a mapped node's \
-         instances, which are named `node[item]`."
-    )]
-    Bracket { name: String },
-    #[error(
-        "task name {name:?} is a relative path component; a task's files are kept in a \
-         directory named after it"
-    )]
-    DotComponent { name: String },
-    #[error(
-        "task name {name:?} contains {separator:?}; a task's files are kept in a directory \
-         named after it, so the name is one path component (try {suggest:?})"
-    )]
-    Separator {
-        name: String,
-        separator: char,
-        suggest: String,
-    },
-}
-
-/// A field name a task promises to include in its JSON output.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct OutputField(pub String);
-
-/// The fields a task's JSON output promises: names alone (`emits = ["a"]`), or names with the
-/// type each holds (`emits = {"a": "string"}`). Empty in either form declares nothing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Emits {
-    Fields(Vec<OutputField>),
-    Typed(BTreeMap<OutputField, FieldType>),
-}
-
-/// What a task's emits say about one field.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Declared<'a> {
-    /// The task declares no emits, so nothing is promised or checked.
-    Unchecked,
-    /// The task declares emits without this field.
-    Omitted,
-    /// The field is promised present, of any type.
-    Untyped,
-    /// The field is promised present and of this type.
-    Typed(&'a FieldType),
-}
-
-impl Default for Emits {
-    fn default() -> Self {
-        Emits::Fields(Vec::new())
-    }
-}
-
-impl Emits {
-    pub fn is_empty(&self) -> bool {
-        match self {
-            Emits::Fields(fields) => fields.is_empty(),
-            Emits::Typed(fields) => fields.is_empty(),
-        }
-    }
-
-    /// Every declared field in declaration order (key order for the typed form), with its type.
-    pub fn fields(&self) -> Vec<(&OutputField, Option<&FieldType>)> {
-        match self {
-            Emits::Fields(fields) => fields.iter().map(|f| (f, None)).collect(),
-            Emits::Typed(fields) => fields.iter().map(|(f, ty)| (f, Some(ty))).collect(),
-        }
-    }
-
-    pub fn names(&self) -> Vec<String> {
-        self.fields()
-            .into_iter()
-            .map(|(f, _)| f.0.clone())
-            .collect()
-    }
-
-    pub fn field(&self, name: &str) -> Declared<'_> {
-        if self.is_empty() {
-            return Declared::Unchecked;
-        }
-        match self.fields().into_iter().find(|(f, _)| f.0 == name) {
-            None => Declared::Omitted,
-            Some((_, None)) => Declared::Untyped,
-            Some((_, Some(ty))) => Declared::Typed(ty),
-        }
-    }
-}
-
-impl Serialize for Emits {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Emits::Fields(fields) => fields.serialize(serializer),
-            Emits::Typed(fields) => fields.serialize(serializer),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for Emits {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
-
-        struct EmitsVisitor;
-
-        impl<'de> Visitor<'de> for EmitsVisitor {
-            type Value = Emits;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a list of field names, or a table from field name to field type")
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Emits, A::Error> {
-                let mut fields = Vec::new();
-                while let Some(field) = seq.next_element::<OutputField>()? {
-                    fields.push(field);
-                }
-                Ok(Emits::Fields(fields))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Emits, A::Error> {
-                let mut fields = BTreeMap::new();
-                while let Some((field, ty)) = map.next_entry::<OutputField, FieldType>()? {
-                    if fields.contains_key(&field) {
-                        return Err(A::Error::custom(format!(
-                            "output field {:?} is declared twice",
-                            field.0
-                        )));
-                    }
-                    fields.insert(field, ty);
-                }
-                Ok(Emits::Typed(fields))
-            }
-        }
-
-        deserializer.deserialize_any(EmitsVisitor)
-    }
-}
-
-/// One declared output field of one task: what a mapped task fans out over.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OutputRef {
-    pub task: TaskName,
-    pub field: OutputField,
-}
-
-impl std::fmt::Display for OutputRef {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}.{}", self.task, self.field.0)
-    }
-}
-
-/// A controller-configured publication sink. The workflow selects a key, never an endpoint or
-/// credential; adding a destination is an engine change with an explicit transport policy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReportDestination {
-    Slack(SlackDestination),
-}
-
-/// Slack destination parameters. Empty in v1; the object shape allows additive options without
-/// changing `report()` or admitting caller-supplied webhook URLs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SlackDestination {}
-
-/// Authorable operations that require orchestrator capabilities to execute.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EngineOp {
-    /// Run the loop's candidate-producing turn.
-    Propose,
-    /// `World::apply`: make the candidate live (a failure = unscoreable, discard).
-    Apply,
-    /// `Judge::measure`: score the live candidate.
-    Measure,
-    /// Fold evaluation evidence into a measurement; `source` supplies its score.
-    Grade,
-    /// `Judge::decide`: rule keep/discard against the run's best.
-    Decide,
-    /// The wide tournament's scoring stage: apply an upstream candidate diff to the main
-    /// workspace, `World::apply`, measure with the frozen judge, restore. Serialized by
-    /// construction (never isolation-marked), because candidates share one deployment.
-    MeasureDiff,
-}
-
-/// Where a task executes. Authorable (`isolation = "worktree"`); a runner that cannot
-/// honor it must refuse the task loudly rather than silently ignore it: see
-/// [`crate::plan::runner::ShellRunner`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Isolation {
-    /// A private clone of the workspace; the task's edits travel out as a captured diff
-    /// in its output, never as workspace state.
-    Worktree,
-}
-
-/// When the loop schedules a workflow task (`stage = "iteration" | "epilogue"`). Only the
-/// loop's workflow admission gives this meaning; the plain plan executor runs whatever
-/// tasks it is handed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Stage {
-    /// Rides the per-iteration graph (the default, and the only behavior before epilogues).
-    #[default]
-    Iteration,
-    /// Excluded from the per-iteration graph; runs once after the loop concludes, against
-    /// the final kept candidate, and only if the run kept something. Advisory by contract:
-    /// it cannot un-keep the candidate.
-    Epilogue,
-}
-
-impl Stage {
-    /// Keeps the default off the wire: frozen packs' canonical JSON predates the field.
-    fn is_iteration(&self) -> bool {
-        *self == Stage::Iteration
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Stage::Iteration => "iteration",
-            Stage::Epilogue => "epilogue",
-        }
-    }
-}
-
-/// How dependency outputs join into a task's inputs (`join = "all" | "passed" | "settled"`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Join {
-    /// Every dependency must pass; anything else blocks the task (the default, and the
-    /// only behavior before isolated fan-out).
-    #[default]
-    All,
-    /// Dispatch once every dependency is terminal, folding only the passing outputs: a
-    /// reducer over a lossy fan-out (the wide `top_k`: skipped/failed candidates just
-    /// don't rank), or a join over reviewers where one being advisory must not stop the run.
-    Passed,
-    /// Dispatch once every dependency is terminal whatever it settled as, unless the run has
-    /// halted, forwarding each one as an entry carrying its status, note, output, and whether
-    /// a file set was staged for this consumer.
-    Settled,
-}
-
-impl Join {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Join::All => "all",
-            Join::Passed => "passed",
-            Join::Settled => "settled",
-        }
-    }
-}
-
-/// Where one target parameter's value comes from. Every value is bound when the call becomes
-/// ready, never at compile time.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "from", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Binding {
-    Literal {
-        value: serde_json::Value,
-    },
-    Param {
-        name: String,
-    },
-    Field {
-        producer: TaskName,
-        field: OutputField,
-    },
-    File {
-        producer: TaskName,
-        path: String,
-    },
-    Item {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        field: Option<OutputField>,
-    },
-}
-
-impl Binding {
-    pub fn producer(&self) -> Option<&TaskName> {
-        match self {
-            Binding::Field { producer, .. } | Binding::File { producer, .. } => Some(producer),
-            Binding::Literal { .. } | Binding::Param { .. } | Binding::Item { .. } => None,
-        }
-    }
-}
-
-/// What a task asks a model for. Every task that draws on the run's cost ceiling asks one, and
-/// no other task does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModelAsk {
-    /// An agent turn through a harness.
-    AgentTurn,
-    /// A route task's decision model.
-    DecisionRoute,
-    /// The scored loop's propose turn.
-    ProposeTurn,
-}
-
-impl std::fmt::Display for ModelAsk {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            ModelAsk::AgentTurn => "an agent turn",
-            ModelAsk::DecisionRoute => "a decision model",
-            ModelAsk::ProposeTurn => "the scored loop's propose turn",
-        })
-    }
-}
-
-/// What a task *is*. The executor owns advancement; agents only ever run inside `Agent` tasks.
-///
-/// Internally tagged so TOML and JSON authoring read naturally:
-/// `kind = "agent"` / `kind = "command"` / `kind = "top_k"`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TaskKind {
-    /// An agent turn. Harness, model family, effort, and sandbox are per-task knobs: the
-    /// openshell heterogeneity axis. `None` inherits the manifest's `[agent]` defaults; `sandbox`
-    /// names an `[agent.sandbox.<name>]`.
-    Agent {
-        prompt: String,
-        #[serde(default, deserialize_with = "crate::manifest::launch::harness_knob")]
-        harness: Option<Harness>,
-        #[serde(default)]
-        model: Option<String>,
-        #[serde(default, deserialize_with = "crate::manifest::launch::effort_knob")]
-        effort: Option<ReasoningEffort>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sandbox: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        interactive: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        keep_open: bool,
-    },
-    /// A plan-authored command. Trusted scripts require frozen manifest injects.
-    Command {
-        command: String,
-    },
-    /// A command whose final JSON object is graded by `pass` or a threshold.
-    Evaluate {
-        command: String,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "number::optional"
-        )]
-        threshold: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        direction: Option<Direction>,
-    },
-    /// Engine-owned publication of the bounded run report. The template is pack-authored at
-    /// compile time; its context remains the fixed typed report contract.
-    Report {
-        destination: ReportDestination,
-        template: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        result: Option<TaskName>,
-        /// A declared field of `result` whose value picks the card accent.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        severity_field: Option<OutputField>,
-    },
-    /// Engine-builtin deterministic fold: keep the k best upstream outputs by `score`.
-    TopK {
-        k: u32,
-        direction: Direction,
-    },
-    /// Engine-owned call to a decision model; the output is one typed answer per question.
-    Route {
-        questions: BTreeMap<QuestionId, CompiledQuestion>,
-        decider: Decider,
-    },
-    Call {
-        alias: crucible_contract::calls::CallAlias,
-        target: crucible_contract::calls::CallKind,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        bindings: BTreeMap<String, Binding>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        budget: Option<crucible_contract::calls::CallBudget>,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        interface_digest: String,
-        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-        file_params: BTreeSet<String>,
-    },
-    Block(Block),
-    /// A capability-owned engine operation.
-    Engine {
-        op: EngineOp,
-        /// Typed input; dependencies still control scheduling.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        source: Option<TaskName>,
-        /// Grade only: the evaluate task whose score becomes the reading's secondary
-        /// `tiebreak` scalar (breaks primary-score ties in the keep rule).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tiebreak: Option<TaskName>,
-    },
-}
-
-impl TaskKind {
-    /// Stable wire label for the kind (`SessionEvent::TaskResult.task_kind`, UI classes).
-    pub fn label(&self) -> &'static str {
-        match self {
-            TaskKind::Agent { .. } => "agent",
-            TaskKind::Command { .. } => "command",
-            TaskKind::Evaluate { .. } => "evaluate",
-            TaskKind::Report { .. } => "report",
-            TaskKind::TopK { .. } => "top_k",
-            TaskKind::Route { .. } => "route",
-            TaskKind::Call { .. } => "call",
-            TaskKind::Block(_) => crucible_contract::path::BLOCK_KIND,
-            TaskKind::Engine { op, .. } => match op {
-                EngineOp::Propose => "engine_propose",
-                EngineOp::Apply => "engine_apply",
-                EngineOp::Measure => "engine_measure",
-                EngineOp::Grade => "engine_grade",
-                EngineOp::Decide => "engine_decide",
-                EngineOp::MeasureDiff => "engine_measure_diff",
-            },
-        }
-    }
-
-    /// Whether an attempt of this kind asks a model, and so draws on the run's cost ceiling.
-    /// Whether a passing result of this kind may end a playbook run early: a command or evaluate
-    /// task may, a model's output may not.
-    pub fn may_complete_early(&self) -> bool {
-        matches!(self, TaskKind::Command { .. } | TaskKind::Evaluate { .. })
-    }
-
-    pub fn spends(&self) -> bool {
-        match self {
-            TaskKind::Agent { .. }
-            | TaskKind::Route {
-                decider: Decider::Model { .. },
-                ..
-            }
-            | TaskKind::Engine {
-                op: EngineOp::Propose,
-                ..
-            } => true,
-            TaskKind::Block(block) => block.spends(),
-            TaskKind::Command { .. }
-            | TaskKind::Evaluate { .. }
-            | TaskKind::Report { .. }
-            | TaskKind::TopK { .. }
-            | TaskKind::Call { .. }
-            | TaskKind::Route {
-                decider: Decider::Output { .. } | Decider::Human { .. },
-                ..
-            }
-            | TaskKind::Engine {
-                op:
-                    EngineOp::Apply
-                    | EngineOp::Measure
-                    | EngineOp::Grade
-                    | EngineOp::Decide
-                    | EngineOp::MeasureDiff,
-                ..
-            } => false,
-        }
-    }
-
-    /// What this task asks a model for, if it asks one. Agrees with [`TaskKind::spends`].
-    /// A block asks nothing itself and spends through the tasks it holds.
-    pub fn model_ask(&self) -> Option<ModelAsk> {
-        match self {
-            TaskKind::Agent { .. } => Some(ModelAsk::AgentTurn),
-            TaskKind::Route {
-                decider: Decider::Model { .. },
-                ..
-            } => Some(ModelAsk::DecisionRoute),
-            TaskKind::Engine {
-                op: EngineOp::Propose,
-                ..
-            } => Some(ModelAsk::ProposeTurn),
-            _ => None,
-        }
-    }
-}
-
-/// `f64` fields deserialized through [`serde_json::Number`].
-mod number {
-    use serde::{Deserialize, Deserializer, de::Error};
-
-    fn finite<E: Error>(n: serde_json::Number) -> Result<f64, E> {
-        n.as_f64()
-            .ok_or_else(|| E::custom(format!("{n} is not representable as a float")))
-    }
-
-    pub fn required<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
-        finite(serde_json::Number::deserialize(d)?)
-    }
-
-    pub fn optional<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
-        Option::<serde_json::Number>::deserialize(d)?
-            .map(finite)
-            .transpose()
-    }
-}
-
-/// What answers a route's questions.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Decider {
-    /// A decision model, reached through the broker.
-    Model {
-        #[serde(deserialize_with = "number::required")]
-        min_confidence: f64,
-        /// Declared JSON files of dependencies the model reads under the reserved `files` key.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        files: Vec<String>,
-    },
-    /// A dependency's output, which carries one declared label per question id.
-    Output { task: TaskName },
-    /// A person allowed to approve the run, answering a decision request the run opens.
-    Human {
-        /// A pack template rendered into the review shown above the evidence.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        review: Option<String>,
-    },
-}
-
-/// Run a task only when one question of a route it depends on resolved to a listed label.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct When {
-    pub task: TaskName,
-    pub question: QuestionId,
-    pub is: Vec<Label>,
-    /// Also satisfied by any option a dynamic choice resolves to, `uncertain` excepted.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub any_option: bool,
-}
-
-/// How a `when` string spells [`When::any_option`].
-pub const ANY_OPTION: &str = "*";
-
-impl When {
-    /// Whether a route that recorded `label` for this question satisfies the condition.
-    pub fn admits(&self, label: &str) -> bool {
-        self.is.iter().any(|l| l.as_str() == label)
-            || (self.any_option && Label::new(label).is_ok_and(|l| !l.is_uncertain()))
-    }
-
-    /// Whether a route's recorded `answer` satisfies the condition: any label it chose does.
-    pub fn admitted_by(&self, answer: &crucible_contract::decision::Answer) -> bool {
-        if answer.labels.is_empty() {
-            self.admits(answer.label.as_str())
-        } else {
-            answer.labels.iter().any(|l| self.admits(l.as_str()))
-        }
-    }
-}
-
-impl fmt::Display for When {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let labels: Vec<&str> = self
-            .any_option
-            .then_some(ANY_OPTION)
-            .into_iter()
-            .chain(self.is.iter().map(Label::as_str))
-            .collect();
-        write!(f, "{}.{} in {}", self.task, self.question, labels.join("|"))
-    }
-}
-
-/// Whether two tasks map over the same producer field, so their instances pair by item key.
-pub fn aligned(a: &Task, b: &Task) -> bool {
-    matches!((&a.over, &b.over), (Some(Over::Ref(x)), Some(Over::Ref(y))) if x == y)
-}
-
-/// Whether `route` is a mapped output-decided route whose source is not aligned with it, so each
-/// element's answer is read out of an object keyed by element rather than a label field.
-pub(crate) fn reads_keyed_source<'a>(
-    route: &Task,
-    lookup: impl Fn(&TaskName) -> Option<&'a Task>,
-) -> bool {
-    let TaskKind::Route {
-        decider: Decider::Output { task: source },
-        ..
-    } = &route.task
-    else {
-        return false;
-    };
-    route.over.is_some() && lookup(source).is_some_and(|source| !aligned(route, source))
-}
-
-/// The capability a model-decided route task needs.
-pub const NEEDS_DECISION: &str = "decision";
-
-/// The capability a human-decided route task needs: an orchestrator that takes answers.
-pub const NEEDS_HUMAN: &str = "human";
-
-pub const NEEDS_ANY: &str = "any";
-
-fn default_needs() -> String {
-    NEEDS_ANY.to_string()
-}
-fn default_required() -> bool {
-    true
-}
-
-/// One unit of work in a plan. Always "task", never node/stage/step/rung.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Task {
-    pub name: TaskName,
-    #[serde(flatten)]
-    pub task: TaskKind,
-    #[serde(default)]
-    pub depends_on: Vec<TaskName>,
-    /// Durable logical session; shared names must be dependency-ordered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<String>,
-    /// Substrate capability this task needs; `"any"` runs everywhere.
-    #[serde(default = "default_needs")]
-    pub needs: String,
-    /// Required tasks gate plan validity; advisory failures block dependents only.
-    #[serde(default = "default_required")]
-    pub required: bool,
-    /// Isolated execution (see [`Isolation`]); absent = run in the shared workspace.
-    #[serde(default)]
-    pub isolation: Option<Isolation>,
-    /// Dependency-join semantics (see [`Join`]).
-    #[serde(default)]
-    pub join: Join,
-    /// Loop scheduling (see [`Stage`]): epilogue tasks leave the per-iteration graph and
-    /// run once post-loop against the kept best.
-    #[serde(default, skip_serializing_if = "Stage::is_iteration")]
-    pub stage: Stage,
-    /// Fields the task's JSON output promises to include, optionally typed. Presence and type
-    /// are checked at runtime; consumer contracts (`top_k`, grade sources, output-decided
-    /// routes, `over`) at validation. Empty = undeclared.
-    #[serde(default, skip_serializing_if = "Emits::is_empty")]
-    pub emits: Emits,
-    /// Workspace-relative paths this task's output includes as files, each with the schema its
-    /// JSON content must satisfy when one is declared. A declared file is part of the task's
-    /// output, not part of the workspace state that isolation discards, so a dependent receives
-    /// it either way.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub emits_files: Vec<DeclaredFile>,
-    /// An upstream list this task runs once per element of. The task is one node in the graph
-    /// however many elements arrive, so the graph stays renderable before any spend; only the
-    /// number of instances is decided at run time.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub over: Option<Over>,
-    /// The most instances `over` may produce. Required alongside it and never defaulted: an
-    /// author who has not said how wide their fan-out gets has not thought about it, and a
-    /// discovery task that returns more than expected should fail loudly rather than fan out to
-    /// whatever a global default happened to be.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_fanout: Option<u32>,
-    /// Object fields of unmapped dependencies each instance receives narrowed to its own entry.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub keyed: Vec<OutputRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub when: Option<Predicate>,
-    /// Dependencies that satisfy an `all` join by settling not taken. Such a dependency gives the
-    /// task no input entry.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub optional: Vec<TaskName>,
-    /// Sends a failing verdict back to a dependency (see [`Revise`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revise: Option<Revise>,
-    /// How long one attempt may run before its runner kills it and it settles failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout: Option<TaskTimeout>,
-    /// How many earlier runs of the launch series this task reads under [`HISTORY_INPUT`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub history: Option<u32>,
-    /// How many times an agent task's session is resumed to fix a passing attempt whose output
-    /// breaks its declared emits or files, within the attempt's deadline. Zero for none.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub repair: u32,
-}
-
-fn is_zero(n: &u32) -> bool {
-    *n == 0
-}
-
-/// Tasks that carry a `when`, or reach one through `all` joins on dependencies not declared
-/// optional.
-pub(crate) fn may_settle_not_taken<'a>(
-    tasks: &'a [Task],
-    mut conditional: BTreeSet<&'a TaskName>,
-) -> BTreeSet<&'a TaskName> {
-    conditional.extend(tasks.iter().filter(|t| t.when.is_some()).map(|t| &t.name));
-    loop {
-        let grown: Vec<&TaskName> = tasks
-            .iter()
-            .filter(|t| {
-                t.join == Join::All
-                    && !conditional.contains(&t.name)
-                    && t.depends_on
-                        .iter()
-                        .any(|d| !t.optional.contains(d) && conditional.contains(d))
-            })
-            .map(|t| &t.name)
-            .collect();
-        if grown.is_empty() {
-            return conditional;
-        }
-        conditional.extend(grown);
-    }
-}
-
-/// A reviewer's bounded send-back: when the reviewer settles failing, `tasks` run again with the
-/// verdict, then the reviewer does, for at most `max_rounds` rounds in all.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "ReviseRepr", into = "ReviseRepr")]
-pub struct Revise {
-    pub tasks: Vec<TaskName>,
-    pub max_rounds: u32,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ReviseRepr {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    task: Option<TaskName>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    tasks: Vec<TaskName>,
-    max_rounds: u32,
-}
-
-impl TryFrom<ReviseRepr> for Revise {
-    type Error = String;
-
-    fn try_from(repr: ReviseRepr) -> Result<Self, Self::Error> {
-        let tasks = match (repr.task, repr.tasks) {
-            (Some(task), tasks) if tasks.is_empty() => vec![task],
-            (Some(_), _) => return Err("revise names both `task` and `tasks`".to_string()),
-            (None, tasks) if tasks.is_empty() => return Err("revise names no task".to_string()),
-            (None, tasks) => tasks,
-        };
-        Ok(Revise {
-            tasks,
-            max_rounds: repr.max_rounds,
-        })
-    }
-}
-
-impl From<Revise> for ReviseRepr {
-    fn from(revise: Revise) -> Self {
-        let (task, tasks) = match <[TaskName; 1]>::try_from(revise.tasks) {
-            Ok([task]) => (Some(task), Vec::new()),
-            Err(tasks) => (None, tasks),
-        };
-        ReviseRepr {
-            task,
-            tasks,
-            max_rounds: revise.max_rounds,
-        }
-    }
-}
-
-/// The most rounds one revise loop may run. Operator-owned, like [`MAX_FANOUT_CEILING`].
-pub const MAX_ROUNDS_CEILING: u32 = 5;
-
-/// The most repair turns one agent attempt may take.
-pub const MAX_REPAIR_CEILING: u32 = 3;
-
-/// Executor-enforced accounting limit; overruns fail the plan.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub struct PlanBudget {
-    pub usd: f64,
-}
-
-/// A versioned work graph. `reason` is reserved for replanning.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Plan {
-    pub version: u32,
-    #[serde(default)]
-    pub reason: Option<String>,
-    pub budget: PlanBudget,
-    /// Every declared parameter's value as compilation bound it.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub params: BTreeMap<String, ParamValue>,
-    #[serde(rename = "task", default)]
-    pub tasks: Vec<Task>,
-}
+mod task;
+mod types;
 
 /// A plan that passed structural validation, carrying its topological order.
 /// The executor only accepts this type: an unvalidated `Plan` cannot run.
@@ -1057,115 +78,297 @@ impl ValidPlan {
             None => Ok(()),
         }
     }
-}
 
-/// A task whose declared timeout is longer than the run's `--max-time`.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "task {:?} declares timeout {timeout}, longer than this run's --max-time {}. The run's \
-     ceiling is the longest any task may declare; shorten the timeout or raise --max-time",
-    task.0,
-    crate::duration::Shown(*ceiling)
-)]
-pub struct TimeoutPastCeiling {
-    pub task: TaskName,
-    pub timeout: TaskTimeout,
-    pub ceiling: std::time::Duration,
-}
-
-#[derive(Clone)]
-pub struct ReviseLoop<'a> {
-    pub reviewer: &'a Task,
-    pub body: Vec<&'a Task>,
-    pub max_rounds: u32,
-}
-
-impl ReviseLoop<'_> {
-    pub fn contains(&self, name: &TaskName) -> bool {
-        self.body.iter().any(|t| &t.name == name)
+    pub fn topo_of(&self, list: &ListId) -> impl Iterator<Item = &Task> {
+        let tasks = self.list(list).unwrap_or_default();
+        self.scopes
+            .get(list)
+            .into_iter()
+            .flatten()
+            .filter_map(move |&i| tasks.get(i))
     }
 
-    /// Whether a round can spend: the loop dispatches as one unit, so one task that can makes it.
-    pub fn spends(&self) -> bool {
-        self.body.iter().any(|t| t.task.spends())
-    }
-}
-
-/// The most instances one mapped node may produce. Operator-owned, not author-owned: a bound a
-/// pack could raise is not a bound.
-pub const MAX_FANOUT_CEILING: u32 = 256;
-
-/// Whether every value of `declared` is an answer an output-decided route accepts for
-/// `question`: one of its labels or `uncertain`, where a boolean answers `yes` or `no` for
-/// anything but a score.
-pub(crate) fn answers(question: &Question, declared: &FieldType) -> bool {
-    declared
-        .answers_to(&question.kind)
-        .is_some_and(|labels| labels.iter().all(|l| question.resolves_to(l)))
-}
-
-/// The answers a route can give `question` when it reads them from a dependency whose emits type
-/// that field with finitely many values the question accepts, with the source task and the type.
-/// `None` for a route a model decides, or one whose source leaves the field untyped, where any
-/// label of the question may arrive, and for a source the route cannot read at all, which
-/// validation refuses on its own.
-pub(crate) fn typed_answers<'a>(
-    route: &Task,
-    question: &QuestionId,
-    find: impl Fn(&TaskName) -> Option<&'a Task>,
-) -> Option<(&'a TaskName, &'a FieldType, BTreeSet<Label>)> {
-    let TaskKind::Route {
-        questions,
-        decider: Decider::Output { task: source },
-    } = &route.task
-    else {
-        return None;
-    };
-    let asked = questions.get(question)?.declared()?;
-    let source = find(source)?;
-    let Declared::Typed(declared) = source.effective_emits()?.field(question.as_str()) else {
-        return None;
-    };
-    let possible = declared.answers_to(&asked.kind)?;
-    possible
-        .iter()
-        .all(|label| asked.resolves_to(label))
-        .then_some((&source.name, declared, possible))
-}
-
-pub(crate) fn answerable_types(question: &Question) -> String {
-    let labels: Vec<String> = question
-        .labels()
-        .iter()
-        .map(ToString::to_string)
-        .chain([UNCERTAIN.to_owned()])
-        .collect();
-    let labels = format!("labels from {}", labels.join("|"));
-    match question.kind {
-        QuestionKind::Noul => format!("\"boolean\" or {labels}"),
-        QuestionKind::Choice { .. } | QuestionKind::Score { .. } | QuestionKind::Pick { .. } => {
-            labels
+    pub fn list(&self, id: &ListId) -> Option<&[Task]> {
+        match id {
+            ListId::Root => Some(&self.plan.tasks),
+            ListId::Block { path, section } => {
+                Some(self.by_template(path)?.block()?.list(*section))
+            }
         }
     }
+
+    pub fn revise_loops_in(&self, list: &ListId) -> Vec<ReviseLoop<'_>> {
+        self.topo_of(list)
+            .filter_map(|reviewer| {
+                let revise = reviewer.revise.as_ref()?;
+                Some(ReviseLoop {
+                    reviewer,
+                    body: self
+                        .topo_of(list)
+                        .filter(|t| t.name == reviewer.name || revise.tasks.contains(&t.name))
+                        .collect(),
+                    max_rounds: revise.max_rounds,
+                })
+            })
+            .collect()
+    }
+
+    pub fn by_template(&self, path: &str) -> Option<&Task> {
+        let mut names = path.split('/');
+        let first = names.next()?;
+        let mut task = self.plan.tasks.iter().find(|t| t.name.0 == first)?;
+        for name in names {
+            task = task.block()?.members().find(|t| t.name.0 == name)?;
+        }
+        Some(task)
+    }
+
+    pub fn walk(&self) -> Vec<Placed<'_>> {
+        let mut out = Vec::new();
+        place(
+            &self.plan.tasks,
+            None,
+            &|id, list| {
+                self.scopes
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(move |&i| list.get(i))
+            },
+            &mut out,
+        );
+        out
+    }
 }
 
-/// An output-decided route's questions as asked. Validation admits a dynamic choice only on a
-/// model-decided route, and refuses one here.
-pub fn declared_questions(
-    task: &TaskName,
-    questions: &BTreeMap<QuestionId, CompiledQuestion>,
-) -> Result<BTreeMap<QuestionId, Question>, PlanError> {
-    questions
-        .iter()
-        .map(|(id, question)| match question {
-            CompiledQuestion::Declared(question) => Ok((id.clone(), question.clone())),
-            CompiledQuestion::Dynamic(dynamic) => Err(PlanError::DynamicOptionsOnOutputRoute {
-                task: task.0.clone(),
-                question: id.to_string(),
-                reference: dynamic.options_from.to_string(),
-            }),
-        })
-        .collect()
+fn one(task: String, error: PlanError) -> Located {
+    Box::new((vec![TaskName(task)], error))
+}
+
+fn sandbox_of(t: &Task) -> Option<Option<&str>> {
+    match &t.task {
+        TaskKind::Agent { sandbox, .. } => Some(sandbox.as_deref()),
+        TaskKind::Engine {
+            op: EngineOp::Propose,
+            ..
+        } => Some(None),
+        _ => None,
+    }
+}
+
+struct Reader<'a> {
+    labels: BTreeSet<&'a Label>,
+    any_option: bool,
+    route: &'a Task,
+    list: usize,
+}
+
+fn check_lists(root: &[Task]) -> Result<BTreeMap<ListId, Vec<usize>>, Located> {
+    let lists = lists_of(root);
+    let blocks = root.iter().any(|t| t.block().is_some());
+    let mut session_sandbox: BTreeMap<&str, (String, Option<&str>)> = BTreeMap::new();
+    for level in &lists {
+        for t in level.list {
+            let (Some(session), Some(sandbox)) = (&t.session, sandbox_of(t)) else {
+                continue;
+            };
+            let (first, theirs) = session_sandbox
+                .entry(session.as_str())
+                .or_insert((level.path(&t.name), sandbox));
+            if *theirs != sandbox {
+                let second = level.path(&t.name);
+                return Err(Box::new((
+                    vec![TaskName(first.clone()), TaskName(second.clone())],
+                    PlanError::SessionSpansSandboxes {
+                        session: session.clone(),
+                        first: first.clone(),
+                        second,
+                    },
+                )));
+            }
+        }
+    }
+    let mut scope_names: BTreeMap<&str, BTreeMap<&TaskName, String>> = BTreeMap::new();
+    for level in &lists {
+        for t in level.list {
+            TaskName::declared(&t.name.0)
+                .map_err(|e| Box::new((Vec::new(), PlanError::from(e))))?;
+            let path = level.path(&t.name);
+            if scope_names
+                .entry(level.block_path.as_str())
+                .or_default()
+                .insert(&t.name, path.clone())
+                .is_some()
+            {
+                return Err(one(path.clone(), PlanError::DuplicateTask { task: path }));
+            }
+            if blocks && t.name.0.contains('%') {
+                return Err(one(
+                    path.clone(),
+                    PlanError::PercentInBlockPlan { task: path },
+                ));
+            }
+        }
+    }
+    for (at, level) in lists.iter().enumerate() {
+        let Some(scope) = Scope::new(&lists, at) else {
+            continue;
+        };
+        for t in level.list {
+            if let Some(outer) = scope
+                .enclosing()
+                .skip(1)
+                .find_map(|l| scope_names.get(l.block_path.as_str())?.get(&t.name))
+            {
+                let path = level.path(&t.name);
+                return Err(one(
+                    path.clone(),
+                    PlanError::ShadowedName {
+                        task: path,
+                        outer: outer.clone(),
+                    },
+                ));
+            }
+        }
+    }
+    let mut errors: Vec<(TaskName, PlanError)> = Vec::new();
+    let mut conditional: Vec<BTreeSet<&TaskName>> = Vec::with_capacity(lists.len());
+    for (at, level) in lists.iter().enumerate() {
+        if let Some(scope) = Scope::new(&lists, at) {
+            for t in level.list {
+                if let Err(error) = check_task(t, &scope) {
+                    errors.push((TaskName(level.path(&t.name)), error));
+                }
+            }
+        }
+        let seed = match (level.block, level.parent.and_then(|p| conditional.get(p))) {
+            (Some(block), Some(outer)) => block
+                .depends_on
+                .iter()
+                .filter(|d| {
+                    outer.contains(d) && (block.join != Join::All || block.optional.contains(d))
+                })
+                .collect(),
+            _ => BTreeSet::new(),
+        };
+        let settles = may_settle_not_taken(level.list, seed);
+        for t in level.list {
+            if let Some(d) = t.optional.iter().find(|d| !settles.contains(d)) {
+                let path = level.path(&t.name);
+                errors.push((
+                    TaskName(path.clone()),
+                    PlanError::OptionalNeverNotTaken {
+                        task: path,
+                        dependency: d.0.clone(),
+                    },
+                ));
+            }
+        }
+        conditional.push(settles);
+    }
+    PlanError::all_located(std::mem::take(&mut errors))?;
+    check_coverage(&lists)?;
+    let mut scopes = BTreeMap::new();
+    let mut sessions: BTreeMap<&str, (usize, String)> = BTreeMap::new();
+    for (at, level) in lists.iter().enumerate() {
+        let topo = order_list(level.list, &level.prefix(), &mut errors)?;
+        for t in level.list {
+            let Some(session) = t.session.as_deref() else {
+                continue;
+            };
+            let path = level.path(&t.name);
+            let (list, first) = sessions.entry(session).or_insert((at, path.clone()));
+            if *list != at {
+                errors.push((
+                    TaskName(path.clone()),
+                    PlanError::SessionAcrossLists {
+                        session: session.to_owned(),
+                        first: first.clone(),
+                        second: path,
+                    },
+                ));
+            }
+        }
+        scopes.insert(level.id.clone(), topo);
+    }
+    PlanError::all_located(errors)?;
+    Ok(scopes)
+}
+
+fn check_coverage(lists: &[ListAt<'_>]) -> Result<(), Located> {
+    let mut handled: BTreeMap<(String, &QuestionId), Reader<'_>> = BTreeMap::new();
+    for (at, level) in lists.iter().enumerate() {
+        let Some(scope) = Scope::new(lists, at) else {
+            continue;
+        };
+        for t in level.list {
+            let Some(when) = t.when.as_ref().and_then(|w| w.route()) else {
+                continue;
+            };
+            let Some(route) = scope.lookup(&when.task) else {
+                continue;
+            };
+            let reader = handled
+                .entry((route.path, &when.question))
+                .or_insert(Reader {
+                    labels: BTreeSet::new(),
+                    any_option: false,
+                    route: route.task,
+                    list: route.list,
+                });
+            reader.labels.extend(&when.is);
+            reader.any_option |= when.any_option;
+        }
+    }
+    let mut errors: Vec<(TaskName, PlanError)> = Vec::new();
+    for ((path, question), reader) in &handled {
+        let TaskKind::Route { questions, .. } = &reader.route.task else {
+            continue;
+        };
+        let Some(asked) = questions.get(*question) else {
+            continue;
+        };
+        if asked.options_from().is_some() && !reader.any_option {
+            errors.push((
+                TaskName(path.clone()),
+                PlanError::UnroutedOptions {
+                    route: path.clone(),
+                    question: question.to_string(),
+                },
+            ));
+            continue;
+        }
+        let Some(scope) = Scope::new(lists, reader.list) else {
+            continue;
+        };
+        let lookup = |name: &TaskName| scope.find(name);
+        let possible = typed_answers(reader.route, question, lookup)
+            .filter(|_| !reads_keyed_source(reader.route, lookup))
+            .map(|(_, _, possible)| possible);
+        let unrouted: Vec<String> = asked
+            .labels()
+            .into_iter()
+            .chain([Label::uncertain()])
+            .filter(|l| {
+                possible
+                    .as_ref()
+                    .is_none_or(|possible| possible.contains(l))
+            })
+            .filter(|l| !reader.labels.contains(l) && !asked.drop().contains(l))
+            .map(|l| l.to_string())
+            .collect();
+        if !unrouted.is_empty() {
+            errors.push((
+                TaskName(path.clone()),
+                PlanError::UnroutedLabels {
+                    route: path.clone(),
+                    question: question.to_string(),
+                    labels: unrouted,
+                },
+            ));
+        }
+    }
+    PlanError::all_located(errors)
 }
 
 impl Plan {
@@ -1208,28 +411,47 @@ impl Plan {
             .collect()
     }
 
-    /// Parse JSON without validating it.
-    pub fn from_json_str(s: &str) -> Result<Plan> {
-        serde_json::from_str(s).context("PLAN.json does not parse as a plan")
-    }
-
-    /// Parse the pack-authored TOML form (`version`, `[budget]`, `[[task]]`).
-    pub fn from_toml_str(s: &str) -> Result<Plan> {
-        toml::from_str(s).context("plan TOML does not parse")
-    }
-
     /// Validate structure and compute dependency order.
     pub fn validate(self) -> Result<ValidPlan, PlanError> {
         self.validate_located().map_err(|boxed| boxed.1)
+    }
+
+    pub(crate) fn validate_located(self) -> Result<ValidPlan, Located> {
+        if self.version != 1 {
+            return Err(Box::new((
+                Vec::new(),
+                PlanError::UnsupportedVersion {
+                    version: self.version,
+                },
+            )));
+        }
+        if self.tasks.is_empty() {
+            return Err(Box::new((Vec::new(), PlanError::NoTasks)));
+        }
+        if !self.budget.usd.is_finite() || self.budget.usd <= 0.0 {
+            return Err(Box::new((
+                Vec::new(),
+                PlanError::NonPositiveBudget {
+                    usd: self.budget.usd,
+                },
+            )));
+        }
+        let scopes = check_lists(&self.tasks)?;
+        Ok(ValidPlan { plan: self, scopes })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::crucible::Direction;
+    use crate::knobs::Harness;
     use crate::plan::ir::error::{NeverAnswered, PlanError};
+    use crate::plan::ir::over::Over;
+    use crate::plan::ir::predicate::Predicate;
     use crate::plan::ir::*;
-    use crucible_contract::decision::QuestionError;
-    use crucible_contract::emits::FieldTypeError;
+    use crate::plan::param::ParamValue;
+    use crucible_contract::decision::{CompiledQuestion, Question, QuestionError, QuestionKind};
+    use crucible_contract::emits::{DeclaredFile, FieldType, FieldTypeError};
     use serde_json::json;
 
     fn agent(name: &str, deps: &[&str]) -> Task {

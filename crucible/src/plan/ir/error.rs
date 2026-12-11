@@ -1,12 +1,17 @@
 //! Everything plan validation can reject.
 
-use crucible_contract::decision::QuestionError;
+use std::collections::BTreeMap;
+
+use crucible_contract::decision::{CompiledQuestion, Question, QuestionError, QuestionId};
 use crucible_contract::emits::{FieldType, FieldTypeError};
 
-use crate::plan::ir::{
+use crate::plan::ir::over::GivenItemError;
+use crate::plan::ir::types::{
     FILES_INPUT, MAX_FANOUT_CEILING, MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING, Stage, TaskName,
     TaskNameError,
 };
+
+pub(crate) type Located = Box<(Vec<TaskName>, PlanError)>;
 
 /// Everything [`Plan::validate`] can reject. Structural only: capability admission and
 /// autoresearch shape live in [`crate::plan::workflow::WorkflowCfg`].
@@ -722,10 +727,7 @@ pub enum PlanError {
         over: String,
     },
     #[error("task {task:?} maps over a given list it cannot run: {error}")]
-    OverItemsInvalid {
-        task: String,
-        error: crate::plan::ir::over::GivenItemError,
-    },
+    OverItemsInvalid { task: String, error: GivenItemError },
     #[error("task {task:?} maps over {over}, {items} items, more than its max_fanout {max}")]
     OverExceedsMaxFanout {
         task: String,
@@ -769,9 +771,7 @@ fn reserved_use(_field: &str) -> &'static str {
 }
 
 impl PlanError {
-    pub(crate) fn all_located(
-        mut errors: Vec<(TaskName, PlanError)>,
-    ) -> Result<(), Box<(Vec<TaskName>, PlanError)>> {
+    pub(crate) fn all_located(mut errors: Vec<(TaskName, PlanError)>) -> Result<(), Located> {
         match errors.len() {
             0 => Ok(()),
             1 => {
@@ -784,4 +784,23 @@ impl PlanError {
             }
         }
     }
+}
+
+/// An output-decided route's questions as asked. Validation admits a dynamic choice only on a
+/// model-decided route, and refuses one here.
+pub fn declared_questions(
+    task: &TaskName,
+    questions: &BTreeMap<QuestionId, CompiledQuestion>,
+) -> Result<BTreeMap<QuestionId, Question>, PlanError> {
+    questions
+        .iter()
+        .map(|(id, question)| match question {
+            CompiledQuestion::Declared(question) => Ok((id.clone(), question.clone())),
+            CompiledQuestion::Dynamic(dynamic) => Err(PlanError::DynamicOptionsOnOutputRoute {
+                task: task.0.clone(),
+                question: id.to_string(),
+                reference: dynamic.options_from.to_string(),
+            }),
+        })
+        .collect()
 }

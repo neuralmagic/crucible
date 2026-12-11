@@ -7,24 +7,26 @@ use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
 use crate::plan::attempt::BatchItem;
+use crate::plan::exec::block;
 use crate::plan::exec::dispatch::{Exempt, run_batch_with_retries, run_one};
-use crate::plan::exec::engine_settled::settles_in_engine;
+use crate::plan::exec::engine_settled::{decide_from_output, reduce_top_k, settles_in_engine};
 use crate::plan::exec::fanout::{dispatch_node, per_element_deps, settle_stopped};
 use crate::plan::exec::frame::{
-    FrameId, Opened, ROOT, open_decision, poll_decision, settled_event,
+    FrameId, Opened, ROOT, Unit, open_decision, poll_decision, settled_event,
 };
 use crate::plan::exec::halt::{Overrun, RunHalt};
+use crate::plan::exec::handler;
 use crate::plan::exec::inputs::{file_producers, inputs_for, note_unparsed, route_files};
-use crate::plan::exec::run_ledger::{RunLedger, Settles};
-use crate::plan::exec::{
-    ExecCfg, TaskResult, completion_among, decide_from_output, dependencies_allow,
-    measured_failure, not_taken, reduce_top_k,
+use crate::plan::exec::revise;
+use crate::plan::exec::run_ledger::RunLedger;
+use crate::plan::exec::types::{
+    ExecCfg, Prepared, Settles, TaskResult, Walk, completion_among, dependencies_allow,
+    measured_failure, not_taken,
 };
-use crate::plan::exec::{block, handler, revise};
 use crate::plan::ir::block::Section;
 use crate::plan::ir::scope::ListId;
 use crate::plan::ir::{
-    Decider, FILES_INPUT, OUTCOME_INPUT, ReviseLoop, Stage, Task, TaskKind, TaskName, ValidPlan,
+    Decider, FILES_INPUT, ReviseLoop, Stage, Task, TaskKind, TaskName, ValidPlan,
     declared_questions,
 };
 use crate::plan::machine::{BlockedReason, TaskEvent};
@@ -40,21 +42,24 @@ pub(crate) struct Schedule<'p, 'c> {
     loop_of: BTreeMap<String, ReviseLoop<'p>>,
 }
 
-/// What a dispatched task is handed besides itself: the producers staged for it and its inputs.
-#[derive(Default)]
-pub(crate) struct Prepared {
-    pub(crate) producers: Vec<Staged>,
-    pub(crate) inputs: BTreeMap<TaskName, Value>,
-}
+impl<'p> block::Walker<'p> for Schedule<'p, '_> {
+    fn plan(&self) -> &'p ValidPlan {
+        self.plan
+    }
 
-/// Whether the walk goes on past the task it reached.
-#[derive(PartialEq, Eq)]
-pub(crate) enum Walk {
-    On,
-    Stop,
-}
+    fn cfg(&self) -> ExecCfg<'_> {
+        self.cfg
+    }
 
-pub(crate) type Unit<'p> = (FrameId, &'p Task);
+    fn walk(
+        &self,
+        f: FrameId,
+        ledger: &mut RunLedger<'p, '_>,
+        dispatch: &mut Vec<Unit<'p>>,
+    ) -> Result<Walk, IllegalTransition> {
+        Schedule::walk(self, f, ledger, dispatch)
+    }
+}
 
 impl<'p, 'c> Schedule<'p, 'c> {
     pub(crate) fn new(plan: &'p ValidPlan, cfg: ExecCfg<'c>, runnable: BTreeSet<String>) -> Self {
@@ -140,7 +145,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 break;
             };
             if let Some(body) = self.loop_at(f, first, ledger) {
-                revise::run(self, f, body, runner, ledger)?;
+                revise::run(self.plan, self.cfg, f, body, runner, ledger)?;
                 continue;
             }
             if self.dispatch(&dispatch, runner, ledger)? {
@@ -181,7 +186,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
         if frame.open.contains_key(&t.name) {
             return block::enter(self, f, t, ledger, dispatch);
         }
-        if t.block().is_some() && block::resumed(self, f, t, ledger)? {
+        if t.block().is_some() && block::resumed(self.cfg, f, t, ledger)? {
             return block::reenter(self, f, t, ledger, dispatch);
         }
         let concluded = ledger.concluded(f);
@@ -271,13 +276,17 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 max_cost_usd: ledger.budget,
                 max_time_secs: cfg.wall_clock.map(|d| d.as_secs()),
             };
+            let visible = ledger.visible(plan, f)?;
+            let results = ledger.results(f)?;
+            let producers = file_producers(&visible, t, results, cfg.files, &ledger.rows, &[]);
+            let inputs = inputs_for(&visible, t, results, &producers);
             match open_decision(
-                &ledger.visible(plan, f)?,
+                &visible,
                 t,
                 questions,
                 review.as_deref(),
-                ledger.results(f)?,
-                &ledger.rows,
+                results,
+                &inputs,
                 run,
                 &ledger.clock,
                 cfg,
@@ -326,7 +335,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 continue;
             }
             let begun = frame.open.contains_key(&main.name)
-                || (main.block().is_some() && block::resumed(self, f, main, ledger)?);
+                || (main.block().is_some() && block::resumed(self.cfg, f, main, ledger)?);
             if !concluded || begun {
                 return Ok(true);
             }
@@ -390,36 +399,6 @@ impl<'p, 'c> Schedule<'p, 'c> {
         Ok(waiting.then_some(interval))
     }
 
-    pub(crate) fn prepare(
-        &self,
-        f: FrameId,
-        t: &Task,
-        results: &BTreeMap<TaskName, TaskResult>,
-        extra: Vec<Staged>,
-        ledger: &RunLedger<'p, '_>,
-    ) -> Result<Prepared, IllegalTransition> {
-        let visible = ledger.visible(self.plan, f)?;
-        let frame = ledger.frame(f)?;
-        let reported = handler::reported(self.plan, ledger, f, t, results)?;
-        let mut producers = file_producers(
-            &visible,
-            t,
-            results,
-            self.cfg.files,
-            &ledger.rows,
-            &reported,
-        );
-        producers.extend(extra);
-        producers.extend(frame.prev_files.clone());
-        let mut inputs = inputs_for(&visible, t, results, &producers);
-        self.cfg.add_run_inputs(t, &mut inputs);
-        frame.add_inputs(&mut inputs);
-        if let Some(outcome) = handler::outcome(ledger, f, t, &reported, &producers)? {
-            inputs.insert(TaskName::reserved(OUTCOME_INPUT), outcome);
-        }
-        Ok(Prepared { producers, inputs })
-    }
-
     fn dispatch(
         &self,
         dispatch: &[Unit<'p>],
@@ -434,7 +413,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
         // A settled entry's `files` key is read off this list, so the list is built first.
         let mut prepared: Vec<Prepared> = Vec::with_capacity(dispatch.len());
         for &(f, t) in dispatch {
-            let p = self.prepare(f, t, ledger.results(f)?, Vec::new(), ledger)?;
+            let p = handler::prepare(plan, cfg, f, t, ledger.results(f)?, Vec::new(), ledger)?;
             let staged: Vec<&Staged> = p.producers.iter().collect();
             if let Err(why) = runner.stage(&ledger.frame(f)?.named(t), &staged) {
                 ledger.blocked(f, t, BlockedReason::StagingRefused(why), Settles::Node)?;

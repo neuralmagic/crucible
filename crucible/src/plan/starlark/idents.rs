@@ -16,8 +16,8 @@ use starlark_syntax::syntax::uniplate::Visit;
 
 use crate::plan::diag;
 use crate::plan::ir::error::PlanError;
-use crate::plan::starlark::dsl_functions;
 use crate::plan::starlark::error::CompileError;
+use crate::plan::starlark::state::{CompileState, dsl_functions};
 use crate::plan::workflow::{WorkflowError, WorkflowType};
 
 /// One call's named arguments, and where each was written.
@@ -326,6 +326,17 @@ pub(crate) fn map_error(error: &starlark::Error, idents: &Idents) -> CompileErro
 /// backtick-quoted run before any "did you mean" tail.
 fn undefined_name(text: &str) -> Option<&str> {
     text.split('`').nth(1)
+}
+
+pub(crate) fn narrow_state_from(state: &CompileState, from: (usize, usize), idents: &Idents) {
+    let mut context = state.context_mut();
+    for (at, kind) in context.warnings.iter_mut().skip(from.1) {
+        *at = idents.argument_or_call(at.clone(), kind.argument());
+    }
+    let recorded: Vec<CompileError> = context.errors.drain(from.0..).collect();
+    context
+        .errors
+        .extend(recorded.into_iter().map(|error| narrow(error, idents)));
 }
 
 #[cfg(test)]

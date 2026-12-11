@@ -5,11 +5,10 @@ use std::time::Duration;
 
 use crate::deadline::RunCeiling;
 use crate::diagram::IllegalTransition;
-use crate::plan::exec::dispatch::Held;
-use crate::plan::exec::frame::{Frame, FrameId, Level, ROOT, Visible};
+use crate::plan::exec::frame::{Frame, FrameId, Level, ROOT, Visible, fails_frame};
 use crate::plan::exec::halt::{Overrun, RunHalt};
-use crate::plan::exec::{
-    Clock, Completion, PlanExit, Prior, TaskResult, declared_completion, settle,
+use crate::plan::exec::types::{
+    Clock, Completion, Held, PlanExit, Prior, Settles, TaskResult, declared_completion, settle,
 };
 use crate::plan::files::CapturedFiles;
 use crate::plan::ir::block::Section;
@@ -34,15 +33,6 @@ pub(crate) struct RunLedger<'p, 'a> {
     pub(crate) on_result: &'a mut dyn FnMut(&Task, &TaskResult),
     pub(crate) recorded: usize,
     pub(crate) rows: BTreeSet<TaskName>,
-}
-
-/// What a recorded result settles: a node of the graph, whose failure can short-circuit the
-/// plan, or one item of a node (a mapped instance, a revise round), whose failure folds into the
-/// node's result and gates nothing by itself. Both are reported: a reader wants the row per item.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Settles {
-    Node,
-    Item,
 }
 
 impl<'p, 'a> RunLedger<'p, 'a> {
@@ -436,20 +426,6 @@ impl<'p, 'a> RunLedger<'p, 'a> {
     }
 }
 
-pub(crate) fn fails_frame(frame: FrameId, status: TaskStatus) -> bool {
-    if frame == ROOT {
-        return !matches!(status, TaskStatus::Pass | TaskStatus::NotTaken);
-    }
-    fails(status)
-}
-
-pub(crate) fn fails(status: TaskStatus) -> bool {
-    matches!(
-        status,
-        TaskStatus::Fail | TaskStatus::Transport | TaskStatus::Truncated | TaskStatus::Blocked
-    )
-}
-
 fn missing(id: FrameId) -> IllegalTransition {
     IllegalTransition {
         machine: "frame",
@@ -466,8 +442,8 @@ mod tests {
     use crate::deadline::RunCeiling;
     use crate::plan::exec::frame::{Frame, FrameId, FrameKind, Handler, ROOT, Settling};
     use crate::plan::exec::halt::{Overrun, RunHalt};
-    use crate::plan::exec::run_ledger::{RunLedger, Settles};
-    use crate::plan::exec::{Clock, Completion, PlanExit, Prior, TaskResult};
+    use crate::plan::exec::run_ledger::RunLedger;
+    use crate::plan::exec::types::{Clock, Completion, PlanExit, Prior, Settles, TaskResult};
     use crate::plan::ir::block::Section;
     use crate::plan::ir::scope::ListId;
     use crate::plan::ir::scope::tests::{agent, block, command, plan, with};

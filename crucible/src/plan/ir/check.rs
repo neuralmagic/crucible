@@ -4,14 +4,71 @@ use std::collections::BTreeSet;
 
 use crucible_contract::emits::FieldType;
 
-use crate::plan::ir::block::{check_block, declared};
+use crate::plan::ir::block::declared;
+use crate::plan::ir::check_route::{check_field_predicate, check_route, check_when};
 use crate::plan::ir::error::PlanError;
 use crate::plan::ir::over::Over;
 use crate::plan::ir::scope::{Scope, check_placement};
-use crate::plan::ir::{
+use crate::plan::ir::task::{Block, Task, TaskKind};
+use crate::plan::ir::types::{
     Decider, Declared, EngineOp, Join, MAX_FANOUT_CEILING, MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING,
-    RESERVED_INPUTS, RESERVED_OUTPUTS, Stage, Task, TaskKind, TaskName,
+    NEEDS_ANY, RESERVED_INPUTS, RESERVED_OUTPUTS, Stage, TaskName,
 };
+
+fn check_block(t: &Task, block: &Block, scope: &Scope<'_, '_>) -> Result<(), PlanError> {
+    let task = || scope.path(t);
+    if let Some((field, _)) = [
+        ("emits", !t.emits.is_empty()),
+        ("session", t.session.is_some()),
+        ("needs", t.needs != NEEDS_ANY),
+        ("emits_files", !t.emits_files.is_empty()),
+        ("timeout", t.timeout.is_some()),
+        ("revise", t.revise.is_some()),
+        ("history", t.history.is_some()),
+        ("repair", t.repair > 0),
+        ("stage", t.stage != Stage::Iteration),
+    ]
+    .into_iter()
+    .find(|(_, set)| *set)
+    {
+        return Err(PlanError::BlockField {
+            task: task(),
+            field,
+        });
+    }
+    if block.looping.is_some() && t.over.is_some() {
+        return Err(PlanError::BlockLoopAndOver { task: task() });
+    }
+    if block.task.is_empty() {
+        return Err(PlanError::BlockWithoutBody { task: task() });
+    }
+    if let Some(result) = &block.result
+        && !block.task.iter().any(|b| &b.name == result)
+    {
+        return Err(PlanError::ResultNotInBody {
+            task: task(),
+            result: result.0.clone(),
+        });
+    }
+    if let Some(looping) = &block.looping {
+        let again = &looping.again;
+        let Some(target) = block.task.iter().find(|b| b.name == again.task) else {
+            return Err(PlanError::AgainNotInBody {
+                task: task(),
+                again: again.task.0.clone(),
+            });
+        };
+        if target.over.is_some() {
+            return Err(PlanError::AgainMapped {
+                task: task(),
+                again: again.task.0.clone(),
+            });
+        }
+        let target_path = format!("{}/{}", task(), target.name);
+        check_field_predicate(&task(), again, target, &target_path)?;
+    }
+    Ok(())
+}
 
 pub(crate) fn check_task(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanError> {
     let path = scope.path(t);
@@ -212,8 +269,8 @@ pub(crate) fn check_task(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
             }
         }
     }
-    crate::plan::ir::check_route::check_route(t, scope)?;
-    crate::plan::ir::check_route::check_when(t, scope)?;
+    check_route(t, scope)?;
+    check_when(t, scope)?;
     if !t.emits.is_empty() {
         if matches!(
             t.task,

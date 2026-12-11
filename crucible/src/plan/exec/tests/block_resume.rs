@@ -3,8 +3,7 @@
 use serde_json::json;
 
 use crate::plan::attempt::AttemptOutcome;
-use crate::plan::exec::tests::frames::{Ran, broken, dispatched, plan_of, run};
-use crate::plan::exec::tests::loops::looping;
+use crate::plan::exec::tests::frames::{Ran, broken, dispatched, looping, plan_of, run};
 use crate::plan::exec::tests::{ScriptRunner, completing_cfg};
 use crate::plan::exec::{ExecCfg, Prior};
 use crate::plan::ir::limits::{PREV_INPUT, ROUND_INPUT};

@@ -8,7 +8,7 @@ use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
 use serde::de::{Error, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::plan::ir::{ItemKey, ItemKeyError, OutputField, OutputRef, TaskName};
+use crate::plan::ir::types::{ItemKey, ItemKeyError, OutputField, OutputRef, TaskName};
 
 /// What a mapped task runs over: a dependency's list field, a list the source gives, or a count.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

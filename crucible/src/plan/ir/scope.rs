@@ -2,18 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crucible_contract::decision::{Label, QuestionId};
-
-use crate::plan::ir::block::Section;
 use crate::plan::ir::error::PlanError;
 use crate::plan::ir::limits::LOOP_INPUTS;
 use crate::plan::ir::over::Over;
-use crate::plan::ir::{
-    EngineOp, Join, Plan, ReviseLoop, Task, TaskKind, TaskName, ValidPlan, aligned,
-    may_settle_not_taken, reads_keyed_source, typed_answers,
-};
-
-pub(crate) type Located = Box<(Vec<TaskName>, PlanError)>;
+use crate::plan::ir::task::{Section, Task, TaskKind, aligned};
+use crate::plan::ir::types::{Decider, Stage, TaskName};
 
 /// One list of tasks in a plan: the root list, or one of a block's three lists.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -37,7 +30,7 @@ pub fn placed(root: &[Task]) -> Vec<Placed<'_>> {
     out
 }
 
-fn place<'a, I: Iterator<Item = &'a Task>>(
+pub(crate) fn place<'a, I: Iterator<Item = &'a Task>>(
     list: &'a [Task],
     parent: Option<(&str, Section)>,
     order: &impl Fn(&ListId, &'a [Task]) -> I,
@@ -84,12 +77,12 @@ pub fn resolve_path(
 
 /// One list with what lookups from inside it need.
 pub(crate) struct ListAt<'a> {
-    id: ListId,
-    block: Option<&'a Task>,
+    pub(crate) id: ListId,
+    pub(crate) block: Option<&'a Task>,
     pub(crate) block_path: String,
     pub(crate) list: &'a [Task],
     index: BTreeMap<&'a TaskName, usize>,
-    parent: Option<usize>,
+    pub(crate) parent: Option<usize>,
 }
 
 impl ListAt<'_> {
@@ -167,7 +160,7 @@ pub(crate) struct Scope<'c, 'a> {
 }
 
 impl<'c, 'a> Scope<'c, 'a> {
-    fn new(lists: &'c [ListAt<'a>], at: usize) -> Option<Self> {
+    pub(crate) fn new(lists: &'c [ListAt<'a>], at: usize) -> Option<Self> {
         Some(Scope {
             lists,
             here: lists.get(at)?,
@@ -227,7 +220,7 @@ impl<'c, 'a> Scope<'c, 'a> {
                 ))
     }
 
-    fn enclosing(&self) -> impl Iterator<Item = &'c ListAt<'a>> + '_ {
+    pub(crate) fn enclosing(&self) -> impl Iterator<Item = &'c ListAt<'a>> + '_ {
         std::iter::successors(Some(self.here), |level| {
             level.parent.and_then(|p| self.lists.get(p))
         })
@@ -323,266 +316,10 @@ impl<'c, 'a> Scope<'c, 'a> {
     }
 }
 
-fn one(task: String, error: PlanError) -> Located {
-    Box::new((vec![TaskName(task)], error))
-}
-
-fn sandbox_of(t: &Task) -> Option<Option<&str>> {
-    match &t.task {
-        TaskKind::Agent { sandbox, .. } => Some(sandbox.as_deref()),
-        TaskKind::Engine {
-            op: EngineOp::Propose,
-            ..
-        } => Some(None),
-        _ => None,
-    }
-}
-
-struct Reader<'a> {
-    labels: BTreeSet<&'a Label>,
-    any_option: bool,
-    route: &'a Task,
-    list: usize,
-}
-
-impl Plan {
-    pub(crate) fn validate_located(self) -> Result<ValidPlan, Located> {
-        if self.version != 1 {
-            return Err(Box::new((
-                Vec::new(),
-                PlanError::UnsupportedVersion {
-                    version: self.version,
-                },
-            )));
-        }
-        if self.tasks.is_empty() {
-            return Err(Box::new((Vec::new(), PlanError::NoTasks)));
-        }
-        if !self.budget.usd.is_finite() || self.budget.usd <= 0.0 {
-            return Err(Box::new((
-                Vec::new(),
-                PlanError::NonPositiveBudget {
-                    usd: self.budget.usd,
-                },
-            )));
-        }
-        let scopes = check_lists(&self.tasks)?;
-        Ok(ValidPlan { plan: self, scopes })
-    }
-}
-
-fn check_lists(root: &[Task]) -> Result<BTreeMap<ListId, Vec<usize>>, Located> {
-    let lists = lists_of(root);
-    let blocks = root.iter().any(|t| t.block().is_some());
-    let mut session_sandbox: BTreeMap<&str, (String, Option<&str>)> = BTreeMap::new();
-    for level in &lists {
-        for t in level.list {
-            let (Some(session), Some(sandbox)) = (&t.session, sandbox_of(t)) else {
-                continue;
-            };
-            let (first, theirs) = session_sandbox
-                .entry(session.as_str())
-                .or_insert((level.path(&t.name), sandbox));
-            if *theirs != sandbox {
-                let second = level.path(&t.name);
-                return Err(Box::new((
-                    vec![TaskName(first.clone()), TaskName(second.clone())],
-                    PlanError::SessionSpansSandboxes {
-                        session: session.clone(),
-                        first: first.clone(),
-                        second,
-                    },
-                )));
-            }
-        }
-    }
-    let mut scope_names: BTreeMap<&str, BTreeMap<&TaskName, String>> = BTreeMap::new();
-    for level in &lists {
-        for t in level.list {
-            TaskName::declared(&t.name.0)
-                .map_err(|e| Box::new((Vec::new(), PlanError::from(e))))?;
-            let path = level.path(&t.name);
-            if scope_names
-                .entry(level.block_path.as_str())
-                .or_default()
-                .insert(&t.name, path.clone())
-                .is_some()
-            {
-                return Err(one(path.clone(), PlanError::DuplicateTask { task: path }));
-            }
-            if blocks && t.name.0.contains('%') {
-                return Err(one(
-                    path.clone(),
-                    PlanError::PercentInBlockPlan { task: path },
-                ));
-            }
-        }
-    }
-    for (at, level) in lists.iter().enumerate() {
-        let Some(scope) = Scope::new(&lists, at) else {
-            continue;
-        };
-        for t in level.list {
-            if let Some(outer) = scope
-                .enclosing()
-                .skip(1)
-                .find_map(|l| scope_names.get(l.block_path.as_str())?.get(&t.name))
-            {
-                let path = level.path(&t.name);
-                return Err(one(
-                    path.clone(),
-                    PlanError::ShadowedName {
-                        task: path,
-                        outer: outer.clone(),
-                    },
-                ));
-            }
-        }
-    }
-    let mut errors: Vec<(TaskName, PlanError)> = Vec::new();
-    let mut conditional: Vec<BTreeSet<&TaskName>> = Vec::with_capacity(lists.len());
-    for (at, level) in lists.iter().enumerate() {
-        if let Some(scope) = Scope::new(&lists, at) {
-            for t in level.list {
-                if let Err(error) = crate::plan::ir::check::check_task(t, &scope) {
-                    errors.push((TaskName(level.path(&t.name)), error));
-                }
-            }
-        }
-        let seed = match (level.block, level.parent.and_then(|p| conditional.get(p))) {
-            (Some(block), Some(outer)) => block
-                .depends_on
-                .iter()
-                .filter(|d| {
-                    outer.contains(d) && (block.join != Join::All || block.optional.contains(d))
-                })
-                .collect(),
-            _ => BTreeSet::new(),
-        };
-        let settles = may_settle_not_taken(level.list, seed);
-        for t in level.list {
-            if let Some(d) = t.optional.iter().find(|d| !settles.contains(d)) {
-                let path = level.path(&t.name);
-                errors.push((
-                    TaskName(path.clone()),
-                    PlanError::OptionalNeverNotTaken {
-                        task: path,
-                        dependency: d.0.clone(),
-                    },
-                ));
-            }
-        }
-        conditional.push(settles);
-    }
-    PlanError::all_located(std::mem::take(&mut errors))?;
-    check_coverage(&lists)?;
-    let mut scopes = BTreeMap::new();
-    let mut sessions: BTreeMap<&str, (usize, String)> = BTreeMap::new();
-    for (at, level) in lists.iter().enumerate() {
-        let topo = crate::plan::ir::order::order_list(level.list, &level.prefix(), &mut errors)?;
-        for t in level.list {
-            let Some(session) = t.session.as_deref() else {
-                continue;
-            };
-            let path = level.path(&t.name);
-            let (list, first) = sessions.entry(session).or_insert((at, path.clone()));
-            if *list != at {
-                errors.push((
-                    TaskName(path.clone()),
-                    PlanError::SessionAcrossLists {
-                        session: session.to_owned(),
-                        first: first.clone(),
-                        second: path,
-                    },
-                ));
-            }
-        }
-        scopes.insert(level.id.clone(), topo);
-    }
-    PlanError::all_located(errors)?;
-    Ok(scopes)
-}
-
-fn check_coverage(lists: &[ListAt<'_>]) -> Result<(), Located> {
-    let mut handled: BTreeMap<(String, &QuestionId), Reader<'_>> = BTreeMap::new();
-    for (at, level) in lists.iter().enumerate() {
-        let Some(scope) = Scope::new(lists, at) else {
-            continue;
-        };
-        for t in level.list {
-            let Some(when) = t.when.as_ref().and_then(|w| w.route()) else {
-                continue;
-            };
-            let Some(route) = scope.lookup(&when.task) else {
-                continue;
-            };
-            let reader = handled
-                .entry((route.path, &when.question))
-                .or_insert(Reader {
-                    labels: BTreeSet::new(),
-                    any_option: false,
-                    route: route.task,
-                    list: route.list,
-                });
-            reader.labels.extend(&when.is);
-            reader.any_option |= when.any_option;
-        }
-    }
-    let mut errors: Vec<(TaskName, PlanError)> = Vec::new();
-    for ((path, question), reader) in &handled {
-        let TaskKind::Route { questions, .. } = &reader.route.task else {
-            continue;
-        };
-        let Some(asked) = questions.get(*question) else {
-            continue;
-        };
-        if asked.options_from().is_some() && !reader.any_option {
-            errors.push((
-                TaskName(path.clone()),
-                PlanError::UnroutedOptions {
-                    route: path.clone(),
-                    question: question.to_string(),
-                },
-            ));
-            continue;
-        }
-        let Some(scope) = Scope::new(lists, reader.list) else {
-            continue;
-        };
-        let lookup = |name: &TaskName| scope.find(name);
-        let possible = typed_answers(reader.route, question, lookup)
-            .filter(|_| !reads_keyed_source(reader.route, lookup))
-            .map(|(_, _, possible)| possible);
-        let unrouted: Vec<String> = asked
-            .labels()
-            .into_iter()
-            .chain([Label::uncertain()])
-            .filter(|l| {
-                possible
-                    .as_ref()
-                    .is_none_or(|possible| possible.contains(l))
-            })
-            .filter(|l| !reader.labels.contains(l) && !asked.drop().contains(l))
-            .map(|l| l.to_string())
-            .collect();
-        if !unrouted.is_empty() {
-            errors.push((
-                TaskName(path.clone()),
-                PlanError::UnroutedLabels {
-                    route: path.clone(),
-                    question: question.to_string(),
-                    labels: unrouted,
-                },
-            ));
-        }
-    }
-    PlanError::all_located(errors)
-}
-
 pub(crate) fn check_placement(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanError> {
     let task = || scope.path(t);
     if scope.in_block() {
-        if t.stage != crate::plan::ir::Stage::Iteration {
+        if t.stage != Stage::Iteration {
             return Err(PlanError::StageInBlock { task: task() });
         }
         if t.history.is_some() {
@@ -590,7 +327,7 @@ pub(crate) fn check_placement(t: &Task, scope: &Scope<'_, '_>) -> Result<(), Pla
         }
     }
     if let TaskKind::Route {
-        decider: crate::plan::ir::Decider::Human { .. },
+        decider: Decider::Human { .. },
         ..
     } = &t.task
         && let Some(block) = scope.enclosing_loop().or_else(|| scope.enclosing_map())
@@ -631,69 +368,6 @@ pub(crate) fn check_placement(t: &Task, scope: &Scope<'_, '_>) -> Result<(), Pla
         }
     }
     Ok(())
-}
-
-impl ValidPlan {
-    pub fn topo_of(&self, list: &ListId) -> impl Iterator<Item = &Task> {
-        let tasks = self.list(list).unwrap_or_default();
-        self.scopes
-            .get(list)
-            .into_iter()
-            .flatten()
-            .filter_map(move |&i| tasks.get(i))
-    }
-
-    pub fn list(&self, id: &ListId) -> Option<&[Task]> {
-        match id {
-            ListId::Root => Some(&self.plan.tasks),
-            ListId::Block { path, section } => {
-                Some(self.by_template(path)?.block()?.list(*section))
-            }
-        }
-    }
-
-    pub fn revise_loops_in(&self, list: &ListId) -> Vec<ReviseLoop<'_>> {
-        self.topo_of(list)
-            .filter_map(|reviewer| {
-                let revise = reviewer.revise.as_ref()?;
-                Some(ReviseLoop {
-                    reviewer,
-                    body: self
-                        .topo_of(list)
-                        .filter(|t| t.name == reviewer.name || revise.tasks.contains(&t.name))
-                        .collect(),
-                    max_rounds: revise.max_rounds,
-                })
-            })
-            .collect()
-    }
-
-    pub fn by_template(&self, path: &str) -> Option<&Task> {
-        let mut names = path.split('/');
-        let first = names.next()?;
-        let mut task = self.plan.tasks.iter().find(|t| t.name.0 == first)?;
-        for name in names {
-            task = task.block()?.members().find(|t| t.name.0 == name)?;
-        }
-        Some(task)
-    }
-
-    pub fn walk(&self) -> Vec<Placed<'_>> {
-        let mut out = Vec::new();
-        place(
-            &self.plan.tasks,
-            None,
-            &|id, list| {
-                self.scopes
-                    .get(id)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(move |&i| list.get(i))
-            },
-            &mut out,
-        );
-        out
-    }
 }
 
 #[cfg(test)]

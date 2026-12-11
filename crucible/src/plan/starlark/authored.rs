@@ -2,7 +2,7 @@
 
 use crate::plan::ir::{Join, Stage};
 use crate::plan::starlark::error::{CompileError, WarningKind};
-use crate::plan::starlark::{CompileState, Result};
+use crate::plan::starlark::state::{CompileState, Result};
 use crate::plan::workflow::WorkflowType;
 
 pub(crate) fn authored_stage(value: &str, state: &CompileState) -> Result<Stage> {

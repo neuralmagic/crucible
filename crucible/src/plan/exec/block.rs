@@ -10,16 +10,17 @@ use serde_json::Value;
 use crate::diagram::IllegalTransition;
 use crate::plan::exec::fanout::{
     fan_out_keys, fanout_items, fold_event, fold_instances, instance_gate, instance_result,
-    instance_task, narrow_keyed, per_element_deps,
+    narrow_keyed, per_element_deps,
 };
 use crate::plan::exec::frame::{
-    Body, Frame, FrameId, FrameKind, Settling, settled_before, settled_event,
+    Body, Frame, FrameId, FrameKind, Settling, Unit, fails_frame, settled_before, settled_event,
 };
 use crate::plan::exec::handler;
 use crate::plan::exec::inputs::result_source;
-use crate::plan::exec::run_ledger::{RunLedger, Settles, fails_frame};
-use crate::plan::exec::schedule::{Schedule, Unit, Walk};
-use crate::plan::exec::{ExecCfg, TaskResult, measured_failure};
+use crate::plan::exec::run_ledger::RunLedger;
+use crate::plan::exec::types::{
+    ExecCfg, Settles, TaskResult, Walk, instance_task, measured_failure,
+};
 use crate::plan::ir::block::{Block, Loop, Section};
 use crate::plan::ir::limits::PREV_INPUT;
 use crate::plan::ir::scope::ListId;
@@ -27,6 +28,18 @@ use crate::plan::ir::{ItemKey, Stage, Task, TaskName, ValidPlan};
 use crate::plan::machine::{BlockedReason, TaskEvent};
 use crate::plan::task_runner::Staged;
 use crucible_contract::session::{SessionEvent, TaskStatus};
+
+/// Schedule interface a block uses to walk its child frames.
+pub(crate) trait Walker<'p> {
+    fn plan(&self) -> &'p ValidPlan;
+    fn cfg(&self) -> ExecCfg<'_>;
+    fn walk(
+        &self,
+        f: FrameId,
+        ledger: &mut RunLedger<'p, '_>,
+        dispatch: &mut Vec<Unit<'p>>,
+    ) -> Result<Walk, IllegalTransition>;
+}
 
 /// Whether a frame starts anew, writing its start, or is entered again on resume.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,7 +68,7 @@ struct Round<'r> {
 }
 
 pub(crate) fn open<'p>(
-    schedule: &Schedule<'p, '_>,
+    schedule: &dyn Walker<'p>,
     f: FrameId,
     t: &'p Task,
     ledger: &mut RunLedger<'p, '_>,
@@ -77,19 +90,19 @@ pub(crate) fn open<'p>(
 }
 
 fn open_items<'p>(
-    schedule: &Schedule<'p, '_>,
+    schedule: &dyn Walker<'p>,
     f: FrameId,
     t: &'p Task,
     ledger: &mut RunLedger<'p, '_>,
     dispatch: &mut Vec<Unit<'p>>,
 ) -> Result<Walk, IllegalTransition> {
+    let cfg = schedule.cfg();
     let Some(keys) = fan_out_keys(f, t, ledger, |keys, frame| {
         keys.iter()
             .filter(|key| {
                 let name = TaskName::instance(&t.name, key);
                 !frame.results.contains_key(&name)
-                    && !schedule
-                        .cfg
+                    && !cfg
                         .prior
                         .is_some_and(|prior| prior.frames.contains_key(&frame.path(&name)))
             })
@@ -107,16 +120,15 @@ fn open_items<'p>(
                 return None;
             }
             let path = frame.path(&item.name);
-            let begun = schedule
-                .cfg
+            let begun = cfg
                 .prior
                 .is_some_and(|prior| prior.frames.contains_key(&path));
             Some((key, item, begun))
         })
         .collect();
     ledger.machine(f, &t.name)?.advance(TaskEvent::FannedOut)?;
-    let per_element = per_element_deps(&ledger.visible(schedule.plan, f)?, t);
-    let base = inherited(schedule.plan, ledger.frame(f)?, t);
+    let per_element = per_element_deps(&ledger.visible(schedule.plan(), f)?, t);
+    let base = inherited(schedule.plan(), ledger.frame(f)?, t);
     for (key, item, begun) in items {
         if !begun {
             if let Some(reason) = ledger.stop_reason(f, t, t.task.spends()) {
@@ -193,7 +205,7 @@ fn fold(f: FrameId, t: &Task, ledger: &mut RunLedger<'_, '_>) -> Result<(), Ille
 }
 
 pub(crate) fn enter<'p>(
-    schedule: &Schedule<'p, '_>,
+    schedule: &dyn Walker<'p>,
     f: FrameId,
     t: &'p Task,
     ledger: &mut RunLedger<'p, '_>,
@@ -210,7 +222,7 @@ pub(crate) fn enter<'p>(
             if schedule.walk(child, ledger, dispatch)? == Walk::Stop {
                 return Ok(Walk::Stop);
             }
-            if !finished(schedule.plan, ledger, child)? {
+            if !finished(schedule.plan(), ledger, child)? {
                 break;
             }
             match close(schedule, f, t, child, ledger)? {
@@ -240,14 +252,14 @@ fn finished(
 }
 
 fn start<'p>(
-    schedule: &Schedule<'p, '_>,
+    schedule: &dyn Walker<'p>,
     f: FrameId,
     t: &'p Task,
     opening: Opening,
     how: Start,
     ledger: &mut RunLedger<'p, '_>,
 ) -> Result<FrameId, IllegalTransition> {
-    let (plan, cfg) = (schedule.plan, schedule.cfg);
+    let (plan, cfg) = (schedule.plan(), schedule.cfg());
     let id = FrameId(ledger.frames.len());
     let parent = ledger.frame(f)?;
     let name = match (opening.round, &opening.item) {
@@ -345,20 +357,21 @@ fn journal(cfg: ExecCfg<'_>, event: &SessionEvent) {
 }
 
 fn close<'p>(
-    schedule: &Schedule<'p, '_>,
+    schedule: &dyn Walker<'p>,
     f: FrameId,
     t: &'p Task,
     child: FrameId,
     ledger: &mut RunLedger<'p, '_>,
 ) -> Result<Option<FrameId>, IllegalTransition> {
+    let (plan, cfg) = (schedule.plan(), schedule.cfg());
     if ledger.frame(child)?.handler().is_some() {
-        return handler::next(schedule, f, child, ledger);
+        return handler::next(plan, cfg, f, child, ledger);
     }
     let Some(block) = t.block() else {
         return Ok(None);
     };
     let frame = ledger.frame(child)?;
-    let r = settled(schedule.plan, block, child, frame);
+    let r = settled(plan, block, child, frame);
     if t.over.is_some() {
         let Some(key) = frame.item.clone() else {
             return Ok(None);
@@ -371,7 +384,7 @@ fn close<'p>(
             body: child,
             catch: None,
         };
-        return handler::settle(schedule, f, settling, ledger);
+        return handler::settle(plan, cfg, f, settling, ledger);
     }
     let looping = block.looping.as_ref();
     let again = looping.is_some_and(|l| {
@@ -394,7 +407,7 @@ fn close<'p>(
         ledger,
     );
     let (Some(looping), Some(number)) = (looping, round) else {
-        return handler::settle(schedule, f, settling(t, r, child), ledger);
+        return handler::settle(plan, cfg, f, settling(t, r, child), ledger);
     };
     let r = match ledger.results(f)?.get(&TaskName::round(&t.name, number)) {
         Some(row) => row.clone(),
@@ -411,9 +424,9 @@ fn close<'p>(
         concluded,
         first,
     };
-    if !next_round(schedule, f, t, looping, &settled, ledger)? {
+    if !next_round(cfg, f, t, looping, &settled, ledger)? {
         let result = loop_result(ledger.results(f)?, t, number).unwrap_or(r);
-        return handler::settle(schedule, f, settling(t, result, child), ledger);
+        return handler::settle(plan, cfg, f, settling(t, result, child), ledger);
     }
     handler::release(ledger, f, &t.name, child)?;
     let opening = Opening {
@@ -505,7 +518,7 @@ fn prev_files(
 }
 
 fn next_round(
-    schedule: &Schedule<'_, '_>,
+    cfg: ExecCfg<'_>,
     f: FrameId,
     t: &Task,
     looping: &Loop,
@@ -523,7 +536,7 @@ fn next_round(
     {
         return Ok(false);
     }
-    ledger.may_go_on(schedule.cfg.wall_clock, f, t, t.task.spends())
+    ledger.may_go_on(cfg.wall_clock, f, t, t.task.spends())
 }
 
 fn past(first: jiff::Timestamp, limit: Duration) -> bool {
@@ -547,12 +560,12 @@ fn loop_result(
 }
 
 pub(crate) fn resumed(
-    schedule: &Schedule<'_, '_>,
+    cfg: ExecCfg<'_>,
     f: FrameId,
     t: &Task,
     ledger: &RunLedger<'_, '_>,
 ) -> Result<bool, IllegalTransition> {
-    let Some(prior) = schedule.cfg.prior else {
+    let Some(prior) = cfg.prior else {
         return Ok(false);
     };
     let frame = ledger.frame(f)?;
@@ -573,13 +586,13 @@ pub(crate) fn resumed(
 }
 
 pub(crate) fn reenter<'p>(
-    schedule: &Schedule<'p, '_>,
+    schedule: &dyn Walker<'p>,
     f: FrameId,
     t: &'p Task,
     ledger: &mut RunLedger<'p, '_>,
     dispatch: &mut Vec<Unit<'p>>,
 ) -> Result<Walk, IllegalTransition> {
-    let (Some(prior), Some(block)) = (schedule.cfg.prior, t.block()) else {
+    let (Some(prior), Some(block)) = (schedule.cfg().prior, t.block()) else {
         return Ok(Walk::On);
     };
     if t.over.is_some() {
@@ -638,7 +651,7 @@ mod tests {
 
     use crate::plan::exec::block::inherited;
     use crate::plan::exec::frame::Frame;
-    use crate::plan::exec::measured_failure;
+    use crate::plan::exec::types::measured_failure;
     use crate::plan::ir::TaskName;
     use crate::plan::ir::scope::tests::{block, command, plan};
 

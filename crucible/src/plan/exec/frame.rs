@@ -6,12 +6,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::plan::exec::handler::stopped_only;
-use crate::plan::exec::inputs::{file_producers, inputs_for};
-use crate::plan::exec::run_ledger::Settles;
-use crate::plan::exec::run_ledger::fails_frame;
-use crate::plan::exec::{
-    Clock, Completion, ExecCfg, Prior, TaskResult, declared_completion, measured_failure,
+use crate::plan::exec::types::{
+    Clock, Completion, ExecCfg, Prior, Settles, TaskResult, declared_completion, fails,
+    measured_failure,
 };
 use crate::plan::ir::block::Section;
 use crate::plan::ir::limits::{PREV_INPUT, ROUND_INPUT};
@@ -29,6 +26,8 @@ use crucible_contract::session::TaskStatus;
 pub(crate) struct FrameId(pub(crate) usize);
 
 pub(crate) const ROOT: FrameId = FrameId(0);
+
+pub(crate) type Unit<'p> = (FrameId, &'p Task);
 
 /// One execution of a list of tasks: the root list for the whole run, or a block's body or handler.
 pub(crate) struct Frame<'p> {
@@ -307,6 +306,75 @@ pub(crate) enum Opened {
     Settled(TaskResult),
 }
 
+pub(crate) fn fails_frame(frame: FrameId, status: TaskStatus) -> bool {
+    if frame == ROOT {
+        return !matches!(status, TaskStatus::Pass | TaskStatus::NotTaken);
+    }
+    fails(status)
+}
+
+fn stopped_by(r: &TaskResult) -> bool {
+    matches!(
+        r.blocked,
+        Some(
+            BlockedReason::RequiredTaskFailed(_)
+                | BlockedReason::BudgetCeiling
+                | BlockedReason::WallClockCeiling
+                | BlockedReason::DispatchCeiling
+        )
+    )
+}
+
+pub(crate) fn failed_of_itself<'t>(
+    tasks: impl Iterator<Item = &'t Task>,
+    results: &BTreeMap<TaskName, TaskResult>,
+    stopped: &dyn Fn(&Task, &TaskName) -> bool,
+) -> bool {
+    tasks
+        .filter(|t| t.required && t.stage == Stage::Iteration)
+        .any(|t| {
+            let Some(r) = results.get(&t.name) else {
+                return false;
+            };
+            if !fails(r.status) || stopped_by(r) {
+                return false;
+            }
+            if t.over.is_none() {
+                return !stopped(t, &t.name);
+            }
+            let mut failing = results
+                .iter()
+                .filter(|(name, r)| name.is_instance_of(&t.name) && fails(r.status))
+                .peekable();
+            failing.peek().is_none() || failing.any(|(name, r)| !stopped_by(r) && !stopped(t, name))
+        })
+}
+
+fn stopped_only(prior: &Prior, prefix: &str, t: &Task, row: &TaskName) -> bool {
+    let Some(block) = t.block() else {
+        return false;
+    };
+    let path = TaskName(format!("{prefix}{row}"));
+    let frame = match block.looping {
+        Some(_) => match (1..)
+            .take_while(|n| prior.results.contains_key(&TaskName::round(&path, *n)))
+            .last()
+        {
+            Some(last) => TaskName::round(&path, last),
+            None => return false,
+        },
+        None => path,
+    };
+    let body = format!("{frame}/");
+    let results: BTreeMap<TaskName, TaskResult> = prior
+        .rows_in(&body)
+        .map(|(name, r)| (name, r.clone()))
+        .collect();
+    !failed_of_itself(block.task.iter(), &results, &|inner, row| {
+        stopped_only(prior, &body, inner, row)
+    })
+}
+
 pub(crate) fn settled_before(
     frame: &mut Frame<'_>,
     id: FrameId,
@@ -372,7 +440,7 @@ pub(crate) fn open_decision(
     questions: &BTreeMap<QuestionId, CompiledQuestion>,
     review: Option<&str>,
     results: &BTreeMap<TaskName, TaskResult>,
-    rows: &BTreeSet<TaskName>,
+    inputs: &BTreeMap<TaskName, Value>,
     run: RunEvidence,
     clock: &Clock,
     cfg: ExecCfg<'_>,
@@ -382,9 +450,7 @@ pub(crate) fn open_decision(
             "no orchestrator takes answers for this run".to_owned(),
         ));
     };
-    let producers = file_producers(visible, t, results, cfg.files, rows, &[]);
-    let inputs = inputs_for(visible, t, results, &producers);
-    let (questions, resolved) = match crate::plan::options::asked_questions(t, questions, &inputs) {
+    let (questions, resolved) = match crate::plan::options::asked_questions(t, questions, inputs) {
         Ok(asked) => asked,
         Err(note) => return Opened::Settled(measured_failure(note)),
     };

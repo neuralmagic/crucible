@@ -8,14 +8,14 @@ use serde_json::Value;
 use crate::diagram::IllegalTransition;
 use crate::plan::attempt::BatchItem;
 use crate::plan::exec::dispatch::{Exempt, run_batch_with_retries, run_one};
-use crate::plan::exec::engine_settled::settles_in_engine;
+use crate::plan::exec::engine_settled::{decide_from_output, settles_in_engine};
 use crate::plan::exec::frame::{Frame, FrameId, Visible};
 use crate::plan::exec::halt::RunHalt;
 use crate::plan::exec::inputs::{note_unparsed, route_files, settled_entry};
-use crate::plan::exec::run_ledger::{RunLedger, Settles};
-use crate::plan::exec::schedule::Prepared;
-use crate::plan::exec::{
-    ExecCfg, FanoutSummary, TaskResult, decide_from_output, measured_failure, satisfies_all,
+use crate::plan::exec::run_ledger::RunLedger;
+use crate::plan::exec::types::{
+    ExecCfg, FanoutSummary, Prepared, Settles, TaskResult, instance_task, measured_failure,
+    satisfies_all,
 };
 use crate::plan::ir::over::Over;
 use crate::plan::ir::{
@@ -79,22 +79,6 @@ pub(crate) fn fanout_items(
         keys.push(key);
     }
     Ok(keys)
-}
-
-/// One item of a mapped node, as the task it runs as.
-pub(crate) fn instance_task(node: &Task, key: &ItemKey) -> Task {
-    execution(node, TaskName::instance(&node.name, key))
-}
-
-pub(crate) fn execution(node: &Task, name: TaskName) -> Task {
-    Task {
-        name,
-        over: None,
-        max_fanout: None,
-        when: None,
-        revise: None,
-        ..node.clone()
-    }
 }
 
 /// The event a fan-out node settles on, given the status its instances folded to.

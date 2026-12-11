@@ -1,122 +1,13 @@
 //! A block: a task that runs lists of tasks as a scope of its own.
 
-use std::num::NonZeroU32;
-
-use crucible_contract::emits::DeclaredFile;
-use serde::{Deserialize, Serialize};
-
-use crate::duration::TaskTimeout;
 use crate::plan::ir::error::PlanError;
-use crate::plan::ir::predicate::FieldPredicate;
-use crate::plan::ir::scope::Scope;
-use crate::plan::ir::{Declared, Emits, NEEDS_ANY, Stage, Task, TaskKind, TaskName};
-
-/// What a block runs: its body, its handlers, and how often the body runs.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Block {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub task: Vec<Task>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub catch: Vec<Task>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ensure: Vec<Task>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<TaskName>,
-    #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
-    pub looping: Option<Loop>,
-}
-
-/// A loop's condition and optional bounds.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Loop {
-    pub again: FieldPredicate,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rounds: Option<NonZeroU32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration: Option<TaskTimeout>,
-}
-
-/// Which of a block's lists holds a task.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Section {
-    Task,
-    Catch,
-    Ensure,
-}
-
-impl Section {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Section::Task => "task",
-            Section::Catch => "catch",
-            Section::Ensure => "ensure",
-        }
-    }
-}
-
-impl Block {
-    pub fn list(&self, section: Section) -> &[Task] {
-        match section {
-            Section::Task => &self.task,
-            Section::Catch => &self.catch,
-            Section::Ensure => &self.ensure,
-        }
-    }
-
-    pub fn lists(&self) -> [(Section, &[Task]); 3] {
-        [Section::Task, Section::Catch, Section::Ensure].map(|s| (s, self.list(s)))
-    }
-
-    pub(crate) fn lists_mut(&mut self) -> [&mut Vec<Task>; 3] {
-        [&mut self.task, &mut self.catch, &mut self.ensure]
-    }
-
-    pub fn members(&self) -> impl Iterator<Item = &Task> {
-        self.task.iter().chain(&self.catch).chain(&self.ensure)
-    }
-
-    pub fn result_task(&self) -> Option<&Task> {
-        let result = self.result.as_ref()?;
-        self.task.iter().find(|t| &t.name == result)
-    }
-
-    pub fn spends(&self) -> bool {
-        self.members().any(|t| t.task.spends())
-    }
-}
-
-impl Task {
-    pub fn block(&self) -> Option<&Block> {
-        match &self.task {
-            TaskKind::Block(block) => Some(block),
-            _ => None,
-        }
-    }
-
-    pub fn effective_emits(&self) -> Option<&Emits> {
-        match &self.task {
-            TaskKind::Block(block) => block.result_task()?.effective_emits(),
-            _ => Some(&self.emits),
-        }
-    }
-
-    pub fn effective_files(&self) -> &[DeclaredFile] {
-        match &self.task {
-            TaskKind::Block(block) => block
-                .result_task()
-                .map_or(&[][..], |result| result.effective_files()),
-            _ => &self.emits_files,
-        }
-    }
-}
+use crate::plan::ir::scope::placed;
+use crate::plan::ir::task::Task;
+pub use crate::plan::ir::task::{Block, Loop, Section};
+use crate::plan::ir::types::Declared;
 
 pub fn every_task(root: &[Task]) -> Vec<(String, &Task)> {
-    crate::plan::ir::scope::placed(root)
-        .into_iter()
-        .map(|p| (p.path, p.task))
-        .collect()
+    placed(root).into_iter().map(|p| (p.path, p.task)).collect()
 }
 
 pub fn refuse_blocks(tasks: &[Task]) -> Result<(), PlanError> {
@@ -142,61 +33,6 @@ pub(crate) fn declared<'a>(
             field: field.to_owned(),
         }),
     }
-}
-
-pub(crate) fn check_block(t: &Task, block: &Block, scope: &Scope<'_, '_>) -> Result<(), PlanError> {
-    let task = || scope.path(t);
-    if let Some((field, _)) = [
-        ("emits", !t.emits.is_empty()),
-        ("session", t.session.is_some()),
-        ("needs", t.needs != NEEDS_ANY),
-        ("emits_files", !t.emits_files.is_empty()),
-        ("timeout", t.timeout.is_some()),
-        ("revise", t.revise.is_some()),
-        ("history", t.history.is_some()),
-        ("repair", t.repair > 0),
-        ("stage", t.stage != Stage::Iteration),
-    ]
-    .into_iter()
-    .find(|(_, set)| *set)
-    {
-        return Err(PlanError::BlockField {
-            task: task(),
-            field,
-        });
-    }
-    if block.looping.is_some() && t.over.is_some() {
-        return Err(PlanError::BlockLoopAndOver { task: task() });
-    }
-    if block.task.is_empty() {
-        return Err(PlanError::BlockWithoutBody { task: task() });
-    }
-    if let Some(result) = &block.result
-        && !block.task.iter().any(|b| &b.name == result)
-    {
-        return Err(PlanError::ResultNotInBody {
-            task: task(),
-            result: result.0.clone(),
-        });
-    }
-    if let Some(looping) = &block.looping {
-        let again = &looping.again;
-        let Some(target) = block.task.iter().find(|b| b.name == again.task) else {
-            return Err(PlanError::AgainNotInBody {
-                task: task(),
-                again: again.task.0.clone(),
-            });
-        };
-        if target.over.is_some() {
-            return Err(PlanError::AgainMapped {
-                task: task(),
-                again: again.task.0.clone(),
-            });
-        }
-        let target_path = format!("{}/{}", task(), target.name);
-        crate::plan::ir::check_route::check_field_predicate(&task(), again, target, &target_path)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

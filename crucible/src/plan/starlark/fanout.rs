@@ -6,8 +6,8 @@ use std::num::NonZeroU32;
 use crate::plan::ir::over::{Over, RepeatN};
 use crate::plan::ir::{MAX_FANOUT_CEILING, OutputRef, Task};
 use crate::plan::starlark::error::CompileError;
+use crate::plan::starlark::state::{Result, Value, replaced, take_value, wrong_type};
 use crate::plan::starlark::values::{DeclaredOutput, Each, EachList};
-use crate::plan::starlark::{Result, Value, replaced, take_value, wrong_type};
 
 /// `over = each(producer.field, max = N)`, or the deprecated `over = producer.field` beside
 /// `max_fanout = N`.

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::plan::exec::Substrate;
+use crate::plan::exec::types::Substrate;
 use crate::plan::ir::scope::resolve_path;
 use crate::plan::ir::{Join, Stage, TaskName, ValidPlan};
 

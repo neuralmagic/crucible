@@ -7,9 +7,8 @@ use crucible_contract::decision::{CompiledQuestion, Label, Question, QuestionId}
 use crate::plan::ir::predicate::Predicate;
 use crate::plan::ir::scope::{Placed, placed, resolve_path};
 use crate::plan::ir::{Decider, EngineOp, Stage, Task, TaskKind, TaskName, When};
-use crate::plan::starlark::block::each_task_mut;
 use crate::plan::starlark::error::CompileError;
-use crate::plan::starlark::{CompileState, at_task, engine};
+use crate::plan::starlark::state::{CompileState, at_task, each_task_mut, engine};
 
 type Result<T> = std::result::Result<T, CompileError>;
 

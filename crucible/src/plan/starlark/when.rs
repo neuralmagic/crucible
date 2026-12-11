@@ -12,12 +12,12 @@ use crate::plan::diag;
 use crate::plan::ir::predicate::{FieldPredicate, PredValue, Predicate};
 use crate::plan::ir::{Declared, Emits, OutputField, OutputRef, Task, TaskName, When};
 use crate::plan::starlark::error::CompileError;
+use crate::plan::starlark::state::{
+    CompileState, FieldRoute, Result, Value, at_task, each_task_mut, identifier, replaced,
+    take_bool_default, take_labels, wrong_type,
+};
 use crate::plan::starlark::values::{
     AnswerRef, DeclaredOutput, Selection, Subject, resolve_output,
-};
-use crate::plan::starlark::{
-    CompileState, FieldRoute, Result, Value, at_task, identifier, replaced, take_bool_default,
-    take_labels, wrong_type,
 };
 
 /// `when = gate.area.any_of(...)`, `when = gate.area.otherwise()`, or a bare `when = gate.area`,
@@ -262,7 +262,7 @@ pub(crate) fn place_field_predicates(tasks: &mut [Task], state: &CompileState) -
         .filter(|task| task.block().is_none())
         .map(|task| (task.name.clone(), task.emits.clone()))
         .collect();
-    crate::plan::starlark::block::each_task_mut(tasks, "", &mut |path, task| {
+    each_task_mut(tasks, "", &mut |path, task| {
         let root = (!path.contains('/') && task.block().is_none()).then_some(&plain);
         place_one(task, root, state)
     })

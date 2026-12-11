@@ -4,9 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use crate::plan::exec::fanout::execution;
 use crate::plan::exec::frame::Visible;
-use crate::plan::exec::{PlanExit, TaskResult};
+use crate::plan::exec::types::{PlanExit, TaskResult, execution};
 use crate::plan::files::CapturedFiles;
 use crate::plan::ir::{Decider, Join, PARAMS_INPUT, Stage, Task, TaskKind, TaskName, ValidPlan};
 use crate::plan::task_runner::Staged;

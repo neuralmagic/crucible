@@ -8,18 +8,13 @@ use crate::plan::admission::{Admission, Refusal};
 use crate::plan::attempt::{AttemptOutcome, BatchItem, TransportFailure};
 use crate::plan::exec::halt::Overrun;
 use crate::plan::exec::run_ledger::RunLedger;
-use crate::plan::exec::{Echo, ExecCfg, TaskResult, emits_violations, note_refused_completion};
+use crate::plan::exec::types::{
+    Echo, ExecCfg, Held, TaskResult, emits_violations, note_refused_completion,
+};
 use crate::plan::ir::{Task, TaskName};
 use crate::plan::machine::{BlockedReason, TaskEvent};
 use crate::plan::task_runner::TaskRunner;
 use crucible_contract::session::{TaskRepair, TaskStatus};
-
-/// How the ensure grace and the dispatch ceiling hold one lane.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Held {
-    pub(crate) graced: bool,
-    pub(crate) capped: bool,
-}
 
 /// The lanes of one dispatch, by name, that the run's ceilings hold apart from the rest.
 #[derive(Default)]

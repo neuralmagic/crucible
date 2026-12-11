@@ -3,24 +3,15 @@
 use serde_json::{Value, json};
 
 use crate::plan::attempt::AttemptOutcome;
-use crate::plan::exec::tests::frames::{advisory, broken, emitting, failing_go, plan_of, run};
+use crate::plan::exec::tests::frames::{
+    advisory, broken, emitting, failing_go, looping, plan_of, run,
+};
 use crate::plan::exec::tests::{ScriptRunner, completing_cfg};
 use crate::plan::exec::{ExecCfg, PlanExit};
 use crate::plan::ir::TaskName;
 use crate::plan::ir::limits::{PREV_INPUT, ROUND_INPUT};
 use crate::plan::ir::scope::tests::{agent, block, command, decide, with};
 use crucible_contract::session::TaskStatus;
-
-pub(crate) fn looping(name: &str, deps: &[&str], body: Value, bounds: Value) -> Value {
-    let mut spec = json!({"again": {"task": "decide", "field": "go"}});
-    if let (Some(spec), Value::Object(bounds)) = (spec.as_object_mut(), bounds) {
-        spec.extend(bounds);
-    }
-    with(
-        block(name, deps, body),
-        json!({"loop": spec, "result": "decide"}),
-    )
-}
 
 fn go(r: &mut ScriptRunner, path: &str, go: bool) {
     r.outputs.insert(path.into(), json!({"go": go, "at": path}));

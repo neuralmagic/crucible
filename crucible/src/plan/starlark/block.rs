@@ -1,70 +1,24 @@
 //! `block()` and `loop()`, and the walks `workflow()` makes over every list of a compiled graph.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::{self, Display};
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
-
-use allocative::Allocative;
-use starlark::collections::SmallMap;
-use starlark::environment::GlobalsBuilder;
-use starlark::eval::Evaluator;
-use starlark::values::tuple::UnpackTuple;
-use starlark::values::{NoSerialize, ProvidesStaticType, StarlarkValue, starlark_value};
-use starlark::{starlark_module, starlark_simple_value};
-use starlark_syntax::codemap::FileSpan;
 
 use crate::duration::TaskTimeout;
 use crate::plan::diag;
-use crate::plan::ir::block::{Block, Loop, every_task};
-use crate::plan::ir::{Task, TaskKind};
-use crate::plan::starlark::error::{CompileError, Site};
+use crate::plan::ir::block::{Block, Loop};
+use crate::plan::ir::{Task, TaskKind, TaskName};
+use crate::plan::starlark::error::CompileError;
+use crate::plan::starlark::state::{
+    Result, Value, known_kwargs, take_declared_name, take_optional_task_name, take_value,
+    task_list, wrong_type,
+};
 use crate::plan::starlark::values::{Selection, Subject, WhenSpec, resolve_output};
 use crate::plan::starlark::when::field_predicate;
-use crate::plan::starlark::{
-    CompileState, Result, Value, dsl_task, globals, known_kwargs, take_declared_name,
-    take_optional_task_name, take_value, task_list, wrong_type,
-};
 
-pub(crate) const PLAYBOOK_FUNCTIONS: &[&str] = &["block", "loop"];
+#[cfg(test)]
+pub(crate) use crate::plan::starlark::state::PLAYBOOK_FUNCTIONS;
 
-#[starlark_module]
-pub(crate) fn playbook(builder: &mut GlobalsBuilder) {
-    fn block<'v>(
-        #[starlark(args)] args: UnpackTuple<starlark::values::Value<'v>>,
-        #[starlark(kwargs)] kwargs: SmallMap<String, starlark::values::Value<'v>>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<starlark::values::Value<'v>> {
-        globals::dispatch("block", args, kwargs, eval)
-    }
-
-    fn r#loop<'v>(
-        #[starlark(args)] args: UnpackTuple<starlark::values::Value<'v>>,
-        #[starlark(kwargs)] kwargs: SmallMap<String, starlark::values::Value<'v>>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<starlark::values::Value<'v>> {
-        globals::dispatch("loop", args, kwargs, eval)
-    }
-}
-
-/// `loop(again = task.field, rounds = N, duration = "8h")`.
-#[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
-pub(crate) struct LoopValue(#[allocative(skip)] pub(crate) Loop);
-
-starlark_simple_value!(LoopValue);
-
-impl Display for LoopValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "loop(again = {})", self.0.again)
-    }
-}
-
-#[starlark_value(type = "loop")]
-impl<'v> StarlarkValue<'v> for LoopValue {}
-
-pub(crate) fn block_task(
-    named: &mut BTreeMap<String, Value>,
-    state: &CompileState,
-) -> Result<Task> {
+pub(crate) fn block_kind(named: &mut BTreeMap<String, Value>) -> Result<(TaskName, TaskKind)> {
     let known = known_kwargs("block");
     if let Some(unknown) = named.keys().find(|key| !known.contains(&key.as_str())) {
         return Err(CompileError::UnknownArgument {
@@ -90,7 +44,7 @@ pub(crate) fn block_task(
         result,
         looping,
     });
-    dsl_task(named, state, name, kind, None)
+    Ok((name, kind))
 }
 
 fn take_task_list(
@@ -158,57 +112,6 @@ pub(crate) fn loop_value(named: &mut BTreeMap<String, Value>) -> Result<Value> {
         rounds,
         duration,
     }))
-}
-
-pub(crate) fn each_task_mut(
-    tasks: &mut [Task],
-    prefix: &str,
-    visit: &mut dyn FnMut(&str, &mut Task) -> Result<()>,
-) -> Result<()> {
-    for task in tasks.iter_mut() {
-        let path = if prefix.is_empty() {
-            task.name.0.clone()
-        } else {
-            format!("{prefix}/{}", task.name)
-        };
-        visit(&path, task)?;
-        if let TaskKind::Block(block) = &mut task.task {
-            for list in block.lists_mut() {
-                each_task_mut(list, &path, visit)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn each_list_mut(
-    tasks: &mut [Task],
-    visit: &mut dyn FnMut(&mut [Task]) -> Result<()>,
-) -> Result<()> {
-    visit(tasks)?;
-    for task in tasks.iter_mut() {
-        if let TaskKind::Block(block) = &mut task.task {
-            for list in block.lists_mut() {
-                each_list_mut(list, visit)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn dropped(constructed: &BTreeMap<String, FileSpan>, tasks: &[Task]) -> Vec<Site> {
-    let included: BTreeSet<&str> = every_task(tasks)
-        .into_iter()
-        .map(|(_, task)| task.name.0.as_str())
-        .collect();
-    constructed
-        .iter()
-        .filter(|(name, _)| !included.contains(name.as_str()))
-        .map(|(name, at)| Site {
-            name: name.clone(),
-            at: at.clone(),
-        })
-        .collect()
 }
 
 #[cfg(test)]

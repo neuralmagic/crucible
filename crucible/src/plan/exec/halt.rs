@@ -3,7 +3,7 @@
 use crate::deadline::{Bound, Deadline};
 use crate::plan::admission::Refusal;
 use crate::plan::attempt::AttemptOutcome;
-use crate::plan::exec::PlanExit;
+use crate::plan::exec::types::PlanExit;
 use crate::plan::machine::{BlockedReason, PlanEvent};
 
 /// Why the plan stopped dispatching, fixed on the first halt. Everything still pending settles
@@ -86,8 +86,8 @@ impl Overrun {
 #[cfg(test)]
 mod tests {
     use crate::plan::admission::Refusal;
-    use crate::plan::exec::PlanExit;
     use crate::plan::exec::halt::{Overrun, RunHalt};
+    use crate::plan::exec::types::PlanExit;
     use crate::plan::machine::{BlockedReason, PlanEvent};
 
     #[test]

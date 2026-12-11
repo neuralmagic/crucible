@@ -3,9 +3,8 @@
 use serde_json::{Value, json};
 
 use crate::plan::exec::tests::frames::{
-    advisory, broken, dispatched, emitting, plan_of, run, run_on,
+    advisory, broken, dispatched, emitting, looping, plan_of, run, run_on,
 };
-use crate::plan::exec::tests::loops::looping;
 use crate::plan::exec::tests::{
     Desk, ScriptRunner, answered, completing_cfg, human_gated, human_substrate, open,
     passing_runner, valid,

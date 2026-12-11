@@ -8,9 +8,8 @@ use crate::deadline::Bound;
 use crate::plan::attempt::AttemptOutcome;
 use crate::plan::exec::tests::block_resume::{cut_after, fold, resume, row};
 use crate::plan::exec::tests::frames::{
-    advisory, broken, dispatched, emitting, outcome, plan_of, run,
+    advisory, broken, dispatched, emitting, looping, outcome, plan_of, run,
 };
-use crate::plan::exec::tests::loops::looping;
 use crate::plan::exec::tests::{ScriptRunner, Sleeper, any_substrate, completing_cfg, execute};
 use crate::plan::exec::{ExecCfg, PlanExit, row_task};
 use crate::plan::ir::scope::tests::{agent, block, command, decide, with};

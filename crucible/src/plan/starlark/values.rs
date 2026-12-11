@@ -24,6 +24,7 @@ use crucible_contract::emits::{FieldType, JsonSchema};
 use crate::crucible::Direction;
 use crate::duration::TaskTimeout;
 use crate::knobs::{Harness, ReasoningEffort};
+use crate::plan::ir::block::Loop;
 use crate::plan::ir::predicate::PredValue;
 use crate::plan::ir::{
     Decider, Declared, Emits, OutputField, OutputRef, Revise, Task, TaskKind, TaskName,
@@ -39,6 +40,12 @@ pub(crate) struct SessionDecl {
     pub(crate) harness: Option<Harness>,
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<ReasoningEffort>,
+}
+
+impl SessionDecl {
+    pub(crate) fn has_defaults(&self) -> bool {
+        self.harness.is_some() || self.model.is_some() || self.effort.is_some()
+    }
 }
 
 #[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
@@ -800,3 +807,18 @@ impl<'v> StarlarkValue<'v> for BrokenTask {
         Some(heap.alloc(PoisonValue))
     }
 }
+
+/// `loop(again = task.field, rounds = N, duration = "8h")`.
+#[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
+pub(crate) struct LoopValue(#[allocative(skip)] pub(crate) Loop);
+
+starlark_simple_value!(LoopValue);
+
+impl Display for LoopValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "loop(again = {})", self.0.again)
+    }
+}
+
+#[starlark_value(type = "loop")]
+impl<'v> StarlarkValue<'v> for LoopValue {}

@@ -7,12 +7,13 @@ use crucible_contract::decision_request::DECISION_KEY;
 use crucible_contract::emits::{DeclaredFile, FieldType};
 
 use crate::plan::ir::block::declared;
-use crate::plan::ir::error::{NeverAnswered, PlanError};
+use crate::plan::ir::error::{NeverAnswered, PlanError, declared_questions};
 use crate::plan::ir::predicate::{FieldPredicate, PredValue, Predicate};
 use crate::plan::ir::scope::{Found, Scope};
-use crate::plan::ir::{
-    Decider, Declared, FILES_INPUT, NEEDS_DECISION, NEEDS_HUMAN, Task, TaskKind, TaskName,
-    answerable_types, answers, declared_questions, reads_keyed_source, typed_answers,
+use crate::plan::ir::task::{Task, TaskKind, reads_keyed_source, typed_answers};
+use crate::plan::ir::types::{
+    Decider, Declared, FILES_INPUT, NEEDS_DECISION, NEEDS_HUMAN, TaskName, answerable_types,
+    answers,
 };
 
 pub(crate) fn check_route(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanError> {

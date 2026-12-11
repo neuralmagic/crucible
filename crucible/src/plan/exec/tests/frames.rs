@@ -31,6 +31,17 @@ pub(crate) fn emitting(task: Value, emits: Value) -> Value {
     with(task, json!({ "emits": emits }))
 }
 
+pub(crate) fn looping(name: &str, deps: &[&str], body: Value, bounds: Value) -> Value {
+    let mut spec = json!({"again": {"task": "decide", "field": "go"}});
+    if let (Some(spec), Value::Object(bounds)) = (spec.as_object_mut(), bounds) {
+        spec.extend(bounds);
+    }
+    with(
+        block(name, deps, body),
+        json!({"loop": spec, "result": "decide"}),
+    )
+}
+
 pub(crate) struct Ran {
     pub(crate) out: PlanOutcome,
     pub(crate) rows: Vec<(String, TaskStatus)>,
@@ -373,7 +384,7 @@ fn a_block_whose_result_is_a_loop_stages_the_innermost_result_from_its_last_fram
                     "outer",
                     &[],
                     json!([with(
-                        crate::plan::exec::tests::loops::looping(
+                        looping(
                             "inner",
                             &[],
                             json!([with(decide(&[]), json!({"emits_files": ["out.json"]}))]),

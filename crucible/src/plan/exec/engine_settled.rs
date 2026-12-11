@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::crucible::Direction;
-use crate::plan::exec::{TaskResult, measured_failure};
+use crate::plan::exec::types::{TaskResult, measured_failure};
 use crate::plan::ir::{Decider, TaskKind, TaskName};
 use crucible_contract::decision::{
     Answer, Decision, Label, NOUL_NO, NOUL_YES, Question, QuestionId,

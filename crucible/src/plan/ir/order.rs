@@ -4,9 +4,9 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use crate::plan::ir::error::PlanError;
-use crate::plan::ir::scope::Located;
-use crate::plan::ir::{Task, TaskKind, TaskName};
+use crate::plan::ir::error::{Located, PlanError};
+use crate::plan::ir::task::{Task, TaskKind};
+use crate::plan::ir::types::TaskName;
 
 pub(crate) fn order_list(
     list: &[Task],

@@ -6,7 +6,7 @@ use crucible_contract::decision::{Answer, Label, QuestionId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::plan::ir::{OutputField, TaskName, When};
+use crate::plan::ir::types::{OutputField, TaskName, When};
 
 /// A condition on one field of a task's output: true, or equal to one of the listed values.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -9,8 +9,7 @@ use serde_json::{Value, json};
 
 use crate::plan::admission::{Admission, Lane, Refusal};
 use crate::plan::attempt::{Attempt, AttemptOutcome, BatchItem, TransportFailure};
-use crate::plan::exec::tests::frames::{advisory, plan_of};
-use crate::plan::exec::tests::loops::looping;
+use crate::plan::exec::tests::frames::{advisory, looping, plan_of};
 use crate::plan::exec::tests::{
     Desk, ScriptRunner, agent, answered, any_substrate, approved, branching, broken, completes,
     completing_cfg, drafted, epilogue, execute, human_gated, human_substrate, joining, mapped_node,
@@ -194,7 +193,25 @@ fn first_difference(expected: &str, actual: &str) -> String {
     }
 }
 
+fn sort_keys(val: &Value) -> Value {
+    match val {
+        Value::Array(items) => Value::Array(items.iter().map(sort_keys).collect()),
+        Value::Object(map) => {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by_key(|(k, _)| *k);
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k.clone(), sort_keys(v)))
+                    .collect(),
+            )
+        }
+        _ => val.clone(),
+    }
+}
+
 fn golden_text(record: &Value) -> String {
+    let record = sort_keys(record);
     let mut out = String::from("{\n");
     let map = record.as_object().expect("golden record is a JSON object");
     for (idx, (key, val)) in map.iter().enumerate() {
