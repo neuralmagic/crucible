@@ -6,12 +6,14 @@ use std::time::Instant;
 use serde_json::Value;
 
 use crate::plan::admission::{Admission, Refusal, lane_ceiling};
-use crate::plan::attempt::{AttemptOutcome, BatchItem, TransportFailure, transient};
+use crate::plan::attempt::{AttemptOutcome, BatchItem, TransportFailure};
 use crate::plan::exec::halt::Overrun;
 use crate::plan::exec::run_ledger::RunLedger;
 use crate::plan::exec::transient::backoff;
-use crate::plan::exec::{Echo, ExecCfg, TaskResult, emits_violations, note_refused_completion};
-use crate::plan::ir::{TRANSIENT_FIELD, Task, TaskName};
+use crate::plan::exec::{
+    Echo, ExecCfg, TaskResult, emits_violations, note_refused_completion, note_refused_transient,
+};
+use crate::plan::ir::{Task, TaskName};
 use crate::plan::machine::{BlockedReason, TaskEvent};
 use crate::plan::task_runner::TaskRunner;
 use crucible_contract::session::{TaskRepair, TaskStatus};
@@ -201,8 +203,6 @@ pub(crate) fn run_batch_with_retries<'a>(
     let max_attempts = |t: &Task| 1 + t.retry.unwrap_or(cfg.transport_retries);
     let single = batch.len() == 1;
     let mut done: BTreeMap<usize, (TaskResult, TaskEvent)> = BTreeMap::new();
-    let mut cost_so_far: Vec<f64> = vec![0.0; batch.len()];
-    let mut preemptions: Vec<u32> = vec![0; batch.len()];
     let order: Vec<&'a Task> = batch.iter().map(|b| b.task).collect();
     let mut pending: Vec<Rerun<'a>> = batch
         .into_iter()
@@ -211,6 +211,8 @@ pub(crate) fn run_batch_with_retries<'a>(
             idx,
             item,
             after: None,
+            cost: 0.0,
+            preemptions: 0,
         })
         .collect();
     let mut overrun = Overrun::default();
@@ -243,10 +245,7 @@ pub(crate) fn run_batch_with_retries<'a>(
         });
         for r in cut {
             overrun.refused(Refusal::WallClockCeiling);
-            done.insert(
-                r.idx,
-                r.refused(Refusal::WallClockCeiling, &cost_so_far, max_attempts),
-            );
+            done.insert(r.idx, r.refused(Refusal::WallClockCeiling, max_attempts));
         }
         let (wave, later): (Vec<_>, Vec<_>) = held.into_iter().partition(|r| !waiting(r, now));
         pending = later;
@@ -263,7 +262,7 @@ pub(crate) fn run_batch_with_retries<'a>(
             .collect();
         let preempted: BTreeSet<TaskName> = wave
             .iter()
-            .filter(|r| r.after.as_ref().is_some_and(|a| a.failure.transient()))
+            .filter(|r| r.transient())
             .map(|r| r.item.task.name.clone())
             .collect();
         runner.budget_left(ledger.budget - ledger.spent);
@@ -285,36 +284,43 @@ pub(crate) fn run_batch_with_retries<'a>(
         };
         ledger.dispatches = admission.dispatches();
         let mut attempted = Vec::new();
-        for (r, a) in wave.into_iter().zip(attempts) {
+        for (mut r, a) in wave.into_iter().zip(attempts) {
             match a {
                 Err(refusal) => {
                     overrun.refused(refusal);
-                    done.insert(r.idx, r.refused(refusal, &cost_so_far, max_attempts));
+                    done.insert(r.idx, r.refused(refusal, max_attempts));
                 }
                 Ok(a) => {
-                    let Rerun { idx, item, .. } = r;
                     ledger.spent += a.cost_usd;
-                    cost_so_far[idx] += a.cost_usd;
-                    let outcome = enforce_emits(item.task, a.outcome);
+                    r.cost += a.cost_usd;
+                    let outcome = enforce_emits(r.item.task, a.outcome);
                     overrun.time |= Overrun::of(&outcome).time;
-                    attempted.push((idx, item, outcome, a.repairs));
+                    attempted.push((r, outcome, a.repairs));
                 }
             }
         }
         let retry_budget_blocked = ledger.spent >= ledger.budget;
         overrun.budget |= ledger.spent > ledger.budget;
-        for (idx, item, outcome, repairs) in attempted {
-            match settle_attempt(outcome, item.attempt, cost_so_far[idx], repairs) {
+        let capped = |r: &Rerun<'_>| !exempt.uncapped.contains(&r.item.task.name);
+        let mut reserved = pending
+            .iter()
+            .filter(|r| r.transient() && capped(r))
+            .count();
+        for (r, outcome, repairs) in attempted {
+            let Rerun {
+                idx, item, cost, ..
+            } = &r;
+            match settle_attempt(outcome, item.attempt, *cost, repairs) {
                 Ok((mut result, event)) => {
                     note_refused_completion(cfg, item.task, &mut result);
                     note_refused_transient(item.task, &mut result);
-                    done.insert(idx, (result, event));
+                    done.insert(*idx, (result, event));
                 }
                 Err(failure) => {
-                    let capped = !exempt.uncapped.contains(&item.task.name);
+                    let counts = failure.transient() && capped(&r);
                     let cut = if item.task.task.spends() && retry_budget_blocked {
                         Some(Refusal::CostCeiling)
-                    } else if failure.transient() && capped && !ledger.fits(1) {
+                    } else if counts && !ledger.fits(reserved as u64 + 1) {
                         Some(Refusal::DispatchCeiling)
                     } else {
                         None
@@ -322,30 +328,21 @@ pub(crate) fn run_batch_with_retries<'a>(
                     let retryable = item.attempt < max_attempts(item.task) && !failure.permanent;
                     match cut.filter(|_| retryable) {
                         None if retryable => {
-                            let due = failure.transient().then(|| {
-                                preemptions[idx] += 1;
-                                cfg.pause.now() + backoff(preemptions[idx])
-                            });
-                            pending.push(Rerun {
-                                idx,
-                                item: BatchItem {
-                                    task: item.task,
-                                    attempt: item.attempt + 1,
-                                    inputs: item.inputs,
-                                },
-                                after: Some(Failed { failure, due }),
-                            });
+                            if counts {
+                                reserved += 1;
+                            }
+                            pending.push(r.rerun(failure, cfg.pause.now()));
                         }
                         cut => {
                             if let Some(refusal) = cut {
                                 overrun.refused(refusal);
                             }
                             done.insert(
-                                idx,
+                                *idx,
                                 transport_result(
                                     item.attempt,
                                     max_attempts(item.task),
-                                    cost_so_far[idx],
+                                    *cost,
                                     &failure,
                                     cut,
                                 ),
@@ -365,11 +362,13 @@ pub(crate) fn run_batch_with_retries<'a>(
     )
 }
 
-/// One execution's next attempt, and the transport failure it reruns after.
+/// One execution's next attempt, and what its earlier attempts failed on and spent.
 struct Rerun<'a> {
     idx: usize,
     item: BatchItem<'a>,
     after: Option<Failed>,
+    cost: f64,
+    preemptions: u32,
 }
 
 /// An attempt's transport failure, and when a rerun after a transient one may start.
@@ -378,22 +377,39 @@ struct Failed {
     due: Option<Instant>,
 }
 
-impl Rerun<'_> {
+impl<'a> Rerun<'a> {
     fn due(&self) -> Option<Instant> {
         self.after.as_ref().and_then(|a| a.due)
+    }
+
+    fn transient(&self) -> bool {
+        self.after.as_ref().is_some_and(|a| a.failure.transient())
+    }
+
+    fn rerun(self, failure: TransportFailure, now: Instant) -> Rerun<'a> {
+        let preemptions = self.preemptions + u32::from(failure.transient());
+        let due = failure.transient().then(|| now + backoff(preemptions));
+        Rerun {
+            item: BatchItem {
+                attempt: self.item.attempt + 1,
+                ..self.item
+            },
+            after: Some(Failed { failure, due }),
+            preemptions,
+            ..self
+        }
     }
 
     fn refused(
         &self,
         refusal: Refusal,
-        cost_so_far: &[f64],
         max_attempts: impl Fn(&Task) -> u32,
     ) -> (TaskResult, TaskEvent) {
         match &self.after {
             Some(after) => transport_result(
                 self.item.attempt.saturating_sub(1),
                 max_attempts(self.item.task),
-                cost_so_far.get(self.idx).copied().unwrap_or_default(),
+                self.cost,
                 &after.failure,
                 Some(refusal),
             ),
@@ -403,20 +419,4 @@ impl Rerun<'_> {
             }
         }
     }
-}
-
-fn note_refused_transient(task: &Task, r: &mut TaskResult) {
-    if task.task.may_report_transient() || r.output.as_ref().and_then(transient).is_none() {
-        return;
-    }
-    let refusal = format!(
-        "{} task {} reported \"{TRANSIENT_FIELD}\": true, which only a command or evaluate task \
-         may do; the attempt settles as if it had not",
-        task.task.label(),
-        task.name
-    );
-    r.note = Some(match r.note.take() {
-        Some(note) => format!("{note}; {refusal}"),
-        None => refusal,
-    });
 }

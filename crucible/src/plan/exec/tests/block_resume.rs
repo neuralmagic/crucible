@@ -641,3 +641,41 @@ fn a_run_cut_after_the_first_item_began_starts_the_rest_anew() {
     );
     assert!(ran.out.valid);
 }
+
+#[test]
+fn a_resumed_frame_stays_concluded_by_an_item_that_completed_early() {
+    let plan = plan_of(
+        10.0,
+        json!([crate::plan::exec::tests::handlers::handled(
+            block(
+                "b",
+                &[],
+                json!([
+                    with(command("x", &[]), json!({"over": ["a", "b"]})),
+                    command("y", &["x"]),
+                ])
+            ),
+            json!([]),
+            json!([command("tidy", &[])]),
+        )]),
+    );
+    let runner = || {
+        let mut r = ScriptRunner::new();
+        r.outputs
+            .insert("b/x[a]".into(), json!({"complete": true, "reason": "done"}));
+        r
+    };
+    let mut r = runner();
+    let early = ExecCfg {
+        early_completion: true,
+        ..ExecCfg::default()
+    };
+    let first = run(&plan, early, &mut r);
+    assert_eq!(dispatched(&r), ["b/x[a]", "b/x[b]", "b/tidy"]);
+    let prior = fold(&cut_after(&first.log, row("b/x")), &plan);
+    let mut r = runner();
+    let ran = resume(&plan, &prior, &mut r, true);
+    assert_eq!(dispatched(&r), ["b/tidy"]);
+    assert_eq!(ran.status("b/y"), None);
+    assert_eq!(ran.status("b"), Some(TaskStatus::Pass));
+}

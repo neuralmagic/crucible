@@ -6,14 +6,18 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::plan::exec::handler::stopped_only;
 use crate::plan::exec::inputs::{file_producers, inputs_for};
 use crate::plan::exec::revise::ReviseFrame;
 use crate::plan::exec::run_ledger::Settles;
-use crate::plan::exec::{Clock, Completion, ExecCfg, TaskResult};
+use crate::plan::exec::run_ledger::fails_frame;
+use crate::plan::exec::{
+    Clock, Completion, ExecCfg, Prior, TaskResult, declared_completion, measured_failure,
+};
 use crate::plan::ir::block::Section;
 use crate::plan::ir::limits::{PREV_INPUT, ROUND_INPUT};
 use crate::plan::ir::scope::ListId;
-use crate::plan::ir::{ITEM_INPUT, ItemKey, Task, TaskName, ValidPlan, aligned};
+use crate::plan::ir::{ITEM_INPUT, Isolation, ItemKey, Stage, Task, TaskName, ValidPlan, aligned};
 use crate::plan::machine::{BlockMachine, BlockedReason, TaskEvent, TaskMachine};
 use crate::plan::task_runner::Staged;
 use crucible_contract::TransportCause;
@@ -48,6 +52,8 @@ pub(crate) struct Frame<'p> {
     pub(crate) prev_files: Option<Staged>,
     pub(crate) open: BTreeMap<TaskName, Vec<FrameId>>,
     pub(crate) phases: BTreeMap<TaskName, BlockMachine>,
+    pub(crate) isolation: Option<Isolation>,
+    pub(crate) stopped: BTreeSet<TaskName>,
 }
 
 /// What a frame runs.
@@ -99,6 +105,8 @@ impl<'p> Frame<'p> {
             prev_files: None,
             open: BTreeMap::new(),
             phases: BTreeMap::new(),
+            isolation: None,
+            stopped: BTreeSet::new(),
         }
     }
 
@@ -113,6 +121,7 @@ impl<'p> Frame<'p> {
             round: outer.round,
             prev: outer.prev.clone(),
             prev_files: outer.prev_files.clone(),
+            isolation: outer.isolation,
             ..Frame::root()
         }
     }
@@ -127,8 +136,13 @@ impl<'p> Frame<'p> {
         }
         Cow::Owned(Task {
             name: self.path(&t.name),
+            isolation: t.isolation.or(self.isolation),
             ..t.clone()
         })
+    }
+
+    pub(crate) fn isolated(&self, t: &Task) -> bool {
+        t.isolation.or(self.isolation).is_some()
     }
 
     pub(crate) fn template(&self, name: &TaskName) -> String {
@@ -312,6 +326,49 @@ pub(crate) enum Opened {
     Settled(TaskResult),
 }
 
+pub(crate) fn settled_before(
+    frame: &mut Frame<'_>,
+    id: FrameId,
+    plan: &ValidPlan,
+    prior: &Prior,
+    early: bool,
+) {
+    let tasks = plan.list(&frame.list).unwrap_or_default();
+    for (local, r) in prior.rows_in(&frame.prefix) {
+        let Some(task) = tasks.iter().find(|t| t.name == local.node()) else {
+            continue;
+        };
+        let own = task.name == local;
+        if task.stage == Stage::Iteration {
+            if own
+                && frame.failed.is_none()
+                && !frame.ensures()
+                && task.required
+                && fails_frame(id, r.status)
+            {
+                frame.failed = Some(frame.path(&local));
+            }
+            if (own || task.over.is_some())
+                && fails_frame(id, r.status)
+                && stopped_only(prior, &frame.prefix, task, &local)
+            {
+                frame.stopped.insert(local.clone());
+            }
+            if early
+                && frame.concluded.is_none()
+                && (own || task.over.is_some())
+                && let Some(reason) = declared_completion(task, r)
+            {
+                frame.concluded = Some(Completion {
+                    task: frame.path(&local),
+                    reason,
+                });
+            }
+        }
+        frame.results.insert(local, r.clone());
+    }
+}
+
 /// The state machine event a settled human-decided route reports.
 pub(crate) fn settled_event(r: &TaskResult) -> TaskEvent {
     match r.status {
@@ -340,7 +397,7 @@ pub(crate) fn open_decision(
     cfg: ExecCfg<'_>,
 ) -> Opened {
     let Some(desk) = cfg.decisions else {
-        return Opened::Settled(decision_failed(
+        return Opened::Settled(measured_failure(
             "no orchestrator takes answers for this run".to_owned(),
         ));
     };
@@ -348,7 +405,7 @@ pub(crate) fn open_decision(
     let inputs = inputs_for(visible, t, results, &producers);
     let (questions, resolved) = match crate::plan::options::asked_questions(t, questions, &inputs) {
         Ok(asked) => asked,
-        Err(note) => return Opened::Settled(decision_failed(note)),
+        Err(note) => return Opened::Settled(measured_failure(note)),
     };
     let dependencies = t
         .depends_on
@@ -383,11 +440,11 @@ pub(crate) fn open_decision(
         max_bytes: crate::plan::decide::evidence_limit(),
     }) {
         Ok(evidence) => evidence,
-        Err(note) => return Opened::Settled(decision_failed(note)),
+        Err(note) => return Opened::Settled(measured_failure(note)),
     };
     let evidence_digest = match evidence.digest() {
         Ok(digest) => digest,
-        Err(e) => return Opened::Settled(decision_failed(e.to_string())),
+        Err(e) => return Opened::Settled(measured_failure(e.to_string())),
     };
     let remaining = cfg
         .wall_clock
@@ -471,21 +528,7 @@ fn decided(settled: crate::plan::decide::Settled) -> TaskResult {
             transport: None,
             repairs: Vec::new(),
         },
-        crate::plan::decide::Settled::Fail(note) => decision_failed(note),
-    }
-}
-
-pub(crate) fn decision_failed(note: String) -> TaskResult {
-    TaskResult {
-        status: TaskStatus::Fail,
-        attempts: 1,
-        cost_usd: 0.0,
-        output: None,
-        note: Some(note),
-        fanout: None,
-        blocked: None,
-        transport: None,
-        repairs: Vec::new(),
+        crate::plan::decide::Settled::Fail(note) => measured_failure(note),
     }
 }
 

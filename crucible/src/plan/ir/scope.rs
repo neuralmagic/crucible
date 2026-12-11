@@ -224,6 +224,11 @@ impl<'c, 'a> Scope<'c, 'a> {
             .map(|level| level.block_path.clone())
     }
 
+    fn isolated(&self) -> bool {
+        self.enclosing()
+            .any(|level| level.block.is_some_and(|b| b.isolation.is_some()))
+    }
+
     pub fn ancestors(&self, t: &'a Task) -> BTreeSet<&'a TaskName> {
         let mut found = BTreeSet::new();
         let mut wanted: Vec<&'a TaskName> = t.depends_on.iter().collect();
@@ -575,6 +580,14 @@ pub(crate) fn check_placement(t: &Task, scope: &Scope<'_, '_>) -> Result<(), Pla
             block,
         });
     }
+    if let Some(session) = &t.session
+        && scope.isolated()
+    {
+        return Err(PlanError::SessionWithIsolation {
+            task: task(),
+            session: session.clone(),
+        });
+    }
     if scope.enclosing_loop().is_some() {
         let reserved = |name: &&TaskName| LOOP_INPUTS.contains(&name.0.as_str());
         let other = t
@@ -637,11 +650,7 @@ impl ValidPlan {
         let first = names.next()?;
         let mut task = self.plan.tasks.iter().find(|t| t.name.0 == first)?;
         for name in names {
-            task = task
-                .block()?
-                .lists()
-                .into_iter()
-                .find_map(|(_, list)| list.iter().find(|t| t.name.0 == name))?;
+            task = task.block()?.members().find(|t| t.name.0 == name)?;
         }
         Some(task)
     }
@@ -987,6 +996,19 @@ pub(crate) mod tests {
             PlanError::SessionInMap {
                 task: "each/a".into(),
                 block: "each".into(),
+            }
+        );
+        let isolated =
+            |body: Value| with(block("iso", &[], body), json!({"isolation": "worktree"}));
+        assert_eq!(
+            refused(json!([isolated(json!([block(
+                "inner",
+                &[],
+                json!([resumed("a")])
+            )]))])),
+            PlanError::SessionWithIsolation {
+                task: "iso/inner/a".into(),
+                session: "s".into(),
             }
         );
         let (tasks, error) = located(json!([

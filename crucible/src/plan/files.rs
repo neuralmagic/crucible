@@ -53,10 +53,11 @@ impl CapturedFiles {
         let Ok(entries) = std::fs::read_dir(&self.root) else {
             return;
         };
+        let node = format!("{}[", task.name.dir_name());
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if TaskName::from_dir_name(name).is_instance_of(&task.name) {
+            if name.starts_with(&node) && name.ends_with(']') {
                 let _ = std::fs::remove_dir_all(entry.path());
             }
         }
@@ -147,5 +148,24 @@ mod tests {
         assert!(!state.path().join("escape]").exists());
         files.drop(&audit);
         assert_eq!(std::fs::read_dir(files.root()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn dropping_a_node_drops_its_instances_by_the_nodes_directory_name() {
+        let state = tempfile::tempdir().unwrap();
+        let files = CapturedFiles::new(state.path());
+        let key = ItemKey::new("k").unwrap();
+        let flat = mapped("x%2Fy");
+        let nested = mapped("b/m");
+        let kept = TaskName::instance(&"x".into(), &key);
+        for node in [&flat, &nested] {
+            std::fs::create_dir_all(files.dir(&TaskName::instance(&node.name, &key))).unwrap();
+        }
+        std::fs::create_dir_all(files.dir(&kept)).unwrap();
+        files.drop(&flat);
+        assert!(!files.has(&TaskName::instance(&flat.name, &key)));
+        files.drop(&nested);
+        assert!(!files.has(&TaskName::instance(&nested.name, &key)));
+        assert!(files.has(&kept), "another node's instance stays");
     }
 }

@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::diagram::IllegalTransition;
 use crate::plan::attempt::BatchItem;
 use crate::plan::exec::dispatch::{Exempt, Held, run_batch_with_retries, run_one};
+use crate::plan::exec::engine_settled::settles_in_engine;
 use crate::plan::exec::frame::{FrameId, Visible};
 use crate::plan::exec::halt::RunHalt;
 use crate::plan::exec::inputs::{note_unparsed, route_files, settled_entry};
@@ -81,9 +82,12 @@ pub(crate) fn fanout_items(
 
 /// One item of a mapped node, as the task it runs as.
 pub(crate) fn instance_task(node: &Task, key: &ItemKey) -> Task {
+    execution(node, TaskName::instance(&node.name, key))
+}
+
+pub(crate) fn execution(node: &Task, name: TaskName) -> Task {
     Task {
-        name: TaskName::instance(&node.name, key),
-        emits_files: node.emits_files.clone(),
+        name,
         over: None,
         max_fanout: None,
         when: None,
@@ -466,17 +470,7 @@ pub(crate) fn dispatch_node(
     } = prepared;
     let keys = match fanout_items(node, ledger.results(f)?) {
         Err(why) => {
-            let r = TaskResult {
-                status: TaskStatus::Fail,
-                attempts: 1,
-                cost_usd: 0.0,
-                output: None,
-                note: Some(why),
-                fanout: None,
-                blocked: None,
-                transport: None,
-                repairs: Vec::new(),
-            };
+            let r = measured_failure(why);
             ledger.record(f, node, r, TaskEvent::FanoutItemsInvalid, Settles::Node)?;
             return Ok(true);
         }
@@ -598,7 +592,9 @@ pub(crate) fn dispatch_node(
                 ledger
                     .machine(f, &instance.name)?
                     .advance(TaskEvent::Dispatched)?;
-                ledger.dispatches += 1;
+                if settles_in_engine(&node.task) {
+                    ledger.count_dispatch();
+                }
             }
             ledger.record(f, instance, r.clone(), event, Settles::Item)?;
             folded.insert(&instance.name, r);
@@ -615,7 +611,7 @@ pub(crate) fn dispatch_node(
     // Each instance settles in its own right, so a reader sees one row per item
     // rather than one row standing for all of them.
     let mut settled: Vec<(ItemKey, TaskResult)> = Vec::new();
-    if node.isolation.is_some() || matches!(node.task, TaskKind::Call { .. }) {
+    if ledger.frame(f)?.isolated(node) || matches!(node.task, TaskKind::Call { .. }) {
         let batch: Vec<BatchItem<'_>> = instances
             .iter()
             .zip(&runs)

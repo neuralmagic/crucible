@@ -162,8 +162,7 @@ impl PriorContents {
     }
 }
 
-/// One file an ancestor declared: the name the consumer reads its producer under, the execution
-/// that captured it, and the path it declared.
+/// One declared file of an ancestor, staged under the name its consumer reads it by.
 pub struct StagedInput {
     pub name: TaskName,
     pub producer: TaskName,

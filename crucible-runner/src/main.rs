@@ -74,14 +74,16 @@ struct RunArgs {
     #[arg(
         long,
         value_parser = clap::value_parser!(crucible::duration::EnsureGrace),
-        help = "How long tasks in a block's ensure list that cannot spend may still run once the wall-clock ceiling falls (`0s`, `90s`, `5m`). Defaults to five minutes."
+        default_value_t = crucible::duration::EnsureGrace::DEFAULT,
+        help = "How long tasks in a block's ensure list that cannot spend may still run once the wall-clock ceiling falls (`0s`, `90s`, `5m`)."
     )]
-    ensure_grace: Option<crucible::duration::EnsureGrace>,
+    ensure_grace: crucible::duration::EnsureGrace,
     #[arg(
         long,
-        help = "Most executions and block frames the run may start. Defaults to 10000."
+        default_value_t = crucible::plan::exec::DEFAULT_DISPATCH_CEILING,
+        help = "Most executions and block frames a playbook run, or a run of a plan with blocks, may start."
     )]
-    max_dispatches: Option<std::num::NonZeroU64>,
+    max_dispatches: std::num::NonZeroU64,
     /// Substrate capabilities (repeatable). `any`-needs tasks always run.
     #[arg(long = "cap")]
     caps: Vec<String>,
@@ -220,8 +222,8 @@ fn run(args: RunArgs) -> Result<()> {
                     .and_then(crucible::duration::parse_duration),
                 wall_clock_raw: args.max_time.clone(),
             },
-            ensure_grace: args.ensure_grace.map(crucible::duration::EnsureGrace::get),
-            max_dispatches: args.max_dispatches,
+            ensure_grace: Some(args.ensure_grace.get()),
+            max_dispatches: Some(args.max_dispatches),
             resume: args.resume,
             variant: args.variant.clone(),
             rerun: args.rerun_of.map(|parent| Rerun {

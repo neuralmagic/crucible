@@ -605,6 +605,7 @@ pub fn run<E: Engine>(
         .as_ref()
         .map(|p| crate::plan::files::CapturedFiles::new(&p.state));
     let clock = crate::plan::admission::TaskClock::default();
+    let blocks = plan.plan().tasks.iter().any(|t| t.block().is_some());
     let mut took = BTreeMap::new();
     let out = execute(
         &plan,
@@ -619,8 +620,9 @@ pub fn run<E: Engine>(
             files: files.as_ref(),
             decisions: desk.as_deref(),
             calls: calls.as_ref(),
-            ensure_grace: ensure_grace.unwrap_or(crate::plan::exec::DEFAULT_ENSURE_GRACE),
-            dispatch_ceiling: max_dispatches.unwrap_or(crate::plan::exec::DEFAULT_DISPATCH_CEILING),
+            ensure_grace: ensure_grace.unwrap_or(crate::duration::EnsureGrace::DEFAULT.get()),
+            dispatch_ceiling: (playbook || blocks)
+                .then(|| max_dispatches.unwrap_or(crate::plan::exec::DEFAULT_DISPATCH_CEILING)),
             ..ExecCfg::default()
         },
         runner.as_mut(),
@@ -686,7 +688,7 @@ pub fn run<E: Engine>(
             &SessionEvent::Shutdown {
                 outcome: shutdown_outcome(&out).to_string(),
                 reason: exit.clone(),
-                dispatches: playbook.then_some(out.dispatches),
+                dispatches: blocks.then_some(out.dispatches),
             },
         );
     }

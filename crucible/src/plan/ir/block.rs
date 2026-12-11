@@ -65,15 +65,17 @@ impl Block {
         ]
     }
 
+    pub fn members(&self) -> impl Iterator<Item = &Task> {
+        self.task.iter().chain(&self.catch).chain(&self.ensure)
+    }
+
     pub fn result_task(&self) -> Option<&Task> {
         let result = self.result.as_ref()?;
         self.task.iter().find(|t| &t.name == result)
     }
 
     pub fn spends(&self) -> bool {
-        self.lists()
-            .iter()
-            .any(|(_, list)| list.iter().any(|t| t.task.spends()))
+        self.members().any(|t| t.task.spends())
     }
 }
 

@@ -4,11 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
+use crate::plan::exec::fanout::execution;
 use crate::plan::exec::frame::Visible;
 use crate::plan::exec::{PlanExit, TaskResult};
 use crate::plan::files::CapturedFiles;
 use crate::plan::ir::{Decider, Join, PARAMS_INPUT, Stage, Task, TaskKind, TaskName, ValidPlan};
 use crate::plan::task_runner::Staged;
+use crucible_contract::path::{Component, Key, TaskPath};
 use crucible_contract::session::TaskStatus;
 
 /// Which producers' declared files are staged into `t` for this dispatch, each under the name
@@ -60,14 +62,7 @@ pub(crate) fn file_producers(
         );
     let instance = |p: &Task, row: String| match p.block() {
         Some(_) => result_source(p, &row, rows),
-        None => Some(Task {
-            name: TaskName(row),
-            over: None,
-            max_fanout: None,
-            when: None,
-            revise: None,
-            ..p.clone()
-        }),
+        None => Some(execution(p, TaskName(row))),
     };
     let mut producers: Vec<Staged> = Vec::new();
     for (p, prefix, results, reads) in sources {
@@ -140,19 +135,15 @@ pub(crate) fn result_source(block: &Task, frame: &str, rows: &BTreeSet<TaskName>
     };
     let frame = match inner.looping {
         Some(_) => {
-            let first = TaskName(format!("{path}[round-"));
+            let path = TaskName(path);
+            let of = TaskPath::parse(path.as_str(), |_| true).ok()?;
+            let first = TaskName(format!("{path}["));
             let last = rows
                 .range(first.clone()..)
                 .take_while(|row| row.as_str().starts_with(first.as_str()))
-                .filter_map(|row| {
-                    row.as_str()
-                        .strip_prefix(first.as_str())?
-                        .strip_suffix(']')?
-                        .parse::<u32>()
-                        .ok()
-                })
+                .filter_map(|row| round_of(row, &of))
                 .max()?;
-            format!("{path}[round-{last}]")
+            TaskName::round(&path, last).0
         }
         None => path,
     };
@@ -163,14 +154,19 @@ pub(crate) fn last_round(
     results: &BTreeMap<TaskName, TaskResult>,
     block: &TaskName,
 ) -> Option<u32> {
-    results
-        .keys()
-        .filter_map(|name| {
-            let (node, key) = name.instance_of()?;
-            (node == block.as_str()).then_some(())?;
-            key.strip_prefix("round-")?.parse::<u32>().ok()
-        })
-        .max()
+    let of = TaskPath::root(Component::new(block.as_str()));
+    results.keys().filter_map(|name| round_of(name, &of)).max()
+}
+
+fn round_of(row: &TaskName, of: &TaskPath) -> Option<u32> {
+    let path = TaskPath::parse(row.as_str(), |_| true).ok()?;
+    if path.parent() != of.parent() || path.last().name != of.last().name {
+        return None;
+    }
+    match path.last().key {
+        Some(Key::Round(n)) => Some(n),
+        Some(Key::Item(_)) | None => None,
+    }
 }
 
 /// What a dispatched task reads, as JSON: its dependencies' contributions and, for a command or

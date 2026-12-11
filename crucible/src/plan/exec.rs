@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use crate::deadline::RunCeiling;
 use crate::diagram::IllegalTransition;
+use crate::plan::attempt::transient;
 use crate::plan::exec::engine_settled::{decide_from_output, reduce_top_k};
 use crate::plan::exec::fanout::instance_task;
 use crate::plan::exec::frame::ROOT;
@@ -32,7 +33,8 @@ use crate::plan::history::SeriesHistory;
 use crate::plan::ir::block::Section;
 use crate::plan::ir::scope::ListId;
 use crate::plan::ir::{
-    COMPLETE_FIELD, HISTORY_INPUT, ItemKey, Join, REASON_FIELD, Stage, Task, TaskName, ValidPlan,
+    COMPLETE_FIELD, HISTORY_INPUT, ItemKey, Join, REASON_FIELD, Stage, TRANSIENT_FIELD, Task,
+    TaskName, ValidPlan,
 };
 use crate::plan::machine::{BlockedReason, PlanEvent, TaskEvent, TaskMachine, TaskState};
 use crate::plan::task_runner::TaskRunner;
@@ -43,7 +45,7 @@ use crucible_contract::session::{TaskRepair, TaskStatus};
 
 mod block;
 mod dispatch;
-mod engine_settled;
+pub(crate) mod engine_settled;
 mod fanout;
 mod frame;
 mod halt;
@@ -109,11 +111,9 @@ pub struct ExecCfg<'a> {
     pub run_inputs: Option<&'a BTreeMap<TaskName, Value>>,
     pub calls: Option<&'a crate::plan::call_run::Controller>,
     pub ensure_grace: Duration,
-    pub dispatch_ceiling: NonZeroU64,
+    pub dispatch_ceiling: Option<NonZeroU64>,
     pub pause: &'a dyn crate::plan::exec::transient::Pause,
 }
-
-pub const DEFAULT_ENSURE_GRACE: Duration = Duration::from_secs(300);
 
 pub const DEFAULT_DISPATCH_CEILING: NonZeroU64 = NonZeroU64::MIN.saturating_add(9_999);
 
@@ -132,8 +132,8 @@ impl Default for ExecCfg<'_> {
             files: None,
             run_inputs: None,
             calls: None,
-            ensure_grace: DEFAULT_ENSURE_GRACE,
-            dispatch_ceiling: DEFAULT_DISPATCH_CEILING,
+            ensure_grace: crate::duration::EnsureGrace::DEFAULT.get(),
+            dispatch_ceiling: None,
             pause: &crate::plan::exec::transient::Sleep,
         }
     }
@@ -424,7 +424,7 @@ pub fn execute(
         cfg.wall_clock
             .and_then(|ceiling| RunCeiling::after(clock.started, ceiling, clock.before)),
         cfg.ensure_grace,
-        cfg.dispatch_ceiling.get(),
+        cfg.dispatch_ceiling.map_or(u64::MAX, NonZeroU64::get),
         cfg.files,
         &mut on_result,
     );
@@ -566,6 +566,22 @@ fn note_refused_completion(cfg: ExecCfg<'_>, task: &Task, r: &mut TaskResult) {
     {
         r.note = Some(note);
     }
+}
+
+fn note_refused_transient(task: &Task, r: &mut TaskResult) {
+    if task.task.may_report_transient() || r.output.as_ref().and_then(transient).is_none() {
+        return;
+    }
+    let refusal = format!(
+        "{} task {} reported \"{TRANSIENT_FIELD}\": true, which only a command or evaluate task \
+         may do; the attempt settles as if it had not",
+        task.task.label(),
+        task.name
+    );
+    r.note = Some(match r.note.take() {
+        Some(note) => format!("{note}; {refusal}"),
+        None => refusal,
+    });
 }
 
 /// Settle one task's machine on its result: the retries its attempts imply, then the event
@@ -838,7 +854,7 @@ fn measured_failure(note: String) -> TaskResult {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     mod block_resume;
     mod blocks;
     mod ceiling;
@@ -849,7 +865,7 @@ mod tests {
     mod loops;
     mod mapped;
     mod stops;
-    mod transient;
+    pub(crate) mod transient;
 
     use crate::crucible::Direction;
     use crate::deadline::{Bound, Deadline};
@@ -929,6 +945,7 @@ mod tests {
         /// The deadline every dispatch was handed, in order.
         deadlines: Vec<(String, Option<Deadline>)>,
         batches: Vec<Vec<String>>,
+        isolated: Vec<String>,
     }
 
     impl ScriptRunner {
@@ -947,6 +964,7 @@ mod tests {
                 outputs: BTreeMap::new(),
                 deadlines: Vec::new(),
                 batches: Vec::new(),
+                isolated: Vec::new(),
             }
         }
         /// The run's captured files, under this runner's own state directory.
@@ -1011,6 +1029,9 @@ mod tests {
         ) -> Attempt {
             let deadline = lane.and_then(Lane::deadline);
             self.dispatched.push((task.name.0.clone(), attempt));
+            if task.isolation.is_some() {
+                self.isolated.push(task.name.0.clone());
+            }
             self.deadlines.push((task.name.0.clone(), deadline));
             self.seen_inputs.insert(
                 task.name.0.clone(),

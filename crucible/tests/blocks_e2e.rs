@@ -130,50 +130,38 @@ fn ok(out: &std::process::Output) -> String {
 }
 
 #[test]
-fn a_command_that_reports_transient_once_runs_again_and_passes_on_one_row() {
-    let dir = pack("transient", |dir| {
-        let marker = dir.join("tried");
+fn a_command_that_reports_transient_with_no_rerun_left_settles_preempted_on_one_row() {
+    let dir = pack("transient", |_| {
         json!([
-            command(
-                "probe",
-                &format!(
-                    "if [ -e {m} ]; then echo '{{\"ok\": true}}'; else touch {m}; echo '{{\"transient\": true, \"reason\": \"node drained\"}}'; exit 75; fi",
-                    m = marker.display()
-                ),
-            ),
             with(
-                command("after", "echo '{}'"),
-                json!({"depends_on": ["probe"]})
+                command(
+                    "probe",
+                    "echo '{\"transient\": true, \"reason\": \"node drained\"}'; exit 75",
+                ),
+                json!({"retry": 0, "required": false}),
             ),
+            command("after", "echo '{}'"),
         ])
     });
     let out = run(&dir, &[]);
     assert!(out.status.success(), "{}", ok(&out));
     let probe = row(&dir, "probe");
-    assert_eq!(probe["status"], "pass");
-    assert_eq!(probe["attempts"], 2);
-    assert_eq!(rows(&dir).iter().filter(|r| *r == "probe").count(), 1);
-    let started: Vec<(u64, bool)> = of_kind(&dir, "task_started")
-        .iter()
-        .filter(|event| event["task"] == "probe")
-        .map(|event| {
-            (
-                event["attempt"].as_u64().unwrap(),
-                event["preempted"].as_bool().unwrap_or(false),
-            )
-        })
-        .collect();
-    assert_eq!(started, [(1, false), (2, true)]);
+    assert_eq!(probe["status"], "transport");
+    assert_eq!(probe["attempts"], 1);
+    assert_eq!(probe["transport"], "preempted");
+    assert_eq!(rows(&dir), ["probe", "after"]);
     assert!(
         of_kind(&dir, "task_started")
             .iter()
-            .filter(|event| event["preempted"] != json!(true))
             .all(|event| event.get("preempted").is_none()),
-        "only the rerun carries the mark"
+        "a first attempt carries no mark"
     );
     let shutdown = shutdown(&dir);
     assert_eq!(shutdown["outcome"], "finished");
-    assert_eq!(shutdown["dispatches"], 3);
+    assert!(
+        shutdown.get("dispatches").is_none(),
+        "a plan without blocks keeps its shutdown line: {shutdown}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

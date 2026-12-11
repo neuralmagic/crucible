@@ -24,4 +24,4 @@ The admitted-plan event's tasks MUST be the root-scope tasks, each block among t
 - "over_items", "repeat": a given list, or a repeat's N.
 "over" keeps carrying "producer.field" for that form and is empty for the other two, and a reader MUST treat a task as mapped where any of "over", "over_items", or "repeat" is set.
 
-The task-result event's blocked reason gains the token "dispatch_ceiling". A reader MUST treat a blocked reason it does not recognise as opaque. The shutdown event of a playbook run MUST carry under "dispatches" the run's count under [[RFC-0007:C-DISPATCH-CEILING]]."""
+The task-result event's blocked reason gains the token "dispatch_ceiling". A reader MUST treat a blocked reason it does not recognise as opaque. The shutdown event of a run whose plan holds a block MUST carry under "dispatches" the run's count under [[RFC-0007:C-DISPATCH-CEILING]]. The shutdown event of a run whose plan holds no block MUST NOT carry the key, so its line is the one it was before this RFC."""

@@ -5,12 +5,23 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::crucible::Direction;
-use crate::plan::exec::TaskResult;
-use crate::plan::ir::TaskName;
+use crate::plan::exec::{TaskResult, measured_failure};
+use crate::plan::ir::{Decider, TaskKind, TaskName};
 use crucible_contract::decision::{
     Answer, Decision, Label, NOUL_NO, NOUL_YES, Question, QuestionId,
 };
 use crucible_contract::session::TaskStatus;
+
+pub(crate) fn settles_in_engine(kind: &TaskKind) -> bool {
+    matches!(
+        kind,
+        TaskKind::TopK { .. }
+            | TaskKind::Route {
+                decider: Decider::Output { .. } | Decider::Human { .. },
+                ..
+            }
+    )
+}
 
 /// The deterministic decider: read one declared label per question from `source`'s output.
 pub(crate) fn decide_from_output(
@@ -18,19 +29,8 @@ pub(crate) fn decide_from_output(
     questions: &BTreeMap<QuestionId, Question>,
     source: &TaskName,
 ) -> TaskResult {
-    let fail = |note: String| TaskResult {
-        status: TaskStatus::Fail,
-        attempts: 1,
-        cost_usd: 0.0,
-        output: None,
-        note: Some(note),
-        fanout: None,
-        blocked: None,
-        transport: None,
-        repairs: Vec::new(),
-    };
     let Some(output) = inputs.get(source) else {
-        return fail(format!("source {source} contributed no output"));
+        return measured_failure(format!("source {source} contributed no output"));
     };
     let mut decision = BTreeMap::new();
     for (id, question) in questions {
@@ -41,27 +41,27 @@ pub(crate) fn decide_from_output(
         let raw = match output.get(id.as_str()) {
             Some(Value::String(s)) => s.clone(),
             Some(other @ Value::Bool(_)) if is_score => {
-                return fail(format!(
+                return measured_failure(format!(
                     "{source}.{id} is {other}, not one of the score's level labels"
                 ));
             }
             Some(Value::Bool(true)) => NOUL_YES.to_owned(),
             Some(Value::Bool(false)) => NOUL_NO.to_owned(),
             Some(other) => {
-                return fail(format!(
+                return measured_failure(format!(
                     "{source}.{id} is {other}, not a label string or boolean"
                 ));
             }
-            None => return fail(format!("{source} emitted no field {id:?}")),
+            None => return measured_failure(format!("{source} emitted no field {id:?}")),
         };
         let label = match Label::new(raw) {
             Ok(label) if question.resolves_to(&label) => label,
             Ok(label) => {
-                return fail(format!(
+                return measured_failure(format!(
                     "{source}.{id} is {label:?}, which the question does not declare"
                 ));
             }
-            Err(e) => return fail(format!("{source}.{id}: {e}")),
+            Err(e) => return measured_failure(format!("{source}.{id}: {e}")),
         };
         let probabilities = if label.is_uncertain() {
             BTreeMap::new()
@@ -94,7 +94,7 @@ pub(crate) fn decide_from_output(
             transport: None,
             repairs: Vec::new(),
         },
-        Err(e) => fail(format!("encoding the decision: {e}")),
+        Err(e) => measured_failure(format!("encoding the decision: {e}")),
     }
 }
 
@@ -110,17 +110,9 @@ pub(crate) fn reduce_top_k(
         match v.get("score").and_then(Value::as_f64) {
             Some(s) if s.is_finite() => scored.push((name, s)),
             _ => {
-                return TaskResult {
-                    status: TaskStatus::Fail,
-                    attempts: 1,
-                    cost_usd: 0.0,
-                    output: None,
-                    note: Some(format!("input {name} has no finite numeric `score` field")),
-                    fanout: None,
-                    blocked: None,
-                    transport: None,
-                    repairs: Vec::new(),
-                };
+                return measured_failure(format!(
+                    "input {name} has no finite numeric `score` field"
+                ));
             }
         }
     }

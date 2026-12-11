@@ -9,8 +9,9 @@ use crucible_contract::session::SessionEvent;
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::variant::VariantName;
+use crate::plan::exec::engine_settled::settles_in_engine;
 use crate::plan::exec::{FanoutSummary, Prior, TaskResult, blocks_of, row_task};
-use crate::plan::ir::{Decider, Task, TaskKind, TaskName, ValidPlan};
+use crate::plan::ir::{TaskName, ValidPlan};
 use crate::plan::machine::BlockedReason;
 
 const RUN_START_FILE: &str = "playbook-run.json";
@@ -278,18 +279,8 @@ fn dispatched_without_attempt(
     name: &TaskName,
     started: &BTreeSet<String>,
 ) -> bool {
-    let settled_by_engine = |t: &Task| {
-        t.over.is_none()
-            && matches!(
-                t.task,
-                TaskKind::TopK { .. }
-                    | TaskKind::Route {
-                        decider: Decider::Output { .. } | Decider::Human { .. },
-                        ..
-                    }
-            )
-    };
-    !started.contains(name.as_str()) && row_task(plan, name).is_some_and(|t| settled_by_engine(&t))
+    !started.contains(name.as_str())
+        && row_task(plan, name).is_some_and(|t| t.over.is_none() && settles_in_engine(&t.task))
 }
 
 /// One settled row of a session log as the executor holds it.

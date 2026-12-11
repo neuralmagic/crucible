@@ -9,8 +9,9 @@ use crate::plan::exec::tests::block_resume::{cut_after, dispatched, fold, frame,
 use crate::plan::exec::tests::frames::{Ran, advisory, broken, emitting, plan_of, run, run_on};
 use crate::plan::exec::tests::handlers::handled;
 use crate::plan::exec::tests::loops::{decide, looping};
+use crate::plan::exec::tests::transient::started;
 use crate::plan::exec::tests::{
-    Desk, ScriptRunner, answered, human_gated, human_substrate, passing_runner,
+    Desk, ScriptRunner, answered, human_gated, human_substrate, open, passing_runner,
 };
 use crate::plan::exec::{ExecCfg, PlanExit, Prior};
 use crate::plan::ir::TaskName;
@@ -21,7 +22,7 @@ use crucible_contract::session::{SessionEvent, TaskStatus};
 
 fn ceiling(n: u64) -> ExecCfg<'static> {
     ExecCfg {
-        dispatch_ceiling: NonZeroU64::new(n).unwrap(),
+        dispatch_ceiling: NonZeroU64::new(n),
         early_completion: true,
         ..ExecCfg::default()
     }
@@ -68,21 +69,6 @@ fn each(over: Value, body: Value) -> Value {
     with(block("each", &[], body), json!({ "over": over }))
 }
 
-fn tasks_started(ran: &Ran) -> Vec<(String, u32, bool)> {
-    ran.events()
-        .into_iter()
-        .filter_map(|event| match event {
-            SessionEvent::TaskStarted {
-                task,
-                attempt,
-                preempted,
-                ..
-            } => Some((task, attempt, preempted)),
-            _ => None,
-        })
-        .collect()
-}
-
 #[test]
 fn a_loop_with_no_bound_that_cannot_spend_stops_on_the_dispatch_ceiling() {
     let plan = plan_of(
@@ -98,7 +84,6 @@ fn a_loop_with_no_bound_that_cannot_spend_stops_on_the_dispatch_ceiling() {
         ]),
     );
     let mut r = ScriptRunner::new();
-    r.outputs.insert("decide".into(), json!({"go": true}));
     for n in 1..=4 {
         r.outputs
             .insert(format!("search[round-{n}]/decide"), json!({"go": true}));
@@ -185,13 +170,7 @@ fn every_execution_frame_and_engine_settled_task_counts_once_and_nothing_else_do
         ran.out.dispatches, 10,
         "seed, b's frame, b/a, pick, verdict, gate, ship, two fan items, and flaky once"
     );
-    assert_eq!(
-        tasks_started(&ran)
-            .into_iter()
-            .filter(|(_, _, preempted)| *preempted)
-            .count(),
-        0
-    );
+    assert_eq!(started(&ran, "flaky"), [(1, false), (2, false)]);
 }
 
 #[test]
@@ -386,4 +365,55 @@ fn a_human_route_counts_when_it_opens_and_a_resumed_run_counts_its_settled_row()
     assert_eq!(ran.out.dispatches, 4, "plan, gate, side, launch");
     assert_eq!(fold(&ran.log, &plan).dispatches, 4);
     assert_eq!(fold(&cut_after(&ran.log, row("gate")), &plan).dispatches, 2);
+}
+
+#[test]
+fn an_item_that_fails_on_its_keyed_entry_before_dispatch_does_not_count() {
+    let plan = plan_of(
+        10.0,
+        json!([
+            emitting(
+                command("seed", &[]),
+                json!({"items": "list", "notes": "object"})
+            ),
+            advisory(with(
+                mapped_command("fan"),
+                json!({"keyed": [{"task": "seed", "field": "notes"}]}),
+            )),
+        ]),
+    );
+    let mut r = ScriptRunner::new();
+    r.outputs.insert(
+        "seed".into(),
+        json!({"items": ["a", "b"], "notes": {"a": "for a"}}),
+    );
+    let ran = run(&plan, ceiling(10_000), &mut r);
+    assert_eq!(dispatched(&r), ["seed", "fan[a]"]);
+    assert_eq!(ran.status("fan[b]"), Some(TaskStatus::Fail));
+    assert_eq!(ran.out.dispatches, 2);
+    assert_eq!(fold(&ran.log, &plan).dispatches, 2);
+}
+
+#[test]
+fn a_human_route_already_open_settles_on_its_answer_after_the_dispatch_ceiling() {
+    let plan = human_gated(None);
+    let desk = Desk::scripted(vec![open(), answered("approve")]);
+    let mut r = passing_runner();
+    let ran = run_on(
+        &plan,
+        &human_substrate(),
+        ExecCfg {
+            decisions: Some(&desk),
+            ..ceiling(2)
+        },
+        &mut r,
+    );
+    assert_eq!(blocked(&ran, "side"), Some(BlockedReason::DispatchCeiling));
+    assert_eq!(ran.status("gate"), Some(TaskStatus::Pass));
+    assert_eq!(
+        blocked(&ran, "launch"),
+        Some(BlockedReason::DispatchCeiling)
+    );
+    assert_eq!(ran.out.exit, PlanExit::DispatchesExceeded);
+    assert_eq!(ran.out.dispatches, 2);
 }

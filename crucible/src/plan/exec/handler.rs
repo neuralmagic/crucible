@@ -6,12 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
-use crate::plan::exec::block::settled_event;
-use crate::plan::exec::frame::{Frame, FrameId, FrameKind, Handler, Settling};
+use crate::plan::exec::frame::{
+    Frame, FrameId, FrameKind, Handler, Settling, settled_before, settled_event,
+};
 use crate::plan::exec::inputs::{Reported, handler_outcome, main_graph_outcome};
-use crate::plan::exec::run_ledger::{RunLedger, fails_frame};
+use crate::plan::exec::run_ledger::{RunLedger, fails};
 use crate::plan::exec::schedule::Schedule;
-use crate::plan::exec::{Completion, ExecCfg, Prior, TaskResult, declared_completion};
+use crate::plan::exec::{Prior, TaskResult};
 use crate::plan::ir::block::Section;
 use crate::plan::ir::scope::ListId;
 use crate::plan::ir::{Stage, Task, TaskName, ValidPlan};
@@ -27,14 +28,14 @@ pub(crate) fn settle<'p>(
     let Some(block) = settling.block.block() else {
         return Ok(None);
     };
-    let catch = !block.catch.is_empty()
-        && failed_itself(schedule.plan, settling.body, ledger.frame(settling.body)?);
+    let catch =
+        !block.catch.is_empty() && failed_itself(schedule.plan, ledger.frame(settling.body)?);
     let (event, section) = match (catch, block.ensure.is_empty()) {
         (true, _) => (BlockEvent::CatchBegun, Section::Catch),
         (false, false) => (BlockEvent::EnsureBegun, Section::Ensure),
         (false, true) => {
             let body = settling.body;
-            return close(f, settling, body, ledger).map(|()| None);
+            return close(schedule.plan, f, settling, body, ledger).map(|()| None);
         }
     };
     phase(ledger, f, &settling.row.name, event)?;
@@ -73,7 +74,7 @@ pub(crate) fn next<'p>(
             .sum::<f64>();
     }
     settling.result.cost_usd = cost_usd;
-    close(f, settling, child, ledger)?;
+    close(schedule.plan, f, settling, child, ledger)?;
     Ok(None)
 }
 
@@ -93,6 +94,7 @@ fn phase(
 }
 
 fn close(
+    plan: &ValidPlan,
     f: FrameId,
     settling: Settling<'_>,
     child: FrameId,
@@ -100,7 +102,13 @@ fn close(
 ) -> Result<(), IllegalTransition> {
     phase(ledger, f, &settling.row.name, BlockEvent::Closed)?;
     release(ledger, f, &settling.block.name, child)?;
-    let event = settled_event(settling.result.status);
+    if fails(settling.result.status) && !failed_itself(plan, ledger.frame(settling.body)?) {
+        ledger
+            .frame_mut(f)?
+            .stopped
+            .insert(settling.row.name.clone());
+    }
+    let event = settled_event(&settling.result);
     ledger.record(f, &settling.row, settling.result, event, settling.settles)
 }
 
@@ -120,22 +128,72 @@ pub(crate) fn release(
     Ok(())
 }
 
-fn failed_itself(plan: &ValidPlan, id: FrameId, body: &Frame<'_>) -> bool {
-    plan.topo_of(&body.list)
+fn failed_itself(plan: &ValidPlan, body: &Frame<'_>) -> bool {
+    failed_of_itself(plan.topo_of(&body.list), &body.results, &|_, row| {
+        body.stopped.contains(row)
+    })
+}
+
+fn stopped_by(r: &TaskResult) -> bool {
+    matches!(
+        r.blocked,
+        Some(
+            BlockedReason::RequiredTaskFailed(_)
+                | BlockedReason::BudgetCeiling
+                | BlockedReason::WallClockCeiling
+                | BlockedReason::DispatchCeiling
+        )
+    )
+}
+
+fn failed_of_itself<'t>(
+    tasks: impl Iterator<Item = &'t Task>,
+    results: &BTreeMap<TaskName, TaskResult>,
+    stopped: &dyn Fn(&Task, &TaskName) -> bool,
+) -> bool {
+    tasks
         .filter(|t| t.required && t.stage == Stage::Iteration)
-        .filter_map(|t| body.results.get(&t.name))
-        .any(|r| {
-            fails_frame(id, r.status)
-                && !matches!(
-                    r.blocked,
-                    Some(
-                        BlockedReason::RequiredTaskFailed(_)
-                            | BlockedReason::BudgetCeiling
-                            | BlockedReason::WallClockCeiling
-                            | BlockedReason::DispatchCeiling
-                    )
-                )
+        .any(|t| {
+            let Some(r) = results.get(&t.name) else {
+                return false;
+            };
+            if !fails(r.status) || stopped_by(r) {
+                return false;
+            }
+            if t.over.is_none() {
+                return !stopped(t, &t.name);
+            }
+            let mut failing = results
+                .iter()
+                .filter(|(name, r)| name.is_instance_of(&t.name) && fails(r.status))
+                .peekable();
+            failing.peek().is_none() || failing.any(|(name, r)| !stopped_by(r) && !stopped(t, name))
         })
+}
+
+pub(crate) fn stopped_only(prior: &Prior, prefix: &str, t: &Task, row: &TaskName) -> bool {
+    let Some(block) = t.block() else {
+        return false;
+    };
+    let path = TaskName(format!("{prefix}{row}"));
+    let frame = match block.looping {
+        Some(_) => match (1..)
+            .take_while(|n| prior.results.contains_key(&TaskName::round(&path, *n)))
+            .last()
+        {
+            Some(last) => TaskName::round(&path, last),
+            None => return false,
+        },
+        None => path,
+    };
+    let body = format!("{frame}/");
+    let results: BTreeMap<TaskName, TaskResult> = prior
+        .rows_in(&body)
+        .map(|(name, r)| (name, r.clone()))
+        .collect();
+    !failed_of_itself(block.task.iter(), &results, &|inner, row| {
+        stopped_only(prior, &body, inner, row)
+    })
 }
 
 fn open<'p>(
@@ -155,17 +213,10 @@ fn open<'p>(
         path: path.clone(),
         section,
     };
-    let tasks = plan.list(&list).unwrap_or_default();
     let inner: BTreeSet<TaskName> = settling
         .block
         .block()
-        .map(|block| {
-            block
-                .lists()
-                .into_iter()
-                .flat_map(|(_, list)| list.iter().map(|t| t.name.clone()))
-                .collect()
-        })
+        .map(|block| block.members().map(|t| t.name.clone()).collect())
         .unwrap_or_default();
     let results: BTreeMap<TaskName, TaskResult> = body
         .results
@@ -174,6 +225,7 @@ fn open<'p>(
         .map(|(name, r)| (name.clone(), r.clone()))
         .collect();
     let block = settling.block.name.clone();
+    let isolation = settling.block.isolation.or(parent.isolation);
     let mut frame = Frame {
         parent: Some(f),
         prefix: format!("{}/", parent.path(&settling.row.name)),
@@ -184,10 +236,11 @@ fn open<'p>(
         round: parent.round,
         prev: parent.prev.clone(),
         prev_files: parent.prev_files.clone(),
+        isolation,
         ..Frame::root()
     };
     if let Some(prior) = cfg.prior {
-        settled_before(&mut frame, id, tasks, prior, cfg);
+        settled_before(&mut frame, id, plan, prior, cfg.early_completion);
     }
     ledger.frames.push(frame);
     if let Some(open) = ledger.frame_mut(f)?.open.get_mut(&block)
@@ -196,33 +249,6 @@ fn open<'p>(
         *slot = id;
     }
     Ok(id)
-}
-
-fn settled_before(frame: &mut Frame<'_>, id: FrameId, tasks: &[Task], prior: &Prior, cfg: ExecCfg) {
-    for (local, r) in prior.rows_in(&frame.prefix) {
-        let Some(task) = tasks.iter().find(|t| t.name == local.node()) else {
-            continue;
-        };
-        if task.name == local && task.stage == Stage::Iteration {
-            if frame.failed.is_none()
-                && !frame.ensures()
-                && task.required
-                && fails_frame(id, r.status)
-            {
-                frame.failed = Some(frame.path(&local));
-            }
-            if cfg.early_completion
-                && frame.concluded.is_none()
-                && let Some(reason) = declared_completion(task, r)
-            {
-                frame.concluded = Some(Completion {
-                    task: frame.path(&local),
-                    reason,
-                });
-            }
-        }
-        frame.results.insert(local, r.clone());
-    }
 }
 
 pub(crate) fn reported<'l>(

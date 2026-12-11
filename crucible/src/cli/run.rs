@@ -277,8 +277,8 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
                                 .and_then(crate::duration::parse_duration),
                             wall_clock_raw: max_time.clone(),
                         },
-                        ensure_grace: ensure_grace.map(crate::duration::EnsureGrace::get),
-                        max_dispatches: *max_dispatches,
+                        ensure_grace: Some(ensure_grace.get()),
+                        max_dispatches: Some(*max_dispatches),
                         compute_driver: *compute_driver,
                         agent: crate::args::AgentOverride {
                             harness: *harness,

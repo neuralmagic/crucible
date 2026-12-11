@@ -268,6 +268,10 @@ impl<'p, 'a> RunLedger<'p, 'a> {
             && !(t.block().is_none() && self.frame(frame).is_ok_and(|f| f.ensures()))
     }
 
+    pub(crate) fn count_dispatch(&mut self) {
+        self.dispatches += 1;
+    }
+
     pub(crate) fn fits(&self, more: u64) -> bool {
         self.dispatches.saturating_add(more) <= self.dispatch_ceiling
     }
@@ -414,6 +418,10 @@ pub(crate) fn fails_frame(frame: FrameId, status: TaskStatus) -> bool {
     if frame == ROOT {
         return !matches!(status, TaskStatus::Pass | TaskStatus::NotTaken);
     }
+    fails(status)
+}
+
+pub(crate) fn fails(status: TaskStatus) -> bool {
     matches!(
         status,
         TaskStatus::Fail | TaskStatus::Transport | TaskStatus::Truncated | TaskStatus::Blocked

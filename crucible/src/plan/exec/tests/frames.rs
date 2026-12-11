@@ -847,3 +847,38 @@ fn failing_go() -> AttemptOutcome {
         output: Some(json!({"go": true})),
     }
 }
+
+#[test]
+fn every_task_under_an_isolated_block_runs_isolated_and_batches_with_its_peers() {
+    let plan = plan_of(
+        10.0,
+        json!([
+            with(
+                block(
+                    "iso",
+                    &[],
+                    json!([
+                        command("a", &[]),
+                        command("b", &[]),
+                        block("inner", &["a", "b"], json!([command("c", &[])])),
+                        with(command("m", &["inner"]), json!({"over": ["x", "y"]})),
+                    ])
+                ),
+                json!({"isolation": "worktree"}),
+            ),
+            command("tip", &["iso"]),
+        ]),
+    );
+    let mut r = ScriptRunner::new();
+    let ran = run(&plan, ExecCfg::default(), &mut r);
+    assert!(ran.out.valid);
+    assert_eq!(
+        r.batches,
+        [vec!["iso/a", "iso/b"], vec!["iso/m[x]", "iso/m[y]"]]
+    );
+    assert_eq!(
+        r.isolated,
+        ["iso/a", "iso/b", "iso/inner/c", "iso/m[x]", "iso/m[y]"]
+    );
+    assert_eq!(dispatched(&r).last(), Some(&"tip"));
+}

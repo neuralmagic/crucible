@@ -8,11 +8,13 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
-use crate::plan::exec::frame::{Body, Frame, FrameId, FrameKind, Settling};
+use crate::plan::exec::frame::{
+    Body, Frame, FrameId, FrameKind, Settling, settled_before, settled_event,
+};
 use crate::plan::exec::inputs::result_source;
 use crate::plan::exec::run_ledger::{RunLedger, Settles, fails_frame};
 use crate::plan::exec::schedule::{Schedule, Unit, Walk};
-use crate::plan::exec::{Completion, ExecCfg, Prior, TaskResult, declared_completion};
+use crate::plan::exec::{ExecCfg, TaskResult};
 use crate::plan::exec::{handler, items};
 use crate::plan::files::CapturedFiles;
 use crate::plan::ir::block::{Block, Loop, Section};
@@ -30,8 +32,7 @@ pub(crate) enum Start {
     Resumed,
 }
 
-/// The frame of a block a start opens: a loop's round or a mapped block's item, the round
-/// before's output and files, when the loop's first round began, and what an item reads.
+/// What a block frame opens with: its round or item, the round before, and what it reads.
 #[derive(Default)]
 pub(crate) struct Opening {
     pub(crate) round: Option<u32>,
@@ -140,16 +141,10 @@ pub(crate) fn start<'p>(
         path: parent.template(&t.name),
         section: Section::Task,
     };
-    let tasks = plan.list(&list).unwrap_or_default();
-    let own: BTreeSet<&TaskName> = tasks.iter().map(|t| &t.name).collect();
-    let results: BTreeMap<TaskName, TaskResult> = opening
-        .outer
-        .as_ref()
-        .unwrap_or(&parent.results)
-        .iter()
-        .filter(|(name, _)| !own.contains(&name.node()))
-        .map(|(name, r)| (name.clone(), r.clone()))
-        .collect();
+    let results = match opening.outer {
+        Some(outer) => outer,
+        None => inherited(plan, parent, t),
+    };
     let at = jiff::Timestamp::now();
     let first = match opening.round {
         Some(1) if how == Start::Fresh => Some(at),
@@ -171,13 +166,14 @@ pub(crate) fn start<'p>(
         round: opening.round.or(parent.round),
         prev,
         prev_files,
+        isolation: t.isolation.or(parent.isolation),
         ..Frame::root()
     };
     if let Some(prior) = cfg.prior {
-        settled_before(&mut frame, id, tasks, prior, cfg);
+        settled_before(&mut frame, id, plan, prior, cfg.early_completion);
     }
     if how == Start::Fresh {
-        ledger.dispatches += 1;
+        ledger.count_dispatch();
         journal(
             cfg,
             &SessionEvent::FrameStarted {
@@ -200,26 +196,27 @@ pub(crate) fn start<'p>(
     Ok(id)
 }
 
-fn settled_before(frame: &mut Frame<'_>, id: FrameId, tasks: &[Task], prior: &Prior, cfg: ExecCfg) {
-    for (local, r) in prior.rows_in(&frame.prefix) {
-        if let Some(task) = tasks.iter().find(|t| t.name == local)
-            && task.stage == Stage::Iteration
-        {
-            if frame.failed.is_none() && task.required && fails_frame(id, r.status) {
-                frame.failed = Some(frame.path(&local));
-            }
-            if cfg.early_completion
-                && frame.concluded.is_none()
-                && let Some(reason) = declared_completion(task, r)
-            {
-                frame.concluded = Some(Completion {
-                    task: frame.path(&local),
-                    reason,
-                });
-            }
+pub(crate) fn inherited(
+    plan: &ValidPlan,
+    parent: &Frame<'_>,
+    block: &Task,
+) -> BTreeMap<TaskName, TaskResult> {
+    let own: Vec<&Task> = plan.topo_of(&parent.list).collect();
+    let mut wanted: BTreeSet<&TaskName> = block.depends_on.iter().collect();
+    for t in own.iter().rev() {
+        if wanted.contains(&t.name) {
+            wanted.extend(t.depends_on.iter());
         }
-        frame.results.insert(local, r.clone());
     }
+    parent
+        .results
+        .iter()
+        .filter(|(name, _)| {
+            let node = name.node();
+            wanted.contains(&node) || !own.iter().any(|t| t.name == node)
+        })
+        .map(|(name, r)| (name.clone(), r.clone()))
+        .collect()
 }
 
 fn journal(cfg: ExecCfg<'_>, event: &SessionEvent) {
@@ -269,7 +266,7 @@ fn close<'p>(
     let r = match ledger.results(f)?.get(&TaskName::round(&t.name, number)) {
         Some(row) => row.clone(),
         None => {
-            let event = settled_event(r.status);
+            let event = settled_event(&r);
             ledger.record(f, &round_task(t, number), r.clone(), event, Settles::Item)?;
             r
         }
@@ -356,13 +353,6 @@ pub(crate) fn settled(
         blocked: None,
         transport: None,
         repairs: Vec::new(),
-    }
-}
-
-pub(crate) fn settled_event(status: TaskStatus) -> TaskEvent {
-    match status {
-        TaskStatus::Pass => TaskEvent::Passed,
-        _ => TaskEvent::Failed,
     }
 }
 
@@ -504,4 +494,39 @@ pub(crate) fn reenter<'p>(
     };
     start(schedule, f, t, opening, Start::Resumed, ledger)?;
     enter(schedule, f, t, ledger, dispatch)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::plan::exec::block::inherited;
+    use crate::plan::exec::frame::Frame;
+    use crate::plan::exec::measured_failure;
+    use crate::plan::ir::TaskName;
+    use crate::plan::ir::scope::tests::{block, command, plan};
+
+    #[test]
+    fn a_block_frame_inherits_its_dependencies_their_ancestors_and_what_its_parent_inherited() {
+        let valid = plan(json!([
+            command("a", &[]),
+            command("b", &["a"]),
+            command("c", &[]),
+            block("blk", &["b"], json!([command("x", &[])])),
+        ]))
+        .validate()
+        .unwrap();
+        let mut parent = Frame::root();
+        for name in ["a", "b", "b[k]", "c", "c[k]", "outer"] {
+            parent
+                .results
+                .insert(TaskName::from(name), measured_failure(name.into()));
+        }
+        let blk = valid.get(&TaskName::from("blk")).unwrap();
+        let rows: Vec<String> = inherited(&valid, &parent, blk)
+            .into_keys()
+            .map(|name| name.0)
+            .collect();
+        assert_eq!(rows, ["a", "b", "b[k]", "outer"]);
+    }
 }

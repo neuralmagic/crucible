@@ -41,8 +41,6 @@ use crate::plan::ir::{
     Task, TaskKind, TaskName, When,
 };
 use crate::plan::param::ParamValue;
-#[cfg(test)]
-use crate::plan::starlark::authored::parse_join;
 use crate::plan::starlark::authored::{authored_join, authored_stage};
 use crate::plan::starlark::error::{
     CompileError, MAX_CALLSTACK, MAX_CONSTRUCTED_TASKS, MAX_EVAL_HEAP_BYTES, MAX_EVAL_TICKS,
@@ -4170,6 +4168,7 @@ pub fn dialect() -> Dialect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::starlark::authored::parse_join;
 
     fn temp_pack(tag: &str) -> PathBuf {
         let dir =

@@ -6,12 +6,13 @@ use serde_json::{Value, json};
 
 use crate::deadline::Bound;
 use crate::plan::attempt::AttemptOutcome;
+use crate::plan::exec::tests::block_resume::{cut_after, fold, resume, row};
 use crate::plan::exec::tests::frames::{Ran, advisory, broken, emitting, plan_of, run};
 use crate::plan::exec::tests::loops::{decide, looping};
 use crate::plan::exec::tests::{ScriptRunner, Sleeper, any_substrate, execute};
 use crate::plan::exec::{ExecCfg, PlanExit, row_task};
 use crate::plan::ir::scope::tests::{agent, block, command, with};
-use crate::plan::ir::{OUTCOME_INPUT, TaskName};
+use crate::plan::ir::{OUTCOME_INPUT, TaskName, ValidPlan};
 use crate::plan::machine::BlockedReason;
 use crucible_contract::session::{SessionEvent, TaskStatus};
 
@@ -383,7 +384,7 @@ fn after_the_wall_clock_ceiling_only_ensure_tasks_that_cannot_spend_run_under_th
             .and_then(|(_, d)| d.map(|d| d.bound)),
         Some(Bound::Grace {
             ceiling: Duration::from_millis(200),
-            grace: crate::plan::exec::DEFAULT_ENSURE_GRACE,
+            grace: crate::duration::EnsureGrace::DEFAULT.get(),
         })
     );
     assert_eq!(
@@ -710,6 +711,12 @@ fn blocks_and_loops_inside_catch_run_as_frames_under_its_path() {
         })
         .collect();
     assert_eq!(started, ["b", "b/rollback", "b/retry[round-1]"]);
+    for inner in ["b/rollback/r1", "b/retry[round-1]/work"] {
+        assert!(
+            !r.seen_values[inner].contains_key(&TaskName::reserved(OUTCOME_INPUT)),
+            "{inner} is inside a block in catch, so it gets no outcome"
+        );
+    }
 }
 
 #[test]
@@ -878,4 +885,51 @@ fn row_task_names_handler_rows_under_every_kind_of_block() {
     ] {
         assert_eq!(named(name), None, "{name}");
     }
+}
+
+fn stopped_inside() -> ValidPlan {
+    plan_of(
+        0.15,
+        json!([handled(
+            block(
+                "o",
+                &[],
+                json!([block(
+                    "i",
+                    &[],
+                    json!([agent("a", &[]), agent("more", &["a"])])
+                )])
+            ),
+            json!([command("undo", &[])]),
+            json!([command("tidy", &[])]),
+        )]),
+    )
+}
+
+fn costly() -> ScriptRunner {
+    let mut r = ScriptRunner::new();
+    r.on("o/i/a", 1, || AttemptOutcome::Pass(json!({})), 0.2);
+    r
+}
+
+#[test]
+fn a_nested_block_that_failed_only_on_a_run_wide_stop_opens_no_catch_around_it() {
+    let plan = stopped_inside();
+    let mut r = costly();
+    let ran = run(&plan, ExecCfg::default(), &mut r);
+    assert_eq!(dispatched(&r), ["o/i/a", "o/tidy"]);
+    assert_eq!(ran.status("o/i"), Some(TaskStatus::Fail));
+    assert!(!ran.names().contains(&"o/undo"), "{:?}", ran.names());
+    assert_eq!(ran.status("o/tidy"), Some(TaskStatus::Pass));
+    assert_eq!(ran.out.exit, PlanExit::BudgetExceeded);
+
+    let prior = fold(&cut_after(&ran.log, row("o/i")), &plan);
+    let mut r = costly();
+    let resumed = resume(&plan, &prior, &mut r, false);
+    assert_eq!(dispatched(&r), ["o/tidy"]);
+    assert!(
+        !resumed.names().contains(&"o/undo"),
+        "{:?}",
+        resumed.names()
+    );
 }

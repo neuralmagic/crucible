@@ -214,8 +214,14 @@ fn captures(plan: &ValidPlan, row: &TaskName) -> bool {
 }
 
 fn root_of(path: &str) -> TaskName {
-    let first = path.find(['[', '/']).unwrap_or(path.len());
-    TaskName(path[..first].to_owned())
+    match TaskPath::parse(path, |_| true) {
+        Ok(path) => TaskName(
+            path.components()
+                .next()
+                .map_or_else(String::new, |c| c.name.clone()),
+        ),
+        Err(_) => TaskName(path.to_owned()).node(),
+    }
 }
 
 /// A finished run's state directory: its session log, captured files, and git memory, which
@@ -283,8 +289,9 @@ impl Rerun {
             }
         }
         for (row, r) in &self.prior.results {
-            let inside = self.reused.contains(&root_of(row.as_str()))
-                && !self.reused.contains(row)
+            let root = root_of(row.as_str());
+            let inside = self.reused.contains(&root)
+                && plan.get(&root).is_some_and(|t| t.block().is_some())
                 && r.status == TaskStatus::Pass;
             if inside && captures(plan, row) && !parent.captured(row).is_dir() {
                 return Err(RerunError::MissingEvidence(format!(
@@ -1050,5 +1057,47 @@ mod tests {
         );
         let err = "https://".parse::<ParentRef>().unwrap_err();
         assert!(err.to_string().contains("not a URL"), "{err}");
+    }
+
+    #[test]
+    fn a_reused_mapped_node_needs_no_captured_set_per_instance() {
+        let graph = compile(
+            r#"
+            version = 1
+            [budget]
+            usd = 10.0
+            [[task]]
+            name = "discover"
+            kind = "command"
+            command = "true"
+            emits = ["targets"]
+            [[task]]
+            name = "audit"
+            kind = "command"
+            command = "true"
+            depends_on = ["discover"]
+            over = { task = "discover", field = "targets" }
+            emits_files = ["out.json"]
+            [[task]]
+            name = "wrap"
+            kind = "command"
+            command = "true"
+            depends_on = ["audit"]
+            "#,
+        );
+        let dir = parent_dir(
+            &graph,
+            &[
+                row("discover", "pass", 0.1),
+                row("audit[a]", "pass", 0.2),
+                row("audit", "pass", 0.2),
+                row("wrap", "fail", 0.1),
+            ],
+            &[],
+        );
+        let parent = read(&dir);
+        let rerun = plan(&graph, &parent.parent, &[]).unwrap();
+        assert!(rerun.reused.contains(&TaskName::from("audit")));
+        rerun.evidence(&graph, &parent).unwrap();
     }
 }

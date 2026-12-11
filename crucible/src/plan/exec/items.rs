@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
-use crate::plan::exec::block::{Opening, Start, finished, settled, start};
+use crate::plan::exec::block::{Opening, Start, finished, inherited, settled, start};
 use crate::plan::exec::fanout::{
     fanout_items, fold_event, fold_instances, instance_gate, instance_task, past_ceiling,
     per_element_deps, status_for_instance,
@@ -17,7 +17,6 @@ use crate::plan::exec::schedule::{Schedule, Unit, Walk};
 use crate::plan::exec::{Prior, TaskResult, measured_failure};
 use crate::plan::ir::{ItemKey, Task, TaskName};
 use crate::plan::machine::TaskEvent;
-use crucible_contract::session::TaskStatus;
 
 pub(crate) fn open<'p>(
     schedule: &Schedule<'p, '_>,
@@ -29,58 +28,53 @@ pub(crate) fn open<'p>(
     let keys = match fanout_items(t, ledger.results(f)?) {
         Ok(keys) => keys,
         Err(why) => {
-            let r = TaskResult {
-                attempts: 1,
-                ..TaskResult::undispatched(TaskStatus::Fail, why)
-            };
-            ledger.record(f, t, r, TaskEvent::FanoutItemsInvalid, Settles::Node)?;
+            ledger.record(
+                f,
+                t,
+                measured_failure(why),
+                TaskEvent::FanoutItemsInvalid,
+                Settles::Node,
+            )?;
             return Ok(Walk::On);
         }
     };
-    let begun = |key: &ItemKey| {
-        let path = ledger
-            .frame(f)
-            .map(|frame| frame.path(&TaskName::instance(&t.name, key)));
-        schedule
-            .cfg
-            .prior
-            .zip(path.ok())
-            .is_some_and(|(prior, path)| prior.frames.contains_key(&path))
-    };
-    let results = ledger.results(f)?;
-    let fresh = keys
-        .iter()
-        .filter(|key| !results.contains_key(&TaskName::instance(&t.name, key)) && !begun(key))
-        .count();
+    let frame = ledger.frame(f)?;
+    let items: Vec<(ItemKey, Task, bool)> = keys
+        .into_iter()
+        .filter_map(|key| {
+            let item = instance_task(t, &key);
+            if frame.results.contains_key(&item.name) {
+                return None;
+            }
+            let path = frame.path(&item.name);
+            let begun = schedule
+                .cfg
+                .prior
+                .is_some_and(|prior| prior.frames.contains_key(&path));
+            Some((key, item, begun))
+        })
+        .collect();
+    let fresh = items.iter().filter(|(_, _, begun)| !begun).count();
     if let Some(r) = past_ceiling(ledger, f, t, fresh) {
         ledger.record(f, t, r, TaskEvent::FanoutPastCeiling, Settles::Node)?;
         return Ok(Walk::On);
     }
     ledger.machine(f, &t.name)?.advance(TaskEvent::FannedOut)?;
     let per_element = per_element_deps(&ledger.visible(schedule.plan, f)?, t);
-    for key in &keys {
-        let item = instance_task(t, key);
-        let results = ledger.results(f)?;
-        if results.contains_key(&item.name) {
-            continue;
-        }
-        let path = ledger.frame(f)?.path(&item.name);
-        let begun = schedule
-            .cfg
-            .prior
-            .is_some_and(|prior| prior.frames.contains_key(&path));
+    let base = inherited(schedule.plan, ledger.frame(f)?, t);
+    for (key, item, begun) in items {
         if !begun {
             if let Some(reason) = ledger.stop_reason(f, t, t.task.spends()) {
                 let r = TaskResult::blocked(&reason);
                 ledger.record(f, &item, r, reason.event(), Settles::Item)?;
                 continue;
             }
-            if let Some((r, event)) = instance_gate(t, key, results, &per_element) {
+            if let Some((r, event)) = instance_gate(t, &key, ledger.results(f)?, &per_element) {
                 ledger.record(f, &item, r, event, Settles::Item)?;
                 continue;
             }
         }
-        let outer = match narrowed(t, key, results, &per_element) {
+        let outer = match narrowed(t, &key, &base, &per_element) {
             Ok(outer) => outer,
             Err(note) => {
                 ledger
@@ -92,7 +86,7 @@ pub(crate) fn open<'p>(
             }
         };
         let opening = Opening {
-            item: Some(key.clone()),
+            item: Some(key),
             outer: Some(outer),
             ..Opening::default()
         };

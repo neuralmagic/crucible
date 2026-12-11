@@ -2033,19 +2033,6 @@ mod tests {
         task
     }
 
-    struct NoWait(std::sync::Mutex<Vec<std::time::Duration>>);
-
-    impl crate::plan::exec::transient::Pause for NoWait {
-        fn now(&self) -> std::time::Instant {
-            std::time::Instant::now() + self.0.lock().unwrap().iter().sum::<std::time::Duration>()
-        }
-
-        fn until(&self, at: std::time::Instant) {
-            let wait = at.saturating_duration_since(self.now());
-            self.0.lock().unwrap().push(wait);
-        }
-    }
-
     #[test]
     fn a_process_reporting_transient_settles_preempted_whatever_its_exit_or_grade() {
         let report = r#"echo '{"transient": true, "reason": "node drained", "pass": "maybe"}'"#;
@@ -2120,7 +2107,7 @@ mod tests {
         }
         .validate()
         .unwrap();
-        let waits = NoWait(std::sync::Mutex::new(Vec::new()));
+        let waits = crate::plan::exec::tests::transient::Skip::new();
         let out = execute(
             &plan,
             &Substrate::default(),
@@ -2134,7 +2121,7 @@ mod tests {
         let probe = &out.results[&"probe".into()];
         assert_eq!((probe.status, probe.attempts), (TaskStatus::Pass, 2));
         assert_eq!(probe.output, Some(serde_json::json!({"ok": 1})));
-        assert_eq!(waits.0.lock().unwrap().len(), 1);
+        assert_eq!(waits.waits(), [30]);
     }
 
     #[test]

@@ -8,9 +8,10 @@ use serde_json::Value;
 use crate::diagram::IllegalTransition;
 use crate::plan::attempt::BatchItem;
 use crate::plan::exec::dispatch::{Exempt, Held, run_batch_with_retries, run_one};
+use crate::plan::exec::engine_settled::settles_in_engine;
 use crate::plan::exec::fanout::{dispatch_node, per_element_deps, settle_stopped};
 use crate::plan::exec::frame::{
-    FrameId, Opened, ROOT, decision_failed, open_decision, poll_decision, settled_event,
+    FrameId, Opened, ROOT, open_decision, poll_decision, settled_event,
 };
 use crate::plan::exec::halt::{Overrun, RunHalt};
 use crate::plan::exec::inputs::{file_producers, inputs_for, note_unparsed, route_files};
@@ -303,7 +304,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
         } = &t.task
         {
             ledger.machine(f, &t.name)?.advance(TaskEvent::Dispatched)?;
-            ledger.dispatches += 1;
+            ledger.count_dispatch();
             let run = RunEvidence {
                 spent_usd: ledger.spent,
                 elapsed_secs: ledger.clock.elapsed().as_secs(),
@@ -331,18 +332,19 @@ impl<'p, 'c> Schedule<'p, 'c> {
             }
             return Ok(Walk::On);
         }
+        let isolated = ledger.frame(f)?.isolated(t);
         if dispatch.is_empty() {
             dispatch.push((f, t));
             if t.over.is_some() {
                 // A mapped task is dispatched alone: its own instances are the batch.
                 return Ok(Walk::Stop);
             }
-            if t.isolation.is_none() {
+            if !isolated {
                 // Serial task: dispatch it alone, in strict topo position.
                 return Ok(Walk::Stop);
             }
             // Isolated: keep scanning for other ready isolated tasks to batch.
-        } else if t.isolation.is_some() && t.over.is_none() {
+        } else if isolated && t.over.is_none() {
             dispatch.push((f, t));
         } else {
             // A serial task is a barrier after the ready isolated prefix.
@@ -400,14 +402,16 @@ impl<'p, 'c> Schedule<'p, 'c> {
                     continue;
                 };
                 let graced = self.eligible(f, t, ledger) && ledger.in_grace();
-                let stop = ledger
-                    .stop(f)
-                    .filter(|r| !(graced && *r == BlockedReason::WallClockCeiling));
+                let stop = ledger.stop(f).filter(|r| match r {
+                    BlockedReason::WallClockCeiling => !graced,
+                    BlockedReason::DispatchCeiling => false,
+                    _ => true,
+                });
                 let settled = match stop {
                     // The route is in flight, so it settles as a failure naming the halt, as
                     // an attempt the ceiling terminates does.
                     Some(reason) => Some((
-                        decision_failed(format!("{reason} while the decision request was open")),
+                        measured_failure(format!("{reason} while the decision request was open")),
                         TaskEvent::Failed,
                     )),
                     None => poll_decision(t, &mut ledger.frame_mut(f)?.parked, self.cfg, interval)
@@ -550,7 +554,6 @@ impl<'p, 'c> Schedule<'p, 'c> {
             }
             TaskKind::TopK { k, direction } => {
                 ledger.machine(f, &t.name)?.advance(TaskEvent::Dispatched)?;
-                ledger.dispatches += 1;
                 let reduced = reduce_top_k(&inputs, *k, *direction);
                 let event = if reduced.status == TaskStatus::Pass {
                     TaskEvent::Passed
@@ -564,7 +567,6 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 decider: Decider::Output { task: source },
             } => {
                 ledger.machine(f, &t.name)?.advance(TaskEvent::Dispatched)?;
-                ledger.dispatches += 1;
                 let decided = match declared_questions(&t.name, questions) {
                     Ok(questions) => decide_from_output(&inputs, &questions, source),
                     Err(e) => measured_failure(e.to_string()),
@@ -597,14 +599,10 @@ impl<'p, 'c> Schedule<'p, 'c> {
         let mut result = result;
         note_unparsed(&mut result, &unparsed);
         ledger.overrun(t.stage, overrun)?;
-        let engine_settled = matches!(
-            t.task,
-            TaskKind::TopK { .. }
-                | TaskKind::Route {
-                    decider: Decider::Output { .. },
-                    ..
-                }
-        );
+        let engine_settled = settles_in_engine(&t.task);
+        if engine_settled {
+            ledger.count_dispatch();
+        }
         if engine_settled || result.attempts > 0 {
             runner.settled(&run, result.status == TaskStatus::Pass);
         }

@@ -21,14 +21,14 @@ use crucible_contract::TransportCause;
 use crucible_contract::session::{SessionEvent, TaskStatus};
 
 /// A clock that only moves when a wait asks it to, and keeps every wait.
-struct Skip {
+pub(crate) struct Skip {
     base: Instant,
     moved: Mutex<Duration>,
     waits: Mutex<Vec<Duration>>,
 }
 
 impl Skip {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Skip {
             base: Instant::now(),
             moved: Mutex::new(Duration::ZERO),
@@ -36,7 +36,7 @@ impl Skip {
         }
     }
 
-    fn waits(&self) -> Vec<u64> {
+    pub(crate) fn waits(&self) -> Vec<u64> {
         self.waits
             .lock()
             .unwrap()
@@ -102,7 +102,7 @@ fn rows_of(ran: &Ran, path: &str) -> usize {
     ran.names().iter().filter(|n| **n == path).count()
 }
 
-fn started(ran: &Ran, path: &str) -> Vec<(u32, bool)> {
+pub(crate) fn started(ran: &Ran, path: &str) -> Vec<(u32, bool)> {
     ran.events()
         .into_iter()
         .filter_map(|event| match event {
@@ -115,15 +115,6 @@ fn started(ran: &Ran, path: &str) -> Vec<(u32, bool)> {
             _ => None,
         })
         .collect()
-}
-
-fn logged_transport(ran: &Ran, path: &str) -> Option<TransportCause> {
-    ran.events().into_iter().find_map(|event| match event {
-        SessionEvent::TaskResult {
-            task, transport, ..
-        } if task == path => transport,
-        _ => None,
-    })
 }
 
 #[test]
@@ -293,10 +284,7 @@ fn the_allowance_is_the_tasks_retry_or_the_run_wide_count_and_ends_on_preempted(
     assert_eq!((never.status, never.attempts), (TaskStatus::Transport, 1));
     assert_eq!(never.transport, Some(TransportCause::Preempted));
     assert_eq!(skip.waits(), [30, 60, 30]);
-    assert_eq!(
-        logged_transport(&ran, "wide"),
-        Some(TransportCause::Preempted)
-    );
+    assert_eq!(logged(&ran, "wide").2, Some(TransportCause::Preempted));
 }
 
 #[test]
@@ -406,7 +394,7 @@ fn a_rerun_counts_against_the_dispatch_ceiling_and_one_it_refuses_settles_withou
         json!([command("probe", &[]), command("tip", &["probe"])]),
     );
     let ceiling = |n| ExecCfg {
-        dispatch_ceiling: NonZeroU64::new(n).unwrap(),
+        dispatch_ceiling: NonZeroU64::new(n),
         ..ExecCfg::default()
     };
 
@@ -591,4 +579,33 @@ fn a_waiting_lane_of_a_wave_reruns_alone_and_each_instance_of_a_mapped_task_has_
     );
     assert_eq!(logged(&ran, "fan[y]"), (TaskStatus::Pass, 2, None));
     assert_eq!(skip.waits(), [30, 30, 30]);
+}
+
+#[test]
+fn reruns_reserve_the_slots_left_under_the_dispatch_ceiling_and_one_past_them_settles_at_once() {
+    let iso = |name: &str| with(command(name, &[]), json!({"isolation": "worktree"}));
+    let plan = plan_of(10.0, json!([iso("p"), iso("q")]));
+    let mut r = ScriptRunner::new();
+    r.on("p", 1, transient, 0.0);
+    r.on("q", 1, transient, 0.0);
+    let skip = Skip::new();
+    let ran = run(
+        &plan,
+        ExecCfg {
+            pause: &skip,
+            dispatch_ceiling: NonZeroU64::new(3),
+            ..ExecCfg::default()
+        },
+        &mut r,
+    );
+    assert_eq!(r.batches, [vec!["p", "q"], vec!["p"]]);
+    assert_eq!(skip.waits(), [30]);
+    assert_eq!(result(&ran, "p").status, TaskStatus::Pass);
+    let q = result(&ran, "q");
+    assert_eq!((q.status, q.attempts), (TaskStatus::Transport, 1));
+    assert_eq!(
+        q.note.as_deref(),
+        Some("dispatch ceiling reached after transport attempt: node drained")
+    );
+    assert_eq!(ran.out.dispatches, 3);
 }

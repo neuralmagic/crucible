@@ -365,14 +365,16 @@ pub(crate) struct PlanRunArgs {
     #[arg(
         long,
         value_parser = clap::value_parser!(crate::duration::EnsureGrace),
-        help = "How long tasks in a block's ensure list that cannot spend may still run once the wall-clock ceiling falls (`0s`, `90s`, `5m`). Defaults to five minutes."
+        default_value_t = crate::duration::EnsureGrace::DEFAULT,
+        help = "How long tasks in a block's ensure list that cannot spend may still run once the wall-clock ceiling falls (`0s`, `90s`, `5m`)."
     )]
-    pub ensure_grace: Option<crate::duration::EnsureGrace>,
+    pub ensure_grace: crate::duration::EnsureGrace,
     #[arg(
         long,
-        help = "Most executions and block frames the run may start. Defaults to 10000."
+        default_value_t = crate::plan::exec::DEFAULT_DISPATCH_CEILING,
+        help = "Most executions and block frames a playbook run, or a run of a plan with blocks, may start."
     )]
-    pub max_dispatches: Option<std::num::NonZeroU64>,
+    pub max_dispatches: std::num::NonZeroU64,
     /// Substrate capabilities (repeatable). `any`-needs tasks always run.
     #[arg(long = "cap")]
     pub caps: Vec<String>,
@@ -872,13 +874,13 @@ mod tests {
             match Cli::try_parse_from(argv).map(|cli| cli.command) {
                 Ok(Some(Cmd::Plan {
                     action: PlanAction::Run(args),
-                })) => Ok(args.max_dispatches.map(std::num::NonZeroU64::get)),
+                })) => Ok(args.max_dispatches.get()),
                 Ok(_) => panic!("plan run parses as its subcommand"),
                 Err(e) => Err(e.kind()),
             }
         };
-        assert_eq!(ceiling(&[]), Ok(None));
-        assert_eq!(ceiling(&["--max-dispatches", "40"]), Ok(Some(40)));
+        assert_eq!(ceiling(&[]), Ok(10_000));
+        assert_eq!(ceiling(&["--max-dispatches", "40"]), Ok(40));
         assert_eq!(
             ceiling(&["--max-dispatches", "0"]),
             Err(clap::error::ErrorKind::ValueValidation)
@@ -898,19 +900,19 @@ mod tests {
             match Cli::try_parse_from(argv).map(|cli| cli.command) {
                 Ok(Some(Cmd::Plan {
                     action: PlanAction::Run(args),
-                })) => Ok(args.ensure_grace.map(crate::duration::EnsureGrace::get)),
+                })) => Ok(args.ensure_grace.get()),
                 Ok(_) => panic!("plan run parses as its subcommand"),
                 Err(e) => Err(e.kind()),
             }
         };
-        assert_eq!(grace(&[]), Ok(None));
+        assert_eq!(grace(&[]), Ok(std::time::Duration::from_secs(300)));
         assert_eq!(
             grace(&["--ensure-grace", "0s"]),
-            Ok(Some(std::time::Duration::ZERO))
+            Ok(std::time::Duration::ZERO)
         );
         assert_eq!(
             grace(&["--ensure-grace", "2m"]),
-            Ok(Some(std::time::Duration::from_secs(120)))
+            Ok(std::time::Duration::from_secs(120))
         );
         assert_eq!(
             grace(&["--ensure-grace", "later"]),
