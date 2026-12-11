@@ -97,13 +97,6 @@ impl Predicate {
         }
     }
 
-    pub fn field(&self) -> Option<&FieldPredicate> {
-        match self {
-            Predicate::Route(_) => None,
-            Predicate::Field(field) => Some(field),
-        }
-    }
-
     pub fn source_noun(&self) -> &'static str {
         match self {
             Predicate::Route(_) => "route",

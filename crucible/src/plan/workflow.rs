@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::plan::ir::block::{every_list, every_task, refuse_blocks};
 use crate::plan::ir::error::PlanError;
+use crate::plan::ir::scope::placed;
 use crate::plan::ir::{
     EngineOp, Join, KEPT_INPUT, Plan, PlanBudget, Stage, Task, TaskKind, TaskName,
 };
@@ -453,12 +454,12 @@ impl WorkflowCfg {
             self.tasks.iter().map(|task| (&task.name, task)).collect();
         // A measurement source may feed only one decision.
         let mut decided_sources: BTreeMap<&TaskName, &TaskName> = BTreeMap::new();
-        if let Some((path, _)) = every_task(&self.tasks).into_iter().find(|(_, task)| {
-            matches!(task.task, TaskKind::Report { .. }) && task.stage != Stage::Epilogue
-        }) {
-            return Err(WorkflowError::ReportOutsideEpilogue { task: path });
-        }
         for task in &self.tasks {
+            if matches!(task.task, TaskKind::Report { .. }) && task.stage != Stage::Epilogue {
+                return Err(WorkflowError::ReportOutsideEpilogue {
+                    task: task.name.0.clone(),
+                });
+            }
             if let TaskKind::Engine {
                 op,
                 source,
@@ -553,6 +554,13 @@ impl WorkflowCfg {
                     }
                 }
             }
+        }
+        if let Some(nested) = placed(&self.tasks).into_iter().find(|p| {
+            p.parent.is_some()
+                && matches!(p.task.task, TaskKind::Report { .. })
+                && p.task.stage != Stage::Epilogue
+        }) {
+            return Err(WorkflowError::ReportOutsideEpilogue { task: nested.path });
         }
 
         if self.workflow_type == WorkflowType::Playbook {
@@ -1584,5 +1592,32 @@ mod tests {
             engine.validate(),
             Err(WorkflowError::PlaybookEngineTask { ref task, op: EngineOp::Measure }) if task == "search/score"
         ));
+    }
+
+    #[test]
+    fn a_report_outside_the_epilogue_is_refused_in_task_order() {
+        let flat = parse(
+            "type = \"custom\"\nresult = \"check\"\n\
+             [[task]]\nname = \"check\"\nkind = \"evaluate\"\ncommand = \"true\"\n\
+             [[task]]\nname = \"grade\"\nkind = \"engine\"\nop = \"grade\"\nsource = \"check\"\ndepends_on = [\"check\"]\nrequired = false\n\
+             [[task]]\nname = \"card\"\nkind = \"report\"\ntemplate = \"done\"\ndestination = { slack = {} }\n",
+        );
+        assert_eq!(
+            flat.validate().unwrap_err(),
+            WorkflowError::EngineTaskOptional {
+                task: "grade".into()
+            },
+            "the earlier task's error wins"
+        );
+        let nested = parse(
+            "type = \"playbook\"\n[[task]]\nname = \"search\"\nkind = \"block\"\n\
+             [[task.task]]\nname = \"card\"\nkind = \"report\"\ntemplate = \"done\"\ndestination = { slack = {} }\n",
+        );
+        assert_eq!(
+            nested.validate().unwrap_err(),
+            WorkflowError::ReportOutsideEpilogue {
+                task: "search/card".into()
+            }
+        );
     }
 }

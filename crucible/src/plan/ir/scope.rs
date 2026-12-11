@@ -256,6 +256,24 @@ impl<'c, 'a> Scope<'c, 'a> {
                 block: self.here.block_path.clone(),
             };
         }
+        if self
+            .enclosing()
+            .any(|level| level.index.contains_key(dependency))
+        {
+            let unlisted = self
+                .enclosing()
+                .find(|level| {
+                    level
+                        .block
+                        .is_some_and(|b| !b.depends_on.contains(dependency))
+                })
+                .unwrap_or(self.here);
+            return PlanError::DependencyOutOfScope {
+                task,
+                dependency: dependency.0.clone(),
+                block: unlisted.block_path.clone(),
+            };
+        }
         if let Some(holder) = self
             .lists
             .iter()
@@ -265,16 +283,6 @@ impl<'c, 'a> Scope<'c, 'a> {
                 task,
                 dependency: dependency.0.clone(),
                 block: holder.block_path.clone(),
-            };
-        }
-        if self
-            .enclosing()
-            .any(|level| level.index.contains_key(dependency))
-        {
-            return PlanError::DependencyOutOfScope {
-                task,
-                dependency: dependency.0.clone(),
-                block: self.here.block_path.clone(),
             };
         }
         PlanError::UnknownDependency {
@@ -307,10 +315,6 @@ struct Reader<'a> {
 }
 
 impl Plan {
-    pub fn has_blocks(&self) -> bool {
-        self.tasks.iter().any(|t| t.block().is_some())
-    }
-
     pub(crate) fn validate_located(self) -> Result<ValidPlan, Located> {
         if self.version != 1 {
             return Err(Box::new((
@@ -1035,8 +1039,44 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_plan_names_where_it_holds_a_block() {
-        assert!(!plan(json!([command("a", &[])])).has_blocks());
-        assert!(plan(json!([block("b", &[], json!([command("a", &[])]))])).has_blocks());
+    fn an_enclosing_dependency_is_out_of_scope_at_any_depth() {
+        let nested = |siblings: Vec<Value>| {
+            let mut tasks = vec![block(
+                "outer",
+                &[],
+                json!([
+                    command("x", &[]),
+                    block("inner", &[], json!([command("t", &["x"])])),
+                ]),
+            )];
+            tasks.extend(siblings);
+            refused(Value::Array(tasks))
+        };
+        let out_of_scope = PlanError::DependencyOutOfScope {
+            task: "outer/inner/t".into(),
+            dependency: "x".into(),
+            block: "outer/inner".into(),
+        };
+        assert_eq!(nested(Vec::new()), out_of_scope);
+        assert_eq!(
+            nested(vec![block("other", &[], json!([command("x", &[])]))]),
+            out_of_scope,
+            "a block elsewhere holding the name does not hide the enclosing one"
+        );
+        assert_eq!(
+            refused(json!([
+                block(
+                    "outer",
+                    &[],
+                    json!([block("inner", &[], json!([command("t", &["x"])]))])
+                ),
+                block("other", &[], json!([command("x", &[])])),
+            ])),
+            PlanError::DependencyIntoBlock {
+                task: "outer/inner/t".into(),
+                dependency: "x".into(),
+                block: "other".into(),
+            }
+        );
     }
 }
