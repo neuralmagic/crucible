@@ -177,9 +177,19 @@ async fn start(db: &Db, cfg: &ControllerCfg, issue: &Issue) -> Result<()> {
             )
         }
     };
-    let dispatch =
+    let mut dispatch =
         crate::playbooks::providers::resolve_for_issue(db.pool(), issue, WorkloadClass::Playbook)
             .await?;
+    if let Some(resolved) = dispatch.as_mut() {
+        let launch_pinned = issue
+            .agent_model
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty());
+        resolved.prefer_pack_model(
+            launch_pinned,
+            pack_agent.as_ref().and_then(|a| a.model.as_deref()),
+        );
+    }
     let image = match preflight_image(db, issue, pack_agent.as_ref(), dispatch.as_ref()).await? {
         Ok(image) => image,
         Err(reason) => {
