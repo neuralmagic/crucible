@@ -382,23 +382,25 @@ async fn planned(
         Err(refused) => return Ok(Err(refused.note())),
     };
     let task = &request.task;
-    Ok(match calls.get(task) {
-        None => Err(format!(
-            "run {}'s plan has no call task {task:?}",
-            parent.run
-        )),
-        Some(call) if call.alias != request.alias => Err(format!(
-            "call task {task:?} calls target {}, not {}",
-            call.alias, request.alias
-        )),
-        Some(call) if call.mapped && request.instance.is_none() => Err(format!(
-            "call task {task:?} is mapped, so a dispatch names its instance"
-        )),
-        Some(call) if !call.mapped && request.instance.is_some() => Err(format!(
-            "call task {task:?} is not mapped, so a dispatch names no instance"
-        )),
-        Some(_) => Ok(()),
-    })
+    Ok(
+        match calls.get(&crate::calls::compile::call_template(task)) {
+            None => Err(format!(
+                "run {}'s plan has no call task {task:?}",
+                parent.run
+            )),
+            Some(call) if call.alias != request.alias => Err(format!(
+                "call task {task:?} calls target {}, not {}",
+                call.alias, request.alias
+            )),
+            Some(call) if call.mapped && request.instance.is_none() => Err(format!(
+                "call task {task:?} is mapped, so a dispatch names its instance"
+            )),
+            Some(call) if !call.mapped && request.instance.is_some() => Err(format!(
+                "call task {task:?} is not mapped, so a dispatch names no instance"
+            )),
+            Some(_) => Ok(()),
+        },
+    )
 }
 
 async fn calling_again(

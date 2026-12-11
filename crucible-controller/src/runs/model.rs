@@ -242,7 +242,7 @@ pub struct Candidate {
 }
 
 /// One admitted work graph, as folded from a run's `plan_admitted` event. `graph_json` is the
-/// event's `tasks` array verbatim; the API layer re-parses it into typed nodes.
+/// event's `tasks` array followed by its `nested` array; the API layer re-parses it into typed nodes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunPlan {
     pub plan_version: i64,

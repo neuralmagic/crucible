@@ -282,6 +282,45 @@ pub struct PlanTask {
     pub needs: String,
     #[serde(default)]
     pub required: bool,
+    #[serde(default)]
+    pub over: String,
+    #[serde(default)]
+    pub max_fanout: u32,
+}
+
+/// A task inside a block, named by its template path.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NestedTask {
+    #[serde(flatten)]
+    pub task: PlanTask,
+    pub parent: String,
+    pub section: String,
+}
+
+/// What a block or a task mapped over given items declares beyond a plain task.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TaskShape {
+    pub task: String,
+    #[serde(default)]
+    pub block: bool,
+    #[serde(default)]
+    pub result: Option<String>,
+    #[serde(default, rename = "loop")]
+    pub looping: Option<ShapeLoop>,
+    #[serde(default)]
+    pub over_items: Vec<String>,
+    #[serde(default)]
+    pub repeat: Option<u32>,
+}
+
+/// A block's loop: `again` names its task by template path.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ShapeLoop {
+    pub again: String,
+    #[serde(default)]
+    pub rounds: Option<u32>,
+    #[serde(default)]
+    pub duration: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -367,6 +406,8 @@ pub struct RunFile {
     #[serde(default)]
     pub path: String,
     #[serde(default)]
+    pub execution: String,
+    #[serde(default)]
     pub size_bytes: u64,
     /// What `crux run-file` takes to fetch this file's content.
     #[serde(default)]
@@ -380,6 +421,10 @@ pub struct RunGraph {
     pub plan_version: i64,
     #[serde(default)]
     pub tasks: Vec<PlanTask>,
+    #[serde(default)]
+    pub nested: Vec<NestedTask>,
+    #[serde(default)]
+    pub shapes: Vec<TaskShape>,
     /// Oldest first, every iteration. The renderer folds this to the latest per task.
     #[serde(default)]
     pub results: Vec<TaskResult>,

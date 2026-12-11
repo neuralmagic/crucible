@@ -173,8 +173,8 @@ pub struct PrLink {
     pub(crate) branch: String,
 }
 
-/// One admitted work graph: its version and its task array serialized back to JSON, which is what
-/// `run_plans.graph_json` stores.
+/// One admitted work graph: its version and its task array, then its nested tasks, serialized back
+/// to JSON, which is what `run_plans.graph_json` stores.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedPlan {
     pub(crate) plan_version: i64,
@@ -437,7 +437,7 @@ pub(crate) fn parse_session(content: &str) -> ParsedRun {
                     else {
                         continue;
                     };
-                    for t in tasks {
+                    for t in tasks.into_iter().chain(nested) {
                         if !merged.iter().any(|m| m.name == t.name) {
                             merged.push(t);
                         }
@@ -450,7 +450,8 @@ pub(crate) fn parse_session(content: &str) -> ParsedRun {
                     // Re-serializing a value that just deserialized cleanly cannot fail, but the
                     // controller doesn't panic on a run's data: a plan that somehow won't
                     // round-trip is dropped like any other unreadable line.
-                    let Ok(graph_json) = serde_json::to_string(&tasks) else {
+                    let graph: Vec<PlanTaskWire> = tasks.into_iter().chain(nested).collect();
+                    let Ok(graph_json) = serde_json::to_string(&graph) else {
                         continue;
                     };
                     run.plans.push(ParsedPlan {

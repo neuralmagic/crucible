@@ -16395,3 +16395,109 @@ async fn rex_endpoints_enforce_cedar_ownership_and_refuse_anonymous(pool: PgPool
     server.abort();
     Ok(())
 }
+
+const BLOCKS_SESSION: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../crucible/tests/fixtures/blocks-session.jsonl"
+));
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_real_blocks_run_serves_its_graph_evidence_and_crux_views(pool: PgPool) -> Result<()> {
+    let (db, _d) = db_with(pool);
+    crate::runs::ingest::ingest_session(
+        &db,
+        &crate::runs::ingest::IngestTarget {
+            run_id: "run-blocks",
+            scope_id: None,
+            issue: None,
+            pod: None,
+            session_uri: "s3://b/blocks",
+        },
+        BLOCKS_SESSION,
+    )
+    .await?;
+    crate::runs::blob_store::put_run_session(db.pool(), "run-blocks", BLOCKS_SESSION.as_bytes())
+        .await?;
+    let app = app(db);
+
+    let (st, v) = get_json_object(&app, "/api/runs/run-blocks/graph").await;
+    assert_eq!(st, StatusCode::OK);
+    let names = |list: &str| -> Vec<String> {
+        v[list]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|t| t["name"].as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+    assert_eq!(
+        names("tasks"),
+        ["setup", "search", "trials", "pick", "ship"]
+    );
+    assert_eq!(
+        names("nested"),
+        [
+            "search/step",
+            "trials/build",
+            "trials/score",
+            "ship/submit",
+            "ship/wait",
+            "ship/diagnose",
+            "ship/cleanup"
+        ]
+    );
+    assert_eq!(v["nested"][5]["parent"], "ship");
+    assert_eq!(v["nested"][5]["section"], "catch");
+    assert_eq!(
+        v["nested"][2]["depends_on"],
+        serde_json::json!(["trials/build"])
+    );
+    let shape = |task: &str| {
+        v["shapes"]
+            .as_array()
+            .expect("shapes")
+            .iter()
+            .find(|s| s["task"] == task)
+            .cloned()
+            .unwrap_or_else(|| panic!("no shape for {task}: {v}"))
+    };
+    assert_eq!(
+        shape("search")["loop"],
+        serde_json::json!({"again": "search/step.go", "rounds": 5, "duration": null})
+    );
+    assert_eq!(shape("trials")["result"], "trials/score");
+    assert_eq!(
+        v["fanout"],
+        serde_json::json!([{"task": "trials", "items": 3, "not_taken": 0}])
+    );
+    assert!(
+        v["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .any(|r| r["task"] == "search[round-3]/step"),
+        "every execution's row rides the graph: {v}"
+    );
+
+    let graph: crux::dto::RunGraph = serde_json::from_value(v.clone())?;
+    assert_eq!(graph.tasks.len(), 5);
+    assert_eq!(graph.nested.len(), 7);
+    assert_eq!(graph.shapes.len(), 3);
+
+    let (st, evidence) = get_json_object(
+        &app,
+        "/api/runs/run-blocks/tasks/trials%5Bmedium%5D%2Fscore/evidence",
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(evidence["status"], "pass");
+    assert_eq!(evidence["payload"]["config"], "medium");
+    let (st, _) =
+        get_json_object(&app, "/api/runs/run-blocks/tasks/ship%2Fdiagnose/evidence").await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "a planned task inside a block that never ran"
+    );
+    Ok(())
+}

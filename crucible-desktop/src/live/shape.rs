@@ -30,18 +30,28 @@ pub(in crate::live) fn captured(listing: crux::dto::RunFiles) -> Vec<Captured> {
 /// controller writes absent numbers as `null`, which the session's wire types do not take.
 pub(in crate::live) fn graph_fold(graph: &Value) -> RunFold {
     let mut fold = RunFold::default();
-    if graph
+    let Some(tasks) = graph
         .get("tasks")
         .and_then(Value::as_array)
-        .is_none_or(Vec::is_empty)
-    {
+        .filter(|tasks| !tasks.is_empty())
+    else {
         return fold;
+    };
+    let mut tasks = tasks.clone();
+    let mut nested = graph
+        .get("nested")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(shapes) = graph.get("shapes").and_then(Value::as_array) {
+        merge_shapes(&mut tasks, &mut nested, shapes);
     }
     let mut plan = serde_json::json!({
         "kind": "plan_admitted",
         "plan_version": graph.get("plan_version").and_then(Value::as_u64).unwrap_or(1),
         "budget_usd": 0.0,
-        "tasks": graph.get("tasks").cloned().unwrap_or(Value::Array(Vec::new())),
+        "tasks": tasks,
+        "nested": nested,
     });
     strip_nulls(&mut plan);
     if let Ok(event) = serde_json::from_value::<SessionEvent>(plan) {
@@ -63,6 +73,44 @@ pub(in crate::live) fn graph_fold(graph: &Value) -> RunFold {
         }
     }
     fold
+}
+
+fn merge_shapes(tasks: &mut [Value], nested: &mut [Value], shapes: &[Value]) {
+    for shape in shapes {
+        let Some(name) = shape.get("task").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(Value::Object(fields)) = tasks
+            .iter_mut()
+            .chain(nested.iter_mut())
+            .find(|task| task.get("name").and_then(Value::as_str) == Some(name))
+        else {
+            continue;
+        };
+        if let Some(result) = shape.get("result").filter(|v| !v.is_null()) {
+            fields.insert("result".into(), result.clone());
+        }
+        if let Some(looping) = shape.get("loop").and_then(Value::as_object) {
+            if let Some(again) = looping.get("again").filter(|v| !v.is_null()) {
+                fields.insert("loop_again".into(), again.clone());
+            }
+            if let Some(rounds) = looping.get("rounds").filter(|v| !v.is_null()) {
+                fields.insert("loop_rounds".into(), rounds.clone());
+            }
+            if let Some(duration) = looping.get("duration").filter(|v| !v.is_null()) {
+                fields.insert("loop_duration".into(), duration.clone());
+            }
+        }
+        if let Some(over_items) = shape
+            .get("over_items")
+            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        {
+            fields.insert("over_items".into(), over_items.clone());
+        }
+        if let Some(repeat) = shape.get("repeat").filter(|v| !v.is_null()) {
+            fields.insert("repeat".into(), repeat.clone());
+        }
+    }
 }
 
 fn strip_nulls(value: &mut Value) {

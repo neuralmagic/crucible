@@ -313,8 +313,17 @@ fn read(
 pub struct Blocks(BTreeSet<String>);
 
 impl Blocks {
+    pub fn of<'a>(templates: impl IntoIterator<Item = &'a str>) -> Blocks {
+        Blocks(templates.into_iter().map(str::to_owned).collect())
+    }
+
     pub fn contains(&self, template: &str) -> bool {
         self.0.contains(template)
+    }
+
+    pub fn template(&self, raw: &str) -> String {
+        self.parse(raw)
+            .map_or_else(|_| raw.to_owned(), |path| path.template().to_string())
     }
 
     pub fn parse(&self, raw: &str) -> Result<TaskPath, PathError> {

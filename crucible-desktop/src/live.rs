@@ -1147,6 +1147,38 @@ mod tests {
     }
 
     #[test]
+    fn a_graph_with_nested_blocks_and_shapes_folds_their_structure_and_results() {
+        let graph: Value = serde_json::from_str(
+            r##"{"plan_version":1,"decisions":[],"fanout":[],"outputs":{},
+                "tasks":[{"name":"search","kind":"block","depends_on":[],"required":true,"over":"","when":"","keyed":[],"needs":"any","max_fanout":0,"session":""}],
+                "nested":[{"name":"search/step","kind":"command","depends_on":[],"required":true,"over":"","when":"","keyed":[],"needs":"any","max_fanout":0,"session":"","parent":"search","section":"task"},
+                          {"name":"search/clean","kind":"command","depends_on":[],"required":true,"over":"","when":"","keyed":[],"needs":"any","max_fanout":0,"session":"","parent":"search","section":"ensure"}],
+                "shapes":[{"task":"search","block":true,"result":"search/step","loop":{"again":"search/step.go","rounds":5,"duration":"2h"},"over_items":[],"repeat":null}],
+                "results":[{"iter":0,"task":"search[round-1]/step","status":"pass","note":"","cost_usd":0.1,"secs":1.0,"blocked":null,"links":[],"agent":null,"repairs":[],"output":{"go":false}},
+                           {"iter":0,"task":"search[round-1]","status":"pass","note":"","cost_usd":0.1,"secs":1.0,"blocked":null,"links":[],"agent":null,"repairs":[],"output":{"go":false}},
+                           {"iter":0,"task":"search","status":"pass","note":"","cost_usd":0.1,"secs":1.0,"blocked":null,"links":[],"agent":null,"repairs":[],"output":{"go":false}}]}"##,
+        )
+        .unwrap();
+        let fold = graph_fold(&graph);
+        assert_eq!(fold.tasks.len(), 3);
+        assert!(fold.blocks.contains("search"));
+        let search = &fold.tasks[0];
+        assert!(search.is_block());
+        assert_eq!(search.result_task, "search/step");
+        assert_eq!(search.loop_again, "search/step.go");
+        assert_eq!(search.loop_rounds, Some(5));
+        assert_eq!(search.loop_duration, "2h");
+        assert_eq!(
+            search.loop_label(Some(1)).as_deref(),
+            Some("step.go 1/5 2h")
+        );
+        assert_eq!(fold.tasks[1].parent, "search");
+        assert_eq!(fold.tasks[1].section, "task");
+        assert_eq!(fold.tasks[2].section, "ensure");
+        assert!((fold.spent() - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
     fn a_utc_stamp_becomes_unix_seconds_and_a_short_label() {
         assert_eq!(epoch("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(epoch("2026-11-06T18:00:00Z"), Some(1_793_988_000));

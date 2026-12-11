@@ -1,11 +1,13 @@
 //! A playbook target run's progress, folded from its session log: one node
-//! per task and per mapped instance, with the run's own statuses.
+//! per task, per task inside a block, and per mapped instance, round or item,
+//! with the run's own statuses.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crucible_contract::calls::{
     NodeDetail, NodeLink, NodeStatus, ProgressEdge, ProgressGraph, ProgressNode,
 };
+use crucible_contract::path::Blocks;
 use crucible_contract::session::{PlanTaskWire, SessionEvent, TaskStatus};
 
 #[derive(Default)]
@@ -16,15 +18,17 @@ struct Seen {
 }
 
 pub(crate) fn fold(session: &str, run: &str, planned: &ProgressGraph) -> ProgressGraph {
-    let mut plan: Option<Vec<PlanTaskWire>> = None;
+    let mut plan: Option<(Vec<PlanTaskWire>, Vec<PlanTaskWire>)> = None;
     let mut seen: BTreeMap<String, Seen> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
     for event in session
         .lines()
         .filter_map(crucible_contract::session::decode)
     {
         match event {
-            SessionEvent::PlanAdmitted { tasks, .. } => plan = Some(tasks),
+            SessionEvent::PlanAdmitted { tasks, nested, .. } => plan = Some((tasks, nested)),
             SessionEvent::TaskStarted { task, at, .. } => {
+                order.push(task.clone());
                 let entry = seen.entry(task).or_default();
                 entry.running = true;
                 entry.settled = None;
@@ -35,6 +39,7 @@ pub(crate) fn fold(session: &str, run: &str, planned: &ProgressGraph) -> Progres
             SessionEvent::TaskResult {
                 task, status, at, ..
             } => {
+                order.push(task.clone());
                 let entry = seen.entry(task).or_default();
                 entry.running = false;
                 entry.settled = Some((status, at));
@@ -43,10 +48,15 @@ pub(crate) fn fold(session: &str, run: &str, planned: &ProgressGraph) -> Progres
         }
     }
 
+    let blocks = plan
+        .as_ref()
+        .map(|(tasks, nested)| Blocks::from_admitted(tasks, nested))
+        .unwrap_or_default();
     let (mut nodes, edges) = match plan {
-        Some(tasks) => {
+        Some((tasks, nested)) => {
             let edges = tasks
                 .iter()
+                .chain(&nested)
                 .flat_map(|t| {
                     t.depends_on.iter().map(|dep| ProgressEdge {
                         from: dep.clone(),
@@ -56,11 +66,12 @@ pub(crate) fn fold(session: &str, run: &str, planned: &ProgressGraph) -> Progres
                 .collect();
             let nodes = tasks
                 .into_iter()
+                .chain(nested)
                 .map(|t| ProgressNode {
                     id: t.name.clone(),
                     label: t.name,
                     status: NodeStatus::Pending,
-                    group: None,
+                    group: (!t.parent.is_empty()).then_some(t.parent),
                     started: None,
                     ended: None,
                     detail: Some(NodeDetail::PlaybookTask { task_kind: t.kind }),
@@ -75,23 +86,38 @@ pub(crate) fn fold(session: &str, run: &str, planned: &ProgressGraph) -> Progres
         }
     };
 
-    let known: std::collections::BTreeSet<String> = nodes.iter().map(|n| n.id.clone()).collect();
+    let known: BTreeSet<String> = nodes.iter().map(|n| n.id.clone()).collect();
+    let nested: BTreeSet<String> = nodes
+        .iter()
+        .filter(|n| n.group.is_some())
+        .map(|n| n.id.clone())
+        .collect();
+    let mut latest: BTreeMap<String, String> = BTreeMap::new();
+    for name in &order {
+        if let Ok(path) = blocks.parse(name) {
+            latest.insert(path.template().to_string(), name.clone());
+        }
+    }
     for name in seen.keys() {
         if known.contains(name) {
             continue;
         }
-        let task = crucible::plan::ir::TaskName(name.clone());
-        let Some((group, _)) = task.instance_of() else {
+        let Some(group) = blocks
+            .parse(name)
+            .ok()
+            .map(|path| path.template().to_string())
+            .filter(|template| template != name)
+        else {
             continue;
         };
-        if !known.contains(group) {
+        if !known.contains(&group) {
             continue;
         }
         nodes.push(ProgressNode {
             id: name.clone(),
             label: name.clone(),
             status: NodeStatus::Pending,
-            group: Some(group.to_string()),
+            group: Some(group),
             started: None,
             ended: None,
             detail: None,
@@ -104,8 +130,15 @@ pub(crate) fn fold(session: &str, run: &str, planned: &ProgressGraph) -> Progres
             run: run.to_string(),
             task: Some(node.id.clone()),
         });
-        let Some(state) = seen.get(&node.id) else {
-            continue;
+        let state = match seen.get(&node.id) {
+            Some(state) => state,
+            None if nested.contains(&node.id) => {
+                match latest.get(&node.id).and_then(|name| seen.get(name)) {
+                    Some(state) => state,
+                    None => continue,
+                }
+            }
+            None => continue,
         };
         node.started = state.started.clone();
         node.status = match &state.settled {
@@ -167,6 +200,54 @@ not json
         let scan = graph.nodes.iter().find(|n| n.id == "scan").expect("scan");
         assert_eq!(scan.ended.as_deref(), Some("2026-11-25T10:00:05Z"));
         assert_eq!(graph.edges.len(), 2);
+        assert_eq!(graph.omitted, 0);
+    }
+
+    #[test]
+    fn a_real_runs_blocks_fold_into_their_tasks_rounds_and_items() {
+        let session = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../crucible/tests/fixtures/blocks-session.jsonl"
+        ));
+        let graph = fold(session, "run-b", &ProgressGraph::default());
+        let node = |id: &str| {
+            graph
+                .nodes
+                .iter()
+                .find(|n| n.id == id)
+                .unwrap_or_else(|| panic!("no node {id}: {:?}", graph.nodes))
+        };
+        for (id, group) in [
+            ("search", None),
+            ("search/step", Some("search")),
+            ("search[round-2]", Some("search")),
+            ("search[round-2]/step", Some("search/step")),
+            ("trials/score", Some("trials")),
+            ("trials[medium]", Some("trials")),
+            ("trials[medium]/score", Some("trials/score")),
+            ("ship/submit", Some("ship")),
+            ("ship/diagnose", Some("ship")),
+            ("ship/cleanup", Some("ship")),
+        ] {
+            assert_eq!(node(id).group.as_deref(), group, "{id}");
+        }
+        let pass = NodeStatus::Settled(TaskStatus::Pass);
+        assert_eq!(node("ship/submit").status, pass);
+        assert_eq!(node("trials/score").status, pass, "its latest item's row");
+        assert_eq!(node("search/step").status, pass, "its latest round's row");
+        assert_eq!(
+            node("ship/diagnose").status,
+            NodeStatus::Pending,
+            "a catch list the run never needed"
+        );
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|e| e.from == "trials/build" && e.to == "trials/score"),
+            "{:?}",
+            graph.edges
+        );
         assert_eq!(graph.omitted, 0);
     }
 

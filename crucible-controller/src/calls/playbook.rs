@@ -227,7 +227,7 @@ async fn run_file(ctx: &CallCtx, run: &str, key: &str) -> anyhow::Result<Option<
 }
 
 fn file_key(task: &str, path: &str) -> Option<String> {
-    crate::runs::task_evidence::task_segment(task).map(|dir| format!("{dir}/{path}"))
+    crate::runs::task_evidence::execution_segment(task).map(|dir| format!("{dir}/{path}"))
 }
 
 async fn passed(
