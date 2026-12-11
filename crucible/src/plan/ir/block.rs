@@ -9,7 +9,7 @@ use crate::duration::TaskTimeout;
 use crate::plan::ir::error::PlanError;
 use crate::plan::ir::predicate::FieldPredicate;
 use crate::plan::ir::scope::Scope;
-use crate::plan::ir::{Declared, Emits, NEEDS_ANY, OutputRef, Stage, Task, TaskKind, TaskName};
+use crate::plan::ir::{Declared, Emits, NEEDS_ANY, Stage, Task, TaskKind, TaskName};
 
 /// What a block runs: its body, its handlers, and how often the body runs.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -25,12 +25,6 @@ pub struct Block {
     pub result: Option<TaskName>,
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub looping: Option<Loop>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expand: Option<OutputRef>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub commands: Vec<String>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub prompt: String,
 }
 
 /// A loop's condition and optional bounds.
@@ -77,11 +71,9 @@ impl Block {
     }
 
     pub fn spends(&self) -> bool {
-        self.expand.is_some()
-            || self
-                .lists()
-                .iter()
-                .any(|(_, list)| list.iter().any(|t| t.task.spends()))
+        self.lists()
+            .iter()
+            .any(|(_, list)| list.iter().any(|t| t.task.spends()))
     }
 }
 
@@ -95,7 +87,6 @@ impl Task {
 
     pub fn effective_emits(&self) -> Option<&Emits> {
         match &self.task {
-            TaskKind::Block(block) if block.expand.is_some() => Some(&self.emits),
             TaskKind::Block(block) => block.result_task()?.effective_emits(),
             _ => Some(&self.emits),
         }
@@ -167,6 +158,9 @@ pub(crate) fn check_block(t: &Task, block: &Block, scope: &Scope<'_, '_>) -> Res
             field,
         })
     };
+    if !t.emits.is_empty() {
+        return refused("emits");
+    }
     if t.session.is_some() {
         return refused("session");
     }
@@ -197,77 +191,8 @@ pub(crate) fn check_block(t: &Task, block: &Block, scope: &Scope<'_, '_>) -> Res
     if block.looping.is_some() && t.over.is_some() {
         return Err(PlanError::BlockLoopAndOver { task: task() });
     }
-    match &block.expand {
-        None => {
-            let without_expand = |field: &'static str| {
-                Err(PlanError::ExpandFieldWithoutExpand {
-                    task: task(),
-                    field,
-                })
-            };
-            if !t.emits.is_empty() {
-                return without_expand("emits");
-            }
-            if !block.commands.is_empty() {
-                return without_expand("commands");
-            }
-            if !block.prompt.is_empty() {
-                return without_expand("prompt");
-            }
-            if block.task.is_empty() {
-                return Err(PlanError::BlockWithoutBody { task: task() });
-            }
-        }
-        Some(reference) => {
-            if !block.task.is_empty() {
-                return Err(PlanError::ExpandWithBody { task: task() });
-            }
-            if block.looping.is_some() {
-                return Err(PlanError::ExpandWithLoopOrOver {
-                    task: task(),
-                    field: "loop",
-                });
-            }
-            if t.over.is_some() {
-                return Err(PlanError::ExpandWithLoopOrOver {
-                    task: task(),
-                    field: "over",
-                });
-            }
-            if block.result.is_none() {
-                return Err(PlanError::ExpandIncomplete {
-                    task: task(),
-                    field: "result",
-                });
-            }
-            if t.emits.is_empty() {
-                return Err(PlanError::ExpandIncomplete {
-                    task: task(),
-                    field: "emits",
-                });
-            }
-            let producer = t
-                .depends_on
-                .contains(&reference.task)
-                .then(|| scope.lookup(&reference.task))
-                .flatten();
-            let Some(producer) = producer else {
-                return Err(PlanError::ExpandNotADependency {
-                    task: task(),
-                    reference: reference.to_string(),
-                });
-            };
-            if declared(&task(), producer.task, &producer.path, &reference.field.0)?
-                == Declared::Omitted
-            {
-                return Err(PlanError::FieldNotDeclared {
-                    task: task(),
-                    producer: reference.task.0.clone(),
-                    field: reference.field.0.clone(),
-                });
-            }
-            return Ok(());
-        }
+    if block.task.is_empty() {
+        return Err(PlanError::BlockWithoutBody { task: task() });
     }
     if let Some(result) = &block.result
         && !block.task.iter().any(|b| &b.name == result)
@@ -311,6 +236,8 @@ mod tests {
     #[test]
     fn a_block_takes_none_of_the_fields_its_tasks_carry() {
         for (field, value) in [
+            ("emits", json!(["go"])),
+            ("emits", json!({"go": "boolean"})),
             ("session", json!("s")),
             ("needs", json!("gpu")),
             ("emits_files", json!(["out.json"])),
@@ -349,6 +276,9 @@ mod tests {
             ("decider", json!({"kind": "output", "task": "x"})),
             ("op", json!("measure")),
             ("alias", json!("x")),
+            ("expand", json!({"task": "plan", "field": "body"})),
+            ("commands", json!(["make"])),
+            ("prompt", json!("write the body")),
             ("bogus", json!(true)),
         ] {
             let task = with(
@@ -389,28 +319,16 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_block_needs_a_body_and_declares_no_expansion() {
-        assert_eq!(
-            refused(json!([{"name": "search", "kind": "block"}])),
-            PlanError::BlockWithoutBody {
-                task: "search".into()
-            }
-        );
-        for (field, value) in [
-            ("emits", json!(["go"])),
-            ("commands", json!(["make"])),
-            ("prompt", json!("write the body")),
-        ] {
+    fn a_block_needs_a_body() {
+        for empty in [json!({}), json!({"task": []})] {
             assert_eq!(
                 refused(json!([with(
-                    block("search", &[], json!([command("x", &[])])),
-                    json!({ field: value }),
+                    json!({"name": "search", "kind": "block"}),
+                    empty
                 )])),
-                PlanError::ExpandFieldWithoutExpand {
-                    task: "search".into(),
-                    field,
-                },
-                "{field}"
+                PlanError::BlockWithoutBody {
+                    task: "search".into()
+                }
             );
         }
     }
@@ -429,80 +347,6 @@ mod tests {
                 task: "search".into()
             }
         );
-    }
-
-    #[test]
-    fn an_expanding_block_reads_its_body_from_a_declared_field_of_a_dependency() {
-        let producer = with(command("plan", &[]), json!({"emits": {"body": "object"}}));
-        let expanding = |extra| {
-            with(
-                json!({
-                    "name": "run",
-                    "kind": "block",
-                    "depends_on": ["plan"],
-                    "expand": {"task": "plan", "field": "body"},
-                    "result": "verdict",
-                    "emits": {"ok": "boolean"},
-                    "commands": ["make check"],
-                }),
-                extra,
-            )
-        };
-        plan(json!([producer.clone(), expanding(json!({}))]))
-            .validate()
-            .unwrap();
-        let cases = [
-            (
-                json!({"task": [command("x", &[])]}),
-                PlanError::ExpandWithBody { task: "run".into() },
-            ),
-            (
-                json!({"loop": {"again": {"task": "x", "field": "go"}}}),
-                PlanError::ExpandWithLoopOrOver {
-                    task: "run".into(),
-                    field: "loop",
-                },
-            ),
-            (
-                json!({"over": ["a", "b"]}),
-                PlanError::ExpandWithLoopOrOver {
-                    task: "run".into(),
-                    field: "over",
-                },
-            ),
-            (
-                json!({"result": null}),
-                PlanError::ExpandIncomplete {
-                    task: "run".into(),
-                    field: "result",
-                },
-            ),
-            (
-                json!({"emits": []}),
-                PlanError::ExpandIncomplete {
-                    task: "run".into(),
-                    field: "emits",
-                },
-            ),
-            (
-                json!({"depends_on": []}),
-                PlanError::ExpandNotADependency {
-                    task: "run".into(),
-                    reference: "plan.body".into(),
-                },
-            ),
-            (
-                json!({"expand": {"task": "plan", "field": "steps"}}),
-                PlanError::FieldNotDeclared {
-                    task: "run".into(),
-                    producer: "plan".into(),
-                    field: "steps".into(),
-                },
-            ),
-        ];
-        for (extra, error) in cases {
-            assert_eq!(refused(json!([producer.clone(), expanding(extra)])), error);
-        }
     }
 
     #[test]

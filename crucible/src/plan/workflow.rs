@@ -321,13 +321,9 @@ impl WorkflowCfg {
     /// under-disclosing reach is the worse error.
     pub fn runs_host_commands(&self) -> bool {
         self.is_unresolved()
-            || every_task(&self.tasks)
-                .into_iter()
-                .any(|(_, t)| match &t.task {
-                    TaskKind::Command { .. } | TaskKind::Evaluate { .. } => true,
-                    TaskKind::Block(block) => !block.commands.is_empty(),
-                    _ => false,
-                })
+            || every_task(&self.tasks).into_iter().any(|(_, t)| {
+                matches!(t.task, TaskKind::Command { .. } | TaskKind::Evaluate { .. })
+            })
     }
 
     /// Validate structure and type-specific invariants, without granting authority.
@@ -1572,18 +1568,6 @@ mod tests {
              [[task.task]]\nname = \"x\"\nkind = \"command\"\ncommand = \"true\"\n",
         );
         assert!(nested_command.runs_host_commands());
-        let expanding = parse(
-            "type = \"playbook\"\n[[task]]\nname = \"plan\"\nkind = \"command\"\ncommand = \"true\"\nemits = { body = \"object\" }\n\
-             [[task]]\nname = \"run\"\nkind = \"block\"\ndepends_on = [\"plan\"]\nexpand = { task = \"plan\", field = \"body\" }\n\
-             result = \"verdict\"\nemits = [\"ok\"]\ncommands = [\"make\"]\n",
-        );
-        expanding.validate().unwrap();
-        assert!(
-            every_task(&expanding.tasks)
-                .iter()
-                .any(|(_, t)| matches!(&t.task, TaskKind::Block(b) if !b.commands.is_empty()))
-        );
-        assert!(expanding.runs_host_commands());
         let engine = parse(
             "type = \"playbook\"\n[[task]]\nname = \"search\"\nkind = \"block\"\n\
              [[task.task]]\nname = \"score\"\nkind = \"engine\"\nop = \"measure\"\n",

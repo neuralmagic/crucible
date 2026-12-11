@@ -202,10 +202,6 @@ pub struct PlanTaskWire {
     pub loop_rounds: Option<u32>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub loop_duration: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub expand: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub expand_commands: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub over_items: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1624,8 +1620,6 @@ mod tests {
             section: "task".into(),
             over_items: vec!["a".into(), "b".into()],
             repeat: Some(3),
-            expand: "seed.body".into(),
-            expand_commands: vec!["make".into()],
             ..PlanTaskWire::default()
         };
         let event = SessionEvent::PlanAdmitted {
@@ -1648,8 +1642,6 @@ mod tests {
             r#""section":"task""#,
             r#""over_items":["a","b"]"#,
             r#""repeat":3"#,
-            r#""expand":"seed.body""#,
-            r#""expand_commands":["make"]"#,
         ] {
             assert!(line.contains(key), "{key} in {line}");
         }

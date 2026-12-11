@@ -66,9 +66,6 @@ fn nested(placed: &[Placed<'_>]) -> Vec<PlanTaskWire> {
             if let Some(revise) = &p.task.revise {
                 wire.revise = paths(&revise.tasks);
             }
-            if let Some(expand) = p.task.block().and_then(|b| b.expand.as_ref()) {
-                wire.expand = format!("{}.{}", path(&expand.task), expand.field.0);
-            }
             wire.parent = parent.to_owned();
             wire.section = p.section.map(|s| s.as_str().to_owned()).unwrap_or_default();
             Some(wire)
@@ -160,11 +157,6 @@ fn wire(t: &Task, path: &str, definition: String) -> PlanTaskWire {
             .and_then(|l| l.duration.as_ref())
             .map(ToString::to_string)
             .unwrap_or_default(),
-        expand: block
-            .and_then(|b| b.expand.as_ref())
-            .map(ToString::to_string)
-            .unwrap_or_default(),
-        expand_commands: block.map(|b| b.commands.clone()).unwrap_or_default(),
         over_items: match &t.over {
             Some(Over::Items(items)) => items.clone(),
             _ => Vec::new(),
@@ -282,24 +274,20 @@ mod tests {
     }
 
     #[test]
-    fn an_expanding_block_names_its_producer_and_its_commands() {
-        let valid = plan(json!([
-            with(command("plan", &[]), json!({"emits": {"body": "object"}})),
-            {
-                "name": "run",
-                "kind": "block",
-                "depends_on": ["plan"],
-                "expand": {"task": "plan", "field": "body"},
-                "result": "verdict",
-                "emits": ["ok"],
-                "commands": ["make check"],
-            },
-        ]))
+    fn a_root_scope_block_names_its_result_and_its_loop_by_template_path() {
+        let valid = plan(json!([with(
+            looping(json!([decide(&[])])),
+            json!({"result": "decide", "loop": {"again": {"task": "decide", "field": "go"}, "duration": "2h"}}),
+        )]))
         .validate()
         .unwrap();
-        let (tasks, _) = admitted(plan_admitted(&valid, None));
-        assert_eq!(tasks[1].expand, "plan.body");
-        assert_eq!(tasks[1].expand_commands, ["make check"]);
-        assert_eq!(tasks[1].result, "run/verdict");
+        let (tasks, nested) = admitted(plan_admitted(&valid, None));
+        let search = &tasks[0];
+        assert_eq!(search.result, "search/decide");
+        assert_eq!(search.loop_again, "search/decide.go");
+        assert_eq!(search.loop_rounds, None);
+        assert_eq!(search.loop_duration, "2h");
+        assert_eq!(nested[0].name, "search/decide");
+        assert_eq!(nested[0].loop_again, "");
     }
 }

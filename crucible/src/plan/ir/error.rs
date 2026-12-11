@@ -619,7 +619,7 @@ pub enum PlanError {
          and emits is what its tasks do"
     )]
     BlockField { task: String, field: &'static str },
-    #[error("block {task:?} lists no tasks; a block runs the tasks under task, or expands")]
+    #[error("block {task:?} lists no tasks; a block runs the tasks under task")]
     BlockWithoutBody { task: String },
     #[error("task {task:?} is a block, and only a playbook runs blocks")]
     BlockOutsidePlaybook { task: String },
@@ -628,16 +628,6 @@ pub enum PlanError {
          mapped block inside a loop"
     )]
     BlockLoopAndOver { task: String },
-    #[error("block {task:?} declares expand and {field}; an expanding block runs its body once")]
-    ExpandWithLoopOrOver { task: String, field: &'static str },
-    #[error("block {task:?} declares expand and lists tasks; an expanded body is read at run time")]
-    ExpandWithBody { task: String },
-    #[error("block {task:?} expands without {field}; dependents are checked against it")]
-    ExpandIncomplete { task: String, field: &'static str },
-    #[error("block {task:?} expands {reference}, which is not read from one of its dependencies")]
-    ExpandNotADependency { task: String, reference: String },
-    #[error("block {task:?} declares {field} without expand")]
-    ExpandFieldWithoutExpand { task: String, field: &'static str },
     #[error("block {task:?} names result {result:?}, which is not in its task list")]
     ResultNotInBody { task: String, result: String },
     #[error("block {task:?} loops on {again:?}, which is not in its task list")]
