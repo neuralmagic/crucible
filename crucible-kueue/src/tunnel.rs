@@ -379,7 +379,9 @@ fn proxy_sidecar(tunnel: &TunnelConfig, caller: &Caller, cluster_domain: &str) -
 impl Normalized {
     /// Give the workload's pods a `CONNECT` proxy sidecar holding their own SPIRE identity, so
     /// their containers reach the workloads their run exposed through `$CRUCIBLE_KUEUE_TUNNEL_PROXY`,
-    /// as the run's loop pod does. The containers start once the proxy listens.
+    /// as the run's loop pod does. It is each container's first variable, so the rest may refer to
+    /// it (`HTTP_PROXY: $(CRUCIBLE_KUEUE_TUNNEL_PROXY)`). The containers start once the proxy
+    /// listens.
     pub fn proxying(
         mut self,
         enabled: bool,
@@ -443,7 +445,7 @@ impl Normalized {
                         expected: "an array",
                     })?;
                     env.retain(|e| e.get("name").and_then(Value::as_str) != Some(ENV_TUNNEL_PROXY));
-                    env.push(json!({"name": ENV_TUNNEL_PROXY, "value": proxy_url}));
+                    env.insert(0, json!({"name": ENV_TUNNEL_PROXY, "value": proxy_url}));
                 }
             }
             let volumes = array_mut(spec, spec_path, "volumes")?;
@@ -778,7 +780,10 @@ mod tests {
                 "containers": [{
                     "name": "eval",
                     "image": "quay.io/crucible-ai/lm-eval:1",
-                    "env": [{"name": ENV_TUNNEL_PROXY, "value": "http://elsewhere:1"}],
+                    "env": [
+                        {"name": "HTTP_PROXY", "value": "$(CRUCIBLE_KUEUE_TUNNEL_PROXY)"},
+                        {"name": ENV_TUNNEL_PROXY, "value": "http://elsewhere:1"}
+                    ],
                     "resources": {"requests": {"cpu": "1", "memory": "1Gi"}}
                 }]
             }}}
@@ -821,7 +826,10 @@ mod tests {
         let eval = &spec["containers"][0];
         assert_eq!(
             eval["env"],
-            json!([{"name": ENV_TUNNEL_PROXY, "value": "http://127.0.0.1:8854"}])
+            json!([
+                {"name": ENV_TUNNEL_PROXY, "value": "http://127.0.0.1:8854"},
+                {"name": "HTTP_PROXY", "value": "$(CRUCIBLE_KUEUE_TUNNEL_PROXY)"}
+            ])
         );
         assert!(eval.get("volumeMounts").is_none());
     }

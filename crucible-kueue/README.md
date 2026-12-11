@@ -57,7 +57,8 @@ mTLS. A run's workload planned and submitted with `tunnel_proxy: true` gets a
 `CRUCIBLE_KUEUE_TUNNEL_PROXY`: an HTTP proxy that reaches the run's exposed workloads in its
 namespace at the `host` and port plan reported, as the loop pod's proxy does. It takes `CONNECT`
 and plain-HTTP forwarding alike, so a client run with `HTTP_PROXY=$CRUCIBLE_KUEUE_TUNNEL_PROXY`
-reaches `http://<host>:<port>` unchanged. The containers
+reaches `http://<host>:<port>` unchanged. It is each container's first variable, so the manifest's
+own may refer to it: `{"name": "HTTP_PROXY", "value": "$(CRUCIBLE_KUEUE_TUNNEL_PROXY)"}`. The containers
 start once the proxy listens. It is refused for a person's workload, in an environment, and on a
 server without the crucible tunnel.
 
