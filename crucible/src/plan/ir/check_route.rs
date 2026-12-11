@@ -688,4 +688,85 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn a_field_predicate_on_or_inside_a_block_is_checked_against_declared_emits() {
+        let truthy = json!({"task": "probe", "field": "state"});
+        assert_eq!(
+            refused(json!([
+                probe(json!({"state": "string"})),
+                with(
+                    block("search", &["probe"], json!([command("a", &[])])),
+                    json!({ "when": truthy }),
+                ),
+            ])),
+            PlanError::PredicateType {
+                task: "search".into(),
+                predicate: "probe.state".into(),
+                declared: Box::new(FieldType::String),
+                why: "a predicate without values holds on true, so its field must be a boolean"
+                    .into(),
+            }
+        );
+        let inner = |emits: Value, result: bool| {
+            let body = json!([with(command("r", &[]), json!({ "emits": emits }))]);
+            match result {
+                true => with(block("inner", &[], body), json!({"result": "r"})),
+                false => block("inner", &[], body),
+            }
+        };
+        let outer = |inner: Value, when: Value| {
+            block(
+                "outer",
+                &[],
+                json!([
+                    inner,
+                    with(command("tip", &["inner"]), json!({ "when": when }))
+                ]),
+            )
+        };
+        let reads_go = json!({"task": "inner", "field": "go"});
+        plan(json!([outer(
+            inner(json!({"go": "boolean"}), true),
+            reads_go.clone()
+        )]))
+        .validate()
+        .unwrap();
+        assert_eq!(
+            refused(json!([outer(
+                inner(json!({"go": "string"}), true),
+                reads_go.clone()
+            )])),
+            PlanError::PredicateType {
+                task: "outer/tip".into(),
+                predicate: "inner.go".into(),
+                declared: Box::new(FieldType::String),
+                why: "a predicate without values holds on true, so its field must be a boolean"
+                    .into(),
+            }
+        );
+        assert_eq!(
+            refused(json!([outer(
+                inner(json!({"go": "string"}), true),
+                json!({"task": "inner", "field": "go", "is": [true]})
+            )])),
+            PlanError::PredicateType {
+                task: "outer/tip".into(),
+                predicate: "inner.go in true".into(),
+                declared: Box::new(FieldType::String),
+                why: "the field can never be true".into(),
+            }
+        );
+        assert_eq!(
+            refused(json!([outer(
+                inner(json!({"go": "boolean"}), false),
+                reads_go
+            )])),
+            PlanError::BlockFieldNoResult {
+                task: "outer/tip".into(),
+                block: "outer/inner".into(),
+                field: "go".into(),
+            }
+        );
+    }
 }

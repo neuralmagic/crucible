@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crucible_contract::session::PlanTaskWire;
 
 use crate::plan::ir::over::Over;
+use crate::plan::ir::predicate::{FieldPredicate, Predicate};
 use crate::plan::ir::scope::{Placed, placed, resolve_path};
-use crate::plan::ir::{Task, TaskKind, TaskName, ValidPlan};
+use crate::plan::ir::{OutputRef, Task, TaskKind, TaskName, ValidPlan, When};
 
 /// `history_record` is the playbook's record task, which lives on the workflow rather than the
 /// plan; a scored loop has none.
@@ -60,10 +61,18 @@ fn nested(placed: &[Placed<'_>], definitions: &BTreeMap<String, String>) -> Vec<
                 resolve_path(&every, Some(parent), name).unwrap_or_else(|| name.0.clone())
             };
             let paths = |names: &[TaskName]| names.iter().map(path).collect::<Vec<_>>();
+            let reference = |r: &OutputRef| format!("{}.{}", path(&r.task), r.field.0);
             let definition = definitions.get(&p.path).cloned().unwrap_or_default();
             let mut wire = wire(p.task, &p.path, definition);
             wire.depends_on = paths(&p.task.depends_on);
             wire.optional = paths(&p.task.optional);
+            if let Some(Over::Ref(over)) = &p.task.over {
+                wire.over = reference(over);
+            }
+            wire.keyed = p.task.keyed.iter().map(reference).collect();
+            if let Some(when) = &p.task.when {
+                wire.when = naming(when, TaskName(path(when.task()))).to_string();
+            }
             if let Some(revise) = &p.task.revise {
                 wire.revise = paths(&revise.tasks);
             }
@@ -72,6 +81,19 @@ fn nested(placed: &[Placed<'_>], definitions: &BTreeMap<String, String>) -> Vec<
             Some(wire)
         })
         .collect()
+}
+
+fn naming(when: &Predicate, task: TaskName) -> Predicate {
+    match when {
+        Predicate::Route(route) => Predicate::Route(When {
+            task,
+            ..route.clone()
+        }),
+        Predicate::Field(field) => Predicate::Field(FieldPredicate {
+            task,
+            ..field.clone()
+        }),
+    }
 }
 
 fn wire(t: &Task, path: &str, definition: String) -> PlanTaskWire {
@@ -290,5 +312,50 @@ mod tests {
         assert_eq!(search.loop_duration, "2h");
         assert_eq!(nested[0].name, "search/decide");
         assert_eq!(nested[0].loop_again, "");
+    }
+
+    #[test]
+    fn a_nested_task_names_its_when_over_and_keyed_producers_by_template_path() {
+        let valid = plan(json!([
+            with(
+                command("seed", &[]),
+                json!({"emits": {"go": "boolean", "items": "list"}}),
+            ),
+            with(
+                block(
+                    "search",
+                    &["seed"],
+                    json!([
+                        with(
+                            command("probe", &[]),
+                            json!({"emits": {"go": "boolean", "notes": "object", "items": "list"}}),
+                        ),
+                        with(
+                            command("act", &["probe", "seed"]),
+                            json!({
+                                "when": {"task": "probe", "field": "go"},
+                                "over": {"task": "probe", "field": "items"},
+                                "keyed": [{"task": "probe", "field": "notes"}],
+                            }),
+                        ),
+                        with(
+                            command("gated", &["seed"]),
+                            json!({"when": {"task": "seed", "field": "go", "is": [true]}}),
+                        ),
+                    ]),
+                ),
+                json!({"when": {"task": "seed", "field": "go"}}),
+            ),
+        ]))
+        .validate()
+        .unwrap();
+        let (tasks, nested) = admitted(plan_admitted(&valid, None));
+        assert_eq!(tasks[1].when, "seed.go");
+        let act = nested.iter().find(|t| t.name == "search/act").unwrap();
+        assert_eq!(act.when, "search/probe.go");
+        assert_eq!(act.over, "search/probe.items");
+        assert_eq!(act.keyed, ["search/probe.notes"]);
+        let gated = nested.iter().find(|t| t.name == "search/gated").unwrap();
+        assert_eq!(gated.when, "seed.go in true");
     }
 }
