@@ -30,7 +30,7 @@ Takes one positional argument, `name`.
 | `repair` | `int` | Repair turns, up to 3. When a passing turn's output misses a declared field or file, or breaks its type or schema, the same session is resumed with the masked validation notes and asked to fix it in place, then checked again. Repairs share the attempt's timeout and cost. Default 0; refused on `command` and `evaluate`. |
 | `depends_on` | `list[task \| optional(task) \| others()]` | Dependencies. Readiness decides execution order; declaration order does not. A task named by `over`, `keyed`, or `when` is a dependency without being listed. |
 | `needs` | `str` | The substrate capability the task needs, such as `"decision"`. The default `"any"` runs everywhere. A required task whose capability is unavailable truncates the plan before dispatch; an advisory one is skipped with its dependents. |
-| `join` | `"all" \| "passed" \| "finished"` | Which dependencies must have passed: `all` every one, `passed` at least one and only those are forwarded, `finished` none — it dispatches once every dependency is terminal, whatever it settled as, unless the run has already halted, and forwards each one as {status, note, output, files}. `settled` is the older spelling. |
+| `join` | `"all" \| "passed" \| "settled"` | Which dependencies must have passed: `all` every one, `passed` at least one and only those are forwarded, `finished` none — it dispatches once every dependency is terminal, whatever it settled as, unless the run has already halted, and forwards each one as {status, note, output, files}. `settled` is the older spelling. |
 | `required` | `bool` | False makes the task advisory: it blocks dependents but cannot invalidate the run. |
 | `isolated` | `bool` | Run in a disposable worktree. File changes are discarded; only JSON output continues. |
 | `emits` | `list[str] \| dict[str, type]` | Result fields the task promises in its JSON output. The dict form also promises each field's type: `"string"`, `"integer"`, `"number"`, `"boolean"`, `"list"`, `"object"`, `"link"`, `"links"`, or a list of labels the value is one of. A passing output missing a field, or holding one of the wrong type, fails the task. Types are checked where the graph reads them: `over` needs a list, a `top_k` or grade score a number, and a `route(decider = output(...))` question labels it can answer. A `link` is one http(s) url and `links` a list of them, each naming a result the task produced outside the run (a pull request, a pushed branch, an issue), which the run and task views then link out to. A `schema_file(...)` promises a value its JSON Schema admits, and is checked against each consumer exactly: `over` needs `"type": "array"` with string items (by `type`, `const` or `enum`), a score a numeric `type` with no non-number in its `enum`, and a route a `const`, `enum` or boolean whose every value it can answer. A `when` label such a source can never give is refused. |
@@ -46,7 +46,6 @@ Takes one positional argument, `name`.
 | `when` | `question.any_of(...) \| question.otherwise() \| question` | Run only on some answers to one question. A question is one a `route()` asks, named `gate.<id>`, or a field a task emits typed `"boolean"` or as a list of labels, named `task.<field>`; a field needs no route, and answers no `when` reads lead nowhere. `.any_of("a", "b")` lists the answers: labels the question declares, or `"uncertain"`. `.otherwise()` is every answer no other task lists and the question does not `drop`, `"uncertain"` included; it is expanded at compile time, an unreachable one is an error, and on a choice whose options come from a field it also stands for every option the choice resolves to and is the only way to route them. A bare yes/no question means `"yes"`. Otherwise the task settles `not_taken`: no dispatch, no spend, no effect on validity, and every `all`-join dependent is not taken with it unless it lists the task as `optional(...)`. Rejoin branches with `join = "passed"` or `join = "finished"`. Playbook and custom workflows only. |
 | `answers` | `str \| list[str]` | Deprecated. Write `when = question.any_of(...)`. |
 | `otherwise` | `bool` | Deprecated. Write `when = question.otherwise()`. |
-| `retry` | `int` | How many times to run an execution again after a transport failure, from 0 to 10, in place of the run-wide count. A command or evaluate task whose final JSON object carries `"transient": true` (with an optional `"reason"`) reached no verdict and runs again under the same count, after a wait that starts at 30s and doubles up to 10m. Not on a block. |
 
 ### `skill()`
 
@@ -67,7 +66,7 @@ Takes one positional argument, `name`.
 | `repair` | `int` | Repair turns, up to 3. When a passing turn's output misses a declared field or file, or breaks its type or schema, the same session is resumed with the masked validation notes and asked to fix it in place, then checked again. Repairs share the attempt's timeout and cost. Default 0; refused on `command` and `evaluate`. |
 | `depends_on` | `list[task \| optional(task) \| others()]` | Dependencies. Readiness decides execution order; declaration order does not. A task named by `over`, `keyed`, or `when` is a dependency without being listed. |
 | `needs` | `str` | The substrate capability the task needs, such as `"decision"`. The default `"any"` runs everywhere. A required task whose capability is unavailable truncates the plan before dispatch; an advisory one is skipped with its dependents. |
-| `join` | `"all" \| "passed" \| "finished"` | Which dependencies must have passed: `all` every one, `passed` at least one and only those are forwarded, `finished` none — it dispatches once every dependency is terminal, whatever it settled as, unless the run has already halted, and forwards each one as {status, note, output, files}. `settled` is the older spelling. |
+| `join` | `"all" \| "passed" \| "settled"` | Which dependencies must have passed: `all` every one, `passed` at least one and only those are forwarded, `finished` none — it dispatches once every dependency is terminal, whatever it settled as, unless the run has already halted, and forwards each one as {status, note, output, files}. `settled` is the older spelling. |
 | `required` | `bool` | False makes the task advisory: it blocks dependents but cannot invalidate the run. |
 | `isolated` | `bool` | Run in a disposable worktree. File changes are discarded; only JSON output continues. |
 | `emits` | `list[str] \| dict[str, type]` | Result fields the task promises in its JSON output. The dict form also promises each field's type: `"string"`, `"integer"`, `"number"`, `"boolean"`, `"list"`, `"object"`, `"link"`, `"links"`, or a list of labels the value is one of. A passing output missing a field, or holding one of the wrong type, fails the task. Types are checked where the graph reads them: `over` needs a list, a `top_k` or grade score a number, and a `route(decider = output(...))` question labels it can answer. A `link` is one http(s) url and `links` a list of them, each naming a result the task produced outside the run (a pull request, a pushed branch, an issue), which the run and task views then link out to. A `schema_file(...)` promises a value its JSON Schema admits, and is checked against each consumer exactly: `over` needs `"type": "array"` with string items (by `type`, `const` or `enum`), a score a numeric `type` with no non-number in its `enum`, and a route a `const`, `enum` or boolean whose every value it can answer. A `when` label such a source can never give is refused. |
@@ -83,7 +82,6 @@ Takes one positional argument, `name`.
 | `when` | `question.any_of(...) \| question.otherwise() \| question` | Run only on some answers to one question. A question is one a `route()` asks, named `gate.<id>`, or a field a task emits typed `"boolean"` or as a list of labels, named `task.<field>`; a field needs no route, and answers no `when` reads lead nowhere. `.any_of("a", "b")` lists the answers: labels the question declares, or `"uncertain"`. `.otherwise()` is every answer no other task lists and the question does not `drop`, `"uncertain"` included; it is expanded at compile time, an unreachable one is an error, and on a choice whose options come from a field it also stands for every option the choice resolves to and is the only way to route them. A bare yes/no question means `"yes"`. Otherwise the task settles `not_taken`: no dispatch, no spend, no effect on validity, and every `all`-join dependent is not taken with it unless it lists the task as `optional(...)`. Rejoin branches with `join = "passed"` or `join = "finished"`. Playbook and custom workflows only. |
 | `answers` | `str \| list[str]` | Deprecated. Write `when = question.any_of(...)`. |
 | `otherwise` | `bool` | Deprecated. Write `when = question.otherwise()`. |
-| `retry` | `int` | How many times to run an execution again after a transport failure, from 0 to 10, in place of the run-wide count. A command or evaluate task whose final JSON object carries `"transient": true` (with an optional `"reason"`) reached no verdict and runs again under the same count, after a wait that starts at 30s and doubles up to 10m. Not on a block. |
 
 ### `command()`
 
@@ -97,7 +95,7 @@ Takes one positional argument, `name`.
 | `run` | `str` | The command, run through `sh -c`. |
 | `depends_on` | `list[task \| optional(task) \| others()]` | Dependencies. Readiness decides execution order; declaration order does not. A task named by `over`, `keyed`, or `when` is a dependency without being listed. |
 | `needs` | `str` | The substrate capability the task needs, such as `"decision"`. The default `"any"` runs everywhere. A required task whose capability is unavailable truncates the plan before dispatch; an advisory one is skipped with its dependents. |
-| `join` | `"all" \| "passed" \| "finished"` | Which dependencies must have passed: `all` every one, `passed` at least one and only those are forwarded, `finished` none — it dispatches once every dependency is terminal, whatever it settled as, unless the run has already halted, and forwards each one as {status, note, output, files}. `settled` is the older spelling. |
+| `join` | `"all" \| "passed" \| "settled"` | Which dependencies must have passed: `all` every one, `passed` at least one and only those are forwarded, `finished` none — it dispatches once every dependency is terminal, whatever it settled as, unless the run has already halted, and forwards each one as {status, note, output, files}. `settled` is the older spelling. |
 | `required` | `bool` | False makes the task advisory: it blocks dependents but cannot invalidate the run. |
 | `isolated` | `bool` | Run in a disposable worktree. File changes are discarded; only JSON output continues. |
 | `emits` | `list[str] \| dict[str, type]` | Result fields the task promises in its JSON output. The dict form also promises each field's type: `"string"`, `"integer"`, `"number"`, `"boolean"`, `"list"`, `"object"`, `"link"`, `"links"`, or a list of labels the value is one of. A passing output missing a field, or holding one of the wrong type, fails the task. Types are checked where the graph reads them: `over` needs a list, a `top_k` or grade score a number, and a `route(decider = output(...))` question labels it can answer. A `link` is one http(s) url and `links` a list of them, each naming a result the task produced outside the run (a pull request, a pushed branch, an issue), which the run and task views then link out to. A `schema_file(...)` promises a value its JSON Schema admits, and is checked against each consumer exactly: `over` needs `"type": "array"` with string items (by `type`, `const` or `enum`), a score a numeric `type` with no non-number in its `enum`, and a route a `const`, `enum` or boolean whose every value it can answer. A `when` label such a source can never give is refused. |
@@ -113,7 +111,6 @@ Takes one positional argument, `name`.
 | `when` | `question.any_of(...) \| question.otherwise() \| question` | Run only on some answers to one question. A question is one a `route()` asks, named `gate.<id>`, or a field a task emits typed `"boolean"` or as a list of labels, named `task.<field>`; a field needs no route, and answers no `when` reads lead nowhere. `.any_of("a", "b")` lists the answers: labels the question declares, or `"uncertain"`. `.otherwise()` is every answer no other task lists and the question does not `drop`, `"uncertain"` included; it is expanded at compile time, an unreachable one is an error, and on a choice whose options come from a field it also stands for every option the choice resolves to and is the only way to route them. A bare yes/no question means `"yes"`. Otherwise the task settles `not_taken`: no dispatch, no spend, no effect on validity, and every `all`-join dependent is not taken with it unless it lists the task as `optional(...)`. Rejoin branches with `join = "passed"` or `join = "finished"`. Playbook and custom workflows only. |
 | `answers` | `str \| list[str]` | Deprecated. Write `when = question.any_of(...)`. |
 | `otherwise` | `bool` | Deprecated. Write `when = question.otherwise()`. |
-| `retry` | `int` | How many times to run an execution again after a transport failure, from 0 to 10, in place of the run-wide count. A command or evaluate task whose final JSON object carries `"transient": true` (with an optional `"reason"`) reached no verdict and runs again under the same count, after a wait that starts at 30s and doubles up to 10m. Not on a block. |
 
 ### `evaluate()`
 
@@ -129,7 +126,7 @@ Takes one positional argument, `name`.
 | `direction` | `"lower" \| "higher"` | Deprecated. Write `threshold = at_least(n) or at_most(n)`. |
 | `depends_on` | `list[task \| optional(task) \| others()]` | Dependencies. Readiness decides execution order; declaration order does not. A task named by `over`, `keyed`, or `when` is a dependency without being listed. |
 | `needs` | `str` | The substrate capability the task needs, such as `"decision"`. The default `"any"` runs everywhere. A required task whose capability is unavailable truncates the plan before dispatch; an advisory one is skipped with its dependents. |
-| `join` | `"all" \| "passed" \| "finished"` | Which dependencies must have passed: `all` every one, `passed` at least one and only those are forwarded, `finished` none — it dispatches once every dependency is terminal, whatever it settled as, unless the run has already halted, and forwards each one as {status, note, output, files}. `settled` is the older spelling. |
+| `join` | `"all" \| "passed" \| "settled"` | Which dependencies must have passed: `all` every one, `passed` at least one and only those are forwarded, `finished` none — it dispatches once every dependency is terminal, whatever it settled as, unless the run has already halted, and forwards each one as {status, note, output, files}. `settled` is the older spelling. |
 | `required` | `bool` | False makes the task advisory: it blocks dependents but cannot invalidate the run. |
 | `isolated` | `bool` | Run in a disposable worktree. File changes are discarded; only JSON output continues. |
 | `emits` | `list[str] \| dict[str, type]` | Result fields the task promises in its JSON output. The dict form also promises each field's type: `"string"`, `"integer"`, `"number"`, `"boolean"`, `"list"`, `"object"`, `"link"`, `"links"`, or a list of labels the value is one of. A passing output missing a field, or holding one of the wrong type, fails the task. Types are checked where the graph reads them: `over` needs a list, a `top_k` or grade score a number, and a `route(decider = output(...))` question labels it can answer. A `link` is one http(s) url and `links` a list of them, each naming a result the task produced outside the run (a pull request, a pushed branch, an issue), which the run and task views then link out to. A `schema_file(...)` promises a value its JSON Schema admits, and is checked against each consumer exactly: `over` needs `"type": "array"` with string items (by `type`, `const` or `enum`), a score a numeric `type` with no non-number in its `enum`, and a route a `const`, `enum` or boolean whose every value it can answer. A `when` label such a source can never give is refused. |
@@ -145,7 +142,6 @@ Takes one positional argument, `name`.
 | `when` | `question.any_of(...) \| question.otherwise() \| question` | Run only on some answers to one question. A question is one a `route()` asks, named `gate.<id>`, or a field a task emits typed `"boolean"` or as a list of labels, named `task.<field>`; a field needs no route, and answers no `when` reads lead nowhere. `.any_of("a", "b")` lists the answers: labels the question declares, or `"uncertain"`. `.otherwise()` is every answer no other task lists and the question does not `drop`, `"uncertain"` included; it is expanded at compile time, an unreachable one is an error, and on a choice whose options come from a field it also stands for every option the choice resolves to and is the only way to route them. A bare yes/no question means `"yes"`. Otherwise the task settles `not_taken`: no dispatch, no spend, no effect on validity, and every `all`-join dependent is not taken with it unless it lists the task as `optional(...)`. Rejoin branches with `join = "passed"` or `join = "finished"`. Playbook and custom workflows only. |
 | `answers` | `str \| list[str]` | Deprecated. Write `when = question.any_of(...)`. |
 | `otherwise` | `bool` | Deprecated. Write `when = question.otherwise()`. |
-| `retry` | `int` | How many times to run an execution again after a transport failure, from 0 to 10, in place of the run-wide count. A command or evaluate task whose final JSON object carries `"transient": true` (with an optional `"reason"`) reached no verdict and runs again under the same count, after a wait that starts at 30s and doubles up to 10m. Not on a block. |
 
 ### `others()`
 
@@ -162,7 +158,7 @@ Defaults for `workflow(defaults = ...)`.
 | `timeout` | `str` | Default per-attempt timeout (e.g. `10m`) for agent, skill, command, and evaluate tasks. |
 | `repair` | `int` | Default repair turns (0 to 3) for agent and skill tasks. |
 | `sandbox` | `str` | Default `[agent.sandbox.<name>]` for agent and skill tasks. |
-| `join` | `"all" \| "passed" \| "finished"` | Default dependency join for agent, skill, command, evaluate, and route tasks. |
+| `join` | `"all" \| "passed" \| "settled"` | Default dependency join for agent, skill, command, evaluate, and route tasks. |
 
 ### `send_back()`
 
@@ -385,7 +381,7 @@ Takes one positional argument, `name`.
 | `keyed` | `list[producer.field]` | Object fields of unmapped dependencies, keyed by item, as on a task. |
 | `required` | `bool` | False makes the block advisory in its enclosing list. |
 | `isolated` | `bool` | Run every task in the block, at any depth, in a disposable worktree. |
-| `join` | `"all" \| "passed" \| "finished"` | As on any task. |
+| `join` | `"all" \| "passed" \| "settled"` | As on any task. |
 
 ### `loop()`
 
@@ -425,12 +421,11 @@ Takes one positional argument, `name`.
 | `keyed` | `list[producer.field]` | Object fields of unmapped dependencies, keyed by item. Each instance receives only its own item's entry in place of the whole field. Needs `over`. |
 | `depends_on` | `list[task]` | Dependencies. Their outputs are the state the questions are asked about. |
 | `required` | `bool` | False makes the route advisory. |
-| `join` | `"all" \| "passed" \| "finished"` | Which dependency outputs form the state, as on any task. |
+| `join` | `"all" \| "passed" \| "settled"` | Which dependency outputs form the state, as on any task. |
 | `stage` | `"iteration" \| "epilogue"` | As on any task. |
 | `when` | `question.any_of(...) \| question.otherwise() \| question` | Run only on some answers to one question. A question is one a `route()` asks, named `gate.<id>`, or a field a task emits typed `"boolean"` or as a list of labels, named `task.<field>`; a field needs no route, and answers no `when` reads lead nowhere. `.any_of("a", "b")` lists the answers: labels the question declares, or `"uncertain"`. `.otherwise()` is every answer no other task lists and the question does not `drop`, `"uncertain"` included; it is expanded at compile time, an unreachable one is an error, and on a choice whose options come from a field it also stands for every option the choice resolves to and is the only way to route them. A bare yes/no question means `"yes"`. Otherwise the task settles `not_taken`: no dispatch, no spend, no effect on validity, and every `all`-join dependent is not taken with it unless it lists the task as `optional(...)`. Rejoin branches with `join = "passed"` or `join = "finished"`. Playbook and custom workflows only. |
 | `answers` | `str \| list[str]` | Deprecated. Write `when = question.any_of(...)`. |
 | `otherwise` | `bool` | Deprecated. Write `when = question.otherwise()`. |
-| `retry` | `int` | How many times to run an execution again after a transport failure, from 0 to 10, in place of the run-wide count. A command or evaluate task whose final JSON object carries `"transient": true` (with an optional `"reason"`) reached no verdict and runs again under the same count, after a wait that starts at 30s and doubles up to 10m. Not on a block. |
 
 ### `call()`
 
@@ -448,12 +443,11 @@ Takes one positional argument, `name`.
 | `budget` | `budget(cost = usd, wall_clock = duration)` | The target run's own ceilings, in place of the controller's launch defaults. The caller's ceilings keep running while it waits. |
 | `depends_on` | `list[task]` | Dependencies besides the producers its params read. |
 | `required` | `bool` | False makes the call advisory. |
-| `join` | `"all" \| "passed" \| "finished"` | As on any task. |
+| `join` | `"all" \| "passed" \| "settled"` | As on any task. |
 | `stage` | `"iteration" \| "epilogue"` | As on any task. |
 | `when` | `question.any_of(...) \| question.otherwise() \| question` | Run only on some answers to one question. A question is one a `route()` asks, named `gate.<id>`, or a field a task emits typed `"boolean"` or as a list of labels, named `task.<field>`; a field needs no route, and answers no `when` reads lead nowhere. `.any_of("a", "b")` lists the answers: labels the question declares, or `"uncertain"`. `.otherwise()` is every answer no other task lists and the question does not `drop`, `"uncertain"` included; it is expanded at compile time, an unreachable one is an error, and on a choice whose options come from a field it also stands for every option the choice resolves to and is the only way to route them. A bare yes/no question means `"yes"`. Otherwise the task settles `not_taken`: no dispatch, no spend, no effect on validity, and every `all`-join dependent is not taken with it unless it lists the task as `optional(...)`. Rejoin branches with `join = "passed"` or `join = "finished"`. Playbook and custom workflows only. |
 | `answers` | `str \| list[str]` | Deprecated. Write `when = question.any_of(...)`. |
 | `otherwise` | `bool` | Deprecated. Write `when = question.otherwise()`. |
-| `retry` | `int` | How many times to run an execution again after a transport failure, from 0 to 10, in place of the run-wide count. A command or evaluate task whose final JSON object carries `"transient": true` (with an optional `"reason"`) reached no verdict and runs again under the same count, after a wait that starts at 30s and doubles up to 10m. Not on a block. |
 
 ### `watch()`
 
@@ -470,12 +464,11 @@ Takes one positional argument, `name`.
 | `appear` | `duration` | How long runs may take to appear; 10m when unset. |
 | `depends_on` | `list[task]` | Dependencies besides the producer its commit reads. |
 | `required` | `bool` | False makes the watch advisory. |
-| `join` | `"all" \| "passed" \| "finished"` | As on any task. |
+| `join` | `"all" \| "passed" \| "settled"` | As on any task. |
 | `stage` | `"iteration" \| "epilogue"` | As on any task. |
 | `when` | `question.any_of(...) \| question.otherwise() \| question` | Run only on some answers to one question. A question is one a `route()` asks, named `gate.<id>`, or a field a task emits typed `"boolean"` or as a list of labels, named `task.<field>`; a field needs no route, and answers no `when` reads lead nowhere. `.any_of("a", "b")` lists the answers: labels the question declares, or `"uncertain"`. `.otherwise()` is every answer no other task lists and the question does not `drop`, `"uncertain"` included; it is expanded at compile time, an unreachable one is an error, and on a choice whose options come from a field it also stands for every option the choice resolves to and is the only way to route them. A bare yes/no question means `"yes"`. Otherwise the task settles `not_taken`: no dispatch, no spend, no effect on validity, and every `all`-join dependent is not taken with it unless it lists the task as `optional(...)`. Rejoin branches with `join = "passed"` or `join = "finished"`. Playbook and custom workflows only. |
 | `answers` | `str \| list[str]` | Deprecated. Write `when = question.any_of(...)`. |
 | `otherwise` | `bool` | Deprecated. Write `when = question.otherwise()`. |
-| `retry` | `int` | How many times to run an execution again after a transport failure, from 0 to 10, in place of the run-wide count. A command or evaluate task whose final JSON object carries `"transient": true` (with an optional `"reason"`) reached no verdict and runs again under the same count, after a wait that starts at 30s and doubles up to 10m. Not on a block. |
 
 ### `budget()`
 
@@ -667,7 +660,6 @@ Read out of the object the task returns.
 | `note` | `str` | Why the task failed or was skipped, recorded as its note when it is a non-blank string: after the exit status in place of the stderr tail when a command exits nonzero, before the threshold and log handles when an evaluation does not pass, and in place of the default note when `status` is `"fail"` or `"skipped"`. The control plane shows it as a parked run's reason. Read only from a result that fails or skips. |
 | `complete` | `bool` | `true` on a passing main-graph `command` or `evaluate` task of a playbook ends the run early and valid: nothing else in the main graph dispatches, undispatched tasks stay unsettled, and epilogue tasks still run. The shutdown outcome is `complete`. Any other task's `true` is refused on its row and the run continues. A task may not list it in `emits`. |
 | `reason` | `str` | Why the run completed early, recorded with the shutdown. A task may not list it in `emits`. |
-| `transient` | `bool` | Reserved for an attempt that reached no verdict and asks to run again. A task may not list it in `emits`. |
 
 ### Inputs the engine writes
 

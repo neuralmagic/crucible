@@ -126,11 +126,13 @@ fn record(
         },
         &mut traced,
         |t, r| {
+            let mut sorted = r.clone();
+            sorted.output = r.output.as_ref().map(sort_keys);
             let event = crate::plan::session_events::task_result(
                 plan.plan().version,
                 0,
                 t,
-                r,
+                &sorted,
                 None,
                 None,
                 0.0,
