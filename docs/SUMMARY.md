@@ -50,6 +50,7 @@
 - [RFC-0004: Linked controller/engine boundary](./rfc/RFC-0004.md)
 - [RFC-0005: Run supervisor services](./rfc/RFC-0005.md)
 - [RFC-0006: Blueprints](./rfc/RFC-0006.md)
+- [RFC-0007: Blocks in playbooks](./rfc/RFC-0007.md)
 
 # Architecture decisions
 
@@ -133,3 +134,4 @@
   - [ADR-0080: Images live in one quay.io organisation and clusters pull them with a read-only robot](./adr/ADR-0080.md)
   - [ADR-0081: A pack vendors Starlark libraries it pins in crucible.toml](./adr/ADR-0081.md)
   - [ADR-0082: A call target can name a hub credential the playbook binds, in place of the controller's own](./adr/ADR-0082.md)
+  - [ADR-0084: Blocks are the one scoped construct for repetition, mapping, conditions, and handlers in a playbook](./adr/ADR-0084.md)

@@ -1,0 +1,21 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-BLOCK-COMPAT"
+title = "Compatibility"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+A plan that holds no block, no field predicate, and no given list or repeat MUST compile, serialize, and digest exactly as it did before this RFC. The compiled JSON of every existing source MUST be byte-identical, so its plan digest and every definition digest are unchanged, and a run admitted before this RFC resumes and reruns under a later engine. Every field this RFC adds MUST be omitted from the compiled form where it is empty.
+
+A root-scope task's name, rows, inputs, captured and staged directories, and admitted-plan entry MUST be unchanged, except where [[RFC-0007:C-RECURSIVE-CALL]] changes a call to a playbook.
+
+Every behavior [[RFC-0002:C-REVISE-LOOP]] states for a revise loop MUST be unchanged, inside a block or not, together with its "revision" input, its rows, and its admitted-plan fields.
+
+A declared max_fanout keeps its meaning and its bound of 1 to 256, and a task mapped over producer.field MAY now omit it. when = producer.field keeps compiling to a route on a root-scope task that is not a block. stage = "epilogue" keeps working in a playbook, with a warning. "prev" and "round" are reserved only inside loops, so no existing plan is refused for a dependency so named. The bound on lanes in flight is unchanged for a plan without blocks, which has one dispatch in flight at a time.
+
+A call to a playbook in an existing plan changes in three ways: the child runs under ceilings bounded by the calling run's, its spend and dispatches count against the calling run's ceilings, and an exhausted cost ceiling blocks it as it blocks any task that can spend.
+
+A reader that predates blocks sees a block as a root-scope task of an unknown kind, does not read the "nested" key, and reads the rows inside a block as tasks whose names hold "/". It may count the spend of those rows twice. That is the accepted behavior for such a reader; the readers this repository ships MUST follow [[RFC-0007:C-BLOCK-RECORD]]."""

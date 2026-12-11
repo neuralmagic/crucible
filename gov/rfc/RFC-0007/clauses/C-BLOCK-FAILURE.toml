@@ -1,0 +1,19 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-BLOCK-FAILURE"
+title = "Failure scoping"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+A required task that settles failing, transport-failed, truncated, or blocked MUST stop dispatch in its own frame and in every frame of every block that frame holds, and MUST NOT stop dispatch in any other frame. Every task in those frames not yet dispatched MUST settle blocked, naming the task that failed, under the rules [[RFC-0002:C-SETTLED-JOIN]] states for a required failure, except the ensure tasks [[RFC-0007:C-BLOCK-HANDLERS]] runs. Attempts already in flight run to completion. The frame then fails, its block settles under [[RFC-0007:C-BLOCK-RESULT]], and the block's status is a result in the enclosing frame like any task's, which stops that frame only where the block is required there. A failure in one item's frame or one round's frame therefore stops that item or that round, and other items run on.
+
+The verdict of [[RFC-0002:C-PLAYBOOK-LANE]] is decided in the root frame: required tasks there are the root-scope tasks, blocks included. A required task inside a block that is itself advisory MUST NOT invalidate the run.
+
+For [[RFC-0002:C-PLAYBOOK-CAPS]], a task is required only where it and every block that encloses it are required. A task inside a block that is required by that rule and whose needs is not available MUST truncate the whole plan. Any other task inside a block whose needs is not available MUST be skipped with its dependents, as an advisory task in that position is.
+
+An exhausted cost, wall-clock, or dispatch ceiling, an operator stop, and a truncated plan are run-wide: each MUST stop, in every frame at once, the dispatches that [[RFC-0002:C-PLAYBOOK-BUDGET]], [[RFC-0002:C-PLAYBOOK-CAPS]], and [[RFC-0007:C-DISPATCH-CEILING]] say it stops, so the cost ceiling stops only dispatches of tasks that can spend. A stop holds once it has begun, a later stop does not lift an earlier one, and the shutdown outcome names the first.
+
+Early completion under [[RFC-0002:C-PLAYBOOK-LANE]] is scoped to the frame of the task that declares it. An early completion the engine accepts from a root-scope task ends the run's main graph as it does without blocks. One accepted from a task in any other frame MUST conclude that frame and every frame nested in it, and nothing else: the engine MUST NOT dispatch any further task in them other than the ensure tasks [[RFC-0007:C-BLOCK-HANDLERS]] runs, MUST NOT treat the tasks left undispatched as blocked or write rows for them, and MUST settle the frame passing unless a required task in it had already failed. In a loop it ends the loop with that round, under [[RFC-0007:C-BLOCK-LOOP]]. In an item's frame it concludes that item only. It MUST NOT change the shutdown outcome. A frame concluded before its block's result task settled gives the block a null output."""

@@ -1,0 +1,28 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-BLOCK-RECORD"
+title = "Session record"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+Every execution that settles MUST produce exactly one task_result row, named by its path under [[RFC-0007:C-BLOCK-PATHS]], written as it settles. Besides each task in each frame, that covers each block: a plain block writes a row under its path once it settles; a mapped block writes one row per item, name[key], and then the node's folded row; a loop writes one row per round, name[round-N], carrying that round's frame status and the block's output in that round, and then the block's row once the loop has ended. A revise loop's round and folded rows under [[RFC-0002:C-REVISE-LOOP]] are written under their paths.
+
+Before the first dispatch in a frame of a block's body, the engine MUST write a frame_started event carrying under "task" the frame's path (the block's path for a plain block, name[key] for an item, name[round-N] for a round) and under "at" the time it began, and MUST sync it to storage before that dispatch.
+
+A block's row, an item's row, and a round's row MUST carry the status, output, note, and blocked reason [[RFC-0007:C-BLOCK-RESULT]] gives, and the sum of the spend of every row beneath it. A row's covering rows are the rows of every path a reader gets from its path by removing one or more components from its end, by removing the key of its last component, or by both. A reader that sums a run's spend MUST count a row exactly when none of its covering rows has been written. For search[round-2]/a the covering rows are search[round-2] and search, so its spend counts until one of them is written, and then counts once through it. A resumed run MUST count that sum, together with the task_started estimates [[RFC-0001:C-WIRE]] defines for attempts that never settled, against its ceilings.
+
+A reader MUST be able to tell from the session log alone why a loop ended: the number of its round rows, the row of its again task in the last round, and the shutdown event when a ceiling was exhausted.
+
+The admitted-plan event's tasks MUST be the root-scope tasks, each block among them, so that a reader that predates blocks computes a verdict from them as before. The event MUST carry every task inside a block under the key "nested", in the same form, each named by its template path, with its dependencies written as template paths. A task MUST carry each of these keys that applies to it, and MUST omit each that does not:
+- "parent": the template path of the block whose list holds the task;
+- "section": which of that block's lists holds it, "task", "catch", or "ensure";
+- "result": on a block, its result's template path;
+- "loop_again", "loop_rounds", "loop_duration": on a loop, its again in the form a when takes, its rounds, and its duration in the form a timeout takes;
+- "expand", "expand_commands": on an expanding block, its reference as "producer.field" and its commands;
+- "over_items", "repeat": a given list, or a repeat's N.
+"over" keeps carrying "producer.field" for that form and is empty for the other two, and a reader MUST treat a task as mapped where any of "over", "over_items", or "repeat" is set.
+
+The task-result event's blocked reason gains the token "dispatch_ceiling". A reader MUST treat a blocked reason it does not recognise as opaque. The shutdown event of a playbook run MUST carry under "dispatches" the run's count under [[RFC-0007:C-DISPATCH-CEILING]]."""

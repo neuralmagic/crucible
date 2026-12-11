@@ -1,0 +1,24 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-BLOCK-FANOUT"
+title = "Fan-out"
+kind = "normative"
+status = "active"
+
+[content]
+text = """
+A task or a block that may declare over under [[RFC-0001:C-WORKFLOW]] MAY declare it in any of three forms:
+- producer.field, a reference to a dependency's field, under the rules of [[RFC-0001:C-WORKFLOW]];
+- a list of items the source gives, as a literal list or a list-valued parameter, compiled to the list itself;
+- repeat, a positive integer N, whose items are "1" through "N".
+
+In workflow.star, each() takes a field reference or a list, and repeat(N) writes the third form. The engine MUST reject, at validation, a given list whose items are not distinct, non-empty strings free of "[" and "]". A given list MAY be empty, and the node then settles passing with no items, as it does for an empty producer list. max_fanout is optional in every form. Where it is declared, it MUST lie in 1 to 256, the engine MUST reject, at validation, a given list or a repeat longer than it, and the engine MUST fail a node whose producer list is longer than it, with a note that names the bound. Where it is not declared, no per-node bound applies, and the run's ceilings and the dispatch ceiling bound the items.
+
+Two tasks are aligned under [[RFC-0001:C-ROUTE-EACH]] only where both declare over by a reference to the same producer and field. A task mapped over a given list or a repeat is aligned with no other task.
+
+A mapped block runs one frame per item, and each item's frame runs the block's body and then its handlers, as a plain block's would. A mapped task's instance receives its own key under the reserved input "item", as [[RFC-0001:C-ROUTE-EACH]] requires. Every other task in an item's frame of a mapped block, at any depth and its catch and ensure included, MUST receive under "item" the key of its nearest enclosing mapped block. A keyed reference on a mapped block narrows the dependency's field, under [[RFC-0001:C-ROUTE-EACH]], for every task in the item's frame that names that dependency, and a task in the item's frame that names a dependency aligned with the block MUST read that dependency's instance for the same key, under the rules [[RFC-0001:C-ROUTE-EACH]] states for an aligned edge.
+
+The engine MAY run tasks of different frames at the same time, under these rules. Tasks that run isolated MAY run alongside each other, in any frames. A task that does not run isolated MUST NOT be dispatched while any other attempt is in flight, and no other attempt may be dispatched while it runs, except that the instances of one mapped call task MAY run alongside each other. The bound on lanes in flight in [[RFC-0002:C-PLAYBOOK-BUDGET]] applies across the run, and each lane of any frame is admitted against the ceilings as it starts.
+
+Among the executions ready at one time, the engine MUST take them in the order of a depth-first walk of the frames that begins at the root frame, visits a frame's tasks in the topological order of its list that the admitted plan gives, and enters a block's active frames at the block's position, a mapped block's item frames in the order of its item list. Given the same folded results, a resumed run therefore dispatches in the order an uninterrupted run would have."""

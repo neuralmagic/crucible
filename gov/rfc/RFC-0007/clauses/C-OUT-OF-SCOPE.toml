@@ -1,0 +1,13 @@
+#:schema ../../../schema/clause.schema.json
+
+[govctl]
+id = "C-OUT-OF-SCOPE"
+title = "Out of scope"
+kind = "informative"
+status = "active"
+
+[content]
+text = """
+This RFC does not cover the following. Each can be added later without changing a clause above.
+
+A human-decided route inside a loop or a mapped block. A session inside a mapped block, and history inside any block. A rerun that selects a task, an item, or a round inside a block. An expand inside an expanded body, and expand, loop, and over combined on one block. An expanded agent task's sandbox, model, harness, or effort. A cost or wall-clock ceiling scoped to one block. Rounds that run at the same time. Reading an enclosing mapped block's key from inside a nested mapped task or block. A workspace kept across the tasks of one frame while isolated from other frames: isolation on a block isolates each task. Running ensure after the run's wall-clock ceiling or an operator stop. A launch setting that changes rounds or duration. Any change to the scored loop or to autoresearch's epilogue."""

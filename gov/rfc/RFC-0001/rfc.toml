@@ -103,6 +103,10 @@ changed = [
     "C-COMMANDS: [workflow].servers gives workflow command and evaluate tasks CRUCIBLE_TASK_SERVERS: each named server's URL and a file holding a token the engine keeps valid for that task",
     "C-CAPABILITY-DISCLOSURE: the servers [workflow].servers names are disclosed as reach the pack's commands hold as the run",
     "load(), prompt_file() and schema_file() resolve @crucible// built-in modules and @name// vendored libraries; a path in a library resolves in that library (C-WORKFLOW)",
+    "C-WORKFLOW: the playbook lane adds block, loop, and repeat (RFC-0007)",
+    "C-ROUTE: a when may be a field predicate over a declared field; label, coverage, drop, and otherwise rules apply to route predicates only (RFC-0007:C-FIELD-PREDICATE)",
+    "C-ROUTE-EACH: a mapped route's over takes any form RFC-0007:C-BLOCK-FANOUT admits, max_fanout optional",
+    "C-WIRE: block_expanded and frame_started are additive event kinds; plan_admitted carries root-scope tasks under tasks and tasks inside blocks under nested; a playbook shutdown carries dispatches",
 ]
 
 [[changelog]]
