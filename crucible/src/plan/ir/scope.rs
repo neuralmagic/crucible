@@ -770,12 +770,9 @@ pub(crate) mod tests {
                 block(
                     "search",
                     &["seed"],
-                    json!([command("b", &["a"]), command("a", &["seed"])]),
+                    json!([command("b", &["a"]), command("a", &["seed"])])
                 ),
-                json!({
-                    "catch": [command("c", &[])],
-                    "ensure": [command("e", &[])],
-                }),
+                json!({"catch": [command("c", &[])], "ensure": [command("e", &[])]}),
             ),
         ]))
         .validate()
@@ -789,99 +786,121 @@ pub(crate) mod tests {
         assert_eq!(
             walked,
             [
-                ("seed".to_owned(), None, None),
-                ("search".to_owned(), None, None),
+                ("seed".into(), None, None),
+                ("search".into(), None, None),
                 at("search/a", Section::Task),
                 at("search/b", Section::Task),
                 at("search/c", Section::Catch),
                 at("search/e", Section::Ensure),
-                ("tip".to_owned(), None, None),
+                ("tip".into(), None, None),
             ]
         );
         let body = ListId::Block {
             path: "search".into(),
             section: Section::Task,
         };
-        let names: Vec<&str> = valid.topo_of(&body).map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["a", "b"]);
-        let root: Vec<&str> = valid.tasks_topo().map(|t| t.name.as_str()).collect();
-        assert_eq!(root, ["seed", "search", "tip"]);
-        assert_eq!(valid.by_template("search/b").unwrap().name.as_str(), "b");
-        assert!(valid.by_template("search/zz").is_none());
-        assert!(valid.by_template("seed/a").is_none());
         assert_eq!(
-            valid.list(&body).unwrap().len(),
-            2,
-            "the body lists both of its tasks"
+            valid
+                .topo_of(&body)
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
         );
+        assert_eq!(
+            valid
+                .tasks_topo()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["seed", "search", "tip"]
+        );
+        assert_eq!(valid.by_template("search/b").unwrap().name.as_str(), "b");
+        assert!(valid.by_template("search/zz").is_none() && valid.by_template("seed/a").is_none());
+        assert_eq!(valid.list(&body).unwrap().len(), 2);
     }
 
     #[test]
-    fn names_are_unique_within_a_block_and_free_across_sibling_blocks() {
+    fn names_follow_block_scoping_and_shadowing_rules() {
         assert_eq!(
             refused(json!([with(
                 block("search", &[], json!([command("x", &[])])),
-                json!({"catch": [command("x", &[])]}),
+                json!({"catch": [command("x", &[])]})
             )])),
             PlanError::DuplicateTask {
                 task: "search/x".into()
             }
         );
-        plan(json!([
-            block("left", &[], json!([command("x", &[])])),
-            block("right", &[], json!([command("x", &[])])),
-        ]))
-        .validate()
-        .unwrap();
-    }
-
-    #[test]
-    fn a_name_in_a_block_cannot_shadow_one_that_encloses_it() {
         assert_eq!(
             refused(json!([
                 seed(),
-                block("search", &[], json!([command("seed", &[])])),
+                block("search", &[], json!([command("seed", &[])]))
             ])),
             PlanError::ShadowedName {
                 task: "search/seed".into(),
-                outer: "seed".into(),
+                outer: "seed".into()
             }
         );
+        assert_eq!(
+            refused(json!([
+                command("a%b", &[]),
+                block("search", &[], json!([command("x", &[])]))
+            ])),
+            PlanError::PercentInBlockPlan { task: "a%b".into() }
+        );
+        plan(json!([
+            block("left", &[], json!([command("x", &[])])),
+            block("right", &[], json!([command("x", &[])]))
+        ]))
+        .validate()
+        .unwrap();
+        plan(json!([command("a%b", &[])])).validate().unwrap();
     }
 
     #[test]
-    fn a_dependency_reaches_into_no_block_and_out_only_through_the_block() {
+    fn dependencies_cannot_cross_block_or_section_boundaries() {
+        let nested = block(
+            "outer",
+            &[],
+            json!([
+                command("x", &[]),
+                block("inner", &[], json!([command("t", &["x"])]))
+            ]),
+        );
+        let out_of_scope = PlanError::DependencyOutOfScope {
+            task: "outer/inner/t".into(),
+            dependency: "x".into(),
+            block: "outer/inner".into(),
+        };
         assert_eq!(
             refused(json!([
                 block("search", &[], json!([command("a", &[])])),
-                command("tip", &["a"]),
+                command("tip", &["a"])
             ])),
             PlanError::DependencyIntoBlock {
                 task: "tip".into(),
                 dependency: "a".into(),
-                block: "search".into(),
+                block: "search".into()
             }
         );
         assert_eq!(
             refused(json!([
                 seed(),
-                block("search", &[], json!([command("a", &["seed"])])),
+                block("search", &[], json!([command("a", &["seed"])]))
             ])),
             PlanError::DependencyOutOfScope {
                 task: "search/a".into(),
                 dependency: "seed".into(),
-                block: "search".into(),
+                block: "search".into()
             }
         );
         assert_eq!(
             refused(json!([with(
                 block("search", &[], json!([command("a", &[])])),
-                json!({"catch": [command("c", &["a"])]}),
+                json!({"catch": [command("c", &["a"])]})
             )])),
             PlanError::HandlerOnBody {
                 task: "search/c".into(),
                 dependency: "a".into(),
-                block: "search".into(),
+                block: "search".into()
             }
         );
         assert_eq!(
@@ -892,221 +911,16 @@ pub(crate) mod tests {
             )])),
             PlanError::UnknownDependency {
                 task: "search/a".into(),
-                dependency: "ghost".into(),
+                dependency: "ghost".into()
             }
         );
-    }
-
-    #[test]
-    fn a_task_in_a_loop_reads_no_task_named_like_a_loop_input() {
+        assert_eq!(refused(json!([nested.clone()])), out_of_scope);
         assert_eq!(
             refused(json!([
-                command("prev", &[]),
-                with(
-                    looping(json!([decide(&["prev"])])),
-                    json!({"depends_on": ["prev"]})
-                ),
+                nested,
+                block("other", &[], json!([command("x", &[])]))
             ])),
-            PlanError::LoopInputCollision {
-                task: "search/decide".into(),
-                other: "prev".into(),
-            }
-        );
-        assert_eq!(
-            refused(json!([
-                command("round", &[]),
-                command("mid", &["round"]),
-                with(
-                    looping(json!([decide(&["mid"])])),
-                    json!({"depends_on": ["mid"]})
-                ),
-            ])),
-            PlanError::LoopInputCollision {
-                task: "search/decide".into(),
-                other: "round".into(),
-            },
-            "a staged ancestor counts"
-        );
-        plan(json!([
-            command("prev", &[]),
-            block("plain", &["prev"], json!([command("a", &["prev"])])),
-        ]))
-        .validate()
-        .unwrap();
-    }
-
-    #[test]
-    fn a_percent_in_a_name_is_refused_only_beside_a_block() {
-        assert_eq!(
-            refused(json!([
-                command("a%b", &[]),
-                block("search", &[], json!([command("x", &[])])),
-            ])),
-            PlanError::PercentInBlockPlan { task: "a%b".into() }
-        );
-        plan(json!([command("a%b", &[])])).validate().unwrap();
-    }
-
-    #[test]
-    fn a_task_in_a_block_takes_no_stage_and_no_history() {
-        assert_eq!(
-            refused(json!([block(
-                "search",
-                &[],
-                json!([with(command("a", &[]), json!({"stage": "epilogue"}))]),
-            )])),
-            PlanError::StageInBlock {
-                task: "search/a".into()
-            }
-        );
-        assert_eq!(
-            refused(json!([block(
-                "search",
-                &[],
-                json!([with(agent("a", &[]), json!({"history": 2}))]),
-            )])),
-            PlanError::HistoryInBlock {
-                task: "search/a".into()
-            }
-        );
-    }
-
-    #[test]
-    fn a_person_answers_no_route_a_block_repeats() {
-        let human = json!({
-            "name": "gate",
-            "kind": "route",
-            "decider": {"kind": "human"},
-            "questions": {"ok": {"instructions": "Ship?", "type": "noul"}},
-        });
-        assert_eq!(
-            refused(json!([looping(json!([human.clone(), decide(&[])]))])),
-            PlanError::HumanRouteRepeated {
-                task: "search/gate".into(),
-                block: "search".into(),
-            }
-        );
-        assert_eq!(
-            refused(json!([seed(), mapped("each", json!([human]))])),
-            PlanError::HumanRouteRepeated {
-                task: "each/gate".into(),
-                block: "each".into(),
-            }
-        );
-    }
-
-    #[test]
-    fn a_session_stays_out_of_mapped_blocks_and_within_one_list() {
-        let resumed = |name: &str| with(agent(name, &[]), json!({"session": "s"}));
-        assert_eq!(
-            refused(json!([seed(), mapped("each", json!([resumed("a")]))])),
-            PlanError::SessionInMap {
-                task: "each/a".into(),
-                block: "each".into(),
-            }
-        );
-        let isolated =
-            |body: Value| with(block("iso", &[], body), json!({"isolation": "worktree"}));
-        assert_eq!(
-            refused(json!([isolated(json!([block(
-                "inner",
-                &[],
-                json!([resumed("a")])
-            )]))])),
-            PlanError::SessionWithIsolation {
-                task: "iso/inner/a".into(),
-                session: "s".into(),
-            }
-        );
-        let (tasks, error) = located(json!([
-            resumed("w"),
-            block("search", &[], json!([resumed("a")])),
-        ]));
-        assert_eq!(
-            error,
-            PlanError::SessionAcrossLists {
-                session: "s".into(),
-                first: "w".into(),
-                second: "search/a".into(),
-            }
-        );
-        assert_eq!(tasks, [TaskName::from("search/a")]);
-    }
-
-    #[test]
-    fn an_optional_dependency_inside_a_block_follows_what_may_not_be_taken() {
-        let gate = json!({
-            "name": "gate",
-            "kind": "route",
-            "depends_on": ["seed"],
-            "decider": {"kind": "output", "task": "seed"},
-            "questions": {"ok": {"instructions": "Ship?", "type": "noul"}},
-        });
-        let fix = with(
-            command("fix", &["gate"]),
-            json!({"when": {"task": "gate", "question": "ok", "is": ["yes"]}}),
-        );
-        let punt = with(
-            command("punt", &["gate"]),
-            json!({"when": {"task": "gate", "question": "ok", "is": ["no"]}}),
-        );
-        let seed = with(
-            command("seed", &[]),
-            json!({"emits": {"ok": ["yes", "no"]}}),
-        );
-        let inside = |join: &str| {
-            with(
-                block(
-                    "search",
-                    &["fix"],
-                    json!([with(command("a", &["fix"]), json!({"optional": ["fix"]}))]),
-                ),
-                json!({"join": join}),
-            )
-        };
-        plan(json!([
-            seed.clone(),
-            gate.clone(),
-            fix.clone(),
-            punt.clone(),
-            inside("settled")
-        ]))
-        .validate()
-        .unwrap();
-        assert_eq!(
-            refused(json!([seed, gate, fix, punt, inside("all")])),
-            PlanError::OptionalNeverNotTaken {
-                task: "search/a".into(),
-                dependency: "fix".into(),
-            },
-            "an all-join block settles not taken itself, so its body never sees fix untaken"
-        );
-    }
-
-    #[test]
-    fn an_enclosing_dependency_is_out_of_scope_at_any_depth() {
-        let nested = |siblings: Vec<Value>| {
-            let mut tasks = vec![block(
-                "outer",
-                &[],
-                json!([
-                    command("x", &[]),
-                    block("inner", &[], json!([command("t", &["x"])])),
-                ]),
-            )];
-            tasks.extend(siblings);
-            refused(Value::Array(tasks))
-        };
-        let out_of_scope = PlanError::DependencyOutOfScope {
-            task: "outer/inner/t".into(),
-            dependency: "x".into(),
-            block: "outer/inner".into(),
-        };
-        assert_eq!(nested(Vec::new()), out_of_scope);
-        assert_eq!(
-            nested(vec![block("other", &[], json!([command("x", &[])]))]),
-            out_of_scope,
-            "a block elsewhere holding the name does not hide the enclosing one"
+            out_of_scope
         );
         assert_eq!(
             refused(json!([
@@ -1120,7 +934,172 @@ pub(crate) mod tests {
             PlanError::DependencyIntoBlock {
                 task: "outer/inner/t".into(),
                 dependency: "x".into(),
-                block: "other".into(),
+                block: "other".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_task_in_a_loop_reads_no_task_named_like_a_loop_input() {
+        for (tasks, other) in [
+            (
+                json!([
+                    command("prev", &[]),
+                    with(
+                        looping(json!([decide(&["prev"])])),
+                        json!({"depends_on": ["prev"]})
+                    )
+                ]),
+                "prev",
+            ),
+            (
+                json!([
+                    command("round", &[]),
+                    command("mid", &["round"]),
+                    with(
+                        looping(json!([decide(&["mid"])])),
+                        json!({"depends_on": ["mid"]})
+                    )
+                ]),
+                "round",
+            ),
+        ] {
+            assert_eq!(
+                refused(tasks),
+                PlanError::LoopInputCollision {
+                    task: "search/decide".into(),
+                    other: other.into()
+                }
+            );
+        }
+        plan(json!([
+            command("prev", &[]),
+            block("plain", &["prev"], json!([command("a", &["prev"])]))
+        ]))
+        .validate()
+        .unwrap();
+    }
+
+    #[test]
+    fn placement_rules_refuse_disallowed_fields_routes_and_sessions() {
+        let human = json!({
+            "name": "gate",
+            "kind": "route",
+            "decider": {"kind": "human"},
+            "questions": {"ok": {"instructions": "Ship?", "type": "noul"}},
+        });
+        let resumed = |name: &str| with(agent(name, &[]), json!({"session": "s"}));
+        assert_eq!(
+            refused(json!([block(
+                "search",
+                &[],
+                json!([with(command("a", &[]), json!({"stage": "epilogue"}))])
+            )])),
+            PlanError::StageInBlock {
+                task: "search/a".into()
+            }
+        );
+        assert_eq!(
+            refused(json!([block(
+                "search",
+                &[],
+                json!([with(agent("a", &[]), json!({"history": 2}))])
+            )])),
+            PlanError::HistoryInBlock {
+                task: "search/a".into()
+            }
+        );
+        assert_eq!(
+            refused(json!([looping(json!([human.clone(), decide(&[])]))])),
+            PlanError::HumanRouteRepeated {
+                task: "search/gate".into(),
+                block: "search".into()
+            }
+        );
+        assert_eq!(
+            refused(json!([seed(), mapped("each", json!([human]))])),
+            PlanError::HumanRouteRepeated {
+                task: "each/gate".into(),
+                block: "each".into()
+            }
+        );
+        assert_eq!(
+            refused(json!([seed(), mapped("each", json!([resumed("a")]))])),
+            PlanError::SessionInMap {
+                task: "each/a".into(),
+                block: "each".into()
+            }
+        );
+        assert_eq!(
+            refused(json!([with(
+                block(
+                    "iso",
+                    &[],
+                    json!([block("inner", &[], json!([resumed("a")]))])
+                ),
+                json!({"isolation": "worktree"})
+            )])),
+            PlanError::SessionWithIsolation {
+                task: "iso/inner/a".into(),
+                session: "s".into()
+            }
+        );
+        let (tasks, error) = located(json!([
+            resumed("w"),
+            block("search", &[], json!([resumed("a")]))
+        ]));
+        assert_eq!(
+            error,
+            PlanError::SessionAcrossLists {
+                session: "s".into(),
+                first: "w".into(),
+                second: "search/a".into()
+            }
+        );
+        assert_eq!(tasks, [TaskName::from("search/a")]);
+    }
+
+    #[test]
+    fn an_optional_dependency_inside_a_block_follows_what_may_not_be_taken() {
+        let base = [
+            with(
+                command("seed", &[]),
+                json!({"emits": {"ok": ["yes", "no"]}}),
+            ),
+            json!({
+                "name": "gate",
+                "kind": "route",
+                "depends_on": ["seed"],
+                "decider": {"kind": "output", "task": "seed"},
+                "questions": {"ok": {"instructions": "Ship?", "type": "noul"}},
+            }),
+            with(
+                command("fix", &["gate"]),
+                json!({"when": {"task": "gate", "question": "ok", "is": ["yes"]}}),
+            ),
+            with(
+                command("punt", &["gate"]),
+                json!({"when": {"task": "gate", "question": "ok", "is": ["no"]}}),
+            ),
+        ];
+        let with_join = |join: &str| {
+            let mut tasks = base.to_vec();
+            tasks.push(with(
+                block(
+                    "search",
+                    &["fix"],
+                    json!([with(command("a", &["fix"]), json!({"optional": ["fix"]}))]),
+                ),
+                json!({"join": join}),
+            ));
+            Value::Array(tasks)
+        };
+        plan(with_join("settled")).validate().unwrap();
+        assert_eq!(
+            refused(with_join("all")),
+            PlanError::OptionalNeverNotTaken {
+                task: "search/a".into(),
+                dependency: "fix".into()
             }
         );
     }

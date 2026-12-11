@@ -31,7 +31,7 @@ fn a_required_task_the_cost_ceiling_blocks_leaves_work_that_cannot_spend_running
 
 #[test]
 fn a_ceiling_reached_after_a_short_circuit_does_not_change_how_the_run_ended() {
-    let spending_epilogue = |name: &str| Task {
+    let ep = |name: &str| Task {
         stage: Stage::Epilogue,
         ..agent(name, &[], "any", true)
     };
@@ -39,8 +39,8 @@ fn a_ceiling_reached_after_a_short_circuit_does_not_change_how_the_run_ended() {
         vec![
             task("check", &[], "any", true),
             agent("explore", &["check"], "any", true),
-            spending_epilogue("report"),
-            spending_epilogue("notify"),
+            ep("report"),
+            ep("notify"),
         ],
         0.1,
     );

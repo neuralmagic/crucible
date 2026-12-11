@@ -231,10 +231,11 @@ impl TryFrom<PredicateRepr> for Predicate {
 
 #[cfg(test)]
 mod tests {
-    use crate::plan::ir::predicate::{FieldPredicate, PredValue, Predicate};
-    use crate::plan::ir::{OutputField, When};
     use crucible_contract::decision::{Label, QuestionId};
     use serde_json::json;
+
+    use crate::plan::ir::predicate::{FieldPredicate, PredValue, Predicate};
+    use crate::plan::ir::{OutputField, When};
 
     fn route() -> When {
         When {
@@ -254,34 +255,18 @@ mod tests {
     }
 
     #[test]
-    fn a_route_predicate_serializes_as_the_when_it_holds() {
-        let when = route();
-        assert_eq!(
-            serde_json::to_string(&Predicate::Route(when.clone())).unwrap(),
-            serde_json::to_string(&when).unwrap()
-        );
-        let any = When {
-            any_option: true,
-            ..route()
-        };
-        assert_eq!(
-            serde_json::to_string(&Predicate::Route(any.clone())).unwrap(),
-            serde_json::to_string(&any).unwrap()
-        );
-    }
-
-    #[test]
     fn both_forms_round_trip_through_json_and_toml() {
         #[derive(serde::Serialize, serde::Deserialize)]
         struct Holder {
             when: Predicate,
         }
+        let any = When {
+            any_option: true,
+            ..route()
+        };
         for when in [
             Predicate::Route(route()),
-            Predicate::Route(When {
-                any_option: true,
-                ..route()
-            }),
+            Predicate::Route(any),
             Predicate::Field(field(Vec::new())),
             Predicate::Field(field(vec![
                 PredValue::Text("a".into()),
@@ -289,6 +274,9 @@ mod tests {
             ])),
         ] {
             let json = serde_json::to_string(&when).unwrap();
+            if let Predicate::Route(inner) = &when {
+                assert_eq!(json, serde_json::to_string(inner).unwrap());
+            }
             assert_eq!(serde_json::from_str::<Predicate>(&json).unwrap(), when);
             let toml = toml::to_string(&Holder { when: when.clone() }).unwrap();
             assert_eq!(
@@ -304,82 +292,61 @@ mod tests {
     }
 
     #[test]
-    fn a_predicate_naming_both_or_neither_form_does_not_parse() {
-        let both = json!({"task": "gate", "question": "area", "field": "go", "is": ["a"]});
-        let error = serde_json::from_value::<Predicate>(both).unwrap_err();
-        assert!(error.to_string().contains("both"), "{error}");
-        let neither = json!({"task": "gate", "is": ["a"]});
-        let error = serde_json::from_value::<Predicate>(neither).unwrap_err();
-        assert!(error.to_string().contains("neither"), "{error}");
-    }
-
-    #[test]
-    fn a_route_predicate_needs_labels_and_takes_no_booleans() {
-        let missing = json!({"task": "gate", "question": "area"});
-        assert!(
-            serde_json::from_value::<Predicate>(missing)
+    fn malformed_predicates_are_refused() {
+        for (raw, needle) in [
+            (
+                json!({"task": "gate", "question": "area", "field": "go", "is": ["a"]}),
+                "both",
+            ),
+            (json!({"task": "gate", "is": ["a"]}), "neither"),
+            (json!({"task": "gate", "question": "area"}), "`is`"),
+            (
+                json!({"task": "gate", "question": "area", "is": [true]}),
+                "labels",
+            ),
+            (
+                json!({"task": "gate", "question": "area", "is": ["Not A Label"]}),
+                "",
+            ),
+            (
+                json!({"task": "decide", "field": "go", "any_option": true}),
+                "any_option",
+            ),
+        ] {
+            let err = serde_json::from_value::<Predicate>(raw)
                 .unwrap_err()
-                .to_string()
-                .contains("`is`")
-        );
-        let boolean = json!({"task": "gate", "question": "area", "is": [true]});
-        assert!(serde_json::from_value::<Predicate>(boolean).is_err());
-        let bad_label = json!({"task": "gate", "question": "area", "is": ["Not A Label"]});
-        assert!(serde_json::from_value::<Predicate>(bad_label).is_err());
+                .to_string();
+            assert!(err.contains(needle), "{err}");
+        }
     }
 
     #[test]
-    fn a_field_predicate_takes_no_any_option() {
-        let any = json!({"task": "decide", "field": "go", "any_option": true});
-        assert!(
-            serde_json::from_value::<Predicate>(any)
-                .unwrap_err()
-                .to_string()
-                .contains("any_option")
-        );
-    }
-
-    #[test]
-    fn a_field_predicate_without_values_holds_on_true_only() {
-        let p = field(Vec::new());
-        assert!(p.holds(Some(&json!({"go": true}))));
-        for output in [
+    fn field_predicate_holds_only_on_matching_typed_values() {
+        let truthy = field(Vec::new());
+        assert!(truthy.holds(Some(&json!({"go": true}))));
+        assert!(!truthy.holds(None));
+        for out in [
             json!({"go": false}),
             json!({"go": "true"}),
             json!({"go": 1}),
             json!({"other": true}),
         ] {
-            assert!(!p.holds(Some(&output)), "{output}");
+            assert!(!truthy.holds(Some(&out)), "{out}");
         }
-        assert!(!p.holds(None));
-    }
-
-    #[test]
-    fn a_field_predicate_with_values_holds_on_an_equal_value_of_the_same_type() {
-        let p = field(vec![PredValue::Text("fast".into()), PredValue::Bool(false)]);
-        assert!(p.holds(Some(&json!({"go": "fast"}))));
-        assert!(p.holds(Some(&json!({"go": false}))));
-        for output in [
+        let valued = field(vec![PredValue::Text("fast".into()), PredValue::Bool(false)]);
+        assert!(valued.holds(Some(&json!({"go": "fast"}))));
+        assert!(valued.holds(Some(&json!({"go": false}))));
+        for out in [
             json!({"go": "slow"}),
             json!({"go": true}),
             json!({"go": "false"}),
             json!({"go": null}),
             json!({}),
         ] {
-            assert!(!p.holds(Some(&output)), "{output}");
+            assert!(!valued.holds(Some(&out)), "{out}");
         }
-    }
-
-    #[test]
-    fn display_writes_the_admitted_plan_form() {
-        assert_eq!(field(Vec::new()).to_string(), "decide.go");
-        assert_eq!(
-            field(vec![PredValue::Text("a".into()), PredValue::Bool(true)]).to_string(),
-            "decide.go in a|true"
-        );
-        assert_eq!(Predicate::Route(route()).to_string(), route().to_string());
-        assert_eq!(Predicate::Route(route()).task().0, "gate");
-        assert_eq!(Predicate::Field(field(Vec::new())).task().0, "decide");
+        assert_eq!(truthy.to_string(), "decide.go");
+        assert_eq!(valued.to_string(), "decide.go in fast|false");
     }
 
     #[test]

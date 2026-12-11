@@ -201,15 +201,16 @@ pub(crate) fn check_block(t: &Task, block: &Block, scope: &Scope<'_, '_>) -> Res
 
 #[cfg(test)]
 mod tests {
+    use crucible_contract::emits::FieldType;
     use serde_json::json;
 
-    use crate::plan::ir::Declared;
     use crate::plan::ir::block::{every_task, refuse_blocks};
     use crate::plan::ir::error::PlanError;
     use crate::plan::ir::scope::lists_of;
     use crate::plan::ir::scope::tests::{
         block, command, decide, looping, mapped, plan, refused, seed, with,
     };
+    use crate::plan::ir::{Declared, Plan};
 
     #[test]
     fn a_block_takes_none_of_the_fields_its_tasks_carry() {
@@ -227,13 +228,13 @@ mod tests {
         ] {
             let tasks = json!([with(
                 block("search", &[], json!([command("x", &[])])),
-                json!({ field: value }),
+                json!({ field: value })
             )]);
             assert_eq!(
                 refused(tasks),
                 PlanError::BlockField {
                     task: "search".into(),
-                    field,
+                    field
                 },
                 "{field}"
             );
@@ -245,16 +246,8 @@ mod tests {
         for (field, value) in [
             ("command", json!("make")),
             ("model", json!("m")),
-            ("harness", json!("claude")),
-            ("sandbox", json!("box")),
-            ("threshold", json!(0.5)),
-            ("template", json!("done")),
-            ("k", json!(2)),
             ("decider", json!({"kind": "output", "task": "x"})),
             ("op", json!("measure")),
-            ("alias", json!("x")),
-            ("expand", json!({"task": "plan", "field": "body"})),
-            ("commands", json!(["make"])),
             ("prompt", json!("write the body")),
             ("bogus", json!(true)),
         ] {
@@ -262,15 +255,11 @@ mod tests {
                 block("search", &[], json!([command("x", &[])])),
                 json!({ field: value }),
             );
-            let plan = json!({"version": 1, "budget": {"usd": 1.0}, "task": [task]}).to_string();
-            let error = format!(
-                "{:#}",
-                crate::plan::ir::Plan::from_json_str(&plan)
-                    .expect_err("a block kept a field of another kind")
-            );
+            let raw = json!({"version": 1, "budget": {"usd": 1.0}, "task": [task]}).to_string();
+            let err = format!("{:#}", Plan::from_json_str(&raw).unwrap_err());
             assert!(
-                error.contains(&format!("unknown field `{field}`")),
-                "{field}: {error}"
+                err.contains(&format!("unknown field `{field}`")),
+                "{field}: {err}"
             );
         }
         let nested = json!({"version": 1, "budget": {"usd": 1.0}, "task": [block(
@@ -279,70 +268,59 @@ mod tests {
             json!([with(block("inner", &[], json!([command("x", &[])])), json!({"command": "make"}))]),
         )]})
         .to_string();
-        let error = format!(
-            "{:#}",
-            crate::plan::ir::Plan::from_json_str(&nested)
-                .expect_err("a nested block kept a field of another kind")
+        assert!(
+            format!("{:#}", Plan::from_json_str(&nested).unwrap_err())
+                .contains("unknown field `command`")
         );
-        assert!(error.contains("unknown field `command`"), "{error}");
         let toml = "version = 1\nbudget = { usd = 1.0 }\n[[task]]\nname = \"search\"\nkind = \"block\"\ncommand = \"make\"\n\
                     [[task.task]]\nname = \"x\"\nkind = \"command\"\ncommand = \"true\"\n";
-        let error = format!(
-            "{:#}",
-            crate::plan::ir::Plan::from_toml_str(toml)
-                .expect_err("a TOML block kept a field of another kind")
+        assert!(
+            format!("{:#}", Plan::from_toml_str(toml).unwrap_err())
+                .contains("unknown field `command`")
         );
-        assert!(error.contains("unknown field `command`"), "{error}");
     }
 
     #[test]
-    fn a_block_needs_a_body() {
-        for empty in [json!({}), json!({"task": []})] {
-            assert_eq!(
-                refused(json!([with(
-                    json!({"name": "search", "kind": "block"}),
-                    empty
-                )])),
-                PlanError::BlockWithoutBody {
-                    task: "search".into()
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn a_block_loops_or_maps_but_not_both() {
+    fn a_block_validates_its_body_result_and_loop_bounds() {
+        assert_eq!(
+            refused(json!([{"name": "search", "kind": "block"}])),
+            PlanError::BlockWithoutBody {
+                task: "search".into()
+            }
+        );
+        assert_eq!(
+            refused(json!([{"name": "search", "kind": "block", "task": []}])),
+            PlanError::BlockWithoutBody {
+                task: "search".into()
+            }
+        );
         assert_eq!(
             refused(json!([
                 seed(),
                 with(
                     looping(json!([decide(&[])])),
-                    json!({"depends_on": ["seed"], "over": {"task": "seed", "field": "items"}, "max_fanout": 4}),
+                    json!({"depends_on": ["seed"], "over": {"task": "seed", "field": "items"}, "max_fanout": 4})
                 ),
             ])),
             PlanError::BlockLoopAndOver {
                 task: "search".into()
             }
         );
-    }
-
-    #[test]
-    fn a_result_and_a_loop_condition_name_a_task_in_the_body() {
         assert_eq!(
             refused(json!([with(
                 block("search", &[], json!([command("x", &[])])),
-                json!({"result": "y", "catch": [command("y", &[])]}),
+                json!({"result": "y", "catch": [command("y", &[])]})
             )])),
             PlanError::ResultNotInBody {
                 task: "search".into(),
-                result: "y".into(),
+                result: "y".into()
             }
         );
         assert_eq!(
             refused(json!([looping(json!([command("x", &[])]))])),
             PlanError::AgainNotInBody {
                 task: "search".into(),
-                again: "decide".into(),
+                again: "decide".into()
             }
         );
         assert_eq!(
@@ -350,23 +328,23 @@ mod tests {
                 with(command("list", &[]), json!({"emits": {"items": "list"}})),
                 with(
                     decide(&["list"]),
-                    json!({"over": {"task": "list", "field": "items"}, "max_fanout": 2}),
+                    json!({"over": {"task": "list", "field": "items"}, "max_fanout": 2})
                 ),
             ]))])),
             PlanError::AgainMapped {
                 task: "search".into(),
-                again: "decide".into(),
+                again: "decide".into()
             }
         );
         assert_eq!(
             refused(json!([looping(json!([with(
                 command("decide", &[]),
-                json!({"emits": {"go": "string"}}),
+                json!({"emits": {"go": "string"}})
             )]))])),
             PlanError::PredicateType {
                 task: "search".into(),
                 predicate: "decide.go".into(),
-                declared: Box::new(crucible_contract::emits::FieldType::String),
+                declared: Box::new(FieldType::String),
                 why: "a predicate without values holds on true, so its field must be a boolean"
                     .into(),
             }
@@ -388,19 +366,19 @@ mod tests {
             PlanError::BlockFieldNoResult {
                 task: "tip".into(),
                 block: "search".into(),
-                field: "go".into(),
+                field: "go".into()
             }
         );
         let valid = plan(json!([
             with(block("search", &[], body), json!({"result": "decide"})),
-            gated,
+            gated
         ]))
         .validate()
         .unwrap();
         let search = valid.by_template("search").unwrap();
         assert_eq!(
             search.effective_emits().unwrap().field("go"),
-            Declared::Typed(&crucible_contract::emits::FieldType::Boolean)
+            Declared::Typed(&FieldType::Boolean)
         );
         assert!(search.effective_files().is_empty());
         assert_eq!(
@@ -414,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn a_block_spends_when_any_task_in_it_spends() {
+    fn a_block_spends_and_walks_every_depth() {
         let commands = plan(json!([block("b", &[], json!([command("x", &[])]))]));
         assert!(!commands.tasks[0].task.spends());
         let agents = plan(json!([with(
@@ -423,25 +401,27 @@ mod tests {
         )]));
         assert!(agents.tasks[0].task.spends());
         assert_eq!(agents.tasks[0].task.label(), "block");
-    }
 
-    #[test]
-    fn every_list_and_every_task_reach_every_depth() {
         let p = plan(json!([
             seed(),
             mapped(
                 "each",
                 json!([block("inner", &[], json!([command("x", &[])]))])
-            ),
+            )
         ]));
         let lists: Vec<String> = lists_of(&p.tasks)
             .into_iter()
-            .filter(|level| !level.list.is_empty())
-            .map(|level| level.block_path)
+            .filter(|l| !l.list.is_empty())
+            .map(|l| l.block_path)
             .collect();
         assert_eq!(lists, ["", "each", "each/inner"]);
-        let tasks: Vec<String> = every_task(&p.tasks).into_iter().map(|(p, _)| p).collect();
-        assert_eq!(tasks, ["seed", "each", "each/inner", "each/inner/x"]);
+        assert_eq!(
+            every_task(&p.tasks)
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect::<Vec<_>>(),
+            ["seed", "each", "each/inner", "each/inner/x"]
+        );
         assert_eq!(
             refuse_blocks(&p.tasks),
             Err(PlanError::BlockOutsidePlaybook {

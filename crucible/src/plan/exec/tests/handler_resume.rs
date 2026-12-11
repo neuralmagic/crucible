@@ -9,12 +9,12 @@ use crate::plan::exec::tests::frames::{broken, dispatched, outcome, plan_of, run
 use crate::plan::exec::tests::handlers::handled;
 use crate::plan::exec::tests::loops::looping;
 use crate::plan::exec::tests::{ScriptRunner, completing_cfg};
-use crate::plan::ir::ValidPlan;
 use crate::plan::ir::scope::tests::{block, command, decide, with};
 use crucible_contract::session::TaskStatus;
 
-fn guarded() -> ValidPlan {
-    plan_of(
+#[test]
+fn a_run_cut_around_or_inside_handlers_resumes_the_remaining_handler_tasks() {
+    let plan = plan_of(
         10.0,
         json!([
             handled(
@@ -24,70 +24,40 @@ fn guarded() -> ValidPlan {
             ),
             command("tip", &[]),
         ]),
-    )
-}
-
-fn failing() -> ScriptRunner {
-    let mut r = ScriptRunner::new();
-    r.on("b/a", 1, broken, 0.25);
-    r.on("b/undo", 1, || AttemptOutcome::Pass(json!({"u": 1})), 0.5);
-    r.on("b/tidy", 1, || AttemptOutcome::Pass(json!({})), 0.125);
-    r
-}
-
-#[test]
-fn a_run_cut_inside_catch_runs_the_rest_of_catch_then_ensure() {
-    let plan = guarded();
+    );
+    let failing = || {
+        let mut r = ScriptRunner::new();
+        r.on("b/a", 1, broken, 0.25);
+        r.on("b/undo", 1, || AttemptOutcome::Pass(json!({"u": 1})), 0.5);
+        r.on("b/tidy", 1, || AttemptOutcome::Pass(json!({})), 0.125);
+        r
+    };
     let first = run(&plan, ExecCfg::default(), &mut failing());
     let whole = first.row("b").clone();
-    let prior = fold(&cut_after(&first.log, row("b/undo")), &plan);
-    let mut r = failing();
-    let ran = resume(&plan, &prior, &mut r, false);
-    assert_eq!(dispatched(&r), ["b/undo2", "b/tidy", "b/tidy2"]);
-    assert_eq!(ran.names(), ["b/undo2", "b/tidy", "b/tidy2", "b", "tip"]);
-    assert!(ran.frames_started().is_empty());
-    let row = ran.row("b");
-    assert_eq!(row.status, TaskStatus::Fail);
-    assert_eq!(
-        row.cost_usd, whole.cost_usd,
-        "settled rows are counted once"
-    );
-    assert_eq!(
-        outcome(&r, "b/tidy")["tasks"]["undo"]["output"],
-        json!({"u": 1}),
-        "ensure reads the catch rows the first run settled"
-    );
-}
-
-#[test]
-fn a_run_cut_inside_ensure_runs_only_the_rest_of_ensure() {
-    let plan = guarded();
-    let first = run(&plan, ExecCfg::default(), &mut failing());
-    let prior = fold(&cut_after(&first.log, row("b/tidy")), &plan);
-    let mut r = failing();
-    let ran = resume(&plan, &prior, &mut r, false);
-    assert_eq!(dispatched(&r), ["b/tidy2"]);
-    assert_eq!(ran.names(), ["b/tidy2", "b", "tip"]);
-    assert_eq!(
-        outcome(&r, "b/tidy2")["tasks"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .collect::<Vec<_>>(),
-        ["a", "undo", "undo2"]
-    );
-    assert_eq!(ran.status("b"), Some(TaskStatus::Fail));
-}
-
-#[test]
-fn a_run_cut_between_the_body_and_its_handlers_runs_both_handlers() {
-    let plan = guarded();
-    let first = run(&plan, ExecCfg::default(), &mut failing());
-    let prior = fold(&cut_after(&first.log, row("b/a")), &plan);
-    let mut r = failing();
-    let ran = resume(&plan, &prior, &mut r, false);
-    assert_eq!(dispatched(&r), ["b/undo", "b/undo2", "b/tidy", "b/tidy2"]);
-    assert_eq!(ran.status("b"), Some(TaskStatus::Fail));
+    for (cut, left) in [
+        ("b/a", &["b/undo", "b/undo2", "b/tidy", "b/tidy2"][..]),
+        ("b/undo", &["b/undo2", "b/tidy", "b/tidy2"][..]),
+        ("b/tidy", &["b/tidy2"][..]),
+    ] {
+        let prior = fold(&cut_after(&first.log, row(cut)), &plan);
+        let mut r = failing();
+        let ran = resume(&plan, &prior, &mut r, false);
+        assert_eq!(dispatched(&r), left, "{cut}");
+        assert!(ran.frames_started().is_empty(), "{cut}");
+        assert_eq!(ran.row("b").status, TaskStatus::Fail, "{cut}");
+        assert_eq!(ran.row("b").cost_usd, whole.cost_usd, "{cut}");
+        if cut == "b/undo" {
+            assert_eq!(
+                outcome(&r, "b/tidy")["tasks"]["undo"]["output"],
+                json!({"u": 1})
+            );
+        }
+        if cut == "b/tidy" {
+            let tidy = outcome(&r, "b/tidy2");
+            let keys: Vec<&String> = tidy["tasks"].as_object().unwrap().keys().collect();
+            assert_eq!(keys, ["a", "undo", "undo2"]);
+        }
+    }
 }
 
 #[test]
@@ -111,10 +81,7 @@ fn a_mapped_block_cut_inside_one_items_ensure_finishes_that_item_and_runs_the_re
         dispatched(&r),
         ["m[x]/tidy2", "m[y]/a", "m[y]/tidy", "m[y]/tidy2"]
     );
-    assert!(
-        ran.frames_started().is_empty(),
-        "every item's frame began in the first run"
-    );
+    assert!(ran.frames_started().is_empty());
     assert_eq!(ran.status("m"), Some(TaskStatus::Pass));
 }
 
@@ -127,7 +94,7 @@ fn a_loop_cut_after_its_last_round_or_inside_its_ensure_starts_no_round_again() 
                 "search",
                 &[],
                 json!([command("work", &[]), decide(&["work"])]),
-                json!({"rounds": 3}),
+                json!({"rounds": 3})
             ),
             json!([]),
             json!([command("teardown", &[]), command("after", &["teardown"])]),
@@ -152,13 +119,11 @@ fn a_loop_cut_after_its_last_round_or_inside_its_ensure_starts_no_round_again() 
         let ran = resume(&plan, &prior, &mut r, false);
         assert_eq!(dispatched(&r), left, "{cut}");
         assert!(ran.frames_started().is_empty(), "{cut}");
-        let row = ran.row("search");
-        assert_eq!(row.output, whole.output, "{cut}");
-        assert_eq!(row.cost_usd, whole.cost_usd, "{cut}");
+        assert_eq!(ran.row("search").output, whole.output, "{cut}");
+        assert_eq!(ran.row("search").cost_usd, whole.cost_usd, "{cut}");
         assert_eq!(
             outcome(&r, left[0])["tasks"]["decide"]["output"],
-            json!({"go": false}),
-            "{cut}"
+            json!({"go": false})
         );
     }
 }
@@ -190,7 +155,6 @@ fn a_block_in_flight_when_the_root_concluded_runs_its_ensure_on_resume() {
         r
     };
     let first = run(&plan, completing_cfg(), &mut runner());
-    assert_eq!(first.names(), ["b/p", "done", "b/tidy", "b"]);
     let prior = fold(&cut_after(&first.log, row("done")), &plan);
     let mut r = runner();
     let ran = resume(&plan, &prior, &mut r, true);

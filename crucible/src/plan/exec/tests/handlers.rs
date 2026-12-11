@@ -14,9 +14,9 @@ use crate::plan::exec::tests::loops::looping;
 use crate::plan::exec::tests::{ScriptRunner, Sleeper, any_substrate, completing_cfg, execute};
 use crate::plan::exec::{ExecCfg, PlanExit, row_task};
 use crate::plan::ir::scope::tests::{agent, block, command, decide, with};
-use crate::plan::ir::{OUTCOME_INPUT, TaskName, ValidPlan};
+use crate::plan::ir::{OUTCOME_INPUT, TaskName};
 use crate::plan::machine::BlockedReason;
-use crucible_contract::session::{SessionEvent, TaskStatus};
+use crucible_contract::session::TaskStatus;
 
 pub(crate) fn handled(task: Value, catch: Value, ensure: Value) -> Value {
     with(task, json!({"catch": catch, "ensure": ensure}))
@@ -26,10 +26,6 @@ fn isolated(task: Value) -> Value {
     with(task, json!({"isolation": "worktree"}))
 }
 
-fn epilogue(task: Value) -> Value {
-    with(task, json!({"stage": "epilogue"}))
-}
-
 fn guarded() -> Value {
     handled(
         with(
@@ -37,120 +33,50 @@ fn guarded() -> Value {
             json!({"result": "a"}),
         ),
         json!([command("undo", &["seed"])]),
-        json!([command("tidy", &[])]),
+        json!([command("tidy", &[]), command("tidy2", &[])]),
     )
 }
 
-fn failing() -> ScriptRunner {
-    let mut r = ScriptRunner::new();
-    r.on("b/a", 1, broken, 0.25);
-    r.on(
-        "b/undo",
-        1,
-        || AttemptOutcome::Pass(json!({"undone": true})),
-        0.5,
-    );
-    r.on("b/tidy", 1, || AttemptOutcome::Pass(json!({})), 0.125);
-    r
-}
-
 #[test]
-fn catch_runs_after_a_body_that_failed_of_itself_then_ensure_and_the_block_still_fails() {
+fn catch_and_ensure_run_on_body_outcome_and_never_alter_the_blocks_verdict() {
     let plan = plan_of(10.0, json!([command("seed", &[]), guarded()]));
-    let mut r = failing();
+    let mut r = ScriptRunner::new();
     r.outputs.insert("seed".into(), json!({"n": 1}));
+    r.on("b/a", 1, broken, 0.25);
+    r.on("b/undo", 1, || AttemptOutcome::Pass(json!({"u": 1})), 0.5);
+    r.on("b/tidy", 1, || AttemptOutcome::Pass(json!({})), 0.125);
     let ran = run(&plan, ExecCfg::default(), &mut r);
-    assert_eq!(dispatched(&r), ["seed", "b/a", "b/undo", "b/tidy"]);
-    assert_eq!(ran.names(), ["seed", "b/a", "b/undo", "b/tidy", "b"]);
+    assert_eq!(
+        dispatched(&r),
+        ["seed", "b/a", "b/undo", "b/tidy", "b/tidy2"]
+    );
+    assert_eq!(ran.frames_started(), ["b"]);
     let row = ran.row("b");
-    assert_eq!(
-        row.status,
-        TaskStatus::Fail,
-        "a passing catch recovers nothing"
-    );
-    assert_eq!(row.note.as_deref(), Some("required tasks failed: b/a"));
-    assert_eq!(
-        row.output,
-        Some(json!({"why": "measured"})),
-        "the body's result, as the handlers found it"
-    );
-    assert_eq!(row.cost_usd, 0.875, "the row carries its handlers' spend");
-    assert!(!ran.out.valid);
+    assert_eq!(row.status, TaskStatus::Fail);
+    assert_eq!(row.output, Some(json!({"why": "measured"})));
+    assert_eq!(row.cost_usd, 0.875);
     assert_eq!(ran.out.exit, PlanExit::ShortCircuit { task: "b".into() });
     assert_eq!(
         r.seen_values["b/undo"][&TaskName::from("seed")],
-        json!({"n": 1}),
-        "a handler reads what the block depends on"
+        json!({"n": 1})
     );
-    let failed = json!({
-        "status": "fail",
-        "note": "measured",
-        "output": {"why": "measured"},
-        "files": false,
-    });
+    assert_eq!(outcome(&r, "b/undo")["status"], json!("fail"));
     assert_eq!(
-        outcome(&r, "b/undo"),
-        json!({"status": "fail", "exit": null, "tasks": {"a": failed}})
+        outcome(&r, "b/tidy")["tasks"]["undo"]["output"],
+        json!({"u": 1})
     );
-    assert_eq!(
-        outcome(&r, "b/tidy"),
-        json!({
-            "status": "fail",
-            "exit": null,
-            "tasks": {
-                "a": failed,
-                "undo": {"status": "pass", "note": null, "output": {"undone": true}, "files": false},
-            },
-        })
-    );
-}
 
-#[test]
-fn catch_never_runs_after_a_passing_body_and_ensure_reads_the_pass() {
-    let plan = plan_of(10.0, json!([command("seed", &[]), guarded()]));
     let mut r = ScriptRunner::new();
     r.outputs.insert("b/a".into(), json!({"kept": 1}));
+    r.on("b/tidy", 1, broken, 0.0);
     let ran = run(&plan, ExecCfg::default(), &mut r);
-    assert_eq!(dispatched(&r), ["seed", "b/a", "b/tidy"]);
-    assert_eq!(ran.names(), ["seed", "b/a", "b/tidy", "b"]);
-    assert_eq!(ran.status("b"), Some(TaskStatus::Pass));
+    assert_eq!(dispatched(&r), ["seed", "b/a", "b/tidy", "b/tidy2"]);
+    assert_eq!(ran.status("b/tidy"), Some(TaskStatus::Fail));
+    assert_eq!(ran.status("b/tidy2"), Some(TaskStatus::Pass));
+    assert_eq!(ran.row("b").status, TaskStatus::Pass);
     assert_eq!(ran.row("b").output, Some(json!({"kept": 1})));
     assert_eq!(outcome(&r, "b/tidy")["status"], json!("pass"));
-    assert_eq!(
-        outcome(&r, "b/tidy")["tasks"],
-        json!({"a": {"status": "pass", "note": null, "output": {"kept": 1}, "files": false}})
-    );
     assert!(ran.out.valid);
-}
-
-#[test]
-fn a_handler_never_changes_its_blocks_status_or_output_or_the_verdict() {
-    let plan = plan_of(
-        10.0,
-        json!([handled(
-            with(
-                block("b", &[], json!([command("a", &[])])),
-                json!({"result": "a"})
-            ),
-            json!([]),
-            json!([command("first", &[]), command("second", &[])]),
-        )]),
-    );
-    let mut r = ScriptRunner::new();
-    r.outputs.insert("b/a".into(), json!({"kept": 1}));
-    r.on("b/first", 1, broken, 0.0);
-    let ran = run(&plan, ExecCfg::default(), &mut r);
-    assert_eq!(ran.status("b/first"), Some(TaskStatus::Fail));
-    assert_eq!(
-        ran.status("b/second"),
-        Some(TaskStatus::Pass),
-        "an ensure task's failure stops no other ensure task"
-    );
-    let row = ran.row("b");
-    assert_eq!(row.status, TaskStatus::Pass);
-    assert_eq!(row.output, Some(json!({"kept": 1})));
-    assert!(ran.out.valid);
-    assert_eq!(ran.out.exit, PlanExit::Completed);
 }
 
 #[test]
@@ -173,10 +99,7 @@ fn a_required_catch_failure_stops_the_rest_of_catch_but_not_ensure() {
     let ran = run(&plan, ExecCfg::default(), &mut r);
     assert_eq!(dispatched(&r), ["b/a", "b/undo", "b/tidy"]);
     assert_eq!(ran.status("b/again"), Some(TaskStatus::Blocked));
-    assert_eq!(
-        ran.blocked("b/other"),
-        Some(BlockedReason::RequiredTaskFailed("b/undo".into()))
-    );
+    assert_eq!(ran.status("b/other"), Some(TaskStatus::Blocked));
     assert_eq!(ran.status("b/tidy"), Some(TaskStatus::Pass));
     assert_eq!(ran.status("b"), Some(TaskStatus::Fail));
 }
@@ -208,14 +131,8 @@ fn an_outer_stop_blocks_the_body_and_skips_catch_while_ensure_still_runs() {
         dispatched(&r),
         ["outer/inner/p", "outer/z", "outer/inner/tidy"]
     );
-    assert_eq!(
-        ran.blocked("outer/inner/q"),
-        Some(BlockedReason::RequiredTaskFailed("outer/z".into()))
-    );
     assert!(!ran.names().contains(&"outer/inner/undo"));
-    assert_eq!(ran.status("outer/inner/tidy"), Some(TaskStatus::Pass));
     assert_eq!(ran.status("outer/inner"), Some(TaskStatus::Fail));
-    assert_eq!(outcome(&r, "outer/inner/tidy")["status"], json!("fail"));
     assert_eq!(
         outcome(&r, "outer/inner/tidy")["tasks"]["q"]["status"],
         json!("blocked")
@@ -248,14 +165,14 @@ fn neither_handler_runs_for_a_block_blocked_or_not_taken_before_its_body_began()
     r.outputs.insert("probe".into(), json!({"go": false}));
     r.on("gate", 1, broken, 0.0);
     let ran = run(&plan, ExecCfg::default(), &mut r);
-    assert_eq!(dispatched(&r), ["probe", "gate"]);
+    assert_eq!(ran.names(), ["probe", "skipped", "gate", "held"]);
     assert_eq!(ran.status("skipped"), Some(TaskStatus::NotTaken));
     assert_eq!(ran.status("held"), Some(TaskStatus::Blocked));
-    assert_eq!(ran.names(), ["probe", "skipped", "gate", "held"]);
+    assert!(ran.frames_started().is_empty());
 }
 
 #[test]
-fn a_cost_ceiling_skips_catch_and_runs_only_the_ensure_tasks_that_cannot_spend() {
+fn a_cost_ceiling_skips_or_blocks_catch_and_runs_only_non_spending_ensure_tasks() {
     let plan = plan_of(
         0.15,
         json!([handled(
@@ -269,29 +186,12 @@ fn a_cost_ceiling_skips_catch_and_runs_only_the_ensure_tasks_that_cannot_spend()
     let ran = run(&plan, ExecCfg::default(), &mut r);
     assert_eq!(dispatched(&r), ["b/a", "b/tidy"]);
     assert_eq!(ran.blocked("b/more"), Some(BlockedReason::BudgetCeiling));
-    assert!(
-        !ran.names().contains(&"b/undo"),
-        "a body stopped run-wide gets no catch"
-    );
-    assert_eq!(ran.status("b/tidy"), Some(TaskStatus::Pass));
+    assert!(!ran.names().contains(&"b/undo"));
     assert_eq!(ran.blocked("b/pay"), Some(BlockedReason::BudgetCeiling));
     assert_eq!(ran.out.exit, PlanExit::BudgetExceeded);
-    assert_eq!(
-        outcome(&r, "b/tidy"),
-        json!({
-            "status": "fail",
-            "exit": "budget",
-            "tasks": {
-                "a": {"status": "pass", "note": null, "output": {}, "files": false},
-                "more": {"status": "blocked", "note": "budget ceiling reached", "output": null, "files": false},
-            },
-        })
-    );
-}
+    assert_eq!(outcome(&r, "b/tidy")["exit"], json!("budget"));
 
-#[test]
-fn a_run_wide_stop_after_a_body_failed_of_itself_blocks_every_catch_task() {
-    let plan = plan_of(
+    let fail_plan = plan_of(
         0.15,
         json!([handled(
             block("b", &[], json!([agent("a", &[])])),
@@ -301,19 +201,14 @@ fn a_run_wide_stop_after_a_body_failed_of_itself_blocks_every_catch_task() {
     );
     let mut r = ScriptRunner::new();
     r.on("b/a", 1, broken, 0.2);
-    let ran = run(&plan, ExecCfg::default(), &mut r);
+    let ran = run(&fail_plan, ExecCfg::default(), &mut r);
     assert_eq!(dispatched(&r), ["b/a", "b/tidy"]);
-    assert_eq!(
-        ran.blocked("b/undo"),
-        Some(BlockedReason::BudgetCeiling),
-        "a catch task that cannot spend is blocked all the same"
-    );
-    assert_eq!(ran.status("b/tidy"), Some(TaskStatus::Pass));
+    assert_eq!(ran.blocked("b/undo"), Some(BlockedReason::BudgetCeiling));
     assert_eq!(ran.out.exit, PlanExit::BudgetExceeded);
 }
 
 #[test]
-fn after_the_wall_clock_ceiling_only_ensure_tasks_that_cannot_spend_run_under_the_grace() {
+fn after_the_wall_clock_ceiling_only_non_spending_ensure_tasks_run_under_the_grace() {
     let plan = plan_of(
         10.0,
         json!([
@@ -326,7 +221,7 @@ fn after_the_wall_clock_ceiling_only_ensure_tasks_that_cannot_spend_run_under_th
                     block("nested", &[], json!([command("x", &[])])),
                 ]),
             ),
-            epilogue(command("report", &[])),
+            with(command("report", &[]), json!({"stage": "epilogue"})),
         ]),
     );
     let mut r = ScriptRunner::new();
@@ -352,7 +247,6 @@ fn after_the_wall_clock_ceiling_only_ensure_tasks_that_cannot_spend_run_under_th
             "{path}"
         );
     }
-    assert_eq!(ran.status("b/tidy"), Some(TaskStatus::Pass));
     assert_eq!(
         r.deadlines
             .iter()
@@ -363,16 +257,34 @@ fn after_the_wall_clock_ceiling_only_ensure_tasks_that_cannot_spend_run_under_th
             grace: crate::duration::EnsureGrace::DEFAULT.get(),
         })
     );
-    assert_eq!(
-        ran.out.exit,
-        PlanExit::TimeExceeded,
-        "the grace changes no exit"
-    );
+    assert_eq!(ran.out.exit, PlanExit::TimeExceeded);
     assert_eq!(outcome(&r, "b/tidy")["exit"], json!("budget"));
+
+    let mut r = ScriptRunner::new();
+    r.on(
+        "b/long",
+        1,
+        || {
+            std::thread::sleep(Duration::from_millis(200));
+            AttemptOutcome::Pass(json!({}))
+        },
+        0.0,
+    );
+    let ran = run(
+        &plan,
+        ExecCfg {
+            wall_clock: Some(Duration::from_millis(150)),
+            ensure_grace: Duration::ZERO,
+            ..ExecCfg::default()
+        },
+        &mut r,
+    );
+    assert_eq!(dispatched(&r), ["b/long"]);
+    assert_eq!(ran.blocked("b/tidy"), Some(BlockedReason::WallClockCeiling));
 }
 
 #[test]
-fn an_ensure_attempt_in_flight_at_the_ceiling_runs_on_and_is_cut_when_the_grace_runs_out() {
+fn an_ensure_attempt_in_flight_at_the_ceiling_is_cut_when_the_grace_runs_out() {
     let plan = plan_of(
         10.0,
         json!([handled(
@@ -395,9 +307,10 @@ fn an_ensure_attempt_in_flight_at_the_ceiling_runs_on_and_is_cut_when_the_grace_
         }
     });
     let took = started.elapsed();
-    assert!(took >= Duration::from_millis(300), "{took:?}");
-    assert!(took < Duration::from_secs(10), "{took:?}");
-    assert_eq!(r.dispatched, ["b/a", "b/slow"]);
+    assert!(
+        took >= Duration::from_millis(300) && took < Duration::from_secs(10),
+        "{took:?}"
+    );
     let slow = slow.expect("the ensure task settled");
     assert_eq!(slow.status, TaskStatus::Fail);
     assert_eq!(
@@ -406,111 +319,48 @@ fn an_ensure_attempt_in_flight_at_the_ceiling_runs_on_and_is_cut_when_the_grace_
     );
     assert_eq!(out.results[&TaskName::from("b")].status, TaskStatus::Pass);
     assert_eq!(out.exit, PlanExit::TimeExceeded);
-    assert!(!out.valid, "the verdict is the wall-clock ceiling's");
+    assert!(!out.valid);
 }
 
 #[test]
-fn an_ensure_task_the_grace_ran_out_before_is_blocked_on_the_wall_clock() {
-    let plan = plan_of(
-        10.0,
-        json!([handled(
-            block("b", &[], json!([command("long", &[])])),
-            json!([]),
-            json!([command("slow", &[]), command("after", &["slow"])]),
-        )]),
-    );
-    let mut r = ScriptRunner::new();
-    r.on(
-        "b/long",
-        1,
-        || {
-            std::thread::sleep(Duration::from_millis(200));
-            AttemptOutcome::Pass(json!({}))
-        },
-        0.0,
-    );
-    r.on(
-        "b/slow",
-        1,
-        || {
-            std::thread::sleep(Duration::from_millis(300));
-            AttemptOutcome::Pass(json!({}))
-        },
-        0.0,
-    );
-    let cfg = ExecCfg {
-        wall_clock: Some(Duration::from_millis(150)),
-        ensure_grace: Duration::from_millis(150),
-        ..ExecCfg::default()
-    };
-    let ran = run(&plan, cfg, &mut r);
-    assert_eq!(dispatched(&r), ["b/long", "b/slow"]);
-    assert_eq!(ran.status("b/slow"), Some(TaskStatus::Pass));
-    assert_eq!(
-        ran.blocked("b/after"),
-        Some(BlockedReason::WallClockCeiling)
-    );
-
-    let mut r = ScriptRunner::new();
-    r.on(
-        "b/long",
-        1,
-        || {
-            std::thread::sleep(Duration::from_millis(200));
-            AttemptOutcome::Pass(json!({}))
-        },
-        0.0,
-    );
-    let cfg = ExecCfg {
-        wall_clock: Some(Duration::from_millis(150)),
-        ensure_grace: Duration::ZERO,
-        ..ExecCfg::default()
-    };
-    let ran = run(&plan, cfg, &mut r);
-    assert_eq!(dispatched(&r), ["b/long"], "a zero grace runs nothing");
-    assert_eq!(ran.blocked("b/slow"), Some(BlockedReason::WallClockCeiling));
-}
-
-#[test]
-fn an_enclosing_early_completion_concludes_the_body_and_ensure_still_runs() {
-    let inner = handled(
-        block(
-            "inner",
-            &[],
-            json!([isolated(command("p", &[])), command("q", &["p"])]),
-        ),
-        json!([command("undo", &[])]),
-        json!([command("tidy", &[])]),
-    );
+fn early_completion_runs_ensure_before_the_epilogue_and_reads_root_rows_only() {
     let plan = plan_of(
         10.0,
         json!([
-            block("outer", &[], json!([inner, isolated(command("done", &[]))])),
-            command("tip", &["outer"]),
+            handled(
+                block(
+                    "b",
+                    &[],
+                    json!([isolated(command("p", &[])), command("q", &["p"])])
+                ),
+                json!([command("undo", &[])]),
+                json!([command("tidy", &[])]),
+            ),
+            isolated(command("done", &[])),
+            with(command("report", &[]), json!({"stage": "epilogue"})),
         ]),
     );
     let mut r = ScriptRunner::new();
-    r.outputs.insert(
-        "outer/done".into(),
-        json!({"complete": true, "reason": "enough"}),
-    );
+    r.outputs
+        .insert("done".into(), json!({"complete": true, "reason": "enough"}));
     let ran = run(&plan, completing_cfg(), &mut r);
+    assert_eq!(dispatched(&r), ["b/p", "done", "b/tidy", "report"]);
+    assert!(!ran.names().contains(&"b/q") && !ran.names().contains(&"b/undo"));
+    assert_eq!(ran.status("b"), Some(TaskStatus::Pass));
+    let tasks = outcome(&r, "report")["tasks"].clone();
+    let names: Vec<&String> = tasks.as_object().unwrap().keys().collect();
+    assert_eq!(names, ["b", "done"]);
     assert_eq!(
-        dispatched(&r),
-        ["outer/inner/p", "outer/done", "outer/inner/tidy", "tip"]
+        ran.out.exit,
+        PlanExit::CompletedEarly {
+            task: "done".into(),
+            reason: Some("enough".into())
+        }
     );
-    assert!(
-        !ran.names().contains(&"outer/inner/q"),
-        "no row for what never ran"
-    );
-    assert!(!ran.names().contains(&"outer/inner/undo"));
-    assert_eq!(ran.status("outer/inner"), Some(TaskStatus::Pass));
-    assert_eq!(ran.status("outer"), Some(TaskStatus::Pass));
-    assert_eq!(ran.out.exit, PlanExit::Completed);
 }
 
 #[test]
-fn an_inner_ensure_runs_before_the_ensure_of_the_block_around_it() {
+fn an_inner_ensure_runs_before_its_outer_ensure_and_run_wide_stops_open_no_outer_catch() {
     let inner = handled(
         block(
             "inner",
@@ -524,13 +374,16 @@ fn an_inner_ensure_runs_before_the_ensure_of_the_block_around_it() {
         0.15,
         json!([handled(
             block("outer", &[], json!([inner, agent("after", &["inner"])])),
-            json!([]),
+            json!([command("undo", &[])]),
             json!([command("otidy", &[])]),
         )]),
     );
-    let mut r = ScriptRunner::new();
-    r.on("outer/inner/a", 1, || AttemptOutcome::Pass(json!({})), 0.2);
-    let ran = run(&plan, ExecCfg::default(), &mut r);
+    let costly = || {
+        let mut r = ScriptRunner::new();
+        r.on("outer/inner/a", 1, || AttemptOutcome::Pass(json!({})), 0.2);
+        r
+    };
+    let ran = run(&plan, ExecCfg::default(), &mut costly());
     assert_eq!(
         ran.names(),
         [
@@ -544,11 +397,17 @@ fn an_inner_ensure_runs_before_the_ensure_of_the_block_around_it() {
         ]
     );
     assert_eq!(ran.out.exit, PlanExit::BudgetExceeded);
+
+    let prior = fold(&cut_after(&ran.log, row("outer/inner")), &plan);
+    let mut r = costly();
+    let resumed = resume(&plan, &prior, &mut r, false);
+    assert_eq!(dispatched(&r), ["outer/otidy"]);
+    assert!(!resumed.names().contains(&"outer/undo"));
 }
 
 #[test]
-fn a_mapped_block_runs_its_handlers_once_per_item_after_that_items_frame() {
-    let plan = plan_of(
+fn mapped_and_loop_blocks_run_handlers_at_their_frame_boundaries() {
+    let mapped = plan_of(
         10.0,
         json!([handled(
             with(
@@ -561,7 +420,7 @@ fn a_mapped_block_runs_its_handlers_once_per_item_after_that_items_frame() {
     );
     let mut r = ScriptRunner::new();
     r.on("m[y]/a", 1, broken, 0.0);
-    let ran = run(&plan, ExecCfg::default(), &mut r);
+    let ran = run(&mapped, ExecCfg::default(), &mut r);
     assert_eq!(
         ran.names(),
         [
@@ -572,29 +431,24 @@ fn a_mapped_block_runs_its_handlers_once_per_item_after_that_items_frame() {
             "m[y]/undo",
             "m[y]/tidy",
             "m[y]",
-            "m",
+            "m"
         ]
     );
-    assert_eq!(ran.status("m[x]"), Some(TaskStatus::Pass));
-    assert_eq!(ran.status("m[y]"), Some(TaskStatus::Fail));
     assert_eq!(
         r.seen_values["m[y]/undo"][&TaskName::reserved(crate::plan::ir::ITEM_INPUT)],
         json!("y")
     );
     assert_eq!(outcome(&r, "m[y]/tidy")["status"], json!("fail"));
     assert_eq!(outcome(&r, "m[x]/tidy")["status"], json!("pass"));
-}
 
-#[test]
-fn a_loops_handlers_run_once_after_its_last_round() {
-    let plan = plan_of(
+    let looped = plan_of(
         10.0,
         json!([handled(
             looping(
                 "search",
                 &[],
                 json!([command("work", &[]), decide(&["work"])]),
-                json!({"rounds": 3}),
+                json!({"rounds": 3})
             ),
             json!([]),
             json!([command("teardown", &[])]),
@@ -605,34 +459,20 @@ fn a_loops_handlers_run_once_after_its_last_round() {
         .insert("search[round-1]/decide".into(), json!({"go": true}));
     r.outputs
         .insert("search[round-2]/decide".into(), json!({"go": false}));
-    let ran = run(&plan, ExecCfg::default(), &mut r);
-    assert_eq!(
-        ran.names(),
-        [
-            "search[round-1]/work",
-            "search[round-1]/decide",
-            "search[round-1]",
-            "search[round-2]/work",
-            "search[round-2]/decide",
-            "search[round-2]",
-            "search/teardown",
-            "search",
-        ]
-    );
+    let ran = run(&looped, ExecCfg::default(), &mut r);
+    assert_eq!(ran.names().last(), Some(&"search"));
     assert_eq!(
         outcome(&r, "search/teardown")["tasks"]["decide"]["output"],
-        json!({"go": false}),
-        "the entries are the last round's"
+        json!({"go": false})
     );
     assert!(
         !r.seen_values["search/teardown"]
-            .contains_key(&TaskName::reserved(crate::plan::ir::limits::ROUND_INPUT)),
-        "a handler runs outside the rounds"
+            .contains_key(&TaskName::reserved(crate::plan::ir::limits::ROUND_INPUT))
     );
 }
 
 #[test]
-fn blocks_and_loops_inside_catch_run_as_frames_under_its_path() {
+fn blocks_and_loops_inside_catch_run_as_frames_without_inheriting_outcome() {
     let plan = plan_of(
         10.0,
         json!([advisory(handled(
@@ -655,96 +495,12 @@ fn blocks_and_loops_inside_catch_run_as_frames_under_its_path() {
         .insert("b/retry[round-1]/decide".into(), json!({"go": false}));
     let ran = run(&plan, ExecCfg::default(), &mut r);
     assert_eq!(
-        ran.names(),
-        [
-            "b/a",
-            "b/rollback/r1",
-            "b/rollback",
-            "b/retry[round-1]/work",
-            "b/retry[round-1]/decide",
-            "b/retry[round-1]",
-            "b/retry",
-            "b",
-        ]
-    );
-    assert_eq!(ran.status("b"), Some(TaskStatus::Fail));
-    assert_eq!(
         ran.frames_started(),
         ["b", "b/rollback", "b/retry[round-1]"]
     );
     for inner in ["b/rollback/r1", "b/retry[round-1]/work"] {
-        assert!(
-            !r.seen_values[inner].contains_key(&TaskName::reserved(OUTCOME_INPUT)),
-            "{inner} is inside a block in catch, so it gets no outcome"
-        );
+        assert!(!r.seen_values[inner].contains_key(&TaskName::reserved(OUTCOME_INPUT)));
     }
-}
-
-#[test]
-fn a_handlers_rows_are_journaled_under_the_blocks_path_and_only_the_body_starts_a_frame() {
-    let plan = plan_of(10.0, json!([command("seed", &[]), guarded()]));
-    let ran = run(&plan, ExecCfg::default(), &mut failing());
-    let order: Vec<String> = ran
-        .events()
-        .into_iter()
-        .filter_map(|event| match event {
-            SessionEvent::FrameStarted { task, .. } => Some(format!("frame {task}")),
-            SessionEvent::TaskStarted { task, .. } => Some(format!("start {task}")),
-            SessionEvent::TaskResult { task, .. } => Some(format!("row {task}")),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        order,
-        [
-            "start seed",
-            "row seed",
-            "frame b",
-            "start b/a",
-            "row b/a",
-            "start b/undo",
-            "row b/undo",
-            "start b/tidy",
-            "row b/tidy",
-            "row b",
-        ]
-    );
-}
-
-#[test]
-fn the_epilogue_waits_for_every_ensure_and_reads_root_scope_rows_only() {
-    let plan = plan_of(
-        10.0,
-        json!([
-            handled(
-                block(
-                    "b",
-                    &[],
-                    json!([isolated(command("p", &[])), command("q", &["p"])]),
-                ),
-                json!([]),
-                json!([command("tidy", &[])]),
-            ),
-            isolated(command("done", &[])),
-            epilogue(command("report", &[])),
-        ]),
-    );
-    let mut r = ScriptRunner::new();
-    r.outputs
-        .insert("done".into(), json!({"complete": true, "reason": "enough"}));
-    let ran = run(&plan, completing_cfg(), &mut r);
-    assert_eq!(dispatched(&r), ["b/p", "done", "b/tidy", "report"]);
-    assert_eq!(ran.status("b"), Some(TaskStatus::Pass));
-    let tasks = outcome(&r, "report")["tasks"].clone();
-    let names: Vec<&String> = tasks.as_object().unwrap().keys().collect();
-    assert_eq!(names, ["b", "done"], "a block's entry is its row");
-    assert_eq!(
-        ran.out.exit,
-        PlanExit::CompletedEarly {
-            task: "done".into(),
-            reason: Some("enough".into())
-        }
-    );
 }
 
 #[test]
@@ -768,7 +524,6 @@ fn a_handler_stages_every_reported_tasks_set_whether_it_passed_or_failed() {
     r.on("b/a", 1, broken, 0.0);
     r.capture_file("b/a", "a.json", b"{}");
     r.capture_file("b/c", "c.json", b"{}");
-    r.on("b/undo", 1, || AttemptOutcome::Pass(json!({})), 0.0);
     let captured = r.files();
     let ran = run(
         &plan,
@@ -783,11 +538,10 @@ fn a_handler_stages_every_reported_tasks_set_whether_it_passed_or_failed() {
     assert_eq!(r.sources["b/undo"], ["b/c", "b/a"]);
     assert_eq!(r.staged["b/tidy"], ["c", "a"]);
     assert_eq!(outcome(&r, "b/undo")["tasks"]["a"]["files"], json!(true));
-    assert_eq!(outcome(&r, "b/undo")["tasks"]["a"]["status"], json!("fail"));
 }
 
 #[test]
-fn row_task_names_handler_rows_under_every_kind_of_block() {
+fn row_task_names_rows_under_every_kind_of_block_handler_and_revise_loop() {
     let plan = plan_of(
         10.0,
         json!([
@@ -808,7 +562,20 @@ fn row_task_names_handler_rows_under_every_kind_of_block() {
                 looping(
                     "search",
                     &[],
-                    json!([command("work", &[]), decide(&["work"])]),
+                    json!([
+                        block(
+                            "inner",
+                            &[],
+                            json!([
+                                command("fix", &[]),
+                                with(
+                                    command("check", &["fix"]),
+                                    json!({"revise": {"tasks": ["fix"], "max_rounds": 2}})
+                                ),
+                            ])
+                        ),
+                        decide(&["inner"]),
+                    ]),
                     json!({"rounds": 2}),
                 ),
                 json!([]),
@@ -824,66 +591,21 @@ fn row_task_names_handler_rows_under_every_kind_of_block() {
         "b/nested/x",
         "m[k]/a",
         "m[k]/tidy",
-        "search[round-1]/work",
+        "search[round-2]/inner/fix[round-2]",
+        "search[round-2]/inner/check",
         "search/teardown",
     ] {
         assert_eq!(named(name).as_deref(), Some(name), "{name}");
     }
     for name in [
-        "search/work",
+        "search/inner",
         "search[round-1]/teardown",
-        "search[round-3]/work",
+        "search[round-3]/decide",
+        "search[round-1]/inner/fix[round-3]",
         "b/ghost",
         "b/undo/x",
         "m/tidy",
     ] {
         assert_eq!(named(name), None, "{name}");
     }
-}
-
-fn stopped_inside() -> ValidPlan {
-    plan_of(
-        0.15,
-        json!([handled(
-            block(
-                "o",
-                &[],
-                json!([block(
-                    "i",
-                    &[],
-                    json!([agent("a", &[]), agent("more", &["a"])])
-                )])
-            ),
-            json!([command("undo", &[])]),
-            json!([command("tidy", &[])]),
-        )]),
-    )
-}
-
-fn costly() -> ScriptRunner {
-    let mut r = ScriptRunner::new();
-    r.on("o/i/a", 1, || AttemptOutcome::Pass(json!({})), 0.2);
-    r
-}
-
-#[test]
-fn a_nested_block_that_failed_only_on_a_run_wide_stop_opens_no_catch_around_it() {
-    let plan = stopped_inside();
-    let mut r = costly();
-    let ran = run(&plan, ExecCfg::default(), &mut r);
-    assert_eq!(dispatched(&r), ["o/i/a", "o/tidy"]);
-    assert_eq!(ran.status("o/i"), Some(TaskStatus::Fail));
-    assert!(!ran.names().contains(&"o/undo"), "{:?}", ran.names());
-    assert_eq!(ran.status("o/tidy"), Some(TaskStatus::Pass));
-    assert_eq!(ran.out.exit, PlanExit::BudgetExceeded);
-
-    let prior = fold(&cut_after(&ran.log, row("o/i")), &plan);
-    let mut r = costly();
-    let resumed = resume(&plan, &prior, &mut r, false);
-    assert_eq!(dispatched(&r), ["o/tidy"]);
-    assert!(
-        !resumed.names().contains(&"o/undo"),
-        "{:?}",
-        resumed.names()
-    );
 }

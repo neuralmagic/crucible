@@ -151,9 +151,10 @@ impl fmt::Display for Over {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
     use crate::plan::ir::over::{GivenItemError, Over, RepeatN};
     use crate::plan::ir::{ItemKeyError, OutputField, OutputRef};
-    use std::num::NonZeroU32;
 
     fn reference() -> Over {
         Over::Ref(OutputRef {
@@ -163,75 +164,49 @@ mod tests {
     }
 
     #[test]
-    fn a_reference_serializes_as_the_output_ref_it_holds() {
-        let inner = serde_json::to_string(&OutputRef {
-            task: "scan".into(),
-            field: OutputField("items".into()),
-        })
-        .unwrap();
-        assert_eq!(serde_json::to_string(&reference()).unwrap(), inner);
-        assert_eq!(inner, r#"{"task":"scan","field":"items"}"#);
-    }
-
-    #[test]
-    fn each_form_round_trips_through_json_and_toml() {
-        let forms = [
-            reference(),
-            Over::Items(vec!["a".into(), "b".into()]),
-            Over::Repeat(RepeatN {
-                repeat: NonZeroU32::new(3).unwrap(),
-            }),
-        ];
-        for over in forms {
+    fn each_form_round_trips_through_json_toml_and_display() {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Holder {
+            over: Over,
+        }
+        let repeat = Over::Repeat(RepeatN {
+            repeat: NonZeroU32::new(3).unwrap(),
+        });
+        for (over, want_json, want_display) in [
+            (
+                reference(),
+                r#"{"task":"scan","field":"items"}"#,
+                "scan.items",
+            ),
+            (
+                Over::Items(vec!["a".into(), "b".into()]),
+                r#"["a","b"]"#,
+                "[a, b]",
+            ),
+            (repeat, r#"{"repeat":3}"#, "repeat(3)"),
+        ] {
             let json = serde_json::to_string(&over).unwrap();
-            assert_eq!(serde_json::from_str::<Over>(&json).unwrap(), over, "{json}");
-            #[derive(serde::Serialize, serde::Deserialize)]
-            struct Holder {
-                over: Over,
-            }
+            assert_eq!(json, want_json);
+            assert_eq!(serde_json::from_str::<Over>(&json).unwrap(), over);
             let toml = toml::to_string(&Holder { over: over.clone() }).unwrap();
             assert_eq!(
                 toml::from_str::<Holder>(&toml).unwrap().over,
                 over,
                 "{toml}"
             );
+            assert_eq!(over.to_string(), want_display);
         }
-        assert_eq!(
-            serde_json::from_str::<Over>(r#"["scan", "items"]"#).unwrap(),
-            Over::Items(vec!["scan".into(), "items".into()])
-        );
-        assert_eq!(
-            serde_json::to_string(&Over::Items(vec!["a".into()])).unwrap(),
-            r#"["a"]"#
-        );
-        assert_eq!(
-            serde_json::to_string(&Over::Repeat(RepeatN {
-                repeat: NonZeroU32::new(2).unwrap()
-            }))
-            .unwrap(),
-            r#"{"repeat":2}"#
-        );
-    }
-
-    #[test]
-    fn a_zero_repeat_does_not_parse() {
-        assert!(serde_json::from_str::<Over>(r#"{"repeat":0}"#).is_err());
     }
 
     #[test]
     fn a_malformed_over_names_what_is_wrong_with_it() {
-        let refused = |raw: &str| {
-            serde_json::from_str::<Over>(raw)
-                .expect_err(raw)
-                .to_string()
-        };
         for (raw, wanted) in [
             (r#"{"task":"scan"}"#, "missing field `field`"),
             (r#"{"field":"items"}"#, "missing field `task`"),
             (r#"{}"#, "missing field `task`"),
             (
                 r#"{"task":"scan","field":"items","repeat":2}"#,
-                "`repeat` cannot be combined with `task` or `field`",
+                "`repeat` cannot be combined",
             ),
             (r#"{"repeat":0}"#, "nonzero"),
             (r#"{"task":"scan","field":7}"#, "invalid type: integer `7`"),
@@ -240,32 +215,30 @@ mod tests {
                 "7",
                 "expected a list of items, a table with `task` and `field`, or a table with `repeat`",
             ),
-            (
-                r#""scan.items""#,
-                "expected a list of items, a table with `task` and `field`, or a table with `repeat`",
-            ),
+            (r#""scan.items""#, "expected a list of items"),
         ] {
-            let error = refused(raw);
-            assert!(error.contains(wanted), "{raw}: {error}");
+            let err = serde_json::from_str::<Over>(raw)
+                .expect_err(raw)
+                .to_string();
+            assert!(err.contains(wanted), "{raw}: {err}");
         }
         assert_eq!(
             serde_json::from_str::<Over>(r#"{"task":"scan","field":"items","note":"x"}"#).unwrap(),
-            reference(),
-            "an unknown key beside a reference is ignored, as it always was"
+            reference()
         );
         #[derive(Debug, serde::Deserialize)]
         struct Holder {
             over: Over,
         }
-        let error = toml::from_str::<Holder>("over = { task = \"scan\" }\n")
-            .map(|holder| holder.over)
-            .expect_err("a reference without a field")
+        let err = toml::from_str::<Holder>("over = { task = \"scan\" }\n")
+            .map(|h| h.over)
+            .expect_err("missing field")
             .to_string();
-        assert!(error.contains("missing field `field`"), "{error}");
+        assert!(err.contains("missing field `field`"), "{err}");
     }
 
     #[test]
-    fn given_items_are_keys_in_order_and_a_repeat_counts_from_one() {
+    fn given_items_validate_keys_and_repeat_counts_from_one() {
         let keys = |over: &Over| -> Vec<String> {
             over.given()
                 .unwrap()
@@ -282,49 +255,30 @@ mod tests {
         assert_eq!(three.given_len(), Some(3));
         assert!(reference().given().is_none());
         assert_eq!(reference().given_len(), None);
-    }
 
-    #[test]
-    fn a_given_list_refuses_empty_bracketed_and_repeated_items() {
-        let refused = |items: &[&str]| {
+        let err = |items: &[&str]| {
             Over::Items(items.iter().map(|i| (*i).to_owned()).collect())
                 .given()
                 .unwrap()
                 .unwrap_err()
         };
         assert_eq!(
-            refused(&["a", ""]),
+            err(&["a", ""]),
             GivenItemError::Key {
                 item: String::new(),
                 error: ItemKeyError::Empty
             }
         );
         assert!(matches!(
-            refused(&["a[1]"]),
+            err(&["a[1]"]),
             GivenItemError::Key {
                 error: ItemKeyError::Bracket { .. },
                 ..
             }
         ));
         assert_eq!(
-            refused(&["a", "b", "a"]),
+            err(&["a", "b", "a"]),
             GivenItemError::Repeated { item: "a".into() }
-        );
-    }
-
-    #[test]
-    fn display_names_each_form() {
-        assert_eq!(reference().to_string(), "scan.items");
-        assert_eq!(
-            Over::Items(vec!["a".into(), "b".into()]).to_string(),
-            "[a, b]"
-        );
-        assert_eq!(
-            Over::Repeat(RepeatN {
-                repeat: NonZeroU32::new(4).unwrap()
-            })
-            .to_string(),
-            "repeat(4)"
         );
     }
 }

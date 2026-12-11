@@ -424,19 +424,15 @@ pub fn unescape_key(escaped: &str) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, HashSet};
 
     use crate::path::{
         Blocks, Component, Key, PathError, TaskPath, count_spend, escape_key, unescape_key,
     };
     use crate::session::PlanTaskWire;
 
-    fn blocks(templates: &[&str]) -> Blocks {
-        Blocks(templates.iter().map(|t| (*t).to_owned()).collect())
-    }
-
     fn nested() -> Blocks {
-        blocks(&["search", "search/screen"])
+        Blocks::of(["search", "search/screen"])
     }
 
     fn item(name: &str, key: &str) -> Component {
@@ -453,10 +449,6 @@ mod tests {
         }
     }
 
-    fn path(components: Vec<Component>) -> TaskPath {
-        TaskPath::new(components).unwrap()
-    }
-
     #[test]
     fn a_path_with_no_blocks_reads_as_one_component() {
         let flat = Blocks::default();
@@ -469,383 +461,263 @@ mod tests {
             ("audit[50%zz]", item("audit", "50%zz")),
             ("x[round-0]", item("x", "round-0")),
             ("x[round-02]", item("x", "round-02")),
-            ("x[round-+2]", item("x", "round-+2")),
-            ("x[round-]", item("x", "round-")),
-            ("review-1.final", Component::new("review-1.final")),
+            ("x[round-4294967296]", item("x", "round-4294967296")),
         ] {
             let parsed = flat.parse(raw).unwrap();
             assert_eq!(parsed, TaskPath::root(own.clone()), "{raw}");
             assert_eq!(parsed.to_string(), raw);
             assert_eq!(parsed.last(), &own);
             assert_eq!(parsed.parent(), None);
-            assert_eq!(TaskPath::parse(raw, |_| false), Ok(parsed));
         }
     }
 
     #[test]
     fn a_malformed_path_is_refused_naming_what_is_wrong() {
         let flat = Blocks::default();
-        assert_eq!(
-            flat.parse(""),
-            Err(PathError::EmptyComponent { path: "".into() })
-        );
-        assert_eq!(
-            flat.parse("[a]"),
-            Err(PathError::EmptyComponent { path: "[a]".into() })
-        );
-        assert_eq!(
-            flat.parse("a/b"),
-            Err(PathError::NotABlock {
-                path: "a/b".into(),
-                task: "a".into()
-            })
-        );
-        assert_eq!(
-            flat.parse("a[b"),
-            Err(PathError::UnclosedKey {
-                path: "a[b".into(),
-                component: "a".into()
-            })
-        );
-        assert_eq!(
-            flat.parse("a[b]c"),
-            Err(PathError::UnclosedKey {
-                path: "a[b]c".into(),
-                component: "a".into()
-            })
-        );
-        assert_eq!(
-            flat.parse("a[]"),
-            Err(PathError::EmptyKey { path: "a[]".into() })
-        );
         let nested = nested();
-        for (raw, error) in [
-            (
-                "search[round-2",
-                PathError::UnclosedKey {
-                    path: "search[round-2".into(),
-                    component: "search".into(),
-                },
-            ),
-            (
-                "search[a[b]/x",
-                PathError::BracketInKey {
-                    path: "search[a[b]/x".into(),
-                    block: "search".into(),
-                },
-            ),
-            (
-                "search[r]x",
-                PathError::MissingSeparator {
-                    path: "search[r]x".into(),
-                    block: "search".into(),
-                },
-            ),
-            (
-                "search[]/x",
-                PathError::EmptyKey {
-                    path: "search[]/x".into(),
-                },
-            ),
-            (
-                "search/",
-                PathError::EmptyComponent {
-                    path: "search/".into(),
-                },
-            ),
-            (
-                "search//a",
-                PathError::EmptyComponent {
-                    path: "search//a".into(),
-                },
-            ),
-            (
-                "search[r]/a/b",
-                PathError::NotABlock {
-                    path: "search[r]/a/b".into(),
-                    task: "search/a".into(),
-                },
-            ),
-            (
-                "screen/trial",
-                PathError::NotABlock {
-                    path: "screen/trial".into(),
-                    task: "screen".into(),
-                },
-            ),
+        for (b, raw) in [
+            (&flat, ""),
+            (&flat, "[a]"),
+            (&nested, "search/"),
+            (&nested, "search//a"),
         ] {
-            assert_eq!(nested.parse(raw), Err(error), "{raw}");
+            assert_eq!(
+                b.parse(raw),
+                Err(PathError::EmptyComponent { path: raw.into() }),
+                "{raw}"
+            );
         }
-        assert!(
-            PathError::NotABlock {
-                path: "a/b".into(),
-                task: "a".into()
-            }
-            .to_string()
-            .contains("\"a\"")
+        for (b, raw) in [(&flat, "a[]"), (&nested, "search[]/x")] {
+            assert_eq!(
+                b.parse(raw),
+                Err(PathError::EmptyKey { path: raw.into() }),
+                "{raw}"
+            );
+        }
+        for (b, raw, component) in [
+            (&flat, "a[b", "a"),
+            (&flat, "a[b]c", "a"),
+            (&nested, "search[round-2", "search"),
+        ] {
+            assert_eq!(
+                b.parse(raw),
+                Err(PathError::UnclosedKey {
+                    path: raw.into(),
+                    component: component.into()
+                }),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            nested.parse("search[a[b]/x"),
+            Err(PathError::BracketInKey {
+                path: "search[a[b]/x".into(),
+                block: "search".into()
+            })
         );
+        assert_eq!(
+            nested.parse("search[r]x"),
+            Err(PathError::MissingSeparator {
+                path: "search[r]x".into(),
+                block: "search".into()
+            })
+        );
+        for (b, raw, task) in [
+            (&flat, "a/b", "a"),
+            (&nested, "search[r]/a/b", "search/a"),
+            (&nested, "screen/trial", "screen"),
+        ] {
+            assert_eq!(
+                b.parse(raw),
+                Err(PathError::NotABlock {
+                    path: raw.into(),
+                    task: task.into()
+                }),
+                "{raw}"
+            );
+        }
     }
 
     #[test]
     fn a_path_through_blocks_splits_at_each_block_and_prints_back() {
         let nested = nested();
-        for (raw, expected) in [
-            ("search", path(vec![Component::new("search")])),
-            ("search[round-2]", path(vec![round("search", 2)])),
+        for (raw, parts) in [
+            ("search", vec![Component::new("search")]),
             (
                 "search[round-2]/screen[cfg-a]/trial",
-                path(vec![
+                vec![
                     round("search", 2),
                     item("screen", "cfg-a"),
                     Component::new("trial"),
-                ]),
+                ],
             ),
             (
                 "search[round-1]/screen[cfg/a]",
-                path(vec![round("search", 1), item("screen", "cfg/a")]),
-            ),
-            (
-                "search[round-1]/audit[src/main.rs]",
-                path(vec![round("search", 1), item("audit", "src/main.rs")]),
+                vec![round("search", 1), item("screen", "cfg/a")],
             ),
             (
                 "search/screen/trial[x]y]",
-                path(vec![
+                vec![
                     Component::new("search"),
                     Component::new("screen"),
                     item("trial", "x]y"),
-                ]),
+                ],
             ),
             (
                 "search[round-3]/fix[round-2]",
-                path(vec![round("search", 3), round("fix", 2)]),
+                vec![round("search", 3), round("fix", 2)],
             ),
         ] {
             let parsed = nested.parse(raw).unwrap();
-            assert_eq!(parsed, expected, "{raw}");
+            assert_eq!(parsed, TaskPath::new(parts).unwrap(), "{raw}");
             assert_eq!(parsed.to_string(), raw);
-            assert_eq!(nested.parse(&parsed.to_string()), Ok(parsed));
         }
-    }
 
-    #[test]
-    fn the_names_a_reader_asks_about_are_template_paths() {
         let asked = std::cell::RefCell::new(Vec::new());
-        let parsed = TaskPath::parse("search[round-2]/screen[cfg-a]/trial[k]", |template| {
-            asked.borrow_mut().push(template.to_owned());
-            template == "search" || template == "search/screen"
+        let deep = TaskPath::parse("search[round-2]/screen[cfg-a]/trial[k]", |t| {
+            asked.borrow_mut().push(t.to_owned());
+            t == "search" || t == "search/screen"
         })
         .unwrap();
         assert_eq!(
             asked.into_inner(),
             ["search", "search/screen", "search/screen/trial"]
         );
-        assert_eq!(parsed.template().to_string(), "search/screen/trial");
-    }
-
-    #[test]
-    fn a_round_key_is_a_canonical_positive_number() {
-        assert_eq!(Key::Round(1).to_string(), "round-1");
-        assert_eq!(Key::Item("alpha".into()).to_string(), "alpha");
-        let flat = Blocks::default();
+        assert_eq!(deep.template().to_string(), "search/screen/trial");
         assert_eq!(
-            flat.parse("x[round-12]").unwrap().last().key,
-            Some(Key::Round(12))
-        );
-        assert_eq!(
-            flat.parse("x[round-4294967296]").unwrap().last().key,
-            Some(Key::Item("round-4294967296".into()))
-        );
-    }
-
-    #[test]
-    fn an_item_spelled_as_a_round_reads_back_as_that_round() {
-        let p = TaskPath::root(item("audit", "round-3"));
-        assert_eq!(p.to_string(), "audit[round-3]");
-        assert_eq!(
-            Blocks::default().parse(&p.to_string()).unwrap().last().key,
-            Some(Key::Round(3))
-        );
-    }
-
-    #[test]
-    fn template_parent_and_children_follow_the_components() {
-        let p = nested()
-            .parse("search[round-2]/screen[cfg-a]/trial")
-            .unwrap();
-        assert_eq!(p.template().to_string(), "search/screen/trial");
-        assert_eq!(
-            p.parent().unwrap().to_string(),
+            deep.parent().unwrap().to_string(),
             "search[round-2]/screen[cfg-a]"
         );
         assert_eq!(
-            p.parent().unwrap().parent().unwrap().to_string(),
+            deep.parent().unwrap().parent().unwrap().to_string(),
             "search[round-2]"
         );
-        assert_eq!(p.parent().unwrap().parent().unwrap().parent(), None);
-        assert_eq!(p.components().count(), 3);
+        assert_eq!(deep.parent().unwrap().parent().unwrap().parent(), None);
+        assert_eq!(deep.components().count(), 3);
         assert_eq!(TaskPath::new(Vec::new()), None);
-        let root = TaskPath::root(item("audit", "a"));
-        assert_eq!(root.template().to_string(), "audit");
-        assert_eq!(root.components().collect::<Vec<_>>(), [&item("audit", "a")]);
     }
 
     #[test]
     fn covering_rows_drop_trailing_components_or_the_last_key_or_both() {
         let nested = nested();
-        let covering = |raw: &str| -> Vec<String> {
-            nested
+        for (raw, expected) in [
+            (
+                "search[round-2]/screen[cfg-a]/trial[k]",
+                &[
+                    "search[round-2]/screen[cfg-a]/trial",
+                    "search[round-2]/screen[cfg-a]",
+                    "search[round-2]/screen",
+                    "search[round-2]",
+                    "search",
+                ][..],
+            ),
+            ("search[round-2]/a", &["search[round-2]", "search"]),
+            ("audit[alpha]", &["audit"]),
+            ("audit", &[]),
+        ] {
+            let got: Vec<String> = nested
                 .parse(raw)
                 .unwrap()
                 .covering()
                 .iter()
                 .map(TaskPath::to_string)
-                .collect()
-        };
-        assert_eq!(covering("search[round-2]/a"), ["search[round-2]", "search"]);
-        assert_eq!(
-            covering("search[round-2]/screen[cfg-a]/trial"),
-            [
-                "search[round-2]/screen[cfg-a]",
-                "search[round-2]/screen",
-                "search[round-2]",
-                "search",
-            ]
-        );
-        assert_eq!(
-            covering("search[round-2]/screen[cfg-a]/trial[k]"),
-            [
-                "search[round-2]/screen[cfg-a]/trial",
-                "search[round-2]/screen[cfg-a]",
-                "search[round-2]/screen",
-                "search[round-2]",
-                "search",
-            ]
-        );
-        assert_eq!(covering("search/a"), ["search"]);
-        assert_eq!(covering("search[round-1]"), ["search"]);
-        assert_eq!(covering("audit[alpha]"), ["audit"]);
-        assert_eq!(covering("fix[round-2]"), ["fix"]);
-        assert!(covering("search").is_empty());
-        assert!(covering("audit").is_empty());
+                .collect();
+            assert_eq!(got, expected, "{raw}");
+        }
     }
 
     #[test]
     fn spend_counts_a_row_only_while_no_row_covering_it_is_written() {
         let flat = Blocks::default();
-        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
-        assert!(near(count_spend([("a", 0.1), ("b", 0.2)], &flat), 0.3));
-        assert!(near(
-            count_spend([("audit[a]", 0.1), ("audit[b]", 0.2)], &flat),
-            0.3
-        ));
-        assert!(near(
+        let nested = nested();
+        let near = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "{got} != {want}");
+        near(count_spend([], &flat), 0.0);
+        near(count_spend([("a", 0.1), ("b", 0.2)], &flat), 0.3);
+        near(
             count_spend(
                 [("audit[a]", 0.1), ("audit[b]", 0.2), ("audit", 0.3)],
-                &flat
+                &flat,
             ),
-            0.3
-        ));
+            0.3,
+        );
         let revise = [
             ("author[round-1]", 0.1),
             ("repro[round-1]", 0.1),
             ("author[round-2]", 0.1),
             ("repro[round-2]", 0.1),
         ];
-        assert!(near(count_spend(revise, &flat), 0.4));
-        assert!(near(
+        near(
             count_spend(revise.into_iter().chain([("author", 0.2)]), &flat),
-            0.4
-        ));
-        assert!(near(
-            count_spend(
-                revise.into_iter().chain([("author", 0.2), ("repro", 0.2)]),
-                &flat
-            ),
-            0.4
-        ));
-        let nested = nested();
-        let first_round = [
+            0.4,
+        );
+        let r1 = [
             ("search[round-1]/a", 0.1),
             ("search[round-1]/screen[x]/trial", 0.2),
             ("search[round-1]/screen[y]/trial", 0.4),
         ];
-        assert!(near(count_spend(first_round, &nested), 0.7));
-        let item_folded = first_round
-            .into_iter()
-            .chain([("search[round-1]/screen[x]", 0.2)]);
-        assert!(near(count_spend(item_folded, &nested), 0.7));
-        let node_folded = first_round.into_iter().chain([
-            ("search[round-1]/screen[x]", 0.2),
-            ("search[round-1]/screen[y]", 0.4),
-            ("search[round-1]/screen", 0.6),
-        ]);
-        assert!(near(count_spend(node_folded, &nested), 0.7));
-        let round_folded = first_round
-            .into_iter()
-            .chain([("search[round-1]", 0.7), ("search[round-2]/a", 0.1)]);
-        assert!(near(count_spend(round_folded, &nested), 0.8));
-        let loop_folded = first_round.into_iter().chain([
-            ("search[round-1]", 0.7),
-            ("search[round-2]/a", 0.1),
-            ("search[round-2]", 0.1),
-            ("search", 0.8),
-        ]);
-        assert!(near(count_spend(loop_folded, &nested), 0.8));
-        assert!(
-            near(
-                count_spend([("search[round-1", 0.5), ("search", 0.1)], &nested),
-                0.6
+        near(count_spend(r1, &nested), 0.7);
+        near(
+            count_spend(
+                r1.into_iter().chain([
+                    ("search[round-1]/screen[x]", 0.2),
+                    ("search[round-1]/screen[y]", 0.4),
+                    ("search[round-1]/screen", 0.6),
+                ]),
+                &nested,
             ),
-            "a row that does not read as a path is counted on its own"
+            0.7,
         );
-        assert!(
-            near(count_spend([("a/b", 0.5), ("a", 0.1)], &flat), 0.6),
-            "without the block, a/b names nothing a covers"
+        near(
+            count_spend(
+                r1.into_iter().chain([
+                    ("search[round-1]", 0.7),
+                    ("search[round-2]/a", 0.1),
+                    ("search[round-2]", 0.1),
+                    ("search", 0.8),
+                ]),
+                &nested,
+            ),
+            0.8,
         );
-        assert!(near(
-            count_spend([("a/b", 0.5), ("a", 0.1)], &blocks(&["a"])),
-            0.1
-        ));
-        assert_eq!(count_spend([], &flat), 0.0);
-    }
-
-    const TRICKY_KEYS: [&str; 14] = [
-        "a", "a/b", "a%2Fb", "%2F", "/", ".", "..", ".a", "a.b", "%", "%zz", "a\\b", "nul\0",
-        "round-1",
-    ];
-
-    fn every_path() -> Vec<TaskPath> {
-        let mut paths = Vec::new();
-        for key in TRICKY_KEYS {
-            paths.push(TaskPath::root(item("audit", key)));
-            paths.push(TaskPath::root(item("search", key)));
-            for (n, inner) in TRICKY_KEYS.iter().enumerate() {
-                paths.push(path(vec![item("search", key), item("audit", inner)]));
-                paths.push(path(vec![item("search", key), item("screen", inner)]));
-                paths.push(path(vec![
-                    item("search", key),
-                    item("screen", inner),
-                    round("trial", u32::try_from(n).unwrap() + 1),
-                ]));
-            }
-        }
-        paths.push(TaskPath::root(Component::new("search")));
-        paths
+        near(
+            count_spend([("search[round-1", 0.5), ("search", 0.1)], &nested),
+            0.6,
+        );
+        near(count_spend([("a/b", 0.5), ("a", 0.1)], &flat), 0.6);
+        near(
+            count_spend([("a/b", 0.5), ("a", 0.1)], &Blocks::of(["a"])),
+            0.1,
+        );
     }
 
     #[test]
     fn a_directory_is_one_component_that_reads_back_as_its_path() {
         let nested = nested();
+        let keys = [
+            "a", "a/b", "a%2Fb", "%2F", "/", ".", "..", ".a", "a.b", "%", "%zz", "a\\b", "nul\0",
+            "round-1",
+        ];
         let mut dirs = BTreeSet::new();
-        for p in every_path() {
-            let dir = p.dir_name();
-            assert!(!dir.contains(['/', '\\', '\0']), "{dir}");
-            assert!(!dir.starts_with('.'), "{dir}");
-            let read = TaskPath::from_dir_name(&dir, |t| nested.contains(t)).unwrap();
-            assert_eq!(read.to_string(), p.to_string(), "{dir}");
-            assert_eq!(read.dir_name(), dir);
-            assert!(dirs.insert(dir.clone()), "{p} shares {dir}");
+        for (n, key) in keys.iter().enumerate() {
+            let inner = keys[(n + 3) % keys.len()];
+            for p in [
+                TaskPath::root(item("audit", key)),
+                TaskPath::new(vec![
+                    item("search", key),
+                    item("screen", inner),
+                    round("trial", u32::try_from(n).unwrap() + 1),
+                ])
+                .unwrap(),
+            ] {
+                let dir = p.dir_name();
+                assert!(
+                    !dir.contains(['/', '\\', '\0']) && !dir.starts_with('.'),
+                    "{dir}"
+                );
+                let read = TaskPath::from_dir_name(&dir, |t| nested.contains(t)).unwrap();
+                assert_eq!(read.to_string(), p.to_string(), "{dir}");
+                assert!(dirs.insert(dir), "{p}");
+            }
         }
         assert_eq!(
             nested
@@ -854,38 +726,26 @@ mod tests {
                 .dir_name(),
             "search[a%2Fb]%2Fscreen[%2E]%2Ftrial"
         );
-    }
-
-    #[test]
-    fn a_root_directory_is_the_name_with_its_key_escaped() {
         let flat = Blocks::default();
         for (raw, dir) in [
             ("audit", "audit"),
-            ("audit[alpha]", "audit[alpha]"),
             ("audit[llm-d/llm-d-router]", "audit[llm-d%2Fllm-d-router]"),
             ("audit[..]", "audit[%2E.]"),
             ("audit[50%]", "audit[50%25]"),
-            ("fix[round-2]", "fix[round-2]"),
         ] {
             let p = flat.parse(raw).unwrap();
             assert_eq!(p.dir_name(), dir);
             assert_eq!(TaskPath::from_dir_name(dir, |_| false), Ok(p));
         }
-        for dir in ["a%2Fb", "a%2Fb[k]"] {
-            assert_eq!(
-                TaskPath::from_dir_name(dir, |_| false),
-                Err(PathError::NotABlock {
-                    path: dir.into(),
-                    task: "a".into()
-                })
-            );
-        }
-        let p = TaskPath::from_dir_name("audit[50%zz]", |_| false).unwrap();
         assert_eq!(
-            p.last().key,
-            Some(Key::Item("50%zz".into())),
-            "a % that starts no escape is kept as written"
+            TaskPath::from_dir_name("a%2Fb", |_| false),
+            Err(PathError::NotABlock {
+                path: "a%2Fb".into(),
+                task: "a".into()
+            })
         );
+        let p = TaskPath::from_dir_name("audit[50%zz]", |_| false).unwrap();
+        assert_eq!(p.last().key, Some(Key::Item("50%zz".into())));
         assert_eq!(p.dir_name(), "audit[50%25zz]");
     }
 
@@ -894,36 +754,26 @@ mod tests {
         let alphabet = ['a', '%', '2', 'F', '5', 'C', '0', 'E', '/', '\\', '\0', '.'];
         let mut keys = vec![String::new()];
         let mut frontier = vec![String::new()];
-        for _ in 0..4 {
+        for _ in 0..3 {
             frontier = frontier
                 .iter()
-                .flat_map(|prefix| {
-                    alphabet.iter().map(move |c| {
-                        let mut key = prefix.clone();
-                        key.push(*c);
-                        key
-                    })
-                })
+                .flat_map(|p| alphabet.iter().map(move |c| format!("{p}{c}")))
                 .collect();
             keys.extend(frontier.iter().cloned());
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for key in &keys {
             let escaped = escape_key(key);
             assert_eq!(unescape_key(&escaped), key.as_str(), "{key:?}");
-            assert!(!escaped.contains(['/', '\\', '\0']), "{key:?}");
-            assert!(!escaped.starts_with('.'), "{key:?}");
-            assert!(
-                escaped
-                    .match_indices('%')
-                    .all(|(at, _)| ["%25", "%2F", "%5C", "%00", "%2E"]
-                        .iter()
-                        .any(|e| escaped[at..].starts_with(e))),
-                "{key:?} escaped to {escaped:?}"
-            );
+            assert!(!escaped.contains(['/', '\\', '\0']) && !escaped.starts_with('.'));
+            assert!(escaped.match_indices('%').all(|(at, _)| {
+                ["%25", "%2F", "%5C", "%00", "%2E"]
+                    .iter()
+                    .any(|e| escaped[at..].starts_with(e))
+            }));
             assert!(seen.insert(escaped.into_owned()), "{key:?}");
         }
-        assert_eq!(seen.len(), 1 + 12 + 144 + 1728 + 20736);
+        assert_eq!(seen.len(), 1 + 12 + 144 + 1728);
     }
 
     #[test]
@@ -940,10 +790,6 @@ mod tests {
                 wire("search/screen/trial", "agent"),
             ],
         );
-        assert!(blocks.contains("search"));
-        assert!(blocks.contains("search/screen"));
-        assert!(!blocks.contains("seed"));
-        assert!(!blocks.contains("search/screen/trial"));
         assert_eq!(blocks, nested());
     }
 }

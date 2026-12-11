@@ -508,6 +508,7 @@ pub(crate) fn check_field_predicate(
 
 #[cfg(test)]
 mod tests {
+    use crucible_contract::decision::Label;
     use crucible_contract::emits::FieldType;
     use serde_json::{Value, json};
 
@@ -525,101 +526,99 @@ mod tests {
         )
     }
 
+    fn pred_type(task: &str, predicate: &str, declared: FieldType, why: &str) -> PlanError {
+        PlanError::PredicateType {
+            task: task.into(),
+            predicate: predicate.into(),
+            declared: Box::new(declared),
+            why: why.into(),
+        }
+    }
+
     #[test]
     fn a_field_predicate_compares_values_the_field_can_hold() {
-        plan(json!([
-            probe(json!({"state": ["ready", "stale"]})),
-            reads("state", json!(["ready"]))
-        ]))
-        .validate()
-        .unwrap();
-        plan(json!([
-            probe(json!({"go": "boolean"})),
-            reads("go", json!([]))
-        ]))
-        .validate()
-        .unwrap();
-        plan(json!([
-            probe(json!({"go": "boolean"})),
-            reads("go", json!([false]))
-        ]))
-        .validate()
-        .unwrap();
-        plan(json!([probe(json!([])), reads("anything", json!(["x"]))]))
-            .validate()
-            .unwrap();
-        let cases = [
+        for (emits, field, is) in [
             (
-                json!({"state": "string"}),
-                "state",
-                json!(["ready", "ready"]),
-                PlanError::PredicateRepeatedValue {
-                    task: "tip".into(),
-                    predicate: "probe.state in ready|ready".into(),
-                    value: "ready".into(),
-                },
-            ),
-            (
-                json!({"other": "string"}),
+                json!({"state": ["ready", "stale"]}),
                 "state",
                 json!(["ready"]),
-                PlanError::FieldNotDeclared {
-                    task: "tip".into(),
-                    producer: "probe".into(),
-                    field: "state".into(),
-                },
             ),
+            (json!({"go": "boolean"}), "go", json!([])),
+            (json!({"go": "boolean"}), "go", json!([false])),
+            (json!([]), "anything", json!(["x"])),
+        ] {
+            plan(json!([probe(emits), reads(field, is)]))
+                .validate()
+                .unwrap();
+        }
+        let bool_why = "a predicate without values holds on true, so its field must be a boolean";
+        assert_eq!(
+            refused(json!([
+                probe(json!({"state": "string"})),
+                reads("state", json!(["ready", "ready"]))
+            ])),
+            PlanError::PredicateRepeatedValue {
+                task: "tip".into(),
+                predicate: "probe.state in ready|ready".into(),
+                value: "ready".into(),
+            }
+        );
+        assert_eq!(
+            refused(json!([
+                probe(json!({"other": "string"})),
+                reads("state", json!(["ready"]))
+            ])),
+            PlanError::FieldNotDeclared {
+                task: "tip".into(),
+                producer: "probe".into(),
+                field: "state".into()
+            }
+        );
+        for (emits, field, is, err) in [
             (
                 json!({"state": "string"}),
                 "state",
                 json!([]),
-                PlanError::PredicateType {
-                    task: "tip".into(),
-                    predicate: "probe.state".into(),
-                    declared: Box::new(FieldType::String),
-                    why: "a predicate without values holds on true, so its field must be a boolean"
-                        .into(),
-                },
+                pred_type("tip", "probe.state", FieldType::String, bool_why),
             ),
             (
                 json!({"items": "list"}),
                 "items",
                 json!(["a"]),
-                PlanError::PredicateType {
-                    task: "tip".into(),
-                    predicate: "probe.items in a".into(),
-                    declared: Box::new(FieldType::List),
-                    why: "a predicate compares a boolean, a string or a label".into(),
-                },
+                pred_type(
+                    "tip",
+                    "probe.items in a",
+                    FieldType::List,
+                    "a predicate compares a boolean, a string or a label",
+                ),
             ),
             (
                 json!({"state": ["ready", "stale"]}),
                 "state",
                 json!(["gone"]),
-                PlanError::PredicateType {
-                    task: "tip".into(),
-                    predicate: "probe.state in gone".into(),
-                    declared: Box::new(FieldType::OneOf(vec![
-                        crucible_contract::decision::Label::new("ready").unwrap(),
-                        crucible_contract::decision::Label::new("stale").unwrap(),
-                    ])),
-                    why: "the field can never be gone".into(),
-                },
+                pred_type(
+                    "tip",
+                    "probe.state in gone",
+                    FieldType::OneOf(vec![
+                        Label::new("ready").unwrap(),
+                        Label::new("stale").unwrap(),
+                    ]),
+                    "the field can never be gone",
+                ),
             ),
             (
                 json!({"go": "boolean"}),
                 "go",
                 json!(["yes"]),
-                PlanError::PredicateType {
-                    task: "tip".into(),
-                    predicate: "probe.go in yes".into(),
-                    declared: Box::new(FieldType::Boolean),
-                    why: "the field can never be yes".into(),
-                },
+                pred_type(
+                    "tip",
+                    "probe.go in yes",
+                    FieldType::Boolean,
+                    "the field can never be yes",
+                ),
             ),
-        ];
-        for (emits, field, is, error) in cases {
-            assert_eq!(refused(json!([probe(emits), reads(field, is)])), error);
+        ] {
+            assert_eq!(refused(json!([probe(emits), reads(field, is)])), err);
         }
     }
 
@@ -635,20 +634,12 @@ mod tests {
                 json!({"when": {"task": "probe", "field": "go"}}),
             )
         };
-        assert_eq!(
-            refused(json!([seed(), probe.clone(), gated("tip", &["probe"])])),
-            PlanError::PredicateOnUnaligned {
-                task: "tip".into(),
-                producer: "probe".into(),
-                over: "seed.items".into(),
-            }
-        );
         plan(json!([
             seed(),
             probe.clone(),
             with(
                 gated("tip", &["seed", "probe"]),
-                json!({"over": {"task": "seed", "field": "items"}, "max_fanout": 4}),
+                json!({"over": {"task": "seed", "field": "items"}, "max_fanout": 4})
             ),
         ]))
         .validate()
@@ -658,11 +649,19 @@ mod tests {
             probe.clone(),
             with(
                 mapped("each", json!([gated("inner", &["probe"])])),
-                json!({"depends_on": ["seed", "probe"]}),
+                json!({"depends_on": ["seed", "probe"]})
             ),
         ]))
         .validate()
         .unwrap();
+        assert_eq!(
+            refused(json!([seed(), probe.clone(), gated("tip", &["probe"])])),
+            PlanError::PredicateOnUnaligned {
+                task: "tip".into(),
+                producer: "probe".into(),
+                over: "seed.items".into()
+            }
+        );
         assert_eq!(
             refused(json!([
                 seed(),
@@ -672,98 +671,77 @@ mod tests {
             PlanError::PredicateOnUnaligned {
                 task: "each/inner".into(),
                 producer: "probe".into(),
-                over: "seed.items".into(),
+                over: "seed.items".into()
             }
         );
         assert_eq!(
             refused(json!([
                 with(command("probe", &[]), json!({"emits": {"go": "boolean"}})),
-                gated("tip", &[]),
+                gated("tip", &[])
             ])),
             PlanError::WhenNotADependency {
                 task: "tip".into(),
-                route: "probe".into(),
+                route: "probe".into()
             }
         );
     }
 
     #[test]
     fn a_field_predicate_on_or_inside_a_block_is_checked_against_declared_emits() {
-        let truthy = json!({"task": "probe", "field": "state"});
-        assert_eq!(
-            refused(json!([
-                probe(json!({"state": "string"})),
-                with(
-                    block("search", &["probe"], json!([command("a", &[])])),
-                    json!({ "when": truthy }),
-                ),
-            ])),
-            PlanError::PredicateType {
-                task: "search".into(),
-                predicate: "probe.state".into(),
-                declared: Box::new(FieldType::String),
-                why: "a predicate without values holds on true, so its field must be a boolean"
-                    .into(),
-            }
-        );
-        let inner = |emits: Value, result: bool| {
+        let reads_go = json!({"task": "inner", "field": "go"});
+        let bool_why = "a predicate without values holds on true, so its field must be a boolean";
+        let outer = |emits: Value, has_result: bool, when: Value| {
             let body = json!([with(command("r", &[]), json!({ "emits": emits }))]);
-            match result {
-                true => with(block("inner", &[], body), json!({"result": "r"})),
-                false => block("inner", &[], body),
-            }
-        };
-        let outer = |inner: Value, when: Value| {
-            block(
+            let inner = if has_result {
+                with(block("inner", &[], body), json!({"result": "r"}))
+            } else {
+                block("inner", &[], body)
+            };
+            json!([block(
                 "outer",
                 &[],
                 json!([
                     inner,
                     with(command("tip", &["inner"]), json!({ "when": when }))
-                ]),
-            )
+                ])
+            )])
         };
-        let reads_go = json!({"task": "inner", "field": "go"});
-        plan(json!([outer(
-            inner(json!({"go": "boolean"}), true),
-            reads_go.clone()
-        )]))
-        .validate()
-        .unwrap();
+        plan(outer(json!({"go": "boolean"}), true, reads_go.clone()))
+            .validate()
+            .unwrap();
         assert_eq!(
-            refused(json!([outer(
-                inner(json!({"go": "string"}), true),
-                reads_go.clone()
-            )])),
-            PlanError::PredicateType {
-                task: "outer/tip".into(),
-                predicate: "inner.go".into(),
-                declared: Box::new(FieldType::String),
-                why: "a predicate without values holds on true, so its field must be a boolean"
-                    .into(),
-            }
+            refused(json!([
+                probe(json!({"state": "string"})),
+                with(
+                    block("search", &["probe"], json!([command("a", &[])])),
+                    json!({"when": {"task": "probe", "field": "state"}})
+                )
+            ])),
+            pred_type("search", "probe.state", FieldType::String, bool_why)
         );
         assert_eq!(
-            refused(json!([outer(
-                inner(json!({"go": "string"}), true),
+            refused(outer(json!({"go": "string"}), true, reads_go.clone())),
+            pred_type("outer/tip", "inner.go", FieldType::String, bool_why)
+        );
+        assert_eq!(
+            refused(outer(
+                json!({"go": "string"}),
+                true,
                 json!({"task": "inner", "field": "go", "is": [true]})
-            )])),
-            PlanError::PredicateType {
-                task: "outer/tip".into(),
-                predicate: "inner.go in true".into(),
-                declared: Box::new(FieldType::String),
-                why: "the field can never be true".into(),
-            }
+            )),
+            pred_type(
+                "outer/tip",
+                "inner.go in true",
+                FieldType::String,
+                "the field can never be true"
+            )
         );
         assert_eq!(
-            refused(json!([outer(
-                inner(json!({"go": "boolean"}), false),
-                reads_go
-            )])),
+            refused(outer(json!({"go": "boolean"}), false, reads_go)),
             PlanError::BlockFieldNoResult {
                 task: "outer/tip".into(),
                 block: "outer/inner".into(),
-                field: "go".into(),
+                field: "go".into()
             }
         );
     }

@@ -214,8 +214,9 @@ mod tests {
         let (tasks, nested) = admitted(plan_admitted(&valid, None));
         assert_eq!(tasks.len(), 2);
         assert!(nested.is_empty());
-        let line = crucible_contract::session::encode(&plan_admitted(&valid, None));
-        assert!(!line.contains("nested"), "{line}");
+        assert!(
+            !crucible_contract::session::encode(&plan_admitted(&valid, None)).contains("nested")
+        );
     }
 
     #[test]
@@ -237,17 +238,37 @@ mod tests {
                 json!({"catch": [command("c", &[])], "over": ["x", "y"]}),
             ),
             with(command("tip", &["search"]), json!({"over": {"repeat": 2}})),
+            with(
+                looping(json!([decide(&[])])),
+                json!({"name": "timed", "depends_on": ["tip"], "result": "decide", "loop": {"again": {"task": "decide", "field": "go"}, "duration": "2h"}}),
+            ),
         ]))
         .validate()
         .unwrap();
         let (tasks, nested) = admitted(plan_admitted(&valid, None));
-        let names: Vec<&str> = tasks.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, ["seed", "search", "tip"]);
-        let search = &tasks[1];
-        assert_eq!(search.kind, "block");
-        assert_eq!(search.over, "");
-        assert_eq!(search.over_items, ["x", "y"]);
+        assert_eq!(
+            tasks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["seed", "search", "tip", "timed"]
+        );
+        assert_eq!(
+            (
+                tasks[1].kind.as_str(),
+                tasks[1].over.as_str(),
+                tasks[1].over_items.as_slice()
+            ),
+            ("block", "", &["x".to_owned(), "y".to_owned()][..])
+        );
         assert_eq!(tasks[2].repeat, Some(2));
+        assert_eq!(
+            (
+                tasks[3].result.as_str(),
+                tasks[3].loop_again.as_str(),
+                tasks[3].loop_rounds,
+                tasks[3].loop_duration.as_str()
+            ),
+            ("timed/decide", "timed/decide.go", None, "2h")
+        );
+
         let placed: Vec<(&str, &str, &str, Vec<&str>)> = nested
             .iter()
             .map(|t| {
@@ -271,45 +292,34 @@ mod tests {
                     vec!["search/a"]
                 ),
                 ("search/c", "search", "catch", vec![]),
+                ("timed/decide", "timed", "task", vec![]),
             ]
         );
-        let inner = &nested[1];
-        assert_eq!(inner.result, "search/inner/decide");
-        assert_eq!(inner.loop_again, "search/inner/decide.go");
-        assert_eq!(inner.loop_rounds, Some(3));
-        let blocks = Blocks::from_admitted(&tasks, &nested);
-        assert!(blocks.contains("search"));
-        assert!(blocks.contains("search/inner"));
-        assert!(!blocks.contains("search/a"));
-        let (_, sketched) = admitted(plan_sketched(&valid.plan().tasks));
-        let sketched: Vec<&str> = sketched.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(
-            sketched,
+            (
+                nested[1].result.as_str(),
+                nested[1].loop_again.as_str(),
+                nested[1].loop_rounds
+            ),
+            ("search/inner/decide", "search/inner/decide.go", Some(3))
+        );
+        let blocks = Blocks::from_admitted(&tasks, &nested);
+        assert!(
+            blocks.contains("search")
+                && blocks.contains("search/inner")
+                && !blocks.contains("search/a")
+        );
+        let (_, sketched) = admitted(plan_sketched(&valid.plan().tasks));
+        assert_eq!(
+            sketched.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
             [
                 "search/a",
                 "search/inner",
                 "search/inner/decide",
-                "search/c"
+                "search/c",
+                "timed/decide"
             ]
         );
-    }
-
-    #[test]
-    fn a_root_scope_block_names_its_result_and_its_loop_by_template_path() {
-        let valid = plan(json!([with(
-            looping(json!([decide(&[])])),
-            json!({"result": "decide", "loop": {"again": {"task": "decide", "field": "go"}, "duration": "2h"}}),
-        )]))
-        .validate()
-        .unwrap();
-        let (tasks, nested) = admitted(plan_admitted(&valid, None));
-        let search = &tasks[0];
-        assert_eq!(search.result, "search/decide");
-        assert_eq!(search.loop_again, "search/decide.go");
-        assert_eq!(search.loop_rounds, None);
-        assert_eq!(search.loop_duration, "2h");
-        assert_eq!(nested[0].name, "search/decide");
-        assert_eq!(nested[0].loop_again, "");
     }
 
     #[test]
@@ -317,7 +327,7 @@ mod tests {
         let valid = plan(json!([
             with(
                 command("seed", &[]),
-                json!({"emits": {"go": "boolean", "items": "list"}}),
+                json!({"emits": {"go": "boolean", "items": "list"}})
             ),
             with(
                 block(
@@ -326,7 +336,7 @@ mod tests {
                     json!([
                         with(
                             command("probe", &[]),
-                            json!({"emits": {"go": "boolean", "notes": "object", "items": "list"}}),
+                            json!({"emits": {"go": "boolean", "notes": "object", "items": "list"}})
                         ),
                         with(
                             command("act", &["probe", "seed"]),
@@ -338,7 +348,7 @@ mod tests {
                         ),
                         with(
                             command("gated", &["seed"]),
-                            json!({"when": {"task": "seed", "field": "go", "is": [true]}}),
+                            json!({"when": {"task": "seed", "field": "go", "is": [true]}})
                         ),
                     ]),
                 ),
@@ -350,10 +360,21 @@ mod tests {
         let (tasks, nested) = admitted(plan_admitted(&valid, None));
         assert_eq!(tasks[1].when, "seed.go");
         let act = nested.iter().find(|t| t.name == "search/act").unwrap();
-        assert_eq!(act.when, "search/probe.go");
-        assert_eq!(act.over, "search/probe.items");
-        assert_eq!(act.keyed, ["search/probe.notes"]);
-        let gated = nested.iter().find(|t| t.name == "search/gated").unwrap();
-        assert_eq!(gated.when, "seed.go in true");
+        assert_eq!(
+            (act.when.as_str(), act.over.as_str(), act.keyed.as_slice()),
+            (
+                "search/probe.go",
+                "search/probe.items",
+                &["search/probe.notes".to_owned()][..]
+            )
+        );
+        assert_eq!(
+            nested
+                .iter()
+                .find(|t| t.name == "search/gated")
+                .unwrap()
+                .when,
+            "seed.go in true"
+        );
     }
 }
