@@ -20,6 +20,7 @@ use serde_json::Value;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinSet;
 
+use crate::kueue::network;
 use crate::kueue::watch::{Reading, Seen, Shared};
 use crate::kueue::{Served, Snapshot, offers_gpus};
 
@@ -45,6 +46,11 @@ enum Change {
 }
 
 type Found = (String, Result<Snapshot, String>);
+
+struct NodeInventory {
+    nodes: Vec<Value>,
+    network: network::Inventory,
+}
 
 pub async fn run(mut rx: UnboundedReceiver<Option<Vec<String>>>, shared: Shared) {
     let (found_tx, mut found_rx) = mpsc::unbounded_channel::<Found>();
@@ -148,6 +154,7 @@ async fn follow_cluster(context: &str, found: &UnboundedSender<Found>) -> Result
         .iter()
         .map(value)
         .collect();
+    let network = network_inventory(&client).await;
     let mut version = None;
     for candidate in VERSIONS {
         match api(&client, GROUP, candidate, "ClusterQueue")
@@ -191,7 +198,7 @@ async fn follow_cluster(context: &str, found: &UnboundedSender<Found>) -> Result
         ));
     }
     drop(tx);
-    let nodes = Arc::new(nodes);
+    let nodes = Arc::new(NodeInventory { nodes, network });
     let mut held: HashMap<String, (Kind, String, Value)> = HashMap::new();
     let mut listed: HashSet<(Kind, String)> = HashSet::new();
     if scopes.is_empty() {
@@ -248,7 +255,35 @@ async fn follow_cluster(context: &str, found: &UnboundedSender<Found>) -> Result
     Ok(())
 }
 
-fn snapshot(held: &HashMap<String, (Kind, String, Value)>, nodes: &[Value]) -> Snapshot {
+async fn network_inventory(client: &kube::Client) -> network::Inventory {
+    let states = api(client, "nmstate.io", "v1beta1", "NodeNetworkState");
+    let listed = tokio::time::timeout(CONNECT, states.list(&ListParams::default()))
+        .await
+        .map_err(|_| "timed out reading NMState interface reports".to_string())
+        .and_then(|result| {
+            result.map_err(|why| match why {
+                kube::Error::Api(status) if status.code == 404 => {
+                    "NMState interface reports are not available on this cluster".to_string()
+                }
+                kube::Error::Api(status) if status.code == 403 => {
+                    "Access denied to NMState interface reports".to_string()
+                }
+                why => format!("could not read NMState interface reports: {why}"),
+            })
+        });
+    match listed {
+        Ok(list) => network::Inventory {
+            states: list.items.iter().map(value).collect(),
+            issue: None,
+        },
+        Err(issue) => network::Inventory {
+            states: Vec::new(),
+            issue: Some(issue),
+        },
+    }
+}
+
+fn snapshot(held: &HashMap<String, (Kind, String, Value)>, nodes: &NodeInventory) -> Snapshot {
     let of = |kind: Kind| -> Vec<Value> {
         held.values()
             .filter(|(was, _, _)| *was == kind)
@@ -259,7 +294,8 @@ fn snapshot(held: &HashMap<String, (Kind, String, Value)>, nodes: &[Value]) -> S
         queues: of(Kind::Queue),
         workloads: of(Kind::Workload),
         pods: of(Kind::Pod),
-        nodes: nodes.to_vec(),
+        nodes: nodes.nodes.clone(),
+        network: nodes.network.clone(),
     })
 }
 

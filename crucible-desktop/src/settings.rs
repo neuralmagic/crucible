@@ -1250,6 +1250,28 @@ proxxy = "socks5://127.0.0.1:1080"
     }
 
     #[test]
+    fn watched_clusters_survive_switching_and_removing_controller_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut settings = Settings::load_from(path.clone());
+        settings
+            .set_profile_def(
+                "wdc",
+                &Profile {
+                    url: "https://wdc.example.com".to_string(),
+                    ..Profile::default()
+                },
+            )
+            .unwrap();
+        settings.toggle_kube_context("pirate");
+        settings.toggle_kube_context("wdc");
+        settings.use_profile("wdc");
+        settings.use_profile("default");
+        settings.remove_profile("wdc");
+        assert_eq!(Settings::load_from(path).kube_contexts, ["pirate", "wdc"]);
+    }
+
+    #[test]
     fn the_timeline_range_is_kept_per_playbook_until_it_is_all_again() {
         use crate::runs::Range;
         let dir = tempfile::tempdir().unwrap();

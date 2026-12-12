@@ -113,6 +113,7 @@ pub(crate) fn init() -> App {
         kueue_sent: None,
         kueue_picking: false,
         kueue_search: TextEdit::new(""),
+        kueue_focus: None,
         kueue_toggled: std::collections::HashSet::new(),
         approvals_known: HashMap::new(),
         copied: HashMap::new(),

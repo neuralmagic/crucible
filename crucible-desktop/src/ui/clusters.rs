@@ -2,6 +2,7 @@
 //! quota is one bar, split by the namespaces holding its GPUs, with those holders listed
 //! under it and the cluster's waiting GPU workloads last.
 
+mod fleet;
 mod hardware;
 
 use rune::{Color, El, Tx, col, el, icon, row, text};
@@ -34,8 +35,20 @@ fn series(namespace: &str) -> Color {
 
 pub(crate) fn page(app: &App, p: &Paint) -> El {
     let watched = &app.settings.kube_contexts;
+    let focused = app
+        .kueue_focus
+        .as_ref()
+        .filter(|context| watched.contains(context));
     let tools = row()
         .gap(6.0)
+        .children(focused.map(|_| {
+            Button::new("All clusters")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|app: &mut App| app.kueue_focus = None)
+                .build(p.k)
+                .key("clusters-all")
+        }))
         .child(
             Button::new("Refresh")
                 .variant(ButtonVariant::Neutral)
@@ -52,11 +65,18 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
                 .build(p.k)
                 .key("clusters-pick"),
         );
-    let page = frame("clusters", "Clusters", String::new(), Some(tools), app, p);
+    let page = frame(
+        "clusters",
+        "Clusters",
+        "Across controllers".to_string(),
+        Some(tools),
+        app,
+        p,
+    );
     let now = now();
     let mut body = col().key("clusters-body").w_full().gap(16.0)
         .child(TextInput::new(&app.kueue_search)
-            .placeholder("Search namespaces, workloads, queues, GPU flavors…")
+            .placeholder("Search clusters, namespaces, workloads, queues, GPU flavors…")
             .leading_icon(&oc::MAGNIFYING_GLASS)
             .clear_button()
             .on_edit(|app: &mut App| &mut app.kueue_search)
@@ -67,13 +87,15 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
     if app.kueue_picking || watched.is_empty() {
         body = body.child(picker(app, p));
     }
-    for context in watched {
+    if let Some(context) = focused {
         let reading = app
             .kueue
             .readings
             .iter()
             .find(|reading| reading.context == *context);
         body = body.child(cluster(context, reading, app, now, p));
+    } else if !watched.is_empty() {
+        body = body.child(fleet::view(app, p));
     }
     page.child(scrolled("clusters-scroll", body, p))
 }

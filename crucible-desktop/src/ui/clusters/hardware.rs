@@ -1,3 +1,5 @@
+mod host;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use rune::{Color, El, col, el, icon, row, text};
@@ -24,10 +26,25 @@ fn amount(allocatable: Option<u64>, capacity: Option<u64>) -> String {
 }
 
 fn rdma(node: &GpuNode) -> String {
-    node.network.rdma.as_ref().map_or_else(
-        || "—".to_string(),
-        |resource| amount(resource.allocatable, resource.capacity),
-    )
+    if let Some(resource) = &node.network.rdma {
+        return format!("IB {}", amount(resource.allocatable, resource.capacity));
+    }
+    let roce: Vec<_> = node
+        .network
+        .resources
+        .iter()
+        .filter(|resource| resource.name.starts_with("roce/"))
+        .collect();
+    if roce.is_empty() {
+        return "—".to_string();
+    }
+    let allocatable = roce.iter().try_fold(0u64, |sum, resource| {
+        sum.checked_add(resource.capacity.allocatable?)
+    });
+    let capacity = roce.iter().try_fold(0u64, |sum, resource| {
+        sum.checked_add(resource.capacity.capacity?)
+    });
+    format!("RoCE {}", amount(allocatable, capacity))
 }
 
 fn reduced(resource: &ResourceCapacity) -> bool {
@@ -112,7 +129,7 @@ fn inventory(context: &str, snapshot: &Snapshot, app: &App, p: &Paint) -> El {
             .child(muted("GPU / instance", p).grow(1.0).min_w(0.0))
             .child(muted("VRAM / GPU", p).w(88.0))
             .child(muted("GPUs", p).w(68.0))
-            .child(muted("RDMA", p).w(76.0))
+            .child(muted("RDMA / RoCE", p).w(108.0))
             .child(muted("Status", p).w(82.0)),
     );
     for node in &snapshot.hardware {
@@ -149,7 +166,7 @@ fn inventory(context: &str, snapshot: &Snapshot, app: &App, p: &Paint) -> El {
             .child(muted(gpu.clone(), p).grow(1.0).min_w(0.0).truncate().help(gpu))
             .child(muted(memory, p).w(88.0).help(node.memory_mib.map_or_else(|| "GPU memory is not reported".to_string(), |mib| format!("{mib} MiB per GPU"))))
             .child(text(amount(Some(node.allocatable), node.capacity)).font(p.mono(12.0,520.0)).color(gpu_color).w(68.0))
-            .child(text(rdma(node)).font(p.mono(12.0,520.0)).color(rdma_color).w(76.0).help("rdma/ib resources reported by Kubernetes; not physical port counts or measured throughput"))
+            .child(text(rdma(node)).font(p.mono(12.0,520.0)).color(rdma_color).w(108.0).help("Network resources reported by Kubernetes; not physical port counts or measured throughput"))
             .child(text(state).font(p.k.ty.small).color(color).w(82.0)));
     }
     table
@@ -194,7 +211,7 @@ fn endpoint(context: &str, node: &GpuNode, app: &App, p: &Paint) -> El {
             .min_w(0.0)
             .truncate(),
         )
-        .child(muted(format!("{} RDMA", rdma(node)), p))
+        .child(muted(rdma(node), p))
 }
 
 fn connector(p: &Paint) -> El {
@@ -216,13 +233,7 @@ fn topology(context: &str, snapshot: &Snapshot, app: &App, p: &Paint) -> El {
         .child(muted("Reported fabric → leaf group / switches → GPU nodes. Select a node for interfaces and addresses.", p).wrap());
     for ((fabric, group), nodes) in groups {
         if fabric.is_none() && group.is_none() {
-            map = map.child(
-                col()
-                    .w_full()
-                    .gap(4.0)
-                    .child(muted("Fabric and leaf group not reported", p))
-                    .children(nodes.iter().map(|node| endpoint(context, node, app, p))),
-            );
+            map = map.child(host::map(context, &nodes, app, p));
             continue;
         }
         let switches: BTreeSet<_> = nodes
@@ -291,17 +302,23 @@ fn details(node: &GpuNode, p: &Paint) -> El {
     } else {
         network.internal_ips.join(", ")
     };
-    let fields = [
-        ("Internal IP", addresses),
-        (
+    let mut fields = vec![("Internal IP", addresses)];
+    if network.region.is_some() || network.zone.is_some() {
+        fields.push((
             "Region / zone",
             format!("{} / {}", value(&network.region), value(&network.zone)),
-        ),
-        ("Fabric", value(&network.fabric)),
-        ("Rack", value(&network.rack)),
-        ("Reported IB speed", value(&network.speed)),
-        ("GPU driver", value(&node.driver)),
-    ];
+        ));
+    }
+    for (label, reported) in [
+        ("Fabric", &network.fabric),
+        ("Rack", &network.rack),
+        ("Reported IB speed", &network.speed),
+        ("GPU driver", &node.driver),
+    ] {
+        if let Some(reported) = reported {
+            fields.push((label, reported.clone()));
+        }
+    }
     let mut pane =
         col()
             .w_full()
@@ -341,5 +358,5 @@ fn details(node: &GpuNode, p: &Paint) -> El {
             }),
         ));
     }
-    pane
+    pane.child(host::details(node, p))
 }

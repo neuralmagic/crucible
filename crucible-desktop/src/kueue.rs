@@ -13,6 +13,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod follow;
+pub mod network;
 pub mod watch;
 
 use serde_json::Value;
@@ -97,6 +98,14 @@ pub struct NodeNetwork {
     pub speed: Option<String>,
     pub rdma: Option<ResourceCapacity>,
     pub links: Vec<NetworkLink>,
+    pub resources: Vec<NetworkResource>,
+    pub host: Result<Option<network::Report>, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkResource {
+    pub name: String,
+    pub capacity: ResourceCapacity,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +128,7 @@ pub struct Served {
     pub workloads: Vec<Value>,
     pub pods: Vec<Value>,
     pub nodes: Vec<Value>,
+    pub network: network::Inventory,
 }
 
 /// One namespace's admitted GPU workloads in a queue.
@@ -243,10 +253,10 @@ pub fn offers_gpus(node: &Value) -> bool {
     count(&node["status"]["allocatable"][GPU]) > 0
 }
 
-fn gpu_node(node: &Value) -> Option<GpuNode> {
+fn gpu_node(node: &Value, inventory: &network::Inventory) -> Option<GpuNode> {
     let allocatable = count(&node["status"]["allocatable"][GPU]);
     let capacity = node["status"]["capacity"].get(GPU).map(count);
-    if allocatable == 0 && capacity.unwrap_or_default() == 0 {
+    if allocatable == 0 && capacity.is_none() {
         return None;
     }
     let label = |keys: &[&str]| {
@@ -312,6 +322,20 @@ fn gpu_node(node: &Value) -> Option<GpuNode> {
                 },
             ),
             links,
+            resources: node["status"]["capacity"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(name, _)| name.starts_with("rdma/") || name.starts_with("roce/"))
+                .map(|(name, capacity)| NetworkResource {
+                    name: name.clone(),
+                    capacity: ResourceCapacity {
+                        capacity: Some(count(capacity)),
+                        allocatable: node["status"]["allocatable"].get(name).map(count),
+                    },
+                })
+                .collect(),
+            host: inventory.for_node(node["metadata"]["name"].as_str().unwrap_or_default()),
         },
     })
 }
@@ -395,7 +419,11 @@ impl Snapshot {
                 .iter()
                 .map(|node| count(&node["status"]["allocatable"][GPU]))
                 .sum(),
-            hardware: served.nodes.iter().filter_map(gpu_node).collect(),
+            hardware: served
+                .nodes
+                .iter()
+                .filter_map(|node| gpu_node(node, &served.network))
+                .collect(),
         };
         snapshot.queues.retain(|queue| queue.quota > 0);
         snapshot.queues.sort_by(|a, b| a.name.cmp(&b.name));
@@ -631,6 +659,7 @@ mod tests {
             workloads: of("Workload"),
             pods: of("Pod"),
             nodes: of("Node"),
+            ..Served::default()
         })
     }
 
@@ -790,12 +819,19 @@ mod tests {
                     "metadata": {"name": "cpu"},
                     "status": {"capacity": {"cpu": "64"}}
                 }),
+                serde_json::json!({
+                    "metadata": {"name": "gpu-z"},
+                    "status": {
+                        "capacity": {"nvidia.com/gpu": "0", "roce/ens31f0np0_vf": "0"},
+                        "allocatable": {"nvidia.com/gpu": "0", "roce/ens31f0np0_vf": "0"}
+                    }
+                }),
             ],
             ..Served::default()
         };
         let snapshot = Snapshot::of(&served);
         assert_eq!(snapshot.capacity, 11);
-        assert_eq!(snapshot.hardware.len(), 3);
+        assert_eq!(snapshot.hardware.len(), 4);
         let first = &snapshot.hardware[0];
         assert_eq!(first.name, "gpu-a");
         assert_eq!(first.model.as_deref(), Some("NVIDIA-H200"));
@@ -832,6 +868,13 @@ mod tests {
         assert!(third.network.links.is_empty());
         assert_eq!(third.network.rdma, None);
         assert_eq!(third.network.fabric, None);
+        let zero = &snapshot.hardware[3];
+        assert_eq!(zero.name, "gpu-z");
+        assert_eq!(zero.capacity, Some(0));
+        assert_eq!(zero.allocatable, 0);
+        assert_eq!(zero.network.resources.len(), 1);
+        assert_eq!(zero.network.resources[0].name, "roce/ens31f0np0_vf");
+        assert_eq!(zero.network.resources[0].capacity.allocatable, Some(0));
         assert_eq!(
             snapshot.filtered("no matching workloads").hardware,
             snapshot.hardware
