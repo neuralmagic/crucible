@@ -8,7 +8,9 @@ use crate::App;
 use crate::kueue::GpuNode;
 use crate::kueue::network::{Interface, InterfaceKind, LinkState, Report};
 use crate::ui::Paint;
-use crate::ui::clusters::hardware::{amount, model, muted, node_key, status, toggle, warning};
+use crate::ui::clusters::hardware::{
+    amount, disclosure, model, muted, node_key, status, toggle, warning,
+};
 use crate::ui::desk::now;
 use crate::ui::sidebar::age;
 
@@ -138,32 +140,6 @@ pub(crate) fn map(context: &str, nodes: &[&GpuNode], app: &App, p: &Paint) -> El
         }
     }
     map
-}
-
-fn disclosure(key: String, label: String, open: bool, p: &Paint) -> El {
-    row()
-        .key(key.clone())
-        .role("button")
-        .label(label.clone())
-        .focusable(true)
-        .w_full()
-        .h(30.0)
-        .gap(6.0)
-        .center_y()
-        .hover(p.c.hover)
-        .on_press(move |app: &mut App| toggle(app, &key))
-        .child(
-            icon(
-                if open {
-                    &oc::CHEVRON_DOWN
-                } else {
-                    &oc::CHEVRON_RIGHT
-                },
-                10.0,
-            )
-            .color(p.c.text_faint),
-        )
-        .child(text(label).font(p.k.ty.small).color(p.c.text_base))
 }
 
 fn interface_row(interface: &Interface, p: &Paint) -> El {

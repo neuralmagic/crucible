@@ -80,7 +80,7 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
             .leading_icon(&oc::MAGNIFYING_GLASS)
             .clear_button()
             .on_edit(|app: &mut App| &mut app.kueue_search)
-            .on_change(|app: &mut App, _: &mut Tx| app.kueue_toggled.retain(|key| key.starts_with("hardware\u{1f}") || key.starts_with("topology\u{1f}")))
+            .on_change(|app: &mut App, _: &mut Tx| app.kueue_toggled.retain(|key| !key.starts_with("tree-")))
             .build(p.k).key("clusters-search").w_full())
         .child(text("GPU allocations and requests, not measured utilization. Cluster and queue totals stay unchanged when searching.")
             .font(p.k.ty.small).color(p.c.text_muted).wrap());
@@ -158,10 +158,33 @@ fn picker(app: &App, p: &Paint) -> El {
 }
 
 fn cluster(context: &str, reading: Option<&Reading>, app: &App, now: i64, p: &Paint) -> El {
+    let key = format!("cluster-fold\u{1f}{context}");
+    let open = !app.kueue_toggled.contains(&key);
     let head = row()
+        .key(key.clone())
+        .role("button")
+        .label(format!("{} details", short(context)))
+        .focusable(true)
+        .hover(p.c.hover)
+        .on_press(move |app: &mut App| {
+            if !app.kueue_toggled.remove(&key) {
+                app.kueue_toggled.insert(key.clone());
+            }
+        })
         .w_full()
         .gap(10.0)
         .center_y()
+        .child(
+            icon(
+                if open {
+                    &oc::CHEVRON_DOWN
+                } else {
+                    &oc::CHEVRON_RIGHT
+                },
+                12.0,
+            )
+            .color(p.c.text_faint),
+        )
         .child(
             text(short(context).to_string())
                 .font(p.display(SECTION))
@@ -193,6 +216,9 @@ fn cluster(context: &str, reading: Option<&Reading>, app: &App, now: i64, p: &Pa
                 .font(p.mono(11.0, 420.0))
                 .color(p.c.text_faint)
         }));
+    if !open {
+        return card(&format!("cluster-{context}"), head, p);
+    }
     let body = match reading.map(|reading| &reading.snapshot) {
         None => row()
             .key("cluster-reading")

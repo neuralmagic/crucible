@@ -92,10 +92,38 @@ fn toggle(app: &mut App, key: &str) {
     }
 }
 
+pub(crate) fn disclosure(key: String, label: String, open: bool, p: &Paint) -> El {
+    row()
+        .key(key.clone())
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .w_full()
+        .h(30.0)
+        .gap(6.0)
+        .center_y()
+        .hover(p.c.hover)
+        .on_press(move |app: &mut App| toggle(app, &key))
+        .child(
+            icon(
+                if open {
+                    &oc::CHEVRON_DOWN
+                } else {
+                    &oc::CHEVRON_RIGHT
+                },
+                10.0,
+            )
+            .color(p.c.text_faint),
+        )
+        .child(text(label).font(p.k.ty.small).color(p.c.text_base))
+}
+
 pub(crate) fn view(context: &str, snapshot: &Snapshot, app: &App, p: &Paint) -> El {
     if snapshot.hardware.is_empty() {
         return el();
     }
+    let section = format!("hardware-section\u{1f}{context}");
+    let open = !app.kueue_toggled.contains(&section);
     let mode = format!("topology\u{1f}{context}");
     let mapped = app.kueue_toggled.contains(&mode);
     let mut controls = row().gap(4.0);
@@ -120,21 +148,35 @@ pub(crate) fn view(context: &str, snapshot: &Snapshot, app: &App, p: &Paint) -> 
                 .key(format!("clusters-{label}-{context}")),
         );
     }
-    let body = if mapped {
-        topology(context, snapshot, app, p)
-    } else {
-        inventory(context, snapshot, app, p)
-    };
-    col().key("hardware").w_full().gap(6.0)
-        .child(row().key("hardware-header").w_full().gap(8.0).center_y()
-            .child(heading("Hardware & network", p))
-            .child(muted(format!("{} GPU nodes", snapshot.hardware.len()), p))
-            .child(el().grow(1.0)).child(controls))
-        .child(body.key(if mapped { "hardware-map" } else { "hardware-inventory" }))
-        .children(snapshot.hardware.iter().filter(|node| app.kueue_toggled.contains(&node_key(context, node))
-            && !(mapped && node.network.fabric.is_none() && node.network.leaf_group.is_none()))
-            .map(|node| details(context, node, app, p).key(format!("details-{}", node_key(context, node)))))
-        .child(muted("Node details update on Refresh. GPU and RDMA columns show allocatable / reported capacity.", p).wrap().key("hardware-footnote"))
+    let header = row()
+        .key("hardware-header")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            disclosure(
+                section,
+                format!("Hardware & network · {} GPU nodes", snapshot.hardware.len()),
+                open,
+                p,
+            )
+            .grow(1.0),
+        )
+        .children(open.then_some(controls));
+    let mut section = col().key("hardware").w_full().gap(6.0).child(header);
+    if open {
+        let body = if mapped {
+            topology(context, snapshot, app, p)
+        } else {
+            inventory(context, snapshot, app, p)
+        };
+        section = section
+            .child(body.key(if mapped { "hardware-map" } else { "hardware-inventory" }))
+            .children(snapshot.hardware.iter().filter(|node| !mapped && app.kueue_toggled.contains(&node_key(context, node)))
+                .map(|node| details(context, node, app, p).key(format!("details-{}", node_key(context, node)))))
+            .child(muted("Node details update on Refresh. GPU and RDMA columns show allocatable / reported capacity.", p).wrap().key("hardware-footnote"));
+    }
+    section
 }
 
 fn inventory(context: &str, snapshot: &Snapshot, app: &App, p: &Paint) -> El {
@@ -269,7 +311,9 @@ fn topology(context: &str, snapshot: &Snapshot, app: &App, p: &Paint) -> El {
             || "Group not reported".to_string(),
             |group| format!("Leaf group {group}"),
         );
-        map = map.child(
+        let key = format!("fabric\u{1f}{context}\u{1f}{fabric:?}\u{1f}{group:?}");
+        let open = !app.kueue_toggled.contains(&key);
+        let mut branch = col().key(format!("branch-{key}")).w_full().gap(6.0).child(
             row()
                 .w_full()
                 .center_y()
@@ -286,12 +330,8 @@ fn topology(context: &str, snapshot: &Snapshot, app: &App, p: &Paint) -> El {
                     col()
                         .w(160.0)
                         .gap(4.0)
-                        .child(
-                            text(group_label)
-                                .font(p.k.ty.ui_medium)
-                                .color(p.c.text_base),
-                        )
-                        .child(
+                        .child(disclosure(key, group_label, open, p))
+                        .children(open.then(|| {
                             muted(
                                 if switches.is_empty() {
                                     "Switches not reported".to_string()
@@ -300,18 +340,32 @@ fn topology(context: &str, snapshot: &Snapshot, app: &App, p: &Paint) -> El {
                                 },
                                 p,
                             )
-                            .wrap(),
-                        ),
+                            .wrap()
+                        })),
                 )
                 .child(connector(p))
-                .child(
+                .child(if open {
                     col()
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(5.0)
-                        .children(nodes.iter().map(|node| endpoint(context, node, app, p))),
-                ),
+                        .children(nodes.iter().map(|node| endpoint(context, node, app, p)))
+                } else {
+                    muted(format!("{} GPU nodes", nodes.len()), p)
+                }),
         );
+        if open {
+            branch = branch.children(
+                nodes
+                    .iter()
+                    .filter(|node| app.kueue_toggled.contains(&node_key(context, node)))
+                    .map(|node| {
+                        details(context, node, app, p)
+                            .key(format!("details-{}", node_key(context, node)))
+                    }),
+            );
+        }
+        map = map.child(branch);
     }
     map
 }
