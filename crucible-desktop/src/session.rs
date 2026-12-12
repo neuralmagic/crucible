@@ -223,7 +223,7 @@ impl TaskView {
             over: task.over,
             when: task.when,
             timeout: task.timeout,
-            command: task.command,
+            command: task.command.to_string(),
             emits: task.emits,
             files: task.emits_files,
             keyed: task.keyed,
@@ -1289,6 +1289,17 @@ not json at all
         assert_eq!(seed.command_brief(), Some(("set -eu", 1)));
         assert_eq!(fold.tasks[1].command, "");
         assert_eq!(fold.tasks[1].command_brief(), None);
+    }
+
+    #[test]
+    fn executable_commands_keep_argument_boundaries_in_the_desktop_display() {
+        let text = serde_json::json!({"v":1, "kind":"plan_admitted", "plan_version":1, "budget_usd":1.0, "tasks":[{"name":"test", "kind":"command", "command":{"executable":"python3", "args":["a b", "$HOME", ""]}}]}).to_string();
+        let fold = fold(&text);
+        assert_eq!(fold.tasks[0].command, r#""python3" "a b" "$HOME" """#);
+        assert_eq!(
+            fold.tasks[0].command_brief(),
+            Some((fold.tasks[0].command.as_str(), 0))
+        );
     }
 
     #[test]
