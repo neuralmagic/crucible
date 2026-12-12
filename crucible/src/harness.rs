@@ -72,8 +72,6 @@ impl TranscriptLocator {
 pub struct HarnessSpec {
     /// The `AGENT_TOOL` value, exported first in both the sandbox env script and the local env.
     pub name: &'static str,
-    /// The model a turn runs when neither the CLI nor the manifest names one.
-    pub default_model: &'static str,
     /// Binaries always allowed to open egress for this harness (the agent CLIs). OpenShell
     /// denies network to any binary not listed, but descendants inherit a parent's egress, so a
     /// tool the agent shells out to (e.g. `kubectl`) does not need its own entry, only the
@@ -127,7 +125,6 @@ pub const OPENCODE_EXPORT: &str = "/sandbox/.local/share/opencode/crucible-expor
 
 static CLAUDE: HarnessSpec = HarnessSpec {
     name: "claude",
-    default_model: "claude-opus-4-6",
     binaries: &[
         "/usr/local/bin/claude",
         "/usr/local/lib/node_modules/@anthropic-ai/claude-code/**",
@@ -166,7 +163,6 @@ static CLAUDE: HarnessSpec = HarnessSpec {
 
 static CODEX: HarnessSpec = HarnessSpec {
     name: "codex",
-    default_model: "gpt-5.6-sol",
     binaries: &[
         "/usr/local/bin/codex",
         "/usr/local/lib/node_modules/@openai/codex/**",
@@ -197,7 +193,6 @@ static CODEX: HarnessSpec = HarnessSpec {
 
 static OPENCODE: HarnessSpec = HarnessSpec {
     name: "opencode",
-    default_model: "claude-opus-4-6",
     binaries: &[
         "/usr/local/bin/opencode",
         "/usr/local/lib/node_modules/opencode-ai/**",
@@ -239,7 +234,6 @@ static OPENCODE: HarnessSpec = HarnessSpec {
 
 static PI: HarnessSpec = HarnessSpec {
     name: "pi",
-    default_model: "claude-opus-4-6",
     binaries: &[
         "/usr/local/bin/pi",
         "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/**",
@@ -273,11 +267,6 @@ static PI: HarnessSpec = HarnessSpec {
 };
 
 impl Harness {
-    /// The default model when neither the CLI nor the manifest names one.
-    pub const fn default_model(self) -> &'static str {
-        self.spec().default_model
-    }
-
     /// This harness's table entry.
     pub const fn spec(self) -> &'static HarnessSpec {
         match self {
@@ -313,11 +302,10 @@ mod tests {
     use crate::harness::*;
 
     #[test]
-    fn every_harness_names_its_agent_tool_and_a_default_model() {
+    fn every_harness_names_its_agent_tool_and_binaries() {
         for harness in Harness::all() {
             let spec = harness.spec();
             assert_eq!(spec.name, harness.as_str());
-            assert!(!spec.default_model.is_empty(), "{harness:?}");
             assert!(!spec.binaries.is_empty(), "{harness:?}");
         }
     }

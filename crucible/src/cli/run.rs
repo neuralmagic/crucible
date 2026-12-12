@@ -534,9 +534,9 @@ mod tests {
     // A minimal `command`-backend manifest (no broker, no Vertex) so `apply_agent_cfg` is
     // side-effect-free; `effort_line` optionally sets `[agent].reasoning_effort`.
     #[test]
-    fn a_model_less_run_takes_the_resolved_harness_default() {
+    fn a_model_less_run_has_no_hardcoded_model() {
         let a = args_from(&["crucible", "--harness", "codex"]);
-        assert_eq!(a.model(), crate::knobs::Harness::Codex.default_model());
+        assert_eq!(a.model(), "");
     }
 
     /// Without a manifest there is no `[agent]` table to replace, so the flags are refused rather

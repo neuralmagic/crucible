@@ -84,32 +84,51 @@ pub(crate) fn broker_bounds_env(
     ])
 }
 
-/// The harness and model a run uses. An injected agent binding decides first: its model, and the
-/// preferred harness when that harness speaks the binding's protocol, else the one that does.
-/// Without a binding the launch's own flag wins over the manifest's `[agent]`.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "no agent model configured: pass --model, set [agent].model in crucible.toml, \
+     or run through a controller with an operator-configured provider"
+)]
+pub(crate) struct MissingAgentModel;
+
 pub(crate) fn select_agent(
     flag_harness: Option<crate::knobs::Harness>,
     flag_model: Option<&str>,
     agent: &manifest::AgentCfg,
     inference: &crate::agent::inference::InferenceEnv,
-) -> (crate::knobs::Harness, String) {
+) -> std::result::Result<(crate::knobs::Harness, String), MissingAgentModel> {
     let preferred = flag_harness.unwrap_or(agent.harness);
-    let asked = flag_model.unwrap_or(&agent.model);
+    fn non_empty(m: Option<&str>) -> Option<&str> {
+        m.map(str::trim).filter(|s| !s.is_empty())
+    }
+    let asked = non_empty(flag_model)
+        .or_else(|| non_empty(agent.model.as_deref()))
+        .or_else(|| {
+            (preferred == crate::knobs::Harness::Codex)
+                .then_some(non_empty(agent.codex.model.as_deref()))
+                .flatten()
+        });
     let Some(selection) = &inference.selection else {
-        return (preferred, asked.to_string());
+        if let Some(model) = asked {
+            return Ok((preferred, model.to_string()));
+        }
+        if agent.backend == manifest::AgentBackend::Command {
+            return Ok((preferred, String::new()));
+        }
+        return Err(MissingAgentModel);
     };
     let harness = selection.harness(preferred);
-    if harness != preferred || selection.model != asked {
+    if harness != preferred || Some(selection.model.as_str()) != asked {
         tracing::info!(
             protocol = %selection.protocol,
             harness = ?harness,
             model = %selection.model,
             replaced_harness = ?preferred,
-            replaced_model = %asked,
+            replaced_model = asked.unwrap_or(""),
             "the injected agent binding replaces the run's harness or model"
         );
     }
-    (harness, selection.model.clone())
+    Ok((harness, selection.model.clone()))
 }
 
 /// Resolve [`select_agent`] against the process environment and pin the result, with the agent
@@ -119,9 +138,9 @@ pub(crate) fn pin_agent(
     agent: &manifest::AgentCfg,
 ) -> Result<crate::knobs::Harness> {
     let inference = crate::agent::inference::InferenceEnv::from_process_env()?;
-    let (harness, model) = select_agent(args.harness, args.model.as_deref(), agent, &inference);
+    let (harness, model) = select_agent(args.harness, args.model.as_deref(), agent, &inference)?;
     args.harness = Some(harness);
-    args.model = Some(model);
+    args.model = if model.is_empty() { None } else { Some(model) };
     args.price = inference.selection.and_then(|s| s.price);
     if let Some(price) = &args.price {
         tracing::info!(
@@ -174,7 +193,7 @@ pub(crate) fn apply_agent_cfg(
     });
     // Model and harness: the CLI flag wins, else the manifest's `[agent]` value.
     if args.model.is_none() {
-        args.model = Some(agent.model.clone());
+        args.model = agent.model.clone();
     }
     args.agent_cmd = agent.agent_cmd.clone();
     if args.harness.is_none() {
@@ -471,15 +490,32 @@ mod tests {
     #[test]
     fn without_a_binding_the_flag_wins_over_the_manifest() {
         use crate::knobs::Harness;
-        let m: manifest::Manifest = toml::from_str(&manifest_toml("")).unwrap();
+        let m: manifest::Manifest =
+            toml::from_str(&manifest_toml("model = \"manifest-model\"")).unwrap();
         let none = Default::default();
         assert_eq!(
             select_agent(None, None, &m.agent, &none),
-            (m.agent.harness, m.agent.model.clone())
+            Ok((m.agent.harness, "manifest-model".to_string()))
         );
         assert_eq!(
             select_agent(Some(Harness::Codex), Some("flag-model"), &m.agent, &none),
-            (Harness::Codex, "flag-model".to_string())
+            Ok((Harness::Codex, "flag-model".to_string()))
+        );
+        let local_no_model: manifest::Manifest = toml::from_str(&manifest_toml("")).unwrap();
+        assert_eq!(
+            select_agent(None, None, &local_no_model.agent, &none),
+            Ok((Harness::Claude, String::new()))
+        );
+        let mut openshell_no_model = local_no_model.agent;
+        openshell_no_model.backend = manifest::AgentBackend::Openshell;
+        assert_eq!(
+            select_agent(None, None, &openshell_no_model, &none),
+            Err(MissingAgentModel)
+        );
+        openshell_no_model.model = Some("   ".to_string());
+        assert_eq!(
+            select_agent(None, Some(""), &openshell_no_model, &none),
+            Err(MissingAgentModel)
         );
     }
 
@@ -495,7 +531,7 @@ mod tests {
                 &m.agent,
                 &injected(InferenceProtocol::Messages)
             ),
-            (Harness::Pi, "bound-model".to_string())
+            Ok((Harness::Pi, "bound-model".to_string()))
         );
         assert_eq!(
             select_agent(
@@ -504,7 +540,7 @@ mod tests {
                 &m.agent,
                 &injected(InferenceProtocol::Responses)
             ),
-            (Harness::Codex, "bound-model".to_string())
+            Ok((Harness::Codex, "bound-model".to_string()))
         );
         assert_eq!(
             select_agent(
@@ -513,7 +549,7 @@ mod tests {
                 &m.agent,
                 &injected(InferenceProtocol::Messages)
             ),
-            (Harness::Claude, "bound-model".to_string())
+            Ok((Harness::Claude, "bound-model".to_string()))
         );
     }
 
@@ -673,7 +709,7 @@ mod tests {
         let m: manifest::Manifest =
             toml::from_str(&manifest_toml("model = \"claude-haiku-4-5\"")).unwrap();
         let mut a = args_from(&["crucible"]);
-        assert_eq!(a.model(), crate::knobs::Harness::Claude.default_model());
+        assert_eq!(a.model(), "");
         apply_agent_cfg(
             &mut a,
             &m.agent,

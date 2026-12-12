@@ -725,8 +725,8 @@ pub fn apply_inject(src: &Path, dst: &Path) -> Result<()> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentCfg {
-    #[serde(default = "default_model")]
-    pub model: String,
+    #[serde(default)]
+    pub model: Option<String>,
     /// The agent harness that runs each turn: `claude` (default), `codex`, `opencode`, or `pi`.
     /// Per-domain so a harness swap is a manifest edit (and an ablation axis), not engine surgery;
     /// the CLI `--harness` overrides it.
@@ -925,12 +925,6 @@ pub fn undeclared_sandbox(
     })
 }
 
-fn default_model() -> String {
-    Harness::default().default_model().to_string()
-}
-
-/// `[agent.codex]`: codex-harness tuning. The shared `[agent].model` names a Claude model by
-/// default, so a codex domain sets its OpenAI model here rather than retuning every other arm.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CodexCfg {
@@ -1659,12 +1653,8 @@ pub fn manifest_dir(manifest_path: &Path) -> PathBuf {
 mod tests {
     use crate::manifest::*;
 
-    /// `[agent].model` defaults to the DEFAULT harness's model, not to whatever `[agent].harness`
-    /// says: a codex domain names its model in `[agent.codex]` (or `[agent].model`), and the
-    /// unset default stays claude's so every existing manifest keeps its resolved model.
     #[test]
-    fn an_unset_model_derives_from_the_default_harness() {
-        assert_eq!(default_model(), Harness::Claude.default_model());
+    fn an_unset_model_is_none() {
         let m: Manifest = toml::from_str(
             r#"
             [repo]
@@ -1682,7 +1672,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.agent.harness, Harness::Codex);
-        assert_eq!(m.agent.model, Harness::Claude.default_model());
+        assert_eq!(m.agent.model, None);
         assert!(m.agent.codex.model.is_none());
     }
 
@@ -4010,7 +4000,7 @@ dst = "traces/median_block.txt"
     fn a_variant_replaces_its_tables_and_the_base_reads_as_written() {
         let base = Manifest::parse_variant(VARIANTS, None, "manifest test").unwrap();
         assert_eq!(base.agent.backend, AgentBackend::Openshell);
-        assert_eq!(base.agent.model, "base-model");
+        assert_eq!(base.agent.model.as_deref(), Some("base-model"));
         assert_eq!(base.variant, None);
 
         let selected =
@@ -4018,8 +4008,7 @@ dst = "traces/median_block.txt"
         assert_eq!(selected.agent.backend, AgentBackend::Command);
         assert_eq!(selected.agent.agent_cmd.as_deref(), Some("./stand-in.sh"));
         assert_eq!(
-            selected.agent.model,
-            default_model(),
+            selected.agent.model, None,
             "[agent] is replaced whole, so the base model does not carry over"
         );
         assert_eq!(selected.variant, Some(offline()));
