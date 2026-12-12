@@ -290,6 +290,7 @@ pub struct Settings {
     /// The team each profile acts as (`team:<slug>`), by profile name.
     act_as: BTreeMap<String, String>,
     runs_range: BTreeMap<String, String>,
+    pub kube_contexts: Vec<String>,
     /// Where draft working copies are kept; `None` keeps them in the app's data directory.
     pub drafts_dir: Option<PathBuf>,
     /// The cost and time ceilings a pack folder dropped on the app is test-fired under.
@@ -360,6 +361,8 @@ struct Config {
     act_as: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     runs_range: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    kube_contexts: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent: Option<crate::agent::Config>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -453,6 +456,7 @@ impl Settings {
             profile: config.profile,
             act_as: config.act_as,
             runs_range: config.runs_range,
+            kube_contexts: config.kube_contexts,
             drafts_dir: config.drafts_dir.filter(|dir| dir.is_absolute()),
             drop_max_cost: config
                 .drop_max_cost
@@ -655,6 +659,16 @@ impl Settings {
             self.rails = rails;
             self.save();
         }
+    }
+
+    pub fn toggle_kube_context(&mut self, context: &str) {
+        match self.kube_contexts.iter().position(|known| known == context) {
+            Some(at) => {
+                self.kube_contexts.remove(at);
+            }
+            None => self.kube_contexts.push(context.to_string()),
+        }
+        self.save();
     }
 
     pub fn set_theme(&mut self, theme: Theme) {
@@ -861,6 +875,7 @@ impl Settings {
             profile: self.profile.clone(),
             act_as: self.act_as.clone(),
             runs_range: self.runs_range.clone(),
+            kube_contexts: self.kube_contexts.clone(),
             profiles: self.profiles.clone(),
             drafts_dir: self.drafts_dir.clone(),
             drop_max_cost: Some(self.drop_max_cost),

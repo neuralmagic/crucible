@@ -239,6 +239,7 @@ fn pages_nav(app: &App, p: &Paint) -> El {
         ))
         .child(page(crate::Page::Triggers, &oc::STATUS))
         .child(page(crate::Page::Blueprints, &oc::GRID_PLUS))
+        .child(page(crate::Page::Clusters, &oc::DOT_GRID))
         .child(group(crate::Group::Activity, &oc::CHECKLIST, 0))
 }
 

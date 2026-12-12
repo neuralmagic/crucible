@@ -104,9 +104,15 @@ pub(crate) fn init() -> App {
         tray: None,
         fleet: Vec::new(),
         fleet_client: fleet::Client::spawn(net.handle()),
+        kueue_client: crate::kueue::watch::Client::spawn(net.handle()),
         net,
         fleet_seen: 0,
         fleet_sent: Vec::new(),
+        kueue: crate::kueue::watch::Seen::default(),
+        kueue_seen: 0,
+        kueue_sent: None,
+        kueue_picking: false,
+        kueue_toggled: std::collections::HashSet::new(),
         approvals_known: HashMap::new(),
         copied: HashMap::new(),
         picks: None,
@@ -195,6 +201,7 @@ pub(crate) fn setup(app: &mut App, waker: Waker) {
     app.local.set_waker(waker.clone());
     app.remote.set_waker(&waker);
     app.fleet_client.set_waker(waker.clone());
+    app.kueue_client.set_waker(waker.clone());
     app.lsp.set_waker(waker);
     app.check_release();
 }
@@ -262,6 +269,11 @@ pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         app.fleet = statuses;
         changed = true;
     }
+    if let Some((version, seen)) = app.kueue_client.take(app.kueue_seen) {
+        app.kueue_seen = version;
+        app.kueue = seen;
+        changed = true;
+    }
     for state in app.copied.values_mut() {
         changed |= state.poll(clock);
     }
@@ -274,6 +286,7 @@ pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     app.sync_report();
     app.sync_admin();
     app.sync_fleet();
+    app.sync_kueue();
     app.sync_tray();
     let place = app.place();
     app.history.saw(place);

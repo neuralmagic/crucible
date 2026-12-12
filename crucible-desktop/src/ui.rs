@@ -7,6 +7,7 @@ mod admin;
 mod agent;
 mod approvals;
 mod blueprints;
+mod clusters;
 mod compare;
 mod data;
 mod decisions;
