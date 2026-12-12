@@ -89,7 +89,7 @@ The controller links the engine in-process ([RFC-0004](docs/rfc/RFC-0004.md)). I
 Crucible executes its own graph. It does not delegate to Argo Workflows, Tekton, or a
 similar system. The differences are in the loop around the graph and the state under it.
 
-Starlark control flow unrolls into tasks at compile time, which means that task level dynamacism interior
+Starlark control flow unrolls into tasks at compile time, which means that task level dynamism interior
 to a workflow run is not supported. Execution over that fixed task set can repeat. 
 A `revise` pair dispatches a settled task again with the reviewer's verdict under `revision`. This continues until the task stops
 failing or its `rounds` are spent. A scored run repeats the whole graph in each iteration and
