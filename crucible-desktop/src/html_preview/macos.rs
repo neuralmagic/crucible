@@ -12,7 +12,6 @@ use objc2_web_kit::{WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
 use raw_window_handle::RawWindowHandle;
 use thiserror::Error;
 
-use crate::captured::Body;
 use crate::html_preview::{ELEMENT, OBSCURED, document};
 
 #[derive(Debug, Error)]
@@ -28,6 +27,7 @@ struct Host {
     window: Option<rune::WindowHandle>,
     surface: Option<Surface>,
     source: Option<String>,
+    dark: bool,
     error: Option<String>,
 }
 
@@ -83,24 +83,11 @@ impl Host {
 
     fn sync(&mut self, runtime: &rune::Runtime<crate::App>) -> anyhow::Result<()> {
         let app = &runtime.state;
-        if app.files_html_source
-            || runtime.presented(ELEMENT).is_none()
-            || runtime.presented(OBSCURED).is_some()
-        {
+        if runtime.presented(ELEMENT).is_none() || runtime.presented(OBSCURED).is_some() {
             self.hide();
             return Ok(());
         }
-        let Some(opened) = &app.remote.opened_file else {
-            self.hide();
-            return Ok(());
-        };
-        if app.wanted_file().as_ref().map(|(run, key, _)| (run, key))
-            != Some((&opened.run, &opened.key))
-        {
-            self.hide();
-            return Ok(());
-        }
-        let Ok(Body::Text(source)) = &opened.body else {
+        let Some(source) = app.artifact_html() else {
             self.hide();
             return Ok(());
         };
@@ -131,12 +118,14 @@ impl Host {
             parent.bounds().size.height - y - height
         };
         view.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)));
-        if self.source.as_deref() != Some(source.as_str()) {
-            let page = NSString::from_str(&document(source));
+        let dark = runtime.presented("artifact-dark").is_some();
+        if self.source.as_deref() != Some(source) || self.dark != dark {
+            let page = NSString::from_str(&document(source, dark));
+            self.dark = dark;
             // The report has no base URL, persistent store, bridge or navigation authority.
             unsafe { view.loadHTMLString_baseURL(&page, None) }
                 .context("load captured HTML document")?;
-            self.source = Some(source.clone());
+            self.source = Some(source.to_string());
         }
         surface.restore_metal();
         Ok(())

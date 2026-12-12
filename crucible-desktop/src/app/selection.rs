@@ -293,6 +293,8 @@ impl App {
     }
 
     pub(crate) fn forget_run_view(&mut self) {
+        self.artifacts.expanded = None;
+        self.artifacts.saved = None;
         self.run = RunView::default();
     }
 
