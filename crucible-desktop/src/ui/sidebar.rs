@@ -205,6 +205,7 @@ pub(crate) fn sidebar(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                 .px(12.0)
                 .pt(8.0)
         }))
+        .children(crate::ui::about::update_notice(app, p))
         .child(account(app, source, p, layer))
 }
 

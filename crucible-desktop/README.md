@@ -21,7 +21,12 @@ commit. A nightly's app icon is green. Asset names carry the build date and shor
 (`Crucible-Playbooks-nightly-<yyyymmdd>-<commit>-aarch64-apple-darwin.zip`,
 `crucible-playbooks-<version>.<yyyymmdd>.<commit>-1.fc45.<arch>.rpm`), and each nightly replaces the
 last. They are signed exactly as the tagged builds are: the macOS app ad hoc, so the first-launch
-steps above apply, and the RPM not at all. The app's update check follows tagged releases only.
+steps above apply, and the RPM not at all. The GitHub update check follows tagged releases only.
+The desktop also checks the connected controller's version on connection and every five minutes.
+When the controller is newer, an amber sidebar notice shows both versions and links to downloads.
+Dismissal is saved for that controller profile and version; a different version can notify again.
+This comparison works independently of the GitHub update-check setting; equal or older controller
+versions do not show a notice.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/neuralmagic/crucible/main/scripts/install-desktop.sh | sh -s nightly

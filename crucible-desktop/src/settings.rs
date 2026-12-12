@@ -264,6 +264,7 @@ pub struct Settings {
     pub keychain: bool,
     /// Ask GitHub once a day whether a newer release exists.
     pub updates: bool,
+    dismissed_controller_updates: BTreeMap<String, String>,
     /// Announce the signed-in user's runs as they finish.
     pub notify: bool,
     /// Announce decision requests the signed-in user may answer as they open.
@@ -332,6 +333,8 @@ struct Config {
     compact_graph: Option<bool>,
     keychain: Option<bool>,
     check_updates: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dismissed_controller_updates: BTreeMap<String, String>,
     notify: Option<bool>,
     notify_decisions: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -441,6 +444,7 @@ impl Settings {
             compact_graph: config.compact_graph.unwrap_or(true),
             keychain: config.keychain.unwrap_or(false),
             updates: config.check_updates.unwrap_or(true),
+            dismissed_controller_updates: config.dismissed_controller_updates,
             notify: config.notify.unwrap_or(true),
             ask: config.notify_decisions.unwrap_or(true),
             editor: config.editor,
@@ -499,6 +503,7 @@ impl Settings {
     pub fn remove_profile(&mut self, name: &str) {
         self.forge_links.remove(name);
         self.favorites.remove(name);
+        self.dismissed_controller_updates.remove(name);
         if self.profiles.remove(name).is_some() {
             if self.profile.as_deref() == Some(name) {
                 self.profile = None;
@@ -724,6 +729,20 @@ impl Settings {
         self.save();
     }
 
+    pub fn controller_update_dismissed(&self, profile: &str, version: &str) -> bool {
+        self.dismissed_controller_updates
+            .get(profile)
+            .is_some_and(|dismissed| {
+                crate::version::beside(dismissed, version) == Some(std::cmp::Ordering::Equal)
+            })
+    }
+
+    pub fn dismiss_controller_update(&mut self, profile: &str, version: &str) {
+        self.dismissed_controller_updates
+            .insert(profile.to_string(), version.to_string());
+        self.save();
+    }
+
     pub fn set_notify(&mut self, on: bool) {
         self.notify = on;
         self.save();
@@ -873,6 +892,7 @@ impl Settings {
             compact_graph: Some(self.compact_graph),
             keychain: Some(self.keychain),
             check_updates: Some(self.updates),
+            dismissed_controller_updates: self.dismissed_controller_updates.clone(),
             notify: Some(self.notify),
             notify_decisions: Some(self.ask),
             editor: self.editor,
@@ -1111,6 +1131,21 @@ share = 1.0
                 .unwrap()
                 .contains("check_updates = false")
         );
+    }
+
+    #[test]
+    fn dismissing_an_update_survives_restarts_but_not_a_new_version_or_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut settings = Settings::load_from(path.clone());
+        assert!(!settings.controller_update_dismissed("production", "0.9.8"));
+        settings.dismiss_controller_update("production", "0.9.8");
+        let read = Settings::load_from(path);
+        assert!(read.controller_update_dismissed("production", "0.9.8"));
+        assert!(read.controller_update_dismissed("production", "v0.9.8+rebuilt"));
+        assert!(!read.controller_update_dismissed("production", "0.9.9"));
+        assert!(!read.controller_update_dismissed("staging", "0.9.8"));
+        assert!(!read.controller_update_dismissed("production", "unknown"));
     }
 
     #[test]

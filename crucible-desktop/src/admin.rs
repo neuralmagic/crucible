@@ -1048,8 +1048,8 @@ mod tests {
     }
 
     #[test]
-    fn the_controllers_version_is_read_while_settings_show_it() {
-        let (client, _requests, _keys) = worker(|line| match line {
+    fn the_controller_version_is_read_without_settings_and_refreshed_on_reconnect() {
+        let (client, requests, _keys) = worker(|line| match line {
             ["GET", "/api/decisions"] => r#"{"open":[]}"#.into(),
             ["GET", "/api/approvals"] => "{}".into(),
             ["GET", "/api/version"] => {
@@ -1062,19 +1062,28 @@ mod tests {
             ..Watch::default()
         };
         client.watch(elsewhere.clone());
-        let view = until(&client, |view| view.decisions.is_some());
-        assert!(view.version.is_none());
-
-        client.watch(Watch {
-            about: true,
-            ..elsewhere
-        });
         let view = until(&client, |view| view.version.is_some());
         let version = view.version.unwrap().unwrap();
         assert_eq!(
             (version.version.as_str(), version.git_sha.as_str()),
             ("0.6.1", "abc123def456")
         );
+        client.watch(Watch {
+            activity: true,
+            ..elsewhere
+        });
+        until(&client, |view| view.events.is_some());
+        let reads = || {
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| *r == "GET /api/version")
+                .count()
+        };
+        assert_eq!(reads(), 1);
+        client.reconnect();
+        until(&client, |view| reads() == 2 && view.version.is_some());
     }
 
     #[test]
