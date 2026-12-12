@@ -150,14 +150,19 @@ fn viewer(file: &Captured, run: Option<&str>, app: &App, p: &Paint) -> El {
             .center()
             .child(Loader::new().size(16.0).build(p.k)),
         (true, Some(Err(error))) => desk::note("files-note", "Could not read the file.", error, p),
-        (true, Some(Ok(Body::Binary(len)))) => desk::note(
+        (true, Some(Ok(Body::Binary(bytes)))) => desk::note(
             "files-note",
-            &format!("{} is {len} bytes that are not text.", file.key),
+            &format!("{} is {} bytes that are not text.", file.key, bytes.len()),
             "",
             p,
         ),
         (true, Some(Ok(Body::Text(body)))) => content(kind, &file.key, body, app, p),
     };
+    if opened.is_some_and(|file| file.body.is_ok())
+        && let Some(document) = &app.artifacts.run
+    {
+        return crate::ui::artifacts::viewer(document, app, p, false);
+    }
     let disk = opened.and_then(|opened| opened.disk.as_ref());
     let head = row()
         .w_full()
@@ -229,7 +234,7 @@ fn viewer(file: &Captured, run: Option<&str>, app: &App, p: &Paint) -> El {
         .child(body)
 }
 
-fn content(kind: Kind, key: &str, body: &str, app: &App, p: &Paint) -> El {
+pub(crate) fn content(kind: Kind, key: &str, body: &str, app: &App, p: &Paint) -> El {
     let frame = || {
         col()
             .w_full()
@@ -252,8 +257,20 @@ fn content(kind: Kind, key: &str, body: &str, app: &App, p: &Paint) -> El {
         Kind::Html => frame().child(code(body, Some("html"), app, p)),
         Kind::Patch => frame().child(
             DiffView::new(
-                |app: &App| &app.remote.file_diff,
-                |app: &mut App| &mut app.remote.file_diff,
+                |app: &App| {
+                    if app.artifacts.expanded.is_some() {
+                        &app.artifacts.diff
+                    } else {
+                        &app.remote.file_diff
+                    }
+                },
+                |app: &mut App| {
+                    if app.artifacts.expanded.is_some() {
+                        &mut app.artifacts.diff
+                    } else {
+                        &mut app.remote.file_diff
+                    }
+                },
             )
             .key("files-diff")
             .build(app, p.k),

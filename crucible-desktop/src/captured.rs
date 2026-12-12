@@ -96,15 +96,14 @@ impl Kind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Body {
     Text(String),
-    /// Not UTF-8: only its length is shown.
-    Binary(usize),
+    Binary(Vec<u8>),
 }
 
 impl Body {
     pub fn from_bytes(bytes: Vec<u8>) -> Body {
         match String::from_utf8(bytes) {
             Ok(text) => Body::Text(text),
-            Err(error) => Body::Binary(error.as_bytes().len()),
+            Err(error) => Body::Binary(error.into_bytes()),
         }
     }
 }
@@ -354,7 +353,10 @@ mod tests {
             Body::from_bytes(b"# hi\n".to_vec()),
             Body::Text("# hi\n".into())
         );
-        assert_eq!(Body::from_bytes(vec![0xff, 0xfe, 0x00]), Body::Binary(3));
+        assert_eq!(
+            Body::from_bytes(vec![0xff, 0xfe, 0x00]),
+            Body::Binary(vec![0xff, 0xfe, 0x00])
+        );
     }
 
     #[test]

@@ -588,6 +588,7 @@ impl crate::App {
     }
 
     fn connect(&mut self, target: Target) {
+        self.artifacts.clear();
         self.remote = crate::remote::Remote::new(
             target,
             &self.net,

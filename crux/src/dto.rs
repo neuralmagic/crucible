@@ -1590,10 +1590,18 @@ pub struct DecisionQuestion {
     pub options: Vec<String>,
 }
 
-/// An upstream task's result the request shows.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct DecisionFile {
+    pub path: String,
+    pub media_type: String,
+    pub base64: String,
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct DecisionInput {
     pub task: String,
+    #[serde(default)]
+    pub files: Vec<DecisionFile>,
     #[serde(default)]
     pub status: String,
     #[serde(default)]

@@ -309,6 +309,10 @@ pub fn finder_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// The window's keys: whichever command the key is bound to, unless a key is being recorded.
 pub fn on_key(app: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape && app.artifacts.expanded.is_some() {
+        app.artifacts.expanded = None;
+        return true;
+    }
     if rune_knobs::key(&mut app.knobs, ev) {
         tx.motion(app.knobs.slide());
         return true;

@@ -6,6 +6,7 @@ mod activity;
 mod admin;
 mod agent;
 mod approvals;
+mod artifacts;
 mod blueprints;
 mod compare;
 mod data;
@@ -330,6 +331,11 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
             p.kitsch()
                 .then(|| fx(gfx::WEBSAFE, [0.0; 4], 0.0).effect_backdrop(true)),
         );
+    let window = if let Some(document) = &app.artifacts.expanded {
+        artifacts::expanded(document, app, &p)
+    } else {
+        window
+    };
     let window = rune_knobs::side(
         window,
         &app.knobs,
