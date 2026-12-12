@@ -244,6 +244,10 @@ the block. To forward files, use `result`.
 `crucible plan explain --file PLAN.json` reads a saved execution plan and shows resolved
 dependency paths, inherited inputs, capability requirements, and enclosing loop bounds.
 
+Agents can also [author workflow JSON directly](workflow-json.md), validate it with
+`crucible plan validate --file workflow.json --json`, inspect it with `show` or `explain`,
+and import it into a manifest with `compile-workflow --file workflow.json --manifest crucible.toml`.
+
 The task view preserves execution paths such as `trials[small]/search[round-2]/score`.
 Select an execution to inspect its graph, task output, logs, and captured files together.
 The execution comparison lists status, elapsed time, spend, and output fields. Loop stop

@@ -27,7 +27,7 @@ fn the_vllm_hill_climb_example_compiles_to_a_seed_a_climb_and_a_report() {
     let TaskKind::Command { command } = &tasks[0].task else {
         panic!("seed is a command")
     };
-    assert_eq!(command, "python3 seed.py");
+    assert_eq!(command.to_string(), "python3 seed.py");
     assert!(tasks[0].depends_on.is_empty());
 
     let TaskKind::Agent { prompt, .. } = &tasks[1].task else {
@@ -48,7 +48,7 @@ fn the_vllm_hill_climb_example_compiles_to_a_seed_a_climb_and_a_report() {
     let TaskKind::Command { command } = &tasks[2].task else {
         panic!("report is a command")
     };
-    assert_eq!(command, "python3 report.py inputs/climb");
+    assert_eq!(command.to_string(), "python3 report.py inputs/climb");
     let deps: Vec<&str> = tasks[2].depends_on.iter().map(|d| d.0.as_str()).collect();
     assert_eq!(deps, ["seed", "climb"]);
     assert_eq!(

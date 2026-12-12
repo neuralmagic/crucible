@@ -550,6 +550,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,

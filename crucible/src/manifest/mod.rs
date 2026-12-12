@@ -1203,6 +1203,19 @@ impl Manifest {
 
     /// Cross-field checks the type system + `deny_unknown_fields` can't express. Run at load.
     fn validate(&self) -> Result<()> {
+        self.validate_workflow(&self.workflow)
+    }
+
+    pub(crate) fn admit_workflow(&self, mut workflow: WorkflowCfg) -> Result<()> {
+        workflow.edition = self.edition;
+        if let Some(declared) = &self.workflow {
+            workflow.env = declared.env.clone();
+            workflow.servers = declared.servers.clone();
+        }
+        self.validate_workflow(&Some(workflow))
+    }
+
+    fn validate_workflow(&self, workflow: &Option<WorkflowCfg>) -> Result<()> {
         self.repo.validate(self.is_playbook(), &self.workspace)?;
         registry::validate_registries(&self.buildit, &self.kueue, &self.secrets)?;
         validate_common(CommonCfg {
@@ -1212,7 +1225,7 @@ impl Manifest {
             agent: &self.agent,
             judge: self.judge.as_ref(),
             search: &self.search,
-            workflow: &self.workflow,
+            workflow,
             build: &self.build,
             preflight: &self.preflight,
             measure: &self.measure,

@@ -30,7 +30,10 @@ fn the_vllm_build_bench_example_compiles_to_a_chain_of_steps_and_a_report() {
         let TaskKind::Command { command } = &task.task else {
             panic!("{step} is a command")
         };
-        assert_eq!(command, &format!("python3 bench/replay.py step {step}"));
+        assert_eq!(
+            command.to_string(),
+            format!("python3 bench/replay.py step {step}")
+        );
         let deps: Vec<&str> = task.depends_on.iter().map(|d| d.0.as_str()).collect();
         assert_eq!(deps, STEPS[i.saturating_sub(1)..i]);
     }

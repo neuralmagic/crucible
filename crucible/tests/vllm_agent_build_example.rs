@@ -21,7 +21,7 @@ fn the_vllm_agent_build_example_compiles_to_a_seed_a_fanout_and_a_join() {
     let TaskKind::Command { command } = &tasks[0].task else {
         panic!("seed is a command")
     };
-    assert_eq!(command, "python3 seed.py");
+    assert_eq!(command.to_string(), "python3 seed.py");
     assert!(tasks[0].depends_on.is_empty());
 
     assert!(matches!(tasks[1].task, TaskKind::Agent { .. }));
@@ -37,7 +37,7 @@ fn the_vllm_agent_build_example_compiles_to_a_seed_a_fanout_and_a_join() {
     let TaskKind::Command { command } = &tasks[2].task else {
         panic!("trace is a command")
     };
-    assert_eq!(command, "python3 trace/render.py inputs");
+    assert_eq!(command.to_string(), "python3 trace/render.py inputs");
     let deps: Vec<&str> = tasks[2].depends_on.iter().map(|d| d.0.as_str()).collect();
     assert_eq!(deps, ["seed", "edit"]);
     assert_eq!(

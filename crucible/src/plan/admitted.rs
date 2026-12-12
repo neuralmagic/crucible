@@ -101,6 +101,7 @@ fn wire(t: &Task, path: &str, definition: String) -> PlanTaskWire {
     let looping = block.and_then(|b| b.looping.as_ref());
     PlanTaskWire {
         name: path.to_owned(),
+        execution: t.execution.clone(),
         kind: t.task.label().to_string(),
         depends_on: t.depends_on.iter().map(|d| d.0.clone()).collect(),
         optional: t.optional.iter().map(|d| d.0.clone()).collect(),
@@ -144,7 +145,7 @@ fn wire(t: &Task, path: &str, definition: String) -> PlanTaskWire {
         definition,
         command: match &t.task {
             TaskKind::Command { command } | TaskKind::Evaluate { command, .. } => command.clone(),
-            _ => String::new(),
+            _ => Default::default(),
         },
         call: match &t.task {
             TaskKind::Call {

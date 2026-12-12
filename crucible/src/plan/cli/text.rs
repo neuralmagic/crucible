@@ -105,6 +105,28 @@ pub fn render(plan: &ValidPlan, caps: &BTreeSet<String>) -> String {
         if let Some(timeout) = &t.timeout {
             detail.push_str(&format!(" timeout={timeout}"));
         }
+        if let Some(crucible_contract::execution::Execution::Container { image, .. }) = &t.execution
+        {
+            detail.push_str(&format!(" image={image}"));
+        }
+        if let Some(execution) = &t.execution {
+            if let Some(directory) = execution.working_dir() {
+                detail.push_str(&format!(" cwd={}", directory.as_str()));
+            }
+            if let Some(resources) = execution.resources() {
+                for (label, amounts) in [
+                    ("requests", resources.requests()),
+                    ("limits", resources.limits()),
+                ] {
+                    if let Some(cpu) = amounts.cpu_millis {
+                        detail.push_str(&format!(" {label}.cpu_millis={cpu}"));
+                    }
+                    if let Some(memory) = amounts.memory_mib {
+                        detail.push_str(&format!(" {label}.memory_mib={memory}"));
+                    }
+                }
+            }
+        }
         out.push_str(&format!(
             "  {:<20} {:<28} needs={:<8} {} deps: {}{}\n",
             placed.path,

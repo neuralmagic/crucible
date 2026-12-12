@@ -173,6 +173,8 @@ function needsOf(needs: string): Needs {
 
 interface NodeSpec {
   name: string;
+  execution?: WorkflowGraphNode['execution'];
+  command?: WorkflowGraphNode['command'];
   kind: TaskKind;
   needs: Needs;
   required: boolean;
@@ -254,7 +256,7 @@ function nodeOf(spec: NodeSpec): WorkflowGraphNode {
     model: null,
     effort: null,
     prompt: null,
-    command: null,
+    command: spec.command ?? null,
   };
 }
 
@@ -455,6 +457,8 @@ export function runGraphView(source: RunGraphSource): RunGraphView {
   const nodes = tasks.map((t) =>
     nodeOf({
       name: t.name,
+      execution: t.execution,
+      command: t.command,
       parent: placements.get(t.name)?.parent ?? null,
       section: placements.get(t.name)?.section ?? null,
       ...shapeOf(t.name),
@@ -527,6 +531,8 @@ export function runGraphView(source: RunGraphSource): RunGraphView {
         ...(from === null ? {} : shapeOf(from)),
         kind: mapped === undefined ? 'other' : kindOf(mapped.kind),
         needs: mapped === undefined ? 'any' : needsOf(mapped.needs),
+        execution: mapped?.execution,
+        command: mapped?.command,
         required: mapped?.required ?? true,
         session: null,
         questions: questionsOf(name, source.decisions),

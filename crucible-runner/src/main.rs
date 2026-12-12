@@ -128,6 +128,9 @@ struct Commands {
 
 impl Dispatch for Commands {
     fn run_in(&self, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
+        if let Err(error) = crucible::plan::ir::execution::require_local(task, "crucible-runner") {
+            return Attempt::failed(0.0, error.to_string());
+        }
         if let Some(ask) = task.task.model_ask() {
             return Attempt::failed(
                 0.0,

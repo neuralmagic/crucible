@@ -228,6 +228,23 @@ fn task_tokens(
 /// One task against a specific workspace. `Command` tasks go to the shell runner; `Agent`
 /// tasks run through the real [`crate::agent::run_turn`] with the task's knob overrides.
 fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
+    if let Err(error) = crate::plan::ir::execution::require_local(task, "the harness runner") {
+        return Attempt::failed(0.0, error.to_string());
+    }
+    if matches!(
+        task.execution,
+        Some(crucible_contract::execution::Execution::Container { .. })
+    ) && !args.workflow_servers.is_empty()
+    {
+        return Attempt::failed(
+            0.0,
+            crate::plan::ir::execution::ExecutionRefused::Service {
+                task: task.name.0.clone(),
+                service: "workflow MCP servers",
+            }
+            .to_string(),
+        );
+    }
     let Job {
         attempt,
         inputs,
@@ -984,6 +1001,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,
@@ -1148,6 +1166,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,
@@ -5088,6 +5107,7 @@ pathlib.Path('PLAN_TASK_RESULT.json').write_text(
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: crate::plan::ir::Join::default(),
             stage: crate::plan::ir::Stage::Iteration,

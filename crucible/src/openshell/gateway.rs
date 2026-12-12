@@ -802,12 +802,6 @@ fn podman_socket_from(override_socket: Option<&str>, xdg: Option<&str>, uid: u32
     PathBuf::from(runtime).join("podman/podman.sock")
 }
 
-fn external_podman_socket() -> Option<String> {
-    std::env::var("OPENSHELL_PODMAN_SOCKET")
-        .ok()
-        .filter(|socket| !socket.is_empty())
-}
-
 /// `getuid()` without pulling a crate: crucible already depends on `nix`, but a tiny extern
 /// keeps this module self-contained. Always succeeds.
 fn libc_getuid() -> u32 {
@@ -1008,7 +1002,7 @@ async fn boot(driver: ComputeDriver, images: &DriverImages) -> Result<()> {
     // 1. rootless podman API socket (the podman compute driver). Skipped under kubernetes,
     // where the sandbox is a sibling pod and there is no local daemon to boot.
     if needs_podman_socket(driver) {
-        let external = external_podman_socket();
+        let external = crate::podman::external_socket();
         let sock = podman_socket_from(
             external.as_deref(),
             std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),

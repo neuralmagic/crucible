@@ -32,6 +32,8 @@ export interface RowWire {
 /// One task of the plan a playbook run admitted, as the engine emits it.
 export interface LivePlanTask {
   name: string;
+  execution?: components['schemas']['Execution'];
+  command?: components['schemas']['CommandSpec'];
   kind: string;
   stage: components['schemas']['PlanStageDto'];
   depends_on: string[];
@@ -147,10 +149,50 @@ function stringMap(value: unknown): Record<string, string> {
   return fields;
 }
 
+function parseAmounts(value: unknown): components['schemas']['ResourceAmounts'] | undefined {
+  if (!isRecord(value)) return undefined;
+  const { cpu_millis, memory_mib } = value;
+  if (cpu_millis !== undefined && (typeof cpu_millis !== 'number' || !Number.isSafeInteger(cpu_millis) || cpu_millis <= 0)) return undefined;
+  if (memory_mib !== undefined && (typeof memory_mib !== 'number' || !Number.isSafeInteger(memory_mib) || memory_mib <= 0)) return undefined;
+  return { cpu_millis, memory_mib };
+}
+
+function parseResources(value: unknown): components['schemas']['ResourceRequirements'] | undefined {
+  if (!isRecord(value)) return undefined;
+  const requests = value.requests === undefined ? undefined : parseAmounts(value.requests);
+  const limits = value.limits === undefined ? undefined : parseAmounts(value.limits);
+  if ((value.requests !== undefined && requests === undefined) || (value.limits !== undefined && limits === undefined)) return undefined;
+  if (!requests?.cpu_millis && !requests?.memory_mib && !limits?.cpu_millis && !limits?.memory_mib) return undefined;
+  if (requests?.cpu_millis != null && limits?.cpu_millis != null && requests.cpu_millis > limits.cpu_millis) return undefined;
+  if (requests?.memory_mib != null && limits?.memory_mib != null && requests.memory_mib > limits.memory_mib) return undefined;
+  return { requests, limits };
+}
+
+function parseExecution(value: unknown): LivePlanTask['execution'] {
+  if (!isRecord(value)) return undefined;
+  if (value.working_dir !== undefined && (typeof value.working_dir !== 'string' || value.working_dir.length === 0)) return undefined;
+  const working_dir = typeof value.working_dir === 'string' ? value.working_dir : undefined;
+  const resources = value.resources === undefined ? undefined : parseResources(value.resources);
+  if (value.resources !== undefined && resources === undefined) return undefined;
+  if (value.kind === 'process') return { kind: 'process', working_dir, resources };
+  if (value.kind !== 'container' || typeof value.image !== 'string' || value.image.length === 0) return undefined;
+  return { kind: 'container', image: value.image, working_dir, resources };
+}
+
+function parseCommand(value: unknown): LivePlanTask['command'] {
+  if (typeof value === 'string') return value;
+  if (!isRecord(value) || typeof value.executable !== 'string' || value.executable.length === 0) return undefined;
+  const args: unknown = value.args ?? [];
+  if (!Array.isArray(args) || !args.every((arg): arg is string => typeof arg === 'string')) return undefined;
+  return { executable: value.executable, args };
+}
+
 function parsePlanTask(v: unknown): LivePlanTask | null {
   if (!isRecord(v) || typeof v.name !== 'string') return null;
   return {
     name: v.name,
+    execution: parseExecution(v.execution),
+    command: parseCommand(v.command),
     kind: str(v, 'kind'),
     stage: str(v, 'stage') === 'epilogue' ? 'epilogue' : 'iteration',
     depends_on: strArray(v.depends_on),

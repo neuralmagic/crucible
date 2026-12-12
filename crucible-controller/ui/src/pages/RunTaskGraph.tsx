@@ -44,6 +44,8 @@ export function RunTaskGraph({
     if (live?.plan === null || live?.plan === undefined || live.plan.length === 0) return null;
     const tasks = live.plan.filter((task) => !task.parent).map((task) => ({
       name: task.name,
+      execution: task.execution,
+      command: task.command,
       kind: task.kind,
       stage: task.stage,
       depends_on: task.depends_on,

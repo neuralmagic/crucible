@@ -5,6 +5,7 @@
 pub mod admission;
 pub mod admitted;
 pub mod attempt;
+pub mod authoring;
 pub mod call_run;
 pub mod decide;
 pub mod deps;
@@ -18,6 +19,7 @@ pub mod options;
 pub mod output;
 pub mod param;
 pub mod param_files;
+pub(crate) mod podman;
 pub mod record;
 pub mod refusal;
 pub mod rerun;

@@ -25,6 +25,7 @@ pub mod block;
 mod check;
 mod check_route;
 pub mod error;
+pub mod execution;
 pub mod limits;
 mod order;
 pub mod over;
@@ -502,6 +503,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,
@@ -1551,6 +1553,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,
@@ -1704,6 +1707,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,

@@ -245,6 +245,15 @@ pub fn materialize_manifest(
     manifest_path: &Path,
     params: &BTreeMap<String, String>,
 ) -> std::result::Result<CompiledWorkflow, MaterializeError> {
+    let compiled = compile_file_with(source_path, parent_or_cwd(manifest_path), params)?;
+    materialize_compiled(source_path, manifest_path, compiled)
+}
+
+pub fn materialize_compiled(
+    source_path: &Path,
+    manifest_path: &Path,
+    compiled: CompiledWorkflow,
+) -> std::result::Result<CompiledWorkflow, MaterializeError> {
     use toml_edit::DocumentMut;
 
     #[derive(serde::Serialize)]
@@ -302,7 +311,6 @@ pub fn materialize_manifest(
         .unwrap_or_default();
 
     let manifest_dir = parent_or_cwd(manifest_path);
-    let compiled = compile_file_with(source_path, manifest_dir, params)?;
     let (banner, workflow_toml) = if compiled.declares_params {
         let file = manifest_relative_source(source_path, manifest_dir)?;
         (
@@ -318,7 +326,14 @@ pub fn materialize_manifest(
         )
     } else {
         (
-            "\n# Generated from workflow.star. Edit the Starlark source; scope recompiles it.\n",
+            if source_path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                "\n# Imported from workflow JSON. Reimport after editing the JSON source.\n"
+            } else {
+                "\n# Generated from workflow.star. Edit the Starlark source; scope recompiles it.\n"
+            },
             toml::to_string(&ManifestWorkflow {
                 workflow: &WorkflowCfg {
                     env,
@@ -3002,11 +3017,11 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
             ),
             (
                 "command",
-                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\nc = command(name = \"c\", run = \"true\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\"{extra})\nworkflow(type = \"custom\", tasks = [u, c], result = c)\n",
+                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\nc = command(name = \"c\", run = \"true\", image = \"alpine:3.21\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = True, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\"{extra})\nworkflow(type = \"custom\", tasks = [u, c], result = c)\n",
             ),
             (
                 "evaluate",
-                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\ne = evaluate(name = \"e\", run = \"true\", threshold = 1, direction = \"higher\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = False, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\"{extra})\nworkflow(type = \"custom\", tasks = [u, e], result = e)\n",
+                "u = command(name = \"u\", run = \"true\", emits = [\"items\", \"facts\"])\ne = evaluate(name = \"e\", run = \"true\", image = \"alpine:3.21\", threshold = 1, direction = \"higher\", emits = [\"score\"], emits_files = [\"out.txt\"], depends_on = [u], needs = \"any\", required = True, isolated = False, join = \"all\", stage = \"iteration\", over = u.items, max_fanout = 4, keyed = [u.facts], timeout = \"10m\"{extra})\nworkflow(type = \"custom\", tasks = [u, e], result = e)\n",
             ),
             (
                 "skill",
@@ -3151,6 +3166,14 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
             (
                 "workflow",
                 "c = command(name = \"c\", run = \"true\")\nworkflow(type = \"playbook\", tasks = [c], history_record = c{extra})\n",
+            ),
+            (
+                "command",
+                "c = command(name = \"c\", run = {\"executable\": \"true\", \"args\": []}, execution = {\"kind\": \"process\", \"working_dir\": \".\"}{extra})\nworkflow(type = \"playbook\", tasks = [c])\n",
+            ),
+            (
+                "evaluate",
+                "c = evaluate(name = \"c\", run = \"true\", execution = {\"kind\": \"container\", \"image\": \"alpine:3.21\"}{extra})\nworkflow(type = \"playbook\", tasks = [c])\n",
             ),
         ];
         // `over` excludes `session` and `revise`, so a constructor taking both needs two
@@ -4563,7 +4586,10 @@ workflow(type = "playbook", tasks = [a, b])
         let TaskKind::Command { command } = task("b") else {
             panic!("expected a command")
         };
-        assert_eq!(command, "./b.sh False 7");
+        assert_eq!(
+            command,
+            &crucible_contract::command::CommandSpec::from("./b.sh False 7")
+        );
         assert!(
             !compiled.canonical_json.contains("param("),
             "a parameter reference survived into the graph"

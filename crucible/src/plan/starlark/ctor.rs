@@ -9,6 +9,7 @@ use starlark_syntax::codemap::FileSpan;
 
 use crate::crucible::Direction;
 use crate::knobs::{Harness, ReasoningEffort};
+use crate::plan::ir::execution::{ContainerImage, Execution};
 use crate::plan::ir::{
     Decider, Emits, EngineOp, Join, MAX_REPAIR_CEILING, OutputField, Revise, Stage, Task, TaskKind,
     TaskName,
@@ -34,6 +35,49 @@ use crate::plan::starlark::state::{
 use crate::plan::starlark::values::{Bound, DeciderSpec, SessionDecl, TaskDefaults};
 use crate::plan::starlark::when::{self, take_when};
 use crate::plan::workflow::{WorkflowCfg, WorkflowType};
+
+fn typed_literal<T: serde::de::DeserializeOwned>(
+    value: Value,
+    argument: &'static str,
+) -> Result<T> {
+    fn json(value: Value, argument: &'static str) -> Result<serde_json::Value> {
+        Ok(match value {
+            Value::String(value) => value.into(),
+            Value::Int(value) => value.into(),
+            Value::Map(entries) => serde_json::Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| Ok((key, json(value, argument)?)))
+                    .collect::<Result<_>>()?,
+            ),
+            Value::List(items) => serde_json::Value::Array(
+                items
+                    .into_iter()
+                    .map(|value| json(value, argument))
+                    .collect::<Result<_>>()?,
+            ),
+            Value::External(_) | Value::ParamRef { .. } => {
+                return Err(CompileError::ExternalOutsidePrompt {
+                    argument: argument.to_owned(),
+                });
+            }
+            _ => {
+                return Err(wrong_type(
+                    argument,
+                    "a literal string, integer, list, or dictionary",
+                ));
+            }
+        })
+    }
+    serde_json::from_value(json(value, argument)?)
+        .map_err(|source| CompileError::StructuredExecution { argument, source })
+}
+
+fn take_command(
+    named: &mut BTreeMap<String, Value>,
+) -> Result<crucible_contract::command::CommandSpec> {
+    typed_literal(take_value(named, "run")?, "run")
+}
 
 pub(crate) fn constructor(
     function: &str,
@@ -250,7 +294,7 @@ pub(crate) fn constructor(
         "command" => {
             let name = take_declared_name(&mut named, "name")?;
             let kind = TaskKind::Command {
-                command: take_string(&mut named, "run")?,
+                command: take_command(&mut named)?,
             };
             dsl_task(&mut named, state, name, kind, None)?
         }
@@ -262,7 +306,7 @@ pub(crate) fn constructor(
         "watch" => call::watch_task(&mut named, state)?,
         "evaluate" => {
             let name = take_declared_name(&mut named, "name")?;
-            let command = take_string(&mut named, "run")?;
+            let command = take_command(&mut named)?;
             let (threshold, direction) = take_bound(&mut named)?;
             let kind = TaskKind::Evaluate {
                 command,
@@ -287,6 +331,7 @@ pub(crate) fn constructor(
             session: None,
             needs: "any".to_owned(),
             required: take_bool_default(&mut named, "required", true)?,
+            execution: None,
             isolation: None,
             join: Join::All,
             stage: Stage::Epilogue,
@@ -330,6 +375,7 @@ pub(crate) fn constructor(
                 session: None,
                 needs: "any".to_owned(),
                 required: take_bool_default(&mut named, "required", true)?,
+                execution: None,
                 isolation: None,
                 join: Join::Passed,
                 stage: Stage::Iteration,
@@ -365,6 +411,7 @@ pub(crate) fn constructor(
                 session: None,
                 needs: needs.to_owned(),
                 required: take_bool_default(&mut named, "required", true)?,
+                execution: None,
                 isolation: None,
                 join: authored_join(&take_string_default(&mut named, "join", "all")?, state)?,
                 stage: authored_stage(
@@ -598,6 +645,24 @@ fn dsl_task(
     let repair = take_repair(named, &kind)?;
     let (depends_on, optional) = take_dependencies(named, state, &name)?;
     let (over, max_fanout) = take_fanout(named)?;
+    let image = take_optional_string(named, "image")?;
+    let execution = match named.remove("execution") {
+        Some(value) if !matches!(value, Value::None) => {
+            if image.is_some() {
+                return Err(CompileError::ExecutionWithImage);
+            }
+            Some(typed_literal(value, "execution")?)
+        }
+        _ => image
+            .map(|image| {
+                ContainerImage::try_from(image).map(|image| Execution::Container {
+                    image,
+                    working_dir: None,
+                    resources: None,
+                })
+            })
+            .transpose()?,
+    };
     let mut task = Task {
         name,
         task: kind,
@@ -606,6 +671,7 @@ fn dsl_task(
         session,
         needs: take_string_default(named, "needs", "any")?,
         required: take_bool_default(named, "required", true)?,
+        execution,
         isolation: isolation(take_bool_default(named, "isolated", false)?),
         join: authored_join(&take_string_default(named, "join", "all")?, state)?,
         stage: authored_stage(&take_string_default(named, "stage", "iteration")?, state)?,

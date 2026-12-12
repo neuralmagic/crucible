@@ -748,13 +748,13 @@ function TaskPanel({ laid, runtime, spread, decisions, runId, onClose }: TaskPan
             ))}
           </div>
         )}
-        <dl className="m-0 grid grid-cols-[104px_1fr] gap-x-3 gap-y-1">
+        <dl className="m-0 grid grid-cols-[104px_minmax(0,1fr)] gap-x-3 gap-y-1">
           {rows.map((row) => (
             <div key={row.label} className="contents">
               <dt className="font-mono text-micro tracking-label text-ink-3 uppercase">
                 {row.label}
               </dt>
-              <dd className="m-0 font-mono text-data break-words text-ink-2">{row.value}</dd>
+              <dd className="m-0 min-w-0 font-mono text-data break-words text-ink-2">{row.value}</dd>
             </div>
           ))}
         </dl>

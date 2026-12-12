@@ -436,6 +436,10 @@ dto! {
     #[derive(Clone)]
     pub struct PlanTaskDto: From<t: crucible_contract::session::PlanTaskWire> {
         pub name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub execution: Option<crucible_contract::execution::Execution>,
+        #[serde(skip_serializing_if = "crucible_contract::command::CommandSpec::is_empty")]
+        pub command: crucible_contract::command::CommandSpec,
         /// `agent`, `command`, or a reducer name like `top_k`.
         pub kind: String,
         pub stage: PlanStageDto = PlanStageDto::from_wire(&t.stage),
@@ -1381,6 +1385,17 @@ pub(crate) fn refused(
 #[cfg(test)]
 mod tests {
     use crate::api::dto::*;
+
+    #[test]
+    fn run_graph_tasks_retain_container_execution_from_the_admitted_plan() {
+        let wire = serde_json::from_value::<crucible_contract::session::PlanTaskWire>(serde_json::json!({
+            "name":"test", "kind":"command", "command":{"executable":"python3","args":["a b", ""]}, "execution":{"kind":"container", "image":"python:3.13-slim", "working_dir":"app", "resources":{"limits":{"memory_mib":4096}}}
+        })).unwrap();
+        let dto = serde_json::to_value(PlanTaskDto::from(wire)).unwrap();
+        assert_eq!(dto["execution"]["image"], "python:3.13-slim");
+        assert_eq!(dto["execution"]["resources"]["limits"]["memory_mib"], 4096);
+        assert_eq!(dto["command"]["args"], serde_json::json!(["a b", ""]));
+    }
 
     #[test]
     fn a_plan_task_carries_its_stage_and_an_unknown_one_reads_as_iteration() {

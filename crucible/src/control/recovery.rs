@@ -945,7 +945,7 @@ mod tests {
                     emits_files: Vec::new(),
                     history_depth: 0,
                     definition: String::new(),
-                    command: String::new(),
+                    command: Default::default(),
                     optional: Vec::new(),
                     call: None,
                     ..PlanTaskWire::default()
@@ -970,7 +970,7 @@ mod tests {
                     emits_files: Vec::new(),
                     history_depth: 0,
                     definition: String::new(),
-                    command: String::new(),
+                    command: Default::default(),
                     optional: Vec::new(),
                     call: None,
                     ..PlanTaskWire::default()

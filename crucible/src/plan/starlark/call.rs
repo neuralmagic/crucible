@@ -486,6 +486,7 @@ fn task(named: &mut BTreeMap<String, Value>, state: &CompileState, door: Door) -
         session: None,
         needs: "any".to_owned(),
         required,
+        execution: None,
         isolation: None,
         join,
         stage,

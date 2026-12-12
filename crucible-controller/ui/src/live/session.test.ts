@@ -2,6 +2,27 @@ import { describe, expect, it } from 'vitest';
 import { parseSessionLine, parseStatus } from './session';
 
 describe('parseSessionLine', () => {
+  it('retains container execution on root and nested live tasks', () => {
+    const execution = { kind: 'container', image: 'python:3.13-slim' };
+    const event = parseSessionLine(JSON.stringify({ kind: 'plan_admitted', tasks: [{ name: 'build', execution }], nested: [{ name: 'block/test', execution }] }));
+    expect(event).toMatchObject({ kind: 'plan_admitted', tasks: [{ name: 'build', execution }, { name: 'block/test', execution }] });
+    for (const invalid of [null, { kind: 'unknown', image: 'x' }, { kind: 'container', image: 1 }]) {
+      const parsed = parseSessionLine(JSON.stringify({ kind: 'plan_admitted', tasks: [{ name: 'test', execution: invalid }] }));
+      if (parsed.kind !== 'plan_admitted') throw new Error('expected admitted plan');
+      expect(parsed.tasks[0]?.execution).toBeUndefined();
+    }
+  });
+  it('retains literal commands and process resource requirements in live tasks', () => {
+    const command = { executable: 'tool', args: ['', 'a b', '$HOME'] };
+    const execution = { kind: 'process', working_dir: 'app', resources: { requests: { cpu_millis: 500 }, limits: { memory_mib: 4096 } } };
+    const parsed = parseSessionLine(JSON.stringify({ kind: 'plan_admitted', tasks: [{ name: 'run', command, execution }] }));
+    expect(parsed).toMatchObject({ tasks: [{ command, execution }] });
+    for (const invalid of [{ limits: { cpu_millis: 0 } }, { requests: { memory_mib: 1024 }, limits: { memory_mib: 512 } }, { limits: { memory_mib: '4096' } }]) {
+      const event = parseSessionLine(JSON.stringify({ kind: 'plan_admitted', tasks: [{ name: 'run', execution: { ...execution, resources: invalid } }] }));
+      if (event.kind !== 'plan_admitted') throw new Error('expected admitted plan');
+      expect(event.tasks[0]?.execution).toBeUndefined();
+    }
+  });
   it('parses the major kinds with defaults for absent fields', () => {
     const start = parseSessionLine('{"kind":"start","goal":"g","gate":"bench","max_cost":10}');
     expect(start).toMatchObject({ kind: 'start', goal: 'g', gate: 'bench', max_cost: 10, iters_total: 0 });

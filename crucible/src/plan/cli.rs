@@ -41,13 +41,39 @@ pub fn compile_workflow(
     manifest: Option<&Path>,
     params: &BTreeMap<String, String>,
 ) -> Result<()> {
-    let compiled = match manifest {
-        Some(manifest) => crate::plan::starlark::materialize_manifest(file, manifest, params)?,
-        None => crate::plan::starlark::compile_file_with(
-            file,
-            crate::plan::starlark::parent_or_cwd(file),
-            params,
-        )?,
+    let compiled = if file
+        .extension()
+        .is_some_and(|extension| extension == "json")
+    {
+        if !params.is_empty() {
+            return Err(JsonParams.into());
+        }
+        let authored = crucible::plan::authoring::read(file)?;
+        let canonical_json = serde_json::to_string_pretty(&authored.workflow)
+            .context("serializing workflow JSON")?;
+        let compiled = crate::plan::starlark::CompiledWorkflow {
+            workflow: authored.workflow,
+            canonical_json,
+            prompt_files: Vec::new(),
+            schema_files: Vec::new(),
+            declares_params: false,
+            warnings: Vec::new(),
+        };
+        match manifest {
+            Some(manifest) => {
+                crate::plan::starlark::materialize_compiled(file, manifest, compiled)?
+            }
+            None => compiled,
+        }
+    } else {
+        match manifest {
+            Some(manifest) => crate::plan::starlark::materialize_manifest(file, manifest, params)?,
+            None => crate::plan::starlark::compile_file_with(
+                file,
+                crate::plan::starlark::parent_or_cwd(file),
+                params,
+            )?,
+        }
     };
     for warning in &compiled.warnings {
         eprintln!("warning: {warning}");
@@ -59,6 +85,37 @@ pub fn compile_workflow(
         eprintln!("embedded schema: {}", schema_file.display());
     }
     print!("{}", compiled.canonical_json);
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "workflow JSON carries bound parameter values; edit params in the JSON instead of passing --param"
+)]
+struct JsonParams;
+
+pub fn validate_workflow(file: &Path, json: bool) -> Result<()> {
+    let checked = crucible::plan::authoring::read(file);
+    if json {
+        let report = match &checked {
+            Ok(authored) => {
+                serde_json::json!({"valid": true, "tasks": authored.plan.walk().len(), "diagnostics": []})
+            }
+            Err(error) => serde_json::json!({"valid": false, "diagnostics": [error.diagnostic()]}),
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).context("serializing workflow validation")?
+        );
+    }
+    let authored = checked?;
+    if !json {
+        println!(
+            "{}: valid playbook ({} tasks)",
+            file.display(),
+            authored.plan.walk().len()
+        );
+    }
     Ok(())
 }
 
@@ -187,14 +244,20 @@ fn render_mermaid_styled(
                 mermaid_label(model.as_deref().unwrap_or("default"))
             ),
             TaskKind::Command { command } if metadata == Metadata::Preview => {
-                format!("<br/>run: {}", mermaid_command_preview(command))
+                format!(
+                    "<br/>run: {}",
+                    mermaid_command_preview(&command.to_string())
+                )
             }
             TaskKind::Evaluate {
                 command,
                 threshold,
                 direction,
             } if metadata == Metadata::Preview => {
-                let mut detail = format!("<br/>run: {}", mermaid_command_preview(command));
+                let mut detail = format!(
+                    "<br/>run: {}",
+                    mermaid_command_preview(&command.to_string())
+                );
                 if let (Some(threshold), Some(direction)) = (threshold, direction) {
                     let comparison = match direction {
                         Direction::Lower => "&lt;=",

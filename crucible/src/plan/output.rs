@@ -91,6 +91,41 @@ pub fn run_echoed(
     sink: impl Write,
     record: impl FnMut(Output),
 ) -> std::io::Result<Finished> {
+    run_with_redactor(cmd, deadline, label, sink, record, None)
+}
+
+pub(crate) fn run_redacted(
+    cmd: &mut Command,
+    deadline: Option<Deadline>,
+    label: &str,
+    sink: impl Write,
+    record: impl FnMut(Output),
+    redactor: &crucible_harness::redact::Redactor,
+) -> std::io::Result<Finished> {
+    run_with_redactor(cmd, deadline, label, sink, record, Some(redactor))
+}
+
+fn masked(line: &[u8], redactor: Option<&crucible_harness::redact::Redactor>) -> String {
+    let text = String::from_utf8_lossy(line);
+    let Some(redactor) = redactor else {
+        return text.into_owned();
+    };
+    if let Ok(mut value) = serde_json::from_str::<Value>(&text) {
+        redactor.json(&mut value);
+        return serde_json::to_string(&value)
+            .unwrap_or_else(|_| crucible_harness::redact::MASK.to_owned());
+    }
+    redactor.text(&text).into_owned()
+}
+
+fn run_with_redactor(
+    cmd: &mut Command,
+    deadline: Option<Deadline>,
+    label: &str,
+    sink: impl Write,
+    record: impl FnMut(Output),
+    redactor: Option<&crucible_harness::redact::Redactor>,
+) -> std::io::Result<Finished> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -104,13 +139,13 @@ pub fn run_echoed(
         let stderr_thread = scope.spawn(move || {
             let mut tail = VecDeque::with_capacity(STDERR_LINES);
             each_line(stderr, STDERR_LINE_BYTES, |line| {
-                queue(&stderr_tx, RawStream::Stderr, line);
-                let line = String::from_utf8_lossy(line);
+                let line = masked(line, redactor);
+                queue(&stderr_tx, RawStream::Stderr, line.as_bytes());
                 if !line.trim().is_empty() {
                     if tail.len() == STDERR_LINES {
                         tail.pop_front();
                     }
-                    tail.push_back(line.into_owned());
+                    tail.push_back(line);
                 }
             });
             Vec::from(tail)
@@ -118,9 +153,10 @@ pub fn run_echoed(
         let stdout_thread = scope.spawn(move || {
             let mut result_line = None;
             each_line(stdout, RESULT_LINE_BYTES, |line| {
-                queue(&stdout_tx, RawStream::Stdout, line);
-                if !line.trim_ascii().is_empty() {
-                    result_line = Some(String::from_utf8_lossy(line).into_owned());
+                let line = masked(line, redactor);
+                queue(&stdout_tx, RawStream::Stdout, line.as_bytes());
+                if !line.as_bytes().trim_ascii().is_empty() {
+                    result_line = Some(line);
                 }
             });
             result_line
