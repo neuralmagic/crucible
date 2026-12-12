@@ -9,7 +9,6 @@ use crate::pack::PackFiles;
 use crate::session::RunFold;
 use crucible_contract::session::SessionEvent;
 use jiff::Timestamp;
-use jiff::tz::TimeZone;
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -269,14 +268,6 @@ pub(in crate::live) fn build_detail(
     }
 }
 
-/// `18:00`, the time of day of an RFC 3339 stamp in `zone`; empty when it does not parse.
-pub(in crate::live) fn clock(stamp: &str, zone: &TimeZone) -> String {
-    stamp
-        .parse::<Timestamp>()
-        .map(|at| at.to_zoned(zone.clone()).strftime("%H:%M").to_string())
-        .unwrap_or_default()
-}
-
 pub(in crate::live) fn unix_now() -> i64 {
     Timestamp::now().as_second()
 }
@@ -284,16 +275,4 @@ pub(in crate::live) fn unix_now() -> i64 {
 /// Whole Unix seconds from an RFC 3339 stamp.
 pub(in crate::live) fn epoch(stamp: &str) -> Option<i64> {
     stamp.parse::<Timestamp>().ok().map(|at| at.as_second())
-}
-
-/// `Nov 6 18:00` in `zone`; the raw stamp when it does not parse.
-pub(in crate::live) fn landed_label(stamp: &str, zone: &TimeZone) -> String {
-    stamp.parse::<Timestamp>().map_or_else(
-        |_| stamp.to_string(),
-        |at| {
-            at.to_zoned(zone.clone())
-                .strftime("%b %-d %H:%M")
-                .to_string()
-        },
-    )
 }

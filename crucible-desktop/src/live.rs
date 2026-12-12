@@ -532,18 +532,15 @@ mod tests {
     use crate::live::fetcher::Fetcher;
     use crate::live::fetcher::REPLAY_QUIET;
     use crate::live::shape::build_detail;
-    use crate::live::shape::clock;
     use crate::live::shape::epoch;
     use crate::live::shape::graph_fold;
     use crate::live::shape::identity;
-    use crate::live::shape::landed_label;
     use crate::live::shape::owned;
     use crate::live::shape::unlaunched;
     use crate::live::*;
     use crate::net::within;
     use crate::revisions;
     use crate::revisions::Wanted;
-    use jiff::tz::TimeZone;
     use std::path::Path;
     use std::sync::Mutex;
     use std::time::Duration;
@@ -1179,18 +1176,11 @@ mod tests {
     }
 
     #[test]
-    fn a_utc_stamp_becomes_unix_seconds_and_a_short_label() {
+    fn a_utc_stamp_becomes_unix_seconds() {
         assert_eq!(epoch("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(epoch("2026-11-06T18:00:00Z"), Some(1_793_988_000));
-        let tokyo = TimeZone::get("Asia/Tokyo").unwrap();
-        assert_eq!(
-            landed_label("2026-11-06T18:00:00Z", &TimeZone::UTC),
-            "Nov 6 18:00"
-        );
-        assert_eq!(landed_label("2026-11-06T18:00:00Z", &tokyo), "Nov 7 03:00");
-        assert_eq!(landed_label("not a stamp", &tokyo), "not a stamp");
-        assert_eq!(clock("2026-11-06T18:00:00Z", &tokyo), "03:00");
-        assert_eq!(clock("not a stamp", &tokyo), "");
+        assert_eq!(epoch("2026-11-07T03:00:00+09:00"), Some(1_793_988_000));
+        assert_eq!(epoch("not a stamp"), None);
     }
 
     #[test]

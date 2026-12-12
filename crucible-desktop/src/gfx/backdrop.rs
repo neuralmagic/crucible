@@ -1,8 +1,10 @@
-//! The CRT pass: redraws a backdrop slot's pixels through `crt.wgsl`.
+//! The backdrop passes: each redraws a backdrop slot's pixels through its shader, `crt.wgsl`
+//! or `websafe.wgsl`.
 
-/// Pipelines per target format, and the layout they share.
-#[derive(Default)]
-pub struct Crt {
+/// One shader, its pipelines per target format, and the layout they share.
+pub struct Backdrop {
+    label: &'static str,
+    source: &'static str,
     gpu: Option<Gpu>,
 }
 
@@ -23,15 +25,31 @@ pub struct Slot<'a> {
     pub scale: f32,
 }
 
-impl Crt {
-    fn build(device: &wgpu::Device) -> Gpu {
+impl Backdrop {
+    pub fn crt() -> Backdrop {
+        Backdrop {
+            label: "crt",
+            source: include_str!("crt.wgsl"),
+            gpu: None,
+        }
+    }
+
+    pub fn websafe() -> Backdrop {
+        Backdrop {
+            label: "websafe",
+            source: include_str!("websafe.wgsl"),
+            gpu: None,
+        }
+    }
+
+    fn build(device: &wgpu::Device, label: &'static str, source: &'static str) -> Gpu {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("crt"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("crt.wgsl").into()),
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let fs = wgpu::ShaderStages::FRAGMENT;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("crt"),
+            label: Some(label),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -56,7 +74,7 @@ impl Crt {
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("crt"),
+            label: Some(label),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
@@ -75,10 +93,13 @@ impl Crt {
         pass: &mut wgpu::RenderPass<'_>,
         slot: Slot<'_>,
     ) {
-        let gpu = self.gpu.get_or_insert_with(|| Crt::build(device));
+        let (label, source) = (self.label, self.source);
+        let gpu = self
+            .gpu
+            .get_or_insert_with(|| Backdrop::build(device, label, source));
         if !gpu.pipelines.iter().any(|(f, _)| *f == slot.format) {
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("crt"),
+                label: Some(label),
                 layout: Some(&gpu.pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &gpu.module,
@@ -119,18 +140,18 @@ impl Crt {
             slot.time,
             f32::from(u8::from(slot.animate)),
             slot.scale,
-            0.0,
+            f32::from(u8::from(slot.format.is_srgb())),
         ];
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("crt slot"),
+            label: Some(self.label),
             size: bytes.len() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         queue.write_buffer(&uniform, 0, &bytes);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("crt slot"),
+            label: Some(self.label),
             layout: &gpu.layout,
             entries: &[
                 wgpu::BindGroupEntry {

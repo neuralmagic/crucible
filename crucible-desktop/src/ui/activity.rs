@@ -1,7 +1,6 @@
 //! The Activity page: the status transitions the controller recorded, newest first, by day.
 
 use crux::dto::Event;
-use jiff::tz::TimeZone;
 use rune::{El, col, row, text};
 
 use crate::activity::{by_day, playbook_of};
@@ -22,28 +21,25 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
     if events.is_empty() {
         return page.child(none("activity-none", "Nothing yet", p));
     }
-    let days = by_day(events, &TimeZone::system())
-        .into_iter()
-        .enumerate()
-        .fold(
-            col().key("activity-days").w_full().gap(16.0),
-            |column, (at, (day, rows))| {
-                let lines = rows
-                    .into_iter()
-                    .enumerate()
-                    .map(|(n, (event, time))| line(at, n, event, time, p))
-                    .collect();
-                column.child(card(
-                    &format!("activity-day-{at}"),
-                    col()
-                        .w_full()
-                        .gap(6.0)
-                        .child(heading(&day, p))
-                        .child(stacked(&format!("activity-rows-{at}"), lines, p)),
-                    p,
-                ))
-            },
-        );
+    let days = by_day(events).into_iter().enumerate().fold(
+        col().key("activity-days").w_full().gap(16.0),
+        |column, (at, (day, rows))| {
+            let lines = rows
+                .into_iter()
+                .enumerate()
+                .map(|(n, (event, time))| line(at, n, event, time, p))
+                .collect();
+            column.child(card(
+                &format!("activity-day-{at}"),
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(heading(&day, p))
+                    .child(stacked(&format!("activity-rows-{at}"), lines, p)),
+                p,
+            ))
+        },
+    );
     page.child(scrolled("activity-scroll", days, p))
 }
 
@@ -87,7 +83,7 @@ fn line(day: usize, n: usize, event: &Event, time: String, p: &Paint) -> El {
             text(time)
                 .font(p.mono(12.0, 420.0))
                 .color(p.c.text_muted)
-                .w(44.0),
+                .w(72.0),
         )
         .child(key)
         .child(tag(&moved, p))

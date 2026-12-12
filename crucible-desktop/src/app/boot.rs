@@ -146,6 +146,7 @@ pub(crate) fn init() -> App {
         local_report: None,
         runs_shown: report::shown::Scoped::default(),
         runs_tab: RunsTab::default(),
+        runs_range_edit: None,
         view_plugin: std::env::var("CRUCIBLE_VIEW_PLUGIN")
             .ok()
             .and_then(|named| StandIn::read(&named)),

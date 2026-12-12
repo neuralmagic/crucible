@@ -80,6 +80,7 @@ struct Paint {
     pass: Color,
     fail: Color,
     live: Color,
+    retro: Option<theme::Retro>,
     hair: f32,
     /// Points the window buttons take at the leading edge; 0 in full screen.
     inset: f32,
@@ -88,6 +89,29 @@ struct Paint {
 }
 
 impl Paint {
+    fn kitsch(&self) -> bool {
+        self.retro.is_some_and(|retro| retro.kitsch)
+    }
+
+    fn pill(&self) -> f32 {
+        if self.retro.is_some() { 0.0 } else { 999.0 }
+    }
+
+    fn link(&self, label: String, style: TextStyle, ink: Color) -> El {
+        if !self.kitsch() {
+            return text(label).font(style).color(ink);
+        }
+        let span = rune::Span {
+            end: label.len() as u32,
+            underline: Some(self.c.text_accent),
+            ..rune::Span::default()
+        };
+        text(label)
+            .font(style)
+            .color(self.c.text_accent)
+            .spans(vec![span])
+    }
+
     /// `style` at the text size the user picked.
     fn sized(&self, style: TextStyle) -> TextStyle {
         self.k.text(style)
@@ -122,7 +146,8 @@ impl Paint {
 }
 
 fn palette(app: &App, cx: &Cx<App>) -> Paint {
-    let dark = app.settings.appearance.dark(cx.system_dark());
+    let retro = theme::Retro::of(app.settings.theme);
+    let dark = retro.is_none() && app.settings.appearance.dark(cx.system_dark());
     let k = theme::kit(
         app.settings.theme,
         dark,
@@ -138,9 +163,10 @@ fn palette(app: &App, cx: &Cx<App>) -> Paint {
         pass: c.success.fg,
         fail: c.danger.fg,
         live: c.warning.fg,
+        retro,
         hair: 1.0 / cx.env().scale,
         inset: cx.titlebar_inset(),
-        display: app.settings.display_font.family(),
+        display: retro.map_or(app.settings.display_font.family(), |retro| retro.family),
         tune: crate::tune::Tune::read(&app.knobs),
         copied: app
             .copied
@@ -204,7 +230,7 @@ fn rule(key: &str, vertical: bool, p: &Paint) -> El {
 #[derive(Clone, Copy)]
 pub(crate) enum Flight {
     Row,
-    Dot,
+    Mark,
     Cell,
 }
 
@@ -212,7 +238,7 @@ impl Flight {
     pub(crate) fn id(self, key: &str) -> String {
         let from = match self {
             Flight::Row => "row",
-            Flight::Dot => "dot",
+            Flight::Mark => "mark",
             Flight::Cell => "cell",
         };
         format!("run-{key}-{from}")
@@ -292,9 +318,16 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         .fill(p.c.bg_base)
         .child(sidebar(app, &p, &mut layer))
         .child(rule("sidebar-edge", true, &p));
-    let window = window.child(detail(app, &p, &mut layer)).children(
-        (p.tune.grain > 0.0).then(|| fx(gfx::GRAIN, gfx::data(Color::WHITE, p.tune.grain), 0.0)),
-    );
+    let window = window
+        .child(detail(app, &p, &mut layer))
+        .children(
+            (p.tune.grain > 0.0)
+                .then(|| fx(gfx::GRAIN, gfx::data(Color::WHITE, p.tune.grain), 0.0)),
+        )
+        .children(
+            p.kitsch()
+                .then(|| fx(gfx::WEBSAFE, [0.0; 4], 0.0).effect_backdrop(true)),
+        );
     let window = rune_knobs::side(
         window,
         &app.knobs,

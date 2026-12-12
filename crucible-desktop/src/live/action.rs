@@ -4,12 +4,12 @@ use crate::captured::{Captured, Opened};
 use crate::draft::Working;
 use crate::live::client::Dirs;
 use crate::live::reports::{build_report, build_runs_report, captured_file, file_on_disk};
-use crate::live::shape::{epoch, landed_label};
+use crate::live::shape::epoch;
 use crate::live::{DropOutcome, Form, Target, draft_id};
 use crate::net::{Connection, within};
 use crate::report::{Built, Gathered, Plugins, WantedRuns};
 use crate::revisions::{self, Revisions, Wanted};
-use jiff::tz::TimeZone;
+use crate::stamp;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -293,12 +293,11 @@ async fn read_revisions(c: &Connection, wanted: &Wanted) -> Result<revisions::Re
         c.client.draft_diff(draft, range.from, Some(range.to)),
     )
     .await?;
-    let zone = TimeZone::system();
     let landed = history
         .iter()
         .map(|entry| revisions::Landed {
             at: epoch(&entry.created_at),
-            label: landed_label(&entry.created_at, &zone),
+            label: stamp::utc(&entry.created_at).unwrap_or_else(|| entry.created_at.clone()),
         })
         .collect();
     Ok(revisions::Read {
