@@ -17,6 +17,10 @@ pub(crate) type Located = Box<(Vec<TaskName>, PlanError)>;
 /// autoresearch shape live in [`crate::plan::workflow::WorkflowCfg`].
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum PlanError {
+    #[error(
+        "task {task:?} declares execution for kind {kind:?}; execution requires a command or evaluate task"
+    )]
+    ExecutionKind { task: String, kind: &'static str },
     #[error("{}", .errors.iter().map(|(_, error)| error.to_string()).collect::<Vec<_>>().join("\n"))]
     Many { errors: Vec<(TaskName, PlanError)> },
     #[error("unsupported plan version {version}; this build supports only version 1")]

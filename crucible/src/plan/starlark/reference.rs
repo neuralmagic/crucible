@@ -311,7 +311,21 @@ pub fn functions() -> Vec<Function> {
             kwargs: with(
                 vec![
                     name_kwarg(),
-                    Kwarg::new("run", "str", "The command, run through `sh -c`."),
+                    Kwarg::new(
+                        "run",
+                        "str | dict",
+                        "A shell string run through `sh -c`, or `{\"executable\": \"tool\", \"args\": [...]}` executed without shell expansion.",
+                    ),
+                    Kwarg::new(
+                        "execution",
+                        "dict",
+                        "Execution requirements: `kind` (`process` or `container`), workspace-relative `working_dir`, and optional `resources` with `requests`/`limits` in `cpu_millis`/`memory_mib`. Container execution also requires `image`. Cannot be combined with the image argument.",
+                    ),
+                    Kwarg::new(
+                        "image",
+                        "str",
+                        "Container image required to execute this command. Runners without container support refuse it.",
+                    ),
                 ],
                 task_knobs(),
             ),
@@ -326,7 +340,21 @@ pub fn functions() -> Vec<Function> {
             kwargs: with(
                 vec![
                     name_kwarg(),
-                    Kwarg::new("run", "str", "The command, run through `sh -c`."),
+                    Kwarg::new(
+                        "run",
+                        "str | dict",
+                        "A shell string run through `sh -c`, or `{\"executable\": \"tool\", \"args\": [...]}` executed without shell expansion.",
+                    ),
+                    Kwarg::new(
+                        "execution",
+                        "dict",
+                        "Execution requirements: `kind` (`process` or `container`), workspace-relative `working_dir`, and optional `resources` with `requests`/`limits` in `cpu_millis`/`memory_mib`. Container execution also requires `image`. Cannot be combined with the image argument.",
+                    ),
+                    Kwarg::new(
+                        "image",
+                        "str",
+                        "Container image required to execute this command. Runners without container support refuse it.",
+                    ),
                     Kwarg::new(
                         "threshold",
                         "at_least(n) | at_most(n)",

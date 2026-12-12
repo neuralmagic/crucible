@@ -128,6 +128,9 @@ struct Commands {
 
 impl Dispatch for Commands {
     fn run_in(&self, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
+        if let Err(error) = crucible::plan::ir::execution::require_local(task, "crucible-runner") {
+            return Attempt::failed(0.0, error.to_string());
+        }
         if let Some(ask) = task.task.model_ask() {
             return Attempt::failed(
                 0.0,
@@ -137,6 +140,39 @@ impl Dispatch for Commands {
                 }
                 .to_string(),
             );
+        }
+        if matches!(
+            task.execution,
+            Some(crucible_contract::execution::Execution::Container { .. })
+        ) {
+            use crucible_contract::agent_servers::{
+                ENV_AGENT_SERVERS, LocalServer, Transport, decode,
+            };
+            let servers = match decode(&std::env::var(ENV_AGENT_SERVERS).unwrap_or_default()) {
+                Ok(servers) => servers,
+                Err(error) => {
+                    return Attempt::failed(
+                        0.0,
+                        format!(
+                            "container task {} cannot resolve host service declarations: {error}",
+                            task.name
+                        ),
+                    );
+                }
+            };
+            if servers
+                .iter()
+                .any(|server| matches!(server.transport, Transport::Local(LocalServer::Buildit(_))))
+            {
+                return Attempt::failed(
+                    0.0,
+                    crucible::plan::ir::execution::ExecutionRefused::Service {
+                        task: task.name.0.clone(),
+                        service: "buildit socket",
+                    }
+                    .to_string(),
+                );
+            }
         }
         let buildit_socket = match task.task {
             TaskKind::Command { .. } | TaskKind::Evaluate { .. } => {

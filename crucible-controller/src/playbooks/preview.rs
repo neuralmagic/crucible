@@ -431,7 +431,14 @@ mod tests {
             graph.nodes[1].kind,
             crate::playbooks::plan_graph::TaskKind::Command
         );
-        assert_eq!(graph.nodes[1].command.as_deref(), Some("true"));
+        assert_eq!(
+            graph.nodes[1]
+                .command
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("true")
+        );
         assert_eq!(
             graph.nodes[2].kind,
             crate::playbooks::plan_graph::TaskKind::Agent

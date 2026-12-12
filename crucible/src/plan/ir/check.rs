@@ -118,6 +118,14 @@ fn check_block(t: &Task, block: &Block, scope: &Scope<'_, '_>) -> Result<(), Pla
 pub(crate) fn check_task(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanError> {
     let path = scope.path(t);
     let task = || path.clone();
+    if t.execution.is_some()
+        && !matches!(t.task, TaskKind::Command { .. } | TaskKind::Evaluate { .. })
+    {
+        return Err(PlanError::ExecutionKind {
+            task: task(),
+            kind: t.task.label(),
+        });
+    }
     if let TaskKind::Block(block) = &t.task {
         check_block(t, block, scope)?;
     }

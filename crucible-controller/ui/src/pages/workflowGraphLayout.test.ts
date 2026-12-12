@@ -790,6 +790,7 @@ describe('pills', () => {
     expect(isPill(task('a', { fanout: over }), PILLS)).toBe(false);
     expect(isPill(task('a', { kind: 'route' }), PILLS)).toBe(false);
     expect(isPill(task('a', { kind: 'agent' }), PILLS)).toBe(false);
+    expect(isPill(task('a', { execution: { kind: 'container', image: 'alpine:3.21' } }), PILLS)).toBe(false);
   });
 
   it('sizes a pill to its name and what trails it, between a floor and a card', () => {

@@ -92,7 +92,9 @@ Takes one positional argument, `name`.
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
-| `run` | `str` | The command, run through `sh -c`. |
+| `run` | `str \| dict` | A shell string run through `sh -c`, or `{"executable": "tool", "args": [...]}` executed without shell expansion. |
+| `execution` | `dict` | Execution requirements: `kind` (`process` or `container`), workspace-relative `working_dir`, and optional `resources` with `requests`/`limits` in `cpu_millis`/`memory_mib`. Container execution also requires `image`. Cannot be combined with the image argument. |
+| `image` | `str` | Container image required to execute this command. Runners without container support refuse it. |
 | `depends_on` | `list[task \| optional(task) \| others()]` | Dependencies. Readiness decides execution order; declaration order does not. A task named by `over`, `keyed`, or `when` is a dependency without being listed. |
 | `needs` | `str` | The substrate capability the task needs, such as `"decision"`. The default `"any"` runs everywhere. A required task whose capability is unavailable truncates the plan before dispatch; an advisory one is skipped with its dependents. |
 | `join` | `"all" \| "passed" \| "settled"` | Which dependencies must have passed: `all` every one, `passed` at least one and only those are forwarded, `finished` none — it dispatches once every dependency is terminal, whatever it settled as, unless the run has already halted, and forwards each one as {status, note, output, files}. `settled` is the older spelling. |
@@ -121,7 +123,9 @@ Takes one positional argument, `name`.
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
-| `run` | `str` | The command, run through `sh -c`. |
+| `run` | `str \| dict` | A shell string run through `sh -c`, or `{"executable": "tool", "args": [...]}` executed without shell expansion. |
+| `execution` | `dict` | Execution requirements: `kind` (`process` or `container`), workspace-relative `working_dir`, and optional `resources` with `requests`/`limits` in `cpu_millis`/`memory_mib`. Container execution also requires `image`. Cannot be combined with the image argument. |
+| `image` | `str` | Container image required to execute this command. Runners without container support refuse it. |
 | `threshold` | `at_least(n) \| at_most(n)` | Grade the emitted score against this bound. `pass = false` fails a score within it; `pass` cannot pass a score outside it. |
 | `direction` | `"lower" \| "higher"` | Deprecated. Write `threshold = at_least(n) or at_most(n)`. |
 | `depends_on` | `list[task \| optional(task) \| others()]` | Dependencies. Readiness decides execution order; declaration order does not. A task named by `over`, `keyed`, or `when` is a dependency without being listed. |

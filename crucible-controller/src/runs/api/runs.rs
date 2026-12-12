@@ -821,6 +821,8 @@ mod tests {
     fn task(name: &str, over: &str) -> PlanTaskDto {
         PlanTaskDto {
             name: name.to_string(),
+            execution: None,
+            command: Default::default(),
             kind: "agent".to_string(),
             stage: PlanStageDto::Iteration,
             depends_on: Vec::new(),

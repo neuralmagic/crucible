@@ -124,11 +124,11 @@ pub enum TaskKind {
     },
     /// A plan-authored command. Trusted scripts require frozen manifest injects.
     Command {
-        command: String,
+        command: crucible_contract::command::CommandSpec,
     },
     /// A command whose final JSON object is graded by `pass` or a threshold.
     Evaluate {
-        command: String,
+        command: crucible_contract::command::CommandSpec,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -298,6 +298,8 @@ pub struct Task {
     /// Isolated execution (see [`Isolation`]); absent = run in the shared workspace.
     #[serde(default)]
     pub isolation: Option<Isolation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crucible_contract::execution::Execution>,
     /// Dependency-join semantics (see [`Join`]).
     #[serde(default)]
     pub join: Join,

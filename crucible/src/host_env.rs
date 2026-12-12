@@ -249,6 +249,27 @@ impl HostEnv {
         }
     }
 
+    pub(crate) fn container_values(&self, command: &Command) -> BTreeMap<OsString, OsString> {
+        let mut values: BTreeMap<_, _> = match &self.0 {
+            Reach::Inherited => std::env::vars_os().collect(),
+            Reach::Declared(_) => BTreeMap::new(),
+        };
+        for (name, value) in command.get_envs() {
+            if let Some(value) = value {
+                values.insert(name.to_owned(), value.to_owned());
+            } else {
+                values.remove(name);
+            }
+        }
+        for name in ["PATH", "HOME", "LANG", "TMPDIR"] {
+            let explicit = matches!(&self.0, Reach::Declared(declared) if declared.iter().any(|(key, _)| key.as_str() == name));
+            if !explicit {
+                values.remove(std::ffi::OsStr::new(name));
+            }
+        }
+        values
+    }
+
     /// Replace `cmd`'s environment with the base and the declared variables, or leave it the
     /// engine's when inherited. Variables the engine sets for the command itself go on
     /// afterwards.

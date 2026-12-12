@@ -241,10 +241,11 @@ pub(crate) enum DepsAction {
 /// `crucible plan <show|run>`: compile and inspect a plan, or execute one.
 #[derive(clap::Subcommand)]
 pub(crate) enum PlanAction {
-    /// Compile `workflow.star`; optionally materialize it into a manifest.
+    #[command(
+        about = "Compile Starlark or validate workflow JSON; optionally materialize it into a manifest"
+    )]
     CompileWorkflow {
-        /// Starlark workflow source (conventionally `<pack>/workflow.star`).
-        #[arg(long)]
+        #[arg(long, help = "Starlark source or authored workflow JSON")]
         file: PathBuf,
         /// Manifest to materialize in place for validation and freeze.
         #[arg(long)]
@@ -278,6 +279,16 @@ pub(crate) enum PlanAction {
         file: PathBuf,
         #[arg(long = "cap")]
         caps: Vec<String>,
+    },
+    #[command(about = "Validate workflow JSON without executing tasks")]
+    Validate {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(
+            long,
+            help = "Emit machine-readable validation results and diagnostics"
+        )]
+        json: bool,
     },
     /// Print the workflow DSL's own surface: every constructor, its lane, and its keyword
     /// arguments. Generated from the compiler's tables, so it describes the binary in hand
