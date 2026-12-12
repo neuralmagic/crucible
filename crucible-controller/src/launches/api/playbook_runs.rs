@@ -13,6 +13,7 @@ use crate::playbooks::api::admission::{Admissible, LaunchRequest, admit, decide_
 
 use crate::wire_enum::parse_opt;
 
+use anyhow::Context as _;
 use axum::extract::{Path, Query, State};
 
 use axum::http::StatusCode;
@@ -76,6 +77,7 @@ pub struct PlaybookRunDto {
     pub transport_losses: i64,
     pub created_by: Option<String>,
     pub created_at: String,
+    pub duration_secs: Option<f64>,
     pub called_by: Option<crate::calls::store::CalledBy>,
 }
 
@@ -114,9 +116,69 @@ impl From<PlaybookRun> for PlaybookRunDto {
             transport_losses: r.transport_losses,
             created_by: r.created_by,
             created_at: r.created_at,
+            duration_secs: None,
             called_by: None,
         }
     }
+}
+
+fn launch_wall_secs(events: &[crate::event_log::EventRecord]) -> Option<f64> {
+    wall_secs_from_transitions(
+        events
+            .iter()
+            .map(|e| (e.from.as_str(), e.to.as_str(), e.ts.as_str())),
+    )
+}
+
+fn wall_secs_from_transitions<'a>(
+    transitions: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+) -> Option<f64> {
+    let mut started: Option<jiff::Timestamp> = None;
+    let mut finished: Option<jiff::Timestamp> = None;
+    for (from, to, ts) in transitions {
+        if to == "running" && from != "running" {
+            started = ts.parse::<jiff::Timestamp>().ok();
+            finished = None;
+        } else if from == "running" && to != "running" && started.is_some() && finished.is_none() {
+            finished = ts.parse::<jiff::Timestamp>().ok();
+        }
+    }
+    let secs = finished?.duration_since(started?).as_secs_f64();
+    (secs.is_finite() && secs >= 0.0).then_some(secs)
+}
+
+async fn wall_secs_for_keys(
+    pool: &sqlx::PgPool,
+    keys: &[String],
+) -> anyhow::Result<std::collections::BTreeMap<String, f64>> {
+    if keys.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT key, from_status, to_status, ts \
+         FROM events \
+         WHERE key = ANY($1) AND (from_status = 'running' OR to_status = 'running') \
+         ORDER BY key, id",
+    )
+    .bind(keys)
+    .fetch_all(pool)
+    .await
+    .context("reading launch running transitions")?;
+    let mut grouped: std::collections::BTreeMap<String, Vec<(String, String, String)>> =
+        std::collections::BTreeMap::new();
+    for (key, from, to, ts) in rows {
+        grouped.entry(key).or_default().push((from, to, ts));
+    }
+    Ok(grouped
+        .into_iter()
+        .filter_map(|(key, evs)| {
+            let secs = wall_secs_from_transitions(
+                evs.iter()
+                    .map(|(f, t, ts)| (f.as_str(), t.as_str(), ts.as_str())),
+            )?;
+            Some((key, secs))
+        })
+        .collect())
 }
 
 async fn with_callers(
@@ -124,12 +186,17 @@ async fn with_callers(
     rows: Vec<PlaybookRun>,
 ) -> anyhow::Result<Vec<PlaybookRunDto>> {
     let keys: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
-    let mut callers = crate::calls::store::called_by(pool, &keys).await?;
+    let (mut callers, mut durations) = tokio::try_join!(
+        crate::calls::store::called_by(pool, &keys),
+        wall_secs_for_keys(pool, &keys),
+    )?;
     Ok(rows
         .into_iter()
         .map(|row| {
             let called_by = callers.remove(&row.key);
+            let duration_secs = durations.remove(&row.key);
             PlaybookRunDto {
+                duration_secs,
                 called_by,
                 ..PlaybookRunDto::from(row)
             }
@@ -303,6 +370,7 @@ pub(crate) async fn get_playbook_run(
             from: rerun.from,
         });
     let dispatch = dispatch_state(&events, &runs);
+    let duration_secs = launch_wall_secs(&events);
     let runs = runs
         .into_iter()
         .map(|r| LaunchRunDto {
@@ -318,6 +386,7 @@ pub(crate) async fn get_playbook_run(
         .collect();
     Ok(Json(PlaybookLaunchDetailDto {
         launch: PlaybookRunDto {
+            duration_secs,
             called_by,
             ..PlaybookRunDto::from(row)
         },
@@ -796,4 +865,55 @@ pub(crate) async fn cancel_one_shot(
         .await;
 
     Json(OneShotDto::from(canceled)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::launches::api::playbook_runs::wall_secs_from_transitions;
+
+    #[test]
+    fn wall_secs_measures_running_window() {
+        let secs = wall_secs_from_transitions([
+            ("new", "new", "2026-10-27T01:53:01Z"),
+            ("new", "running", "2026-10-27T01:53:04Z"),
+            ("running", "running", "2026-10-27T01:53:04Z"),
+            ("running", "done", "2026-10-27T02:03:19Z"),
+        ]);
+        assert_eq!(secs, Some(615.0));
+    }
+
+    #[test]
+    fn wall_secs_uses_latest_attempt_after_rewind() {
+        let still_running = wall_secs_from_transitions([
+            ("new", "running", "2026-10-27T02:00:00Z"),
+            ("running", "new", "2026-10-27T02:00:01Z"),
+            ("new", "running", "2026-10-27T02:01:00Z"),
+        ]);
+        assert_eq!(still_running, None);
+
+        let completed = wall_secs_from_transitions([
+            ("new", "running", "2026-10-27T02:00:00Z"),
+            ("running", "new", "2026-10-27T02:00:01Z"),
+            ("new", "running", "2026-10-27T02:01:00Z"),
+            ("running", "failed", "2026-10-27T02:01:30Z"),
+        ]);
+        assert_eq!(completed, Some(30.0));
+    }
+
+    #[test]
+    fn wall_secs_is_none_while_running_or_on_bad_timestamps() {
+        assert_eq!(
+            wall_secs_from_transitions([("new", "running", "2026-10-27T02:00:00Z")]),
+            None
+        );
+        assert_eq!(
+            wall_secs_from_transitions([("new", "parked", "2026-10-27T02:00:00Z")]),
+            None
+        );
+        assert_eq!(wall_secs_from_transitions([]), None);
+        assert_eq!(
+            wall_secs_from_transitions([("new", "running", "soon"), ("running", "done", "later")]),
+            None
+        );
+    }
 }

@@ -238,7 +238,7 @@ export function RunDetailPage() {
                 <span title={absoluteTime(launch.created_at) ?? undefined}>
                   started {relativeTime(launch.created_at) ?? launch.created_at}
                 </span>
-                <LaunchWallTime launchKey={launch.key} />
+                <LaunchWallTime secs={launch.duration_secs} />
               </>
             ) : (
               <>
