@@ -1,7 +1,7 @@
 //! Settings' About rows: the app's version, the controller's beside it, and the newest release.
 
 use rune::{El, col, row, text};
-use rune_kit::{Button, ButtonVariant, Switch};
+use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, Switch};
 
 use crate::ui::settings::setting_row;
 use crate::ui::{Paint, rule, tag};
@@ -90,6 +90,14 @@ pub(crate) fn rows(app: &App, p: &Paint) -> Vec<El> {
 
 pub(crate) fn update_notice(app: &App, p: &Paint) -> Option<El> {
     let controller = app.controller_update()?;
+    if app
+        .settings
+        .controller_update_dismissed(&app.remote.target.name, controller)
+    {
+        return None;
+    }
+    let dismissed = controller.to_string();
+    let color = &p.c.warning;
     Some(
         col()
             .key("controller-update-notice")
@@ -99,12 +107,30 @@ pub(crate) fn update_notice(app: &App, p: &Paint) -> Option<El> {
             .padding(12.0)
             .gap(6.0)
             .radius(p.k.radius.md)
-            .fill(p.c.layer_02)
-            .border(p.hair, p.c.border_base)
+            .fill(color.bg)
+            .border(p.hair, color.border)
             .child(
-                text("Update recommended")
-                    .font(p.k.ty.ui_medium)
-                    .color(p.c.text_base),
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .child(
+                        text("Update recommended")
+                            .font(p.k.ty.ui_medium)
+                            .color(color.fg)
+                            .grow(1.0),
+                    )
+                    .child(
+                        IconButton::new(&rune_kit::glyphs::CLOSE)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .label("Dismiss this update")
+                            .on_press(move |app: &mut App| {
+                                app.settings
+                                    .dismiss_controller_update(&app.remote.target.name, &dismissed);
+                            })
+                            .build(p.k)
+                            .key("controller-update-dismiss"),
+                    ),
             )
             .child(
                 text(format!(
@@ -112,7 +138,7 @@ pub(crate) fn update_notice(app: &App, p: &Paint) -> Option<El> {
                     version::APP
                 ))
                 .font(p.k.ty.small)
-                .color(p.c.text_muted)
+                .color(color.fg)
                 .wrap(),
             )
             .child(
