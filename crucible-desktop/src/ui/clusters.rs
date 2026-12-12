@@ -2,8 +2,10 @@
 //! quota is one bar, split by the namespaces holding its GPUs, with those holders listed
 //! under it and the cluster's waiting GPU workloads last.
 
-use rune::{Color, El, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize};
+mod hardware;
+
+use rune::{Color, El, Tx, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, TextInput};
 use rune_theme_opencode::icons as oc;
 
 use crate::App;
@@ -20,10 +22,13 @@ const SERIES: [&str; 8] = [
 const ROW: f32 = 30.0;
 const INDENT: f32 = 12.0;
 const METER: f32 = 220.0;
-const GPUS: f32 = 76.0;
+const GPUS: f32 = 90.0;
 const AGE: f32 = 44.0;
 
-fn series(at: usize) -> Color {
+fn series(namespace: &str) -> Color {
+    let at = namespace.bytes().fold(0usize, |hash, byte| {
+        hash.wrapping_mul(31).wrapping_add(usize::from(byte))
+    });
     hex(SERIES[at % SERIES.len()])
 }
 
@@ -49,7 +54,16 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
         );
     let page = frame("clusters", "Clusters", String::new(), Some(tools), app, p);
     let now = now();
-    let mut body = col().key("clusters-body").w_full().gap(16.0);
+    let mut body = col().key("clusters-body").w_full().gap(16.0)
+        .child(TextInput::new(&app.kueue_search)
+            .placeholder("Search namespaces, workloads, queues, GPU flavors…")
+            .leading_icon(&oc::MAGNIFYING_GLASS)
+            .clear_button()
+            .on_edit(|app: &mut App| &mut app.kueue_search)
+            .on_change(|app: &mut App, _: &mut Tx| app.kueue_toggled.retain(|key| key.starts_with("hardware\u{1f}") || key.starts_with("topology\u{1f}")))
+            .build(p.k).key("clusters-search").w_full())
+        .child(text("GPU allocations and requests, not measured utilization. Cluster and queue totals stay unchanged when searching.")
+            .font(p.k.ty.small).color(p.c.text_muted).wrap());
     if app.kueue_picking || watched.is_empty() {
         body = body.child(picker(app, p));
     }
@@ -144,9 +158,12 @@ fn cluster(context: &str, reading: Option<&Reading>, app: &App, now: i64, p: &Pa
                         .map(|queue| queue.used)
                         .chain(snapshot.untracked.iter().map(|pod| pod.gpus))
                         .sum();
-                    text(format!("{held} / {}", gpus(snapshot.capacity)))
-                        .font(p.mono(12.0, 520.0).features("'tnum' 1"))
-                        .color(p.c.text_muted)
+                    text(format!(
+                        "{held} requested / {} allocatable",
+                        gpus(snapshot.capacity)
+                    ))
+                    .font(p.mono(12.0, 520.0).features("'tnum' 1"))
+                    .color(p.c.text_muted)
                 }),
         )
         .children(reading.map(|reading| {
@@ -156,25 +173,140 @@ fn cluster(context: &str, reading: Option<&Reading>, app: &App, now: i64, p: &Pa
         }));
     let body = match reading.map(|reading| &reading.snapshot) {
         None => row()
+            .key("cluster-reading")
             .gap(8.0)
             .center_y()
             .child(working(p, 12.0))
             .child(text("Reading").font(p.k.ty.small).color(p.c.text_muted)),
-        Some(Err(why)) => text(why.clone())
-            .font(p.k.ty.small)
-            .color(p.fail)
-            .wrap()
-            .max_lines(4),
-        Some(Ok(snapshot)) if snapshot.queues.is_empty() && snapshot.capacity == 0 => {
+        Some(Err(why)) => connection_error(why, p).key("cluster-error"),
+        Some(Ok(snapshot))
+            if snapshot.queues.is_empty()
+                && snapshot.hardware.is_empty()
+                && snapshot.capacity == 0 =>
+        {
             none(&format!("clusters-none-{context}"), "No GPUs", p)
         }
-        Some(Ok(snapshot)) => queues(context, snapshot, app, now, p),
+        Some(Ok(snapshot)) => {
+            let query = app.kueue_search.text.trim();
+            let filtered = (!query.is_empty()).then(|| snapshot.filtered(query));
+            let shown = filtered.as_ref().unwrap_or(snapshot);
+            let empty =
+                shown.queues.is_empty() && shown.untracked.is_empty() && shown.waiting().is_empty();
+            col()
+                .key("cluster-content")
+                .w_full()
+                .gap(12.0)
+                .child(summary(snapshot, p).key("cluster-summary"))
+                .child(hardware::view(context, snapshot, app, p))
+                .child(if empty && !query.is_empty() {
+                    none(
+                        &format!("clusters-no-matches-{context}"),
+                        "No matching workloads or queues in this cluster.",
+                        p,
+                    )
+                } else {
+                    col()
+                        .w_full()
+                        .gap(6.0)
+                        .child(columns(p))
+                        .child(queues(context, shown, snapshot, app, now, p))
+                })
+        }
     };
     card(
         &format!("cluster-{context}"),
         col().w_full().gap(14.0).child(head).child(body),
         p,
     )
+}
+
+fn connection_error(why: &str, p: &Paint) -> El {
+    let (title, help) = if why.contains("Unauthorized") || why.contains("401") {
+        (
+            "Sign-in required",
+            "Your cluster login has expired or is missing. Sign in to this kube context, then Refresh.",
+        )
+    } else if why.contains("Forbidden") || why.contains("403") {
+        (
+            "Access denied",
+            "This kube context needs permission to read nodes, GPU pods, and Kueue resources. Check access, then Refresh.",
+        )
+    } else {
+        (
+            "Cluster unavailable",
+            "Check this kube context and its network connection, then Refresh.",
+        )
+    };
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(text(title).font(p.k.ty.ui_medium).color(p.fail))
+        .child(text(help).font(p.k.ty.small).color(p.c.text_muted).wrap())
+        .child(
+            text("Connection details")
+                .font(p.k.ty.small)
+                .color(p.c.text_faint)
+                .help(why.to_string()),
+        )
+}
+
+fn summary(snapshot: &Snapshot, p: &Paint) -> El {
+    let admitted: u64 = snapshot.queues.iter().map(|queue| queue.used).sum();
+    let outside: u64 = snapshot.untracked.iter().map(|pod| pod.gpus).sum();
+    let waiting = snapshot.waiting();
+    let requested: u64 = waiting.iter().map(|workload| workload.gpus).sum();
+    let stats = [
+        (
+            snapshot.capacity,
+            "allocatable GPUs",
+            "Across GPU nodes".to_string(),
+        ),
+        (
+            admitted,
+            "Kueue admitted",
+            format!("GPU queues: {}", snapshot.queues.len()),
+        ),
+        (
+            outside,
+            "outside Kueue",
+            format!("Pod requests: {}", snapshot.untracked.len()),
+        ),
+        (
+            requested,
+            "waiting GPUs",
+            format!("Waiting workloads: {}", waiting.len()),
+        ),
+    ];
+    el().w_full()
+        .auto_fill_columns(170.0 * p.k.text_scale())
+        .gap(8.0)
+        .children(stats.into_iter().map(|(value, label, help)| {
+            row()
+                .gap(6.0)
+                .center_y()
+                .help(help)
+                .child(
+                    text(value.to_string())
+                        .font(p.mono(14.0, 600.0))
+                        .color(p.c.text_base),
+                )
+                .child(text(label).font(p.k.ty.small).color(p.c.text_muted))
+        }))
+}
+
+fn columns(p: &Paint) -> El {
+    let label = |value: &str| {
+        text(value.to_string())
+            .font(p.k.ty.small)
+            .color(p.c.text_faint)
+    };
+    row()
+        .w_full()
+        .gap(8.0)
+        .child(label("Queue / namespace / workload").grow(1.0))
+        .child(label("Allocation share").w(METER))
+        .child(label("GPUs / quota").w(GPUS))
+        .child(label("Age").w(AGE))
 }
 
 fn gpus(n: u64) -> String {
@@ -297,31 +429,38 @@ fn meter(parts: &[(f32, Color)], p: &Paint) -> El {
         )
 }
 
-fn queues(context: &str, snapshot: &Snapshot, app: &App, now: i64, p: &Paint) -> El {
+fn queues(
+    context: &str,
+    filtered: &Snapshot,
+    snapshot: &Snapshot,
+    app: &App,
+    now: i64,
+    p: &Paint,
+) -> El {
     let mut lines: Vec<El> = Vec::new();
-    for queue in &snapshot.queues {
+    for queue in &filtered.queues {
         branch(
             context,
             queue,
-            &snapshot.holders(&queue.name),
+            &filtered.holders(&queue.name),
             app,
             now,
             p,
             &mut lines,
         );
     }
-    let untracked = snapshot.untracked();
+    let untracked = filtered.untracked();
     if !untracked.is_empty() {
-        let held = untracked.iter().map(|holder| holder.gpus).sum();
+        let held = snapshot.untracked.iter().map(|pod| pod.gpus).sum();
         let pods = Queue {
-            name: "Untracked".to_string(),
+            name: "Outside Kueue".to_string(),
             quota: snapshot.capacity.max(held),
             used: held,
             ..Queue::default()
         };
         branch(context, &pods, &untracked, app, now, p, &mut lines);
     }
-    let waiting = snapshot.waiting();
+    let waiting = filtered.waiting();
     if !waiting.is_empty() {
         let key = format!("tree-{context}-waiting");
         let open = !app.kueue_toggled.contains(&key);
@@ -336,7 +475,13 @@ fn queues(context: &str, snapshot: &Snapshot, app: &App, now: i64, p: &Paint) ->
                 note: String::new(),
                 tags: Vec::new(),
                 meter: None,
-                amount: gpus(waiting.iter().map(|workload| workload.gpus).sum()),
+                amount: gpus(
+                    snapshot
+                        .waiting()
+                        .iter()
+                        .map(|workload| workload.gpus)
+                        .sum(),
+                ),
                 since: None,
             },
             now,
@@ -368,8 +513,7 @@ fn branch(
     let open = !app.kueue_toggled.contains(&key);
     let mut parts: Vec<(f32, Color)> = holders
         .iter()
-        .enumerate()
-        .map(|(at, holder)| (holder.gpus as f32 / span, series(at)))
+        .map(|holder| (holder.gpus as f32 / span, series(holder.namespace)))
         .collect();
     let held: u64 = holders.iter().map(|holder| holder.gpus).sum();
     if queue.used > held {
@@ -402,20 +546,23 @@ fn branch(
     if !open {
         return;
     }
-    for (at, holder) in holders.iter().enumerate() {
+    for holder in holders {
         let key = format!("{key}-{}", holder.namespace);
-        let open = app.kueue_toggled.contains(&key);
+        let open = app.kueue_toggled.contains(&key) != !app.kueue_search.text.trim().is_empty();
         lines.push(node(
             Node {
                 key: key.clone(),
                 depth: 1,
                 open: Some(open),
-                swatch: Some(series(at)),
+                swatch: Some(series(holder.namespace)),
                 label: holder.namespace.to_string(),
                 mono: true,
                 note: holder.summary(),
                 tags: Vec::new(),
-                meter: Some(meter(&[(holder.gpus as f32 / span, series(at))], p)),
+                meter: Some(meter(
+                    &[(holder.gpus as f32 / span, series(holder.namespace))],
+                    p,
+                )),
                 amount: gpus(holder.gpus),
                 since: Some(holder.since),
             },

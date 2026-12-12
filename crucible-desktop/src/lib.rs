@@ -570,6 +570,7 @@ pub struct App {
     kueue_seen: u64,
     kueue_sent: Option<Vec<String>>,
     pub kueue_picking: bool,
+    pub kueue_search: TextEdit,
     pub kueue_toggled: std::collections::HashSet<String>,
     /// The approvals each profile was last seen waiting on, to say when they grow.
     approvals_known: HashMap<String, usize>,

@@ -62,6 +62,54 @@ pub struct Snapshot {
     pub workloads: Vec<Workload>,
     pub untracked: Vec<Workload>,
     pub capacity: u64,
+    pub hardware: Vec<GpuNode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Readiness {
+    Ready,
+    NotReady,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuNode {
+    pub name: String,
+    pub model: Option<String>,
+    pub memory_mib: Option<u64>,
+    pub instance: Option<String>,
+    pub driver: Option<String>,
+    pub allocatable: u64,
+    pub capacity: Option<u64>,
+    pub readiness: Readiness,
+    pub cordoned: bool,
+    pub network: NodeNetwork,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeNetwork {
+    pub internal_ips: Vec<String>,
+    pub region: Option<String>,
+    pub zone: Option<String>,
+    pub fabric: Option<String>,
+    pub leaf_group: Option<String>,
+    pub rack: Option<String>,
+    pub speed: Option<String>,
+    pub rdma: Option<ResourceCapacity>,
+    pub links: Vec<NetworkLink>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceCapacity {
+    pub allocatable: Option<u64>,
+    pub capacity: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkLink {
+    pub interface: String,
+    pub switch: String,
+    pub port: Option<String>,
 }
 
 /// What a cluster served: its ClusterQueues, Workloads, Pods and Nodes.
@@ -195,6 +243,79 @@ pub fn offers_gpus(node: &Value) -> bool {
     count(&node["status"]["allocatable"][GPU]) > 0
 }
 
+fn gpu_node(node: &Value) -> Option<GpuNode> {
+    let allocatable = count(&node["status"]["allocatable"][GPU]);
+    let capacity = node["status"]["capacity"].get(GPU).map(count);
+    if allocatable == 0 && capacity.unwrap_or_default() == 0 {
+        return None;
+    }
+    let label = |keys: &[&str]| {
+        keys.iter().find_map(|key| {
+            word(node, &["metadata", "labels", key]).filter(|value| !value.is_empty())
+        })
+    };
+    let readiness = items(node, &["status", "conditions"])
+        .find(|condition| condition["type"] == "Ready")
+        .and_then(|condition| condition["status"].as_str());
+    let rdma_allocatable = node["status"]["allocatable"].get("rdma/ib").map(count);
+    let rdma_capacity = node["status"]["capacity"].get("rdma/ib").map(count);
+    let links = node["metadata"]["labels"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| {
+            let interface = key
+                .strip_prefix("ib.coreweave.cloud/neighbors.current.")?
+                .strip_suffix(".device")?;
+            let switch = value.as_str().filter(|value| !value.is_empty())?;
+            Some(NetworkLink {
+                interface: interface.to_string(),
+                switch: switch.to_string(),
+                port: label(&[&format!(
+                    "ib.coreweave.cloud/neighbors.current.{interface}.port-name"
+                )]),
+            })
+        })
+        .collect();
+    Some(GpuNode {
+        name: word(node, &["metadata", "name"]).unwrap_or_default(),
+        model: label(&["nvidia.com/gpu.product", "gpu.nvidia.com/model"]),
+        memory_mib: label(&["nvidia.com/gpu.memory"]).and_then(|value| value.parse().ok()),
+        instance: label(&["node.kubernetes.io/instance-type"]),
+        driver: label(&[
+            "nvidia.com/cuda.driver-version.full",
+            "gpu.coreweave.cloud/driver-version",
+        ]),
+        allocatable,
+        capacity,
+        readiness: match readiness {
+            Some("True") => Readiness::Ready,
+            Some("False") => Readiness::NotReady,
+            _ => Readiness::Unknown,
+        },
+        cordoned: node["spec"]["unschedulable"].as_bool().unwrap_or_default(),
+        network: NodeNetwork {
+            internal_ips: items(node, &["status", "addresses"])
+                .filter(|address| address["type"] == "InternalIP")
+                .filter_map(|address| word(address, &["address"]))
+                .collect(),
+            region: label(&["topology.kubernetes.io/region"]),
+            zone: label(&["topology.kubernetes.io/zone"]),
+            fabric: label(&["ib.coreweave.cloud/fabric"]),
+            leaf_group: label(&["ib.coreweave.cloud/leafgroup"]),
+            rack: label(&["ds.coreweave.com/physical-topology.rack-name"]),
+            speed: label(&["ib.coreweave.cloud/speed.current"]),
+            rdma: (rdma_allocatable.is_some() || rdma_capacity.is_some()).then_some(
+                ResourceCapacity {
+                    allocatable: rdma_allocatable,
+                    capacity: rdma_capacity,
+                },
+            ),
+            links,
+        },
+    })
+}
+
 fn owners(object: &Value) -> impl Iterator<Item = &str> {
     items(object, &["metadata", "ownerReferences"]).filter_map(|owner| owner["uid"].as_str())
 }
@@ -274,11 +395,39 @@ impl Snapshot {
                 .iter()
                 .map(|node| count(&node["status"]["allocatable"][GPU]))
                 .sum(),
+            hardware: served.nodes.iter().filter_map(gpu_node).collect(),
         };
         snapshot.queues.retain(|queue| queue.quota > 0);
         snapshot.queues.sort_by(|a, b| a.name.cmp(&b.name));
         snapshot.workloads.retain(|workload| workload.gpus > 0);
+        snapshot.hardware.sort_by(|a, b| a.name.cmp(&b.name));
         snapshot
+    }
+
+    pub fn filtered(&self, query: &str) -> Snapshot {
+        let mut shown = self.clone();
+        let queues: Vec<_> = self
+            .queues
+            .iter()
+            .filter(|queue| {
+                matches(
+                    query,
+                    &[&queue.name, queue.cohort.as_deref().unwrap_or_default()],
+                )
+            })
+            .map(|queue| queue.name.as_str())
+            .collect();
+        shown.workloads.retain(|workload| {
+            queues.contains(&workload.queue.as_str()) || workload.matches(query)
+        });
+        shown.untracked.retain(|workload| workload.matches(query));
+        shown.queues.retain(|queue| {
+            queues.contains(&queue.name.as_str())
+                || shown.workloads.iter().any(|workload| {
+                    workload.state == State::Admitted && workload.queue == queue.name
+                })
+        });
+        shown
     }
 
     pub fn holders(&self, queue: &str) -> Vec<Holder<'_>> {
@@ -304,7 +453,28 @@ impl Snapshot {
     }
 }
 
+fn matches(query: &str, fields: &[&str]) -> bool {
+    let fields: Vec<_> = fields.iter().map(|field| field.to_lowercase()).collect();
+    query.split_whitespace().all(|word| {
+        let word = word.to_lowercase();
+        fields.iter().any(|field| field.contains(&word))
+    })
+}
+
 impl Workload {
+    fn matches(&self, query: &str) -> bool {
+        matches(
+            query,
+            &[
+                &self.namespace,
+                &self.name,
+                &self.kind,
+                &self.queue,
+                self.flavor.as_deref().unwrap_or_default(),
+            ],
+        )
+    }
+
     pub fn label(&self) -> &str {
         self.name.split("-x-").next().unwrap_or(&self.name)
     }
@@ -378,7 +548,7 @@ impl crate::App {
 
 #[cfg(test)]
 mod tests {
-    use crate::kueue::{Queue, Served, Snapshot, State, short};
+    use crate::kueue::{Queue, Readiness, Served, Snapshot, State, short};
 
     const READING: &str = r#"{"items":[
       {"kind":"ClusterQueue","metadata":{"name":"train"},
@@ -567,6 +737,131 @@ mod tests {
     #[test]
     fn a_cluster_with_nothing_reads_as_empty() {
         assert_eq!(Snapshot::of(&Served::default()), Snapshot::default());
+    }
+
+    #[test]
+    fn hardware_preserves_capacity_gaps_and_unknown_or_unavailable_nodes() {
+        let served = Served {
+            nodes: vec![
+                serde_json::json!({
+                    "metadata": {"name": "gpu-a", "labels": {
+                        "nvidia.com/gpu.product": "NVIDIA-H200",
+                        "nvidia.com/gpu.memory": "143771",
+                        "node.kubernetes.io/instance-type": "gd-8xh200ib-i128",
+                        "topology.kubernetes.io/region": "US-EAST-04",
+                        "topology.kubernetes.io/zone": "18",
+                        "ib.coreweave.cloud/fabric": "US-EAST-04A-FAB16",
+                        "ib.coreweave.cloud/leafgroup": "11",
+                        "ib.coreweave.cloud/speed.current": "3200G",
+                        "ds.coreweave.com/physical-topology.rack-name": "rack-18",
+                        "ib.coreweave.cloud/neighbors.current.ibp0.device": "L11.3",
+                        "ib.coreweave.cloud/neighbors.current.ibp0.port-name": "2-1",
+                        "ib.coreweave.cloud/neighbors.expected.ibp1.device": "L11.2",
+                        "nvidia.com/cuda.driver-version.full": "580.126.09"
+                    }},
+                    "spec": {"unschedulable": true},
+                    "status": {
+                        "capacity": {"nvidia.com/gpu": "8", "rdma/ib": "64"},
+                        "allocatable": {"nvidia.com/gpu": "7", "rdma/ib": "0"},
+                        "addresses": [
+                            {"type": "InternalIP", "address": "10.0.0.1"},
+                            {"type": "InternalIP", "address": "fd00::1"},
+                            {"type": "Hostname", "address": "gpu-a"}
+                        ],
+                        "conditions": [{"type": "Ready", "status": "True"}]
+                    }
+                }),
+                serde_json::json!({
+                    "metadata": {"name": "gpu-b", "labels": {
+                        "gpu.nvidia.com/model": "H200",
+                        "gpu.coreweave.cloud/driver-version": "580.126.09"
+                    }},
+                    "status": {
+                        "capacity": {"nvidia.com/gpu": "8"},
+                        "allocatable": {"nvidia.com/gpu": "0"},
+                        "conditions": [{"type": "Ready", "status": "False"}]
+                    }
+                }),
+                serde_json::json!({
+                    "metadata": {"name": "gpu-c"},
+                    "status": {"allocatable": {"nvidia.com/gpu": "4"}}
+                }),
+                serde_json::json!({
+                    "metadata": {"name": "cpu"},
+                    "status": {"capacity": {"cpu": "64"}}
+                }),
+            ],
+            ..Served::default()
+        };
+        let snapshot = Snapshot::of(&served);
+        assert_eq!(snapshot.capacity, 11);
+        assert_eq!(snapshot.hardware.len(), 3);
+        let first = &snapshot.hardware[0];
+        assert_eq!(first.name, "gpu-a");
+        assert_eq!(first.model.as_deref(), Some("NVIDIA-H200"));
+        assert_eq!(first.memory_mib, Some(143771));
+        assert_eq!(first.instance.as_deref(), Some("gd-8xh200ib-i128"));
+        assert_eq!(first.network.zone.as_deref(), Some("18"));
+        assert_eq!(first.network.region.as_deref(), Some("US-EAST-04"));
+        assert_eq!(first.network.fabric.as_deref(), Some("US-EAST-04A-FAB16"));
+        assert_eq!(first.network.leaf_group.as_deref(), Some("11"));
+        assert_eq!(first.network.speed.as_deref(), Some("3200G"));
+        assert_eq!(first.network.rack.as_deref(), Some("rack-18"));
+        assert_eq!(first.network.internal_ips, ["10.0.0.1", "fd00::1"]);
+        let rdma = first.network.rdma.as_ref().unwrap();
+        assert_eq!(rdma.allocatable, Some(0));
+        assert_eq!(rdma.capacity, Some(64));
+        assert_eq!(first.network.links.len(), 1);
+        assert_eq!(first.network.links[0].interface, "ibp0");
+        assert_eq!(first.network.links[0].switch, "L11.3");
+        assert_eq!(first.network.links[0].port.as_deref(), Some("2-1"));
+        assert_eq!(first.capacity, Some(8));
+        assert_eq!(first.allocatable, 7);
+        assert_eq!(first.readiness, Readiness::Ready);
+        assert!(first.cordoned);
+        let second = &snapshot.hardware[1];
+        assert_eq!(second.model.as_deref(), Some("H200"));
+        assert_eq!(second.driver, first.driver);
+        assert_eq!(second.memory_mib, None);
+        assert_eq!(second.readiness, Readiness::NotReady);
+        let third = &snapshot.hardware[2];
+        assert_eq!(third.readiness, Readiness::Unknown);
+        assert_eq!(third.model, None);
+        assert_eq!(third.capacity, None);
+        assert!(third.network.internal_ips.is_empty());
+        assert!(third.network.links.is_empty());
+        assert_eq!(third.network.rdma, None);
+        assert_eq!(third.network.fabric, None);
+        assert_eq!(
+            snapshot.filtered("no matching workloads").hardware,
+            snapshot.hardware
+        );
+    }
+
+    #[test]
+    fn searching_workloads_keeps_cluster_totals_and_matches_across_fields() {
+        let snapshot = reading();
+        let shown = snapshot.filtered("TEAM-A serve A100");
+        assert_eq!(shown.capacity, snapshot.capacity);
+        assert_eq!(shown.queues, snapshot.queues);
+        assert_eq!(shown.holders("train")[0].gpus, 4);
+        assert_eq!(shown.workloads.len(), 2);
+        assert!(shown.waiting().is_empty());
+        assert!(snapshot.filtered("not-a-workload").queues.is_empty());
+        assert_eq!(snapshot.filtered("   "), snapshot);
+        assert_eq!(
+            snapshot.filtered("train").holders("train"),
+            snapshot.holders("train")
+        );
+        assert_eq!(snapshot.filtered("job-wait").waiting()[0].gpus, 8);
+        let pod = &snapshot.untracked[0];
+        assert!(
+            snapshot
+                .filtered(&pod.name)
+                .untracked
+                .iter()
+                .any(|found| found.name == pod.name)
+        );
     }
 
     #[test]
