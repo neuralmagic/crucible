@@ -146,6 +146,16 @@ impl App {
             .then_some(tag.as_str())
     }
 
+    pub fn controller_update(&self) -> Option<&str> {
+        if cfg!(target_arch = "wasm32") || self.backend != crate::Backend::Controller {
+            return None;
+        }
+        let controller = self.remote.admin.version.as_ref()?.as_ref().ok()?;
+        (crate::version::beside(&controller.version, crate::version::APP)
+            == Some(Ordering::Greater))
+        .then_some(controller.version.as_str())
+    }
+
     pub fn release(&self) -> &Check {
         &self.release
     }

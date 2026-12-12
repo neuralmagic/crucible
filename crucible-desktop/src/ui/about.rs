@@ -1,6 +1,6 @@
 //! Settings' About rows: the app's version, the controller's beside it, and the newest release.
 
-use rune::{El, row, text};
+use rune::{El, col, row, text};
 use rune_kit::{Button, ButtonVariant, Switch};
 
 use crate::ui::settings::setting_row;
@@ -86,4 +86,46 @@ pub(crate) fn rows(app: &App, p: &Paint) -> Vec<El> {
         p,
     ));
     rows
+}
+
+pub(crate) fn update_notice(app: &App, p: &Paint) -> Option<El> {
+    let controller = app.controller_update()?;
+    Some(
+        col()
+            .key("controller-update-notice")
+            .role("status")
+            .mx(10.0)
+            .my(8.0)
+            .padding(12.0)
+            .gap(6.0)
+            .radius(p.k.radius.md)
+            .fill(p.c.layer_02)
+            .border(p.hair, p.c.border_base)
+            .child(
+                text("Update recommended")
+                    .font(p.k.ty.ui_medium)
+                    .color(p.c.text_base),
+            )
+            .child(
+                text(format!(
+                    "Your app: {}\nController: {controller}",
+                    version::APP
+                ))
+                .font(p.k.ty.small)
+                .color(p.c.text_muted)
+                .wrap(),
+            )
+            .child(
+                Button::new("View downloads")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(|app: &mut App| {
+                        app.editor_error = crate::editor::open_url(
+                            "https://github.com/neuralmagic/crucible/releases",
+                        )
+                        .err();
+                    })
+                    .build(p.k)
+                    .key("controller-update-download"),
+            ),
+    )
 }
