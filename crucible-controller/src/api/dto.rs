@@ -1355,6 +1355,7 @@ mod tests {
     #[test]
     fn playbook_dto_field_spellings_are_the_wire_contract() {
         let dto = crate::playbooks::api::registry::PlaybookDto {
+            tags: Vec::new(),
             owner: "team:platform-administrators".to_string(),
             actions: vec![
                 crate::authz::action::Verb::Read,
