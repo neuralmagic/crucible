@@ -100,6 +100,46 @@ fn detail(decision: &crux::dto::Decision, app: &App, p: &Paint) -> El {
             p,
         ));
     }
+    for input in &decision.inputs {
+        for (index, file) in input.files.iter().enumerate() {
+            let evidence = file.clone();
+            let id = decision.id.clone();
+            let task = input.task.clone();
+            body = body.child(card(
+                &format!("evidence-{}-{index}", input.task),
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .center_y()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .gap(4.0)
+                            .child(
+                                text(file.path.clone())
+                                    .font(p.k.ty.ui_medium)
+                                    .color(p.c.text_base),
+                            )
+                            .child(
+                                text(format!("{} · {}", input.task, file.media_type))
+                                    .font(p.k.ty.small)
+                                    .color(p.c.text_muted),
+                            ),
+                    )
+                    .child(
+                        Button::new("View artifact")
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(move |app: &mut App| app.open_evidence(&id, &task, &evidence))
+                            .build(p.k)
+                            .key(format!("evidence-open-{}-{index}", input.task)),
+                    ),
+                p,
+            ));
+        }
+    }
+    if let Some(Err(error)) = &app.artifacts.saved {
+        body = body.child(text(error.clone()).font(p.k.ty.small).color(p.fail).wrap());
+    }
     body = body.child(card("decision-answer", answer(decision, app, p), p));
     let scroller = col()
         .key("decision-scroll")

@@ -470,3 +470,16 @@ Favorites are personal to this desktop, profile, and signed-in account. Use Favo
 on a library card or overview, then the Favorites filter to find saved playbooks
 and drafts. Favorites combine with search, owner, type, and tag filters; entries
 remain visible only while the controller allows the account to read them.
+
+## Artifact viewer
+
+The Files pane previews captured HTML, images, Markdown, diffs and JSON. The viewer identifies
+the producing run, file type and byte size. Expand opens a full-window reader; Back or Escape
+returns to the previous view. Images support Fit and a scrollable Actual size view. Save as
+writes the original bytes through the desktop save dialog, without changing the captured file.
+Decision attachments open in the same viewer beside the review workflow.
+
+HTML preview uses an isolated WebKit surface on macOS, with inline scripts allowed and network,
+controller credentials and native APIs unavailable. Linux and browser builds show HTML source.
+PNG, JPEG, GIF and WebP previews use Rune on all platforms; SVG files show source. Preview fetches retain the existing 8 MiB file limit;
+unsupported binary types can be saved from the viewer. Save as is available in desktop builds.

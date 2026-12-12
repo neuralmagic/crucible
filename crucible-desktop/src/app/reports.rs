@@ -336,6 +336,16 @@ impl App {
         {
             self.remote.file_diff.set_files(rune_kit::diff::parse(text));
         }
+        self.artifacts.run = file.as_ref().and_then(|file| {
+            let bytes = match file.body.as_ref().ok()? {
+                captured::Body::Text(text) => text.as_bytes(),
+                captured::Body::Binary(bytes) => bytes.as_slice(),
+            };
+            Some(
+                self.artifacts
+                    .document(&file.key, &format!("Run {}", file.run), bytes, None),
+            )
+        });
         self.remote.opened_file = file;
     }
 

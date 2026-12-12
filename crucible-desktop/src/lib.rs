@@ -8,6 +8,7 @@ mod afterglow;
 mod agent;
 mod apikeys;
 mod app;
+mod artifacts;
 #[cfg(test)]
 mod budget;
 mod captured;
@@ -518,6 +519,7 @@ pub struct App {
     /// The captured file the Files tab shows, by key; the first listed when none is picked.
     pub run_file: Option<String>,
     pub files_md_source: bool,
+    pub(crate) artifacts: artifacts::Viewer,
     /// The Report pane's report, controls, picked tabs and its table's sort, kept for the
     /// selection.
     pub report_shown: report::shown::Scoped<Selection>,
