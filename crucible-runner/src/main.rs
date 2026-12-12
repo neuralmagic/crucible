@@ -141,6 +141,39 @@ impl Dispatch for Commands {
                 .to_string(),
             );
         }
+        if matches!(
+            task.execution,
+            Some(crucible_contract::execution::Execution::Container { .. })
+        ) {
+            use crucible_contract::agent_servers::{
+                ENV_AGENT_SERVERS, LocalServer, Transport, decode,
+            };
+            let servers = match decode(&std::env::var(ENV_AGENT_SERVERS).unwrap_or_default()) {
+                Ok(servers) => servers,
+                Err(error) => {
+                    return Attempt::failed(
+                        0.0,
+                        format!(
+                            "container task {} cannot resolve host service declarations: {error}",
+                            task.name
+                        ),
+                    );
+                }
+            };
+            if servers
+                .iter()
+                .any(|server| matches!(server.transport, Transport::Local(LocalServer::Buildit(_))))
+            {
+                return Attempt::failed(
+                    0.0,
+                    crucible::plan::ir::execution::ExecutionRefused::Service {
+                        task: task.name.0.clone(),
+                        service: "buildit socket",
+                    }
+                    .to_string(),
+                );
+            }
+        }
         let buildit_socket = match task.task {
             TaskKind::Command { .. } | TaskKind::Evaluate { .. } => {
                 match buildit::serve_tasks(&self.buildit_socket) {

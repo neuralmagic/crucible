@@ -234,16 +234,53 @@ fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
     if matches!(
         task.execution,
         Some(crucible_contract::execution::Execution::Container { .. })
-    ) && !args.workflow_servers.is_empty()
-    {
-        return Attempt::failed(
-            0.0,
-            crate::plan::ir::execution::ExecutionRefused::Service {
-                task: task.name.0.clone(),
-                service: "workflow MCP servers",
+    ) {
+        use crucible_contract::agent_servers::{LocalServer, Transport};
+        let servers = match crate::openshell::agent_servers::AgentServers::from_env() {
+            Ok(servers) => servers,
+            Err(error) => {
+                return Attempt::failed(
+                    0.0,
+                    format!(
+                        "container task {} cannot resolve host service declarations: {error}",
+                        task.name
+                    ),
+                );
             }
-            .to_string(),
-        );
+        };
+        let service = if !args.workflow_servers.is_empty() {
+            Some("workflow MCP servers")
+        } else if servers.iter().any(|granted| {
+            matches!(
+                granted.server.transport,
+                Transport::Local(LocalServer::Git(_))
+            )
+        }) {
+            Some("GitHub")
+        } else if args.buildit_socket.is_some()
+            && servers.iter().any(|granted| {
+                matches!(
+                    granted.server.transport,
+                    Transport::Local(LocalServer::Buildit(_))
+                )
+            })
+        {
+            Some("buildit socket")
+        } else if crucible::openshell::kueue_tunnel::ProxyConfig::from_env().is_some() {
+            Some("Kueue tunnel")
+        } else {
+            None
+        };
+        if let Some(service) = service {
+            return Attempt::failed(
+                0.0,
+                crate::plan::ir::execution::ExecutionRefused::Service {
+                    task: task.name.0.clone(),
+                    service,
+                }
+                .to_string(),
+            );
+        }
     }
     let Job {
         attempt,

@@ -437,7 +437,59 @@ impl<'a> Source<'a> {
             })
     }
 
+    fn question_fields(&self, question: &Value, pointer: &str) -> Result<(), Error> {
+        let specific: &[&str] = match question.get("type").and_then(Value::as_str) {
+            Some("choice") => &["options", "multiple"],
+            Some("score") => &["levels"],
+            Some("pick") => &["source", "multiple"],
+            Some("dynamic_choice") => &["options_from"],
+            _ => &[],
+        };
+        let known: Vec<_> = ["type", "instructions", "drop"]
+            .into_iter()
+            .chain(specific.iter().copied())
+            .collect();
+        self.fields(question, pointer, &known)?;
+        for field in ["options", "levels"] {
+            if let Some(options) = question.get(field).and_then(Value::as_array) {
+                for (index, option) in options.iter().enumerate() {
+                    self.fields(
+                        option,
+                        &format!("{pointer}/{field}/{index}"),
+                        &["label", "description"],
+                    )?;
+                }
+            }
+        }
+        for field in ["source", "options_from"] {
+            if let Some(source) = question.get(field) {
+                self.fields(source, &format!("{pointer}/{field}"), &["task", "field"])?;
+            }
+        }
+        Ok(())
+    }
+
     fn task_fields(&self, task: &Value, pointer: &str) -> Result<(), Error> {
+        if let Some(decider) = task.get("decider") {
+            let known: &[&str] = match decider.get("kind").and_then(Value::as_str) {
+                Some("model") => &["kind", "min_confidence", "files"],
+                Some("output") => &["kind", "task"],
+                Some("human") => &["kind", "review"],
+                _ => &["kind"],
+            };
+            self.fields(decider, &format!("{pointer}/decider"), known)?;
+        }
+        if let Some(questions) = task.get("questions").and_then(Value::as_object) {
+            for (name, question) in questions {
+                self.question_fields(question, &format!("{pointer}/questions/{}", escape(name)))?;
+            }
+        }
+        if let Some(destination) = task.get("destination") {
+            self.fields(destination, &format!("{pointer}/destination"), &["slack"])?;
+            if let Some(slack) = destination.get("slack") {
+                self.fields(slack, &format!("{pointer}/destination/slack"), &[])?;
+            }
+        }
         if let Some(command) = task.get("command").filter(|value| value.is_object()) {
             self.fields(
                 command,
@@ -448,6 +500,7 @@ impl<'a> Source<'a> {
         if let Some(resources) = task
             .get("execution")
             .and_then(|value| value.get("resources"))
+            .filter(|value| !value.is_null())
         {
             self.fields(
                 resources,
@@ -496,7 +549,7 @@ impl<'a> Source<'a> {
                     &format!("{pointer}/execution/working_dir"),
                 )?;
             }
-            if let Some(resources) = execution.get("resources") {
+            if let Some(resources) = execution.get("resources").filter(|value| !value.is_null()) {
                 self.typed_field::<crucible_contract::execution::ResourceRequirements>(
                     resources,
                     &format!("{pointer}/execution/resources"),
@@ -653,6 +706,47 @@ mod tests {
             .unwrap();
         assert_eq!(error.diagnostic().pointer, "/task/0/loop/round");
         assert_eq!(error.diagnostic().suggestion.as_deref(), Some("rounds"));
+    }
+
+    #[test]
+    fn route_and_report_typos_are_located_before_they_can_be_ignored() {
+        for (task, pointer, suggestion) in [
+            (
+                json!({"name":"r", "kind":"route", "questions":{}, "decider":{"kind":"model", "min_confidence":0.8, "file":[]}}),
+                "/task/0/decider/file",
+                Some("files"),
+            ),
+            (
+                json!({"name":"r", "kind":"route", "questions":{"q":{"type":"noul", "instructions":"ok?", "drops":[]}}, "decider":{"kind":"human"}}),
+                "/task/0/questions/q/drops",
+                Some("drop"),
+            ),
+            (
+                json!({"name":"r", "kind":"route", "questions":{"q":{"type":"choice", "instructions":"which?", "options":[{"label":"yes", "descripton":"ok"}]}}, "decider":{"kind":"human"}}),
+                "/task/0/questions/q/options/0/descripton",
+                Some("description"),
+            ),
+            (
+                json!({"name":"r", "kind":"report", "destination":{"slack":{"url":"refused"}}, "template":"report.md"}),
+                "/task/0/destination/slack/url",
+                None,
+            ),
+        ] {
+            let source = json!({"type":"playbook", "task":[task]});
+            let error = parse(&source.to_string(), Path::new("workflow.json"))
+                .err()
+                .unwrap();
+            assert_eq!(error.diagnostic().pointer, pointer);
+            assert_eq!(error.diagnostic().suggestion.as_deref(), suggestion);
+        }
+    }
+
+    #[test]
+    fn optional_execution_resources_accept_null() {
+        let mut task = command("a");
+        task["execution"] = json!({"kind":"process", "resources":null});
+        let source = json!({"type":"playbook", "task":[task]});
+        assert!(parse(&source.to_string(), Path::new("workflow.json")).is_ok());
     }
 
     #[test]

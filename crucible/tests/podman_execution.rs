@@ -111,7 +111,7 @@ with open(os.environ['PODMAN_TEST_LOG'], 'a') as log:
     log.write(json.dumps(record) + '\n')
 case = os.environ.get('PODMAN_TEST_CASE', '')
 if args[0] == 'info':
-    print(json.dumps({'cgroupVersion':'v2', 'cgroupControllers':[] if case == 'no-controller' else ['cpu','memory'], 'security':{'rootless':False}}))
+    print(json.dumps({'cgroupVersion':'v2', 'cgroupControllers':None if case == 'null-controllers' else [] if case == 'no-controller' else ['cpu','memory'], 'security':{'rootless':False}}))
 elif args[0] == 'create':
     if case == 'create-fails': sys.exit(125)
     print('container-id')
@@ -123,6 +123,8 @@ elif args[0] == 'start':
         print(json.dumps({'pass':True, 'secret':os.environ['PODMAN_SECRET']}))
     else:
         print('{"pass":true,"score":7}')
+elif args[0] == 'rm' and case == 'cleanup-fails':
+    sys.exit(125)
 elif args[0] not in ['cp','rm']:
     sys.exit(64)
 "#).unwrap();
@@ -136,7 +138,14 @@ fn fake_launch(dir: &Path, case: &str) -> (Output, Vec<Value>) {
     let paths = std::iter::once(bin)
         .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))
         .collect::<Vec<_>>();
-    let output = launch(dir)
+    let mut command = launch(dir);
+    if case == "tunnel" {
+        command
+            .env("CRUCIBLE_KUEUE_TUNNEL_TRUST_DOMAIN", "test.invalid")
+            .env("CRUCIBLE_LOOP_SPIFFE_SOCKET", "/missing/test-spiffe.sock")
+            .env("HOSTNAME", "test-container-run");
+    }
+    let output = command
         .env("PATH", std::env::join_paths(paths).unwrap())
         .env("PODMAN_TEST_LOG", &log)
         .env("PODMAN_TEST_CASE", case)
@@ -340,5 +349,102 @@ fn container_environment_values_are_masked_in_streams_results_and_session_eviden
     assert!(
         events.iter().any(|event| event["kind"] == "task_output"
             && event.to_string().contains("plain [REDACTED]"))
+    );
+}
+
+#[test]
+fn absent_controllers_only_refuse_tasks_that_declare_limits() {
+    for limits in [false, true] {
+        let mut task = task();
+        if !limits {
+            task["execution"]
+                .as_object_mut()
+                .unwrap()
+                .remove("resources");
+        }
+        let dir = fixture(task);
+        let (output, calls) = fake_launch(dir.path(), "null-controllers");
+        if limits {
+            assert!(!output.status.success());
+            assert_eq!(calls.len(), 1);
+            assert!(
+                result(&events(dir.path()))["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cgroup v2 cpu")
+            );
+        } else {
+            success(&output);
+        }
+    }
+}
+
+#[test]
+fn cleanup_failures_are_recorded_without_repeating_the_removal() {
+    let dir = fixture(task());
+    let (output, calls) = fake_launch(dir.path(), "cleanup-fails");
+    assert!(!output.status.success());
+    assert_eq!(
+        calls.iter().filter(|call| call["args"][0] == "rm").count(),
+        1
+    );
+    assert!(
+        result(&events(dir.path()))["note"]
+            .as_str()
+            .unwrap()
+            .contains("could not be removed")
+    );
+}
+
+#[test]
+fn transport_named_images_are_passed_to_podman_as_registry_references() {
+    for (source, reference) in [
+        (
+            "docker-archive:payload.tar",
+            "docker://docker.io/library/docker-archive:payload.tar",
+        ),
+        (
+            "docker-archive:5000/payload.tar",
+            "docker://docker-archive:5000/payload.tar:latest",
+        ),
+    ] {
+        let mut task = task();
+        task["execution"]["image"] = json!(source);
+        let dir = fixture(task);
+        let (output, calls) = fake_launch(dir.path(), "");
+        success(&output);
+        let create = calls
+            .iter()
+            .find(|call| call["args"][0] == "create")
+            .unwrap();
+        assert!(
+            create["args"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(reference))
+        );
+        assert!(!create["args"].as_array().unwrap().contains(&json!(source)));
+    }
+}
+
+#[test]
+fn configured_host_tunnels_are_refused_before_podman_or_transport_retries() {
+    let dir = fixture(task());
+    let (output, calls) = fake_launch(dir.path(), "tunnel");
+    assert!(!output.status.success());
+    assert!(calls.is_empty());
+    let events = events(dir.path());
+    assert!(
+        result(&events)["note"]
+            .as_str()
+            .unwrap()
+            .contains("Kueue tunnel")
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["kind"] == "task_result")
+            .count(),
+        1
     );
 }

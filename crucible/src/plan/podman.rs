@@ -35,6 +35,8 @@ pub enum Error {
     NoResult { operation: &'static str },
     #[error("container execution requires a command or evaluate task")]
     TaskKind,
+    #[error("cannot resolve the container registry image: {0}")]
+    Image(#[from] crucible_contract::execution::ImageError),
     #[error("Podman requires a UTF-8 workspace path without commas for its bind mount")]
     MountPath,
     #[error("execution.working_dir must resolve inside the mounted workspace")]
@@ -71,7 +73,7 @@ pub enum Error {
 struct Host {
     cgroup_version: String,
     #[serde(default)]
-    cgroup_controllers: Vec<String>,
+    cgroup_controllers: Option<Vec<String>>,
     security: Security,
 }
 
@@ -107,6 +109,7 @@ impl Container {
         if !self.cleanup {
             return Ok(());
         }
+        self.cleanup = false;
         let mut command = crate::podman::command();
         command.args(["rm", "--force", "--ignore", "--time", "0", &self.name]);
         control(&mut command, "remove", Some(after(Duration::from_secs(10)))).map_err(
@@ -115,7 +118,6 @@ impl Container {
                 source: Box::new(source),
             },
         )?;
-        self.cleanup = false;
         Ok(())
     }
 }
@@ -137,12 +139,20 @@ fn after(duration: Duration) -> Deadline {
     }
 }
 
+fn check_deadline(deadline: Option<Deadline>, operation: &'static str) -> Result<(), Error> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline.at) {
+        return Err(Error::OperationTimeout { operation });
+    }
+    Ok(())
+}
+
 fn control(
     command: &mut Command,
     operation: &'static str,
     deadline: Option<Deadline>,
 ) -> Result<Captured, Error> {
     let deadline = deadline.or_else(|| Some(after(Duration::from_secs(60))));
+    check_deadline(deadline, operation)?;
     match run_echoed(command, deadline, "podman", std::io::sink(), |_| {})
         .map_err(|source| Error::Io { operation, source })?
     {
@@ -182,6 +192,7 @@ fn resources(command: &mut Command, execution: &Execution, host: &Host) -> Resul
                 || !host
                     .cgroup_controllers
                     .iter()
+                    .flatten()
                     .any(|name| name == controller))
         {
             return Err(Error::Controller {
@@ -351,7 +362,7 @@ fn execute(
     create
         .arg("--entrypoint")
         .arg(entrypoint)
-        .arg(image.as_str());
+        .arg(format!("docker://{}", image.registry_reference()?));
     match spec {
         CommandSpec::Shell(script) => {
             create.args(["-c", script]);
@@ -370,6 +381,7 @@ fn execute(
     control(&mut copy, "copy inputs", invocation.deadline)?;
     let mut start = crate::podman::command();
     start.args(["start", "--attach", "--sig-proxy=true", &container.name]);
+    check_deadline(invocation.deadline, "start")?;
     run_redacted(
         &mut start,
         invocation.deadline,
@@ -382,4 +394,26 @@ fn execute(
         operation: "start",
         source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::plan::podman::{Error, after, control};
+
+    #[test]
+    fn expired_control_deadlines_never_spawn_the_command() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("started");
+        let mut command = std::process::Command::new("touch");
+        command.arg(&marker);
+        assert!(matches!(
+            control(
+                &mut command,
+                "start",
+                Some(after(std::time::Duration::ZERO))
+            ),
+            Err(Error::OperationTimeout { operation: "start" })
+        ));
+        assert!(!marker.exists());
+    }
 }

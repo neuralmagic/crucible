@@ -30,6 +30,13 @@ impl ContainerImage {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    pub fn registry_reference(&self) -> Result<String, ImageError> {
+        self.0
+            .parse::<oci_spec::distribution::Reference>()
+            .map(|reference| reference.whole())
+            .map_err(ImageError::InvalidImage)
+    }
 }
 
 impl TryFrom<String> for ContainerImage {
@@ -237,6 +244,26 @@ mod tests {
             let parsed: ContainerImage = serde_json::from_value(image.clone().into()).unwrap();
             assert_eq!(parsed.as_str(), image);
             assert_eq!(serde_json::to_value(parsed).unwrap(), image);
+        }
+    }
+
+    #[test]
+    fn transport_named_repositories_are_qualified_as_registry_images() {
+        for name in [
+            "docker-archive",
+            "oci-archive",
+            "oci",
+            "dir",
+            "docker-daemon",
+            "containers-storage",
+            "sif",
+            "docker",
+        ] {
+            let image = ContainerImage::try_from(format!("{name}:payload.tar")).unwrap();
+            assert_eq!(
+                image.registry_reference().unwrap(),
+                format!("docker.io/library/{name}:payload.tar")
+            );
         }
     }
 

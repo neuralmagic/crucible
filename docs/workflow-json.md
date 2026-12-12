@@ -123,7 +123,9 @@ with a tag or digest. Execution and workspace isolation remain independent.
 The local runner executes container tasks through Podman. Install the Podman CLI and start
 its service or Linux VM before running the playbook. It uses the configured Podman connection;
 `OPENSHELL_PODMAN_SOCKET` selects the same Unix socket used by the OpenShell gateway when set.
-The workspace must be accessible at the same host path on the Podman server, as it is under
+Unqualified image names resolve on Docker Hub (`library/` for a single-component name);
+use a fully qualified reference for another registry. Images are always treated as registry references, never local archive or directory
+transports. The workspace must be accessible at the same host path on the Podman server, as it is under
 `/Users` with the standard macOS Podman machine.
 
 Each attempt gets its own container. The task workspace is mounted at `/workspace`, and the
@@ -137,7 +139,10 @@ Memory limits must be at least 6 MiB; additional swap is disabled. Scheduling re
 refused because this backend does not reserve capacity. Native process tasks still refuse
 resource requirements. Unsupported execution never falls back to a host command.
 
-The manifest's environment declarations still govern forwarded host variables. Container
+Use an edition-2 manifest to limit forwarded host variables. Edition-1 manifests and
+manifest-free execution retain the existing inherited-environment contract. All forwarded
+values are registered for redaction, which can also mask matching ordinary values in outputs.
+Container
 `PATH`, `HOME`, `LANG`, and `TMPDIR` come from the image unless explicitly declared by an
 edition-2 manifest. Forwarded values use a private environment file and are registered with
 the output redactor. Values containing line breaks, NUL bytes, or non-UTF-8 data are refused.
