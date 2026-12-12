@@ -72,6 +72,7 @@ impl Route {
             ["providers"] | ["teams", _, "providers"] => Route::Page(crate::Page::Providers),
             ["playbooks"] => Route::Page(crate::Page::Playbooks),
             ["blueprints"] => Route::Page(crate::Page::Blueprints),
+            ["clusters"] => Route::Page(crate::Page::Clusters),
             ["activity"] => Route::Page(crate::Page::Activity),
             ["issues"] | ["issues", _] => Route::Page(crate::Page::Issues),
             ["admin" | "policy"] => Route::Page(crate::Page::Admin),

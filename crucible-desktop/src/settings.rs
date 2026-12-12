@@ -291,6 +291,7 @@ pub struct Settings {
     /// The team each profile acts as (`team:<slug>`), by profile name.
     act_as: BTreeMap<String, String>,
     runs_range: BTreeMap<String, String>,
+    pub kube_contexts: Vec<String>,
     favorites: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     /// Where draft working copies are kept; `None` keeps them in the app's data directory.
     pub drafts_dir: Option<PathBuf>,
@@ -364,6 +365,8 @@ struct Config {
     act_as: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     runs_range: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    kube_contexts: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     favorites: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -460,6 +463,7 @@ impl Settings {
             profile: config.profile,
             act_as: config.act_as,
             runs_range: config.runs_range,
+            kube_contexts: config.kube_contexts,
             favorites: config.favorites,
             drafts_dir: config.drafts_dir.filter(|dir| dir.is_absolute()),
             drop_max_cost: config
@@ -689,6 +693,16 @@ impl Settings {
         }
     }
 
+    pub fn toggle_kube_context(&mut self, context: &str) {
+        match self.kube_contexts.iter().position(|known| known == context) {
+            Some(at) => {
+                self.kube_contexts.remove(at);
+            }
+            None => self.kube_contexts.push(context.to_string()),
+        }
+        self.save();
+    }
+
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
         self.save();
@@ -908,6 +922,7 @@ impl Settings {
             profile: self.profile.clone(),
             act_as: self.act_as.clone(),
             runs_range: self.runs_range.clone(),
+            kube_contexts: self.kube_contexts.clone(),
             favorites: self.favorites.clone(),
             profiles: self.profiles.clone(),
             drafts_dir: self.drafts_dir.clone(),
@@ -1295,6 +1310,28 @@ proxxy = "socks5://127.0.0.1:1080"
             "removing the profile in use forgets it"
         );
         assert!(!after.profiles().contains_key("jump"));
+    }
+
+    #[test]
+    fn watched_clusters_survive_switching_and_removing_controller_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut settings = Settings::load_from(path.clone());
+        settings
+            .set_profile_def(
+                "wdc",
+                &Profile {
+                    url: "https://wdc.example.com".to_string(),
+                    ..Profile::default()
+                },
+            )
+            .unwrap();
+        settings.toggle_kube_context("pirate");
+        settings.toggle_kube_context("wdc");
+        settings.use_profile("wdc");
+        settings.use_profile("default");
+        settings.remove_profile("wdc");
+        assert_eq!(Settings::load_from(path).kube_contexts, ["pirate", "wdc"]);
     }
 
     #[test]

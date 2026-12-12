@@ -8,6 +8,7 @@ mod agent;
 mod approvals;
 mod artifacts;
 mod blueprints;
+mod clusters;
 mod compare;
 mod data;
 mod decisions;
