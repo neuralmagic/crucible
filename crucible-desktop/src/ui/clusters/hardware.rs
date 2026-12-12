@@ -26,8 +26,25 @@ fn amount(allocatable: Option<u64>, capacity: Option<u64>) -> String {
 }
 
 fn rdma(node: &GpuNode) -> String {
-    if let Some(resource) = &node.network.rdma {
-        return format!("IB {}", amount(resource.allocatable, resource.capacity));
+    let rdma: Vec<_> = node
+        .network
+        .resources
+        .iter()
+        .filter(|resource| resource.name.starts_with("rdma/"))
+        .collect();
+    if !rdma.is_empty() {
+        let allocatable = rdma.iter().try_fold(0u64, |sum, resource| {
+            sum.checked_add(resource.capacity.allocatable?)
+        });
+        let capacity = rdma.iter().try_fold(0u64, |sum, resource| {
+            sum.checked_add(resource.capacity.capacity?)
+        });
+        let label = if rdma.len() == 1 && rdma[0].name == "rdma/ib" {
+            "IB"
+        } else {
+            "RDMA"
+        };
+        return format!("{label} {}", amount(allocatable, capacity));
     }
     let roce: Vec<_> = node
         .network
@@ -114,8 +131,9 @@ pub(crate) fn view(context: &str, snapshot: &Snapshot, app: &App, p: &Paint) -> 
             .child(muted(format!("{} GPU nodes", snapshot.hardware.len()), p))
             .child(el().grow(1.0)).child(controls))
         .child(body.key(if mapped { "hardware-map" } else { "hardware-inventory" }))
-        .children(snapshot.hardware.iter().filter(|node| app.kueue_toggled.contains(&node_key(context, node)))
-            .map(|node| details(node, p).key(format!("details-{}", node_key(context, node)))))
+        .children(snapshot.hardware.iter().filter(|node| app.kueue_toggled.contains(&node_key(context, node))
+            && !(mapped && node.network.fabric.is_none() && node.network.leaf_group.is_none()))
+            .map(|node| details(context, node, app, p).key(format!("details-{}", node_key(context, node)))))
         .child(muted("Node details update on Refresh. GPU and RDMA columns show allocatable / reported capacity.", p).wrap().key("hardware-footnote"))
 }
 
@@ -229,8 +247,13 @@ fn topology(context: &str, snapshot: &Snapshot, app: &App, p: &Paint) -> El {
             .or_insert_with(Vec::new)
             .push(node);
     }
-    let mut map = col().w_full().gap(12.0)
-        .child(muted("Reported fabric → leaf group / switches → GPU nodes. Select a node for interfaces and addresses.", p).wrap());
+    let mut map = col().w_full().gap(12.0);
+    if groups
+        .keys()
+        .any(|(fabric, group)| fabric.is_some() || group.is_some())
+    {
+        map = map.child(muted("Reported fabric → leaf group / switches → GPU nodes. Select a node for interfaces and addresses.", p).wrap());
+    }
     for ((fabric, group), nodes) in groups {
         if fabric.is_none() && group.is_none() {
             map = map.child(host::map(context, &nodes, app, p));
@@ -293,7 +316,7 @@ fn topology(context: &str, snapshot: &Snapshot, app: &App, p: &Paint) -> El {
     map
 }
 
-fn details(node: &GpuNode, p: &Paint) -> El {
+fn details(context: &str, node: &GpuNode, app: &App, p: &Paint) -> El {
     let network = &node.network;
     let value =
         |value: &Option<String>| value.clone().unwrap_or_else(|| "Not reported".to_string());
@@ -341,7 +364,7 @@ fn details(node: &GpuNode, p: &Paint) -> El {
                     )
                 }),
             ));
-    if network.links.is_empty() {
+    if network.links.is_empty() && !matches!(network.host, Ok(Some(_))) {
         pane = pane.child(muted("Switch connections not reported", p));
     } else {
         pane = pane.child(el().w_full().auto_fill_columns(220.0).gap(4.0).children(
@@ -358,5 +381,27 @@ fn details(node: &GpuNode, p: &Paint) -> El {
             }),
         ));
     }
-    pane.child(host::details(node, p))
+    pane.child(host::details(context, node, app, p))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::kueue::{Served, Snapshot};
+    use crate::ui::clusters::hardware::rdma;
+
+    #[test]
+    fn a_zero_legacy_ib_resource_does_not_hide_the_shared_rdma_pool() {
+        let served = Served {
+            nodes: vec![serde_json::json!({
+                "metadata": {"name": "a100-01"},
+                "status": {
+                    "capacity": {"nvidia.com/gpu": "8", "rdma/ib": "0", "rdma/rdma_shared_device_ib": "63"},
+                    "allocatable": {"nvidia.com/gpu": "8", "rdma/ib": "0", "rdma/rdma_shared_device_ib": "63"}
+                }
+            })],
+            ..Served::default()
+        };
+        let snapshot = Snapshot::of(&served);
+        assert_eq!(rdma(&snapshot.hardware[0]), "RDMA 63 / 63");
+    }
 }

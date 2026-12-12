@@ -15,9 +15,16 @@ pub enum LinkState {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum InterfaceKind {
+    Ethernet,
+    InfiniBand,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interface {
     pub name: String,
+    pub kind: InterfaceKind,
     pub state: LinkState,
     pub speed_mbps: Option<u64>,
     pub pci: Option<String>,
@@ -44,10 +51,18 @@ impl Inventory {
                 interfaces: items(state, &["status", "currentState", "interfaces"])
                     .filter(|interface| {
                         matches!(interface["type"].as_str(), Some("ethernet" | "infiniband"))
+                            && !(interface["state"] == "ignore"
+                                && interface["ethernet"].is_null()
+                                && interface["pci-address"].is_null())
                     })
                     .filter_map(|interface| {
                         Some(Interface {
                             name: word(interface, &["name"])?,
+                            kind: match interface["type"].as_str()? {
+                                "ethernet" => InterfaceKind::Ethernet,
+                                "infiniband" => InterfaceKind::InfiniBand,
+                                _ => return None,
+                            },
                             state: match interface["state"].as_str() {
                                 Some("up") => LinkState::Up,
                                 Some("down") => LinkState::Down,
@@ -67,7 +82,7 @@ impl Inventory {
 
 #[cfg(test)]
 mod tests {
-    use crate::kueue::network::{Inventory, LinkState};
+    use crate::kueue::network::{InterfaceKind, Inventory, LinkState};
 
     #[test]
     fn host_network_reports_keep_their_timestamp_and_never_invent_missing_link_data() {
@@ -80,7 +95,8 @@ mod tests {
                         {"name": "ens31f0np0", "type": "ethernet", "state": "up", "ethernet": {"speed": 400000}, "lldp": {"enabled": false}, "pci-address": "0000:ba:00.0"},
                         {"name": "ibo6", "type": "infiniband", "state": "down"},
                         {"name": "eth-unknown", "type": "ethernet", "ethernet": {"speed": 0}},
-                        {"name": "veth0", "type": "veth", "state": "up"}
+                        {"name": "veth0", "type": "veth", "state": "up"},
+                        {"name": "0100bb46b643465", "type": "ethernet", "state": "ignore"}
                     ]
                 }}
             })],
@@ -97,9 +113,11 @@ mod tests {
         assert_eq!(report.interfaces.len(), 3);
         assert_eq!(report.interfaces[0].speed_mbps, Some(400000));
         assert_eq!(report.interfaces[0].state, LinkState::Up);
+        assert_eq!(report.interfaces[0].kind, InterfaceKind::Ethernet);
         assert_eq!(report.interfaces[0].lldp, Some(false));
         assert_eq!(report.interfaces[0].pci.as_deref(), Some("0000:ba:00.0"));
         assert_eq!(report.interfaces[1].state, LinkState::Down);
+        assert_eq!(report.interfaces[1].kind, InterfaceKind::InfiniBand);
         assert_eq!(report.interfaces[1].speed_mbps, None);
         assert_eq!(report.interfaces[1].lldp, None);
         assert_eq!(report.interfaces[2].state, LinkState::Unknown);
