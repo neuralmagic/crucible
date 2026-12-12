@@ -1,25 +1,16 @@
-//! The Activity page's grouping: transitions by the local day they happened on, and the launch
+//! The Activity page's grouping: transitions by the UTC day they happened on, and the launch
 //! a transition's key names.
 
 use crux::dto::Event;
-use jiff::Timestamp;
-use jiff::tz::TimeZone;
 
-/// The day (`Nov 10`) and time (`13:05`) of `stamp` in `zone`.
-pub fn when(stamp: &str, zone: &TimeZone) -> Option<(String, String)> {
-    let at = stamp.parse::<Timestamp>().ok()?.to_zoned(zone.clone());
-    Some((
-        at.strftime("%b %-d").to_string(),
-        at.strftime("%H:%M").to_string(),
-    ))
-}
+use crate::stamp::day_and_time;
 
-/// `events` in the order given, split where the local day changes. One whose time does not read
+/// `events` in the order given, split where the UTC day changes. One whose time does not read
 /// goes under an empty day.
-pub fn by_day<'a>(events: &'a [Event], zone: &TimeZone) -> Vec<(String, Vec<(&'a Event, String)>)> {
+pub fn by_day(events: &[Event]) -> Vec<(String, Vec<(&Event, String)>)> {
     let mut days: Vec<(String, Vec<(&Event, String)>)> = Vec::new();
     for event in events {
-        let (day, time) = when(&event.ts, zone).unwrap_or_default();
+        let (day, time) = day_and_time(&event.ts).unwrap_or_default();
         match days.last_mut() {
             Some((last, rows)) if *last == day => rows.push((event, time)),
             _ => days.push((day, vec![(event, time)])),
@@ -42,9 +33,8 @@ pub fn playbook_of(key: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use crux::dto::Event;
-    use jiff::tz::TimeZone;
 
-    use crate::activity::{by_day, playbook_of, when};
+    use crate::activity::{by_day, playbook_of};
 
     fn event(ts: &str, key: &str) -> Event {
         Event {
@@ -58,15 +48,14 @@ mod tests {
     }
 
     #[test]
-    fn transitions_group_by_the_local_day_not_the_utc_one() {
-        let eastern = TimeZone::get("America/New_York").unwrap();
+    fn transitions_group_by_the_utc_day() {
         let events = [
             event("2026-11-10T18:01:39Z", "a"),
-            event("2026-11-10T05:30:00Z", "b"),
-            event("2026-11-10T04:59:00Z", "c"),
+            event("2026-11-10T00:30:00Z", "b"),
+            event("2026-11-09T18:59:07-05:00", "c"),
             event("not a time", "d"),
         ];
-        let days = by_day(&events, &eastern);
+        let days = by_day(&events);
         let shape: Vec<(&str, Vec<(&str, &str)>)> = days
             .iter()
             .map(|(day, rows)| {
@@ -81,14 +70,10 @@ mod tests {
         assert_eq!(
             shape,
             [
-                ("Nov 10", vec![("a", "13:01"), ("b", "00:30")]),
-                ("Nov 9", vec![("c", "23:59")]),
+                ("2026-11-10", vec![("a", "18:01:39Z"), ("b", "00:30:00Z")]),
+                ("2026-11-09", vec![("c", "23:59:07Z")]),
                 ("", vec![("d", "")]),
             ]
-        );
-        assert_eq!(
-            when("2026-11-10T18:01:39Z", &TimeZone::UTC),
-            Some(("Nov 10".to_string(), "18:01".to_string()))
         );
     }
 

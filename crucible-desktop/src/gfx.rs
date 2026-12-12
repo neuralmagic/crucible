@@ -1,5 +1,5 @@
 //! The compositor: each `El::effect` slot the view marks becomes one rune-fx layer, or one of
-//! the app's own passes: the molten logo and the CRT tube. The low byte
+//! the app's own passes: the molten logo, the CRT tube and the web-safe display. The low byte
 //! of the slot's mark names the effect, its `effect_data` carries a linear-light colour and one
 //! number, and its presented rect and corner radius are the shape.
 //!
@@ -10,7 +10,7 @@
 //! after a click or a window move. At rest the window draws nothing.
 
 #[cfg(not(any(feature = "hot", target_arch = "wasm32")))]
-mod crt;
+mod backdrop;
 #[cfg(not(any(feature = "hot", target_arch = "wasm32")))]
 mod molten;
 
@@ -41,6 +41,7 @@ pub const HALO: u32 = 8;
 pub const MOLTEN: u32 = 6;
 /// A CRT tube over the slot's backdrop. `data[0]` is 1 while its beam and hum should move.
 pub const CRT: u32 = 7;
+pub const WEBSAFE: u32 = 9;
 
 /// `color` as an effect slot's payload: linear-light RGB, then `value`.
 pub fn data(color: Color, value: f32) -> [f32; 4] {
@@ -98,12 +99,25 @@ fn layer(kind: u32, d: [f32; 4], shape: Shape, t: f32) -> Option<(FxLayer, bool)
 }
 
 #[cfg(not(any(feature = "hot", target_arch = "wasm32")))]
-#[derive(Default)]
 pub struct Gfx {
     fx: Option<FxRenderer>,
     molten: molten::Molten,
-    crt: crt::Crt,
+    crt: backdrop::Backdrop,
+    websafe: backdrop::Backdrop,
     moving: bool,
+}
+
+#[cfg(not(any(feature = "hot", target_arch = "wasm32")))]
+impl Default for Gfx {
+    fn default() -> Gfx {
+        Gfx {
+            fx: None,
+            molten: molten::Molten::default(),
+            crt: backdrop::Backdrop::crt(),
+            websafe: backdrop::Backdrop::websafe(),
+            moving: false,
+        }
+    }
 }
 
 #[cfg(not(any(feature = "hot", target_arch = "wasm32")))]
@@ -126,7 +140,7 @@ impl Compositor<App> for Gfx {
                 continue;
             }
             let kind = f.rt.marks.get(n).copied().unwrap_or(0) & 0xff;
-            if kind == MOLTEN || kind == CRT {
+            if kind == MOLTEN || kind == CRT || kind == WEBSAFE {
                 own.push((n as u32, kind));
                 if kind == MOLTEN {
                     lava = Some(molten::Ask {
@@ -134,7 +148,7 @@ impl Compositor<App> for Gfx {
                         live: i.uv[1] > 0.5,
                         screen: [i.uv[2], i.uv[3]],
                     });
-                } else {
+                } else if kind == CRT {
                     moving |= i.uv[0] > 0.5;
                 }
                 continue;
@@ -166,7 +180,7 @@ impl Compositor<App> for Gfx {
             moving |= self.molten.moving(ask, t);
         }
         self.moving = moving;
-        let (lava_gpu, tube) = (&mut self.molten, &mut self.crt);
+        let (lava_gpu, tube, websafe) = (&mut self.molten, &mut self.crt, &mut self.websafe);
         let fx = self
             .fx
             .get_or_insert_with(|| FxRenderer::new(device, f.format, FxOptions { dither: true }));
@@ -200,11 +214,16 @@ impl Compositor<App> for Gfx {
                     if *kind == MOLTEN {
                         lava_gpu.draw(device, pass, s.format, rect);
                     } else if let Some(backdrop) = s.backdrop {
-                        tube.draw(
+                        let shader = if *kind == CRT {
+                            &mut *tube
+                        } else {
+                            &mut *websafe
+                        };
+                        shader.draw(
                             device,
                             queue,
                             pass,
-                            crt::Slot {
+                            backdrop::Slot {
                                 backdrop,
                                 format: s.format,
                                 rect,

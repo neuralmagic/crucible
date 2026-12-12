@@ -97,11 +97,15 @@ pub(crate) fn sidebar(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         .center_y()
         .gap(6.0)
         .child(logo(app, p))
-        .child(
+        .child(if p.kitsch() {
+            text("Playbooks!")
+                .font(p.display(BRAND.italic()))
+                .color(p.fail)
+        } else {
             text("Playbooks")
                 .font(p.display(BRAND))
-                .color(p.c.text_base),
-        );
+                .color(p.c.text_base)
+        });
 
     let band = row()
         .key("title-band")

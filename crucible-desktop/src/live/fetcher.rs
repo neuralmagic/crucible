@@ -5,8 +5,8 @@ use crate::captured::Captured;
 use crate::live::action::Msg;
 use crate::live::calls;
 use crate::live::shape::{
-    agent_label, build_detail, captured, captured_files, clock, console, epoch, graph_fold,
-    identity, landed_label, owned, pin_label, typed_log, unix_now, unlaunched,
+    agent_label, build_detail, captured, captured_files, console, epoch, graph_fold, identity,
+    owned, pin_label, typed_log, unix_now, unlaunched,
 };
 use crate::live::{
     Base, DraftPack, Finished, Identity, LaunchStatus, LiveDetail, LiveDraft, LivePlaybook,
@@ -16,7 +16,7 @@ use crate::logline::LogLine;
 use crate::net::{Connection, Connector, Down, reaching, within};
 use crate::pack::PackFiles;
 use crate::session::RunFold;
-use jiff::tz::TimeZone;
+use crate::stamp;
 use rune::time::Instant;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -520,7 +520,6 @@ impl Fetcher {
             let listed: HashSet<String> = launches.iter().map(|l| l.key.clone()).collect();
             launches.extend(older.into_iter().filter(|l| !listed.contains(&l.key)));
         }
-        let zone = TimeZone::system();
         let mut launches: Vec<LivePlaybook> = launches
             .into_iter()
             .map(|launch| {
@@ -537,9 +536,12 @@ impl Fetcher {
                         .parked_reason
                         .or(launch.secrets_refusal)
                         .filter(|why| !why.is_empty()),
-                    created: clock(&launch.created_at, &zone),
+                    created: stamp::day_and_time(&launch.created_at)
+                        .map(|(_, time)| time)
+                        .unwrap_or_default(),
                     landed: epoch(&launch.created_at).unwrap_or_default(),
-                    landed_at: landed_label(&launch.created_at, &zone),
+                    landed_at: stamp::utc(&launch.created_at)
+                        .unwrap_or_else(|| launch.created_at.clone()),
                     origin: launch.origin,
                     max_time: launch.max_time,
                     runs: launch.runs,

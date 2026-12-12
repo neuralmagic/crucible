@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::editor::Editor;
 use crate::profile::Profile;
+use crate::runs::Range;
 use crate::workspace::{Columns, Rails, Workspace};
 
 /// The colours the app paints with.
@@ -24,15 +25,19 @@ pub enum Theme {
     Ember,
     Moss,
     System,
+    Portal,
+    Catalog,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 5] = [
+    pub const ALL: [Theme; 7] = [
         Theme::Graphite,
         Theme::Midnight,
         Theme::Ember,
         Theme::Moss,
         Theme::System,
+        Theme::Portal,
+        Theme::Catalog,
     ];
 
     pub fn label(self) -> &'static str {
@@ -42,6 +47,8 @@ impl Theme {
             Theme::Ember => "Ember",
             Theme::Moss => "Moss",
             Theme::System => "System",
+            Theme::Portal => "Portal",
+            Theme::Catalog => "Catalog",
         }
     }
 }
@@ -282,6 +289,7 @@ pub struct Settings {
     pub profile: Option<String>,
     /// The team each profile acts as (`team:<slug>`), by profile name.
     act_as: BTreeMap<String, String>,
+    runs_range: BTreeMap<String, String>,
     /// Where draft working copies are kept; `None` keeps them in the app's data directory.
     pub drafts_dir: Option<PathBuf>,
     /// The cost and time ceilings a pack folder dropped on the app is test-fired under.
@@ -350,6 +358,8 @@ struct Config {
     /// The team each profile acts as, by profile name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     act_as: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    runs_range: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent: Option<crate::agent::Config>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -442,6 +452,7 @@ impl Settings {
             profiles: config.profiles,
             profile: config.profile,
             act_as: config.act_as,
+            runs_range: config.runs_range,
             drafts_dir: config.drafts_dir.filter(|dir| dir.is_absolute()),
             drop_max_cost: config
                 .drop_max_cost
@@ -543,6 +554,26 @@ impl Settings {
         let changed = match team {
             Some(team) => self.act_as.insert(name.to_string(), team.clone()) != Some(team),
             None => self.act_as.remove(name).is_some(),
+        };
+        if changed {
+            self.save();
+        }
+    }
+
+    pub fn runs_range(&self, playbook: &str) -> Range {
+        self.runs_range
+            .get(playbook)
+            .and_then(|saved| saved.parse().ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_runs_range(&mut self, playbook: &str, range: Range) {
+        let changed = match range {
+            Range::All => self.runs_range.remove(playbook).is_some(),
+            range => {
+                let saved = range.to_string();
+                self.runs_range.insert(playbook.to_string(), saved.clone()) != Some(saved)
+            }
         };
         if changed {
             self.save();
@@ -829,6 +860,7 @@ impl Settings {
             view_plugins: Some(self.view_plugins),
             profile: self.profile.clone(),
             act_as: self.act_as.clone(),
+            runs_range: self.runs_range.clone(),
             profiles: self.profiles.clone(),
             drafts_dir: self.drafts_dir.clone(),
             drop_max_cost: Some(self.drop_max_cost),
@@ -1200,6 +1232,45 @@ proxxy = "socks5://127.0.0.1:1080"
             "removing the profile in use forgets it"
         );
         assert!(!after.profiles().contains_key("jump"));
+    }
+
+    #[test]
+    fn the_timeline_range_is_kept_per_playbook_until_it_is_all_again() {
+        use crate::runs::Range;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crucible-playbooks").join("config.toml");
+        let mut settings = Settings::load_from(path.clone());
+        assert_eq!(settings.runs_range("triage"), Range::All);
+
+        settings.set_runs_range("triage", Range::Last(7));
+        settings.set_runs_range(
+            "backport",
+            Range::Days {
+                from: 20_780,
+                to: 20_783,
+            },
+        );
+        let read = Settings::load_from(path.clone());
+        assert_eq!(read.runs_range("triage"), Range::Last(7));
+        assert_eq!(
+            read.runs_range("backport"),
+            Range::Days {
+                from: 20_780,
+                to: 20_783
+            }
+        );
+        assert_eq!(read.runs_range("other"), Range::All);
+
+        settings.set_runs_range("triage", Range::All);
+        assert_eq!(
+            Settings::load_from(path.clone()).runs_range("triage"),
+            Range::All
+        );
+        settings.set_runs_range("backport", Range::All);
+        assert!(!fs::read_to_string(&path).unwrap().contains("runs_range"));
+
+        fs::write(&path, "[runs_range]\ntriage = \"soon\"\n").unwrap();
+        assert_eq!(Settings::load_from(path).runs_range("triage"), Range::All);
     }
 
     #[test]

@@ -66,6 +66,7 @@ mod session;
 mod settings;
 #[cfg(not(target_arch = "wasm32"))]
 mod signin;
+mod stamp;
 mod studio;
 mod syntax;
 mod teams;
@@ -450,6 +451,13 @@ pub struct RunView {
     pub handoff_note: Option<Result<PathBuf, String>>,
 }
 
+/// The custom timeline range being typed on the runs page, for the playbook it is typed on.
+pub struct RangeEdit {
+    pub playbook: String,
+    pub from: TextEdit,
+    pub to: TextEdit,
+}
+
 pub struct App {
     pub repo: String,
     net: net::Net,
@@ -516,6 +524,7 @@ pub struct App {
     /// playbook.
     pub runs_shown: report::shown::Scoped<String>,
     pub runs_tab: RunsTab,
+    pub runs_range_edit: Option<RangeEdit>,
     /// The plugin file that stands in for a live pack's: what `CRUCIBLE_VIEW_PLUGIN` named at
     /// start.
     view_plugin: Option<StandIn>,
