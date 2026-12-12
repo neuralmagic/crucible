@@ -9,9 +9,9 @@ RUN if command -v apt-get >/dev/null 2>&1; then \
         && apt-get install -y -qq --no-install-recommends git ca-certificates python3 libssl3t64 \
         && rm -rf /var/lib/apt/lists/*; \
     else \
-        dnf install -y -q git-core ca-certificates python3 openssl-libs \
+        dnf install -y -q git-core git-daemon ca-certificates python3 openssl-libs \
         && dnf clean all; \
-    fi
+    fi && test -x "$(git --exec-path)/git-daemon"
 ENV PYTHONPATH=/usr/lib/python3/dist-packages
 ARG CONTRACT_VERSION=unset--pass-build-arg-CONTRACT_VERSION-from-crucible-binary
 ARG CONTRACT_LABEL=${CONTRACT_VERSION}
