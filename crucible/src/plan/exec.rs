@@ -4080,7 +4080,7 @@ pub(crate) mod tests {
         ] {
             let results = BTreeMap::from([(TaskName("discover".to_string()), source(status))]);
             assert_eq!(
-                fanout_items(&node, &results),
+                fanout_items(&node, &results.into_iter().collect()),
                 Err("discover produced no output to map over".to_string()),
                 "{status} was read as a work list"
             );
@@ -4088,7 +4088,7 @@ pub(crate) mod tests {
         let results =
             BTreeMap::from([(TaskName("discover".to_string()), source(TaskStatus::Pass))]);
         assert_eq!(
-            fanout_items(&node, &results),
+            fanout_items(&node, &results.into_iter().collect()),
             Ok(vec![ItemKey::new("alpha").unwrap()])
         );
     }

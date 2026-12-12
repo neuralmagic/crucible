@@ -4,6 +4,38 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::path::{Blocks, Key};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopStop {
+    Condition,
+    Rounds,
+    Duration,
+    Completed,
+    ParentCompleted,
+    ParentFailure,
+    Failure,
+    Budget,
+    Time,
+    Dispatch,
+}
+
+impl LoopStop {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Condition => "condition became false",
+            Self::Rounds => "round limit reached",
+            Self::Duration => "loop duration reached",
+            Self::Completed => "body completed early",
+            Self::ParentCompleted => "enclosing scope completed early",
+            Self::ParentFailure => "enclosing scope failed",
+            Self::Failure => "body failed",
+            Self::Budget => "run cost ceiling reached",
+            Self::Time => "run time ceiling reached",
+            Self::Dispatch => "run dispatch ceiling reached",
+        }
+    }
+}
+
 /// The rounds a loop began and the items a mapped task or block began, read off execution paths.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Begun {

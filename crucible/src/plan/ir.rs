@@ -39,6 +39,7 @@ mod types;
 pub struct ValidPlan {
     plan: Plan,
     scopes: BTreeMap<ListId, Vec<usize>>,
+    ancestors: BTreeMap<ListId, BTreeMap<TaskName, BTreeSet<TaskName>>>,
 }
 
 impl ValidPlan {
@@ -111,6 +112,15 @@ impl ValidPlan {
                 })
             })
             .collect()
+    }
+
+    pub fn inherits(&self, list: &ListId, block: &TaskName, source: &TaskName) -> bool {
+        self.ancestors.get(list).is_some_and(|names| {
+            !names.contains_key(source)
+                || names
+                    .get(block)
+                    .is_some_and(|wanted| wanted.contains(source))
+        })
     }
 
     pub fn by_template(&self, path: &str) -> Option<&Task> {
@@ -437,7 +447,29 @@ impl Plan {
             )));
         }
         let scopes = check_lists(&self.tasks)?;
-        Ok(ValidPlan { plan: self, scopes })
+        let mut valid = ValidPlan {
+            plan: self,
+            scopes,
+            ancestors: BTreeMap::new(),
+        };
+        valid.ancestors = valid
+            .scopes
+            .keys()
+            .map(|list| {
+                let mut ancestors: BTreeMap<TaskName, BTreeSet<TaskName>> = BTreeMap::new();
+                for task in valid.topo_of(list) {
+                    let mut wanted: BTreeSet<TaskName> = task.depends_on.iter().cloned().collect();
+                    for dep in &task.depends_on {
+                        if let Some(above) = ancestors.get(dep) {
+                            wanted.extend(above.iter().cloned());
+                        }
+                    }
+                    ancestors.insert(task.name.clone(), wanted);
+                }
+                (list.clone(), ancestors)
+            })
+            .collect();
+        Ok(valid)
     }
 }
 

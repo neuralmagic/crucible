@@ -356,8 +356,6 @@ struct Pane<'a> {
     verdict: Verdict,
     spent: f64,
     cap: f64,
-    passed: usize,
-    failed: usize,
     tasks: &'a [TaskView],
     time: String,
     time_note: Option<String>,

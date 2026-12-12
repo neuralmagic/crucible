@@ -33,6 +33,12 @@ pub(crate) fn transcript_view(pane: &Pane, app: &App, p: &Paint) -> El {
     let Some(task) = app.run.expanded.as_deref() else {
         return shell(col().child(faint("No task selected", p)));
     };
+    let task = pane
+        .tasks
+        .iter()
+        .find(|view| view.name == task)
+        .and_then(|view| view.execution_path.as_deref())
+        .unwrap_or(task);
     let mut all = turns(pane.agent_events, task);
     if all.is_empty() {
         all = turns_from_log(pane.agent_lines(), task);

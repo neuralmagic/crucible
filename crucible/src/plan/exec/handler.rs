@@ -1,19 +1,20 @@
 //! A block's catch and ensure lists, run as frames after its body, and the block's row once
 //! they settle.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
+use crate::plan::exec::types::Results;
 use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
 use crate::plan::exec::frame::{
-    Frame, FrameId, FrameKind, Handler, Settling, failed_of_itself, settled_before, settled_event,
+    Frame, FrameId, FrameKind, Handler, Settling, body_failed, settled_before, settled_event,
 };
 use crate::plan::exec::inputs::{
     Reported, file_producers, handler_outcome, inputs_for, main_graph_outcome,
 };
 use crate::plan::exec::run_ledger::RunLedger;
-use crate::plan::exec::types::{ExecCfg, Prepared, TaskResult, fails};
+use crate::plan::exec::types::{ExecCfg, Prepared, fails};
 use crate::plan::ir::block::Section;
 use crate::plan::ir::scope::ListId;
 use crate::plan::ir::{OUTCOME_INPUT, Stage, Task, TaskName, ValidPlan};
@@ -30,13 +31,13 @@ pub(crate) fn settle<'p>(
     let Some(block) = settling.block.block() else {
         return Ok(None);
     };
-    let catch = !block.catch.is_empty() && failed_itself(plan, ledger.frame(settling.body)?);
+    let catch = !block.catch.is_empty() && failed_itself(ledger.frame(settling.body)?);
     let (event, section) = match (catch, block.ensure.is_empty()) {
         (true, _) => (BlockEvent::CatchBegun, Section::Catch),
         (false, false) => (BlockEvent::EnsureBegun, Section::Ensure),
         (false, true) => {
             let body = settling.body;
-            return close(plan, f, settling, body, ledger).map(|()| None);
+            return close(f, settling, body, ledger).map(|()| None);
         }
     };
     phase(ledger, f, &settling.row.name, event)?;
@@ -75,7 +76,7 @@ pub(crate) fn next<'p>(
             .sum::<f64>();
     }
     settling.result.cost_usd = cost_usd;
-    close(plan, f, settling, child, ledger)?;
+    close(f, settling, child, ledger)?;
     Ok(None)
 }
 
@@ -95,7 +96,6 @@ fn phase(
 }
 
 fn close(
-    plan: &ValidPlan,
     f: FrameId,
     settling: Settling<'_>,
     child: FrameId,
@@ -103,14 +103,19 @@ fn close(
 ) -> Result<(), IllegalTransition> {
     phase(ledger, f, &settling.row.name, BlockEvent::Closed)?;
     release(ledger, f, &settling.block.name, child)?;
-    if fails(settling.result.status) && !failed_itself(plan, ledger.frame(settling.body)?) {
+    if fails(settling.result.status) && !failed_itself(ledger.frame(settling.body)?) {
         ledger
             .frame_mut(f)?
             .stopped
             .insert(settling.row.name.clone());
     }
     let event = settled_event(&settling.result);
-    ledger.record(f, &settling.row, settling.result, event, settling.settles)
+    ledger.record(f, &settling.row, settling.result, event, settling.settles)?;
+    let released = BTreeSet::from([Some(settling.body), settling.catch, Some(child)]);
+    for id in released.into_iter().flatten() {
+        ledger.release_frame(id)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn release(
@@ -129,9 +134,9 @@ pub(crate) fn release(
     Ok(())
 }
 
-fn failed_itself(plan: &ValidPlan, body: &Frame<'_>) -> bool {
-    failed_of_itself(plan.topo_of(&body.list), &body.results, &|_, row| {
-        body.stopped.contains(row)
+pub(crate) fn failed_itself(body: &Frame<'_>) -> bool {
+    body.block().and_then(Task::block).is_some_and(|block| {
+        body_failed(block, &body.results, &|_, row| body.stopped.contains(row))
     })
 }
 
@@ -144,7 +149,7 @@ fn open<'p>(
     replacing: FrameId,
     ledger: &mut RunLedger<'p, '_>,
 ) -> Result<FrameId, IllegalTransition> {
-    let id = FrameId(ledger.frames.len());
+    let id = ledger.next_frame();
     let parent = ledger.frame(f)?;
     let body = ledger.frame(settling.body)?;
     let path = parent.template(&settling.block.name);
@@ -157,12 +162,7 @@ fn open<'p>(
         .block()
         .map(|block| block.members().map(|t| t.name.clone()).collect())
         .unwrap_or_default();
-    let results: BTreeMap<TaskName, TaskResult> = body
-        .results
-        .iter()
-        .filter(|(name, _)| !inner.contains(&name.node()))
-        .map(|(name, r)| (name.clone(), r.clone()))
-        .collect();
+    let results = body.results.selected(|name| !inner.contains(&name.node()));
     let block = settling.block.name.clone();
     let isolation = settling.block.isolation.or(parent.isolation);
     let mut frame = Frame {
@@ -181,7 +181,7 @@ fn open<'p>(
     if let Some(prior) = cfg.prior {
         settled_before(&mut frame, id, plan, prior, cfg.early_completion);
     }
-    ledger.frames.push(frame);
+    ledger.push_frame(frame);
     if let Some(open) = ledger.frame_mut(f)?.open.get_mut(&block)
         && let Some(slot) = open.iter_mut().find(|slot| **slot == replacing)
     {
@@ -195,7 +195,7 @@ pub(crate) fn reported<'l>(
     ledger: &'l RunLedger<'_, '_>,
     f: FrameId,
     t: &Task,
-    results: &'l BTreeMap<TaskName, TaskResult>,
+    results: &'l Results,
 ) -> Result<Vec<Reported<'l>>, IllegalTransition> {
     if t.stage == Stage::Epilogue {
         return Ok(vec![Reported::main_graph(plan, results)]);
@@ -246,7 +246,7 @@ pub(crate) fn prepare<'p>(
     cfg: ExecCfg<'_>,
     f: FrameId,
     t: &Task,
-    results: &BTreeMap<TaskName, TaskResult>,
+    results: &Results,
     extra: Vec<Staged>,
     ledger: &RunLedger<'p, '_>,
 ) -> Result<Prepared, IllegalTransition> {

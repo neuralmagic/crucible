@@ -94,6 +94,8 @@ pub enum Section {
 /// What a block declares beyond its lists, its tasks named by template path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct BlockDto {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub exports: std::collections::BTreeMap<String, String>,
     pub result: Option<String>,
     pub again: Option<String>,
     pub rounds: Option<u32>,
@@ -302,6 +304,8 @@ struct CompiledTask {
     ensure: Vec<CompiledTask>,
     #[serde(default)]
     result: Option<String>,
+    #[serde(default)]
+    exports: std::collections::BTreeMap<String, CompiledRef>,
     #[serde(default, rename = "loop")]
     looping: Option<CompiledLoop>,
 }
@@ -426,6 +430,16 @@ fn reduce(list: Vec<CompiledTask>, place: Option<(&str, Section)>, graph: &mut W
             None => (None, None),
         };
         let block = (task.kind == TaskKind::Block).then(|| BlockDto {
+            exports: task
+                .exports
+                .iter()
+                .map(|(field, reference)| {
+                    (
+                        field.clone(),
+                        format!("{inner}{}.{}", reference.task, reference.field),
+                    )
+                })
+                .collect(),
             result: task.result.as_ref().map(|r| format!("{inner}{r}")),
             again: task.looping.as_ref().map(|l| l.again.label(&inner)),
             rounds: task.looping.as_ref().and_then(|l| l.rounds),
@@ -866,6 +880,7 @@ mod tests {
         assert_eq!(
             search.block,
             Some(BlockDto {
+                exports: Default::default(),
                 result: Some("search/step".into()),
                 again: Some("search/step.verdict in more|true".into()),
                 rounds: Some(60),

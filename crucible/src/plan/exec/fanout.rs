@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::plan::exec::types::Results;
 use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
@@ -28,10 +29,7 @@ use crucible_contract::decision::{Question, QuestionId};
 use crucible_contract::session::TaskStatus;
 
 /// Read the items a mapped task fans out over, or say why it cannot.
-pub(crate) fn fanout_items(
-    node: &Task,
-    results: &BTreeMap<TaskName, TaskResult>,
-) -> Result<Vec<ItemKey>, String> {
+pub(crate) fn fanout_items(node: &Task, results: &Results) -> Result<Vec<ItemKey>, String> {
     let reference = match node.over.as_ref() {
         None => return Err("not a mapped task".to_string()),
         Some(Over::Ref(reference)) => reference,
@@ -165,7 +163,7 @@ pub(crate) fn per_element_deps(visible: &Visible<'_>, t: &Task) -> BTreeSet<Task
 pub(crate) fn status_for_instance(
     d: &TaskName,
     key: &ItemKey,
-    results: &BTreeMap<TaskName, TaskResult>,
+    results: &Results,
     per_element: &BTreeSet<TaskName>,
 ) -> TaskStatus {
     let node = results.get(d).map(|r| r.status);
@@ -184,7 +182,7 @@ pub(crate) fn status_for_instance(
 pub(crate) fn instance_gate(
     t: &Task,
     key: &ItemKey,
-    results: &BTreeMap<TaskName, TaskResult>,
+    results: &Results,
     per_element: &BTreeSet<TaskName>,
 ) -> Option<(TaskResult, TaskEvent)> {
     if per_element.is_empty() {
@@ -256,7 +254,7 @@ pub(crate) fn instance_gate(
 pub(crate) fn instance_result<'a>(
     d: &TaskName,
     key: &ItemKey,
-    results: &'a BTreeMap<TaskName, TaskResult>,
+    results: &'a Results,
     per_element: &BTreeSet<TaskName>,
 ) -> Cow<'a, TaskResult> {
     match results.get(&TaskName::instance(d, key)) {
@@ -301,7 +299,7 @@ fn instance_inputs(
     node: &Task,
     key: &ItemKey,
     base: &BTreeMap<TaskName, Value>,
-    results: &BTreeMap<TaskName, TaskResult>,
+    results: &Results,
     per_element: &BTreeSet<TaskName>,
     staged: &[Staged],
 ) -> Result<BTreeMap<TaskName, Value>, String> {

@@ -3098,7 +3098,7 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
             ),
             (
                 "block",
-                "x = command(name = \"x\", run = \"true\", emits = {\"more\": \"boolean\"})\nb = block(name = \"b\", tasks = [x], loop = loop(again = x.more){extra})\nworkflow(type = \"playbook\", tasks = [b])\n",
+                "x = command(name = \"x\", run = \"true\", emits = {\"more\": \"boolean\"})\nb = block(name = \"b\", tasks = [x], exports = {\"more\": x.more}, loop = loop(again = x.more){extra})\nworkflow(type = \"playbook\", tasks = [b])\n",
             ),
             (
                 "loop",

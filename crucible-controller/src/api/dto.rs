@@ -505,6 +505,8 @@ impl PlanSectionDto {
 pub struct TaskShapeDto {
     pub task: String,
     pub block: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub exports: std::collections::BTreeMap<String, String>,
     pub result: Option<String>,
     #[serde(rename = "loop")]
     pub looping: Option<PlanLoopDto>,
@@ -529,6 +531,7 @@ impl TaskShapeDto {
         Some(TaskShapeDto {
             task: wire.name.clone(),
             block,
+            exports: wire.exports.clone(),
             result: (!wire.result.is_empty()).then(|| wire.result.clone()),
             looping: (!wire.loop_again.is_empty()).then(|| PlanLoopDto {
                 again: wire.loop_again.clone(),
@@ -624,6 +627,8 @@ pub struct RunGraphDto {
     pub tasks: Vec<PlanTaskDto>,
     pub nested: Vec<NestedTaskDto>,
     pub shapes: Vec<TaskShapeDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loop_stops: Vec<LoopStopDto>,
     /// Every iteration's results, oldest first; a task may appear once per iteration.
     pub results: Vec<TaskResultDto>,
     /// The resolved output bounds of the pack this run executes, one per kind: what the pack
@@ -639,6 +644,46 @@ pub struct RunGraphDto {
     /// What each route decided, read from the session: one row per question per route node and
     /// per route instance, a mapped route's node tallying its instances.
     pub decisions: Vec<RouteDecisionDto>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LoopStopDto {
+    pub task: String,
+    pub round: u32,
+    pub reason: LoopStopReasonDto,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopStopReasonDto {
+    Condition,
+    Rounds,
+    Duration,
+    Completed,
+    ParentCompleted,
+    ParentFailure,
+    Failure,
+    Budget,
+    Time,
+    Dispatch,
+}
+
+impl From<crucible_contract::frames::LoopStop> for LoopStopReasonDto {
+    fn from(reason: crucible_contract::frames::LoopStop) -> Self {
+        use crucible_contract::frames::LoopStop;
+        match reason {
+            LoopStop::Condition => Self::Condition,
+            LoopStop::Rounds => Self::Rounds,
+            LoopStop::Duration => Self::Duration,
+            LoopStop::Completed => Self::Completed,
+            LoopStop::ParentCompleted => Self::ParentCompleted,
+            LoopStop::ParentFailure => Self::ParentFailure,
+            LoopStop::Failure => Self::Failure,
+            LoopStop::Budget => Self::Budget,
+            LoopStop::Time => Self::Time,
+            LoopStop::Dispatch => Self::Dispatch,
+        }
+    }
 }
 
 /// One mapped task against the number of items its producer emitted.

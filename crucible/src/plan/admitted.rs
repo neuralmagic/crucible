@@ -125,7 +125,8 @@ fn wire(t: &Task, path: &str, definition: String) -> PlanTaskWire {
             .unwrap_or_default(),
         max_rounds: t.revise.as_ref().map_or(0, |r| r.max_rounds),
         emits: t
-            .emits
+            .effective_emits()
+            .unwrap_or_default()
             .fields()
             .into_iter()
             .map(|(field, ty)| crucible_contract::emits::EmitWire {
@@ -171,6 +172,11 @@ fn wire(t: &Task, path: &str, definition: String) -> PlanTaskWire {
             .and_then(|b| b.result.as_ref())
             .map(|result| format!("{path}/{result}"))
             .unwrap_or_default(),
+        exports: block
+            .into_iter()
+            .flat_map(|b| b.exports.iter())
+            .map(|(field, reference)| (field.0.clone(), format!("{path}/{reference}")))
+            .collect(),
         loop_again: looping
             .map(|l| format!("{path}/{}", l.again))
             .unwrap_or_default(),

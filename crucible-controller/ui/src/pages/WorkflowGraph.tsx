@@ -77,6 +77,7 @@ import { TaskEvidence } from './TaskEvidence';
 
 export interface WorkflowGraphProps {
   graph: WorkflowGraphDoc;
+  viewportKey?: string;
   /// Per-task run state, keyed by task name. Absent for a compiled plan nothing has run yet.
   runtime?: ReadonlyMap<string, TaskRuntime>;
   /// The run this graph belongs to. Absent for a compiled plan, whose tasks have no evidence.
@@ -784,6 +785,7 @@ const CANVAS_AND_PANEL = ['canvas', 'panel'];
 
 function GraphCanvas({
   graph,
+  viewportKey,
   runtime,
   runId,
   outputs,
@@ -831,10 +833,11 @@ function GraphCanvas({
   const [frameWidth, setFrameWidth] = useState(0);
   const fit = useCallback(() => {
     const element = canvasRef.current;
-    if (element === null) return;
+    if (element === null || element.clientWidth === 0 || element.clientHeight === 0) return false;
     void setViewport(
       fitViewport(layout, { width: element.clientWidth, height: element.clientHeight })
     );
+    return true;
   }, [layout, setViewport]);
 
   const nodes = useMemo<Node[]>(
@@ -867,22 +870,17 @@ function GraphCanvas({
     [layout]
   );
 
-  // A recompile is a different plan: nothing stays picked across it. Keyed on what the plan says
-  // rather than on the object the fetch handed us, so a refetch that changes nothing leaves the
-  // reader where they were.
-  const signature = useMemo(() => JSON.stringify(graph), [graph]);
-  const drawn = useRef<string | null>(null);
+  const fitKey = JSON.stringify([direction, full, runId, viewportKey, runtime === undefined ? graph : null]);
+  const fittedKey = useRef<string | null>(null);
   useEffect(() => {
-    if (drawn.current === signature) return;
-    drawn.current = signature;
-    setPicked(null);
-    setTraced(null);
-  }, [signature]);
+    const names = new Set(graph.nodes.map((node) => node.name));
+    setPicked((name) => name !== null && names.has(name) ? name : null);
+    setTraced((name) => name !== null && names.has(name) ? name : null);
+  }, [graph]);
 
-  // A new arrangement, whether from a recompile or from turning the graph, is refit.
   useEffect(() => {
-    fit();
-  }, [fit]);
+    if (fittedKey.current !== fitKey && fit()) fittedKey.current = fitKey;
+  }, [fitKey, fit]);
 
   const view = useMemo<GraphView>(() => {
     return {
@@ -919,22 +917,15 @@ function GraphCanvas({
     onPickTask,
   ]);
 
-  // The canvas changes size when a divider is dragged, the rail collapses, or the window resizes;
-  // the plan is refit to whatever it is now.
   useEffect(() => {
     const element = canvasRef.current;
     if (element === null) return;
-    let frame = 0;
     const observer = new ResizeObserver(() => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(fit);
+      if (fittedKey.current !== fitKey && fit()) fittedKey.current = fitKey;
     });
     observer.observe(element);
-    return () => {
-      cancelAnimationFrame(frame);
-      observer.disconnect();
-    };
-  }, [fit]);
+    return () => observer.disconnect();
+  }, [fitKey, fit]);
 
   // The frame is as tall as its graph needs at the width it is given.
   useEffect(() => {
@@ -969,7 +960,7 @@ function GraphCanvas({
   );
 
   const pickedNode = picked === null ? undefined : view.nodes.get(picked);
-  const height = frameHeight(layout, frameWidth, pickedNode !== undefined);
+  const height = frameHeight(layout, frameWidth, true);
   const panelIds = pickedNode === undefined ? CANVAS_ONLY : CANVAS_AND_PANEL;
 
   if (layout.nodes.length === 0) return null;

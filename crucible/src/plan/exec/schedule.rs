@@ -39,6 +39,7 @@ pub(crate) struct Schedule<'p, 'c> {
     pub(crate) plan: &'p ValidPlan,
     pub(crate) cfg: ExecCfg<'c>,
     runnable: BTreeSet<String>,
+    lists: BTreeMap<ListId, Vec<&'p Task>>,
     loop_of: BTreeMap<String, ReviseLoop<'p>>,
 }
 
@@ -92,7 +93,24 @@ impl<'p, 'c> Schedule<'p, 'c> {
                 }
             }
         }
+        let mut ids = BTreeSet::from([ListId::Root]);
+        for p in plan.walk().into_iter().filter(|p| p.task.block().is_some()) {
+            for section in [Section::Task, Section::Catch, Section::Ensure] {
+                ids.insert(ListId::Block {
+                    path: p.path.clone(),
+                    section,
+                });
+            }
+        }
+        let lists = ids
+            .into_iter()
+            .map(|id| {
+                let tasks = plan.topo_of(&id).collect();
+                (id, tasks)
+            })
+            .collect();
         Schedule {
+            lists,
             plan,
             cfg,
             runnable,
@@ -162,8 +180,7 @@ impl<'p, 'c> Schedule<'p, 'c> {
         dispatch: &mut Vec<Unit<'p>>,
     ) -> Result<Walk, IllegalTransition> {
         let list = ledger.frame(f)?.list.clone();
-        let tasks: Vec<&'p Task> = self.plan.topo_of(&list).collect();
-        for t in tasks {
+        for &t in self.lists.get(&list).into_iter().flatten() {
             if self.visit(f, t, ledger, dispatch)? == Walk::Stop {
                 return Ok(Walk::Stop);
             }
@@ -363,8 +380,8 @@ impl<'p, 'c> Schedule<'p, 'c> {
             .cfg
             .decisions
             .map_or(Duration::from_secs(2), |desk| desk.interval());
-        for id in 0..ledger.frames.len() {
-            let f = FrameId(id);
+        let active: Vec<_> = ledger.active_frames().collect();
+        for f in active {
             let names: Vec<TaskName> = ledger.frame(f)?.parked.keys().cloned().collect();
             for name in names {
                 let Some(t) = ledger.frame(f)?.task(self.plan, &name) else {

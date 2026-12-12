@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::plan::exec::types::Results;
 use serde_json::Value;
 
 use crate::plan::exec::frame::Visible;
@@ -30,7 +31,7 @@ use crucible_contract::session::TaskStatus;
 pub(crate) fn file_producers(
     visible: &Visible<'_>,
     t: &Task,
-    results: &BTreeMap<TaskName, TaskResult>,
+    results: &Results,
     files: Option<&CapturedFiles>,
     rows: &BTreeSet<TaskName>,
     reported: &[Reported<'_>],
@@ -149,10 +150,7 @@ pub(crate) fn result_source(block: &Task, frame: &str, rows: &BTreeSet<TaskName>
     result_source(result, &frame, rows)
 }
 
-pub(crate) fn last_round(
-    results: &BTreeMap<TaskName, TaskResult>,
-    block: &TaskName,
-) -> Option<u32> {
+pub(crate) fn last_round(results: &Results, block: &TaskName) -> Option<u32> {
     let of = TaskPath::root(Component::new(block.as_str()));
     results.keys().filter_map(|name| round_of(name, &of)).max()
 }
@@ -173,7 +171,7 @@ fn round_of(row: &TaskName, of: &TaskPath) -> Option<u32> {
 pub(crate) fn inputs_for(
     visible: &Visible<'_>,
     t: &Task,
-    results: &BTreeMap<TaskName, TaskResult>,
+    results: &Results,
     staged: &[Staged],
 ) -> BTreeMap<TaskName, Value> {
     let plan = visible.plan();
@@ -206,7 +204,7 @@ pub(crate) fn inputs_for(
 fn dependency_inputs(
     visible: &Visible<'_>,
     t: &Task,
-    results: &BTreeMap<TaskName, TaskResult>,
+    results: &Results,
     staged: &[Staged],
 ) -> BTreeMap<TaskName, Value> {
     if t.join != Join::Settled {
@@ -240,7 +238,7 @@ fn dependency_inputs(
 fn settled_node_entry(
     mapped: bool,
     node: &TaskName,
-    results: &BTreeMap<TaskName, TaskResult>,
+    results: &Results,
     staged: &[Staged],
 ) -> Option<serde_json::Map<String, Value>> {
     let r = results.get(node)?;
@@ -287,14 +285,11 @@ pub(crate) fn settled_entry(r: &TaskResult, files: bool) -> serde_json::Map<Stri
 pub(crate) struct Reported<'r> {
     pub(crate) tasks: Vec<&'r Task>,
     pub(crate) prefix: &'r str,
-    pub(crate) results: &'r BTreeMap<TaskName, TaskResult>,
+    pub(crate) results: &'r Results,
 }
 
 impl<'r> Reported<'r> {
-    pub(crate) fn main_graph(
-        plan: &'r ValidPlan,
-        results: &'r BTreeMap<TaskName, TaskResult>,
-    ) -> Self {
+    pub(crate) fn main_graph(plan: &'r ValidPlan, results: &'r Results) -> Self {
         Reported {
             tasks: plan
                 .tasks_topo()

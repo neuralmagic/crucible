@@ -1,4 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
+import { readFileSync } from 'node:fs';
+import { parseSessionLine } from '../src/live/session';
 import { RETRY_RUN, ROUTE_RUN, stubApi, TRIAGE_RUN } from './api';
 
 const RUN = '/runs/RUN-0412';
@@ -113,7 +115,7 @@ test.describe('the run task graph', () => {
     await expect(graph.locator('[data-fanout="summarize"]')).toHaveText(
       '3 · 1 passed · 1 failed · 1 pending',
     );
-    await expect(graph.locator('[data-task="file"]')).toContainText('pending');
+    await expect(graph.locator('[data-task="file"]')).toContainText('queued');
 
     await graph.locator('[data-task="summarize"]').click();
     const panel = page.getByRole('complementary', { name: 'Task summarize' });
@@ -562,4 +564,64 @@ test.describe('external results', () => {
     await expect(graph.locator('[data-node-links="read"]')).toHaveCount(0);
     await expect(graph.locator('[data-node-links="file"]')).toHaveCount(0);
   });
+});
+
+
+test('selecting and dismissing task details preserves graph position and frame height', async ({ page }) => {
+  await stubApi(page);
+  await ready(page, RUN);
+  const graph = page.getByTestId('workflow-graph');
+  const viewport = graph.locator('.react-flow__viewport');
+  const before = await viewport.getAttribute('style');
+  const height = await graph.evaluate((element) => element.getBoundingClientRect().height);
+  await graph.locator('[data-task="read"]').click();
+  await expect(page.locator('[data-testid="panel"]')).toBeVisible();
+  await expect(viewport).toHaveAttribute('style', before ?? '');
+  expect(await graph.evaluate((element) => element.getBoundingClientRect().height)).toBe(height);
+  await graph.press('Escape');
+  await expect(page.locator('[data-testid="panel"]')).toHaveCount(0);
+  await expect(viewport).toHaveAttribute('style', before ?? '');
+});
+
+test('a nested block keeps each execution output and selects its child without moving the graph', async ({ page }) => {
+  await stubApi(page);
+  const events = readFileSync(new URL('../../../crucible/tests/fixtures/blocks-session.jsonl', import.meta.url), 'utf8')
+    .trim().split('\n').map(parseSessionLine);
+  const plan = events.find((event) => event.kind === 'plan_admitted');
+  if (plan?.kind !== 'plan_admitted') throw new Error('block fixture must admit a plan');
+  await page.route('**/api/runs/RUN-0412/graph', (route) => route.fulfill({ json: {
+    plan_version: plan.plan_version,
+    tasks: plan.tasks.filter((task) => !task.parent),
+    nested: plan.tasks.filter((task) => task.parent),
+    shapes: plan.tasks.filter((task) => task.kind === 'block').map((task) => ({
+      task: task.name, block: true, result: task.result ?? null,
+      loop: task.loop_again ? { again: task.loop_again, rounds: task.loop_rounds, duration: null } : null,
+      over_items: [], repeat: null,
+    })),
+    results: events.flatMap((event) => event.kind === 'task_result' ? [{ ...event.result, links: [], repairs: [] }] : []),
+    fanout: [], decisions: [], outputs: [],
+  } }));
+  await ready(page, RUN);
+  const fullViewport = await page.getByTestId('workflow-graph').locator('.react-flow__viewport').getAttribute('style');
+  await page.getByLabel('Inspect block').selectOption('trials[medium]');
+  const graph = page.getByTestId('workflow-graph');
+  await expect(graph.locator('.react-flow__viewport')).not.toHaveAttribute('style', fullViewport ?? '');
+  const child = graph.locator('[data-task="trials[medium]/score"]');
+  await expect(child).toBeVisible();
+  await expect(graph.locator('[data-task="trials[small]/score"]')).toHaveCount(0);
+  const viewport = graph.locator('.react-flow__viewport');
+  const before = await viewport.getAttribute('style');
+  await child.click();
+  await expect(page.getByRole('complementary', { name: 'Task trials[medium]/score' })).toBeVisible();
+  await expect(viewport).toHaveAttribute('style', before ?? '');
+  await page.getByText(/^Compare executions/).click();
+  const score = page.getByRole('row').filter({ hasText: 'trials[medium]/score' });
+  await expect(score).toContainText('"score":6');
+  await expect(page.getByRole('row').filter({ hasText: 'trials[small]/score' })).toHaveCount(0);
+  await page.evaluate((path) => {
+    window.history.pushState({}, '', path);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }, `/runs/${RETRY_RUN}`);
+  await expect(page.getByLabel('Inspect block')).toHaveValue('');
+  await expect(page.getByTestId('workflow-graph')).toBeVisible();
 });

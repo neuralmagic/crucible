@@ -25,8 +25,8 @@ pub(crate) fn declared<'a>(
     producer_path: &str,
     field: &str,
 ) -> Result<Declared<'a>, PlanError> {
-    match producer.effective_emits() {
-        Some(emits) => Ok(emits.field(field)),
+    match producer.output_field(field) {
+        Some(declared) => Ok(declared),
         None => Err(PlanError::BlockFieldNoResult {
             task: reader.to_owned(),
             block: producer_path.to_owned(),
@@ -265,5 +265,25 @@ mod tests {
             })
         );
         assert_eq!(refuse_blocks(&plan(json!([seed()])).tasks), Ok(()));
+    }
+    #[test]
+    fn exports_reject_unknown_untyped_mapped_and_outside_sources() {
+        for (source, extra) in [
+            ("missing", json!({})),
+            ("value", json!({})),
+            (
+                "value",
+                json!({"emits": {"score": "number"}, "over": ["x"]}),
+            ),
+            ("cleanup", json!({"emits": {"score": "number"}})),
+        ] {
+            let error = refused(json!([{
+                "name": "bundle", "kind": "block",
+                "task": [with(command("value", &[]), extra)],
+                "ensure": [with(command("cleanup", &[]), json!({"emits": {"score": "number"}}))],
+                "exports": {"score": {"task": source, "field": "score"}}
+            }]));
+            assert!(matches!(error, PlanError::BlockExport { .. }), "{error:?}");
+        }
     }
 }

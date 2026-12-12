@@ -254,6 +254,66 @@ pub struct FanoutSummary {
     pub not_taken: usize,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Results(BTreeMap<TaskName, std::sync::Arc<TaskResult>>);
+
+impl Results {
+    pub(crate) fn get(&self, name: &TaskName) -> Option<&TaskResult> {
+        self.0.get(name).map(std::sync::Arc::as_ref)
+    }
+
+    pub(crate) fn get_mut(&mut self, name: &TaskName) -> Option<&mut TaskResult> {
+        self.0.get_mut(name).map(std::sync::Arc::make_mut)
+    }
+
+    pub(crate) fn contains_key(&self, name: &TaskName) -> bool {
+        self.0.contains_key(name)
+    }
+
+    pub(crate) fn insert(&mut self, name: TaskName, result: TaskResult) {
+        self.0.insert(name, std::sync::Arc::new(result));
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&TaskName, &TaskResult)> {
+        self.0.iter().map(|(name, result)| (name, result.as_ref()))
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &TaskName> {
+        self.0.keys()
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&TaskName, &TaskResult) -> bool) {
+        self.0.retain(|name, result| keep(name, result));
+    }
+
+    pub(crate) fn selected(&self, mut keep: impl FnMut(&TaskName) -> bool) -> Self {
+        Self(
+            self.0
+                .iter()
+                .filter(|(name, _)| keep(name))
+                .map(|(name, result)| (name.clone(), result.clone()))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn into_owned(self) -> BTreeMap<TaskName, TaskResult> {
+        self.0
+            .into_iter()
+            .map(|(name, result)| (name, std::sync::Arc::unwrap_or_clone(result)))
+            .collect()
+    }
+}
+
+impl FromIterator<(TaskName, TaskResult)> for Results {
+    fn from_iter<T: IntoIterator<Item = (TaskName, TaskResult)>>(iter: T) -> Self {
+        Self(
+            iter.into_iter()
+                .map(|(name, result)| (name, std::sync::Arc::new(result)))
+                .collect(),
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TaskResult {
     pub status: TaskStatus,
@@ -433,11 +493,11 @@ pub fn declared_completion(task: &Task, r: &TaskResult) -> Option<Option<String>
 /// The first of `settled` whose result declares completion. Each row is named with the task
 /// whose kind decides whether it may.
 pub(crate) fn completion_among(
-    results: &BTreeMap<TaskName, TaskResult>,
+    results: &Results,
     settled: &[(&Task, &TaskName)],
 ) -> Option<Completion> {
     settled.iter().find_map(|(task, name)| {
-        let reason = declared_completion(task, results.get(*name)?)?;
+        let reason = declared_completion(task, results.get(name)?)?;
         Some(Completion {
             task: (*name).clone(),
             reason,
@@ -619,7 +679,7 @@ pub fn row_task(plan: &ValidPlan, name: &TaskName) -> Option<Task> {
 /// `per_element` dependencies are judged per instance by [`instance_gate`], not here.
 pub(crate) fn dependencies_allow(
     t: &Task,
-    results: &BTreeMap<TaskName, TaskResult>,
+    results: &Results,
     per_element: &BTreeSet<TaskName>,
 ) -> bool {
     match t.join {
@@ -709,7 +769,7 @@ pub fn emits_violations(emits: &crate::plan::ir::Emits, value: &Value, echo: Ech
 /// Why `t` settles not taken without dispatch, if it does. Every dependency holds a result.
 pub(crate) fn not_taken(
     t: &Task,
-    results: &BTreeMap<TaskName, TaskResult>,
+    results: &Results,
     per_element: &BTreeSet<TaskName>,
 ) -> Option<(TaskEvent, String)> {
     let status = |d: &TaskName| results.get(d).map(|r| r.status);
@@ -761,5 +821,73 @@ pub(crate) fn measured_failure(note: String) -> TaskResult {
     TaskResult {
         attempts: 1,
         ..TaskResult::undispatched(TaskStatus::Fail, note)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::plan::exec::types::{Results, TaskResult};
+    use crate::plan::ir::TaskName;
+    use crucible_contract::session::TaskStatus;
+
+    #[test]
+    fn inherited_results_share_payloads_and_isolate_mutations() {
+        let name = TaskName("source".into());
+        let mut result = TaskResult::undispatched(TaskStatus::Pass, "");
+        result.output = Some(serde_json::json!({"payload": "x".repeat(262_144)}));
+        let original: Results = [(name.clone(), result)].into_iter().collect();
+        let mut inherited = original.selected(|_| true);
+        assert!(std::ptr::eq(
+            original.get(&name).unwrap(),
+            inherited.get(&name).unwrap()
+        ));
+        inherited.get_mut(&name).unwrap().output = Some(serde_json::json!({"changed": true}));
+        assert!(
+            original
+                .get(&name)
+                .unwrap()
+                .output
+                .as_ref()
+                .unwrap()
+                .get("payload")
+                .is_some()
+        );
+        assert!(
+            inherited
+                .get(&name)
+                .unwrap()
+                .output
+                .as_ref()
+                .unwrap()
+                .get("changed")
+                .is_some()
+        );
+    }
+
+    #[test]
+    #[ignore = "run explicitly to measure inherited payload copying"]
+    fn inherited_payload_sharing_is_measured_against_deep_copies() {
+        let name = TaskName("source".into());
+        let mut result = TaskResult::undispatched(TaskStatus::Pass, "");
+        result.output = Some(serde_json::json!({"payload": "x".repeat(1_048_576)}));
+        let original: Results = [(name, result)].into_iter().collect();
+        let start = std::time::Instant::now();
+        for _ in 0..1024 {
+            std::hint::black_box(
+                original
+                    .iter()
+                    .map(|(name, result)| (name.clone(), result.clone()))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let copied = start.elapsed();
+        let start = std::time::Instant::now();
+        for _ in 0..1024 {
+            std::hint::black_box(original.selected(|_| true));
+        }
+        eprintln!(
+            "1024 inheritances of a 1 MiB output: deep copies {copied:?}, shared {:?}",
+            start.elapsed()
+        );
     }
 }

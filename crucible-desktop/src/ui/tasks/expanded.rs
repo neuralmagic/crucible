@@ -174,8 +174,17 @@ pub(in crate::ui::tasks) fn expanded(
                 ),
         );
     }
-    let name = task.name.clone();
-    let from = task.name.clone();
+    let name = task
+        .execution_path
+        .clone()
+        .unwrap_or_else(|| task.name.clone());
+    let from = task.name.split('/').next().unwrap_or(&task.name).to_owned();
+    let rerun_label = if task.parent.is_empty() {
+        "Rerun from here"
+    } else {
+        "Rerun enclosing block"
+    };
+    panel = panel.child(crate::ui::tasks::execution_table(task, p));
     panel.child(
         row()
             .w_full()
@@ -198,7 +207,7 @@ pub(in crate::ui::tasks) fn expanded(
             }))
             .children(rerun.then(|| {
                 let key = format!("rerun-from-{from}");
-                button("Rerun from here", p, move |app: &mut App| {
+                button(rerun_label, p, move |app: &mut App| {
                     app.open_rerun(vec![from.clone()])
                 })
                 .key(key)

@@ -220,6 +220,37 @@ workflow(type = "playbook", tasks = [
 `stage = "epilogue"` still works, but the compiler warns on it in a playbook and names
 `ensure` as the replacement.
 
+### Export fields from a block
+
+A block can publish typed fields from several body tasks. Each field keeps its declared type;
+consumers depend on the block and cannot reach its private tasks.
+
+```python
+measure = command(name = "measure", run = "./measure.sh", emits = {"score": "number"})
+check = command(name = "check", run = "./check.sh", emits = {"ready": "boolean"})
+bundle = block(
+    name = "bundle",
+    tasks = [measure, check],
+    exports = {"score": measure.score, "ready": check.ready},
+)
+ship = command(name = "ship", run = "./ship.sh", when = bundle.ready)
+workflow(type = "playbook", tasks = [bundle, ship])
+```
+
+Choose `exports` or `result`. Export sources must be unmapped tasks directly in the body and
+must declare the referenced field's type. A missing field or a source that did not pass fails
+the block. To forward files, use `result`.
+
+`crucible plan explain --file PLAN.json` reads a saved execution plan and shows resolved
+dependency paths, inherited inputs, capability requirements, and enclosing loop bounds.
+
+The task view preserves execution paths such as `trials[small]/search[round-2]/score`.
+Select an execution to inspect its graph, task output, logs, and captured files together.
+The execution comparison lists status, elapsed time, spend, and output fields. Loop stop
+reasons distinguish the condition becoming false from round, duration, and run ceilings.
+A nested task's rerun action previews a rerun of its enclosing root block and affected
+downstream tasks.
+
 ## Rerun from a task
 
 If a late task fails, fix it and rerun from that task. You do not have to run the whole

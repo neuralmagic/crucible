@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use crate::knobs::Harness;
 use crate::plan::exec::Substrate;
-use crate::plan::exec::runnable::runnable_set;
+use crate::plan::exec::runnable::{runnable_paths, truncated_at};
 use crate::plan::ir::{TaskKind, ValidPlan};
 
 /// Render the compiled plan: tasks in dependency-first order, plus the truncation verdict
@@ -14,15 +14,16 @@ pub fn render(plan: &ValidPlan, caps: &BTreeSet<String>) -> String {
     let mut out = format!(
         "plan v{} — {} tasks, budget ${}\n",
         p.version,
-        p.tasks.len(),
+        plan.walk().len(),
         p.budget.usd
     );
     if let Some(reason) = &p.reason {
         out.push_str(&format!("reason: {reason}\n"));
     }
-    let runnable = runnable_set(plan, &Substrate { caps: caps.clone() });
-    for t in plan.tasks_topo() {
-        let ok = runnable.contains(&t.name);
+    let runnable = runnable_paths(plan, &Substrate { caps: caps.clone() });
+    for placed in plan.walk() {
+        let t = placed.task;
+        let ok = runnable.contains(&placed.path);
         let deps = if t.depends_on.is_empty() {
             "-".to_string()
         } else {
@@ -73,6 +74,28 @@ pub fn render(plan: &ValidPlan, caps: &BTreeSet<String>) -> String {
                 format!("block[{}]", members.join(", "))
             }
         };
+        if let Some(section) = placed.section {
+            detail.push_str(&format!(" section={}", section.as_str()));
+        }
+        if let Some(over) = &t.over {
+            detail.push_str(&format!(
+                " over={over} max={}",
+                t.max_fanout
+                    .map_or_else(|| "default".into(), |n| n.to_string())
+            ));
+        }
+        if let Some(looping) = t.block().and_then(|b| b.looping.as_ref()) {
+            detail.push_str(&format!(
+                " again={} rounds={} duration={}",
+                looping.again,
+                looping
+                    .rounds
+                    .map_or_else(|| "run ceiling".into(), |n| n.to_string()),
+                looping
+                    .duration
+                    .map_or_else(|| "run ceiling".into(), |d| d.to_string())
+            ));
+        }
         if let Some(session) = &t.session {
             detail.push_str(&format!(" session={session}"));
         }
@@ -84,7 +107,7 @@ pub fn render(plan: &ValidPlan, caps: &BTreeSet<String>) -> String {
         }
         out.push_str(&format!(
             "  {:<20} {:<28} needs={:<8} {} deps: {}{}\n",
-            t.name.0,
+            placed.path,
             detail,
             t.needs,
             if t.required { "required" } else { "advisory" },
@@ -92,17 +115,106 @@ pub fn render(plan: &ValidPlan, caps: &BTreeSet<String>) -> String {
             if ok { "" } else { "  [UNRUNNABLE]" },
         ));
     }
-    match plan
-        .tasks_topo()
-        .find(|t| t.required && !runnable.contains(&t.name))
-    {
+    match truncated_at(plan, &runnable) {
         Some(t) => out.push_str(&format!(
             "verdict: TRUNCATED — required task {} unrunnable with caps [{}]; execute would \
              refuse fail-closed\n",
-            t.name,
+            t,
             caps.iter().cloned().collect::<Vec<_>>().join(", ")
         )),
         None => out.push_str("verdict: runnable\n"),
     }
     out
+}
+
+pub fn explain(plan: &ValidPlan, caps: &BTreeSet<String>) -> String {
+    let mut out = render(plan, caps);
+    let placed = plan.walk();
+    let every = placed.iter().map(|p| p.path.as_str()).collect();
+    for p in &placed {
+        let dependencies: Vec<_> = p
+            .task
+            .depends_on
+            .iter()
+            .filter_map(|d| crate::plan::ir::scope::resolve_path(&every, p.parent.as_deref(), d))
+            .collect();
+        out.push_str(&format!(
+            "\n{}\n  dependencies: {}\n",
+            p.path,
+            if dependencies.is_empty() {
+                "-".into()
+            } else {
+                dependencies.join(", ")
+            }
+        ));
+        let mut scope = p.parent.as_deref();
+        while let Some(parent) = scope {
+            let Some(owner) = placed.iter().find(|owner| owner.path == parent) else {
+                break;
+            };
+            let list = match (&owner.parent, owner.section) {
+                (Some(path), Some(section)) => crate::plan::ir::scope::ListId::Block {
+                    path: path.clone(),
+                    section,
+                },
+                _ => crate::plan::ir::scope::ListId::Root,
+            };
+            let inherited: Vec<_> = placed
+                .iter()
+                .filter(|source| {
+                    source.parent == owner.parent
+                        && source.section == owner.section
+                        && plan.inherits(&list, &owner.task.name, &source.task.name)
+                })
+                .map(|source| source.path.as_str())
+                .collect();
+            out.push_str(&format!(
+                "  inherited via {parent}: {}\n",
+                if inherited.is_empty() {
+                    "-".into()
+                } else {
+                    inherited.join(", ")
+                }
+            ));
+            if let Some(looping) = owner.task.block().and_then(|b| b.looping.as_ref()) {
+                out.push_str(&format!(
+                    "  loop {parent}: again={}, rounds={}, duration={}\n",
+                    looping.again,
+                    looping
+                        .rounds
+                        .map_or_else(|| "run ceiling".into(), |n| n.to_string()),
+                    looping
+                        .duration
+                        .map_or_else(|| "run ceiling".into(), |d| d.to_string())
+                ));
+            }
+            scope = owner.parent.as_deref();
+        }
+        if let Some(block) = p.task.block() {
+            for (name, reference) in &block.exports {
+                out.push_str(&format!("  exports {} = {}/{reference}\n", name.0, p.path));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::plan::cli::text::render;
+    use crate::plan::ir::Plan;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn a_required_nested_capability_is_named_before_execution() {
+        let plan = Plan::from_json_str(r#"{"version":1,"budget":{"usd":1},"task":[{"name":"outer","kind":"block","task":[{"name":"gpu","kind":"command","command":"true","needs":"gpu"}]}]}"#).unwrap().validate().unwrap();
+        let shown = render(&plan, &BTreeSet::new());
+        assert!(shown.contains("2 tasks"), "{shown}");
+        assert!(
+            shown.contains("required task outer/gpu unrunnable"),
+            "{shown}"
+        );
+        assert!(!shown.contains("verdict: runnable"));
+        assert!(render(&plan, &BTreeSet::from(["gpu".into()])).contains("verdict: runnable"));
+    }
 }

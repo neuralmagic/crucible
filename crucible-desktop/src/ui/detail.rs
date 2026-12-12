@@ -37,8 +37,6 @@ fn local_pane(pack: &PackView, log_font: LogFont) -> Pane<'_> {
         verdict: pack.verdict,
         spent: pack.spent,
         cap: pack.budget_usd,
-        passed: pack.passed,
-        failed: pack.failed,
         tasks: &pack.tasks,
         time: pack
             .elapsed
@@ -102,8 +100,6 @@ fn live_pane<'a>(
         verdict: detail.map_or_else(|| launch.verdict(), |detail| detail.verdict),
         spent: detail.map_or_else(|| launch.cost.unwrap_or(0.0), |detail| detail.spent),
         cap: launch.cap,
-        passed: detail.map_or(0, |detail| detail.passed),
-        failed: detail.map_or(0, |detail| detail.failed),
         tasks: detail.map_or(&[], |detail| &detail.fold.tasks),
         time: format!("at {}", launch.created),
         time_note: Some(cap_note(&launch.max_time)),
@@ -160,8 +156,6 @@ fn draft_pane<'a>(
         verdict: Verdict::NotRun,
         spent: 0.0,
         cap: 0.0,
-        passed: 0,
-        failed: 0,
         tasks: &[],
         time: "\u{2014}".to_string(),
         time_note: None,
@@ -307,6 +301,18 @@ pub(crate) fn detail(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
             );
     };
 
+    let scope_blocks = crucible_contract::path::Blocks::of(
+        pane.tasks
+            .iter()
+            .filter(|t| t.is_block())
+            .map(|t| t.name.as_str()),
+    );
+    let scoped = crate::session::scoped_tasks(pane.tasks, app.run.execution_scope.as_deref());
+    let pane = Pane {
+        tasks: &scoped,
+        ..pane
+    };
+
     if app.terminal_expanded && app.terminal.is_some() {
         return crate::ui::terminal::terminal_fullscreen(&pane, app, p);
     }
@@ -321,6 +327,33 @@ pub(crate) fn detail(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         .pb(20.0)
         .gap(16.0)
         .child(header(&pane, app, p, layer));
+
+    if let Some(scope) = &app.run.execution_scope {
+        let mut paths = Vec::new();
+        let mut path = scope_blocks.parse(scope).ok();
+        while let Some(current) = path {
+            paths.push(current.to_string());
+            path = current.parent();
+        }
+        paths.reverse();
+        let mut crumbs = row().gap(4.0).center_y().child(
+            Button::new("All executions")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|app: &mut App| app.select_execution(None))
+                .build(p.k),
+        );
+        for path in paths {
+            crumbs = crumbs
+                .child(text("/").font(p.k.ty.small).color(p.c.text_muted))
+                .child(
+                    Button::new(path.clone())
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(move |app: &mut App| app.select_execution(Some(path.clone())))
+                        .build(p.k),
+                );
+        }
+        body = body.child(crumbs);
+    }
 
     if let Some(problem) = &pane.problem {
         body = body.child(banner(problem, p));
@@ -794,15 +827,15 @@ fn tasks_stat(pane: &Pane, p: &Paint) -> El {
         .collect();
     let note = if counts[2] > 0 {
         format!("{} running", counts[2])
-    } else if pane.failed > 0 {
-        format!("{} failed", pane.failed)
+    } else if counts[1] > 0 {
+        format!("{} failed", counts[1])
     } else {
         String::new()
     };
     stat(
         "tasks",
         "Tasks",
-        &format!("{} / {}", pane.passed, pane.tasks.len()),
+        &format!("{} / {}", counts[0], pane.tasks.len()),
         p.c.text_base,
         Some(meter("tasks-track", &parts, p)),
         &note,

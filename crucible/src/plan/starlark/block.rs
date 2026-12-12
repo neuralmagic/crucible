@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 use crate::duration::TaskTimeout;
 use crate::plan::diag;
 use crate::plan::ir::block::{Block, Loop};
-use crate::plan::ir::{Task, TaskKind, TaskName};
+use crate::plan::ir::{OutputField, Task, TaskKind, TaskName};
 use crate::plan::starlark::error::CompileError;
 use crate::plan::starlark::state::{
     Result, Value, known_kwargs, take_declared_name, take_optional_task_name, take_value,
@@ -32,6 +32,25 @@ pub(crate) fn block_kind(named: &mut BTreeMap<String, Value>) -> Result<(TaskNam
     let catch = take_task_list(named, "catch", false)?;
     let ensure = take_task_list(named, "ensure", false)?;
     let result = take_optional_task_name(named, "result")?;
+    let exports = match named.remove("exports") {
+        None | Some(Value::None) => BTreeMap::new(),
+        Some(Value::Map(fields)) => fields
+            .into_iter()
+            .map(|(field, value)| match value {
+                Value::Output(output) => Ok((OutputField(field), output.reference)),
+                _ => Err(wrong_type(
+                    "exports",
+                    "a dictionary of names to typed task fields",
+                )),
+            })
+            .collect::<Result<_>>()?,
+        _ => {
+            return Err(wrong_type(
+                "exports",
+                "a dictionary of names to typed task fields",
+            ));
+        }
+    };
     let looping = match named.remove("loop") {
         None | Some(Value::None) => None,
         Some(Value::Loop(looping)) => Some(looping),
@@ -42,6 +61,7 @@ pub(crate) fn block_kind(named: &mut BTreeMap<String, Value>) -> Result<(TaskNam
         catch,
         ensure,
         result,
+        exports,
         looping,
     });
     Ok((name, kind))
@@ -675,5 +695,24 @@ workflow(type = "playbook", tasks = [block(name = "b", tasks = [inner, embedded,
                 "{lane}"
             );
         }
+    }
+    #[test]
+    fn a_block_exports_typed_fields_from_multiple_body_tasks() {
+        let compiled = compile_with(
+            r#"
+a = command(name = "a", run = "true", emits = {"score": "number"})
+b = command(name = "b", run = "true", emits = {"ready": "boolean"})
+bundle = block(name = "bundle", tasks = [a, b], exports = {"score": a.score, "ready": b.ready})
+ship = command(name = "ship", run = "true", depends_on = [bundle], when = bundle.ready)
+workflow(type = "playbook", tasks = [bundle, ship])
+"#,
+            &[],
+        );
+        let value: Value = serde_json::from_str(&compiled.canonical_json).unwrap();
+        assert_eq!(
+            value["task"][0]["exports"]["score"],
+            json!({"task": "a", "field": "score"})
+        );
+        assert_eq!(value["task"][1]["when"]["field"], "ready");
     }
 }
