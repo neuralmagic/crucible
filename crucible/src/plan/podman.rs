@@ -215,10 +215,7 @@ struct Environment {
 
 fn environment(invocation: &Invocation<'_>) -> Result<Environment, Error> {
     let mut values = invocation.env.container_values(invocation.process);
-    values.insert(
-        crate::plan::runner::INPUTS_FILE_ENV.into(),
-        INPUTS_PATH.into(),
-    );
+    values.insert(crate::plan::INPUTS_FILE_ENV.into(), INPUTS_PATH.into());
     let mut file = tempfile::Builder::new()
         .prefix("crucible-podman-env-")
         .tempfile()
@@ -241,8 +238,8 @@ fn environment(invocation: &Invocation<'_>) -> Result<Environment, Error> {
         if !crate::host_env::BASE.contains(&name)
             && ![
                 crate::plan::TASK_NAME_ENV,
-                crate::plan::runner::INPUTS_ENV,
-                crate::plan::runner::INPUTS_FILE_ENV,
+                crate::plan::INPUTS_ENV,
+                crate::plan::INPUTS_FILE_ENV,
             ]
             .contains(&name)
         {

@@ -23,13 +23,8 @@ use crate::plan::output::{Finished, Output, json_line, run_echoed};
 use crate::plan::task_runner::TaskRunner;
 use crucible_contract::TransportCause;
 
-/// Upstream results as JSON, set only while they fit [`INPUTS_ENV_MAX`].
-pub const INPUTS_ENV: &str = "CRUCIBLE_INPUTS";
-/// Path to a file holding the same JSON, always set.
-pub const INPUTS_FILE_ENV: &str = "CRUCIBLE_INPUTS_FILE";
-/// Linux refuses any one environment string over 128 KiB, and the whole environment shares
-/// `ARG_MAX` with argv.
-const INPUTS_ENV_MAX: usize = 64 * 1024;
+use crate::plan::INPUTS_ENV_MAX;
+pub use crate::plan::{INPUTS_ENV, INPUTS_FILE_ENV};
 /// The run's buildit socket, set for command and evaluate tasks alone; `buildit` calls the server
 /// there.
 pub const BUILDIT_SOCKET_ENV: &str = "CRUCIBLE_BUILDIT_SOCKET";

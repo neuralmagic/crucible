@@ -1,6 +1,6 @@
 pub use crucible_contract::execution::{ContainerImage, Execution, ImageError};
 
-use crate::plan::ir::Task;
+use crate::plan::ir::task::Task;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecutionRefused {

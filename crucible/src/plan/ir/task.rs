@@ -299,7 +299,7 @@ pub struct Task {
     #[serde(default)]
     pub isolation: Option<Isolation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution: Option<crate::plan::ir::execution::Execution>,
+    pub execution: Option<crucible_contract::execution::Execution>,
     /// Dependency-join semantics (see [`Join`]).
     #[serde(default)]
     pub join: Join,
