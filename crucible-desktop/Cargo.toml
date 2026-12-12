@@ -41,6 +41,7 @@ thiserror = "2"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 crucible = { path = "../crucible", default-features = false }
 crucible-harness = { path = "../crucible-harness" }
+kube = { version = "5.0", default-features = false, features = ["client", "openssl-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 ghostty-vt = { version = "0.9", default-features = false }

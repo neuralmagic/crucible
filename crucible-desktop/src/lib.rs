@@ -40,6 +40,7 @@ mod instance;
 mod issues;
 mod keymap;
 mod keys;
+mod kueue;
 mod link;
 mod live;
 mod logline;
@@ -275,6 +276,7 @@ pub enum Page {
     Teams,
     Providers,
     Blueprints,
+    Clusters,
     Activity,
     Issues,
     Admin,
@@ -293,6 +295,7 @@ impl Page {
             Page::Teams => "teams",
             Page::Providers => "providers",
             Page::Blueprints => "blueprints",
+            Page::Clusters => "clusters",
             Page::Activity => "activity",
             Page::Issues => "issues",
             Page::Admin => "admin",
@@ -311,6 +314,7 @@ impl Page {
             Page::Teams => "Teams",
             Page::Providers => "Providers",
             Page::Blueprints => "Blueprints",
+            Page::Clusters => "Clusters",
             Page::Activity => "Activity",
             Page::Issues => "Issues",
             Page::Admin => "Admin",
@@ -561,6 +565,12 @@ pub struct App {
     fleet_client: fleet::Client,
     fleet_seen: u64,
     fleet_sent: Vec<(String, profile::Profile)>,
+    pub kueue: kueue::watch::Seen,
+    kueue_client: kueue::watch::Client,
+    kueue_seen: u64,
+    kueue_sent: Option<Vec<String>>,
+    pub kueue_picking: bool,
+    pub kueue_toggled: std::collections::HashSet<String>,
     /// The approvals each profile was last seen waiting on, to say when they grow.
     approvals_known: HashMap<String, usize>,
     copied: HashMap<String, rune_kit::CopyButtonState>,
@@ -673,6 +683,7 @@ pub fn run() {
                     Page::Teams,
                     Page::Providers,
                     Page::Blueprints,
+                    Page::Clusters,
                     Page::Activity,
                     Page::Issues,
                     Page::Admin,
@@ -879,7 +890,7 @@ mod tests {
                 assert_eq!(elsewhere, 1, "{page:?} is in one group");
             }
         }
-        for alone in [Page::Runs, Page::Triggers, Page::Blueprints] {
+        for alone in [Page::Runs, Page::Triggers, Page::Blueprints, Page::Clusters] {
             assert_eq!(alone.group(), None, "{alone:?}");
         }
         assert_eq!(Group::Settings.pages()[0], Page::Settings);

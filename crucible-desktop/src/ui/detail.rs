@@ -242,6 +242,7 @@ pub(crate) fn detail(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         crate::Page::Teams => return teams::page(app, p),
         crate::Page::Providers => return providers::page(app, p),
         crate::Page::Blueprints => return blueprints::page(app, p),
+        crate::Page::Clusters => return crate::ui::clusters::page(app, p),
         crate::Page::Activity => return crate::ui::activity::page(app, p),
         crate::Page::Issues => return issues::page(app, p),
         crate::Page::Admin => return admin::page(app, p),
