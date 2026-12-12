@@ -1343,6 +1343,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
+ "serde_path_to_error",
  "spiffe",
  "starlark",
  "starlark_syntax",
@@ -1396,6 +1397,7 @@ version = "0.9.7"
 dependencies = [
  "flate2",
  "jsonschema",
+ "oci-spec",
  "percent-encoding",
  "serde",
  "serde_json",
