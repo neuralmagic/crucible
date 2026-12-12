@@ -29,6 +29,13 @@ pub struct DeclaredSecret {
 struct Manifest {
     #[serde(default)]
     secret: Vec<DeclaredSecret>,
+    #[serde(default)]
+    variant: BTreeMap<String, Variant>,
+}
+
+#[derive(Deserialize)]
+struct Variant {
+    secret: Option<Vec<DeclaredSecret>>,
 }
 
 #[derive(Clone)]
@@ -127,14 +134,16 @@ fn declared_secrets(
     let text = files.get("crucible.toml").ok_or_else(|| {
         "The pack has no crucible.toml; secret requirements could not be read.".to_string()
     })?;
-    let variant = variant
-        .map(crucible::manifest::variant::VariantName::parse)
-        .transpose()
-        .map_err(|e| e.to_string())?;
-    let effective = crucible::manifest::variant::effective_text(text, variant.as_ref())
-        .map_err(|e| format!("Could not resolve secret requirements: {e}"))?;
-    let manifest: Manifest = toml::from_str(&effective)
-        .map_err(|e| format!("Could not read secret requirements: {e}"))?;
+    let mut manifest: Manifest =
+        toml::from_str(text).map_err(|e| format!("Could not read secret requirements: {e}"))?;
+    if let Some(name) = variant {
+        let selected = manifest.variant.remove(name).ok_or_else(|| {
+            format!("Could not read secret requirements: the manifest declares no variant {name:?}")
+        })?;
+        if let Some(secret) = selected.secret {
+            return Ok(secret);
+        }
+    }
     Ok(manifest.secret)
 }
 
@@ -184,5 +193,15 @@ mod tests {
         );
         assert!(declared_secrets(&files, Some("missing")).is_err());
         assert!(declared_secrets(&BTreeMap::new(), None).is_err());
+    }
+
+    #[test]
+    fn variants_inherit_secrets_unless_they_replace_the_list() {
+        let files = BTreeMap::from([("crucible.toml".into(), "[[secret]]\nname = 'base'\nenv = 'BASE'\n[variant.inherit.agent]\nmodel = 'test'\n[variant.empty]\nsecret = []\n".into())]);
+        assert_eq!(
+            declared_secrets(&files, Some("inherit")).unwrap()[0].name,
+            "base"
+        );
+        assert!(declared_secrets(&files, Some("empty")).unwrap().is_empty());
     }
 }
