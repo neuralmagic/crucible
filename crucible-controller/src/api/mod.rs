@@ -89,6 +89,8 @@ pub(crate) mod tests;
         crate::issues::api::overrides::unpark_issue,
         crate::issues::api::reconcile_manual::trigger_reconcile,
         crate::playbooks::api::registry::register_playbook,
+        crate::playbooks::api::tags::set_playbook_tags,
+        crate::playbooks::api::tags::set_draft_tags,
         crate::playbooks::api::import::import_candidates,
         crate::playbooks::api::import::propose_pack_import,
         crate::playbooks::api::import::get_pack_import,
@@ -289,6 +291,8 @@ pub(crate) mod tests;
         dto::KeptPrDto,
         dto::RepoHealthDto,
         crate::issues::api::overrides::OverrideAck,
+        crate::playbooks::api::tags::SetPlaybookTags,
+        crate::playbooks::api::tags::PlaybookTags,
         crate::playbooks::api::registry::RegisterPlaybookBody,
         crate::playbooks::api::registry::RegisterAck,
         crate::playbooks::api::import::ImportCandidatesBody,
@@ -526,6 +530,8 @@ pub fn router(state: ApiState) -> Router {
             crate::issues::api::reconcile_manual::trigger_reconcile
         ))
         .routes(routes!(crate::playbooks::api::registry::register_playbook))
+        .routes(routes!(crate::playbooks::api::tags::set_playbook_tags))
+        .routes(routes!(crate::playbooks::api::tags::set_draft_tags))
         .routes(routes!(crate::playbooks::api::import::import_candidates))
         .routes(routes!(crate::playbooks::api::import::propose_pack_import))
         .routes(routes!(crate::playbooks::api::import::get_pack_import))

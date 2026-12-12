@@ -304,6 +304,20 @@ pub static BINDINGS: &[Binding] = &[
     bind("POST", "/api/playbooks", R::Playbook, V::Create, Route),
     bind("GET", "/api/playbooks/{id}", R::Playbook, V::Read, Route),
     bind(
+        "PUT",
+        "/api/playbooks/{id}/tags",
+        R::Playbook,
+        V::Update,
+        Route,
+    ),
+    bind(
+        "PUT",
+        "/api/playbook-drafts/{id}/tags",
+        R::PlaybookDraft,
+        V::Update,
+        Route,
+    ),
+    bind(
         "GET",
         "/api/playbooks/{id}/schema",
         R::Playbook,

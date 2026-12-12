@@ -40,6 +40,7 @@ mod instance;
 mod issues;
 mod keymap;
 mod keys;
+mod library;
 mod link;
 mod live;
 mod logline;
@@ -267,6 +268,7 @@ pub struct Launcher {
 /// What the detail area shows: the selected run, or one of the controller's management pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
+    Playbooks,
     Runs,
     Triggers,
     Secrets,
@@ -285,6 +287,7 @@ pub enum Page {
 impl Page {
     pub fn id(self) -> &'static str {
         match self {
+            Page::Playbooks => "playbooks",
             Page::Runs => "runs",
             Page::Triggers => "triggers",
             Page::Secrets => "secrets",
@@ -303,6 +306,7 @@ impl Page {
 
     pub fn title(self) -> &'static str {
         match self {
+            Page::Playbooks => "Playbooks",
             Page::Runs => "Runs",
             Page::Triggers => "Triggers",
             Page::Secrets => "Secrets",
@@ -666,6 +670,7 @@ pub fn run() {
                 app.backend = Backend::Controller;
                 let page = std::env::var("CRUCIBLE_PAGE").unwrap_or_default();
                 if let Some(page) = [
+                    Page::Playbooks,
                     Page::Triggers,
                     Page::Secrets,
                     Page::Decisions,

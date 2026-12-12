@@ -45,7 +45,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 55] = [
+    pub const ALL: [Command; 56] = [
         Command::Palette,
         Command::Search,
         Command::Focus(Edge::Left),
@@ -71,6 +71,7 @@ impl Command {
         Command::RerunFailed,
         Command::FixWithAgent,
         Command::SwitchBackend,
+        Command::Open(Page::Playbooks),
         Command::Open(Page::Runs),
         Command::Open(Page::Triggers),
         Command::Open(Page::Secrets),

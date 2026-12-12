@@ -37,6 +37,8 @@ struct Polled {
     finished: Vec<Finished>,
     registered: Vec<String>,
     shareable: Vec<crux::client::Shared>,
+    catalog: Arc<crate::library::Catalog>,
+    history_loaded: Option<String>,
 }
 
 /// The UI-side handle to the live worker. Dropping it ends the poll loop and its streams.
@@ -81,12 +83,16 @@ impl Shared {
         self.snapshot.finished = polled.finished;
         self.snapshot.registered = polled.registered;
         self.snapshot.shareable = polled.shareable;
+        self.snapshot.catalog = polled.catalog;
+        self.snapshot.history_loaded = polled.history_loaded;
     }
 
     fn answered(&mut self, reply: Reply) {
         self.replies += 1;
         let seq = self.replies;
         match reply {
+            Reply::Overview(overview) => self.snapshot.overview = Some(Arc::new(overview)),
+            Reply::TagsSaved(saved) => self.snapshot.tags_saved = Some(saved),
             Reply::Prepared { target, result } => {
                 self.snapshot.prepared = Some(Prepared {
                     seq,
@@ -129,6 +135,21 @@ impl Shared {
 }
 
 impl Client {
+    pub fn overview(&self, entry: crate::library::Entry, request: u64) {
+        self.start(Action::Overview {
+            entry: Box::new(entry),
+            request,
+        });
+    }
+
+    pub fn save_tags(&self, save: crate::library::overview::TagSave) {
+        self.start(Action::SaveTags(save));
+    }
+
+    pub fn refresh_catalog(&self) {
+        let _ = self.tx.send(Msg::Refresh);
+    }
+
     pub fn spawn(connector: Connector, drafts: Option<PathBuf>) -> Self {
         let dirs = Dirs {
             drafts,
@@ -447,6 +468,8 @@ async fn run_client(
                 finished: fetcher.finished.clone(),
                 registered: fetcher.registered.clone(),
                 shareable: fetcher.shareable.clone(),
+                catalog: Arc::clone(&fetcher.catalog),
+                history_loaded: fetcher.history_loaded.clone(),
             };
             publish(&shared, |shared| shared.polled(polled));
         }

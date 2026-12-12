@@ -25,6 +25,7 @@ pub struct Remote {
     pub focus_sent: Option<bool>,
     /// The playbook whose every launch the worker was last told to list.
     pub history_sent: Option<String>,
+    pub history_loaded: Option<String>,
     /// The launch the Compare pane reads against, as last asked of the worker.
     pub compare_sent: Option<String>,
     pub node_sent: Option<crate::live::calls::NodeAsk>,
@@ -37,6 +38,8 @@ pub struct Remote {
     /// Playbooks the controller has registered: the ones a launch form can start.
     pub registered: Vec<String>,
     pub shareable: Vec<crux::client::Shared>,
+    pub catalog: Arc<crate::library::Catalog>,
+    pub library: crate::library::Library,
     /// The open launch form, when there is one.
     pub launcher: Option<Launcher>,
     /// The newest worker reply a launch form has taken.
@@ -125,6 +128,7 @@ impl Remote {
             live_detail: None,
             live_sent: None,
             history_sent: None,
+            history_loaded: None,
             focus_sent: None,
             compare_sent: None,
             node_sent: None,
@@ -133,6 +137,8 @@ impl Remote {
             draft_pack: None,
             registered: Vec::new(),
             shareable: Vec::new(),
+            catalog: Arc::default(),
+            library: Default::default(),
             launcher: None,
             replies: 0,
             notified: 0,

@@ -234,6 +234,7 @@ pub(crate) fn runs_note(runs: i64) -> String {
 
 pub(crate) fn detail(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
     match app.page {
+        crate::Page::Playbooks => return crate::ui::library::page(app, p),
         crate::Page::Settings => return settings_pane(app, p),
         crate::Page::Triggers => return triggers::page(app, p),
         crate::Page::Secrets => return secrets::page(app, p),

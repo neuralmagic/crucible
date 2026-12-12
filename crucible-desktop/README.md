@@ -66,6 +66,25 @@ Two backends, picked from the menu on the account row at the bottom of the sideb
 
 ![the playbook pack, after its checked-in run](docs/playbook.png)
 
+## Playbook library
+
+Open **Playbook library** above the run sidebar to browse every registered playbook and draft
+this controller lets your account read, including shared drafts, retired drafts, and playbooks
+that have never run. Cards show descriptions, owners, source or draft version, and update time.
+Search across names, descriptions, owners, sources and tags; filter registered playbooks or drafts,
+click an owner or tag to narrow the gallery, and sort by name or newest update. Details opens the
+playbook overview: its full description, source and version, ownership and access, inputs, declared
+secret requirements, recent runs, schedules, and related playbooks and drafts. Each section reports
+its own read failure. Launch opens the existing parameter form when the API grants launch permission;
+View runs returns to the tracker. A failed catalog read is shown with a Refresh action.
+
+Shared tags are stored on the controller and editable with update permission. Tags are normalized
+to lowercase, deduplicated and sorted; each playbook or draft may have up to 20 tags of 40 characters.
+Letters, digits, hyphens, underscores and slashes are accepted, starting with a letter or digit.
+Tag saves detect concurrent changes. Clones inherit tags; new publications inherit the draft’s tags,
+and re-pinning preserves the registered playbook’s tags. Older controllers remain browsable and
+show that tag editing requires a controller update.
+
 ## The live controller
 
 The app talks to one controller at a time, its profile, through the `crux` client library. With no
@@ -446,3 +465,8 @@ fails without a shutdown and the test asserts its stderr reaches the failure ban
 - A task shows as running from the engine's `task_started` line. A run on a spoke cluster streams
   its session through its pod's log, so a line too long to echo there arrives when the run ends.
 - The local task list and the live graph are separate backends, not merged into one inventory.
+
+Favorites are personal to this desktop, profile, and signed-in account. Use Favorite
+on a library card or overview, then the Favorites filter to find saved playbooks
+and drafts. Favorites combine with search, owner, type, and tag filters; entries
+remain visible only while the controller allows the account to read them.

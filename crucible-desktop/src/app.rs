@@ -4,6 +4,7 @@ pub mod boot;
 #[cfg(not(target_arch = "wasm32"))]
 mod forge;
 mod launching;
+mod library;
 mod opening;
 mod pages;
 mod reports;

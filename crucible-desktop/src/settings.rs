@@ -290,6 +290,7 @@ pub struct Settings {
     /// The team each profile acts as (`team:<slug>`), by profile name.
     act_as: BTreeMap<String, String>,
     runs_range: BTreeMap<String, String>,
+    favorites: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     /// Where draft working copies are kept; `None` keeps them in the app's data directory.
     pub drafts_dir: Option<PathBuf>,
     /// The cost and time ceilings a pack folder dropped on the app is test-fired under.
@@ -360,6 +361,8 @@ struct Config {
     act_as: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     runs_range: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    favorites: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent: Option<crate::agent::Config>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -453,6 +456,7 @@ impl Settings {
             profile: config.profile,
             act_as: config.act_as,
             runs_range: config.runs_range,
+            favorites: config.favorites,
             drafts_dir: config.drafts_dir.filter(|dir| dir.is_absolute()),
             drop_max_cost: config
                 .drop_max_cost
@@ -494,6 +498,7 @@ impl Settings {
 
     pub fn remove_profile(&mut self, name: &str) {
         self.forge_links.remove(name);
+        self.favorites.remove(name);
         if self.profiles.remove(name).is_some() {
             if self.profile.as_deref() == Some(name) {
                 self.profile = None;
@@ -558,6 +563,28 @@ impl Settings {
         if changed {
             self.save();
         }
+    }
+
+    pub fn favorites(&self, scope: crate::library::FavoriteScope<'_>) -> Option<&BTreeSet<String>> {
+        self.favorites.get(scope.profile)?.get(scope.user)
+    }
+
+    pub fn toggle_favorite(&mut self, scope: crate::library::FavoriteScope<'_>, key: &str) {
+        if self.unreadable.is_some() || scope.user.is_empty() {
+            return;
+        }
+        let accounts = self.favorites.entry(scope.profile.to_string()).or_default();
+        let saved = accounts.entry(scope.user.to_string()).or_default();
+        if !saved.remove(key) {
+            saved.insert(key.to_string());
+        }
+        if saved.is_empty() {
+            accounts.remove(scope.user);
+        }
+        if accounts.is_empty() {
+            self.favorites.remove(scope.profile);
+        }
+        self.save();
     }
 
     pub fn runs_range(&self, playbook: &str) -> Range {
@@ -861,6 +888,7 @@ impl Settings {
             profile: self.profile.clone(),
             act_as: self.act_as.clone(),
             runs_range: self.runs_range.clone(),
+            favorites: self.favorites.clone(),
             profiles: self.profiles.clone(),
             drafts_dir: self.drafts_dir.clone(),
             drop_max_cost: Some(self.drop_max_cost),
@@ -1232,6 +1260,83 @@ proxxy = "socks5://127.0.0.1:1080"
             "removing the profile in use forgets it"
         );
         assert!(!after.profiles().contains_key("jump"));
+    }
+
+    #[test]
+    fn favorites_survive_restarts_and_stay_with_their_profile_account_and_kind() {
+        use crate::library::FavoriteScope;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut settings = Settings::load_from(path.clone());
+        let scope = || FavoriteScope {
+            profile: "production",
+            user: "wren",
+        };
+        settings.toggle_favorite(scope(), "registered:triage");
+        settings.toggle_favorite(scope(), "draft:triage");
+        settings.toggle_favorite(
+            FavoriteScope {
+                profile: "local",
+                user: "wren",
+            },
+            "draft:local",
+        );
+        settings.toggle_favorite(
+            FavoriteScope {
+                profile: "production",
+                user: "robin",
+            },
+            "draft:other",
+        );
+        let read = Settings::load_from(path.clone());
+        let saved = read.favorites(scope()).unwrap();
+        assert_eq!(
+            saved.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["draft:triage", "registered:triage"]
+        );
+        assert!(
+            read.favorites(FavoriteScope {
+                profile: "production",
+                user: "robin"
+            })
+            .unwrap()
+            .contains("draft:other")
+        );
+        assert!(
+            read.favorites(FavoriteScope {
+                profile: "local",
+                user: "wren"
+            })
+            .unwrap()
+            .contains("draft:local")
+        );
+        assert!(
+            read.favorites(FavoriteScope {
+                profile: "local",
+                user: "robin"
+            })
+            .is_none()
+        );
+        settings.toggle_favorite(scope(), "registered:triage");
+        let read = Settings::load_from(path.clone());
+        assert_eq!(
+            read.favorites(scope())
+                .unwrap()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["draft:triage"]
+        );
+        settings.toggle_favorite(scope(), "draft:triage");
+        let read = Settings::load_from(path);
+        assert!(read.favorites(scope()).is_none());
+        assert!(
+            read.favorites(FavoriteScope {
+                profile: "production",
+                user: "robin"
+            })
+            .is_some()
+        );
     }
 
     #[test]

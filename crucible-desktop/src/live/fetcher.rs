@@ -61,11 +61,13 @@ pub(in crate::live) struct Fetcher {
     pub(in crate::live) registered: Vec<String>,
     pub(in crate::live) shareable: Vec<crux::client::Shared>,
     pub(in crate::live) catalog_at: Option<Instant>,
+    pub(in crate::live) catalog: Arc<crate::library::Catalog>,
     run_launches: HashMap<String, String>,
     callers: HashMap<String, crux::dto::CalledBy>,
     pub(in crate::live) node_ask: Option<calls::NodeAsk>,
     /// The playbook whose every launch the list holds, past the controller's cap on it.
     pub(in crate::live) history: Option<String>,
+    pub(in crate::live) history_loaded: Option<String>,
     node_logs: HashMap<calls::NodeAsk, (Result<String, String>, bool)>,
     parents: HashMap<String, Option<calls::Parent>>,
 }
@@ -298,10 +300,12 @@ impl Fetcher {
             registered: Vec::new(),
             shareable: Vec::new(),
             catalog_at: None,
+            catalog: Arc::default(),
             run_launches: HashMap::new(),
             callers: HashMap::new(),
             node_ask: None,
             history: None,
+            history_loaded: None,
             node_logs: HashMap::new(),
             parents: HashMap::new(),
         }
@@ -316,28 +320,43 @@ impl Fetcher {
             return false;
         }
         self.catalog_at = Some(Instant::now());
-        let Ok(connection) = self.connection().await else {
-            return false;
+        let connection = match self.connection().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                let catalog = crate::library::Catalog {
+                    registered: Some(Err(error.clone())),
+                    drafts: Some(Err(error.clone())),
+                };
+                let changed = *self.catalog != catalog;
+                self.catalog = Arc::new(catalog);
+                return changed;
+            }
         };
         let (playbooks, drafts) = tokio::join!(
             within(
                 "the playbooks",
-                connection.client.playbooks::<Vec<crux::dto::Playbook>>(),
+                connection
+                    .client
+                    .playbooks::<Vec<crate::library::Registered>>(),
             ),
             within(
                 "the drafts",
                 connection
                     .client
-                    .playbook_drafts::<Vec<crux::dto::PlaybookDraft>>(),
+                    .playbook_drafts::<Vec<crate::library::Draft>>(),
             ),
         );
-        let ids = match playbooks {
-            Ok(playbooks) => {
-                let mut ids: Vec<String> = playbooks.into_iter().map(|p| p.id).collect();
+        let catalog = crate::library::Catalog {
+            registered: Some(playbooks.map(|books| books.into_iter().map(Into::into).collect())),
+            drafts: None,
+        };
+        let ids = match &catalog.registered {
+            Some(Ok(playbooks)) => {
+                let mut ids: Vec<String> = playbooks.iter().map(|p| p.id.clone()).collect();
                 ids.sort();
                 ids
             }
-            Err(_) => self.registered.clone(),
+            _ => self.registered.clone(),
         };
         let mut shareable: Vec<_> = ids
             .iter()
@@ -345,12 +364,12 @@ impl Fetcher {
             .map(crux::client::Shared::Playbook)
             .collect();
         let mut drafts_changed = false;
-        if let Ok(drafts) = drafts {
-            let mut draft_ids: Vec<String> = drafts.iter().map(|d| d.id.clone()).collect();
+        if let Ok(drafts) = &drafts {
+            let mut draft_ids: Vec<String> = drafts.iter().map(|d| d.draft.id.clone()).collect();
             draft_ids.sort();
             shareable.extend(draft_ids.into_iter().map(crux::client::Shared::Draft));
             if let Some((_, identity)) = &self.identity {
-                let owned = owned(drafts, identity);
+                let owned = owned(drafts.iter().map(|d| d.draft.clone()).collect(), identity);
                 drafts_changed = owned != self.drafts;
                 self.drafts = owned;
             }
@@ -362,7 +381,15 @@ impl Fetcher {
         {
             *drafts = unlaunched(&self.drafts, launches);
         }
-        let changed = drafts_changed || ids != self.registered || shareable != self.shareable;
+        let catalog = crate::library::Catalog {
+            drafts: Some(drafts.map(|drafts| drafts.into_iter().map(Into::into).collect())),
+            ..catalog
+        };
+        let changed = drafts_changed
+            || ids != self.registered
+            || shareable != self.shareable
+            || *self.catalog != catalog;
+        self.catalog = Arc::new(catalog);
         self.registered = ids;
         self.shareable = shareable;
         changed
@@ -571,7 +598,8 @@ impl Fetcher {
                 .offline()
                 .then(|| "Offline; showing what the controller last answered".to_string()),
         };
-        let changed = next != self.view;
+        let changed = next != self.view || self.history_loaded != self.history;
+        self.history_loaded.clone_from(&self.history);
         self.view = next;
         Ok(changed)
     }

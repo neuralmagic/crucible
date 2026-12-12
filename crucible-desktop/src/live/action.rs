@@ -36,6 +36,11 @@ pub(in crate::live) enum Msg {
 
 /// What the window asks for that runs as a task of its own.
 pub(in crate::live) enum Action {
+    Overview {
+        entry: Box<crate::library::Entry>,
+        request: u64,
+    },
+    SaveTags(crate::library::overview::TagSave),
     /// Read a target's params schema and the admin caps, for a launch form.
     Prepare(Target),
     Launch {
@@ -89,6 +94,8 @@ pub(in crate::live) enum Action {
 
 /// What an [`Action`] came to.
 pub(in crate::live) enum Reply {
+    Overview(crate::library::overview::Overview),
+    TagsSaved(crate::library::overview::TagsSaved),
     Prepared {
         target: Target,
         result: Result<Form, String>,
@@ -137,7 +144,10 @@ pub(in crate::live) struct Read {
 impl Action {
     /// Whether the launch list changes when this lands.
     pub(in crate::live) fn launches(&self) -> bool {
-        matches!(self, Action::Launch { .. } | Action::Drop { .. })
+        matches!(
+            self,
+            Action::Launch { .. } | Action::Drop { .. } | Action::SaveTags(_)
+        )
     }
 
     pub(in crate::live) async fn run(
@@ -147,6 +157,10 @@ impl Action {
         reporting: &Arc<Reporting>,
     ) -> Reply {
         match self {
+            Action::Overview { entry, request } => {
+                Reply::Overview(crate::library::overview::Overview::read(&c, *entry, request).await)
+            }
+            Action::SaveTags(save) => Reply::TagsSaved(save.run(&c).await),
             Action::Prepare(target) => {
                 let result = prepare(&c, &target).await;
                 Reply::Prepared { target, result }
@@ -217,6 +231,14 @@ impl Action {
     /// The reply when there is no connection to run on.
     pub(in crate::live) fn failed(self, why: String, dirs: &Dirs) -> Reply {
         match self {
+            Action::Overview { entry, request } => Reply::Overview(
+                crate::library::overview::Overview::failed(entry.target(), request, why),
+            ),
+            Action::SaveTags(save) => Reply::TagsSaved(crate::library::overview::TagsSaved {
+                request: save.request,
+                target: save.target,
+                result: Err(why),
+            }),
             Action::Prepare(target) => Reply::Prepared {
                 target,
                 result: Err(why),

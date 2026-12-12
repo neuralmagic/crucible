@@ -505,6 +505,10 @@ pub struct Snapshot {
     /// Registered playbook ids: the ones the app can launch.
     pub registered: Vec<String>,
     pub shareable: Vec<crux::client::Shared>,
+    pub catalog: Arc<crate::library::Catalog>,
+    pub history_loaded: Option<String>,
+    pub overview: Option<Arc<crate::library::overview::Overview>>,
+    pub tags_saved: Option<crate::library::overview::TagsSaved>,
     pub prepared: Option<Prepared>,
     pub launched: Option<Launched>,
     pub reran: Option<Reran>,
@@ -546,6 +550,112 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn overview_keeps_successful_sections_when_schedules_are_forbidden_and_saves_tags() {
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&writes);
+        let (url, _) = crate::testserver::serve_replies(move |request| {
+            let path = request.line.split_whitespace().nth(1).unwrap_or_default();
+            let value = match path {
+                "/api/whoami" => serde_json::json!({"user": "wren", "role": "user"}),
+                "/api/playbooks/catalogued/schema" => {
+                    serde_json::json!({"type":"object", "properties":{"topic":{"type":"string"}}, "required":["topic"]})
+                }
+                "/api/playbooks/catalogued" => {
+                    serde_json::json!({"id":"catalogued", "source":{"kind":"git", "repo":"org/packs"}, "files":{"crucible.toml":"[[secret]]\nname = 'registry'\nkind = 'registry_authfile'\npath = '/run/auth.json'\n"}})
+                }
+                "/api/playbooks/catalogued/tags" => {
+                    recorded.lock().unwrap().push(request.body.clone());
+                    serde_json::json!({"tags":["gpu"]})
+                }
+                "/api/schedules" => {
+                    return crate::testserver::Reply {
+                        status: 403,
+                        headers: Vec::new(),
+                        body: r#"{"error":"forbidden"}"#.into(),
+                    };
+                }
+                _ => serde_json::json!([]),
+            };
+            crate::testserver::Reply::ok(value.to_string())
+        });
+        let keys = tempfile::tempdir().unwrap();
+        let net = crate::net::Net::uncached_for_tests();
+        let client = Client::spawn_with(
+            net.connector(crate::testserver::target("overview", &url, keys.path())),
+            no_dirs(),
+        );
+        let entry: crate::library::Entry = serde_json::from_value::<crate::library::Registered>(serde_json::json!({"id":"catalogued", "source":{"kind":"git", "repo":"org/packs"}, "tags":[], "actions":["read","update"]})).unwrap().into();
+        client.overview(entry, 7);
+        let snapshot = snapshot_when(&client, Duration::from_secs(5), |s| s.overview.is_some());
+        let overview = snapshot.overview.unwrap();
+        assert_eq!(overview.request, 7);
+        assert_eq!(
+            crate::form::fields(overview.schema.as_ref().unwrap())[0].name,
+            "topic"
+        );
+        assert_eq!(overview.secrets.as_ref().unwrap()[0].name, "registry");
+        assert!(overview.runs.as_ref().unwrap().is_empty());
+        assert!(overview.schedules.is_err());
+        client.save_tags(crate::library::overview::TagSave {
+            request: 9,
+            target: Target::Playbook("catalogued".into()),
+            tags: vec!["GPU".into()],
+            expected: Vec::new(),
+        });
+        let snapshot = snapshot_when(&client, Duration::from_secs(5), |s| s.tags_saved.is_some());
+        let saved = snapshot.tags_saved.unwrap();
+        assert_eq!(saved.request, 9);
+        assert_eq!(saved.result.unwrap(), ["gpu"]);
+        let sent: serde_json::Value = serde_json::from_str(&writes.lock().unwrap()[0]).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({"tags":["GPU"], "expected_tags":[]})
+        );
+    }
+
+    #[test]
+    fn the_library_keeps_every_readable_draft_and_unrun_playbook() {
+        let (url, _) = crate::testserver::serve(|request| {
+            match request.split_whitespace().nth(1) {
+            Some("/api/whoami") => r#"{"user":"wren","role":"user"}"#.into(),
+            Some("/api/playbooks") => serde_json::json!([{
+                "id": "never-run", "description": "Review a release", "owner": "team:release",
+                "source": {"kind": "git", "repo": "org/packs"}, "actions": ["read", "launch"]
+            }]).to_string(),
+            Some("/api/playbook-drafts") => serde_json::json!([
+                {"id": "shared", "owner": "user:someone-else", "latest_version": 3, "actions": ["read"]},
+                {"id": "retired", "owner": "team:release", "retired_at": "2026-12-01T12:00:00Z"}
+            ]).to_string(),
+            _ => "[]".into(),
+        }
+        });
+        let keys = tempfile::tempdir().unwrap();
+        let net = crate::net::Net::uncached_for_tests();
+        let client = Client::spawn_with(
+            net.connector(crate::testserver::target("library", &url, keys.path())),
+            no_dirs(),
+        );
+        let snapshot = snapshot_when(&client, Duration::from_secs(5), |s| {
+            s.catalog.entries().count() == 3
+        });
+        assert!(snapshot.view.launches().is_empty());
+        assert!(snapshot.view.drafts().is_empty());
+        let entries = snapshot
+            .catalog
+            .filtered(&crate::library::Library::default(), None);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["never-run", "retired", "shared"]
+        );
+        assert!(entries[0].launchable);
+        assert!(!entries[2].launchable);
+        assert_eq!(entries[0].description, "Review a release");
+    }
 
     #[test]
     fn historical_runs_do_not_make_missing_drafts_shareable() {
@@ -668,7 +778,9 @@ mod tests {
             assert_eq!(keys_of(&fetcher, "backport"), ["playbook:backport:3"]);
 
             fetcher.history = Some("backport".into());
+            assert_eq!(fetcher.history_loaded, None);
             fetcher.refresh_list().await.unwrap();
+            assert_eq!(fetcher.history_loaded.as_deref(), Some("backport"));
             assert_eq!(
                 keys_of(&fetcher, "backport"),
                 ["playbook:backport:3", "playbook:backport:1"]

@@ -113,6 +113,7 @@ impl From<DraftOrigin> for DraftOriginDto {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PlaybookDraftDto {
     pub id: String,
+    pub tags: Vec<String>,
     pub description: String,
     /// What this draft is based on; null when it started from the skeleton.
     pub origin: Option<DraftOriginDto>,
@@ -142,6 +143,7 @@ impl PlaybookDraftDto {
     fn new(s: DraftSummary, actions: Vec<crate::authz::action::Verb>) -> Self {
         let DraftRow {
             id,
+            tags,
             description,
             origin,
             graduation_repo,
@@ -156,6 +158,7 @@ impl PlaybookDraftDto {
         } = s.draft;
         PlaybookDraftDto {
             id,
+            tags,
             description,
             origin: origin.map(DraftOriginDto::from),
             graduation_repo,
@@ -418,7 +421,7 @@ pub(crate) async fn create_playbook_draft(
 /// The draft `id` names, decided for `verb` against its owner; a caller who may not read it is
 /// told it does not exist.
 #[allow(clippy::result_large_err)]
-async fn readable_draft(
+pub(crate) async fn readable_draft(
     state: &ApiState,
     caller: &crate::authz::Caller,
     id: &str,
