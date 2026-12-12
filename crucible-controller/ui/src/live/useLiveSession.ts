@@ -3,6 +3,7 @@ import {
   parseSessionLine,
   parseStatus,
   type LivePlanTask,
+  type LoopStopReason,
   type LiveStatus,
   type LiveTaskResult,
   type SessionLine,
@@ -24,6 +25,7 @@ export interface PlaybookLive {
   planVersion: number;
   started: ReadonlySet<string>;
   results: ReadonlyMap<string, LiveTaskResult>;
+  loopStops?: ReadonlyMap<string, LoopStopReason>;
 }
 
 export interface LiveSessionState {
@@ -96,6 +98,8 @@ export function useLiveSession(runId: string, onEnded?: (reason: string) => void
         setPlaybook((p) => ({ ...p, plan: line.tasks, planVersion: line.plan_version }));
       } else if (line.kind === 'task_started') {
         setPlaybook((p) => ({ ...p, started: new Set(p.started).add(line.task) }));
+      } else if (line.kind === 'loop_stopped') {
+        setPlaybook((p) => ({ ...p, loopStops: new Map(p.loopStops).set(line.task, line.reason) }));
       } else if (line.kind === 'task_result') {
         setPlaybook((p) => {
           const results = new Map(p.results);

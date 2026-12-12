@@ -3475,6 +3475,7 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/playbooks/drafts/co-draft",
         "/api/playbooks/{id}",
         "/api/playbooks/{id}/schema",
+        "/api/playbooks/{id}/tags",
         "/api/playbooks/{id}/launch",
         "/api/playbooks/{id}/blueprint",
         "/api/playbooks/{id}/blueprint/public",
@@ -3485,6 +3486,7 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/playbook-limits",
         "/api/playbook-drafts/{id}",
         "/api/playbook-drafts/{id}/files",
+        "/api/playbook-drafts/{id}/tags",
         "/api/playbook-drafts/{id}/preview",
         "/api/playbook-drafts/{id}/origin/files",
         "/api/playbook-drafts/{id}/history",
@@ -16555,3 +16557,5 @@ async fn a_real_blocks_run_serves_its_graph_evidence_and_crux_views(pool: PgPool
     );
     Ok(())
 }
+
+mod playbook_tags;

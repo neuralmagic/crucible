@@ -857,7 +857,7 @@ pub(crate) fn replacement(function: &str, argument: &str) -> Option<(&'static st
 pub(crate) fn placeholder(name: &TaskName) -> Task {
     Task {
         task: TaskKind::Command {
-            command: String::new(),
+            command: Default::default(),
         },
         ..engine(&name.0, EngineOp::Propose, None, Vec::new())
     }
@@ -961,6 +961,8 @@ pub(crate) fn known_kwargs(function: &str) -> &'static [&'static str] {
         "command" => &[
             "name",
             "run",
+            "image",
+            "execution",
             "emits",
             "depends_on",
             "needs",
@@ -983,6 +985,8 @@ pub(crate) fn known_kwargs(function: &str) -> &'static [&'static str] {
         "evaluate" => &[
             "name",
             "run",
+            "image",
+            "execution",
             "threshold",
             "direction",
             "emits",
@@ -1009,6 +1013,7 @@ pub(crate) fn known_kwargs(function: &str) -> &'static [&'static str] {
         "repeat" => &["times"],
         "loop" => &["again", "rounds", "duration"],
         "block" => &[
+            "exports",
             "name",
             "tasks",
             "catch",
@@ -1643,6 +1648,7 @@ pub(crate) fn engine(
         session: None,
         needs: "any".to_owned(),
         required: true,
+        execution: None,
         isolation: None,
         join: Join::All,
         stage: Stage::Iteration,

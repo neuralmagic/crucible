@@ -264,6 +264,7 @@ pub struct Settings {
     pub keychain: bool,
     /// Ask GitHub once a day whether a newer release exists.
     pub updates: bool,
+    dismissed_controller_updates: BTreeMap<String, String>,
     /// Announce the signed-in user's runs as they finish.
     pub notify: bool,
     /// Announce decision requests the signed-in user may answer as they open.
@@ -291,6 +292,7 @@ pub struct Settings {
     act_as: BTreeMap<String, String>,
     runs_range: BTreeMap<String, String>,
     pub kube_contexts: Vec<String>,
+    favorites: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     /// Where draft working copies are kept; `None` keeps them in the app's data directory.
     pub drafts_dir: Option<PathBuf>,
     /// The cost and time ceilings a pack folder dropped on the app is test-fired under.
@@ -332,6 +334,8 @@ struct Config {
     compact_graph: Option<bool>,
     keychain: Option<bool>,
     check_updates: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dismissed_controller_updates: BTreeMap<String, String>,
     notify: Option<bool>,
     notify_decisions: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -363,6 +367,8 @@ struct Config {
     runs_range: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     kube_contexts: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    favorites: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent: Option<crate::agent::Config>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -441,6 +447,7 @@ impl Settings {
             compact_graph: config.compact_graph.unwrap_or(true),
             keychain: config.keychain.unwrap_or(false),
             updates: config.check_updates.unwrap_or(true),
+            dismissed_controller_updates: config.dismissed_controller_updates,
             notify: config.notify.unwrap_or(true),
             ask: config.notify_decisions.unwrap_or(true),
             editor: config.editor,
@@ -457,6 +464,7 @@ impl Settings {
             act_as: config.act_as,
             runs_range: config.runs_range,
             kube_contexts: config.kube_contexts,
+            favorites: config.favorites,
             drafts_dir: config.drafts_dir.filter(|dir| dir.is_absolute()),
             drop_max_cost: config
                 .drop_max_cost
@@ -498,6 +506,8 @@ impl Settings {
 
     pub fn remove_profile(&mut self, name: &str) {
         self.forge_links.remove(name);
+        self.favorites.remove(name);
+        self.dismissed_controller_updates.remove(name);
         if self.profiles.remove(name).is_some() {
             if self.profile.as_deref() == Some(name) {
                 self.profile = None;
@@ -562,6 +572,28 @@ impl Settings {
         if changed {
             self.save();
         }
+    }
+
+    pub fn favorites(&self, scope: crate::library::FavoriteScope<'_>) -> Option<&BTreeSet<String>> {
+        self.favorites.get(scope.profile)?.get(scope.user)
+    }
+
+    pub fn toggle_favorite(&mut self, scope: crate::library::FavoriteScope<'_>, key: &str) {
+        if self.unreadable.is_some() || scope.user.is_empty() {
+            return;
+        }
+        let accounts = self.favorites.entry(scope.profile.to_string()).or_default();
+        let saved = accounts.entry(scope.user.to_string()).or_default();
+        if !saved.remove(key) {
+            saved.insert(key.to_string());
+        }
+        if saved.is_empty() {
+            accounts.remove(scope.user);
+        }
+        if accounts.is_empty() {
+            self.favorites.remove(scope.profile);
+        }
+        self.save();
     }
 
     pub fn runs_range(&self, playbook: &str) -> Range {
@@ -708,6 +740,20 @@ impl Settings {
 
     pub fn set_updates(&mut self, on: bool) {
         self.updates = on;
+        self.save();
+    }
+
+    pub fn controller_update_dismissed(&self, profile: &str, version: &str) -> bool {
+        self.dismissed_controller_updates
+            .get(profile)
+            .is_some_and(|dismissed| {
+                crate::version::beside(dismissed, version) == Some(std::cmp::Ordering::Equal)
+            })
+    }
+
+    pub fn dismiss_controller_update(&mut self, profile: &str, version: &str) {
+        self.dismissed_controller_updates
+            .insert(profile.to_string(), version.to_string());
         self.save();
     }
 
@@ -860,6 +906,7 @@ impl Settings {
             compact_graph: Some(self.compact_graph),
             keychain: Some(self.keychain),
             check_updates: Some(self.updates),
+            dismissed_controller_updates: self.dismissed_controller_updates.clone(),
             notify: Some(self.notify),
             notify_decisions: Some(self.ask),
             editor: self.editor,
@@ -876,6 +923,7 @@ impl Settings {
             act_as: self.act_as.clone(),
             runs_range: self.runs_range.clone(),
             kube_contexts: self.kube_contexts.clone(),
+            favorites: self.favorites.clone(),
             profiles: self.profiles.clone(),
             drafts_dir: self.drafts_dir.clone(),
             drop_max_cost: Some(self.drop_max_cost),
@@ -1101,6 +1149,21 @@ share = 1.0
     }
 
     #[test]
+    fn dismissing_an_update_survives_restarts_but_not_a_new_version_or_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut settings = Settings::load_from(path.clone());
+        assert!(!settings.controller_update_dismissed("production", "0.9.8"));
+        settings.dismiss_controller_update("production", "0.9.8");
+        let read = Settings::load_from(path);
+        assert!(read.controller_update_dismissed("production", "0.9.8"));
+        assert!(read.controller_update_dismissed("production", "v0.9.8+rebuilt"));
+        assert!(!read.controller_update_dismissed("production", "0.9.9"));
+        assert!(!read.controller_update_dismissed("staging", "0.9.8"));
+        assert!(!read.controller_update_dismissed("production", "unknown"));
+    }
+
+    #[test]
     fn the_log_pager_is_on_until_turned_off_and_stays_off() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("crucible-playbooks").join("config.toml");
@@ -1269,6 +1332,83 @@ proxxy = "socks5://127.0.0.1:1080"
         settings.use_profile("default");
         settings.remove_profile("wdc");
         assert_eq!(Settings::load_from(path).kube_contexts, ["pirate", "wdc"]);
+    }
+
+    #[test]
+    fn favorites_survive_restarts_and_stay_with_their_profile_account_and_kind() {
+        use crate::library::FavoriteScope;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut settings = Settings::load_from(path.clone());
+        let scope = || FavoriteScope {
+            profile: "production",
+            user: "wren",
+        };
+        settings.toggle_favorite(scope(), "registered:triage");
+        settings.toggle_favorite(scope(), "draft:triage");
+        settings.toggle_favorite(
+            FavoriteScope {
+                profile: "local",
+                user: "wren",
+            },
+            "draft:local",
+        );
+        settings.toggle_favorite(
+            FavoriteScope {
+                profile: "production",
+                user: "robin",
+            },
+            "draft:other",
+        );
+        let read = Settings::load_from(path.clone());
+        let saved = read.favorites(scope()).unwrap();
+        assert_eq!(
+            saved.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["draft:triage", "registered:triage"]
+        );
+        assert!(
+            read.favorites(FavoriteScope {
+                profile: "production",
+                user: "robin"
+            })
+            .unwrap()
+            .contains("draft:other")
+        );
+        assert!(
+            read.favorites(FavoriteScope {
+                profile: "local",
+                user: "wren"
+            })
+            .unwrap()
+            .contains("draft:local")
+        );
+        assert!(
+            read.favorites(FavoriteScope {
+                profile: "local",
+                user: "robin"
+            })
+            .is_none()
+        );
+        settings.toggle_favorite(scope(), "registered:triage");
+        let read = Settings::load_from(path.clone());
+        assert_eq!(
+            read.favorites(scope())
+                .unwrap()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["draft:triage"]
+        );
+        settings.toggle_favorite(scope(), "draft:triage");
+        let read = Settings::load_from(path);
+        assert!(read.favorites(scope()).is_none());
+        assert!(
+            read.favorites(FavoriteScope {
+                profile: "production",
+                user: "robin"
+            })
+            .is_some()
+        );
     }
 
     #[test]

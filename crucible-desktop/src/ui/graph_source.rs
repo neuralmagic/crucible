@@ -12,7 +12,7 @@ use crate::ui::Paint;
 use crate::ui::graph_call::{self, At, Targets};
 
 pub(crate) fn graph_frame<'a>(tasks: &'a [TaskView], id: &str) -> Option<(At<'a>, &'a TaskView)> {
-    let rest = id.strip_prefix('g')?;
+    let rest = id.strip_prefix('g').or_else(|| id.strip_prefix('b'))?;
     let (i, k) = match rest.split_once('k') {
         Some((i, k)) => (i, Some(k.parse::<usize>().ok()?)),
         None => (rest, None),
@@ -448,7 +448,18 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
     let above = ancestors(tasks);
     let (mut faded, mut heavy) = (Vec::new(), Vec::new());
     let mut ranks: Vec<String> = Vec::new();
+    let hidden = |task: &TaskView| {
+        tasks.iter().any(|parent| {
+            parent.is_block()
+                && parent.name != task.name
+                && crate::session::within(&task.name, &parent.name)
+                && shown.folded.contains(&parent.name)
+        })
+    };
     for (to, task) in tasks.iter().enumerate() {
+        if hidden(task) {
+            continue;
+        }
         let passed_over = matches!(
             task.state(),
             TaskState::Settled(TaskStatus::NotTaken | TaskStatus::Skipped)
@@ -627,6 +638,9 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
     }
     let mut revise = Vec::new();
     for (from, task) in tasks.iter().enumerate() {
+        if hidden(task) {
+            continue;
+        }
         let rounds = task.rounds.last().map_or(0, |round| round.n);
         for target in &task.revise {
             let label = match rounds {
@@ -660,7 +674,7 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
         ));
     }
     for (i, task) in tasks.iter().enumerate() {
-        if task.is_block() || open_frame(i) {
+        if hidden(task) || task.is_block() || open_frame(i) {
             continue;
         }
         if let Some(class) = state_class(task.state()) {
@@ -683,7 +697,7 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
             Some(Edit::Broken) => ink.fail.stroke,
             None => continue,
         };
-        if open_frame(i) {
+        if hidden(task) || open_frame(i) {
             continue;
         }
         let node = if task.is_block() {
@@ -695,7 +709,7 @@ pub(crate) fn mermaid_source<'a>(tasks: &'a [TaskView], shown: &Shown, ink: &Ink
     }
     if let Some(open) = shown
         .open
-        .filter(|open| tasks.iter().any(|task| task.name == *open))
+        .filter(|open| tasks.iter().any(|task| task.name == *open && !hidden(task)))
     {
         source.push_str(&format!(
             "  style {} stroke:{}\n",
@@ -807,6 +821,18 @@ impl Emitter<'_, '_> {
         let task = &self.tasks[i];
         let pad = " ".repeat(indent);
         if task.is_block() {
+            if self.shown.folded.contains(&task.name) {
+                self.source.push_str(&format!(
+                    "{pad}subgraph b{i} [\"{}\"]\n{pad}  t{i}[\"{}\"]\n{pad}end\n",
+                    block_title(task),
+                    task.phase.unwrap_or(task.state().label())
+                ));
+                if let Some(class) = state_class(task.state()) {
+                    self.classes
+                        .push((format!("b{i}"), format!("block_{class}")));
+                }
+                return;
+            }
             self.source
                 .push_str(&format!("{pad}subgraph b{i} [\"{}\"]\n", block_title(task)));
             let mut body = Vec::new();
@@ -2017,5 +2043,23 @@ mod tests {
         };
         let tops = ["setup", "analyze", "measure", "teardown", "finalize"].map(top);
         assert!(tops.is_sorted_by(|a, b| a < b), "{tops:?}");
+    }
+    #[test]
+    fn a_folded_block_hides_its_children_and_keeps_external_edges() {
+        let mut tasks = fold(include_str!(
+            "../../../crucible/tests/fixtures/blocks-session.jsonl"
+        ));
+        tasks[7].revise = vec!["trials/build".into()];
+        tasks[7].max_rounds = 3;
+        let shown = source(&tasks, None, &["trials"]);
+        assert!(shown.contains("subgraph b2"));
+        assert!(shown.contains("b1 --> b2"));
+        assert!(shown.contains("b2 --> t3"));
+        assert!(!shown.contains("t6"), "{shown}");
+        assert!(!shown.contains("t7"), "{shown}");
+        assert_eq!(
+            graph_frame(&tasks, "b2").map(|(_, t)| t.name.as_str()),
+            Some("trials")
+        );
     }
 }

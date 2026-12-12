@@ -631,6 +631,16 @@ pub enum CompileError {
     TimeoutNotString,
     #[error(transparent)]
     InvalidTimeout(#[from] crate::duration::BadTimeout),
+    #[error(transparent)]
+    InvalidExecution(#[from] crate::plan::ir::execution::ImageError),
+    #[error("{argument}: {source}")]
+    StructuredExecution {
+        argument: &'static str,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("execution and image cannot be combined; put image inside execution")]
+    ExecutionWithImage,
     #[error("\"history\" must be an integer")]
     HistoryNotInteger,
     #[error(

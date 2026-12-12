@@ -8,6 +8,7 @@ mod afterglow;
 mod agent;
 mod apikeys;
 mod app;
+mod artifacts;
 #[cfg(test)]
 mod budget;
 mod captured;
@@ -41,6 +42,7 @@ mod issues;
 mod keymap;
 mod keys;
 mod kueue;
+mod library;
 mod link;
 mod live;
 mod logline;
@@ -268,6 +270,7 @@ pub struct Launcher {
 /// What the detail area shows: the selected run, or one of the controller's management pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
+    Playbooks,
     Runs,
     Triggers,
     Secrets,
@@ -287,6 +290,7 @@ pub enum Page {
 impl Page {
     pub fn id(self) -> &'static str {
         match self {
+            Page::Playbooks => "playbooks",
             Page::Runs => "runs",
             Page::Triggers => "triggers",
             Page::Secrets => "secrets",
@@ -306,6 +310,7 @@ impl Page {
 
     pub fn title(self) -> &'static str {
         match self {
+            Page::Playbooks => "Playbooks",
             Page::Runs => "Runs",
             Page::Triggers => "Triggers",
             Page::Secrets => "Secrets",
@@ -418,6 +423,7 @@ enum Open {
 pub struct RunView {
     /// The task card shown open, and the task the Data pane shows.
     pub expanded: Option<String>,
+    pub execution_scope: Option<String>,
     pub inspect: inspect::Inspect,
     /// Fan-outs the graph draws without their instances.
     pub folded: HashSet<String>,
@@ -517,6 +523,7 @@ pub struct App {
     /// The captured file the Files tab shows, by key; the first listed when none is picked.
     pub run_file: Option<String>,
     pub files_md_source: bool,
+    pub(crate) artifacts: artifacts::Viewer,
     /// The Report pane's report, controls, picked tabs and its table's sort, kept for the
     /// selection.
     pub report_shown: report::shown::Scoped<Selection>,
@@ -678,6 +685,7 @@ pub fn run() {
                 app.backend = Backend::Controller;
                 let page = std::env::var("CRUCIBLE_PAGE").unwrap_or_default();
                 if let Some(page) = [
+                    Page::Playbooks,
                     Page::Triggers,
                     Page::Secrets,
                     Page::Decisions,

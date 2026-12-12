@@ -196,6 +196,7 @@ mod tests {
 
     fn blueprint(owner: &str) -> PlaybookRow {
         PlaybookRow {
+            tags: Vec::new(),
             id: "pack".to_string(),
             description: "d".to_string(),
             source: PlaybookSource::Draft {

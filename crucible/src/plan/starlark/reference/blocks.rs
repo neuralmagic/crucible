@@ -81,6 +81,11 @@ pub(crate) fn functions() -> Vec<Function> {
                      read `block.field`. A loop's are those of its last round.",
                 ),
                 Kwarg::new(
+                    "exports",
+                    "dict[str, task.field]",
+                    "Typed fields from unmapped body tasks, exposed under these names. Choose exports or result. Missing or non-passing sources fail the block; files require result.",
+                ),
+                Kwarg::new(
                     "loop",
                     "loop(again = task.field, ...)",
                     "Run the body round after round while `again` holds. Not with `over`.",

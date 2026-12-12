@@ -1,0 +1,739 @@
+{
+  "model": "gemini-4-neon-high",
+  "effort": "high",
+  "trials_per_case": 2,
+  "repair_limit": 1,
+  "binary_sha256": "f64031027e6c782aef3a64e35c88987e27f3b407ab177ba2c7f4a9912f5c574d",
+  "records": [
+    {
+      "case": "mapped_exports",
+      "trial": 0,
+      "format": "dsl",
+      "attempts": [
+        {
+          "metrics": {
+            "author_seconds": 30.640670083928853,
+            "source_bytes": 830,
+            "usage": {
+              "input_tokens": 11892,
+              "output_tokens": 3065,
+              "thinking_tokens": 2791,
+              "cache_read_tokens": 0,
+              "total_tokens": 14957
+            }
+          },
+          "assessment": {
+            "valid": true,
+            "correct": true,
+            "checks": {
+              "scenario_0/run_verdict": true,
+              "scenario_0/bounded_dynamic_mapping": true,
+              "scenario_0/export_small": true,
+              "scenario_0/export_large": true,
+              "scenario_0/typed_export_contract": true,
+              "scenario_0/best_result": true,
+              "scenario_1/run_verdict": true,
+              "scenario_1/bounded_dynamic_mapping": true,
+              "scenario_1/export_large": true,
+              "scenario_1/export_tiny": true,
+              "scenario_1/typed_export_contract": true,
+              "scenario_1/best_result": true
+            },
+            "diagnostics": "",
+            "validation_seconds": 0.05228233290836215
+          },
+          "source": "discover = command(\n    name=\"discover\",\n    run=\"python3 tasks.py discover\",\n    emits={\"variants\": \"list\"},\n)\n\nbaseline = command(\n    name=\"baseline\",\n    run=\"python3 tasks.py baseline\",\n    emits={\"base\": \"number\"},\n)\n\nscore = command(\n    name=\"score\",\n    run=\"python3 tasks.py score\",\n    emits={\"score\": \"number\"},\n    depends_on=[baseline],\n)\n\nlabel = command(\n    name=\"label\",\n    run=\"python3 tasks.py label\",\n    emits={\"variant\": \"string\"},\n)\n\ntrials = block(\n    name=\"trials\",\n    tasks=[score, label],\n    exports={\"score\": score.score, \"variant\": label.variant},\n    over=discover.variants,\n    max_fanout=4,\n    depends_on=[discover, baseline],\n)\n\nbest = command(\n    name=\"best\",\n    run=\"python3 tasks.py best\",\n    depends_on=[trials],\n)\n\nworkflow(type=\"playbook\", tasks=[discover, baseline, trials, best])\n",
+          "prompt_sha256": "4fd588d810e172f63d818a276432d22b0b8dfaba3e06aae7c2bd7ec08336af1c"
+        }
+      ]
+    },
+    {
+      "case": "mapped_exports",
+      "trial": 0,
+      "format": "json",
+      "attempts": [
+        {
+          "metrics": {
+            "author_seconds": 39.31395175005309,
+            "source_bytes": 1405,
+            "usage": {
+              "input_tokens": 2913,
+              "output_tokens": 3891,
+              "thinking_tokens": 3429,
+              "cache_read_tokens": 8996,
+              "total_tokens": 6804
+            }
+          },
+          "assessment": {
+            "valid": true,
+            "correct": true,
+            "checks": {
+              "scenario_0/run_verdict": true,
+              "scenario_0/bounded_dynamic_mapping": true,
+              "scenario_0/export_small": true,
+              "scenario_0/export_large": true,
+              "scenario_0/typed_export_contract": true,
+              "scenario_0/best_result": true,
+              "scenario_1/run_verdict": true,
+              "scenario_1/bounded_dynamic_mapping": true,
+              "scenario_1/export_large": true,
+              "scenario_1/export_tiny": true,
+              "scenario_1/typed_export_contract": true,
+              "scenario_1/best_result": true
+            },
+            "diagnostics": "",
+            "validation_seconds": 0.03443583403714001
+          },
+          "source": "{\n  \"type\": \"playbook\",\n  \"task\": [\n    {\n      \"name\": \"discover\",\n      \"kind\": \"command\",\n      \"command\": \"python3 tasks.py discover\",\n      \"emits\": {\n        \"variants\": \"list\"\n      }\n    },\n    {\n      \"name\": \"baseline\",\n      \"kind\": \"command\",\n      \"command\": \"python3 tasks.py baseline\",\n      \"emits\": {\n        \"base\": \"number\"\n      }\n    },\n    {\n      \"name\": \"trials\",\n      \"kind\": \"block\",\n      \"over\": {\n        \"task\": \"discover\",\n        \"field\": \"variants\"\n      },\n      \"max_fanout\": 4,\n      \"depends_on\": [\n        \"discover\",\n        \"baseline\"\n      ],\n      \"task\": [\n        {\n          \"name\": \"score\",\n          \"kind\": \"command\",\n          \"command\": \"python3 tasks.py score\",\n          \"emits\": {\n            \"score\": \"number\"\n          },\n          \"depends_on\": [\n            \"baseline\"\n          ]\n        },\n        {\n          \"name\": \"label\",\n          \"kind\": \"command\",\n          \"command\": \"python3 tasks.py label\",\n          \"emits\": {\n            \"variant\": \"string\"\n          }\n        }\n      ],\n      \"exports\": {\n        \"score\": {\n          \"task\": \"score\",\n          \"field\": \"score\"\n        },\n        \"variant\": {\n          \"task\": \"label\",\n          \"field\": \"variant\"\n        }\n      }\n    },\n    {\n      \"name\": \"best\",\n      \"kind\": \"command\",\n      \"command\": \"python3 tasks.py best\",\n      \"depends_on\": [\n        \"trials\"\n      ]\n    }\n  ]\n}",
+          "prompt_sha256": "25a39c5fd8bd1f5a8daccab13b6cf4fd0e1dd24a4f2bdf935b242b41942ac64d"
+        }
+      ]
+    },
+    {
+      "case": "nested_loop",
+      "trial": 0,
+      "format": "json",
+      "attempts": [
+        {
+          "metrics": {
+            "author_seconds": 32.484646750148386,
+            "source_bytes": 915,
+            "usage": {
+              "input_tokens": 11886,
+              "output_tokens": 3237,
+              "thinking_tokens": 2951,
+              "cache_read_tokens": 0,
+              "total_tokens": 15123
+            }
+          },
+          "assessment": {
+            "valid": true,
+            "correct": true,
+            "checks": {
+              "scenario_0/run_verdict": true,
+              "scenario_0/loop_bound": true,
+              "scenario_0/previous_round_output": true,
+              "scenario_0/exact_rounds": true,
+              "scenario_0/cleanup_once": true,
+              "scenario_0/condition_stop": true,
+              "scenario_1/run_verdict": true,
+              "scenario_1/loop_bound": true,
+              "scenario_1/previous_round_output": true,
+              "scenario_1/exact_rounds": true,
+              "scenario_1/cleanup_once": true,
+              "scenario_1/condition_stop": true
+            },
+            "diagnostics": "",
+            "validation_seconds": 0.0374897918663919
+          },
+          "source": "{\n  \"type\": \"playbook\",\n  \"task\": [\n    {\n      \"name\": \"bundle\",\n      \"kind\": \"block\",\n      \"task\": [\n        {\n          \"name\": \"search\",\n          \"kind\": \"block\",\n          \"task\": [\n            {\n              \"name\": \"step\",\n              \"kind\": \"command\",\n              \"command\": \"python3 tasks.py step\",\n              \"emits\": {\n                \"n\": \"integer\",\n                \"go\": \"boolean\"\n              }\n            }\n          ],\n          \"result\": \"step\",\n          \"loop\": {\n            \"again\": {\n              \"task\": \"step\",\n              \"field\": \"go\"\n            },\n            \"rounds\": 4\n          }\n        }\n      ],\n      \"ensure\": [\n        {\n          \"name\": \"cleanup\",\n          \"kind\": \"command\",\n          \"command\": \"python3 tasks.py cleanup\"\n        }\n      ],\n      \"exports\": {\n        \"n\": {\n          \"task\": \"search\",\n          \"field\": \"n\"\n        }\n      }\n    }\n  ]\n}",
+          "prompt_sha256": "affe90ed8b072f155c3db4b74f072a99398368f40b930550934e0dd19fd5607b"
+        }
+      ]
+    },
+    {
+      "case": "nested_loop",
+      "trial": 0,
+      "format": "dsl",
+      "attempts": [
+        {
+          "metrics": {
+            "author_seconds": 47.924458417110145,
+            "source_bytes": 467,
+            "usage": {
+              "input_tokens": 11870,
+              "output_tokens": 3668,
+              "thinking_tokens": 3495,
+              "cache_read_tokens": 0,
+              "total_tokens": 15538
+            }
+          },
+          "assessment": {
+            "valid": true,
+            "correct": true,
+            "checks": {
+              "scenario_0/run_verdict": true,
+              "scenario_0/loop_bound": true,
+              "scenario_0/previous_round_output": true,
+              "scenario_0/exact_rounds": true,
+              "scenario_0/cleanup_once": true,
+              "scenario_0/condition_stop": true,
+              "scenario_1/run_verdict": true,
+              "scenario_1/loop_bound": true,
+              "scenario_1/previous_round_output": true,
+              "scenario_1/exact_rounds": true,
+              "scenario_1/cleanup_once": true,
+              "scenario_1/condition_stop": true
+            },
+            "diagnostics": "",
+            "validation_seconds": 0.0374867080245167
+          },
+          "source": "step = command(\n    name=\"step\",\n    run=\"python3 tasks.py step\",\n    emits={\"n\": \"integer\", \"go\": \"boolean\"},\n)\n\nsearch = block(\n    name=\"search\",\n    tasks=[step],\n    result=step,\n    loop=loop(again=step.go, rounds=4),\n)\n\ncleanup = command(\n    name=\"cleanup\",\n    run=\"python3 tasks.py cleanup\",\n)\n\nbundle = block(\n    name=\"bundle\",\n    tasks=[search],\n    ensure=[cleanup],\n    exports={\"n\": search.n},\n)\n\nworkflow(\n    type=\"playbook\",\n    tasks=[bundle],\n)\n",
+          "prompt_sha256": "46a82192cd55b2fbdf464e2b239e204943647fb3663108fa9b3ac8352c78e34d"
+        }
+      ]
+    },
+    {
+      "case": "failure_cleanup",
+      "trial": 0,
+      "format": "dsl",
+      "attempts": [
+        {
+          "metrics": {
+            "author_seconds": 126.5355079579167,
+            "source_bytes": 764,
+            "usage": {
+              "input_tokens": 11885,
+              "output_tokens": 3911,
+              "thinking_tokens": 3644,
+              "cache_read_tokens": 0,
+              "total_tokens": 15796
+            }
+          },
+          "assessment": {
+            "valid": true,
+            "correct": true,
+            "checks": {
+              "scenario_0/run_verdict": true,
+              "scenario_0/required_failure_chain": true,
+              "scenario_0/outer/inner/clean_inner": true,
+              "scenario_0/outer/clean_outer": true,
+              "scenario_0/outer/inner/diagnose_inner": true,
+              "scenario_0/outer/diagnose_outer": true,
+              "scenario_0/unrecovered_failure": true,
+              "scenario_0/handler_order": true,
+              "scenario_1/run_verdict": true,
+              "scenario_1/required_failure_chain": true,
+              "scenario_1/outer/inner/clean_inner": true,
+              "scenario_1/outer/clean_outer": true,
+              "scenario_1/outer/inner/diagnose_inner": true,
+              "scenario_1/outer/diagnose_outer": true,
+              "scenario_1/unrecovered_failure": true,
+              "scenario_1/handler_order": true
+            },
+            "diagnostics": "",
+            "validation_seconds": 0.15619183308444917
+          },
+          "source": "work = command(\n    name=\"work\",\n    run=\"python3 tasks.py work\",\n    emits={\"score\": \"number\"},\n)\ndiagnose_inner = command(\n    name=\"diagnose_inner\",\n    run=\"python3 tasks.py diagnose_inner\",\n)\nclean_inner = command(\n    name=\"clean_inner\",\n    run=\"python3 tasks.py clean_inner\",\n)\ninner = block(\n    name=\"inner\",\n    tasks=[work],\n    catch=[diagnose_inner],\n    ensure=[clean_inner],\n    exports={\"score\": work.score},\n)\ndiagnose_outer = command(\n    name=\"diagnose_outer\",\n    run=\"python3 tasks.py diagnose_outer\",\n)\nclean_outer = command(\n    name=\"clean_outer\",\n    run=\"python3 tasks.py clean_outer\",\n)\nouter = block(\n    name=\"outer\",\n    tasks=[inner],\n    catch=[diagnose_outer],\n    ensure=[clean_outer],\n)\nworkflow(type=\"playbook\", tasks=[outer])\n",
+          "prompt_sha256": "4ee4b62ebc885cc32d453a772509c370fc5662b1d9d6c916cda46b669643db24"
+        }
+      ]
+    },
+    {
+      "case": "failure_cleanup",
+      "trial": 0,
+      "format": "json",
+      "attempts": [
+        {
+          "metrics": {
+            "author_seconds": 60.283586374949664,
+            "source_bytes": 1289,
+            "usage": {
+              "input_tokens": 2086,
+              "output_tokens": 4381,
+              "thinking_tokens": 4002,
+              "cache_read_tokens": 9813,
+              "total_tokens": 6467
+            }
+          },
+          "assessment": {
+            "valid": true,
+            "correct": true,
+            "checks": {
+              "scenario_0/run_verdict": true,
+              "scenario_0/required_failure_chain": true,
+              "scenario_0/outer/inner/clean_inner": true,
+              "scenario_0/outer/clean_outer": true,
+              "scenario_0/outer/inner/diagnose_inner": true,
+              "scenario_0/outer/diagnose_outer": true,
+              "scenario_0/unrecovered_failure": true,
+              "scenario_0/handler_order": true,
+              "scenario_1/run_verdict": true,
+              "scenario_1/required_failure_chain": true,
+              "scenario_1/outer/inner/clean_inner": true,
+              "scenario_1/outer/clean_outer": true,
+              "scenario_1/outer/inner/diagnose_inner": true,
+              "scenario_1/outer/diagnose_outer": true,
+              "scenario_1/unrecovered_failure": true,
+              "scenario_1/handler_order": true
+            },
+            "diagnostics": "",
+            "validation_seconds": 0.037856125039979815
+          },
+          "source": "{\n  \"type\": \"playbook\",\n  \"task\": [\n    {\n      \"name\": \"outer\",\n      \"kind\": \"block\",\n      \"task\": [\n        {\n          \"name\": \"inner\",\n          \"kind\": \"block\",\n          \"task\": [\n            {\n              \"name\": \"work\",\n              \"kind\": \"command\",\n              \"command\": \"python3 tasks.py work\",\n              \"emits\": {\n                \"score\": \"number\"\n              }\n            }\n          ],\n          \"exports\": {\n            \"score\": {\n              \"task\": \"work\",\n              \"field\": \"score\"\n            }\n          },\n          \"catch\": [\n            {\n              \"name\": \"diagnose_inner\",\n              \"kind\": \"command\",\n              \"command\": \"python3 tasks.py diagnose_inner\"\n            }\n          ],\n          \"ensure\": [\n            {\n              \"name\": \"clean_inner\",\n              \"kind\": \"command\",\n              \"command\": \"python3 tasks.py clean_inner\"\n            }\n          ]\n        }\n      ],\n      \"catch\": [\n        {\n          \"name\": \"diagnose_outer\",\n          \"kind\": \"command\",\n          \"command\": \"python3 tasks.py diagnose_outer\"\n        }\n      ],\n      \"ensure\": [\n        {\n          \"name\": \"clean_outer\",\n          \"kind\": \"command\",\n          \"command\": \"python3 tasks.py clean_outer\"\n        }\n      ]\n    }\n  ]\n}",
+          "prompt_sha256": "6ccb12f951028f70c5f85f9b7a3f8226f28274295cdab1507250b8f9915c3026"
+        }
+      ]
+    },
+    {
+      "case": "conditional_join",
+      "trial": 0,
+      "format": "json",
+      "attempts": [
+        {
+          "metrics": {
+            "author_seconds": 24.259656165959314,
+            "source_bytes": 859,
+            "usage": {
+              "input_tokens": 11879,
+              "output_tokens": 2649,
+              "thinking_tokens": 2331,
+              "cache_read_tokens": 0,
+              "total_tokens": 14528
+            }
+          },
+          "assessment": {
+            "valid": true,
+            "correct": true,
+            "checks": {
+              "scenario_0/run_verdict": true,
+              "scenario_0/chosen_branch": true,
+              "scenario_0/unselected_branch": true,
+              "scenario_0/rejoined_result": true,
+              "scenario_0/required_branches": true,
+              "scenario_0/passed_join": true,
+              "scenario_1/run_verdict": true,
+              "scenario_1/chosen_branch": true,
+              "scenario_1/unselected_branch": true,
+              "scenario_1/rejoined_result": true,
+              "scenario_1/required_branches": true,
+              "scenario_1/passed_join": true
+            },
+            "diagnostics": "",
+            "validation_seconds": 0.03464658395387232
+          },
+          "source": "{\n  \"type\": \"playbook\",\n  \"task\": [\n    {\n      \"name\": \"probe\",\n      \"kind\": \"command\",\n      \"command\": \"python3 tasks.py probe\",\n      \"emits\": {\n        \"ok\": \"boolean\"\n      }\n    },\n    {\n      \"name\": \"yes\",\n      \"kind\": \"command\",\n      \"command\": \"python3 tasks.py yes\",\n      \"depends_on\": [\n        \"probe\"\n      ],\n      \"when\": {\n        \"task\": \"probe\",\n        \"field\": \"ok\"\n      }\n    },\n    {\n      \"name\": \"no\",\n      \"kind\": \"command\",\n      \"command\": \"python3 tasks.py no\",\n      \"depends_on\": [\n        \"probe\"\n      ],\n      \"when\": {\n        \"task\": \"probe\",\n        \"field\": \"ok\",\n        \"is\": [\n          false\n        ]\n      }\n    },\n    {\n      \"name\": \"finish\",\n      \"kind\": \"command\",\n      \"command\": \"python3 tasks.py finish\",\n      \"depends_on\": [\n        \"yes\",\n        \"no\"\n      ],\n      \"join\": \"passed\"\n    }\n  ]\n}\n",
+          "prompt_sha256": "8c455fcadb5dd2f52e76438346eeb085905532a7ce420f60eff37f71727e12aa"
+        }
+      ]
+    },
+    {
+      "case": "conditional_join",
+      "trial": 0,
+      "format": "dsl",
+      "attempts": [
+        {
+          "metrics": {
+            "author_seconds": 28.568535750033334,
+            "source_bytes": 508,
+            "usage": {
+              "input_tokens": 11873,
+              "output_tokens": 2433,
+              "thinking_tokens": 2240,
+              "cache_read_tokens": 0,
+              "total_tokens": 14306
+            }
+          },
+          "assessment": {
+            "valid": true,
+            "correct": true,
+            "checks": {
+              "scenario_0/run_verdict": true,
+              "scenario_0/chosen_branch": true,
+              "scenario_0/unselected_branch": true,
+              "scenario_0/rejoined_result": true,
+              "scenario_0/required_branches": true,
+              "scenario_0/passed_join": true,
+              "scenario_1/run_verdict": true,
+              "scenario_1/chosen_branch": true,
+              "scenario_1/unselected_branch": true,
+              "scenario_1/rejoined_result": true,
+              "scenario_1/required_branches": true,
+              "scenario_1/passed_join": true
+            },
+            "diagnostics": "",
+            "validation_seconds": 0.050666334107518196
+          },
+          "source": "probe = command(\n    name=\"probe\",\n    run=\"python3 tasks.py probe\",\n    emits={\"ok\": \"boolean\"},\n)\n\nyes = command(\n    name=\"yes\",\n    run=\"python3 tasks.py yes\",\n    depends_on=[probe],\n    when=probe.ok,\n)\n\nno = command(\n    name=\"no\",\n    run=\"python3 tasks.py no\",\n    depends_on=[probe],\n    when=probe.ok.any_of(False),\n)\n\nfinish = command(\n    name=\"finish\",\n    run=\"python3 tasks.py finish\",\n    depends_on=[yes, no],\n    join=\"passed\",\n)\n\nworkflow(type=\"playbook\", tasks=[probe, yes, no, finish])\n",
+          "prompt_sha256": "8b9517c22a48beaccb55c4725e8e64036dab50086e2a4361d86a2f83af5c194a"
+        }
+      ]
+    },
+    {
+      "case": "mapped_exports",
+      "trial": 1,
+      "format": "json",
+      "attempts": [
+        {
+          "metrics": {
+            "author_seconds": 30.30810849997215,
+            "source_bytes": 1405,
+            "usage": {
+              "input_tokens": 2906,
+              "output_tokens": 3400,
+              "thinking_tokens": 2938,
+              "cache_read_tokens": 8995,
+              "total_tokens": 6306
+            }
+          },
+          "assessment": {
+            "valid": true,
+            "correct": true,
+            "checks": {
+              "scenario_0/run_verdict": true,
+              "scenario_0/bounded_dynamic_mapping": true,
+              "scenario_0/export_small": true,
+              "scenario_0/export_large": true,
+              "scenario_0/typed_export_contract": true,
+              "scenario_0/best_result": true,
+              "scenario_1/run_verdict": true,
+              "scenario_1/bounded_dynamic_mapping": true,
+              "scenario_1/export_large": true,
+              "scenario_1/export_tiny": true,
+              "scenario_1/typed_export_contract": true,
+              "scenario_1/best_result": true
+            },
+            "diagnostics": "",
+            "validation_seconds": 0.02594075002707541
+          },
+          "source": "{\n  \"type\": \"playbook\",\n  \"task\": [\n    {\n      \"name\": \"discover\",\n      \"kind\": \"command\",\n      \"command\": \"python3 tasks.py discover\",\n      \"emits\": {\n        \"variants\": \"list\"\n      }\n    },\n    {\n      \"name\": \"baseline\",\n      \"kind\": \"command\",\n      \"command\": \"python3 tasks.py baseline\",\n      \"emits\": {\n        \"base\": \"number\"\n      }\n    },\n    {\n      \"name\": \"trials\",\n      \"kind\": \"block\",\n      \"depends_on\": [\n        \"discover\",\n        \"baseline\"\n      ],\n      \"over\": {\n        \"task\": \"discover\",\n        \"field\": \"variants\"\n      },\n      \"max_fanout\": 4,\n      \"task\": [\n        {\n          \"name\": \"score\",\n          \"kind\": \"command\",\n          \"command\": \"python3 tasks.py score\",\n          \"emits\": {\n            \"score\": \"number\"\n          },\n          \"depends_on\": [\n            \"baseline\"\n          ]\n        },\n        {\n          \"name\": \"label\",\n          \"kind\": \"command\",\n          \"command\": \"python3 tasks.py label\",\n          \"emits\": {\n            \"variant\": \"string\"\n          }\n        }\n      ],\n      \"exports\": {\n        \"score\": {\n          \"task\": \"score\",\n          \"field\": \"score\"\n        },\n        \"variant\": {\n          \"task\": \"label\",\n          \"field\": \"variant\"\n        }\n      }\n    },\n    {\n      \"name\": \"best\",\n      \"kind\": \"command\",\n      \"command\": \"python3 tasks.py best\",\n      \"depends_on\": [\n        \"trials\"\n      ]\n    }\n  ]\n}",
+          "prompt_sha256": "25a39c5fd8bd1f5a8daccab13b6cf4fd0e1dd24a4f2bdf935b242b41942ac64d"
+        }
+      ]
+    },
+    {
+      "case": "mapped_exports",
+      "trial": 1,
+      "format": "dsl",
+      "attempts": [
+        {
+          "metrics": {
+            "author_seconds": 33.9226575831417,
+            "source_bytes": 830,
+            "usage": {
+              "input_tokens": 2052,
+              "output_tokens": 3439,
+              "thinking_tokens": 3165,
+              "cache_read_tokens": 9842,
+              "total_tokens": 5491
+            }
+          },
+          "assessment": {
+            "valid": true,
+            "correct": true,
+            "checks": {
+              "scenario_0/run_verdict": true,
+              "scenario_0/bounded_dynamic_mapping": true,
+              "scenario_0/export_small": true,
+              "scenario_0/export_large": true,
+              "scenario_0/typed_export_contract": true,
+              "scenario_0/best_result": true,
+              "scenario_1/run_verdict": true,
+              "scenario_1/bounded_dynamic_mapping": true,
+              "scenario_1/export_large": true,
+              "scenario_1/export_tiny": true,
+              "scenario_1/typed_export_contract": true,
+              "scenario_1/best_result": true
+            },
+            "diagnostics": "",
+            "validation_seconds": 0.041078958893194795
+          },
+          "source": "discover = command(\n    name=\"discover\",\n    run=\"python3 tasks.py discover\",\n    emits={\"variants\": \"list\"},\n)\n\nbaseline = command(\n    name=\"baseline\",\n    run=\"python3 tasks.py baseline\",\n    emits={\"base\": \"number\"},\n)\n\nscore = command(\n    name=\"score\",\n    run=\"python3 tasks.py score\",\n    emits={\"score\": \"number\"},\n    depends_on=[baseline],\n)\n\nlabel = command(\n    name=\"label\",\n    run=\"python3 tasks.py label\",\n    emits={\"variant\": \"string\"},\n)\n\ntrials = block(\n    name=\"trials\",\n    tasks=[score, label],\n    exports={\"score\": score.score, \"variant\": label.variant},\n    over=discover.variants,\n    max_fanout=4,\n    depends_on=[discover, baseline],\n)\n\nbest = command(\n    name=\"best\",\n    run=\"python3 tasks.py best\",\n    depends_on=[trials],\n)\n\nworkflow(type=\"playbook\", tasks=[discover, baseline, trials, best])\n",
+          "prompt_sha256": "4fd588d810e172f63d818a276432d22b0b8dfaba3e06aae7c2bd7ec08336af1c"
+        }
+      ]
+    },
+    {
+      "case": "nested_loop",
+      "trial": 1,
+      "format": "dsl",
+      "attempts": [
+        {
+          "metrics": {
+            "author_seconds": 33.50749874999747,
+            "source_bytes": 456,
+            "usage": {
+              "input_tokens": 2885,
+              "output_tokens": 3071,
+              "thinking_tokens": 2904,
+              "cache_read_tokens": 8995,
+              "total_tokens": 5956
+            }
+          },
+          "assessment": {
+            "valid": true,
+            "correct": true,
+            "checks": {
+              "scenario_0/run_verdict": true,
+              "scenario_0/loop_bound": true,
+              "scenario_0/previous_round_output": true,
+              "scenario_0/exact_rounds": true,
+              "scenario_0/cleanup_once": true,
+              "scenario_0/condition_stop": true,
+              "scenario_1/run_verdict": true,
+              "scenario_1/loop_bound": true,
+              "scenario_1/previous_round_output": true,
+              "scenario_1/exact_rounds": true,
+              "scenario_1/cleanup_once": true,
+              "scenario_1/condition_stop": true
+            },
+            "diagnostics": "",
+            "validation_seconds": 0.05346329207532108
+          },
+          "source": "step = command(\n    name=\"step\",\n    run=\"python3 tasks.py step\",\n    emits={\"n\": \"integer\", \"go\": \"boolean\"},\n)\n\nsearch = block(\n    name=\"search\",\n    tasks=[step],\n    result=step,\n    loop=loop(again=step.go, rounds=4),\n)\n\ncleanup = command(\n    name=\"cleanup\",\n    run=\"python3 tasks.py cleanup\",\n)\n\nbundle = block(\n    name=\"bundle\",\n    tasks=[search],\n    ensure=[cleanup],\n    exports={\"n\": search.n},\n)\n\nworkflow(type=\"playbook\", tasks=[bundle])\n",
+          "prompt_sha256": "46a82192cd55b2fbdf464e2b239e204943647fb3663108fa9b3ac8352c78e34d"
+        }
+      ]
+    },
+    {
+      "case": "nested_loop",
+      "trial": 1,
+      "format": "json",
+      "attempts": [
+        {
+          "metrics": {
+            "author_seconds": 38.69725466705859,
+            "source_bytes": 915,
+            "usage": {
+              "input_tokens": 2076,
+              "output_tokens": 3919,
+              "thinking_tokens": 3633,
+              "cache_read_tokens": 9816,
+              "total_tokens": 5995
+            }
+          },
+          "assessment": {
+            "valid": true,
+            "correct": true,
+            "checks": {
+              "scenario_0/run_verdict": true,
+              "scenario_0/loop_bound": true,
+              "scenario_0/previous_round_output": true,
+              "scenario_0/exact_rounds": true,
+              "scenario_0/cleanup_once": true,
+              "scenario_0/condition_stop": true,
+              "scenario_1/run_verdict": true,
+              "scenario_1/loop_bound": true,
+              "scenario_1/previous_round_output": true,
+              "scenario_1/exact_rounds": true,
+              "scenario_1/cleanup_once": true,
+              "scenario_1/condition_stop": true
+            },
+            "diagnostics": "",
+            "validation_seconds": 0.03596395906060934
+          },
+          "source": "{\n  \"type\": \"playbook\",\n  \"task\": [\n    {\n      \"name\": \"bundle\",\n      \"kind\": \"block\",\n      \"task\": [\n        {\n          \"name\": \"search\",\n          \"kind\": \"block\",\n          \"task\": [\n            {\n              \"name\": \"step\",\n              \"kind\": \"command\",\n              \"command\": \"python3 tasks.py step\",\n              \"emits\": {\n                \"n\": \"integer\",\n                \"go\": \"boolean\"\n              }\n            }\n          ],\n          \"result\": \"step\",\n          \"loop\": {\n            \"again\": {\n              \"task\": \"step\",\n              \"field\": \"go\"\n            },\n            \"rounds\": 4\n          }\n        }\n      ],\n      \"ensure\": [\n        {\n          \"name\": \"cleanup\",\n          \"kind\": \"command\",\n          \"command\": \"python3 tasks.py cleanup\"\n        }\n      ],\n      \"exports\": {\n        \"n\": {\n          \"task\": \"search\",\n          \"field\": \"n\"\n        }\n      }\n    }\n  ]\n}",
+          "prompt_sha256": "affe90ed8b072f155c3db4b74f072a99398368f40b930550934e0dd19fd5607b"
+        }
+      ]
+    },
+    {
+      "case": "failure_cleanup",
+      "trial": 1,
+      "format": "json",
+      "attempts": [
+        {
+          "metrics": {
+            "author_seconds": 36.925155207980424,
+            "source_bytes": 1289,
+            "usage": {
+              "input_tokens": 2072,
+              "output_tokens": 4012,
+              "thinking_tokens": 3633,
+              "cache_read_tokens": 9823,
+              "total_tokens": 6084
+            }
+          },
+          "assessment": {
+            "valid": true,
+            "correct": true,
+            "checks": {
+              "scenario_0/run_verdict": true,
+              "scenario_0/required_failure_chain": true,
+              "scenario_0/outer/inner/clean_inner": true,
+              "scenario_0/outer/clean_outer": true,
+              "scenario_0/outer/inner/diagnose_inner": true,
+              "scenario_0/outer/diagnose_outer": true,
+              "scenario_0/unrecovered_failure": true,
+              "scenario_0/handler_order": true,
+              "scenario_1/run_verdict": true,
+              "scenario_1/required_failure_chain": true,
+              "scenario_1/outer/inner/clean_inner": true,
+              "scenario_1/outer/clean_outer": true,
+              "scenario_1/outer/inner/diagnose_inner": true,
+              "scenario_1/outer/diagnose_outer": true,
+              "scenario_1/unrecovered_failure": true,
+              "scenario_1/handler_order": true
+            },
+            "diagnostics": "",
+            "validation_seconds": 0.028447166085243225
+          },
+          "source": "{\n  \"type\": \"playbook\",\n  \"task\": [\n    {\n      \"name\": \"outer\",\n      \"kind\": \"block\",\n      \"task\": [\n        {\n          \"name\": \"inner\",\n          \"kind\": \"block\",\n          \"task\": [\n            {\n              \"name\": \"work\",\n              \"kind\": \"command\",\n              \"command\": \"python3 tasks.py work\",\n              \"emits\": {\n                \"score\": \"number\"\n              }\n            }\n          ],\n          \"exports\": {\n            \"score\": {\n              \"task\": \"work\",\n              \"field\": \"score\"\n            }\n          },\n          \"catch\": [\n            {\n              \"name\": \"diagnose_inner\",\n              \"kind\": \"command\",\n              \"command\": \"python3 tasks.py diagnose_inner\"\n            }\n          ],\n          \"ensure\": [\n            {\n              \"name\": \"clean_inner\",\n              \"kind\": \"command\",\n              \"command\": \"python3 tasks.py clean_inner\"\n            }\n          ]\n        }\n      ],\n      \"catch\": [\n        {\n          \"name\": \"diagnose_outer\",\n          \"kind\": \"command\",\n          \"command\": \"python3 tasks.py diagnose_outer\"\n        }\n      ],\n      \"ensure\": [\n        {\n          \"name\": \"clean_outer\",\n          \"kind\": \"command\",\n          \"command\": \"python3 tasks.py clean_outer\"\n        }\n      ]\n    }\n  ]\n}",
+          "prompt_sha256": "6ccb12f951028f70c5f85f9b7a3f8226f28274295cdab1507250b8f9915c3026"
+        }
+      ]
+    },
+    {
+      "case": "failure_cleanup",
+      "trial": 1,
+      "format": "dsl",
+      "attempts": [
+        {
+          "metrics": {
+            "author_seconds": 31.31871208292432,
+            "source_bytes": 764,
+            "usage": {
+              "input_tokens": 2890,
+              "output_tokens": 3081,
+              "thinking_tokens": 2814,
+              "cache_read_tokens": 8996,
+              "total_tokens": 5971
+            }
+          },
+          "assessment": {
+            "valid": true,
+            "correct": true,
+            "checks": {
+              "scenario_0/run_verdict": true,
+              "scenario_0/required_failure_chain": true,
+              "scenario_0/outer/inner/clean_inner": true,
+              "scenario_0/outer/clean_outer": true,
+              "scenario_0/outer/inner/diagnose_inner": true,
+              "scenario_0/outer/diagnose_outer": true,
+              "scenario_0/unrecovered_failure": true,
+              "scenario_0/handler_order": true,
+              "scenario_1/run_verdict": true,
+              "scenario_1/required_failure_chain": true,
+              "scenario_1/outer/inner/clean_inner": true,
+              "scenario_1/outer/clean_outer": true,
+              "scenario_1/outer/inner/diagnose_inner": true,
+              "scenario_1/outer/diagnose_outer": true,
+              "scenario_1/unrecovered_failure": true,
+              "scenario_1/handler_order": true
+            },
+            "diagnostics": "",
+            "validation_seconds": 0.038995750015601516
+          },
+          "source": "work = command(\n    name=\"work\",\n    run=\"python3 tasks.py work\",\n    emits={\"score\": \"number\"},\n)\ndiagnose_inner = command(\n    name=\"diagnose_inner\",\n    run=\"python3 tasks.py diagnose_inner\",\n)\nclean_inner = command(\n    name=\"clean_inner\",\n    run=\"python3 tasks.py clean_inner\",\n)\ninner = block(\n    name=\"inner\",\n    tasks=[work],\n    catch=[diagnose_inner],\n    ensure=[clean_inner],\n    exports={\"score\": work.score},\n)\ndiagnose_outer = command(\n    name=\"diagnose_outer\",\n    run=\"python3 tasks.py diagnose_outer\",\n)\nclean_outer = command(\n    name=\"clean_outer\",\n    run=\"python3 tasks.py clean_outer\",\n)\nouter = block(\n    name=\"outer\",\n    tasks=[inner],\n    catch=[diagnose_outer],\n    ensure=[clean_outer],\n)\nworkflow(type=\"playbook\", tasks=[outer])\n",
+          "prompt_sha256": "4ee4b62ebc885cc32d453a772509c370fc5662b1d9d6c916cda46b669643db24"
+        }
+      ]
+    },
+    {
+      "case": "conditional_join",
+      "trial": 1,
+      "format": "dsl",
+      "attempts": [
+        {
+          "metrics": {
+            "author_seconds": 30.55250774999149,
+            "source_bytes": 519,
+            "usage": {
+              "input_tokens": 11876,
+              "output_tokens": 2785,
+              "thinking_tokens": 2586,
+              "cache_read_tokens": 0,
+              "total_tokens": 14661
+            }
+          },
+          "assessment": {
+            "valid": true,
+            "correct": true,
+            "checks": {
+              "scenario_0/run_verdict": true,
+              "scenario_0/chosen_branch": true,
+              "scenario_0/unselected_branch": true,
+              "scenario_0/rejoined_result": true,
+              "scenario_0/required_branches": true,
+              "scenario_0/passed_join": true,
+              "scenario_1/run_verdict": true,
+              "scenario_1/chosen_branch": true,
+              "scenario_1/unselected_branch": true,
+              "scenario_1/rejoined_result": true,
+              "scenario_1/required_branches": true,
+              "scenario_1/passed_join": true
+            },
+            "diagnostics": "",
+            "validation_seconds": 0.05943462485447526
+          },
+          "source": "probe = command(\n    name=\"probe\",\n    run=\"python3 tasks.py probe\",\n    emits={\"ok\": \"boolean\"},\n)\n\nyes = command(\n    name=\"yes\",\n    run=\"python3 tasks.py yes\",\n    depends_on=[probe],\n    when=probe.ok,\n)\n\nno = command(\n    name=\"no\",\n    run=\"python3 tasks.py no\",\n    depends_on=[probe],\n    when=probe.ok.any_of(False),\n)\n\nfinish = command(\n    name=\"finish\",\n    run=\"python3 tasks.py finish\",\n    depends_on=[yes, no],\n    join=\"passed\",\n)\n\nworkflow(\n    type=\"playbook\",\n    tasks=[probe, yes, no, finish],\n)\n",
+          "prompt_sha256": "8b9517c22a48beaccb55c4725e8e64036dab50086e2a4361d86a2f83af5c194a"
+        }
+      ]
+    },
+    {
+      "case": "conditional_join",
+      "trial": 1,
+      "format": "json",
+      "attempts": [
+        {
+          "metrics": {
+            "author_seconds": 29.66653454094194,
+            "source_bytes": 858,
+            "usage": {
+              "input_tokens": 2066,
+              "output_tokens": 2929,
+              "thinking_tokens": 2612,
+              "cache_read_tokens": 9813,
+              "total_tokens": 4995
+            }
+          },
+          "assessment": {
+            "valid": true,
+            "correct": true,
+            "checks": {
+              "scenario_0/run_verdict": true,
+              "scenario_0/chosen_branch": true,
+              "scenario_0/unselected_branch": true,
+              "scenario_0/rejoined_result": true,
+              "scenario_0/required_branches": true,
+              "scenario_0/passed_join": true,
+              "scenario_1/run_verdict": true,
+              "scenario_1/chosen_branch": true,
+              "scenario_1/unselected_branch": true,
+              "scenario_1/rejoined_result": true,
+              "scenario_1/required_branches": true,
+              "scenario_1/passed_join": true
+            },
+            "diagnostics": "",
+            "validation_seconds": 0.03921412513591349
+          },
+          "source": "{\n  \"type\": \"playbook\",\n  \"task\": [\n    {\n      \"name\": \"probe\",\n      \"kind\": \"command\",\n      \"command\": \"python3 tasks.py probe\",\n      \"emits\": {\n        \"ok\": \"boolean\"\n      }\n    },\n    {\n      \"name\": \"yes\",\n      \"kind\": \"command\",\n      \"command\": \"python3 tasks.py yes\",\n      \"depends_on\": [\n        \"probe\"\n      ],\n      \"when\": {\n        \"task\": \"probe\",\n        \"field\": \"ok\"\n      }\n    },\n    {\n      \"name\": \"no\",\n      \"kind\": \"command\",\n      \"command\": \"python3 tasks.py no\",\n      \"depends_on\": [\n        \"probe\"\n      ],\n      \"when\": {\n        \"task\": \"probe\",\n        \"field\": \"ok\",\n        \"is\": [\n          false\n        ]\n      }\n    },\n    {\n      \"name\": \"finish\",\n      \"kind\": \"command\",\n      \"command\": \"python3 tasks.py finish\",\n      \"depends_on\": [\n        \"yes\",\n        \"no\"\n      ],\n      \"join\": \"passed\"\n    }\n  ]\n}",
+          "prompt_sha256": "8c455fcadb5dd2f52e76438346eeb085905532a7ce420f60eff37f71727e12aa"
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "dsl": {
+      "samples": 8,
+      "first_pass_valid": 8,
+      "first_pass_correct": 8,
+      "final_correct": 8,
+      "repairs": 0,
+      "author_seconds": 362.97,
+      "source_bytes": 5138
+    },
+    "json": {
+      "samples": 8,
+      "first_pass_valid": 8,
+      "first_pass_correct": 8,
+      "final_correct": 8,
+      "repairs": 0,
+      "author_seconds": 291.94,
+      "source_bytes": 8935
+    },
+    "paired_final_correctness": {
+      "json_wins": 0,
+      "dsl_wins": 0,
+      "two_sided_exact_p": 1.0
+    }
+  },
+  "evaluation_date": "2026-12-12",
+  "task_families": 4,
+  "runtime_scenarios_per_sample": 2,
+  "correctness_checks": 208,
+  "conclusion": "No quality improvement demonstrated: both formats were first-pass correct on all eight samples. This pilot reached a ceiling and does not establish equivalence on harder or more diverse tasks.",
+  "audit": "All saved graphs and session logs were rechecked against the written requirements, including an explicit required-failure-chain check. No sample outcome changed. Correct and deliberately broken reference graphs were also checked.",
+  "limitations": [
+    "Four task families, two fresh conversations per format per family; no fixed model seed.",
+    "Frozen commands test graph construction and control flow, not command implementation, prompt quality, or open-ended decomposition.",
+    "Provider caching and runtime variance affect timing; no cost or speed superiority is established.",
+    "Token usage is provider-reported; cached input and thinking counts are retained without pricing assumptions.",
+    "The top_k lane mismatch is excluded: both formats use the same selection command."
+  ],
+  "oracle_files_sha256": {
+    "cases.py": "870d92e58caa313de28e950eaf109e8ca9df33cb0434f2b8742d64a4ad6cc34d",
+    "tasks.py": "53be56ffb43fbb2e2d38e0912396cc3ced008c32ac5ed975c6c5319c4b39dc1a"
+  }
+}

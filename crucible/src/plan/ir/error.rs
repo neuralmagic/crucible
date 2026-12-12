@@ -17,6 +17,10 @@ pub(crate) type Located = Box<(Vec<TaskName>, PlanError)>;
 /// autoresearch shape live in [`crate::plan::workflow::WorkflowCfg`].
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum PlanError {
+    #[error(
+        "task {task:?} declares execution for kind {kind:?}; execution requires a command or evaluate task"
+    )]
+    ExecutionKind { task: String, kind: &'static str },
     #[error("{}", .errors.iter().map(|(_, error)| error.to_string()).collect::<Vec<_>>().join("\n"))]
     Many { errors: Vec<(TaskName, PlanError)> },
     #[error("unsupported plan version {version}; this build supports only version 1")]
@@ -620,6 +624,12 @@ pub enum PlanError {
     BlockField { task: String, field: &'static str },
     #[error("block {task:?} lists no tasks; a block runs the tasks under task")]
     BlockWithoutBody { task: String },
+    #[error("block {task:?} cannot export {field:?}: {reason}")]
+    BlockExport {
+        task: String,
+        field: String,
+        reason: String,
+    },
     #[error("task {task:?} is a block, and only a playbook runs blocks")]
     BlockOutsidePlaybook { task: String },
     #[error(

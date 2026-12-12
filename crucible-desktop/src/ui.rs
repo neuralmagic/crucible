@@ -6,6 +6,7 @@ mod activity;
 mod admin;
 mod agent;
 mod approvals;
+mod artifacts;
 mod blueprints;
 mod clusters;
 mod compare;
@@ -26,9 +27,11 @@ mod issues;
 mod keys;
 mod launch;
 mod launcher;
+mod library;
 mod log;
 mod pack;
 mod palette;
+mod playbook_overview;
 mod policy;
 mod profiles;
 mod providers;
@@ -329,6 +332,11 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
             p.kitsch()
                 .then(|| fx(gfx::WEBSAFE, [0.0; 4], 0.0).effect_backdrop(true)),
         );
+    let window = if let Some(document) = &app.artifacts.expanded {
+        artifacts::expanded(document, app, &p)
+    } else {
+        window
+    };
     let window = rune_knobs::side(
         window,
         &app.knobs,
@@ -357,8 +365,6 @@ struct Pane<'a> {
     verdict: Verdict,
     spent: f64,
     cap: f64,
-    passed: usize,
-    failed: usize,
     tasks: &'a [TaskView],
     time: String,
     time_note: Option<String>,

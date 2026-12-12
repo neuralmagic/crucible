@@ -193,6 +193,7 @@ pub struct Registered {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaybookRow {
     pub id: String,
+    pub tags: Vec<String>,
     pub description: String,
     pub source: PlaybookSource,
     pub rev: String,
@@ -219,7 +220,7 @@ pub struct PlaybookRow {
     pub public: bool,
 }
 
-const PLAYBOOK_COLS: &str = "id, description, repo, git_ref, rev, path, source_draft, \
+const PLAYBOOK_COLS: &str = "id, tags, description, repo, git_ref, rev, path, source_draft, \
      source_draft_version, tar_digest, tree_digest, schema_digest, agent_backend, \
      agent_sandbox_image, agent_requirements, core_rev, exposure_digest, owner, created_by, \
      created_at, updated_at, variant, blueprint, public";
@@ -228,6 +229,7 @@ impl PlaybookRow {
     fn from_row(row: &sqlx::postgres::PgRow) -> Result<Self> {
         Ok(PlaybookRow {
             id: row.try_get("id")?,
+            tags: row.try_get("tags")?,
             description: row.try_get("description")?,
             source: PlaybookSource::from_row(row)?,
             rev: row.try_get("rev")?,
@@ -1015,9 +1017,10 @@ async fn store(
                                   tar_bytes, params_schema, schema_digest, agent_backend,
                                   agent_sandbox_image, core_rev, created_by, created_at,
                                   updated_at, exposure, exposure_digest, agent_requirements, owner,
-                                  source_draft, source_draft_version, tree_digest, variant)
+                                  source_draft, source_draft_version, tree_digest, variant, tags)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16,
-                   $17, $18, $19, $20, $21, $22, $23, $24)
+                   $17, $18, $19, $20, $21, $22, $23, $24,
+                   COALESCE((SELECT tags FROM playbook_drafts WHERE id = $21), ARRAY[]::TEXT[]))
            ON CONFLICT (id) DO UPDATE SET
                description = excluded.description, repo = excluded.repo,
                git_ref = excluded.git_ref, rev = excluded.rev, path = excluded.path,
@@ -2004,6 +2007,20 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let tree = draft_tree(&dir.path().join("draft"));
 
+        crate::playbooks::drafts::create(
+            &pool,
+            "studio",
+            "Tagged source",
+            crate::playbooks::drafts::DraftSeed::Skeleton,
+            None,
+            &crate::authz::model::Principal::platform(),
+        )
+        .await
+        .expect("draft");
+        sqlx::query("UPDATE playbook_drafts SET tags = ARRAY['validation'] WHERE id = 'studio'")
+            .execute(&pool)
+            .await
+            .expect("tags");
         let published = publish_draft(&pool, publication("survey", tree.clone(), false), None)
             .await
             .expect("publish");
@@ -2034,6 +2051,11 @@ mod tests {
         );
         assert_eq!(row.source.repo(), None);
         assert_eq!(row.source.launch_repo(), DRAFT_LAUNCH_REPO);
+        assert_eq!(row.tags, ["validation"]);
+        sqlx::query("UPDATE playbooks SET tags = ARRAY['curated'] WHERE id = 'survey'")
+            .execute(&pool)
+            .await
+            .expect("curated tags");
 
         match publish_draft(&pool, publication("survey", tree.clone(), false), None).await {
             Err(RegisterError::Conflict(msg)) => assert!(msg.contains("registered"), "{msg}"),
@@ -2067,6 +2089,7 @@ mod tests {
                 .await
                 .expect("count");
         assert_eq!(draft_sourced, 0, "the git pin clears the draft source");
+        assert_eq!(row.tags, ["curated"]);
 
         let mixed = sqlx::query(
             "UPDATE playbooks SET source_draft = 'studio', source_draft_version = 1 WHERE id = 'survey'",

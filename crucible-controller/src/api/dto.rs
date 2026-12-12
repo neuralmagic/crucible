@@ -436,6 +436,10 @@ dto! {
     #[derive(Clone)]
     pub struct PlanTaskDto: From<t: crucible_contract::session::PlanTaskWire> {
         pub name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub execution: Option<crucible_contract::execution::Execution>,
+        #[serde(skip_serializing_if = "crucible_contract::command::CommandSpec::is_empty")]
+        pub command: crucible_contract::command::CommandSpec,
         /// `agent`, `command`, or a reducer name like `top_k`.
         pub kind: String,
         pub stage: PlanStageDto = PlanStageDto::from_wire(&t.stage),
@@ -505,6 +509,8 @@ impl PlanSectionDto {
 pub struct TaskShapeDto {
     pub task: String,
     pub block: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub exports: std::collections::BTreeMap<String, String>,
     pub result: Option<String>,
     #[serde(rename = "loop")]
     pub looping: Option<PlanLoopDto>,
@@ -529,6 +535,7 @@ impl TaskShapeDto {
         Some(TaskShapeDto {
             task: wire.name.clone(),
             block,
+            exports: wire.exports.clone(),
             result: (!wire.result.is_empty()).then(|| wire.result.clone()),
             looping: (!wire.loop_again.is_empty()).then(|| PlanLoopDto {
                 again: wire.loop_again.clone(),
@@ -624,6 +631,8 @@ pub struct RunGraphDto {
     pub tasks: Vec<PlanTaskDto>,
     pub nested: Vec<NestedTaskDto>,
     pub shapes: Vec<TaskShapeDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loop_stops: Vec<LoopStopDto>,
     /// Every iteration's results, oldest first; a task may appear once per iteration.
     pub results: Vec<TaskResultDto>,
     /// The resolved output bounds of the pack this run executes, one per kind: what the pack
@@ -639,6 +648,46 @@ pub struct RunGraphDto {
     /// What each route decided, read from the session: one row per question per route node and
     /// per route instance, a mapped route's node tallying its instances.
     pub decisions: Vec<RouteDecisionDto>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LoopStopDto {
+    pub task: String,
+    pub round: u32,
+    pub reason: LoopStopReasonDto,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopStopReasonDto {
+    Condition,
+    Rounds,
+    Duration,
+    Completed,
+    ParentCompleted,
+    ParentFailure,
+    Failure,
+    Budget,
+    Time,
+    Dispatch,
+}
+
+impl From<crucible_contract::frames::LoopStop> for LoopStopReasonDto {
+    fn from(reason: crucible_contract::frames::LoopStop) -> Self {
+        use crucible_contract::frames::LoopStop;
+        match reason {
+            LoopStop::Condition => Self::Condition,
+            LoopStop::Rounds => Self::Rounds,
+            LoopStop::Duration => Self::Duration,
+            LoopStop::Completed => Self::Completed,
+            LoopStop::ParentCompleted => Self::ParentCompleted,
+            LoopStop::ParentFailure => Self::ParentFailure,
+            LoopStop::Failure => Self::Failure,
+            LoopStop::Budget => Self::Budget,
+            LoopStop::Time => Self::Time,
+            LoopStop::Dispatch => Self::Dispatch,
+        }
+    }
 }
 
 /// One mapped task against the number of items its producer emitted.
@@ -1338,6 +1387,17 @@ mod tests {
     use crate::api::dto::*;
 
     #[test]
+    fn run_graph_tasks_retain_container_execution_from_the_admitted_plan() {
+        let wire = serde_json::from_value::<crucible_contract::session::PlanTaskWire>(serde_json::json!({
+            "name":"test", "kind":"command", "command":{"executable":"python3","args":["a b", ""]}, "execution":{"kind":"container", "image":"python:3.13-slim", "working_dir":"app", "resources":{"limits":{"memory_mib":4096}}}
+        })).unwrap();
+        let dto = serde_json::to_value(PlanTaskDto::from(wire)).unwrap();
+        assert_eq!(dto["execution"]["image"], "python:3.13-slim");
+        assert_eq!(dto["execution"]["resources"]["limits"]["memory_mib"], 4096);
+        assert_eq!(dto["command"]["args"], serde_json::json!(["a b", ""]));
+    }
+
+    #[test]
     fn a_plan_task_carries_its_stage_and_an_unknown_one_reads_as_iteration() {
         let dto = |stage: &str| {
             let wire: crucible_contract::session::PlanTaskWire = serde_json::from_value(
@@ -1355,6 +1415,7 @@ mod tests {
     #[test]
     fn playbook_dto_field_spellings_are_the_wire_contract() {
         let dto = crate::playbooks::api::registry::PlaybookDto {
+            tags: Vec::new(),
             owner: "team:platform-administrators".to_string(),
             actions: vec![
                 crate::authz::action::Verb::Read,

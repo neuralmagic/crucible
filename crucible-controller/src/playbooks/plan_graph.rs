@@ -94,6 +94,8 @@ pub enum Section {
 /// What a block declares beyond its lists, its tasks named by template path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct BlockDto {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub exports: std::collections::BTreeMap<String, String>,
     pub result: Option<String>,
     pub again: Option<String>,
     pub rounds: Option<u32>,
@@ -121,6 +123,8 @@ pub struct GraphNodeDto {
     pub join: Join,
     /// The workspace the task runs in, as the engine resolved it; null for the shared one.
     pub isolation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crucible_contract::execution::Execution>,
     /// Result fields the task declares.
     pub emits: Vec<String>,
     /// Workspace files the task declares.
@@ -147,7 +151,7 @@ pub struct GraphNodeDto {
     /// instructions plus the arguments the pack passed.
     pub prompt: Option<String>,
     /// What a command task runs.
-    pub command: Option<String>,
+    pub command: Option<crucible_contract::command::CommandSpec>,
     #[serde(default)]
     pub call: Option<CallDto>,
     #[serde(default)]
@@ -265,6 +269,8 @@ struct CompiledTask {
     #[serde(default)]
     isolation: Option<String>,
     #[serde(default)]
+    execution: Option<crucible_contract::execution::Execution>,
+    #[serde(default)]
     emits: crucible::plan::ir::Emits,
     #[serde(default)]
     emits_files: Vec<crucible_contract::emits::DeclaredFile>,
@@ -289,7 +295,7 @@ struct CompiledTask {
     #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
-    command: Option<String>,
+    command: Option<crucible_contract::command::CommandSpec>,
     #[serde(default)]
     alias: Option<String>,
     #[serde(default)]
@@ -302,6 +308,8 @@ struct CompiledTask {
     ensure: Vec<CompiledTask>,
     #[serde(default)]
     result: Option<String>,
+    #[serde(default)]
+    exports: std::collections::BTreeMap<String, CompiledRef>,
     #[serde(default, rename = "loop")]
     looping: Option<CompiledLoop>,
 }
@@ -426,6 +434,16 @@ fn reduce(list: Vec<CompiledTask>, place: Option<(&str, Section)>, graph: &mut W
             None => (None, None),
         };
         let block = (task.kind == TaskKind::Block).then(|| BlockDto {
+            exports: task
+                .exports
+                .iter()
+                .map(|(field, reference)| {
+                    (
+                        field.clone(),
+                        format!("{inner}{}.{}", reference.task, reference.field),
+                    )
+                })
+                .collect(),
             result: task.result.as_ref().map(|r| format!("{inner}{r}")),
             again: task.looping.as_ref().map(|l| l.again.label(&inner)),
             rounds: task.looping.as_ref().and_then(|l| l.rounds),
@@ -446,6 +464,7 @@ fn reduce(list: Vec<CompiledTask>, place: Option<(&str, Section)>, graph: &mut W
             needs: task.needs,
             join: task.join,
             isolation: task.isolation,
+            execution: task.execution,
             emits: task.emits.names(),
             emits_files: task.emits_files.into_iter().map(|file| file.path).collect(),
             fanout,
@@ -590,7 +609,10 @@ mod tests {
         assert_eq!(fan.command, None);
 
         let seed = node(&graph, "seed");
-        assert_eq!(seed.command.as_deref(), Some("./seed.sh --all"));
+        assert_eq!(
+            seed.command.as_ref().map(ToString::to_string).as_deref(),
+            Some("./seed.sh --all")
+        );
         assert_eq!(seed.prompt, None);
         assert_eq!(seed.model, None, "a command has no agent knobs");
     }
@@ -866,6 +888,7 @@ mod tests {
         assert_eq!(
             search.block,
             Some(BlockDto {
+                exports: Default::default(),
                 result: Some("search/step".into()),
                 again: Some("search/step.verdict in more|true".into()),
                 rounds: Some(60),
@@ -934,6 +957,16 @@ mod tests {
         assert!(
             graph_from_compiled(br#"{"task":[]}"#).is_err(),
             "a plan with no workflow type is not a plan"
+        );
+    }
+
+    #[test]
+    fn graph_nodes_preserve_declared_container_execution() {
+        let graph = graph_from_compiled(br#"{"type":"playbook","task":[{"name":"test","kind":"command","execution":{"kind":"container","image":"python:3.13-slim"}}]}"#).unwrap();
+        let execution = node(&graph, "test").execution.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_value(execution).unwrap(),
+            serde_json::json!({"kind":"container","image":"python:3.13-slim"})
         );
     }
 }

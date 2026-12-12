@@ -4,19 +4,14 @@ use std::cmp::Ordering;
 
 pub const APP: &str = env!("CARGO_PKG_VERSION");
 
-/// `major.minor.patch` of a version or a `v`-prefixed tag, any pre-release or build suffix left
-/// off.
-pub fn parse(version: &str) -> Option<[u64; 3]> {
-    let core = version.trim().trim_start_matches('v');
-    let core = core.split(['-', '+']).next()?;
-    let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
-    let parsed = [parts.next()??, parts.next()??, parts.next()??];
-    parts.next().is_none().then_some(parsed)
+fn parse(version: &str) -> Option<semver::Version> {
+    let version = version.trim();
+    semver::Version::parse(version.strip_prefix('v').unwrap_or(version)).ok()
 }
 
 /// How `version` stands beside `other`; nothing when either does not parse.
 pub fn beside(version: &str, other: &str) -> Option<Ordering> {
-    Some(parse(version)?.cmp(&parse(other)?))
+    Some(parse(version)?.cmp_precedence(&parse(other)?))
 }
 
 /// What to say of a controller on another release than the app; nothing when they match or
@@ -37,9 +32,10 @@ mod tests {
 
     #[test]
     fn a_version_or_a_tag_parses_to_its_three_numbers() {
-        assert_eq!(parse("0.6.2"), Some([0, 6, 2]));
-        assert_eq!(parse("v1.10.0"), Some([1, 10, 0]));
-        assert_eq!(parse(" v0.7.0-rc.1+abc "), Some([0, 7, 0]));
+        let numbers = |value| parse(value).map(|v| [v.major, v.minor, v.patch]);
+        assert_eq!(numbers("0.6.2"), Some([0, 6, 2]));
+        assert_eq!(numbers("v1.10.0"), Some([1, 10, 0]));
+        assert_eq!(numbers(" v0.7.0-rc.1+abc "), Some([0, 7, 0]));
         for unreadable in ["", "0.6", "0.6.2.1", "v0.x.2", "latest"] {
             assert_eq!(parse(unreadable), None, "{unreadable}");
         }
@@ -66,5 +62,16 @@ mod tests {
         );
         assert_eq!(controller_note("0.6.2", "0.6.2"), None);
         assert_eq!(controller_note("0.6.2", ""), None);
+    }
+
+    #[test]
+    fn release_precedence_respects_prereleases_and_ignores_build_metadata() {
+        assert_eq!(beside("0.9.7", "0.9.7-rc.1"), Some(Ordering::Greater));
+        assert_eq!(beside("0.9.7-rc.2", "0.9.7"), Some(Ordering::Less));
+        assert_eq!(beside("0.9.7-rc.10", "0.9.7-rc.2"), Some(Ordering::Greater));
+        assert_eq!(beside("0.9.7+abc", "0.9.7+def"), Some(Ordering::Equal));
+        for invalid in ["0.9", "vv0.9.7", "0.09.7", "0.9.7-", "nightly"] {
+            assert_eq!(beside(invalid, "0.9.7"), None);
+        }
     }
 }

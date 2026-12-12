@@ -21,7 +21,12 @@ commit. A nightly's app icon is green. Asset names carry the build date and shor
 (`Crucible-Playbooks-nightly-<yyyymmdd>-<commit>-aarch64-apple-darwin.zip`,
 `crucible-playbooks-<version>.<yyyymmdd>.<commit>-1.fc45.<arch>.rpm`), and each nightly replaces the
 last. They are signed exactly as the tagged builds are: the macOS app ad hoc, so the first-launch
-steps above apply, and the RPM not at all. The app's update check follows tagged releases only.
+steps above apply, and the RPM not at all. The GitHub update check follows tagged releases only.
+The desktop also checks the connected controller's version on connection and every five minutes.
+When the controller is newer, an amber sidebar notice shows both versions and links to downloads.
+Dismissal is saved for that controller profile and version; a different version can notify again.
+This comparison works independently of the GitHub update-check setting; equal or older controller
+versions do not show a notice.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/neuralmagic/crucible/main/scripts/install-desktop.sh | sh -s nightly
@@ -65,6 +70,25 @@ Two backends, picked from the menu on the account row at the bottom of the sideb
   its own `state/session.jsonl`.
 
 ![the playbook pack, after its checked-in run](docs/playbook.png)
+
+## Playbook library
+
+Open **Playbook library** above the run sidebar to browse every registered playbook and draft
+this controller lets your account read, including shared drafts, retired drafts, and playbooks
+that have never run. Cards show descriptions, owners, source or draft version, and update time.
+Search across names, descriptions, owners, sources and tags; filter registered playbooks or drafts,
+click an owner or tag to narrow the gallery, and sort by name or newest update. Details opens the
+playbook overview: its full description, source and version, ownership and access, inputs, declared
+secret requirements, recent runs, schedules, and related playbooks and drafts. Each section reports
+its own read failure. Launch opens the existing parameter form when the API grants launch permission;
+View runs returns to the tracker. A failed catalog read is shown with a Refresh action.
+
+Shared tags are stored on the controller and editable with update permission. Tags are normalized
+to lowercase, deduplicated and sorted; each playbook or draft may have up to 20 tags of 40 characters.
+Letters, digits, hyphens, underscores and slashes are accepted, starting with a letter or digit.
+Tag saves detect concurrent changes. Clones inherit tags; new publications inherit the draft’s tags,
+and re-pinning preserves the registered playbook’s tags. Older controllers remain browsable and
+show that tag editing requires a controller update.
 
 ## The live controller
 
@@ -446,3 +470,21 @@ fails without a shutdown and the test asserts its stderr reaches the failure ban
 - A task shows as running from the engine's `task_started` line. A run on a spoke cluster streams
   its session through its pod's log, so a line too long to echo there arrives when the run ends.
 - The local task list and the live graph are separate backends, not merged into one inventory.
+
+Favorites are personal to this desktop, profile, and signed-in account. Use Favorite
+on a library card or overview, then the Favorites filter to find saved playbooks
+and drafts. Favorites combine with search, owner, type, and tag filters; entries
+remain visible only while the controller allows the account to read them.
+
+## Artifact viewer
+
+The Files pane previews captured HTML, images, Markdown, diffs and JSON. The viewer identifies
+the producing run, file type and byte size. Expand opens a full-window reader; Back or Escape
+returns to the previous view. Images support Fit and a scrollable Actual size view. Save as
+writes the original bytes through the desktop save dialog, without changing the captured file.
+Decision attachments open in the same viewer beside the review workflow.
+
+HTML preview uses an isolated WebKit surface on macOS, with inline scripts allowed and network,
+controller credentials and native APIs unavailable. Linux and browser builds show HTML source.
+PNG, JPEG, GIF and WebP previews use Rune on all platforms; SVG files show source. Preview fetches retain the existing 8 MiB file limit;
+unsupported binary types can be saved from the viewer. Save as is available in desktop builds.

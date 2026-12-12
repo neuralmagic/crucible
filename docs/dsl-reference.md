@@ -92,7 +92,9 @@ Takes one positional argument, `name`.
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
-| `run` | `str` | The command, run through `sh -c`. |
+| `run` | `str \| dict` | A shell string run through `sh -c`, or `{"executable": "tool", "args": [...]}` executed without shell expansion. |
+| `execution` | `dict` | Execution requirements: `kind` (`process` or `container`), workspace-relative `working_dir`, and optional `resources` with `requests`/`limits` in `cpu_millis`/`memory_mib`. Container execution also requires `image`. Cannot be combined with the image argument. |
+| `image` | `str` | Container image required to execute this command. Runners without container support refuse it. |
 | `depends_on` | `list[task \| optional(task) \| others()]` | Dependencies. Readiness decides execution order; declaration order does not. A task named by `over`, `keyed`, or `when` is a dependency without being listed. |
 | `needs` | `str` | The substrate capability the task needs, such as `"decision"`. The default `"any"` runs everywhere. A required task whose capability is unavailable truncates the plan before dispatch; an advisory one is skipped with its dependents. |
 | `join` | `"all" \| "passed" \| "settled"` | Which dependencies must have passed: `all` every one, `passed` at least one and only those are forwarded, `finished` none — it dispatches once every dependency is terminal, whatever it settled as, unless the run has already halted, and forwards each one as {status, note, output, files}. `settled` is the older spelling. |
@@ -121,7 +123,9 @@ Takes one positional argument, `name`.
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
-| `run` | `str` | The command, run through `sh -c`. |
+| `run` | `str \| dict` | A shell string run through `sh -c`, or `{"executable": "tool", "args": [...]}` executed without shell expansion. |
+| `execution` | `dict` | Execution requirements: `kind` (`process` or `container`), workspace-relative `working_dir`, and optional `resources` with `requests`/`limits` in `cpu_millis`/`memory_mib`. Container execution also requires `image`. Cannot be combined with the image argument. |
+| `image` | `str` | Container image required to execute this command. Runners without container support refuse it. |
 | `threshold` | `at_least(n) \| at_most(n)` | Grade the emitted score against this bound. `pass = false` fails a score within it; `pass` cannot pass a score outside it. |
 | `direction` | `"lower" \| "higher"` | Deprecated. Write `threshold = at_least(n) or at_most(n)`. |
 | `depends_on` | `list[task \| optional(task) \| others()]` | Dependencies. Readiness decides execution order; declaration order does not. A task named by `over`, `keyed`, or `when` is a dependency without being listed. |
@@ -373,6 +377,7 @@ Takes one positional argument, `name`.
 | `catch` | `list[task]` | Tasks that run after the body failed, with how it settled under `outcome`. A passing catch does not recover the block. |
 | `ensure` | `list[task]` | Tasks that run after the body and any catch, however they settled, with `outcome`. The place for cleanup: a task here that cannot spend still runs, under the ensure grace, after the wall-clock ceiling. |
 | `result` | `task` | A task in the body whose output and files are the block's, so other tasks read `block.field`. A loop's are those of its last round. |
+| `exports` | `dict[str, task.field]` | Typed fields from unmapped body tasks, exposed under these names. Choose exports or result. Missing or non-passing sources fail the block; files require result. |
 | `loop` | `loop(again = task.field, ...)` | Run the body round after round while `again` holds. Not with `over`. |
 | `depends_on` | `list[task \| optional(task)]` | Dependencies. A task in the block may name one of them as its own. |
 | `when` | `task.field \| task.field.any_of(...) \| question.any_of(...)` | Run only when the field or answer holds; otherwise the block and everything in it settles `not_taken`. |

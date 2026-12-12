@@ -271,6 +271,7 @@ fn refusal_headline(refusals: &[crate::playbooks::preflight::ImageRefusal]) -> &
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PlaybookDto {
     pub id: String,
+    pub tags: Vec<String>,
     pub description: String,
     pub source: PlaybookSourceDto,
     /// The git commit, or the tree digest of a draft-sourced pack.
@@ -340,6 +341,7 @@ impl PlaybookDto {
         let dispatch = PackDispatchDto::new(r.agent.as_ref(), cap, catalog);
         PlaybookDto {
             id: r.id,
+            tags: r.tags,
             description: r.description,
             source: r.source.into(),
             rev: r.rev,

@@ -27,6 +27,9 @@ impl App {
         self.remote.draft_pack = snapshot.draft;
         self.remote.registered = snapshot.registered;
         self.remote.shareable = snapshot.shareable;
+        self.remote.catalog = snapshot.catalog;
+        self.remote.history_loaded = snapshot.history_loaded;
+        self.answer_overview(snapshot.overview, snapshot.tags_saved);
         self.answer_rerun(snapshot.reran);
         self.answer_launcher(snapshot.prepared, snapshot.launched);
         self.answer_draft(snapshot.synced);
@@ -43,6 +46,14 @@ impl App {
 
     /// Keep the selection inside the active backend, and drop a pin on a launch the list lost.
     fn reconcile(&mut self) {
+        let history_pending = self.backend == Backend::Controller
+            && self.selected_playbook().is_some_and(|id| {
+                self.remote.history_sent.as_deref() == Some(id)
+                    && self.remote.history_loaded.as_deref() != Some(id)
+            });
+        if history_pending {
+            return;
+        }
         let valid = match (self.backend, &self.selection) {
             (Backend::Local, Some(Selection::Local(name))) => {
                 self.visible_packs().any(|pack| &pack.name == name)

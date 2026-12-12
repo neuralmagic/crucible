@@ -180,6 +180,16 @@ pub(crate) fn sidebar(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         .min_h(0.0)
         .fill(p.c.page)
         .child(band)
+        .children((app.backend == Backend::Controller).then(|| {
+            SidebarRow::new("Playbook library")
+                .icon(&oc::GRID_PLUS)
+                .selected(app.page == crate::Page::Playbooks)
+                .on_select(|app: &mut App, _: &mut Tx| app.toggle_page(crate::Page::Playbooks))
+                .build(p.k)
+                .key("nav-playbooks")
+                .mx(8.0)
+                .mb(12.0)
+        }))
         .child(head)
         .child(rule("sidebar-head-rule", false, p))
         .child(pack_list(app, p))
@@ -195,6 +205,7 @@ pub(crate) fn sidebar(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                 .px(12.0)
                 .pt(8.0)
         }))
+        .children(crate::ui::about::update_notice(app, p))
         .child(account(app, source, p, layer))
 }
 

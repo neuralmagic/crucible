@@ -71,6 +71,7 @@ impl Command {
         Command::RerunFailed,
         Command::FixWithAgent,
         Command::SwitchBackend,
+        Command::Open(Page::Playbooks),
         Command::Open(Page::Runs),
         Command::Open(Page::Triggers),
         Command::Open(Page::Secrets),

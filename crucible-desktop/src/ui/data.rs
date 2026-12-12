@@ -42,6 +42,9 @@ pub(crate) fn data_view(pane: &Pane, app: &App, p: &Paint) -> El {
         .gap(12.0)
         .padding(14.0)
         .child(header(task, p));
+    if task.executions.len() > 1 && task.execution_path.is_none() {
+        return scroll(body.child(crate::ui::tasks::execution_table(task, p)));
+    }
     let flows = inspect::flows(pane.tasks, task);
     if !flows.is_empty() {
         let mut list = col().w_full().gap(8.0);
@@ -78,6 +81,10 @@ pub(crate) fn data_view(pane: &Pane, app: &App, p: &Paint) -> El {
             .child(row().child(copy_button("Copy JSON", value, "data-copy-output", p))),
         None => faint("No output yet", p),
     });
+    scroll(body)
+}
+
+fn scroll(body: El) -> El {
     col()
         .key("data-scroll")
         .w_full()

@@ -382,6 +382,7 @@ pub(crate) mod tests {
             session: None,
             needs: needs.into(),
             required,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,
@@ -1241,6 +1242,7 @@ pub(crate) mod tests {
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,
@@ -1306,6 +1308,7 @@ pub(crate) mod tests {
             session: None,
             needs: "any".into(),
             required: false,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,
@@ -1518,6 +1521,7 @@ pub(crate) mod tests {
             session: None,
             needs: "any".into(),
             required: false,
+            execution: None,
             isolation: None,
             join: Join::Passed,
             stage: Stage::Iteration,
@@ -4080,7 +4084,7 @@ pub(crate) mod tests {
         ] {
             let results = BTreeMap::from([(TaskName("discover".to_string()), source(status))]);
             assert_eq!(
-                fanout_items(&node, &results),
+                fanout_items(&node, &results.into_iter().collect()),
                 Err("discover produced no output to map over".to_string()),
                 "{status} was read as a work list"
             );
@@ -4088,7 +4092,7 @@ pub(crate) mod tests {
         let results =
             BTreeMap::from([(TaskName("discover".to_string()), source(TaskStatus::Pass))]);
         assert_eq!(
-            fanout_items(&node, &results),
+            fanout_items(&node, &results.into_iter().collect()),
             Ok(vec![ItemKey::new("alpha").unwrap()])
         );
     }

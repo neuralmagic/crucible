@@ -166,6 +166,10 @@ fn a_loop_of_real_commands_reads_the_round_before_under_prev() {
     }
     assert!(!rows(&dir).iter().any(|r| r.starts_with("count[round-4]")));
     assert_eq!(row(&dir, "count")["output"]["n"], 3);
+    let stops = of_kind(&dir, "loop_stopped");
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0]["reason"], "condition");
+    assert_eq!(stops[0]["round"], 3);
     assert_eq!(row(&dir, "tip")["output"]["total"], 3);
     assert_eq!(
         frames(&dir),
@@ -259,4 +263,87 @@ fn a_loop_with_no_bound_stops_on_the_dispatch_ceiling() {
     );
     assert_eq!(row(&dir, "after")["blocked"]["reason"], "dispatch_ceiling");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn exported_fields_cross_the_block_boundary_without_exposing_its_body() {
+    let dir = pack("exports", |_| {
+        json!([
+            {"name": "bundle", "kind": "block", "exports": {"score": {"task": "measure", "field": "score"}, "ready": {"task": "check", "field": "ready"}}, "task": [
+                with(command("measure", "echo '{\"score\":7}'"), json!({"emits": {"score": "number"}})),
+                with(command("check", "echo '{\"ready\":true}'"), json!({"emits": {"ready": "boolean"}}))
+            ]},
+            with(python("consume", "assert \"measure\" not in i; print(json.dumps(i[\"bundle\"]))"), json!({"depends_on": ["bundle"]}))
+        ])
+    });
+    let out = run(&dir, &[]);
+    assert!(out.status.success(), "{}", ok(&out));
+    assert_eq!(
+        row(&dir, "bundle")["output"],
+        json!({"score": 7, "ready": true})
+    );
+    assert_eq!(
+        row(&dir, "consume")["output"],
+        json!({"score": 7, "ready": true})
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_export_from_an_advisory_failed_source_fails_the_block() {
+    let dir = pack("exports-failed", |_| {
+        json!([
+            {"name": "bundle", "kind": "block", "exports": {"score": {"task": "measure", "field": "score"}}, "task": [
+                with(command("measure", "exit 1"), json!({"required": false, "emits": {"score": "number"}}))
+            ]}
+        ])
+    });
+    let _out = run(&dir, &[]);
+    let result = row(&dir, "bundle");
+    assert_eq!(result["status"], "fail");
+    assert!(result["note"].as_str().unwrap().contains("export"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unavailable_exports_run_both_their_own_and_enclosing_catch_handlers() {
+    for conditional in [false, true] {
+        let dir = pack(
+            if conditional {
+                "exports-not-taken"
+            } else {
+                "exports-catch"
+            },
+            |_| {
+                let measure = if conditional {
+                    with(
+                        command("measure", "echo '{\"score\":7}'"),
+                        json!({"emits":{"score":"number"}, "depends_on":["gate"], "when":{"task":"gate","field":"ready"}}),
+                    )
+                } else {
+                    with(
+                        command("measure", "exit 1"),
+                        json!({"required":false,"emits":{"score":"number"}}),
+                    )
+                };
+                json!([{"name":"outer","kind":"block","task":[
+                {"name":"bundle","kind":"block","exports":{"score":{"task":"measure","field":"score"}},"task":[
+                    with(command("gate", "echo '{\"ready\":false}'"),json!({"emits":{"ready":"boolean"}})), measure
+                ],"catch":[command("diagnose_inner","echo '{}'" )],"ensure":[command("cleanup","echo '{}'" )]}
+            ],"catch":[command("diagnose","echo '{}'" )]}])
+            },
+        );
+        let _out = run(&dir, &[]);
+        for task in ["outer/bundle", "outer"] {
+            assert_eq!(row(&dir, task)["status"], "fail");
+        }
+        for task in [
+            "outer/bundle/diagnose_inner",
+            "outer/bundle/cleanup",
+            "outer/diagnose",
+        ] {
+            assert_eq!(row(&dir, task)["status"], "pass");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

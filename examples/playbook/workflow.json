@@ -1,0 +1,36 @@
+{
+  "type": "playbook",
+  "task": [
+    {
+      "name": "bundle",
+      "kind": "block",
+      "task": [
+        {
+          "name": "search",
+          "kind": "block",
+          "task": [
+            {
+              "name": "step",
+              "kind": "command",
+              "command": "python3 -c 'import json,os; i=json.loads(os.environ[\"CRUCIBLE_INPUTS\"]); n=(i.get(\"prev\") or {}).get(\"n\",0)+1; print(json.dumps({\"n\":n,\"go\":n<3}))'",
+              "emits": { "n": "integer", "go": "boolean" }
+            }
+          ],
+          "result": "step",
+          "loop": {
+            "again": { "task": "step", "field": "go" },
+            "rounds": 4
+          }
+        }
+      ],
+      "exports": { "n": { "task": "search", "field": "n" } },
+      "ensure": [
+        {
+          "name": "cleanup",
+          "kind": "command",
+          "command": "echo '{\"cleaned\":true}'"
+        }
+      ]
+    }
+  ]
+}

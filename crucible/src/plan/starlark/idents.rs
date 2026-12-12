@@ -155,6 +155,9 @@ pub(crate) fn narrow(error: CompileError, idents: &Idents) -> CompileError {
             (None, "session")
         }
         CompileError::WhenNotAnAnswer => (None, "when"),
+        CompileError::InvalidExecution(_) => (None, "image"),
+        CompileError::StructuredExecution { argument, .. } => (None, *argument),
+        CompileError::ExecutionWithImage => (None, "execution"),
         CompileError::UnknownAnswer { .. }
         | CompileError::AnswersWithoutWhen
         | CompileError::EmptyAnswers => (None, "answers"),

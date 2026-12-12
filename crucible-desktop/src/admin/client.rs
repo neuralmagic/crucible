@@ -21,6 +21,7 @@ const SHOWN: Duration = Duration::from_secs(15);
 const QUEUE: Duration = Duration::from_secs(60);
 const SHOWN_AWAY: Duration = Duration::from_secs(60);
 const TEAMS: Duration = Duration::from_secs(300);
+const VERSION: Duration = Duration::from_secs(300);
 /// How many of a webhook's newest deliveries are read.
 const DELIVERIES: i64 = 20;
 /// How many of the newest transitions the Activity page reads.
@@ -494,6 +495,7 @@ async fn run(connector: Connector, mut rx: UnboundedReceiver<Msg>, shared: Arc<M
     let mut next = Instant::now();
     let mut focused = true;
     let mut teams_at: Option<Instant> = None;
+    let mut version_at: Option<Instant> = None;
     loop {
         let wait = next
             .saturating_duration_since(Instant::now())
@@ -512,6 +514,7 @@ async fn run(connector: Connector, mut rx: UnboundedReceiver<Msg>, shared: Arc<M
             }
             Ok(Some(Msg::Reconnect)) => {
                 worker.connector.reset();
+                version_at = None;
                 worker.view = AdminView {
                     acted: worker.view.acted.take(),
                     ..AdminView::default()
@@ -538,10 +541,14 @@ async fn run(connector: Connector, mut rx: UnboundedReceiver<Msg>, shared: Arc<M
         let teams_due = watch.team_audit.is_some()
             || (focused && teams_at.is_none_or(|at| at.elapsed() >= TEAMS));
         let asked = Watch {
+            about: watch.about || version_at.is_none_or(|at| at.elapsed() >= VERSION),
             teams: watch.teams && teams_due,
             ..watch.clone()
         };
         worker.refresh(&asked).await;
+        if asked.about {
+            version_at = Some(Instant::now());
+        }
         if asked.teams {
             teams_at = Some(Instant::now());
         }

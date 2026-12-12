@@ -1,5 +1,6 @@
 //! What a run settles as it goes: its frames, its spend and clock, and how dispatch stopped.
 
+use crate::plan::exec::types::Results;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use crucible_contract::session::TaskStatus;
 /// plan's cursor, the halt and early completion fixed so far, and what the run has spent.
 pub(crate) struct RunLedger<'p, 'a> {
     pub(crate) frames: Vec<Frame<'p>>,
+    vacant: BTreeSet<FrameId>,
     pub(crate) plan: PlanMachine,
     pub(crate) halt: Option<RunHalt>,
     pub(crate) spent: f64,
@@ -47,6 +49,7 @@ impl<'p, 'a> RunLedger<'p, 'a> {
     ) -> Self {
         RunLedger {
             frames: vec![Frame::root()],
+            vacant: BTreeSet::new(),
             plan: PlanMachine::new(),
             halt: None,
             spent: 0.0,
@@ -63,18 +66,54 @@ impl<'p, 'a> RunLedger<'p, 'a> {
         }
     }
 
+    pub(crate) fn active_frames(&self) -> impl Iterator<Item = FrameId> + '_ {
+        (0..self.frames.len())
+            .map(FrameId)
+            .filter(|id| !self.vacant.contains(id))
+    }
+
+    pub(crate) fn next_frame(&self) -> FrameId {
+        self.vacant
+            .last()
+            .copied()
+            .unwrap_or(FrameId(self.frames.len()))
+    }
+
+    pub(crate) fn push_frame(&mut self, frame: Frame<'p>) {
+        match self
+            .vacant
+            .pop_last()
+            .and_then(|id| self.frames.get_mut(id.0))
+        {
+            Some(slot) => *slot = frame,
+            None => self.frames.push(frame),
+        }
+    }
+
+    pub(crate) fn release_frame(&mut self, id: FrameId) -> Result<(), IllegalTransition> {
+        if id == ROOT || self.vacant.contains(&id) {
+            return Err(missing(id));
+        }
+        *self.frame_mut(id)? = Frame::root();
+        self.vacant.insert(id);
+        Ok(())
+    }
+
     pub(crate) fn frame(&self, id: FrameId) -> Result<&Frame<'p>, IllegalTransition> {
+        if self.vacant.contains(&id) {
+            return Err(missing(id));
+        }
         self.frames.get(id.0).ok_or_else(|| missing(id))
     }
 
     pub(crate) fn frame_mut(&mut self, id: FrameId) -> Result<&mut Frame<'p>, IllegalTransition> {
+        if self.vacant.contains(&id) {
+            return Err(missing(id));
+        }
         self.frames.get_mut(id.0).ok_or_else(|| missing(id))
     }
 
-    pub(crate) fn results(
-        &self,
-        id: FrameId,
-    ) -> Result<&BTreeMap<TaskName, TaskResult>, IllegalTransition> {
+    pub(crate) fn results(&self, id: FrameId) -> Result<&Results, IllegalTransition> {
         Ok(&self.frame(id)?.results)
     }
 
@@ -93,7 +132,7 @@ impl<'p, 'a> RunLedger<'p, 'a> {
     pub(crate) fn into_results(
         mut self,
     ) -> Result<BTreeMap<TaskName, TaskResult>, IllegalTransition> {
-        Ok(std::mem::take(&mut self.frame_mut(ROOT)?.results))
+        Ok(std::mem::take(&mut self.frame_mut(ROOT)?.results).into_owned())
     }
 
     /// Settle `t` on `r`: advance its cursor, drop a file set it did not earn, report it, and
@@ -714,5 +753,34 @@ mod tests {
             ledger.replay(&valid, &prior, honoured).unwrap();
             assert_eq!((ledger.exit(), ledger.concluded(ROOT)), (exit, honoured));
         }
+    }
+    #[test]
+    fn finished_frames_reuse_storage_and_cannot_be_read_after_release() {
+        use crate::plan::exec::frame::{Frame, ROOT};
+        use crate::plan::exec::types::Clock;
+        let mut on_result =
+            |_: &crate::plan::ir::Task, _: &crate::plan::exec::types::TaskResult| {};
+        let mut ledger = crate::plan::exec::run_ledger::RunLedger::new(
+            1.0,
+            Clock {
+                started: std::time::Instant::now(),
+                before: std::time::Duration::ZERO,
+            },
+            None,
+            std::time::Duration::ZERO,
+            10_000,
+            None,
+            &mut on_result,
+        );
+        for _ in 0..1_000 {
+            let id = ledger.next_frame();
+            ledger.push_frame(Frame::root());
+            assert!(ledger.frame(id).is_ok());
+            ledger.release_frame(id).unwrap();
+            assert!(ledger.frame(id).is_err());
+            assert!(ledger.release_frame(id).is_err());
+            assert_eq!(ledger.active_frames().collect::<Vec<_>>(), [ROOT]);
+        }
+        assert_eq!(ledger.frames.len(), 2);
     }
 }

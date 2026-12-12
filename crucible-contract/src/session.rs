@@ -116,6 +116,8 @@ pub struct PrLinkWire {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlanTaskWire {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crate::execution::Execution>,
     /// Task kind label: `agent`, `command`, or a reducer name like `top_k`.
     pub kind: String,
     #[serde(default)]
@@ -184,8 +186,8 @@ pub struct PlanTaskWire {
     #[serde(default)]
     pub definition: String,
     /// What a `command` or `evaluate` task runs, as the pack wrote it; empty for other kinds.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub command: String,
+    #[serde(default, skip_serializing_if = "crate::command::CommandSpec::is_empty")]
+    pub command: crate::command::CommandSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<PlanCallWire>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -194,6 +196,8 @@ pub struct PlanTaskWire {
     pub section: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub result: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub exports: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub loop_again: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -554,6 +558,11 @@ pub enum SessionEvent {
     FrameStarted {
         task: String,
         at: String,
+    },
+    LoopStopped {
+        task: String,
+        round: u32,
+        reason: crate::frames::LoopStop,
     },
     /// One event from a playbook agent task's attempt, so a reader can follow each task's turn
     /// on its own. `task` names a fan-out instance by its raw key. Text and thinking arrive as
@@ -1339,7 +1348,7 @@ mod tests {
             timeout: String::new(),
             history_depth: 0,
             definition: String::new(),
-            command: String::new(),
+            command: Default::default(),
             optional: Vec::new(),
             call: None,
             ..PlanTaskWire::default()

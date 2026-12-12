@@ -102,6 +102,7 @@ function row(overrides: Partial<PackImportDto> = {}): PackImportDto {
 function playbook(overrides: Partial<PlaybookDto> = {}): PlaybookDto {
   return {
     id: 'survey',
+    tags: [],
     description: 'reads a paper',
     owner: 'user:alice',
     actions: ['read', 'launch'],

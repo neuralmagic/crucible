@@ -180,6 +180,12 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
                 mermaid,
                 render,
             } => crate::plan::cli::show(file, &caps.iter().cloned().collect(), *mermaid, *render),
+            crate::cli::PlanAction::Explain { file, caps } => {
+                crate::plan::cli::explain(file, &caps.iter().cloned().collect())
+            }
+            crate::cli::PlanAction::Validate { file, json } => {
+                crate::plan::cli::validate_workflow(file, *json)
+            }
             crate::cli::PlanAction::States { format, graph } => {
                 let digraph = match graph {
                     crate::cli::StatesGraph::Task => crate::plan::machine::task_digraph,

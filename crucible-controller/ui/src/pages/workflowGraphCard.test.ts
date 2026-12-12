@@ -48,6 +48,27 @@ function valueOf(node: WorkflowGraphNode, label: string): string | undefined {
   return detailRows(node).find((row) => row.label === label)?.value;
 }
 
+it('shows the image alongside scheduling metadata and in task details', () => {
+  const node = task('test', { execution: { kind: 'container', image: 'python:3.13-slim' }, isolation: 'worktree' });
+  expect(metaFor(node)).toBe('in worktree · image python:3.13-slim');
+  expect(valueOf(node, 'execution')).toBe('container');
+  expect(valueOf(node, 'image')).toBe('python:3.13-slim');
+  expect(metaFor({ ...node, fanout: { over_task: 'discover', over_field: 'items', max_fanout: 4 } })).toBe('over discover.items ≤4 · image python:3.13-slim');
+  expect(valueOf(task('plain'), 'image')).toBeUndefined();
+});
+
+it('shows process directories resource units and exact argument boundaries', () => {
+  const command = { executable: 'tool', args: ['', 'a b', '$HOME'] };
+  const node = task('run', { command, execution: { kind: 'process', working_dir: 'app', resources: { requests: { cpu_millis: 500 }, limits: { memory_mib: 4096 } } } });
+  expect(valueOf(node, 'working directory')).toBe('app');
+  expect(valueOf(node, 'CPU requests')).toBe('500 millicores');
+  expect(valueOf(node, 'memory limits')).toBe('4096 MiB');
+  expect(valueOf(node, 'executable')).toBe('tool');
+  expect(valueOf(node, 'arguments')).toBe(JSON.stringify(command.args));
+  expect(runsLine(node)).toBe('"tool" "" "a b" "$HOME"');
+  expect(sourceFor(node)).toEqual({ label: 'runs', body: '"tool" "" "a b" "$HOME"' });
+});
+
 describe('the badge', () => {
   it('names what runs the task, and does not refuse a kind it has not met', () => {
     expect(badgeFor(task('a', { kind: 'agent' }))).toBe('AGENT');
@@ -464,4 +485,11 @@ describe('pillChip', () => {
     expect(pillChip({ kind: 'counts', counts: [{ provider: 'jira', count: 2 }] })).toBeNull();
     expect(pillChipChars(null)).toBe(0);
   });
+});
+
+
+it('marks catch and cleanup phases as active', () => {
+  for (const status of ['diagnosing', 'cleanup running']) {
+    expect(statusMark({ tone: 'none', status, reported: true, latestIter: 0, attempts: 1, costUsd: 1, secs: 2, note: '' })).toBe('active');
+  }
 });

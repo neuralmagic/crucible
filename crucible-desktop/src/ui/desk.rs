@@ -3,9 +3,9 @@
 use rune::{Color, El, ScrollSpec, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Loader};
 
-use crate::App;
 use crate::admin::Loaded;
 use crate::ui::{Paint, TITLE, banner};
+use crate::{App, Page};
 
 /// A management page: its title and a note beside it, then `body`.
 pub(crate) fn frame(
@@ -64,7 +64,19 @@ pub(crate) fn group_tabs(app: &App, p: &Paint) -> Option<El> {
     }
     let options: Vec<(String, String)> = tabs
         .iter()
-        .map(|page| (page.id().to_string(), page.tab().to_string()))
+        .map(|page| {
+            let count = match page {
+                Page::Decisions => app.waiting(),
+                Page::Approvals => app.approvals_waiting(),
+                _ => 0,
+            };
+            let label = if count > 0 {
+                format!("{} {count}", page.tab())
+            } else {
+                page.tab().to_string()
+            };
+            (page.id().to_string(), label)
+        })
         .collect();
     Some(pills(
         "group-tabs",

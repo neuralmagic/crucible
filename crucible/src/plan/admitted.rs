@@ -101,6 +101,7 @@ fn wire(t: &Task, path: &str, definition: String) -> PlanTaskWire {
     let looping = block.and_then(|b| b.looping.as_ref());
     PlanTaskWire {
         name: path.to_owned(),
+        execution: t.execution.clone(),
         kind: t.task.label().to_string(),
         depends_on: t.depends_on.iter().map(|d| d.0.clone()).collect(),
         optional: t.optional.iter().map(|d| d.0.clone()).collect(),
@@ -125,7 +126,8 @@ fn wire(t: &Task, path: &str, definition: String) -> PlanTaskWire {
             .unwrap_or_default(),
         max_rounds: t.revise.as_ref().map_or(0, |r| r.max_rounds),
         emits: t
-            .emits
+            .effective_emits()
+            .unwrap_or_default()
             .fields()
             .into_iter()
             .map(|(field, ty)| crucible_contract::emits::EmitWire {
@@ -143,7 +145,7 @@ fn wire(t: &Task, path: &str, definition: String) -> PlanTaskWire {
         definition,
         command: match &t.task {
             TaskKind::Command { command } | TaskKind::Evaluate { command, .. } => command.clone(),
-            _ => String::new(),
+            _ => Default::default(),
         },
         call: match &t.task {
             TaskKind::Call {
@@ -171,6 +173,11 @@ fn wire(t: &Task, path: &str, definition: String) -> PlanTaskWire {
             .and_then(|b| b.result.as_ref())
             .map(|result| format!("{path}/{result}"))
             .unwrap_or_default(),
+        exports: block
+            .into_iter()
+            .flat_map(|b| b.exports.iter())
+            .map(|(field, reference)| (field.0.clone(), format!("{path}/{reference}")))
+            .collect(),
         loop_again: looping
             .map(|l| format!("{path}/{}", l.again))
             .unwrap_or_default(),

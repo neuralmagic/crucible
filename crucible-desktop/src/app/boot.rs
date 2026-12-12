@@ -147,6 +147,7 @@ pub(crate) fn init() -> App {
         pack_md_source: false,
         run_file: None,
         files_md_source: false,
+        artifacts: Default::default(),
         files_html_source: false,
         html_preview_error: None,
         report_shown: report::shown::Scoped::default(),
@@ -168,6 +169,7 @@ pub(crate) fn init() -> App {
 
 pub(crate) fn setup(app: &mut App, waker: Waker) {
     app.waker = Some(waker.clone());
+    app.artifacts.setup(waker.clone());
     let (clicked, clicks) = std::sync::mpsc::channel();
     #[cfg(target_os = "linux")]
     {
@@ -300,6 +302,7 @@ pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed |= app.follow_forge_accounts();
     }
     changed |= app.finish_login_editor();
+    changed |= app.artifacts.poll();
     changed |= app.finish_release_check();
     if let Some((version, view)) = app.lsp.take(app.lsp_seen) {
         app.lsp_seen = version;
