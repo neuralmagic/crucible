@@ -105,11 +105,18 @@ pub(crate) fn run_redacted(
     run_with_redactor(cmd, deadline, label, sink, record, Some(redactor))
 }
 
-fn masked(line: &[u8], redactor: Option<&crucible_harness::redact::Redactor>) -> String {
+fn masked(
+    line: &[u8],
+    clipped: bool,
+    redactor: Option<&crucible_harness::redact::Redactor>,
+) -> String {
     let text = String::from_utf8_lossy(line);
     let Some(redactor) = redactor else {
         return text.into_owned();
     };
+    if clipped {
+        return crucible_harness::redact::MASK.to_owned();
+    }
     if let Ok(mut value) = serde_json::from_str::<Value>(&text) {
         redactor.json(&mut value);
         return serde_json::to_string(&value)
@@ -138,8 +145,8 @@ fn run_with_redactor(
     let (result_line, stderr_lines) = std::thread::scope(|scope| {
         let stderr_thread = scope.spawn(move || {
             let mut tail = VecDeque::with_capacity(STDERR_LINES);
-            each_line(stderr, STDERR_LINE_BYTES, |line| {
-                let line = masked(line, redactor);
+            each_line(stderr, STDERR_LINE_BYTES, |line, clipped| {
+                let line = masked(line, clipped, redactor);
                 queue(&stderr_tx, RawStream::Stderr, line.as_bytes());
                 if !line.trim().is_empty() {
                     if tail.len() == STDERR_LINES {
@@ -152,8 +159,8 @@ fn run_with_redactor(
         });
         let stdout_thread = scope.spawn(move || {
             let mut result_line = None;
-            each_line(stdout, RESULT_LINE_BYTES, |line| {
-                let line = masked(line, redactor);
+            each_line(stdout, RESULT_LINE_BYTES, |line, clipped| {
+                let line = masked(line, clipped, redactor);
                 queue(&stdout_tx, RawStream::Stdout, line.as_bytes());
                 if !line.as_bytes().trim_ascii().is_empty() {
                     result_line = Some(line);
@@ -180,12 +187,13 @@ fn run_with_redactor(
 }
 
 /// Call `f` with each line read from `pipe`, without its `\n` or `\r\n`, clipped to `max` bytes.
-fn each_line(pipe: Option<impl Read>, max: usize, mut f: impl FnMut(&[u8])) {
+fn each_line(pipe: Option<impl Read>, max: usize, mut f: impl FnMut(&[u8], bool)) {
     let Some(pipe) = pipe else {
         return;
     };
     let mut reader = BufReader::new(pipe);
     let mut line = Vec::new();
+    let mut clipped = false;
     loop {
         let chunk = match reader.fill_buf() {
             Ok(chunk) => chunk,
@@ -198,15 +206,17 @@ fn each_line(pipe: Option<impl Read>, max: usize, mut f: impl FnMut(&[u8])) {
         let newline = chunk.iter().position(|&b| b == b'\n');
         let taken = newline.unwrap_or(chunk.len());
         let room = max.saturating_sub(line.len());
+        clipped |= taken > room;
         line.extend_from_slice(&chunk[..taken.min(room)]);
         reader.consume(newline.map_or(taken, |at| at + 1));
         if newline.is_some() {
-            f(line.strip_suffix(b"\r").unwrap_or(&line));
+            f(line.strip_suffix(b"\r").unwrap_or(&line), clipped);
             line.clear();
+            clipped = false;
         }
     }
     if !line.is_empty() {
-        f(line.strip_suffix(b"\r").unwrap_or(&line));
+        f(line.strip_suffix(b"\r").unwrap_or(&line), clipped);
     }
 }
 
@@ -387,6 +397,39 @@ mod tests {
 
     fn lines_of<'a>(echo: &'a str, stream: &str) -> Vec<&'a str> {
         echo.lines().filter(|line| line.contains(stream)).collect()
+    }
+
+    #[test]
+    fn container_output_clipped_inside_a_secret_masks_the_whole_line() {
+        let secret = "container-secret-crossing-the-capture-boundary";
+        let redactor = crucible_harness::redact::Redactor::default();
+        redactor.add(secret);
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("printf '%4090s%s\\n' '' \"$TEST_SECRET\" >&2; printf '{\"pass\":true}\\n'")
+            .env("TEST_SECRET", secret);
+        let mut sink = Vec::new();
+        let mut recorded = Vec::new();
+        let captured = exited(
+            run_redacted(
+                &mut command,
+                None,
+                "task",
+                &mut sink,
+                |output| recorded.push(output),
+                &redactor,
+            )
+            .unwrap(),
+        );
+        assert!(captured.status.success());
+        assert_eq!(captured.stderr_lines, [crucible_harness::redact::MASK]);
+        assert_eq!(
+            json_line(captured.result_line.as_deref().unwrap()),
+            Some(serde_json::json!({"pass": true}))
+        );
+        assert!(!String::from_utf8(sink).unwrap().contains("contai"));
+        assert!(recorded.contains(&stderr(&[crucible_harness::redact::MASK])));
     }
 
     #[test]
