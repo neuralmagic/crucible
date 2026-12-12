@@ -1,5 +1,5 @@
 //! The Graph pane: the run's tasks as a mermaid flowchart, shaped and labelled like the web
-//! graph, where a node opens its task and an edge opens what flows along it. The wheel or a
+//! graph, where a node selects its task and an edge selects what flows along it. The wheel or a
 //! drag moves the flowchart, a pinch or Cmd with the wheel zooms it, and a double-click fits it.
 
 use std::collections::HashMap;
@@ -97,11 +97,12 @@ pub(crate) fn graph_view(pane: &Pane, app: &App, p: &Paint) -> El {
                         .as_ref()
                         .filter(|_| pane.previewing)
                         .and_then(|preview| preview.error_location(&name));
-                    pointer(spot, help).on_press(move |app: &mut App| {
+                    pointer(spot, help).on_press_tx(move |app: &mut App, tx: &mut Tx| {
+                        app.hold_graph_view(tx);
                         if let Some((path, line)) = error_at.clone() {
                             app.open_path_in_editor(&path, line as usize);
                         }
-                        app.pick_task(&name, None);
+                        app.select_graph_task(&name, None);
                     })
                 }
                 None => graph_call::target_spot(spot, pane, &targets, app, id),
@@ -120,16 +121,36 @@ pub(crate) fn graph_view(pane: &Pane, app: &App, p: &Paint) -> El {
                 }
                 let (name, by) = (task.name.clone(), from.name.clone());
                 if task.depends_on.contains(&from.name) {
-                    pointer(spot, format!("What {by} hands {name}"))
-                        .on_press(move |app: &mut App| app.pick_task(&name, Some(&by)))
+                    pointer(spot, format!("What {by} hands {name}")).on_press_tx(
+                        move |app: &mut App, tx: &mut Tx| {
+                            app.hold_graph_view(tx);
+                            app.select_graph_task(&name, Some(&by));
+                        },
+                    )
                 } else if from.revise.contains(&task.name) {
-                    pointer(spot, format!("{name}'s rounds, each sent back by {by}"))
-                        .on_press(move |app: &mut App| app.pick_task(&name, None))
+                    pointer(spot, format!("{name}'s rounds, each sent back by {by}")).on_press_tx(
+                        move |app: &mut App, tx: &mut Tx| {
+                            app.hold_graph_view(tx);
+                            app.select_graph_task(&name, None);
+                        },
+                    )
                 } else {
                     spot
                 }
             }
             rune_mermaid::Target::Frame(id) => match graph_frame(pane.tasks, id) {
+                Some((_, task)) if task.is_block() => {
+                    let name = task.name.clone();
+                    spot.on_press_tx(move |app: &mut App, tx: &mut Tx| {
+                        app.hold_graph_view(tx);
+                        app.select_graph_task(&name, None);
+                    })
+                    .child(fold_handle(
+                        task,
+                        app.run.folded.contains(&task.name),
+                        p,
+                    ))
+                }
                 Some((at, task)) if at.instance.is_some() || task.instances.is_empty() => {
                     graph_call::frame_spot(spot, at, task, &targets, app, p)
                 }
@@ -227,6 +248,74 @@ fn canvas(
         .child(canvas)
         .children(app.run.graph_finding.then(|| find_bar(app, matches, p)))
         .child(controls(tasks, app, p))
+        .children(
+            app.run
+                .expanded
+                .as_deref()
+                .and_then(|name| tasks.iter().find(|t| t.name == name))
+                .map(|task| selection_card(task, app, p)),
+        )
+}
+
+fn selection_card(task: &TaskView, app: &App, p: &Paint) -> El {
+    let name = task.name.clone();
+    let from = app.run.inspect.from.clone();
+    let pick = app.run.inspect.pick.clone();
+    let selected = match &pick {
+        Some(crate::inspect::Pick::Instance(key)) => format!("{name}[{key}]"),
+        _ => task.execution_path.clone().unwrap_or_else(|| name.clone()),
+    };
+    let log = selected.clone();
+    row()
+        .key("graph-selection")
+        .pin(
+            Some(8.0),
+            Some(if app.run.graph_finding { 52.0 } else { 8.0 }),
+            None,
+            None,
+        )
+        .gap(8.0)
+        .padding(8.0)
+        .center_y()
+        .radius(8.0)
+        .fill(p.c.layer_02)
+        .border(0.5, p.c.border_base)
+        .child(
+            text(format!(
+                "{selected} · {}",
+                task.phase.unwrap_or(task.state().label())
+            ))
+            .font(p.k.ty.small)
+            .color(p.c.text_base)
+            .truncate(),
+        )
+        .child(
+            Button::new("Open details")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |app: &mut App| match &pick {
+                    Some(crate::inspect::Pick::Instance(key)) => app.pick_instance(&name, key),
+                    _ => app.pick_task(&name, from.as_deref()),
+                })
+                .build(p.k),
+        )
+        .child(
+            Button::new("Logs")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |app: &mut App| {
+                    app.filter_log(Some(&log));
+                    app.show_pane(crate::workspace::PaneKind::Log);
+                })
+                .build(p.k),
+        )
+        .child(
+            IconButton::new(&rune_kit::glyphs::CLOSE)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Clear graph selection")
+                .on_press(|app: &mut App| app.run.expanded = None)
+                .build(p.k),
+        )
 }
 
 const FIND: f32 = 300.0;
@@ -277,7 +366,7 @@ fn controls(tasks: &[TaskView], app: &App, p: &Paint) -> El {
     };
     let fanouts: Vec<String> = tasks
         .iter()
-        .filter(|task| !task.instances.is_empty())
+        .filter(|task| task.is_block() || !task.instances.is_empty())
         .map(|task| task.name.clone())
         .collect();
     let all_folded = fanouts.iter().all(|name| app.run.folded.contains(name));
@@ -288,12 +377,13 @@ fn controls(tasks: &[TaskView], app: &App, p: &Paint) -> El {
     };
     let fold = (!fanouts.is_empty()).then(|| {
         let (icon, says) = if all_folded {
-            (&oc::EXPAND, "Show every fan-out's instances")
+            (&oc::EXPAND, "Unfold every block and fan-out")
         } else {
-            (&oc::COLLAPSE, "Fold every fan-out")
+            (&oc::COLLAPSE, "Fold every block and fan-out")
         };
         button(icon, says)
-            .on_press(move |app: &mut App| {
+            .on_press_tx(move |app: &mut App, tx: &mut Tx| {
+                app.hold_graph_view(tx);
                 for name in &fanouts {
                     if all_folded {
                         app.run.folded.remove(name);
@@ -369,7 +459,10 @@ fn fold_handle(task: &TaskView, folded: bool, p: &Paint) -> El {
         .center()
         .cursor(rune::Cursor::Pointer)
         .help(help)
-        .on_press(move |app: &mut App| app.toggle_folded(&name))
+        .on_press_tx(move |app: &mut App, tx: &mut Tx| {
+            app.hold_graph_view(tx);
+            app.toggle_folded(&name);
+        })
         .child(icon(glyph, 10.0).color(p.c.icon_faint))
 }
 
@@ -378,7 +471,11 @@ fn instance_spot(spot: El, task: &TaskView, key: &str) -> El {
     let (name, key) = (task.name.clone(), key.to_string());
     spot.cursor(rune::Cursor::Pointer)
         .help(format!("{name}[{key}]"))
-        .on_press(move |app: &mut App| app.pick_instance(&name, &key))
+        .on_press_tx(move |app: &mut App, tx: &mut Tx| {
+            app.hold_graph_view(tx);
+            app.select_graph_task(&name, None);
+            app.run.inspect.pick = Some(crate::inspect::Pick::Instance(key.clone()));
+        })
 }
 
 /// Above the graph while there is a compiled pack: which to show, what the edit changed, and

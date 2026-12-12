@@ -737,3 +737,63 @@ describe('instances a when left out', () => {
     expect(state).toMatchObject({ started: 5, passed: 1, notTaken: 4 });
   });
 });
+
+
+describe('nested block execution', () => {
+  it('retains templates and every concrete execution including an active child', () => {
+    const view = runGraphView({
+      tasks: [{ ...task('trials'), kind: 'block' }],
+      nested: [{ ...task('trials/score'), parent: 'trials', section: 'task' }],
+      shapes: [{ task: 'trials', block: true, result: 'trials/score', loop: null, over_items: ['a/b', 'c'], repeat: null }],
+      results: [result(0, 'trials[a/b]/score', 'pass')],
+      started: new Set(['trials[c]', 'trials[c]/score']),
+      outputs: [], fanout: [], decisions: [], running: true,
+    });
+    const leaf = view.graph.nodes.find((node) => node.name === 'trials[a/b]/score');
+    expect(leaf?.kind).toBe('command');
+    expect(leaf?.parent).toBe('trials[a/b]');
+    expect(view.graph.nodes.find((node) => node.name === 'trials')?.given?.items).toEqual(['a/b', 'c']);
+    expect(view.runtime.get('trials[c]/score')?.status).toBe('running');
+    expect(view.runtime.get('trials/score')?.status).toBe('running');
+  });
+
+  it('distinguishes an unused catch and a recorded loop stop', () => {
+    const view = runGraphView({
+      tasks: [{ ...task('search'), kind: 'block' }],
+      nested: [{ ...task('search/diagnose'), parent: 'search', section: 'catch' }],
+      results: [result(0, 'search', 'pass')],
+      loopStops: new Map([['search', 'rounds']]),
+      outputs: [], fanout: [], decisions: [], running: false,
+    });
+    expect(view.runtime.get('search/diagnose')?.status).toBe('not needed');
+    expect(view.runtime.get('search')?.note).toContain('round limit reached');
+  });
+});
+
+
+describe('nested block lifecycle summaries', () => {
+  it('settles nested blocks and their unused catch while other work still runs', () => {
+    const view = runGraphView({
+      tasks: [{ ...task('trials'), kind: 'block' }],
+      nested: [
+        { ...task('trials/ship'), kind: 'block', parent: 'trials', section: 'task' },
+        { ...task('trials/ship/diagnose'), parent: 'trials/ship', section: 'catch' },
+      ],
+      results: [result(0, 'trials[a]/ship', 'pass')],
+      outputs: [], fanout: [], decisions: [], running: true,
+    });
+    expect(view.runtime.get('trials/ship')?.status).toBe('pass');
+    expect(view.runtime.get('trials/ship/diagnose')?.status).toBe('not needed');
+  });
+
+  it('retains round spend while a cleanup phase is active', () => {
+    const view = runGraphView({
+      tasks: [{ ...task('search'), kind: 'block' }],
+      nested: [{ ...task('search/cleanup'), parent: 'search', section: 'ensure' }],
+      results: [{ ...result(0, 'search[round-1]', 'pass'), cost_usd: 2, secs: 3 }],
+      started: new Set(['search/cleanup']),
+      outputs: [], fanout: [], decisions: [], running: true,
+    });
+    expect(view.runtime.get('search')).toMatchObject({ status: 'cleanup running', costUsd: 2, secs: 3 });
+  });
+});

@@ -1,10 +1,11 @@
 //! A block's body run as frames: opening a frame, settling it into the block's rows, and a loop's
 //! next round, live and on resume.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::time::Duration;
 
+use crate::plan::exec::types::Results;
 use serde_json::Value;
 
 use crate::diagram::IllegalTransition;
@@ -27,6 +28,7 @@ use crate::plan::ir::scope::ListId;
 use crate::plan::ir::{ItemKey, Stage, Task, TaskName, ValidPlan};
 use crate::plan::machine::{BlockedReason, TaskEvent};
 use crate::plan::task_runner::Staged;
+use crucible_contract::frames::LoopStop;
 use crucible_contract::session::{SessionEvent, TaskStatus};
 
 /// Schedule interface a block uses to walk its child frames.
@@ -55,7 +57,7 @@ struct Opening {
     item: Option<ItemKey>,
     prev: Option<(Value, Option<Staged>)>,
     first: Option<jiff::Timestamp>,
-    outer: Option<BTreeMap<TaskName, TaskResult>>,
+    outer: Option<Results>,
 }
 
 /// What a settled round decides the next one on.
@@ -64,6 +66,7 @@ struct Round<'r> {
     result: &'r TaskResult,
     again: bool,
     concluded: bool,
+    failed_itself: bool,
     first: Option<jiff::Timestamp>,
 }
 
@@ -169,9 +172,9 @@ fn open_items<'p>(
 fn narrowed(
     block: &Task,
     key: &ItemKey,
-    results: &BTreeMap<TaskName, TaskResult>,
+    results: &Results,
     per_element: &BTreeSet<TaskName>,
-) -> Result<BTreeMap<TaskName, TaskResult>, String> {
+) -> Result<Results, String> {
     let mut outer = results.clone();
     for d in per_element {
         let r = instance_result(d, key, results, per_element).into_owned();
@@ -260,7 +263,7 @@ fn start<'p>(
     ledger: &mut RunLedger<'p, '_>,
 ) -> Result<FrameId, IllegalTransition> {
     let (plan, cfg) = (schedule.plan(), schedule.cfg());
-    let id = FrameId(ledger.frames.len());
+    let id = ledger.next_frame();
     let parent = ledger.frame(f)?;
     let name = match (opening.round, &opening.item) {
         (Some(n), _) => TaskName::round(&t.name, n),
@@ -317,7 +320,7 @@ fn start<'p>(
     if (opening.round.is_some() || opening.item.is_some()) && !settled {
         ledger.machine(f, &name)?.advance(TaskEvent::Dispatched)?;
     }
-    ledger.frames.push(frame);
+    ledger.push_frame(frame);
     ledger
         .frame_mut(f)?
         .open
@@ -327,23 +330,10 @@ fn start<'p>(
     Ok(id)
 }
 
-fn inherited(plan: &ValidPlan, parent: &Frame<'_>, block: &Task) -> BTreeMap<TaskName, TaskResult> {
-    let own: Vec<&Task> = plan.topo_of(&parent.list).collect();
-    let mut wanted: BTreeSet<&TaskName> = block.depends_on.iter().collect();
-    for t in own.iter().rev() {
-        if wanted.contains(&t.name) {
-            wanted.extend(t.depends_on.iter());
-        }
-    }
+fn inherited(plan: &ValidPlan, parent: &Frame<'_>, block: &Task) -> Results {
     parent
         .results
-        .iter()
-        .filter(|(name, _)| {
-            let node = name.node();
-            wanted.contains(&node) || !own.iter().any(|t| t.name == node)
-        })
-        .map(|(name, r)| (name.clone(), r.clone()))
-        .collect()
+        .selected(|name| plan.inherits(&parent.list, &block.name, &name.node()))
 }
 
 fn journal(cfg: ExecCfg<'_>, event: &SessionEvent) {
@@ -392,6 +382,7 @@ fn close<'p>(
             .holds(passed_output(frame.results.get(&l.again.task)))
     });
     let concluded = frame.concluded.is_some();
+    let failed_itself = handler::failed_itself(frame);
     let first = frame.body().and_then(|body| body.first);
     let round = frame.round;
     let prev_files = prev_files(
@@ -422,9 +413,18 @@ fn close<'p>(
         result: &r,
         again,
         concluded,
+        failed_itself,
         first,
     };
-    if !next_round(cfg, f, t, looping, &settled, ledger)? {
+    if let Some(reason) = next_round(cfg, f, t, looping, &settled, ledger)? {
+        journal(
+            cfg,
+            &SessionEvent::LoopStopped {
+                task: ledger.frame(f)?.path(&t.name).0,
+                round: number,
+                reason,
+            },
+        );
         let result = loop_result(ledger.results(f)?, t, number).unwrap_or(r);
         return handler::settle(plan, cfg, f, settling(t, result, child), ledger);
     }
@@ -435,6 +435,7 @@ fn close<'p>(
         first,
         ..Opening::default()
     };
+    ledger.release_frame(child)?;
     start(schedule, f, t, opening, Start::Fresh, ledger).map(Some)
 }
 
@@ -471,7 +472,7 @@ fn settled(plan: &ValidPlan, block: &Block, id: FrameId, frame: &Frame<'_>) -> T
         true => failing.iter().map(|(t, _)| frame.path(&t.name).0).collect(),
         false => caused.iter().map(|t| frame.path(&t.name).0).collect(),
     };
-    let output = block
+    let mut output = block
         .result
         .as_ref()
         .and_then(|name| frame.results.get(name))
@@ -481,7 +482,28 @@ fn settled(plan: &ValidPlan, block: &Block, id: FrameId, frame: &Frame<'_>) -> T
         .filter_map(|t| frame.results.get(&t.name))
         .map(|r| r.cost_usd)
         .sum();
-    let status = match named.is_empty() {
+    let mut export_error = None;
+    if !block.exports.is_empty() {
+        let mut fields = serde_json::Map::new();
+        for (field, reference) in &block.exports {
+            let value = passed_output(frame.results.get(&reference.task))
+                .and_then(|value| value.get(&reference.field.0));
+            match value {
+                Some(value) => {
+                    fields.insert(field.0.clone(), value.clone());
+                }
+                None => {
+                    export_error = Some(format!(
+                        "export {:?} requires a passing {} with field {:?}",
+                        field.0, reference.task, reference.field.0
+                    ));
+                    break;
+                }
+            }
+        }
+        output = export_error.is_none().then_some(Value::Object(fields));
+    }
+    let status = match named.is_empty() && export_error.is_none() {
         true => TaskStatus::Pass,
         false => TaskStatus::Fail,
     };
@@ -489,7 +511,9 @@ fn settled(plan: &ValidPlan, block: &Block, id: FrameId, frame: &Frame<'_>) -> T
         attempts: 1,
         cost_usd,
         output,
-        note: (!named.is_empty()).then(|| format!("required tasks failed: {}", named.join(", "))),
+        note: export_error.or_else(|| {
+            (!named.is_empty()).then(|| format!("required tasks failed: {}", named.join(", ")))
+        }),
         ..TaskResult::undispatched(status, "")
     }
 }
@@ -524,19 +548,54 @@ fn next_round(
     looping: &Loop,
     round: &Round<'_>,
     ledger: &mut RunLedger<'_, '_>,
-) -> Result<bool, IllegalTransition> {
-    if round.result.status != TaskStatus::Pass || !round.again || round.concluded {
-        return Ok(false);
+) -> Result<Option<LoopStop>, IllegalTransition> {
+    if round.result.status != TaskStatus::Pass {
+        return Ok(Some(if round.failed_itself {
+            LoopStop::Failure
+        } else {
+            enclosing_stop(ledger, f, t)
+        }));
+    }
+    if round.concluded {
+        return Ok(Some(LoopStop::Completed));
+    }
+    if !round.again {
+        return Ok(Some(LoopStop::Condition));
     }
     if looping.rounds.is_some_and(|max| round.number >= max.get()) {
-        return Ok(false);
+        return Ok(Some(LoopStop::Rounds));
     }
     if let (Some(limit), Some(first)) = (looping.duration, round.first)
         && past(first, limit.get())
     {
-        return Ok(false);
+        return Ok(Some(LoopStop::Duration));
     }
-    ledger.may_go_on(cfg.wall_clock, f, t, t.task.spends())
+    let spends = t.task.spends();
+    if ledger.concluded(f) || ledger.stop_reason(f, t, spends).is_some() {
+        return Ok(Some(enclosing_stop(ledger, f, t)));
+    }
+    if let Some(halt) = ledger.ceiling_reached(cfg.wall_clock, f, t, spends) {
+        ledger.halt(halt)?;
+        return Ok(Some(match halt {
+            crate::plan::exec::halt::RunHalt::Budget => LoopStop::Budget,
+            crate::plan::exec::halt::RunHalt::Time => LoopStop::Time,
+            crate::plan::exec::halt::RunHalt::Dispatch => LoopStop::Dispatch,
+        }));
+    }
+    Ok(None)
+}
+
+fn enclosing_stop(ledger: &RunLedger<'_, '_>, frame: FrameId, task: &Task) -> LoopStop {
+    if ledger.concluded(frame) {
+        return LoopStop::ParentCompleted;
+    }
+    match ledger.stop_reason(frame, task, task.task.spends()) {
+        Some(BlockedReason::RequiredTaskFailed(_)) => LoopStop::ParentFailure,
+        Some(BlockedReason::BudgetCeiling) => LoopStop::Budget,
+        Some(BlockedReason::WallClockCeiling) => LoopStop::Time,
+        Some(BlockedReason::DispatchCeiling) => LoopStop::Dispatch,
+        _ => LoopStop::Failure,
+    }
 }
 
 fn past(first: jiff::Timestamp, limit: Duration) -> bool {
@@ -546,11 +605,7 @@ fn past(first: jiff::Timestamp, limit: Duration) -> bool {
     }
 }
 
-fn loop_result(
-    results: &BTreeMap<TaskName, TaskResult>,
-    t: &Task,
-    rounds: u32,
-) -> Option<TaskResult> {
+fn loop_result(results: &Results, t: &Task, rounds: u32) -> Option<TaskResult> {
     let last = results.get(&TaskName::round(&t.name, rounds))?.clone();
     let cost_usd = (1..=rounds)
         .filter_map(|n| results.get(&TaskName::round(&t.name, n)))
@@ -673,9 +728,109 @@ mod tests {
         }
         let blk = valid.get(&TaskName::from("blk")).unwrap();
         let rows: Vec<String> = inherited(&valid, &parent, blk)
-            .into_keys()
-            .map(|name| name.0)
+            .keys()
+            .map(|name| name.0.clone())
             .collect();
         assert_eq!(rows, ["a", "b", "b[k]", "outer"]);
+    }
+    #[test]
+    fn a_loop_names_the_scope_that_stopped_it_and_preserves_its_own_failure() {
+        use crate::plan::exec::block::{Round, next_round};
+        use crate::plan::exec::frame::ROOT;
+        use crate::plan::exec::halt::RunHalt;
+        use crate::plan::exec::run_ledger::RunLedger;
+        use crate::plan::exec::types::{Clock, Completion, ExecCfg, TaskResult};
+        use crucible_contract::frames::LoopStop;
+        use crucible_contract::session::TaskStatus;
+        use std::time::{Duration, Instant};
+        let task = serde_json::from_value(command("loop", &[])).unwrap();
+        let looping =
+            serde_json::from_value(json!({"again":{"task":"step","field":"go"}})).unwrap();
+        let mut sink = |_: &crate::plan::ir::Task, _: &TaskResult| {};
+        let mut ledger = RunLedger::new(
+            1.0,
+            Clock {
+                started: Instant::now(),
+                before: Duration::ZERO,
+            },
+            None,
+            Duration::ZERO,
+            100,
+            None,
+            &mut sink,
+        );
+        let result = TaskResult::undispatched(TaskStatus::Pass, "");
+        let round = Round {
+            number: 1,
+            result: &result,
+            again: true,
+            concluded: false,
+            failed_itself: false,
+            first: None,
+        };
+        ledger.frame_mut(ROOT).unwrap().concluded = Some(Completion {
+            task: TaskName::from("done"),
+            reason: None,
+        });
+        assert_eq!(
+            next_round(
+                ExecCfg::default(),
+                ROOT,
+                &task,
+                &looping,
+                &round,
+                &mut ledger
+            )
+            .unwrap(),
+            Some(LoopStop::ParentCompleted)
+        );
+        ledger.frame_mut(ROOT).unwrap().concluded = None;
+        ledger.frame_mut(ROOT).unwrap().failed = Some(TaskName::from("other"));
+        assert_eq!(
+            next_round(
+                ExecCfg::default(),
+                ROOT,
+                &task,
+                &looping,
+                &round,
+                &mut ledger
+            )
+            .unwrap(),
+            Some(LoopStop::ParentFailure)
+        );
+        ledger.frame_mut(ROOT).unwrap().failed = None;
+        ledger.halt = Some(RunHalt::Budget);
+        ledger.dispatch_ceiling = 0;
+        assert_eq!(
+            next_round(
+                ExecCfg::default(),
+                ROOT,
+                &task,
+                &looping,
+                &round,
+                &mut ledger
+            )
+            .unwrap(),
+            Some(LoopStop::Dispatch)
+        );
+        assert_eq!(ledger.halt, Some(RunHalt::Budget));
+        let failed = TaskResult::undispatched(TaskStatus::Fail, "command failed");
+        let round = Round {
+            result: &failed,
+            failed_itself: true,
+            ..round
+        };
+        assert_eq!(
+            next_round(
+                ExecCfg::default(),
+                ROOT,
+                &task,
+                &looping,
+                &round,
+                &mut ledger
+            )
+            .unwrap(),
+            Some(LoopStop::Failure)
+        );
     }
 }

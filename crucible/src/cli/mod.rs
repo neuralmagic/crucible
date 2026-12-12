@@ -272,6 +272,13 @@ pub(crate) enum PlanAction {
         #[arg(long)]
         render: bool,
     },
+    #[command(about = "Explain resolved dependencies, inherited inputs, and block bounds")]
+    Explain {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long = "cap")]
+        caps: Vec<String>,
+    },
     /// Print the workflow DSL's own surface: every constructor, its lane, and its keyword
     /// arguments. Generated from the compiler's tables, so it describes the binary in hand
     /// rather than a document someone remembered to update.

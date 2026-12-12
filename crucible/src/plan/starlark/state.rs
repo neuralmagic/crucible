@@ -1009,6 +1009,7 @@ pub(crate) fn known_kwargs(function: &str) -> &'static [&'static str] {
         "repeat" => &["times"],
         "loop" => &["again", "rounds", "duration"],
         "block" => &[
+            "exports",
             "name",
             "tasks",
             "catch",

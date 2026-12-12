@@ -9,7 +9,6 @@ use anyhow::{Context, Result};
 
 use crate::plan::cli::text::render;
 use crate::plan::exec::Substrate;
-use crate::plan::exec::runnable::runnable_set;
 use crate::plan::ir::predicate::Predicate;
 use crate::plan::ir::{TaskKind, TaskName, ValidPlan};
 pub(crate) use crate::plan::run::{Ceilings, NoValidVerdict, Rerun, load, parse_params};
@@ -145,23 +144,27 @@ fn render_mermaid_styled(
     styling: Styling,
     metadata: Metadata,
 ) -> String {
-    let runnable = runnable_set(plan, &Substrate { caps: caps.clone() });
+    let runnable =
+        crate::plan::exec::runnable::runnable_paths(plan, &Substrate { caps: caps.clone() });
+    let placed = plan.walk();
+    let every: BTreeSet<&str> = placed.iter().map(|p| p.path.as_str()).collect();
     let mut out = String::from("flowchart TD\n");
     let mut styles = String::new();
-    let ids: BTreeMap<_, _> = plan
-        .tasks_topo()
+    let ids: BTreeMap<_, _> = placed
+        .iter()
         .enumerate()
-        .map(|(i, t)| (t.name.clone(), format!("t{i}")))
+        .map(|(i, p)| (p.path.clone(), format!("t{i}")))
         .collect();
-    let over: BTreeMap<_, _> = plan
-        .tasks_topo()
-        .map(|t| (t.name.clone(), t.over.as_ref()))
+    let over: BTreeMap<_, _> = placed
+        .iter()
+        .map(|p| (p.path.clone(), p.task.over.as_ref()))
         .collect();
     let mut regular_nodes = Vec::new();
     let mut measurement_nodes = Vec::new();
     let mut edges = Vec::new();
-    for t in plan.tasks_topo() {
-        let ok = runnable.contains(&t.name);
+    for place in &placed {
+        let t = place.task;
+        let ok = runnable.contains(&place.path);
         let (shape_open, shape_close, (class, props)) = match &t.task {
             TaskKind::Agent { .. } => ("([", "])", CLASS_STYLES[0]),
             TaskKind::Command { .. } => ("[", "]", CLASS_STYLES[1]),
@@ -223,14 +226,14 @@ fn render_mermaid_styled(
             if t.required { "" } else { " (advisory)" },
             if ok { "" } else { " ⛔" }
         );
-        let id = &ids[&t.name];
+        let id = &ids[&place.path];
         let class_suffix = match styling {
             Styling::ClassDef => format!(":::{class}"),
             Styling::PerNode => String::new(),
         };
         let node = format!(
             "    {id}{shape_open}\"{name}{detail}{marks}\"{shape_close}{class_suffix}\n",
-            name = mermaid_label(&t.name.0),
+            name = mermaid_label(&place.path),
         );
         if styling == Styling::PerNode {
             styles.push_str(&format!("    style {id} {props}\n"));
@@ -247,8 +250,22 @@ fn render_mermaid_styled(
         } else {
             regular_nodes.push(node);
         }
+        if let Some(parent) = place.parent.as_ref().filter(|_| t.depends_on.is_empty()) {
+            edges.push(format!(
+                "    {} -.->|{}| {}\n",
+                ids[parent],
+                place.section.map_or("task", |s| s.as_str()),
+                id
+            ));
+        }
         for d in &t.depends_on {
-            let aligned = t.over.is_some() && over.get(d).copied().flatten() == t.over.as_ref();
+            let Some(dependency) =
+                crate::plan::ir::scope::resolve_path(&every, place.parent.as_deref(), d)
+            else {
+                continue;
+            };
+            let aligned =
+                t.over.is_some() && over.get(&dependency).copied().flatten() == t.over.as_ref();
             let arrow = if aligned { "==>" } else { "-->" };
             let mut labels = Vec::new();
             match t.when.as_ref().filter(|when| when.task() == d) {
@@ -271,7 +288,7 @@ fn render_mermaid_styled(
             for keyed in t.keyed.iter().filter(|keyed| &keyed.task == d) {
                 labels.push(format!("{}[item]", mermaid_label(&keyed.field.0)));
             }
-            let (from, to) = (&ids[d], &ids[&t.name]);
+            let (from, to) = (&ids[&dependency], &ids[&place.path]);
             edges.push(if labels.is_empty() {
                 format!("    {from} {arrow} {to}\n")
             } else {
@@ -332,6 +349,12 @@ pub fn show(path: &Path, caps: &BTreeSet<String>, mermaid: bool, render_img: boo
     } else {
         print!("{}", render(&plan, caps));
     }
+    Ok(())
+}
+
+pub fn explain(path: &Path, caps: &BTreeSet<String>) -> Result<()> {
+    let plan = load(path)?;
+    print!("{}", text::explain(&plan, caps));
     Ok(())
 }
 

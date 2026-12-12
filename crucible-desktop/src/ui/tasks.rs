@@ -62,6 +62,14 @@ pub(crate) fn task_list(
     let rerunnable = app.rerunnable().is_some();
     let editable = app.shown_preview().is_some_and(|p| p.source.is_some());
     for task in ordered_tasks(tasks) {
+        if tasks.iter().any(|parent| {
+            parent.is_block()
+                && parent.name != task.name
+                && crate::session::within(&task.name, &parent.name)
+                && app.run.folded.contains(&parent.name)
+        }) {
+            continue;
+        }
         let open = app.run.expanded.as_deref() == Some(task.name.as_str());
         let rerun = rerunnable && !task.state().is_running();
         let link = open
@@ -78,6 +86,95 @@ pub(crate) fn task_list(
         list = list.child(card(task, tasks, &activity(log, &task.name), shown, p));
     }
     list
+}
+
+pub(crate) fn execution_table(task: &TaskView, p: &Paint) -> El {
+    let mut table = col()
+        .w_full()
+        .gap(4.0)
+        .key(format!("executions-{}", task.name));
+    if task.executions.is_empty() {
+        return table;
+    }
+    table = table.child(
+        text("Executions · status · time · spend · output")
+            .font(p.k.ty.small)
+            .color(p.c.text_muted),
+    );
+    for execution in &task.executions {
+        let path = execution.key.clone();
+        let ancestors: Vec<_> = task
+            .name
+            .match_indices('/')
+            .map(|(at, _)| &task.name[..at])
+            .collect();
+        let blocks = crucible_contract::path::Blocks::of(ancestors);
+        let scope = if task.is_block() {
+            path.clone()
+        } else {
+            blocks
+                .parse(&path)
+                .ok()
+                .and_then(|path| path.parent())
+                .map_or_else(|| path.clone(), |parent| parent.to_string())
+        };
+        let selected = task.name.clone();
+        let result = execution.result.as_ref();
+        let timing = result.map_or_else(
+            || "—".to_owned(),
+            |r| format!("{:.2}s · ${:.4}", r.secs, r.cost_usd),
+        );
+        let output = result
+            .and_then(|r| r.output.as_ref())
+            .map(output_preview)
+            .unwrap_or_default();
+        let reason = task
+            .loop_stops
+            .get(&execution.key)
+            .map_or("", |reason| reason.label());
+        table = table.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(button(&path.clone(), p, move |app: &mut App| {
+                    app.select_execution(Some(scope.clone()));
+                    app.run.expanded = Some(selected.clone());
+                }))
+                .child(
+                    text(format!("{} · {timing} {reason}", execution.state().label()))
+                        .font(p.k.ty.small)
+                        .color(p.c.text_muted),
+                )
+                .child(
+                    text(output)
+                        .font(p.mono(10.5, 400.0))
+                        .color(p.c.text_base)
+                        .grow(1.0)
+                        .truncate()
+                        .selectable(true),
+                ),
+        );
+    }
+    table
+}
+
+fn output_preview(value: &Value) -> String {
+    let brief = |value: &Value| match value {
+        Value::String(value) => value.chars().take(64).collect(),
+        Value::Array(items) => format!("[{} items]", items.len()),
+        Value::Object(fields) => format!("{{{} fields}}", fields.len()),
+        _ => value.to_string(),
+    };
+    match value.as_object() {
+        Some(fields) => fields
+            .iter()
+            .take(6)
+            .map(|(key, value)| format!("{key}: {}", brief(value)))
+            .collect::<Vec<_>>()
+            .join(" · "),
+        None => brief(value),
+    }
 }
 
 /// How a card shows: open or not, and what its open panel offers.
@@ -109,12 +206,31 @@ fn card(task: &TaskView, tasks: &[TaskView], activity: &Activity, shown: Shown, 
             .shrink()
             .truncate(),
     );
+    if let Some(phase) = task.phase {
+        title = title.child(tag(phase, p));
+    }
+    if task.loop_stops.len() == 1
+        && let Some(reason) = task.loop_stops.values().next()
+    {
+        title = title.child(tag(reason.label(), p));
+    }
     if task.section == "catch" {
         title = title.child(flag("catch", Tone::Warning, None, p));
     } else if task.section == "ensure" {
         title = title.child(tag("ensure", p));
     }
     if task.is_block() {
+        let block = task.name.clone();
+        title = title.child(
+            Button::new("Fold / unfold")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |app: &mut App, tx: &mut rune::Tx| {
+                    app.hold_graph_view(tx);
+                    app.toggle_folded(&block);
+                })
+                .build(p.k),
+        );
         title = title.child(tag("block", p));
         if let Some(loop_label) = task.loop_label(task.rounds.last().map(|r| r.n)) {
             title = title.child(tag(&format!("loop {loop_label}"), p));

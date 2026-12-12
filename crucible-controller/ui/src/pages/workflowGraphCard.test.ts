@@ -465,3 +465,10 @@ describe('pillChip', () => {
     expect(pillChipChars(null)).toBe(0);
   });
 });
+
+
+it('marks catch and cleanup phases as active', () => {
+  for (const status of ['diagnosing', 'cleanup running']) {
+    expect(statusMark({ tone: 'none', status, reported: true, latestIter: 0, attempts: 1, costUsd: 1, secs: 2, note: '' })).toBe('active');
+  }
+});

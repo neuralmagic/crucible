@@ -194,6 +194,8 @@ pub struct PlanTaskWire {
     pub section: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub result: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub exports: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub loop_again: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -554,6 +556,11 @@ pub enum SessionEvent {
     FrameStarted {
         task: String,
         at: String,
+    },
+    LoopStopped {
+        task: String,
+        round: u32,
+        reason: crate::frames::LoopStop,
     },
     /// One event from a playbook agent task's attempt, so a reader can follow each task's turn
     /// on its own. `task` names a fan-out instance by its raw key. Text and thinking arrive as

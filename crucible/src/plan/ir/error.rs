@@ -620,6 +620,12 @@ pub enum PlanError {
     BlockField { task: String, field: &'static str },
     #[error("block {task:?} lists no tasks; a block runs the tasks under task")]
     BlockWithoutBody { task: String },
+    #[error("block {task:?} cannot export {field:?}: {reason}")]
+    BlockExport {
+        task: String,
+        field: String,
+        reason: String,
+    },
     #[error("task {task:?} is a block, and only a playbook runs blocks")]
     BlockOutsidePlaybook { task: String },
     #[error(

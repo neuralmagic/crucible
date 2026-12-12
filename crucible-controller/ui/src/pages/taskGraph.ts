@@ -2,6 +2,8 @@
 // shared workflow surface draws plus the runtime state only a run has. Pure functions so the
 // folding is testable without a flow — same split as workflowGraphLayout.ts.
 
+import { LOOP_STOP_LABELS, type LoopStopReason } from '../live/session';
+import { executionPath } from './executionPath';
 import type { components } from '../api/schema';
 import { shownLinks, type ExternalLinkRef } from '../ui/ExternalLink';
 import {
@@ -117,6 +119,9 @@ export interface RunGraphView {
 /// what tells a task with no result apart from one that will never get one.
 export interface RunGraphSource {
   tasks: PlanTask[];
+  nested?: components['schemas']['NestedTaskDto'][];
+  shapes?: components['schemas']['TaskShapeDto'][];
+  loopStops?: ReadonlyMap<string, LoopStopReason>;
   results: TaskResult[];
   /// Null for a revision that stored no exposure.
   outputs: GraphOutput[] | null;
@@ -157,7 +162,7 @@ export function toneOf(status: string | null): TaskTone {
 /// A reducer task is named after the reducer it runs (`top_k`), so a kind the graph document has no
 /// case for is drawn as a plain task rather than dropped.
 function kindOf(kind: string): TaskKind {
-  if (kind === 'agent' || kind === 'command' || kind === 'engine' || kind === 'route') return kind;
+  if (kind === 'agent' || kind === 'command' || kind === 'engine' || kind === 'route' || kind === 'block' || kind === 'call') return kind;
   return 'other';
 }
 
@@ -176,6 +181,10 @@ interface NodeSpec {
   keyed?: string[];
   when?: When | null;
   questions?: string[];
+  parent?: WorkflowGraphNode["parent"];
+  section?: WorkflowGraphNode["section"];
+  block?: WorkflowGraphNode["block"];
+  given?: WorkflowGraphNode["given"];
 }
 
 /// What a plan task maps over, as the graph document carries it. The wire writes `producer.field`
@@ -418,7 +427,18 @@ function transitiveReduction(edges: WorkflowGraphEdge[]): WorkflowGraphEdge[] {
 /// on names the plan does not carry are dropped. A result whose task the plan never declared still
 /// renders: an instance hangs off the task it was mapped from, and anything else stands alone.
 export function runGraphView(source: RunGraphSource): RunGraphView {
-  const { tasks, outputs: declaredOutputs } = source;
+  const tasks = [...source.tasks, ...(source.nested ?? [])];
+  const declaredOutputs = source.outputs;
+  const blocks = new Set(tasks.filter((task) => task.kind === 'block').map((task) => task.name));
+  const placements = new Map((source.nested ?? []).map((task) => [task.name, task]));
+  const shapes = new Map((source.shapes ?? []).map((shape) => [shape.task, shape]));
+  const shapeOf = (name: string): Pick<NodeSpec, 'block' | 'given'> => {
+    const shape = shapes.get(name);
+    return {
+      block: shape?.block ? { exports: shape.exports ?? {}, result: shape.result, again: shape.loop?.again ?? null, rounds: shape.loop?.rounds ?? null, duration: shape.loop?.duration ?? null } : null,
+      given: shape !== undefined && (shape.over_items.length > 0 || shape.repeat !== null) ? { items: shape.over_items, repeat: shape.repeat, max_fanout: null } : null,
+    };
+  };
   const results = timedResults(source.results);
   const known = new Set(tasks.map((t) => t.name));
   const latest = latestResults(results);
@@ -435,6 +455,9 @@ export function runGraphView(source: RunGraphSource): RunGraphView {
   const nodes = tasks.map((t) =>
     nodeOf({
       name: t.name,
+      parent: placements.get(t.name)?.parent ?? null,
+      section: placements.get(t.name)?.section ?? null,
+      ...shapeOf(t.name),
       kind: kindOf(t.kind),
       needs: needsOf(t.needs),
       required: t.required,
@@ -447,6 +470,8 @@ export function runGraphView(source: RunGraphSource): RunGraphView {
   );
   const declaredEdges: WorkflowGraphEdge[] = [];
   for (const t of tasks) {
+    const placement = placements.get(t.name);
+    if (placement !== undefined && t.depends_on.length === 0) declaredEdges.push(plainEdge(placement.parent, t.name, t.required));
     for (const dep of t.depends_on) {
       const from = declared.get(dep);
       if (from === undefined) continue;
@@ -488,13 +513,18 @@ export function runGraphView(source: RunGraphSource): RunGraphView {
     }
   }
 
-  for (const name of latest.keys()) {
+  const executionNames = new Set([...latest.keys(), ...(source.started ?? [])]);
+  for (const name of executionNames) {
     if (known.has(name)) continue;
-    const from = mappedFrom(name);
+    const path = executionPath(name, blocks);
+    const from = path?.template ?? mappedFrom(name);
     const mapped = from === null ? undefined : declared.get(from);
     nodes.push(
       nodeOf({
         name,
+        parent: path?.parent ?? null,
+        section: from === null ? null : placements.get(from)?.section ?? null,
+        ...(from === null ? {} : shapeOf(from)),
         kind: mapped === undefined ? 'other' : kindOf(mapped.kind),
         needs: mapped === undefined ? 'any' : needsOf(mapped.needs),
         required: mapped?.required ?? true,
@@ -502,7 +532,13 @@ export function runGraphView(source: RunGraphSource): RunGraphView {
         questions: questionsOf(name, source.decisions),
       }),
     );
-    if (from !== null && mapped !== undefined && !pairedTargets.has(name)) {
+    if (mapped !== undefined && path?.parent !== null && path?.parent !== undefined && executionNames.has(path.parent)) {
+      const deps = mapped.depends_on.map((dep) => {
+        const parentTemplate = placements.get(mapped.name)?.parent;
+        return parentTemplate !== undefined && dep.startsWith(`${parentTemplate}/`) ? `${path.parent}/${dep.slice(parentTemplate.length + 1)}` : dep;
+      }).filter((dep) => executionNames.has(dep) || known.has(dep));
+      for (const dep of deps.length > 0 ? deps : [path.parent]) edges.push(plainEdge(dep, name, mapped.required));
+    } else if (from !== null && mapped !== undefined && !pairedTargets.has(name)) {
       edges.push(plainEdge(from, name, mapped.required));
     }
   }
@@ -517,6 +553,52 @@ export function runGraphView(source: RunGraphSource): RunGraphView {
     if (runtime.has(task.name)) continue;
     if (task.over !== '') continue;
     runtime.set(task.name, unreportedRuntime(source.running, source.started?.has(task.name) ?? false));
+  }
+  for (const name of source.started ?? []) {
+    if (!runtime.has(name)) runtime.set(name, unreportedRuntime(source.running, true));
+  }
+  const byTemplate = new Map<string, TaskRuntime[]>();
+  for (const [name, state] of runtime) {
+    const path = executionPath(name, blocks);
+    const template = path?.template;
+    const root = path?.parent ? `${path.parent}/${template?.split('/').at(-1)}` : template;
+    if (template !== undefined && template !== name && !(blocks.has(template) && root !== name && root !== undefined && latest.has(root))) {
+      const members = byTemplate.get(template) ?? [];
+      members.push(state);
+      byTemplate.set(template, members);
+    }
+  }
+  for (const task of tasks) {
+    if (latest.has(task.name)) continue;
+    if (task.over !== '' && task.kind !== 'block') continue;
+    const members = byTemplate.get(task.name) ?? [];
+    if (members.length === 0) continue;
+    const status = members.some((state) => state.status === 'running') ? 'running'
+      : members.some((state) => state.tone === 'fail') ? 'fail'
+      : members.every((state) => state.status === 'pass') ? 'pass' : 'mixed';
+    runtime.set(task.name, {
+      tone: toneOf(status), status, reported: true,
+      latestIter: members.reduce((latest, state) => Math.max(latest, state.latestIter), 0),
+      attempts: members.reduce((n, state) => n + state.attempts, 0),
+      costUsd: sum(members.map((state) => state.costUsd)),
+      secs: sum(members.map((state) => state.secs)),
+      note: `${members.filter((state) => state.status === 'pass').length}/${members.length} executions passed`,
+    });
+  }
+  for (const task of tasks) {
+    const place = placements.get(task.name);
+    if (place?.section === 'catch' && ['pass', 'not_taken', 'skipped'].includes(runtime.get(place.parent)?.status ?? '') && !latest.has(task.name) && !source.started?.has(task.name) && !byTemplate.has(task.name)) {
+      runtime.set(task.name, { ...unreportedRuntime(false, false), status: 'not needed' });
+    }
+    if (task.kind !== 'block' || latest.has(task.name)) continue;
+    const children = (source.nested ?? []).filter((child) => child.parent === task.name);
+    const active = children.find((child) => runtime.get(child.name)?.status === 'running');
+    const phase = active?.section === 'ensure' ? 'cleanup running' : active?.section === 'catch' ? 'diagnosing' : null;
+    if (phase !== null) runtime.set(task.name, { ...(runtime.get(task.name) ?? unreportedRuntime(true, true)), tone: toneOf(phase), status: phase });
+  }
+  for (const [name, reason] of source.loopStops ?? []) {
+    const current = runtime.get(name);
+    if (current !== undefined) runtime.set(name, { ...current, note: [current.note, `Loop stopped: ${LOOP_STOP_LABELS[reason]}`].filter(Boolean).join("\n") });
   }
   const fanout = fanoutStates(tasks, latest, source.fanout, source.running);
 

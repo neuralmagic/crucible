@@ -418,6 +418,7 @@ enum Open {
 pub struct RunView {
     /// The task card shown open, and the task the Data pane shows.
     pub expanded: Option<String>,
+    pub execution_scope: Option<String>,
     pub inspect: inspect::Inspect,
     /// Fan-outs the graph draws without their instances.
     pub folded: HashSet<String>,

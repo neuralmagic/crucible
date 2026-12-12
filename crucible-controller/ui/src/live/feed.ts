@@ -2,7 +2,7 @@
 // scroll math that drives auto-follow. Kept free of React so they stay unit-testable.
 
 import { ansiPlain } from '../logs/ansi';
-import { parseSessionLine, type AgentEvent, type SessionLine } from './session';
+import { LOOP_STOP_LABELS, parseSessionLine, type AgentEvent, type SessionLine } from './session';
 
 /// One rendered row. Streamed assistant `text` and `thinking` deltas are merged into a single
 /// growing block (`text`/`thinking`); every other line is its own `line` row. `id` is the React key:
@@ -134,6 +134,8 @@ export function describeLine(line: SessionLine): LineView {
       return { tone: 'muted', tag: 'identity', title: line.digest || 'run identity' };
     case 'plan_admitted':
       return { tone: 'info', tag: 'plan', title: `plan v${line.plan_version}`, detail: `${line.tasks.length} tasks` };
+    case 'loop_stopped':
+      return { tone: 'info', tag: 'loop', title: `${line.task} stopped after round ${line.round}`, detail: LOOP_STOP_LABELS[line.reason] };
     case 'task_started':
       return { tone: 'info', tag: 'task', title: `${line.task} started`, detail: `attempt ${line.attempt}` };
     case 'task_result': {

@@ -39,6 +39,7 @@ export function kindGlyph(node: WorkflowGraphNode): string {
 export type StatusMark = 'pass' | 'fail' | 'blocked' | 'active' | 'idle';
 
 export function statusMark(runtime: TaskRuntime): StatusMark {
+  if (runtime.status === 'cleanup running' || runtime.status === 'diagnosing') return 'active';
   if (runtime.tone === 'pass') return 'pass';
   if (runtime.tone === 'fail') return 'fail';
   if (runtime.status === 'blocked') return 'blocked';
@@ -48,6 +49,10 @@ export function statusMark(runtime: TaskRuntime): StatusMark {
 /// One line of secondary text, or none. A mapped task says what it maps over, since that is what
 /// makes it many tasks; otherwise where it runs. What it emits is drawn as chips beside it.
 export function metaFor(node: WorkflowGraphNode): string | null {
+  if (node.block) {
+    const loop = node.block.again ? `loop ${node.block.again} · ${node.block.rounds ?? 'run'} rounds${node.block.duration ? ` · ${node.block.duration}` : ''}` : 'block';
+    return node.given ? `${loop} · ×${node.given.repeat ?? node.given.items.length}` : loop;
+  }
   const fanout = node.fanout ?? null;
   if (fanout !== null) {
     const cap = typeof fanout.max_fanout === 'number' ? ` ≤${fanout.max_fanout}` : '';
@@ -105,6 +110,13 @@ export function detailRows(node: WorkflowGraphNode): DetailRow[] {
     { label: 'join', value: node.join },
     { label: 'isolation', value: said(node.isolation) ? node.isolation : 'shared workspace' },
   ];
+  if (node.parent) rows.push({ label: 'block', value: node.parent });
+  if (node.section) rows.push({ label: 'section', value: node.section });
+  if (node.block?.result) rows.push({ label: 'result', value: node.block.result });
+  for (const [field, source] of Object.entries(node.block?.exports ?? {})) rows.push({ label: `exports ${field}`, value: source });
+  if (node.block?.again) rows.push({ label: 'repeat while', value: node.block.again });
+  if (node.block?.rounds) rows.push({ label: 'round limit', value: String(node.block.rounds) });
+  if (node.block?.duration) rows.push({ label: 'loop duration', value: node.block.duration });
   if (said(node.session)) rows.push({ label: 'session', value: node.session });
   if (said(node.harness)) rows.push({ label: 'harness', value: node.harness });
   if (said(node.model)) rows.push({ label: 'model', value: node.model });
@@ -215,6 +227,7 @@ export function runtimeRows(runtime: TaskRuntime): DetailRow[] {
     { label: 'attempts', value: String(runtime.attempts) },
     { label: 'cost', value: formatCost(runtime.costUsd) },
     { label: 'took', value: runtime.secs === null ? '—' : formatSecs(runtime.secs) },
+    ...(runtime.note === '' ? [] : [{ label: 'note', value: runtime.note }]),
   ];
 }
 

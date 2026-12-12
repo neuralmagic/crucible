@@ -42,6 +42,15 @@ export interface LivePlanTask {
   max_fanout: number;
   when: string;
   keyed: string[];
+  exports?: Record<string, string>;
+  parent?: string;
+  section?: "task" | "catch" | "ensure";
+  result?: string;
+  loop_again?: string;
+  loop_rounds?: number;
+  loop_duration?: string;
+  over_items?: string[];
+  repeat?: number;
 }
 
 /// One task attempt's terminal result, as the engine emits it.
@@ -53,6 +62,18 @@ export interface LiveTaskResult {
   cost_usd: number | null;
   secs: number | null;
   output: unknown;
+}
+
+export type LoopStopReason = components['schemas']['LoopStopReasonDto'];
+
+export const LOOP_STOP_LABELS: Record<LoopStopReason, string> = {
+  condition: 'condition became false', rounds: 'round limit reached', duration: 'loop duration reached',
+  completed: 'body completed early', parent_completed: 'enclosing scope completed early', parent_failure: 'enclosing scope failed', failure: 'body failed', budget: 'run cost ceiling reached',
+  time: 'run time ceiling reached', dispatch: 'run dispatch ceiling reached',
+};
+
+function loopStopReason(value: unknown): LoopStopReason | null {
+  return value === 'parent_completed' || value === 'parent_failure' || value === 'condition' || value === 'rounds' || value === 'duration' || value === 'completed' || value === 'failure' || value === 'budget' || value === 'time' || value === 'dispatch' ? value : null;
 }
 
 /// One nested agent event (`crucible::event::AgentEvent`). Text/thinking deltas stream token-by-token
@@ -90,6 +111,7 @@ export type SessionLine =
   | { kind: 'segment'; fingerprint: string; baseline_score: number; regime: string }
   | { kind: 'identity'; digest: string }
   | { kind: 'plan_admitted'; plan_version: number; tasks: LivePlanTask[] }
+  | { kind: 'loop_stopped'; task: string; round: number; reason: LoopStopReason }
   | { kind: 'task_started'; task: string; attempt: number }
   | { kind: 'task_result'; result: LiveTaskResult }
   | { kind: 'finished' }
@@ -119,6 +141,12 @@ function strArray(v: unknown): string[] {
   return Array.isArray(v) ? v.filter((item): item is string => typeof item === 'string') : [];
 }
 
+function stringMap(value: unknown): Record<string, string> {
+  const fields: Record<string, string> = {};
+  if (isRecord(value)) for (const [key, field] of Object.entries(value)) if (typeof field === 'string') fields[key] = field;
+  return fields;
+}
+
 function parsePlanTask(v: unknown): LivePlanTask | null {
   if (!isRecord(v) || typeof v.name !== 'string') return null;
   return {
@@ -133,7 +161,24 @@ function parsePlanTask(v: unknown): LivePlanTask | null {
     max_fanout: numOr(v, 'max_fanout', 0),
     when: str(v, 'when'),
     keyed: strArray(v.keyed),
+    exports: stringMap(v.exports),
+    parent: str(v, "parent"),
+    section: v.section === "catch" || v.section === "ensure" ? v.section : "task",
+    result: str(v, "result"),
+    loop_again: str(v, "loop_again"),
+    loop_rounds: optNum(v, "loop_rounds"),
+    loop_duration: str(v, "loop_duration"),
+    over_items: strArray(v.over_items),
+    repeat: optNum(v, "repeat"),
   };
+}
+
+function parsePlanTasks(value: unknown): LivePlanTask[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((task: unknown) => {
+    const parsed = parsePlanTask(task);
+    return parsed === null ? [] : [parsed];
+  });
 }
 
 function parseTaskResult(v: unknown): LiveTaskResult | null {
@@ -249,13 +294,14 @@ export function parseSessionLine(data: string): SessionLine {
       return {
         kind: 'plan_admitted',
         plan_version: numOr(raw, 'plan_version', 0),
-        tasks: Array.isArray(raw.tasks)
-          ? raw.tasks.flatMap((task) => {
-              const parsed = parsePlanTask(task);
-              return parsed === null ? [] : [parsed];
-            })
-          : [],
+        tasks: [...parsePlanTasks(raw.tasks), ...parsePlanTasks(raw.nested)],
       };
+    case 'loop_stopped': {
+      const reason = loopStopReason(raw.reason);
+      return reason === null ? { kind: 'unknown', raw: data } : { kind: 'loop_stopped', task: str(raw, 'task'), round: numOr(raw, 'round', 0), reason };
+    }
+    case 'frame_started':
+      return { kind: 'task_started', task: str(raw, 'task'), attempt: 1 };
     case 'task_started':
       return { kind: 'task_started', task: str(raw, 'task'), attempt: numOr(raw, 'attempt', 0) };
     case 'task_result': {

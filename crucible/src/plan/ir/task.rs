@@ -31,6 +31,8 @@ pub struct Block {
     pub ensure: Vec<Task>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<TaskName>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exports: BTreeMap<OutputField, OutputRef>,
     #[serde(default, rename = "loop", skip_serializing_if = "Option::is_none")]
     pub looping: Option<Loop>,
 }
@@ -357,10 +359,37 @@ impl Task {
         }
     }
 
-    pub fn effective_emits(&self) -> Option<&Emits> {
+    pub fn effective_emits(&self) -> Option<Emits> {
         match &self.task {
+            TaskKind::Block(block) if !block.exports.is_empty() => Some(Emits::Typed(
+                block
+                    .exports
+                    .keys()
+                    .filter_map(|field| match self.output_field(&field.0)? {
+                        Declared::Typed(ty) => Some((field.clone(), ty.clone())),
+                        _ => None,
+                    })
+                    .collect(),
+            )),
             TaskKind::Block(block) => block.result_task()?.effective_emits(),
-            _ => Some(&self.emits),
+            _ => Some(self.emits.clone()),
+        }
+    }
+
+    pub fn output_field(&self, field: &str) -> Option<Declared<'_>> {
+        match &self.task {
+            TaskKind::Block(block) if !block.exports.is_empty() => {
+                let Some(reference) = block.exports.get(&OutputField(field.to_owned())) else {
+                    return Some(Declared::Omitted);
+                };
+                block
+                    .task
+                    .iter()
+                    .find(|t| t.name == reference.task)?
+                    .output_field(&reference.field.0)
+            }
+            TaskKind::Block(block) => block.result_task()?.output_field(field),
+            _ => Some(self.emits.field(field)),
         }
     }
 
@@ -440,7 +469,7 @@ pub(crate) fn typed_answers<'a>(
     };
     let asked = questions.get(question)?.declared()?;
     let source = find(source)?;
-    let Declared::Typed(declared) = source.effective_emits()?.field(question.as_str()) else {
+    let Declared::Typed(declared) = source.output_field(question.as_str())? else {
         return None;
     };
     let possible = declared.answers_to(&asked.kind)?;

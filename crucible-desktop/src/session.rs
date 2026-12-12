@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crucible_contract::emits::{DeclaredFile, EmitWire};
 use crucible_contract::event::AgentEvent;
-use crucible_contract::frames::{Begun, LoopWire};
+use crucible_contract::frames::{Begun, LoopStop, LoopWire};
 use crucible_contract::path::{BLOCK_KIND, Blocks, Key, count_spend};
 use crucible_contract::session::{
     PlanTaskWire, SessionEvent, TaskAgent, TaskBlocked, TaskRepair, TaskStatus, TransportCause,
@@ -89,6 +89,11 @@ pub struct TaskView {
     pub attempt: Option<Attempt>,
     pub result: Option<Outcome>,
     pub instances: Vec<Instance>,
+    pub executions: Vec<std::sync::Arc<Instance>>,
+    pub loop_stops: BTreeMap<String, LoopStop>,
+    pub execution_path: Option<String>,
+    pub inactive_handler: bool,
+    pub phase: Option<&'static str>,
     /// The tasks it sends back when it settles failing.
     pub revise: Vec<String>,
     /// The most rounds `revise` may run, the first included.
@@ -226,6 +231,11 @@ impl TaskView {
             result: None,
             started_at: None,
             instances: Vec::new(),
+            executions: Vec::new(),
+            loop_stops: BTreeMap::new(),
+            execution_path: None,
+            inactive_handler: false,
+            phase: None,
             revise: task.revise,
             max_rounds: task.max_rounds,
             revised: None,
@@ -272,6 +282,36 @@ impl TaskView {
     }
 
     pub fn state(&self) -> TaskState {
+        if self.inactive_handler {
+            return TaskState::Settled(TaskStatus::NotTaken);
+        }
+        if !self.parent.is_empty() && self.executions.len() > 1 && self.execution_path.is_none() {
+            if let Some(running) = self
+                .executions
+                .iter()
+                .map(|e| e.state())
+                .find(|s| s.is_running())
+            {
+                return running;
+            }
+            if let Some(failed) = self.executions.iter().map(|e| e.state()).find(|s| {
+                matches!(
+                    s,
+                    TaskState::Settled(
+                        TaskStatus::Fail
+                            | TaskStatus::Transport
+                            | TaskStatus::Blocked
+                            | TaskStatus::Truncated
+                    )
+                )
+            }) {
+                return failed;
+            }
+            return self
+                .executions
+                .last()
+                .map_or(TaskState::Pending, |e| e.state());
+        }
         if self.result.is_none()
             && let Some(round) = self.rounds.last()
         {
@@ -316,10 +356,22 @@ impl TaskView {
 
     /// Its own result, then each instance's and each round's.
     fn results(&self) -> impl Iterator<Item = &Outcome> {
-        self.result
+        self.executions
             .iter()
-            .chain(self.instances.iter().filter_map(|i| i.result.as_ref()))
-            .chain(self.rounds.iter().filter_map(|r| r.result.as_ref()))
+            .filter_map(|execution| execution.result.as_ref())
+            .chain(self.result.iter().filter(|_| self.executions.is_empty()))
+            .chain(
+                self.instances
+                    .iter()
+                    .filter(|_| self.executions.is_empty())
+                    .filter_map(|i| i.result.as_ref()),
+            )
+            .chain(
+                self.rounds
+                    .iter()
+                    .filter(|_| self.executions.is_empty())
+                    .filter_map(|r| r.result.as_ref()),
+            )
     }
 
     /// The most attempts any instance or round, or the task itself, took.
@@ -358,7 +410,7 @@ impl TaskView {
                 .instances
                 .iter()
                 .find(|i| i.key == key)
-                .map(Instance::state),
+                .map(|e| e.state()),
         }
     }
 
@@ -440,6 +492,179 @@ pub fn round_key(key: &str) -> Option<u32> {
 }
 
 /// Each loop task's reviser and round cap, from the revisers' `revise` lists.
+pub fn within(name: &str, scope: &str) -> bool {
+    name == scope
+        || name
+            .strip_prefix(scope)
+            .is_some_and(|tail| tail.starts_with('/') || tail.starts_with('['))
+}
+
+pub fn scoped_tasks<'a>(
+    tasks: &'a [TaskView],
+    scope: Option<&str>,
+) -> std::borrow::Cow<'a, [TaskView]> {
+    if scope.is_none() {
+        return std::borrow::Cow::Borrowed(tasks);
+    }
+    let blocks = Blocks::of(
+        tasks
+            .iter()
+            .filter(|t| t.is_block())
+            .map(|t| t.name.as_str()),
+    );
+    let template = scope
+        .and_then(|s| blocks.parse(s).ok())
+        .map(|p| p.template().to_string());
+    let mut shown: Vec<TaskView> = tasks
+        .iter()
+        .filter(|t| template.as_ref().is_none_or(|s| within(&t.name, s)))
+        .cloned()
+        .collect();
+    let visible: std::collections::BTreeSet<_> = shown.iter().map(|t| t.name.clone()).collect();
+    for task in &mut shown {
+        task.depends_on.retain(|name| visible.contains(name));
+        if let Some(scope) = scope {
+            task.executions.retain(|e| within(&e.key, scope));
+            task.loop_stops.retain(|name, _| within(name, scope));
+        }
+        project_executions(task, &blocks, scope);
+    }
+    refresh_phases(&mut shown);
+    std::borrow::Cow::Owned(shown)
+}
+
+fn execution_root(path: &crucible_contract::path::TaskPath) -> String {
+    match path.parent() {
+        Some(parent) => format!("{parent}/{}", path.last().name),
+        None => path.last().name.clone(),
+    }
+}
+
+fn project_executions(task: &mut TaskView, blocks: &Blocks, scope: Option<&str>) {
+    task.result = None;
+    task.attempt = None;
+    task.started_at = None;
+    task.execution_path = None;
+    task.instances.clear();
+    task.rounds.clear();
+    if scope
+        .and_then(|scope| blocks.parse(scope).ok())
+        .is_some_and(|path| path.last().key.is_some())
+        && let Some(execution) = task
+            .executions
+            .iter()
+            .find(|execution| Some(execution.key.as_str()) == scope)
+    {
+        task.result = execution.result.clone();
+        task.attempt = execution.attempt;
+        task.started_at = execution.started_at;
+        task.execution_path = Some(execution.key.clone());
+        return;
+    }
+    let roots: std::collections::BTreeSet<_> = task
+        .executions
+        .iter()
+        .filter_map(|execution| blocks.parse(&execution.key).ok())
+        .map(|path| execution_root(&path))
+        .collect();
+    if roots.len() != 1 {
+        return;
+    }
+    let Some(root) = roots.into_iter().next() else {
+        return;
+    };
+    task.execution_path = Some(root.clone());
+    for execution in &task.executions {
+        let Ok(path) = blocks.parse(&execution.key) else {
+            continue;
+        };
+        match &path.last().key {
+            None => {
+                task.result = execution.result.clone();
+                task.attempt = execution.attempt;
+                task.started_at = execution.started_at;
+            }
+            Some(Key::Round(n)) if task.revised.is_some() || !task.loop_again.is_empty() => {
+                task.rounds.push(Round {
+                    n: *n,
+                    attempt: execution.attempt,
+                    result: execution.result.clone(),
+                    started_at: execution.started_at,
+                });
+            }
+            Some(key) => {
+                let key = match key {
+                    Key::Round(n) => format!("round-{n}"),
+                    Key::Item(key) => key.clone(),
+                };
+                task.instances.push(Instance {
+                    key,
+                    attempt: execution.attempt,
+                    result: execution.result.clone(),
+                    started_at: execution.started_at,
+                });
+            }
+        }
+    }
+    task.rounds.sort_by_key(|round| round.n);
+}
+
+fn refresh_phases(tasks: &mut [TaskView]) {
+    let states: BTreeMap<_, _> = tasks
+        .iter()
+        .map(|t| {
+            (
+                t.name.clone(),
+                (
+                    t.result.as_ref().is_some_and(|result| {
+                        matches!(
+                            result.status,
+                            TaskStatus::Pass | TaskStatus::NotTaken | TaskStatus::Skipped
+                        )
+                    }),
+                    t.section.clone(),
+                    t.parent.clone(),
+                    t.state(),
+                ),
+            )
+        })
+        .collect();
+    for task in tasks {
+        task.inactive_handler = task.section == "catch"
+            && task.executions.is_empty()
+            && states
+                .get(&task.parent)
+                .is_some_and(|(settled, _, _, _)| *settled);
+        task.phase = if task.inactive_handler {
+            Some("not needed")
+        } else if task.is_block() && task.result.is_none() {
+            let child = |section: &str| {
+                states.values().any(|(_, s, parent, state)| {
+                    parent == &task.name && s == section && state.is_running()
+                })
+            };
+            if child("ensure") {
+                Some("cleanup running")
+            } else if child("catch") {
+                Some("diagnosing")
+            } else if states.values().any(|(_, s, parent, state)| {
+                parent == &task.name
+                    && s == "task"
+                    && matches!(
+                        state,
+                        TaskState::Settled(TaskStatus::Fail | TaskStatus::Transport)
+                    )
+            }) {
+                Some("body failed")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    }
+}
+
 fn loops(tasks: &mut [TaskView]) {
     let revisers: Vec<(String, Vec<String>, u32)> = tasks
         .iter()
@@ -468,7 +693,7 @@ impl RunFold {
     }
 
     pub fn apply(&mut self, event: SessionEvent) -> bool {
-        match event {
+        let changed = match event {
             SessionEvent::PlanAdmitted {
                 plan_version,
                 budget_usd,
@@ -489,6 +714,8 @@ impl RunFold {
                             task.result = old.result;
                             task.instances = old.instances;
                             task.rounds = old.rounds;
+                            task.executions = old.executions;
+                            task.loop_stops = old.loop_stops;
                             if let (Some(call), Some(old)) = (&mut task.call, old.call) {
                                 call.dispatched = old.dispatched;
                             }
@@ -508,6 +735,7 @@ impl RunFold {
                     number: 1,
                     estimate_usd: 0.0,
                 };
+                self.record_start(&task, attempt, at);
                 if let Some(slot) = self.slot(&task) {
                     let (newest, first) = match slot {
                         Slot::Task(task) => (&mut task.attempt, &mut task.started_at),
@@ -539,6 +767,7 @@ impl RunFold {
                 };
                 let at = at.and_then(|at| at.parse().ok());
                 let task = self.placed(task);
+                self.record_start(&task, attempt, at);
                 let (newest, first) = match self.slot(&task) {
                     Some(Slot::Task(task)) => {
                         if !task.parent.is_empty() {
@@ -599,11 +828,29 @@ impl RunFold {
                     transport,
                     reused_from,
                 };
+                if let Some(execution) = self.execution(&task) {
+                    execution.result = Some(outcome.clone());
+                }
                 match self.slot(&task) {
                     Some(Slot::Task(task)) => task.result = Some(outcome),
                     Some(Slot::Instance(instance)) => instance.result = Some(outcome),
                     Some(Slot::Round(round)) => round.result = Some(outcome),
                     None => return false,
+                }
+                true
+            }
+            SessionEvent::LoopStopped { task, reason, .. } => {
+                let template = self
+                    .blocks
+                    .parse(&task)
+                    .ok()
+                    .map(|p| p.template().to_string());
+                if let Some(view) = self
+                    .tasks
+                    .iter_mut()
+                    .find(|t| Some(&t.name) == template.as_ref())
+                {
+                    view.loop_stops.insert(task, reason);
                 }
                 true
             }
@@ -684,6 +931,40 @@ impl RunFold {
                 true
             }
             _ => false,
+        };
+        if changed {
+            for task in &mut self.tasks {
+                if !task.parent.is_empty() && !task.executions.is_empty() {
+                    project_executions(task, &self.blocks, None);
+                }
+            }
+            refresh_phases(&mut self.tasks);
+        }
+        changed
+    }
+
+    fn execution(&mut self, name: &str) -> Option<&mut Instance> {
+        let template = self.blocks.parse(name).ok()?.template().to_string();
+        let task = self.tasks.iter_mut().find(|t| t.name == template)?;
+        if !task.executions.iter().any(|e| e.key == name) {
+            task.executions.push(std::sync::Arc::new(Instance {
+                key: name.to_owned(),
+                attempt: None,
+                result: None,
+                started_at: None,
+            }));
+        }
+        task.executions
+            .iter_mut()
+            .find(|e| e.key == name)
+            .map(std::sync::Arc::make_mut)
+    }
+
+    fn record_start(&mut self, name: &str, attempt: Attempt, at: Option<jiff::Timestamp>) {
+        if let Some(execution) = self.execution(name) {
+            execution.attempt = Some(attempt);
+            execution.result = None;
+            execution.started_at = execution.started_at.or(at);
         }
     }
 
@@ -698,11 +979,45 @@ impl RunFold {
     /// The engine names a loop task's attempts, transcript and output by the task alone and only
     /// its results by round; rounds run one after another, so each lands in the round in flight.
     fn placed(&self, name: String) -> String {
+        let path = self.blocks.parse(&name).ok();
+        let template = path.as_ref().map(|path| path.template().to_string());
         let round = self
             .tasks
             .iter()
-            .find(|task| task.name == name)
-            .and_then(TaskView::round_in_flight);
+            .find(|task| Some(&task.name) == template.as_ref())
+            .and_then(|task| {
+                if task.parent.is_empty() {
+                    return task.round_in_flight();
+                }
+                if task.revised.is_none()
+                    || path.as_ref()?.last().key.is_some()
+                    || task
+                        .executions
+                        .iter()
+                        .any(|execution| execution.key == name && execution.result.is_some())
+                {
+                    return None;
+                }
+                let latest = task
+                    .executions
+                    .iter()
+                    .filter_map(|execution| {
+                        let path = self.blocks.parse(&execution.key).ok()?;
+                        if execution_root(&path) != name {
+                            return None;
+                        }
+                        match path.last().key {
+                            Some(Key::Round(n)) => Some((n, execution.result.is_some())),
+                            _ => None,
+                        }
+                    })
+                    .max_by_key(|(n, _)| *n);
+                Some(match latest {
+                    Some((n, false)) => n,
+                    Some((n, true)) => n.saturating_add(1),
+                    None => 1,
+                })
+            });
         match round {
             Some(n) => format!("{name}[round-{n}]"),
             None => name,
@@ -1333,7 +1648,7 @@ not json at all
         assert_eq!(step.section, "task");
         assert_eq!(step.short_name(), "step");
         assert_eq!(step.depth(), 1);
-        assert_eq!(step.rounds.len(), 3);
+        assert_eq!(step.executions.len(), 3);
         assert_eq!(step.state(), TaskState::Settled(TaskStatus::Pass));
 
         let trials = by_name("trials");
@@ -1346,7 +1661,8 @@ not json at all
 
         let diagnose = by_name("ship/diagnose");
         assert_eq!(diagnose.section, "catch");
-        assert_eq!(diagnose.state(), TaskState::Pending);
+        assert_eq!(diagnose.state(), TaskState::Settled(TaskStatus::NotTaken));
+        assert_eq!(diagnose.phase, Some("not needed"));
 
         let cleanup = by_name("ship/cleanup");
         assert_eq!(cleanup.section, "ensure");
@@ -1370,5 +1686,181 @@ not json at all
         );
         let fold = fold(text);
         assert!((fold.spent() - 0.4).abs() < 1e-9);
+    }
+    #[test]
+    fn mapped_children_keep_each_execution_and_scope_their_outputs() {
+        let fold = fold(include_str!(
+            "../../crucible/tests/fixtures/blocks-session.jsonl"
+        ));
+        let score = fold
+            .tasks
+            .iter()
+            .find(|t| t.name == "trials/score")
+            .unwrap();
+        assert_eq!(score.executions.len(), 3);
+        let outputs: Vec<_> = score
+            .executions
+            .iter()
+            .map(|e| {
+                (
+                    e.key.as_str(),
+                    e.result.as_ref().unwrap().output.as_ref().unwrap()["score"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            outputs,
+            [
+                ("trials[small]/score", serde_json::json!(5)),
+                ("trials[medium]/score", serde_json::json!(6)),
+                ("trials[large]/score", serde_json::json!(5))
+            ]
+        );
+        let tasks = crate::session::scoped_tasks(&fold.tasks, Some("trials[medium]"));
+        let score = tasks.iter().find(|t| t.name == "trials/score").unwrap();
+        assert_eq!(score.executions.len(), 1);
+        assert_eq!(
+            score.execution_path.as_deref(),
+            Some("trials[medium]/score")
+        );
+        assert_eq!(
+            score.result.as_ref().unwrap().output.as_ref().unwrap()["score"],
+            6
+        );
+        let all = crate::session::scoped_tasks(&fold.tasks, None);
+        assert!(
+            all.iter()
+                .find(|t| t.name == "trials/score")
+                .unwrap()
+                .result
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn nested_round_numbers_do_not_collide_across_outer_rounds() {
+        let mut fold = RunFold::default();
+        fold.apply_line(r#"{"kind":"plan_admitted","plan_version":1,"budget_usd":1,"tasks":[{"name":"outer","kind":"block"}],"nested":[{"name":"outer/inner","kind":"block","parent":"outer","section":"task"},{"name":"outer/inner/leaf","kind":"command","parent":"outer/inner","section":"task"}]}"#);
+        for outer in 1..=2 {
+            let line = serde_json::json!({"kind":"task_result","task":format!("outer[round-{outer}]/inner[round-1]/leaf"),"status":"pass","attempts":1,"cost_usd":0,"output":{"outer":outer}});
+            fold.apply_line(&line.to_string());
+        }
+        let leaf = fold
+            .tasks
+            .iter()
+            .find(|t| t.name == "outer/inner/leaf")
+            .unwrap();
+        assert_eq!(leaf.executions.len(), 2);
+        assert_ne!(leaf.executions[0].result, leaf.executions[1].result);
+    }
+    #[test]
+    fn nested_blocks_and_fanouts_keep_their_aggregate_and_parts() {
+        let mut fold = RunFold::default();
+        fold.apply_line(r#"{"kind":"plan_admitted","plan_version":1,"budget_usd":1,"tasks":[{"name":"outer","kind":"block"}],"nested":[{"name":"outer/search","kind":"block","parent":"outer","section":"task","loop_again":"outer/search/step.go"},{"name":"outer/score","kind":"command","parent":"outer","section":"task","over":"outer/items.values"}]}"#);
+        for name in [
+            "outer/search[round-1]",
+            "outer/search[round-2]",
+            "outer/search",
+            "outer/score[a]",
+            "outer/score[b]",
+            "outer/score",
+        ] {
+            fold.apply_line(&serde_json::json!({"kind":"task_result","task":name,"status":"pass","attempts":2,"cost_usd":0,"output":{"score":7}}).to_string());
+        }
+        let search = fold
+            .tasks
+            .iter()
+            .find(|task| task.name == "outer/search")
+            .unwrap();
+        assert_eq!(search.state(), TaskState::Settled(TaskStatus::Pass));
+        assert_eq!(search.rounds.len(), 2);
+        assert_eq!(
+            search.result.as_ref().unwrap().output.as_ref().unwrap()["score"],
+            7
+        );
+        let score = fold
+            .tasks
+            .iter()
+            .find(|task| task.name == "outer/score")
+            .unwrap();
+        assert_eq!(score.state(), TaskState::Settled(TaskStatus::Pass));
+        assert_eq!(score.instances.len(), 2);
+        assert_eq!(score.retries(), 1);
+    }
+
+    #[test]
+    fn scoped_views_clear_unstarted_paths_and_keep_nested_block_results() {
+        let mut fold = RunFold::default();
+        fold.apply_line(r#"{"kind":"plan_admitted","plan_version":1,"budget_usd":1,"tasks":[{"name":"outer","kind":"block"}],"nested":[{"name":"outer/search","kind":"block","parent":"outer","section":"task","loop_again":"outer/search/step.go"},{"name":"outer/score","kind":"command","parent":"outer","section":"task"},{"name":"outer/search/diagnose","kind":"command","parent":"outer/search","section":"catch"}]}"#);
+        for name in [
+            "outer[a]/score",
+            "outer[a]/search[round-1]",
+            "outer[a]/search[round-2]",
+            "outer[a]/search",
+        ] {
+            fold.apply_line(&serde_json::json!({"kind":"task_result","task":name,"status":"pass","attempts":1,"cost_usd":0,"output":{"score":7}}).to_string());
+        }
+        let waiting = crate::session::scoped_tasks(&fold.tasks, Some("outer[b]"));
+        let score = waiting
+            .iter()
+            .find(|task| task.name == "outer/score")
+            .unwrap();
+        assert_eq!(score.execution_path, None);
+        assert_eq!(score.state(), TaskState::Pending);
+        let scoped = crate::session::scoped_tasks(&fold.tasks, Some("outer[a]/search"));
+        let search = scoped
+            .iter()
+            .find(|task| task.name == "outer/search")
+            .unwrap();
+        assert_eq!(search.execution_path.as_deref(), Some("outer[a]/search"));
+        assert_eq!(search.state(), TaskState::Settled(TaskStatus::Pass));
+        assert_eq!(search.rounds.len(), 2);
+        assert!(
+            scoped
+                .iter()
+                .find(|task| task.name == "outer/search/diagnose")
+                .unwrap()
+                .inactive_handler
+        );
+    }
+
+    #[test]
+    fn nested_revise_rounds_keep_their_runtime_parent() {
+        let mut fold = RunFold::default();
+        fold.apply_line(r#"{"kind":"plan_admitted","plan_version":1,"budget_usd":1,"tasks":[{"name":"outer","kind":"block"}],"nested":[{"name":"outer/draft","kind":"command","parent":"outer","section":"task"},{"name":"outer/review","kind":"command","parent":"outer","section":"task","revise":"outer/draft","max_rounds":3}]}"#);
+        for parent in ["outer[a]", "outer[b]"] {
+            for n in 1..=2 {
+                let name = format!("{parent}/draft");
+                fold.apply_line(&serde_json::json!({"kind":"task_started","task":name,"attempt":1,"estimate_usd":0}).to_string());
+                let draft = fold
+                    .tasks
+                    .iter()
+                    .find(|task| task.name == "outer/draft")
+                    .unwrap();
+                assert!(
+                    draft
+                        .executions
+                        .iter()
+                        .any(|execution| execution.key == format!("{name}[round-{n}]"))
+                );
+                fold.apply_line(&serde_json::json!({"kind":"task_result","task":format!("{name}[round-{n}]"),"status":"pass","attempts":1,"cost_usd":0}).to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn keyed_scopes_keep_the_selected_execution_state_output_and_log_path() {
+        let fold = fold(include_str!(
+            "../../crucible/tests/fixtures/blocks-session.jsonl"
+        ));
+        for (scope, template) in [("trials[medium]", "trials"), ("search[round-2]", "search")] {
+            let scoped = crate::session::scoped_tasks(&fold.tasks, Some(scope));
+            let task = scoped.iter().find(|task| task.name == template).unwrap();
+            let execution = task.executions.iter().find(|e| e.key == scope).unwrap();
+            assert_eq!(task.execution_path.as_deref(), Some(scope));
+            assert_eq!(task.result, execution.result);
+            assert!(task.result.is_some());
+            assert_eq!(task.state(), execution.state());
+        }
     }
 }

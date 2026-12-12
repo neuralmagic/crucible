@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use crate::plan::exec::types::Results;
 use serde_json::Value;
 
 use crate::plan::exec::types::{
@@ -22,7 +23,7 @@ use crucible_contract::decision_request::{OpenRequest, RunEvidence};
 use crucible_contract::session::TaskStatus;
 
 /// Where a frame sits in its run's arena.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct FrameId(pub(crate) usize);
 
 pub(crate) const ROOT: FrameId = FrameId(0);
@@ -35,7 +36,7 @@ pub(crate) struct Frame<'p> {
     pub(crate) prefix: String,
     pub(crate) list: ListId,
     pub(crate) kind: FrameKind<'p>,
-    pub(crate) results: BTreeMap<TaskName, TaskResult>,
+    pub(crate) results: Results,
     pub(crate) machines: BTreeMap<TaskName, TaskMachine>,
     // Human-decided routes waiting on their requests, by route: request id and when it was last
     // polled. A parked route is neither dispatchable nor settled, so its dependents wait while
@@ -90,7 +91,7 @@ impl<'p> Frame<'p> {
             prefix: String::new(),
             list: ListId::Root,
             kind: FrameKind::Root,
-            results: BTreeMap::new(),
+            results: Results::default(),
             machines: BTreeMap::new(),
             parked: BTreeMap::new(),
             failed: None,
@@ -327,7 +328,7 @@ fn stopped_by(r: &TaskResult) -> bool {
 
 pub(crate) fn failed_of_itself<'t>(
     tasks: impl Iterator<Item = &'t Task>,
-    results: &BTreeMap<TaskName, TaskResult>,
+    results: &Results,
     stopped: &dyn Fn(&Task, &TaskName) -> bool,
 ) -> bool {
     tasks
@@ -350,6 +351,69 @@ pub(crate) fn failed_of_itself<'t>(
         })
 }
 
+pub(crate) fn body_failed(
+    block: &crate::plan::ir::block::Block,
+    results: &Results,
+    stopped: &dyn Fn(&Task, &TaskName) -> bool,
+) -> bool {
+    failed_of_itself(block.task.iter(), results, stopped)
+        || block.exports.values().any(|reference| {
+            let Some(source) = block.task.iter().find(|task| task.name == reference.task) else {
+                return true;
+            };
+            let Some(result) = results.get(&reference.task) else {
+                return false;
+            };
+            let available = result.status == TaskStatus::Pass
+                && result
+                    .output
+                    .as_ref()
+                    .and_then(|value| value.get(&reference.field.0))
+                    .is_some();
+            !available && !export_stopped(source, &block.task, results, stopped)
+        })
+}
+
+fn export_stopped(
+    task: &Task,
+    tasks: &[Task],
+    results: &Results,
+    stopped: &dyn Fn(&Task, &TaskName) -> bool,
+) -> bool {
+    let Some(result) = results.get(&task.name) else {
+        return true;
+    };
+    if stopped_by(result) || stopped(task, &task.name) {
+        return true;
+    }
+    if result.blocked != Some(BlockedReason::DependencyDidNotPass) {
+        return false;
+    }
+    let mut dependencies = task
+        .depends_on
+        .iter()
+        .filter(|name| {
+            results.get(name).is_none_or(|r| {
+                if task.join == crate::plan::ir::Join::All {
+                    !crate::plan::exec::types::satisfies_all(task, name, r.status)
+                } else {
+                    r.status != TaskStatus::Pass
+                }
+            })
+        })
+        .peekable();
+    dependencies.peek().is_some()
+        && dependencies.all(|name| {
+            tasks
+                .iter()
+                .find(|dependency| dependency.name == *name)
+                .map_or_else(
+                    || results.get(name).is_some_and(stopped_by),
+                    |dependency| export_stopped(dependency, tasks, results, stopped),
+                )
+        })
+}
+
 fn stopped_only(prior: &Prior, prefix: &str, t: &Task, row: &TaskName) -> bool {
     let Some(block) = t.block() else {
         return false;
@@ -366,11 +430,11 @@ fn stopped_only(prior: &Prior, prefix: &str, t: &Task, row: &TaskName) -> bool {
         None => path,
     };
     let body = format!("{frame}/");
-    let results: BTreeMap<TaskName, TaskResult> = prior
+    let results: Results = prior
         .rows_in(&body)
         .map(|(name, r)| (name, r.clone()))
         .collect();
-    !failed_of_itself(block.task.iter(), &results, &|inner, row| {
+    !body_failed(block, &results, &|inner, row| {
         stopped_only(prior, &body, inner, row)
     })
 }
@@ -439,7 +503,7 @@ pub(crate) fn open_decision(
     t: &Task,
     questions: &BTreeMap<QuestionId, CompiledQuestion>,
     review: Option<&str>,
-    results: &BTreeMap<TaskName, TaskResult>,
+    results: &Results,
     inputs: &BTreeMap<TaskName, Value>,
     run: RunEvidence,
     clock: &Clock,
@@ -634,5 +698,42 @@ mod tests {
         assert_eq!(named(&root, "a"), None);
         assert_eq!(named(&body, "a").as_deref(), Some("a"));
         assert_eq!(named(&body, "seed"), None);
+    }
+
+    #[test]
+    fn absent_exports_and_ceiling_blocked_advisory_chains_are_not_body_failures() {
+        use crate::plan::exec::frame::body_failed;
+        use crate::plan::exec::types::{Results, TaskResult};
+        use crate::plan::machine::BlockedReason;
+        use crucible_contract::session::TaskStatus;
+
+        let mut source = command("source", &[]);
+        source["required"] = json!(false);
+        let mut measure = command("measure", &["source", "optional"]);
+        measure["required"] = json!(false);
+        measure["optional"] = json!(["optional"]);
+        let block = serde_json::from_value(json!({
+            "task": [source, measure],
+            "exports": {"score": {"task":"measure", "field":"score"}}
+        }))
+        .unwrap();
+        let mut results = Results::default();
+        assert!(!body_failed(&block, &results, &|_, _| false));
+        results.insert(
+            TaskName::from("optional"),
+            TaskResult::undispatched(TaskStatus::NotTaken, "optional branch"),
+        );
+        let mut source = TaskResult::undispatched(TaskStatus::Fail, "budget exhausted");
+        source.blocked = Some(BlockedReason::BudgetCeiling);
+        results.insert(TaskName::from("source"), source);
+        let mut measure = TaskResult::undispatched(TaskStatus::Fail, "dependency blocked");
+        measure.blocked = Some(BlockedReason::DependencyDidNotPass);
+        results.insert(TaskName::from("measure"), measure);
+        assert!(!body_failed(&block, &results, &|_, _| false));
+        results.insert(
+            TaskName::from("source"),
+            TaskResult::undispatched(TaskStatus::Fail, "command failed"),
+        );
+        assert!(body_failed(&block, &results, &|_, _| false));
     }
 }

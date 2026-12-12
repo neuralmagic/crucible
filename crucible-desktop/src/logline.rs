@@ -373,7 +373,7 @@ impl LogLine {
         named == task
             || named
                 .strip_prefix(task)
-                .is_some_and(|rest| rest.starts_with('['))
+                .is_some_and(|rest| rest.starts_with('[') || rest.starts_with('/'))
     }
 }
 

@@ -105,9 +105,7 @@ test.describe('the sidebar', () => {
 });
 
 test.describe('the run graph', () => {
-  /// The node panel is a pane of the graph rather than a sheet over it: dragging its divider
-  /// widens it, and the plan is refit into whatever the canvas has left.
-  test('resizes its node panel and refits the plan', async ({ page }) => {
+  test('resizes its node panel without moving the graph viewport', async ({ page }) => {
     await stubApi(page);
     await ready(page, `/runs/${encodeURIComponent(TRIAGE_RUN)}`);
 
@@ -122,7 +120,7 @@ test.describe('the run graph', () => {
     expect(await widthOf(panel)).toBeGreaterThan(before + 100);
     await expect
       .poll(async () => graph.locator('.react-flow__viewport').getAttribute('style'))
-      .not.toBe(transform);
+      .toBe(transform);
     await expect(graph.locator('[data-task="triage[1027]"]')).toBeVisible();
   });
 

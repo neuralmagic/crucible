@@ -311,12 +311,33 @@ pub(crate) async fn get_run_graph(
         tasks,
         nested,
         shapes,
+        loop_stops: loop_stops(session.as_deref()),
         results: results.into_iter().map(TaskResultDto::from).collect(),
         outputs,
         fanout,
         decisions,
     })
     .into_response())
+}
+
+fn loop_stops(session: Option<&str>) -> Vec<LoopStopDto> {
+    session
+        .into_iter()
+        .flat_map(str::lines)
+        .filter_map(crucible_contract::session::decode)
+        .filter_map(|event| match event {
+            crucible_contract::session::SessionEvent::LoopStopped {
+                task,
+                round,
+                reason,
+            } => Some(LoopStopDto {
+                task,
+                round,
+                reason: reason.into(),
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 /// How wide the session says each mapped task was spread. A run with no stored session reports
@@ -982,6 +1003,7 @@ mod tests {
         let shape = |task: &str, items: &[&str], repeat: Option<u32>| TaskShapeDto {
             task: task.to_string(),
             block: true,
+            exports: Default::default(),
             result: None,
             looping: None,
             over_items: items.iter().map(ToString::to_string).collect(),

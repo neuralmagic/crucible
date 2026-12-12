@@ -304,6 +304,25 @@ impl App {
         self.show_pane(PaneKind::Data);
     }
 
+    pub(crate) fn select_execution(&mut self, scope: Option<String>) {
+        self.run.execution_scope = scope.clone();
+        self.run.log_task = scope;
+        self.run_file = None;
+    }
+
+    pub(crate) fn hold_graph_view(&mut self, tx: &mut rune::Tx) {
+        let (scale, pan) = self.run.camera.resolved();
+        self.run
+            .camera
+            .set_view(rune_kit::zoom_pan::ZoomPanView::Held { scale, pan }, tx);
+    }
+
+    pub(crate) fn select_graph_task(&mut self, task: &str, from: Option<&str>) {
+        self.run.expanded = Some(task.to_owned());
+        self.run.inspect.from = from.map(str::to_owned);
+        self.run.inspect.pick = None;
+    }
+
     pub fn toggle_folded(&mut self, task: &str) {
         if !self.run.folded.remove(task) {
             self.run.folded.insert(task.to_string());

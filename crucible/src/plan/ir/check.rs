@@ -50,6 +50,51 @@ fn check_block(t: &Task, block: &Block, scope: &Scope<'_, '_>) -> Result<(), Pla
             result: result.0.clone(),
         });
     }
+    if block.result.is_some() && !block.exports.is_empty() {
+        return Err(PlanError::BlockExport {
+            task: task(),
+            field: "exports".into(),
+            reason: "choose result or exports, not both".into(),
+        });
+    }
+    for (field, reference) in &block.exports {
+        let refuse = |reason: &str| PlanError::BlockExport {
+            task: task(),
+            field: field.0.clone(),
+            reason: reason.into(),
+        };
+        if field.0.is_empty()
+            || field.0.len() > 64
+            || !field
+                .0
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || RESERVED_OUTPUTS.contains(&field.0.as_str())
+        {
+            return Err(refuse(
+                "use a non-reserved output field of at most 64 letters, digits, or underscores",
+            ));
+        }
+        let Some(producer) = block.task.iter().find(|t| t.name == reference.task) else {
+            return Err(refuse(&format!(
+                "{} is not a task in the body",
+                reference.task
+            )));
+        };
+        if producer.over.is_some() {
+            return Err(refuse(&format!(
+                "{reference} is mapped; export a field from an unmapped task"
+            )));
+        }
+        if !matches!(
+            producer.output_field(&reference.field.0),
+            Some(Declared::Typed(_))
+        ) {
+            return Err(refuse(&format!(
+                "{reference} must declare a typed output field"
+            )));
+        }
+    }
     if let Some(looping) = &block.looping {
         let again = &looping.again;
         let Some(target) = block.task.iter().find(|b| b.name == again.task) else {

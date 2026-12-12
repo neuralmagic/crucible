@@ -27,6 +27,17 @@ pub(crate) fn files_view(pane: &Pane, app: &App, p: &Paint) -> El {
         }
         Some(Ok(files)) => files,
     };
+    let scoped: Vec<_> = files
+        .iter()
+        .filter(|file| {
+            app.run
+                .execution_scope
+                .as_deref()
+                .is_none_or(|scope| crate::session::within(&file.owner(), scope))
+        })
+        .cloned()
+        .collect();
+    let files = scoped.as_slice();
     let open = captured::pick(files, app.run_file.as_deref());
     let mut list = col()
         .key("files-list")

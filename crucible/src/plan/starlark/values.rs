@@ -120,7 +120,7 @@ impl<'v> StarlarkValue<'v> for TaskValue {
                 task: self.0.name.clone(),
                 field: OutputField(attribute.to_owned()),
             },
-            declared: self.0.effective_emits().cloned().unwrap_or_default(),
+            declared: self.0.effective_emits().unwrap_or_default(),
         }))
     }
 }
