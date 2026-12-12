@@ -124,10 +124,10 @@ pub(crate) fn page(entry: &Entry, app: &App, p: &Paint) -> El {
         None => content = content.child(reading("playbook overview", p)),
         Some(overview) => {
             grid = grid
-                .child(inputs(overview, p))
-                .child(secrets(overview, p))
                 .child(runs(overview, p))
-                .child(schedules(overview, p));
+                .child(schedules(overview, p))
+                .child(inputs(overview, p))
+                .child(secrets(overview, p));
         }
     }
     grid = grid.child(related(entry, app, p));
