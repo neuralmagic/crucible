@@ -2000,4 +2000,22 @@ mod tests {
             Some("ship/diagnose")
         );
     }
+
+    #[test]
+    fn a_task_after_a_block_that_ends_in_a_block_draws_below_it() {
+        let source = "flowchart TD\n  subgraph b0 [\"campaign\"]\n    t1[\"setup\"]\n    subgraph b2 [\"search\"]\n      t3[\"analyze\"]\n      t4[\"measure\"]\n    end\n    subgraph b0_ensure [\"ensure\"]\n      t5[\"teardown\"]\n    end\n    b2 -.-> b0_ensure\n  end\n  t6[\"finalize\"]\n  t1 --> b2\n  t3 --> t4\n  b0 --> t6\n";
+        let model = rune_mermaid::prepare_drawing(
+            source,
+            &crate::ui::graph_source::diagram_style(true),
+            rune_mermaid::Hover::Off,
+            Color::WHITE,
+        )
+        .unwrap();
+        let top = |label: &str| {
+            let key = model.labels().find(|(_, text)| *text == label).unwrap().0;
+            model.places().find(|(k, _)| *k == key).unwrap().1[1]
+        };
+        let tops = ["setup", "analyze", "measure", "teardown", "finalize"].map(top);
+        assert!(tops.is_sorted_by(|a, b| a < b), "{tops:?}");
+    }
 }
