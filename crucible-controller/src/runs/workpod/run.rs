@@ -107,7 +107,12 @@ impl RunPodRender {
             stamp_git_identity(&mut pod, who);
         }
         crate::secrets::deliver::stamp(&mut pod, &self.secret_name, &self.delivery);
-        crate::runs::workpod::git_sidecar::add(&mut pod, &self.secret_name, &self.delivery)?;
+        crate::runs::workpod::git_sidecar::add(
+            &mut pod,
+            &self.secret_name,
+            &self.delivery,
+            self.opts.playbook(&self.issue_key).as_deref(),
+        )?;
         crate::runs::workpod::jira_sidecar::add(&mut pod, &self.secret_name, &self.delivery)?;
         Ok(RunDocs {
             pod,
@@ -192,6 +197,16 @@ impl RunRenderOpts {
         match self {
             RunRenderOpts::Loop { .. } => Some(issue_key),
             RunRenderOpts::Playbook { .. } => None,
+        }
+    }
+
+    /// The playbook this run is a launch of, from its launch key: `None` for a loop run.
+    pub(crate) fn playbook(&self, issue_key: &str) -> Option<String> {
+        match self {
+            RunRenderOpts::Loop { .. } => None,
+            RunRenderOpts::Playbook { .. } => {
+                crate::issues::model::split_playbook_key(issue_key).map(|(playbook, _)| playbook)
+            }
         }
     }
 

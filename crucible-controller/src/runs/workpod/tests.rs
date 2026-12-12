@@ -7564,3 +7564,29 @@ async fn the_buildit_sweep_removes_active_jobs_whose_run_pod_is_not_running(
     );
     Ok(())
 }
+
+#[test]
+fn only_a_playbook_launch_names_its_playbook_from_the_launch_key() {
+    let playbook = RunRenderOpts::Playbook {
+        params: Vec::new(),
+        max_cost: 1.0,
+        max_time: crate::model::MaxTime::parse("30m").expect("duration"),
+        agent: AgentSelection::default(),
+        rerun: None,
+        variant: None,
+        interactive_mux: None,
+    };
+    assert_eq!(
+        playbook
+            .playbook("playbook:kernel-sanitizer:0199c0de-7c2c-71a5-8000-1")
+            .as_deref(),
+        Some("kernel-sanitizer")
+    );
+    let looped = RunRenderOpts::Loop {
+        iterations: 1,
+        max_cost: 1.0,
+        pr_repo: None,
+        agent: AgentSelection::default(),
+    };
+    assert_eq!(looped.playbook("playbook:kernel-sanitizer:1"), None);
+}

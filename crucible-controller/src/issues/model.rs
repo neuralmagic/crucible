@@ -148,7 +148,7 @@ fn split_jira_key(key: &str) -> Option<(String, String, u64)> {
 /// validated lowercase slugs ([`crate::playbooks::registry::validate_id`]), so neither half can carry the
 /// delimiter. `None` on anything that doesn't parse — [`InputKind::from_parts`] folds that into
 /// `Unknown` rather than erroring.
-fn split_playbook_key(key: &str) -> Option<(String, String)> {
+pub(crate) fn split_playbook_key(key: &str) -> Option<(String, String)> {
     let rest = key.strip_prefix("playbook:")?;
     let (playbook, launch) = rest.split_once(':')?;
     if playbook.is_empty() || launch.is_empty() {
