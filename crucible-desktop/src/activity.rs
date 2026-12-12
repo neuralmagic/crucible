@@ -30,11 +30,29 @@ pub fn playbook_of(key: &str) -> Option<&str> {
     }
 }
 
+pub fn matches(event: &Event, query: &str) -> bool {
+    let fields = [
+        event.key.as_str(),
+        event.from.as_str(),
+        event.to.as_str(),
+        event
+            .reason
+            .as_ref()
+            .map_or("", |reason| reason.text.as_str()),
+        event.actor.as_deref().unwrap_or_default(),
+    ]
+    .map(str::to_lowercase);
+    query.split_whitespace().all(|word| {
+        let word = word.to_lowercase();
+        fields.iter().any(|field| field.contains(&word))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use crux::dto::Event;
 
-    use crate::activity::{by_day, playbook_of};
+    use crate::activity::{by_day, matches, playbook_of};
 
     fn event(ts: &str, key: &str) -> Event {
         Event {
@@ -87,5 +105,21 @@ mod tests {
         assert_eq!(playbook_of("NM-1234"), None);
         assert_eq!(playbook_of("playbook::x"), None);
         assert_eq!(playbook_of("playbook:only"), None);
+    }
+
+    #[test]
+    fn activity_search_combines_words_across_fields_without_case_sensitivity() {
+        let mut transition = event("2026-12-12T18:01:39Z", "playbook:backport:launch-id");
+        transition.to = "error".into();
+        transition.actor = Some("user:weaton".into());
+        transition.reason = Some(crux::dto::LongText {
+            text: "Branch not found".into(),
+            truncated: false,
+        });
+        assert!(matches(&transition, "BACKPORT error weaton branch"));
+        assert!(matches(&transition, " launch-id  running "));
+        assert!(matches(&transition, "   "));
+        assert!(!matches(&transition, "backport done"));
+        assert!(!matches(&event("", "unrelated"), "branch"));
     }
 }

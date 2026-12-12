@@ -8,7 +8,7 @@ use rune_kit::{Button, ButtonVariant, Markdown, SidebarRow, TextInput};
 use crate::admin::{Action, relative};
 use crate::ui::desk::{card, frame, heading, landed, list, none, now, reading};
 use crate::ui::{Paint, Tone, flag, tag};
-use crate::{App, Selection};
+use crate::{App, Page, Selection};
 
 const LIST: f32 = 300.0;
 /// Characters of an upstream task's output shown before it is cut.
@@ -26,6 +26,29 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
         Err(standin) => return page.child(*standin),
         Ok(open) => open,
     };
+    if open.is_empty() && app.remote.desk.decision.is_none() {
+        let mut body = col()
+            .w_full()
+            .gap(12.0)
+            .child(heading("No decisions waiting", p))
+            .child(none(
+                "decisions-none",
+                "Requests for your input will appear here.",
+                p,
+            ));
+        let approvals = app.approvals_waiting();
+        if approvals > 0 {
+            body = body.child(
+                row().child(
+                    Button::new(format!("View approvals ({approvals})"))
+                        .on_press(|app: &mut App| app.page = Page::Approvals)
+                        .build(p.k)
+                        .key("decisions-view-approvals"),
+                ),
+            );
+        }
+        return page.child(card("decisions-empty", body, p));
+    }
     let now = now();
     let rows: Vec<El> = open
         .iter()
@@ -43,7 +66,7 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
         })
         .collect();
     let queue = if rows.is_empty() {
-        none("decisions-none", "Nothing waiting on you", p)
+        none("decisions-none", "No decisions waiting", p)
     } else {
         list("decisions-list", rows, p)
     };

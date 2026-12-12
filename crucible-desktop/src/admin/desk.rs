@@ -19,6 +19,7 @@ pub struct Desk {
     pub decision: Option<String>,
     pub picks: BTreeMap<String, Vec<String>>,
     pub note: TextEdit,
+    pub activity_query: TextEdit,
     /// Whether the share form is open.
     pub sharing: bool,
     pub grantee: TextEdit,
@@ -92,6 +93,7 @@ impl Default for Desk {
             decision: None,
             picks: BTreeMap::new(),
             note: TextEdit::new(""),
+            activity_query: TextEdit::new(""),
             sharing: false,
             grantee: TextEdit::new(""),
             role: 0,
