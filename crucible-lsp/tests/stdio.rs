@@ -579,3 +579,38 @@ fn value_methods_have_signatures_and_preserve_output_completion() {
     );
     client.shutdown();
 }
+
+#[test]
+fn typed_destinations_and_import_aliases_have_signatures_and_hover() {
+    let (_root, dir) = pack();
+    let entry = dir.join("workflow.star");
+    std::fs::write(dir.join("summary.md.j2"), "Run: {{ verdict }}").unwrap();
+    let source = "load(\"@crucible//calls\", B = \"Budget\", I = \"Item\")\nb = B(cost = 1)\ni = I()\nr = task.Report(\"r\", template = \"summary.md.j2\", destination = report.Slack())\nworkflow.Playbook([r])\n";
+    std::fs::write(&entry, source).unwrap();
+    let entry_uri = uri(&entry);
+    let mut client = Client::spawn();
+    initialize(&mut client, &dir);
+    client.notify("textDocument/didOpen", json!({"textDocument": {"uri": entry_uri, "languageId": "starlark", "version": 1, "text": source}}));
+    let found = client.diagnostics(&entry_uri, |found| {
+        !codes(found).contains(&"compile".to_owned())
+    });
+    assert!(!codes(&found).contains(&"compile".to_owned()), "{found:?}");
+    let at = |needle, n| json!({"textDocument": {"uri": entry_uri}, "position": position(source, needle, n)});
+    let signature = client.request("textDocument/signatureHelp", at("cost =", 2));
+    assert!(
+        signature["signatures"][0]["label"]
+            .as_str()
+            .unwrap()
+            .starts_with("Budget(cost:")
+    );
+    let signature = client.request("textDocument/signatureHelp", at("report.Slack(", 13));
+    assert_eq!(signature["signatures"][0]["label"], "report.Slack()");
+    let hover = client.request("textDocument/hover", at(".Slack", 2));
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("operator-configured Slack")
+    );
+    client.shutdown();
+}

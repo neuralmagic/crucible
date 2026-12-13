@@ -38,6 +38,7 @@ pub(crate) struct Idents {
     /// call and nothing narrower. A multi-line `agent(...)` then underlines fourteen lines to
     /// say one of them is misspelled. The AST knows where each argument was written.
     calls: Vec<CallArgs>,
+    helpers: BTreeMap<String, &'static str>,
 }
 
 pub(crate) fn scan(module: &AstModule, lane: WorkflowType) -> Idents {
@@ -45,6 +46,20 @@ pub(crate) fn scan(module: &AstModule, lane: WorkflowType) -> Idents {
         lane,
         ..Idents::default()
     };
+    for load in module.loads() {
+        if load.module_id == crate::plan::starlark::targets::MODULE {
+            for (local, export) in &load.symbols {
+                if let Some(helper) = namespaces::CALL_HELPERS
+                    .iter()
+                    .find(|helper| helper.member == *export)
+                {
+                    idents
+                        .helpers
+                        .insert((*local).to_owned(), helper.target.function());
+                }
+            }
+        }
+    }
     walk(
         Visit::Stmt(module.statement()),
         module.codemap(),
@@ -134,7 +149,12 @@ fn walk<'a>(node: Visit<'a, AstNoPayload>, codemap: &CodeMap, idents: &mut Ident
                 if !named.is_empty() {
                     idents.calls.push(CallArgs {
                         call: codemap.file_span(expression.span),
-                        function: namespaces::canonical(&name).to_owned(),
+                        function: idents
+                            .helpers
+                            .get(&name)
+                            .copied()
+                            .unwrap_or_else(|| namespaces::canonical(&name))
+                            .to_owned(),
                         named,
                     });
                 }

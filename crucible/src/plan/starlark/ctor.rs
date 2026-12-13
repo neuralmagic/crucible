@@ -543,6 +543,9 @@ fn value_constructor(
                 })?;
             Value::SendBack(Revise { tasks, max_rounds })
         }
+        "report.Slack" => Value::Destination(crate::plan::ir::ReportDestination::Slack(
+            crate::plan::ir::SlackDestination::default(),
+        )),
         "others" => Value::Others,
         "item" => Value::Item,
         "budget" => call::budget(named)?,

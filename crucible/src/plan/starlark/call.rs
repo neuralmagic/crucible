@@ -1687,4 +1687,76 @@ workflow.Playbook([seed, gate, sub, end])
             migration.source
         );
     }
+
+    #[test]
+    fn imported_call_helpers_preserve_ir_and_verified_migration() {
+        let pack = pack(false);
+        let file = pack.path().join("workflow.star");
+        let source = format!(
+            "{CALLS}{PLAN}\nt = call(\"t\", target = triage, params = {{\"repo\": item()}}, over = each(plan.items, max = 8), budget = budget(cost = 2, wall_clock = \"30m\"))\nworkflow(type = \"playbook\", tasks = [plan, t])\n"
+        );
+        let before = compile_source(&source, &file, pack.path()).unwrap();
+        let imported = format!(
+            "load(\"@crucible//calls\", B = \"Budget\", I = \"Item\")\n{}",
+            source
+                .replace("budget(cost", "B(cost")
+                .replace("item()", "I()")
+        );
+        assert_eq!(
+            before.canonical_json,
+            compile_source(&imported, &file, pack.path())
+                .unwrap()
+                .canonical_json
+        );
+        let migration = crate::plan::starlark::migrate::migrate_namespaced_and_verify(
+            &source,
+            &file,
+            pack.path(),
+        )
+        .unwrap();
+        assert!(
+            migration.source.contains("Budget(cost"),
+            "{}",
+            migration.source
+        );
+        assert!(migration.source.contains("Item()"), "{}", migration.source);
+        assert!(
+            !crate::plan::starlark::migrate::migrate_namespaced_and_verify(
+                &migration.source,
+                &file,
+                pack.path()
+            )
+            .unwrap()
+            .changed()
+        );
+        let invalid = imported.replace("B(cost = 2", "B(\n    cots = 2");
+        let error =
+            crate::errors::report(&compile_source(&invalid, &file, pack.path()).unwrap_err());
+        assert!(error.contains("did you mean \"cost\""), "{error}");
+        let line = invalid
+            .lines()
+            .position(|line| line.contains("cots"))
+            .unwrap()
+            + 1;
+        assert!(error.contains(&format!("workflow.star:{line}:")), "{error}");
+        let invalid = imported.replace("I()", "I(key = \"x\")");
+        assert!(compile_source(&invalid, &file, pack.path()).is_err());
+        let invalid = imported.replace("over = each(plan.items, max = 8), ", "");
+        assert!(
+            compile_source(&invalid, &file, pack.path())
+                .unwrap_err()
+                .message()
+                .contains("mapped with over")
+        );
+    }
+
+    #[test]
+    fn call_helpers_cannot_be_loaded_into_autoresearch() {
+        let pack = pack(false);
+        let source = "load(\"@crucible//calls\", \"Budget\", \"Item\")\nb = Budget(cost = 1)\nworkflow.Autoresearch([])\n";
+        let error = compile_source(source, &pack.path().join("workflow.star"), pack.path())
+            .unwrap_err()
+            .message();
+        assert!(error.contains("not in the autoresearch lane"), "{error}");
+    }
 }

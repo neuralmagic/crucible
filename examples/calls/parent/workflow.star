@@ -1,4 +1,4 @@
-load("@crucible//calls", "artifact_outputs", "github_workflow", "playbook")
+load("@crucible//calls", "Budget", "artifact_outputs", "github_workflow", "playbook")
 
 prep = command(
     name = "prep",
@@ -16,7 +16,7 @@ child = call(
         "notes": prep.files["NOTES.md"],
     },
     depends_on = [prep],
-    budget = budget(cost = 0.5, wall_clock = "10m"),
+    budget = Budget(cost = 0.5, wall_clock = "10m"),
 )
 
 ci = call(
@@ -44,7 +44,7 @@ ci = call(
         "loud": False,
     },
     depends_on = [prep],
-    budget = budget(wall_clock = "15m"),
+    budget = Budget(wall_clock = "15m"),
 )
 
 summary = command(

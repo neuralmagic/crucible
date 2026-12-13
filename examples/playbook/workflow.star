@@ -55,7 +55,7 @@ roundup = task.Command(
 # workflow failure; no agent can skip the call or choose its Slack payload.
 publish_report = task.Report(
     name = "publish-report",
-    destination = {"kind": "slack"},
+    destination = report.Slack(),
     template = "reports/slack.md.j2",
     required = True,
 )

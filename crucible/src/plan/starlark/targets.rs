@@ -43,6 +43,7 @@ pub(crate) fn exported() -> impl Iterator<Item = &'static str> {
     TARGETS
         .into_iter()
         .chain(PARTS)
+        .chain(namespaces::CALL_HELPERS.iter().map(|helper| helper.member))
         .chain(ENUMS.into_iter().map(|(name, _)| name))
 }
 

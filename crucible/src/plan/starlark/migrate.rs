@@ -850,7 +850,9 @@ pub fn migrate_namespaced(source: &str, filename: &Path) -> Result<Migration, Mi
             None
         };
         let Some(alias) = namespaces::ALIASES.iter().find(|alias| {
-            alias.target.function() == call.callee && alias.target.workflow_type() == workflow_type
+            alias.name != call.written
+                && alias.target.function() == call.callee
+                && alias.target.workflow_type() == workflow_type
         }) else {
             continue;
         };
@@ -874,7 +876,122 @@ pub fn migrate_namespaced(source: &str, filename: &Path) -> Result<Migration, Mi
             edits,
         },
     );
-    migrate_methods(migration, filename)
+    migrate_surface(migrate_methods(migration, filename)?, filename)
+}
+
+fn migrate_surface(mut migration: Migration, filename: &Path) -> Result<Migration, MigrateError> {
+    let module = AstModule::parse(
+        &filename.display().to_string(),
+        migration.source.clone(),
+        &dialect(),
+    )
+    .map_err(parse_error)?;
+    let mut collected = Collected::default();
+    collect_stmt(module.statement(), &mut collected);
+    let mut edits = Vec::new();
+    if !collected.shadowed.contains("report") {
+        for call in &collected.calls {
+            if call.callee != "report"
+                || call.dynamic
+                || collected.shadowed.contains(namespaces::root(&call.written))
+            {
+                continue;
+            }
+            let Some(argument) = call.args.iter().find(|arg| {
+                arg.name
+                    .as_ref()
+                    .is_some_and(|(name, _)| name == "destination")
+            }) else {
+                continue;
+            };
+            let Expr::Dict(entries) = &argument.value.node else {
+                continue;
+            };
+            if entries.len() != 1
+                || str_lit(&entries[0].0) != Some("kind")
+                || str_lit(&entries[0].1) != Some("slack")
+            {
+                continue;
+            }
+            let span = byte_range(argument.value.span);
+            if migration.source[span.clone()].contains('#') {
+                continue;
+            }
+            edits.push((span, "report.Slack()".to_owned()));
+            migration
+                .changes
+                .push("Slack destination dictionary → report.Slack()".to_owned());
+        }
+    }
+    let mut imports = Vec::new();
+    for helper in namespaces::CALL_HELPERS {
+        let function = helper.target.function();
+        if collected.shadowed.contains(function) {
+            continue;
+        }
+        let calls: Vec<_> = collected
+            .calls
+            .iter()
+            .filter(|call| call.written == function)
+            .collect();
+        if calls.is_empty() {
+            continue;
+        }
+        let mut name = helper.member.to_owned();
+        for suffix in 0..=collected.shadowed.len() {
+            if !collected.shadowed.contains(&name) {
+                break;
+            }
+            name = format!("_crucible_{}{suffix}", helper.member);
+        }
+        imports.push(if name == helper.member {
+            format!("{:?}", helper.member)
+        } else {
+            format!("{name} = {:?}", helper.member)
+        });
+        for call in calls {
+            edits.push((call.callee_span.clone(), name.clone()));
+        }
+        migration
+            .changes
+            .push(format!("{function}() → {name}() from @crucible//calls"));
+    }
+    if !imports.is_empty() {
+        let statements = match &module.statement().node {
+            Stmt::Statements(items) => items.as_slice(),
+            _ => std::slice::from_ref(module.statement()),
+        };
+        let mut at = statements
+            .first()
+            .map_or(0, |stmt| byte_range(stmt.span).start);
+        if let Some(first) = statements.first()
+            && matches!(&first.node, Stmt::Expression(expr) if matches!(&expr.node, Expr::Literal(AstLiteral::String(_))))
+        {
+            at = statements
+                .get(1)
+                .map_or(migration.source.len(), |stmt| byte_range(stmt.span).start);
+        }
+        let prefix = if at > 0 && !migration.source[..at].ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        edits.push((
+            at..at,
+            format!(
+                "{prefix}load(\"@crucible//calls\", {})\n",
+                imports.join(", ")
+            ),
+        ));
+    }
+    migration.source = apply_edit(
+        &migration.source,
+        &Edit {
+            title: String::new(),
+            edits,
+        },
+    );
+    Ok(migration)
 }
 
 fn migrate_methods(mut migration: Migration, filename: &Path) -> Result<Migration, MigrateError> {
@@ -980,6 +1097,7 @@ fn verify(
 
 #[cfg(test)]
 mod tests {
+    use crate::plan::starlark::migrate::{migrate_namespaced, migrate_namespaced_and_verify};
     use std::path::Path;
 
     use crate::plan::starlark::migrate::{MigrateError, migrate_and_verify, migrate_source};
@@ -1132,5 +1250,42 @@ workflow(type = "playbook", tasks = [scan, fan])
     fn reports_parse_error_on_invalid_starlark() {
         let err = migrate_source("a = command(", Path::new("workflow.star")).unwrap_err();
         assert!(matches!(err, MigrateError::Compile(_)), "{err:?}");
+    }
+
+    #[test]
+    fn surface_migration_preserves_comments_and_avoids_bound_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        std::fs::write(dir.path().join("summary.md.j2"), "Run: {{ verdict }}").unwrap();
+        let source = "# header\n\"\"\"Module contract.\"\"\"\nBudget = None\nItem = None\nb = budget(cost = 2)\nx = item()\nr = report(\"r\", template = \"summary.md.j2\", destination = {\"kind\": \"slack\"})\nworkflow.Playbook([r])\n";
+        let result = migrate_namespaced_and_verify(source, &file, dir.path()).unwrap();
+        assert!(
+            result
+                .source
+                .starts_with("# header\n\"\"\"Module contract.\"\"\"\nload("),
+            "{}",
+            result.source
+        );
+        assert!(result.source.contains("_crucible_Budget0 = \"Budget\""));
+        assert!(result.source.contains("_crucible_Item0 = \"Item\""));
+        assert!(result.source.contains("destination = report.Slack()"));
+        assert!(
+            !migrate_namespaced_and_verify(&result.source, &file, dir.path())
+                .unwrap()
+                .changed()
+        );
+        for source in [
+            "def budget(**args):\n    return args\nb = budget(cost = 2)\n",
+            "load(\"lib.star\", \"item\")\nx = item()\n",
+            "def f(report):\n    return task.Report(\"r\", destination = {\"kind\": \"slack\"})\n",
+            "r = task.Report(\"r\", template = \"summary.md.j2\", destination = {\"kind\": \"slack\", # preserve\n})\n",
+            "r = task.Report(\"r\", template = \"summary.md.j2\", destination = {\"kind\": \"slack\", \"channel\": \"x\"})\n",
+        ] {
+            assert_eq!(migrate_namespaced(source, &file).unwrap().source, source);
+        }
+        let source = "budget(cost = 1)\nr = task.Report(\"r\", template = \"summary.md.j2\", destination = report.Slack())\nworkflow.Playbook([r])\n";
+        assert!(migrate_namespaced_and_verify(source, &file, dir.path()).is_ok());
+        let source = format!("\"\"\"contract\"\"\"; {source}");
+        assert!(migrate_namespaced_and_verify(&source, &file, dir.path()).is_ok());
     }
 }

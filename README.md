@@ -510,7 +510,12 @@ optional dependencies in routed lanes. Declared fields win collisions: if a task
 `optional`, use `optional(task)`; an output named `each` supports `task.each.each(max = 4)`.
 Block results, exports, and route questions follow the same rule.
 
-Legacy helpers remain callable. To adopt namespaced constructors and value methods
+Report tasks accept `destination = report.Slack()`, selecting the operator-configured
+Slack sink without taking credentials or delivery options. Import call-specific values with
+`load("@crucible//calls", "Budget", "Item")`: `Budget(cost = 2, wall_clock = "30m")`
+bounds a child call, and `Item()` binds its mapped item.
+
+Legacy helpers and report destination dictionaries remain supported. To adopt namespaced constructors, value methods, typed destinations, and imported helpers
 with canonical IR verification:
 
 ```bash
