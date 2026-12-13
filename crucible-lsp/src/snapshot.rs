@@ -118,6 +118,9 @@ impl Snapshot {
             if word.is_empty() {
                 return None;
             }
+            if parts.len() == crucible::plan::starlark::combinators::MAX_HOPS {
+                return None;
+            }
             parts.push(self.text.slice(word.clone()).to_owned());
             cursor = word.start;
         }

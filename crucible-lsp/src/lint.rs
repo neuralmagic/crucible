@@ -198,7 +198,12 @@ impl Lints<'_> {
                 if self
                     .cx
                     .reference
-                    .resolve(Some(self.index), &call.callee, call.span.start)
+                    .resolve(
+                        Some(self.index),
+                        &call.callee,
+                        call.span.start,
+                        self.cx.lane,
+                    )
                     .is_some()
                 {
                     self.unknown_arguments(call);
@@ -238,11 +243,12 @@ impl Lints<'_> {
     }
 
     fn unknown_arguments(&mut self, call: &Call) {
-        let Some(function) =
-            self.cx
-                .reference
-                .resolve(Some(self.index), &call.callee, call.span.start)
-        else {
+        let Some(function) = self.cx.reference.resolve(
+            Some(self.index),
+            &call.callee,
+            call.span.start,
+            self.cx.lane,
+        ) else {
             return;
         };
         let known: Vec<&str> = function.kwargs.iter().map(|k| k.name).collect();

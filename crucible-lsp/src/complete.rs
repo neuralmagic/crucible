@@ -53,14 +53,6 @@ impl Completer<'_> {
             let receiver = self.snapshot.receiver_path(word.start);
             if let Some(receiver) = receiver {
                 for method in &self.reference.methods {
-                    if self
-                        .snapshot
-                        .context
-                        .lane
-                        .is_some_and(|lane| !method.lane.includes(lane))
-                    {
-                        continue;
-                    }
                     let Some((_, name)) = method.name.rsplit_once('.') else {
                         continue;
                     };
@@ -70,6 +62,7 @@ impl Completer<'_> {
                             self.snapshot.index.as_deref(),
                             &format!("{receiver}.{name}"),
                             offset,
+                            self.snapshot.context.lane,
                         )
                         .is_some()
                     {
@@ -125,8 +118,12 @@ impl Completer<'_> {
 
     /// The DSL constructor a call at `offset` reaches, unless a local binding took the name.
     fn constructor(&self, callee: &str, offset: usize) -> Option<&Function> {
-        self.reference
-            .resolve(self.snapshot.index.as_deref(), callee, offset)
+        self.reference.resolve(
+            self.snapshot.index.as_deref(),
+            callee,
+            offset,
+            self.snapshot.context.lane,
+        )
     }
 
     fn namespace_members(
@@ -1100,5 +1097,17 @@ mod tests {
             case.complete(&format!("{parsed}x = plain.|"), parsed, context, false)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn output_fields_named_after_namespaces_offer_value_methods() {
+        let case = case();
+        for field in ["task", "route", "pack", "scored", "bound", "workflow"] {
+            let parsed = format!(
+                "read = task.Command(\"read\", run = \"true\", emits = {{\"{field}\": \"list\"}})\n"
+            );
+            let names = case.labels(&format!("{parsed}x = read.{field}.|"), &parsed);
+            assert_eq!(names, ["each", "any_of", "otherwise"], "{field}");
+        }
     }
 }

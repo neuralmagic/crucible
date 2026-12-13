@@ -10,7 +10,7 @@ use starlark_syntax::syntax::uniplate::Visit;
 use crate::plan::starlark::namespaces;
 use crate::plan::workflow::WorkflowType;
 
-const MAX_HOPS: usize = 16;
+pub const MAX_HOPS: usize = 16;
 const TASKS: &[&str] = &[
     "agent", "apply", "block", "call", "command", "decide", "evaluate", "grade", "measure",
     "propose", "report", "route", "skill", "top_k", "watch",
@@ -147,6 +147,7 @@ impl Facts {
                 };
                 let fields = match namespaces::canonical(&name) {
                     "route" => self.fields(argument("questions"), true),
+                    "call" | "watch" => None,
                     "block" => {
                         let exports = self.fields(argument("exports"), false);
                         if exports.as_ref().is_none_or(|fields| !fields.is_empty()) {
@@ -354,6 +355,8 @@ workflow.Playbook([read, gate, branch, fan, join])
         assert!(result.source.contains("optional(branch)"));
         for source in [
             "t = factory()\noptional(t)\n",
+            "t = task.Call(\"t\", target = target)\noptional(t)\n",
+            "t = task.Watch(\"t\", target = target)\noptional(t)\n",
             "t = task.Command(\"t\", emits = fields)\noptional(t)\n",
             "t = task.Command(\"t\", **options)\noptional(t)\n",
             "t = task.Command(\"t\")\nt = other\noptional(t)\n",

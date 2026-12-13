@@ -59,6 +59,7 @@ enum Token {
         name: String,
         span: Range<usize>,
         dotted: bool,
+        segments: usize,
     },
     Str {
         content: String,
@@ -204,16 +205,34 @@ impl Scanner {
     fn ident(&mut self, name: String, span: Range<usize>) {
         let mut dotted = self.dotted;
         let mut name = name;
-        if dotted && let Some(Token::Ident { name: object, .. }) = &self.run_mut().last {
-            name = format!("{object}.{name}");
-            dotted = !crucible::plan::starlark::namespaces::ALIASES
-                .iter()
-                .any(|alias| alias.name == name)
-                && !name.rsplit_once('.').is_some_and(|(_, member)| {
-                    crucible::plan::starlark::combinators::Method::named(member).is_some()
-                });
+        let mut segments = 1;
+        if dotted
+            && let Some(Token::Ident {
+                name: object,
+                segments: previous,
+                ..
+            }) = &self.run_mut().last
+        {
+            if *previous < crucible::plan::starlark::combinators::MAX_HOPS {
+                segments = previous + 1;
+                name = format!("{object}.{name}");
+                dotted = !crucible::plan::starlark::namespaces::ALIASES
+                    .iter()
+                    .any(|alias| alias.name == name)
+                    && !name.rsplit_once('.').is_some_and(|(_, member)| {
+                        crucible::plan::starlark::combinators::Method::named(member).is_some()
+                    });
+            } else {
+                segments = *previous;
+                name.clear();
+            }
         }
-        self.push(Token::Ident { name, span, dotted });
+        self.push(Token::Ident {
+            name,
+            span,
+            dotted,
+            segments,
+        });
     }
 
     fn string(&mut self, span: Range<usize>, content: Range<usize>, value: String, closed: bool) {
@@ -304,6 +323,7 @@ impl Scanner {
                     name,
                     span,
                     dotted: false,
+                    ..
                 }),
                 1,
             ) => Some((name.clone(), span.clone())),
@@ -553,6 +573,21 @@ mod tests {
         assert_eq!(
             structure.frame(call).and_then(|f| f.callee.as_deref()),
             Some("agent")
+        );
+    }
+
+    #[test]
+    fn oversized_dotted_paths_are_bounded_without_restarting_as_namespaces() {
+        let source = format!(
+            "{}task.Command()\nread.items.each(max = 4)\n",
+            "a.".repeat(50_000)
+        );
+        let structure = scan(&source);
+        assert_eq!(structure.frames.len(), 2);
+        assert!(structure.frames[0].callee.is_none());
+        assert_eq!(
+            structure.frames[1].callee.as_deref(),
+            Some("read.items.each")
         );
     }
 }

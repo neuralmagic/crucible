@@ -604,7 +604,8 @@ fn invoke_method<'v>(
             reference,
             declared,
         } => {
-            let error = if reference.field.0 == "optional"
+            let error = if methods.lane != WorkflowType::Autoresearch
+                && reference.field.0 == "optional"
                 && matches!(
                     declared.field("optional"),
                     crate::plan::ir::Declared::Typed(_) | crate::plan::ir::Declared::Untyped

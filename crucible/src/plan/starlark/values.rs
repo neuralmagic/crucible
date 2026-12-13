@@ -1148,4 +1148,14 @@ workflow.Playbook([seed, gate, fan])
                 .canonical_json,
         );
     }
+
+    #[test]
+    fn autoresearch_collision_errors_do_not_suggest_routed_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        let source = "x = task.Command(\"x\", run = \"true\", emits = [\"optional\"])\nx.optional()\nworkflow.Autoresearch([x])\n";
+        let error = crate::errors::report(&compile_source(source, &file, dir.path()).unwrap_err());
+        assert!(error.contains("not callable"), "{error}");
+        assert!(!error.contains("use optional"), "{error}");
+    }
 }

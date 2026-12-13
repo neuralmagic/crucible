@@ -1651,4 +1651,40 @@ workflow(type = "playbook", tasks = [push, w], result = w)
         .unwrap_err();
         assert!(untimed.contains("timeout"), "{untimed}");
     }
+
+    #[test]
+    fn method_migration_preserves_optional_outputs_in_a_call_interface() {
+        let pack = pack(false);
+        let mut interface = interface();
+        interface.result.push(EmitWire {
+            field: "optional".into(),
+            ty: Some(FieldType::List),
+        });
+        let lock_path = pack.path().join(LOCK_FILE);
+        let mut lock = CallsLock::parse(&std::fs::read_to_string(&lock_path).unwrap()).unwrap();
+        let alias = CallAlias::parse("triage").unwrap();
+        let pin = lock.calls[&alias].pin.clone();
+        lock.calls
+            .insert(alias, LockedCall::new(pin, interface).unwrap());
+        std::fs::write(lock_path, lock.render().unwrap()).unwrap();
+        let source = r#"load("@crucible//calls", "playbook")
+target = playbook("triage")
+seed = task.Command("seed", run = "true", emits = {"ready": "boolean"})
+gate = task.Route("gate", decider = route.Output(seed), questions = {"ready": route.Noul(ask = "ready?", drop = ["no", "uncertain"])})
+sub = task.Call("sub", target = target, params = {"repo": "acme/app"}, when = gate.ready.any_of("yes"))
+end = task.Command("end", run = "true", depends_on = [optional(sub)])
+workflow.Playbook([seed, gate, sub, end])
+"#;
+        let migration = crate::plan::starlark::migrate::migrate_namespaced_and_verify(
+            source,
+            &pack.path().join("workflow.star"),
+            pack.path(),
+        )
+        .unwrap();
+        assert!(
+            migration.source.contains("optional(sub)"),
+            "{}",
+            migration.source
+        );
+    }
 }

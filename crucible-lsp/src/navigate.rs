@@ -74,6 +74,7 @@ impl Navigator<'_> {
                     snapshot.index.as_deref(),
                     &format!("{receiver}.{name}"),
                     offset,
+                    snapshot.context.lane,
                 )
             {
                 return Some((docs::function_markdown(function), word));
@@ -92,14 +93,19 @@ impl Navigator<'_> {
                 .iter()
                 .any(|slot| slot.key.as_ref().is_some_and(|key| key.span == word))
             && let Some(callee) = frame.callee.as_deref()
-            && let Some(function) = self.reference.resolve(index, callee, offset)
+            && let Some(function) =
+                self.reference
+                    .resolve(index, callee, offset, snapshot.context.lane)
             && let Some(kwarg) = function.kwargs.iter().find(|k| k.name == name)
         {
             return Some((docs::kwarg_markdown(function, kwarg), word));
         }
         if let Some(function) = binding
             .is_some()
-            .then(|| self.reference.resolve(index, name, offset))
+            .then(|| {
+                self.reference
+                    .resolve(index, name, offset, snapshot.context.lane)
+            })
             .flatten()
         {
             return Some((docs::function_markdown(function), word));

@@ -79,8 +79,11 @@ impl Reference {
         index: Option<&crate::index::Index>,
         callee: &str,
         offset: usize,
+        lane: Option<WorkflowType>,
     ) -> Option<&Function> {
-        if let Some(method) = index.and_then(|index| index.methods.method(callee, index.lane)) {
+        if let Some(method) =
+            index.and_then(|index| index.methods.method(callee, lane.or(index.lane)))
+        {
             return self.methods.iter().find(|function| {
                 function
                     .name
@@ -351,5 +354,34 @@ mod tests {
         );
         assert!(reference.builtin("len").is_some_and(|doc| !doc.is_empty()));
         assert!(reference.builtin("agent").is_none());
+    }
+
+    #[test]
+    fn inherited_lanes_control_optional_method_resolution() {
+        let source = "plain = task.Command(\"plain\", run = \"true\")\nx = plain.optional()\n";
+        let module = crate::check::parse(source, std::path::Path::new("helper.star")).unwrap();
+        let index = crate::index::Index::build(&module);
+        assert_eq!(index.lane, None);
+        let reference = Reference::new();
+        assert!(
+            reference
+                .resolve(
+                    Some(&index),
+                    "plain.optional",
+                    source.len(),
+                    Some(WorkflowType::Autoresearch)
+                )
+                .is_none()
+        );
+        assert!(
+            reference
+                .resolve(
+                    Some(&index),
+                    "plain.optional",
+                    source.len(),
+                    Some(WorkflowType::Playbook)
+                )
+                .is_some()
+        );
     }
 }
