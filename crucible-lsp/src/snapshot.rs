@@ -18,6 +18,7 @@ use crate::text::Text;
 pub struct PackContext {
     pub pack: Option<Pack>,
     pub lane: Option<WorkflowType>,
+    pub edition: Option<crucible::manifest::edition::Edition>,
     pub entry: Option<PathBuf>,
     pub params: Vec<ParamSpec>,
     pub param_decls: Vec<ParamDecl>,

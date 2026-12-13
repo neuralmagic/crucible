@@ -224,7 +224,6 @@ impl Resolver<'_> {
     /// Resolve the module's own loads, evaluate it, and freeze it.
     fn evaluate(&mut self, ast: AstModule, root: Root) -> Result<FrozenModule> {
         self.resolve_all(&ast, &root)?;
-        let idents = idents::scan(&ast, self.lane);
         let edition = self
             .state
             .context_mut()
@@ -232,6 +231,10 @@ impl Resolver<'_> {
             .get(&root)
             .copied()
             .ok_or_else(|| CompileError::EditionRootMissing { root: root.clone() })?;
+        if edition == Edition::Three {
+            crate::plan::starlark::migrate::validate_edition_three(&ast, self.lane)?;
+        }
+        let idents = idents::scan(&ast, self.lane, edition);
         let globals = self
             .globals
             .entry(edition)

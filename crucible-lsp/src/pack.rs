@@ -29,14 +29,72 @@ pub struct Candidate {
 }
 
 impl Pack {
-    /// The nearest directory at or above the file holding a crucible.toml.
     pub fn of(file: &Path) -> Option<Pack> {
-        file.parent()?
+        let candidates: Vec<_> = file
+            .parent()?
             .ancestors()
-            .find(|dir| dir.join(MANIFEST).is_file())
-            .map(|dir| Pack {
-                dir: dir.to_path_buf(),
+            .filter(|dir| dir.join(MANIFEST).is_file())
+            .collect();
+        let owner = candidates
+            .iter()
+            .copied()
+            .find(|dir| {
+                std::fs::read_to_string(dir.join(MANIFEST))
+                    .ok()
+                    .and_then(|text| text.parse::<toml::Table>().ok())
+                    .is_some_and(|manifest| {
+                        manifest
+                            .get("deps")
+                            .and_then(toml::Value::as_table)
+                            .is_some_and(|deps| {
+                                deps.keys()
+                                    .any(|name| file.starts_with(dir.join("deps").join(name)))
+                            })
+                    })
             })
+            .or_else(|| {
+                candidates.iter().copied().find(|dir| {
+                    std::fs::read_to_string(dir.join(MANIFEST))
+                        .ok()
+                        .and_then(|text| text.parse::<toml::Table>().ok())
+                        .is_some_and(|manifest| {
+                            manifest
+                                .get("workflow")
+                                .and_then(toml::Value::as_table)
+                                .is_some_and(|workflow| workflow.get("file").is_some())
+                        })
+                })
+            })
+            .or_else(|| candidates.first().copied());
+        owner.map(|dir| Pack {
+            dir: dir.to_path_buf(),
+        })
+    }
+
+    pub fn source_edition(
+        &self,
+        file: &Path,
+        read: &dyn Fn(&Path) -> Option<String>,
+    ) -> Option<crucible::manifest::edition::Edition> {
+        let mut root = self.dir.clone();
+        if let Some(text) = read(&self.dir.join(MANIFEST)) {
+            let table: toml::Table = text.parse().ok()?;
+            if let Some(deps) = table.get("deps").and_then(toml::Value::as_table) {
+                for name in deps.keys() {
+                    let library = self.dir.join("deps").join(name);
+                    if file.starts_with(&library) {
+                        root = library;
+                        break;
+                    }
+                }
+            }
+        }
+        let text = read(&root.join(MANIFEST)).unwrap_or_default();
+        let table: toml::Table = text.parse().ok()?;
+        match table.get("edition") {
+            None => Some(crucible::manifest::edition::Edition::One),
+            Some(value) => crucible::manifest::edition::Edition::try_from(value.as_integer()?).ok(),
+        }
     }
 
     /// A workflow source with no manifest above it is its own pack, as `crucible plan
@@ -48,7 +106,18 @@ impl Pack {
     }
 
     pub fn entry(&self) -> PathBuf {
-        self.dir.join(ENTRY)
+        std::fs::read_to_string(self.dir.join(MANIFEST))
+            .ok()
+            .and_then(|text| text.parse::<toml::Table>().ok())
+            .and_then(|table| {
+                table
+                    .get("workflow")?
+                    .get("file")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .and_then(|file| self.resolve(&file))
+            .unwrap_or_else(|| self.dir.join(ENTRY))
     }
 
     /// The `[agent.sandbox.<name>]` tables the manifest declares; `None` without a readable one.

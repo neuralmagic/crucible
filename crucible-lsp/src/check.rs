@@ -105,8 +105,8 @@ pub fn parse(source: &str, path: &Path) -> Result<AstModule, Finding> {
 }
 
 pub fn compile(entry: &Path, source: &str) -> BTreeMap<PathBuf, Vec<Finding>> {
-    let pack_dir = entry.parent().unwrap_or(Path::new("."));
-    let checked = check_source_with(source, entry, pack_dir, &placeholders(source, entry));
+    let pack = crate::pack::Pack::of(entry).unwrap_or_else(|| crate::pack::Pack::standalone(entry));
+    let checked = check_source_with(source, entry, &pack.dir, &placeholders(source, entry));
     let mut out = match &checked.outcome {
         Ok(_) => BTreeMap::new(),
         Err(error) => findings(error, entry),
@@ -365,5 +365,28 @@ mod tests {
         assert!(overlaps(&r(0, 0, 0, 5), &r(0, 5, 0, 9)));
         assert!(overlaps(&r(0, 0, 2, 0), &r(1, 3, 1, 4)));
         assert!(!overlaps(&r(0, 0, 0, 4), &r(0, 5, 0, 9)));
+    }
+
+    #[test]
+    fn a_nested_entry_uses_the_pack_edition_for_compile_diagnostics() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("nested")).unwrap();
+        std::fs::write(
+            root.path().join("crucible.toml"),
+            "edition = 3\n[workflow]\nfile = \"nested/main.star\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("nested/crucible.toml"), "edition = 1\n").unwrap();
+        let entry = root.path().join("nested/main.star");
+        let source = "a = command(\"a\", run = \"true\")\nworkflow.Playbook([a])\n";
+        let findings = compile(&entry, source);
+        assert!(
+            findings.values().flatten().any(|finding| finding
+                .message
+                .contains("unavailable in edition 3")
+                && finding.message.contains("task.Command")),
+            "{findings:?}"
+        );
+        assert!(compile(&entry, &source.replace("command(", "task.Command(")).is_empty());
     }
 }

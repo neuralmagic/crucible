@@ -14,12 +14,21 @@ pub struct Rewrite {
     pub edits: Vec<(Range<usize>, String)>,
 }
 
-pub fn rewrites(index: &Index, source: &str, reference: &Reference) -> Vec<Rewrite> {
+pub fn rewrites(
+    index: &Index,
+    source: &str,
+    reference: &Reference,
+    edition: Option<crucible::manifest::edition::Edition>,
+) -> Vec<Rewrite> {
     index
         .calls
         .iter()
         .filter(|call| {
             reference.function(&call.callee).is_some()
+                && (edition != Some(crucible::manifest::edition::Edition::Three)
+                    || ["task", "route", "bound"]
+                        .iter()
+                        .all(|namespace| index.resolve(namespace, call.span.start).is_none()))
                 && index
                     .resolve(
                         crucible::plan::starlark::namespaces::root(&call.callee),
@@ -28,7 +37,11 @@ pub fn rewrites(index: &Index, source: &str, reference: &Reference) -> Vec<Rewri
                     .is_none()
         })
         .flat_map(|call| {
-            let site = Site { call, source };
+            let site = Site {
+                call,
+                source,
+                edition,
+            };
             [
                 site.fanout(),
                 site.revise(),
@@ -46,9 +59,21 @@ pub fn rewrites(index: &Index, source: &str, reference: &Reference) -> Vec<Rewri
 struct Site<'a> {
     call: &'a Call,
     source: &'a str,
+    edition: Option<crucible::manifest::edition::Edition>,
 }
 
 impl Site<'_> {
+    fn helper(&self, flat: &'static str) -> &'static str {
+        if self.edition == Some(crucible::manifest::edition::Edition::Three) {
+            crucible::plan::starlark::namespaces::ALIASES
+                .iter()
+                .find(|alias| alias.target.function() == flat)
+                .map_or(flat, |alias| alias.name)
+        } else {
+            flat
+        }
+    }
+
     fn arg(&self, name: &str) -> Option<(usize, &Arg)> {
         self.call
             .args
@@ -153,9 +178,14 @@ impl Site<'_> {
         if matches!(over.value.kind, ValueKind::Call(_)) {
             return None;
         }
-        let value = format!("each({}, max = {})", self.text(over), self.text(width));
+        let value = format!(
+            "{}({}, max = {})",
+            self.helper("each"),
+            self.text(over),
+            self.text(width)
+        );
         Some(self.rewrite(
-            "over = each(..., max = N)",
+            &format!("over = {}(..., max = N)", self.helper("each")),
             (over.value.span.clone(), value),
             vec![width_at],
             &[width_at],
@@ -169,12 +199,13 @@ impl Site<'_> {
             return None;
         }
         let value = format!(
-            "send_back({}, rounds = {})",
+            "{}({}, rounds = {})",
+            self.helper("send_back"),
             self.text(tasks),
             self.text(rounds)
         );
         Some(self.rewrite(
-            "revise = send_back(..., rounds = N)",
+            &format!("revise = {}(..., rounds = N)", self.helper("send_back")),
             (tasks.value.span.clone(), value),
             vec![rounds_at],
             &[rounds_at],
@@ -195,6 +226,7 @@ impl Site<'_> {
         if matches!(threshold.value.kind, ValueKind::Call(_)) {
             return None;
         }
+        let function = self.helper(function);
         let value = format!("{function}({})", self.text(threshold));
         Some(self.rewrite(
             &format!("threshold = {function}(n)"),
@@ -255,8 +287,11 @@ impl Site<'_> {
         match (set("min_confidence"), set("source"), human) {
             (Some((at, confidence)), None, None) => {
                 let files = set("files");
-                let mut value =
-                    format!("decider = model(min_confidence = {}", self.text(confidence));
+                let mut value = format!(
+                    "decider = {}(min_confidence = {}",
+                    self.helper("model"),
+                    self.text(confidence)
+                );
                 if let Some((_, files)) = files {
                     value.push_str(&format!(", files = {}", self.text(files)));
                 }
@@ -265,15 +300,18 @@ impl Site<'_> {
                 let mut deprecated = vec![at];
                 deprecated.extend(&removed);
                 Some(self.rewrite(
-                    "decider = model(...)",
+                    &format!("decider = {}(...)", self.helper("model")),
                     (whole(at), value),
                     removed,
                     &deprecated,
                 ))
             }
             (None, Some((at, task)), None) => Some(self.rewrite(
-                "decider = output(task)",
-                (whole(at), format!("decider = output({})", self.text(task))),
+                &format!("decider = {}(task)", self.helper("output")),
+                (
+                    whole(at),
+                    format!("decider = {}({})", self.helper("output"), self.text(task)),
+                ),
                 Vec::new(),
                 &[at],
             )),
@@ -290,8 +328,11 @@ impl Site<'_> {
                 let mut deprecated = vec![at];
                 deprecated.extend(&removed);
                 Some(self.rewrite(
-                    "decider = human(...)",
-                    (whole(at), format!("decider = human({})", inner.join(", "))),
+                    &format!("decider = {}(...)", self.helper("human")),
+                    (
+                        whole(at),
+                        format!("decider = {}({})", self.helper("human"), inner.join(", ")),
+                    ),
                     removed,
                     &deprecated,
                 ))
@@ -366,7 +407,7 @@ workflow(type = "playbook", tasks = [scan, author, gate, a, b, c, fan, review, a
     fn found(source: &str) -> Vec<Rewrite> {
         let dir = tempfile::tempdir().expect("tempdir");
         let module = parse(source, &dir.path().join("workflow.star")).expect("parses");
-        rewrites(&Index::build(&module), source, &Reference::new())
+        rewrites(&Index::build(&module), source, &Reference::new(), None)
     }
 
     fn apply(source: &str, rewrite: &Rewrite) -> String {
@@ -501,5 +542,46 @@ workflow(type = "playbook", tasks = [scan, author, gate, a, b, c, fan, review, a
         ] {
             assert_eq!(found(source), Vec::new(), "{source}");
         }
+    }
+
+    #[test]
+    fn edition_three_quick_fixes_preserve_ir_and_do_not_rewrite_user_strings() {
+        use crucible::manifest::edition::Edition;
+        use crucible::plan::starlark::{CompileRoot, compile_source_in};
+        use std::collections::BTreeMap;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        let before = "a = task.Command(\"a\", run = \"true\", emits = {\"items\": \"list\"})\nb = task.Command(\"b\", run = \"echo 'each( and model('\", over = a.items, max_fanout = 2)\nworkflow.Playbook([a, b])\n";
+        let previous = compile_source_in(
+            before,
+            &file,
+            CompileRoot {
+                directory: dir.path(),
+                edition: Edition::Two,
+            },
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let module = parse(before, &file).unwrap();
+        let fixes = rewrites(
+            &Index::build(&module),
+            before,
+            &Reference::new(),
+            Some(Edition::Three),
+        );
+        let after = apply(before, &fixes[0]);
+        assert!(after.contains("task.Each(a.items, max = 2)"), "{after}");
+        assert!(after.contains("echo 'each( and model('"), "{after}");
+        let modern = compile_source_in(
+            &after,
+            &file,
+            CompileRoot {
+                directory: dir.path(),
+                edition: Edition::Three,
+            },
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(previous.canonical_json, modern.canonical_json);
     }
 }

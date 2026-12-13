@@ -13,6 +13,7 @@ use starlark_syntax::syntax::ast::{
     ArgumentP, AssignTarget, AstArgument, AstAssignTarget, AstExpr, AstLiteral, AstStmt, Expr,
     ParameterP, Stmt,
 };
+use starlark_syntax::syntax::module::AstModuleFields;
 
 use crate::plan::starlark::{
     compile_source_with, declared_params, dialect, parse_error, placeholder,
@@ -780,7 +781,7 @@ pub fn migrate_source(source: &str, filename: &Path) -> Result<Migration, Migrat
     Err(MigrateError::DidNotConverge)
 }
 
-fn probe_params(source: &str, filename: &Path) -> BTreeMap<String, String> {
+pub(crate) fn probe_params(source: &str, filename: &Path) -> BTreeMap<String, String> {
     let Ok(schema) = declared_params(source, filename) else {
         return BTreeMap::new();
     };
@@ -851,6 +852,7 @@ pub fn migrate_namespaced(source: &str, filename: &Path) -> Result<Migration, Mi
         };
         let Some(alias) = namespaces::ALIASES.iter().find(|alias| {
             alias.name != call.written
+                && !["task.Optional", "task.Each"].contains(&alias.name)
                 && alias.target.function() == call.callee
                 && alias.target.workflow_type() == workflow_type
         }) else {
@@ -877,6 +879,213 @@ pub fn migrate_namespaced(source: &str, filename: &Path) -> Result<Migration, Mi
         },
     );
     migrate_surface(migrate_methods(migration, filename)?, filename)
+}
+
+pub fn migrate_edition_three(source: &str, filename: &Path) -> Result<Migration, MigrateError> {
+    if source.len() > crate::plan::starlark::error::MAX_SOURCE_BYTES {
+        return Err(crate::plan::starlark::error::CompileError::SourceTooLarge {
+            bytes: source.len(),
+        }
+        .into());
+    }
+    crate::plan::starlark::reject_deep_nesting(source, filename)?;
+    let mut migration = migrate_namespaced(source, filename)?;
+    let module = AstModule::parse(
+        &filename.display().to_string(),
+        migration.source.clone(),
+        &dialect(),
+    )
+    .map_err(parse_error)?;
+    let mut collected = Collected::default();
+    collect_stmt(module.statement(), &mut collected);
+    for (flat, qualified) in [("optional", "task.Optional"), ("each", "task.Each")] {
+        if !collected.shadowed.contains(flat) && !collected.shadowed.contains("task") {
+            let edits: Vec<_> = collected
+                .calls
+                .iter()
+                .filter(|call| call.written == flat)
+                .map(|call| (call.callee_span.clone(), qualified.to_owned()))
+                .collect();
+            if !edits.is_empty() {
+                migration
+                    .changes
+                    .push(format!("{flat}(...) → {qualified}(...)"));
+            }
+            migration.source = apply_edit(
+                &migration.source,
+                &Edit {
+                    title: String::new(),
+                    edits,
+                },
+            );
+        }
+    }
+    Ok(migration)
+}
+
+fn source_span(range: &Range<usize>) -> Result<Span, crate::plan::starlark::error::CompileError> {
+    let pos = |offset| {
+        u32::try_from(offset)
+            .map(starlark_syntax::codemap::Pos::new)
+            .map_err(
+                |_| crate::plan::starlark::error::CompileError::SourceTooLarge { bytes: offset },
+            )
+    };
+    Ok(Span::new(pos(range.start)?, pos(range.end)?))
+}
+
+pub(crate) fn validate_migration_arguments(
+    module: &AstModule,
+) -> Result<(), crate::plan::starlark::error::CompileError> {
+    use crate::plan::starlark::error::CompileError;
+    use starlark_syntax::syntax::ast::AstNoPayload;
+    use starlark_syntax::syntax::uniplate::Visit;
+    fn visit<'a>(
+        node: Visit<'a, AstNoPayload>,
+        module: &AstModule,
+        collected: &Collected,
+        error: &mut Option<CompileError>,
+    ) {
+        if error.is_some() {
+            return;
+        }
+        if let Visit::Expr(expression) = &node {
+            let refusal = match &expression.node {
+                Expr::Call(function, args)
+                    if args.args.iter().any(|arg| {
+                        matches!(arg.node, ArgumentP::Args(_) | ArgumentP::KwArgs(_))
+                    }) =>
+                {
+                    Some((
+                        function.span,
+                        namespaces::callee(&function.node)
+                            .unwrap_or_else(|| "indirect call".to_owned()),
+                        "expand its argument spreads explicitly",
+                    ))
+                }
+                _ => namespaces::callee(&expression.node)
+                    .filter(|name| {
+                        !collected.shadowed.contains(namespaces::root(name))
+                            && namespaces::ALIASES.iter().any(|alias| alias.name == name)
+                            && !collected
+                                .calls
+                                .iter()
+                                .any(|call| call.callee_span == byte_range(expression.span))
+                    })
+                    .map(|name| {
+                        (
+                            expression.span,
+                            name,
+                            "call the constructor directly instead of passing or aliasing it",
+                        )
+                    }),
+            };
+            if let Some((at, function, replacement)) = refusal {
+                *error = Some(CompileError::At {
+                    at: module.codemap().file_span(at),
+                    inner: Box::new(CompileError::EditionMigrationDynamic {
+                        function,
+                        replacement,
+                    }),
+                });
+                return;
+            }
+        }
+        node.visit_children(|child| visit(child, module, collected, error));
+    }
+    let mut collected = Collected::default();
+    collect_stmt(module.statement(), &mut collected);
+    for call in &collected.calls {
+        if call.callee == "report" && !collected.shadowed.contains(namespaces::root(&call.written))
+        {
+            for argument in &call.args {
+                if let Some((name, range)) = &argument.name
+                    && name == "destination"
+                    && !(matches!(&argument.value.node, Expr::Call(function, _) if namespaces::callee(&function.node).as_deref() == Some("report.Slack"))
+                        && !collected.shadowed.contains("report"))
+                {
+                    return Err(CompileError::At {
+                        at: module.codemap().file_span(source_span(range)?),
+                        inner: Box::new(CompileError::EditionMigrationDynamic {
+                            function: call.written.clone(),
+                            replacement: "use report.Slack() directly for its destination",
+                        }),
+                    });
+                }
+            }
+        }
+    }
+    let mut error = None;
+    visit(
+        Visit::Stmt(module.statement()),
+        module,
+        &collected,
+        &mut error,
+    );
+    match error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn validate_edition_three(
+    module: &AstModule,
+    lane: crate::plan::workflow::WorkflowType,
+) -> Result<(), crate::plan::starlark::error::CompileError> {
+    use crate::plan::starlark::error::CompileError;
+    let mut collected = Collected::default();
+    collect_stmt(module.statement(), &mut collected);
+    for call in &collected.calls {
+        if collected.shadowed.contains(namespaces::root(&call.written)) {
+            continue;
+        }
+        let error = if call.written == call.callee {
+            namespaces::modern_name(&call.written, lane)
+                .filter(|replacement| *replacement != call.written)
+                .map(|replacement| CompileError::EditionSyntax {
+                    syntax: call.written.clone(),
+                    replacement: namespaces::modern_replacement(replacement),
+                })
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            return Err(CompileError::At {
+                at: module.codemap().file_span(source_span(&call.callee_span)?),
+                inner: Box::new(error),
+            });
+        }
+        if !namespaces::ALIASES
+            .iter()
+            .any(|alias| alias.name == call.written)
+        {
+            continue;
+        }
+        for argument in &call.args {
+            let Some((name, range)) = &argument.name else {
+                continue;
+            };
+            let replacement = crate::plan::starlark::state::replacement(&call.callee, name)
+                .map(|(_, replacement)| replacement)
+                .or_else(|| {
+                    (call.callee == "report"
+                        && name == "destination"
+                        && matches!(argument.value.node, Expr::Dict(_)))
+                    .then_some("destination = report.Slack()")
+                });
+            if let Some(replacement) = replacement {
+                return Err(CompileError::At {
+                    at: module.codemap().file_span(source_span(range)?),
+                    inner: Box::new(CompileError::EditionArgument {
+                        function: call.callee.clone(),
+                        argument: name.clone(),
+                        replacement: namespaces::modern_replacement(replacement),
+                    }),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn migrate_surface(mut migration: Migration, filename: &Path) -> Result<Migration, MigrateError> {

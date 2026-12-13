@@ -298,6 +298,14 @@ pub(crate) struct Resolved {
 }
 
 impl CompileContext {
+    pub(crate) fn edition_at(&self, at: &FileSpan) -> Result<crate::manifest::edition::Edition> {
+        let root = self.root_of(at);
+        self.editions
+            .get(&root)
+            .copied()
+            .ok_or(CompileError::EditionRootMissing { root })
+    }
+
     pub(crate) fn root_of(&self, at: &FileSpan) -> Root {
         let file = Path::new(at.file.filename());
         self.deps

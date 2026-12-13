@@ -14,16 +14,18 @@ pub enum Edition {
     /// Host commands receive the base set, the engine's own variables for them, and what their
     /// table's `env` declares (RFC-0001:C-COMMANDS).
     Two,
+    Three,
 }
 
 impl Edition {
     /// Every edition this engine runs, oldest first.
-    pub const SUPPORTED: [Edition; 2] = [Edition::One, Edition::Two];
+    pub const SUPPORTED: [Edition; 3] = [Edition::One, Edition::Two, Edition::Three];
 
     pub fn number(self) -> i64 {
         match self {
             Edition::One => 1,
             Edition::Two => 2,
+            Edition::Three => 3,
         }
     }
 }
@@ -90,17 +92,18 @@ mod tests {
         assert_eq!(parse(""), Ok(Edition::One));
         assert_eq!(parse("edition = 1"), Ok(Edition::One));
         assert_eq!(parse("edition = 2"), Ok(Edition::Two));
+        assert_eq!(parse("edition = 3"), Ok(Edition::Three));
     }
 
     #[test]
     fn an_unknown_edition_is_refused_naming_the_editions_this_engine_supports() {
-        for (edition, written) in [(0, "edition = 0"), (3, "edition = 3"), (-2, "edition = -2")] {
+        for (edition, written) in [(0, "edition = 0"), (4, "edition = 4"), (-2, "edition = -2")] {
             assert_eq!(Edition::try_from(edition), Err(UnknownEdition { edition }));
             let error = parse(written).unwrap_err();
             assert!(
                 error.contains(&format!(
                     "edition = {edition} is not an edition this engine supports; it supports 1 \
-                     and 2"
+                     and 2 and 3"
                 )),
                 "{error}"
             );

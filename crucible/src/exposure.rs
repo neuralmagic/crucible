@@ -399,7 +399,7 @@ fn host_env(m: &Manifest) -> impl Iterator<Item = Capability> + '_ {
     host_tables(m).filter_map(|(table, env, runs)| {
         let reach = match m.edition {
             Edition::One => runs.then_some(HostReach::Inherited)?,
-            Edition::Two => {
+            Edition::Two | Edition::Three => {
                 let env = env.filter(|env| !env.is_empty())?;
                 let names = |required: bool| {
                     env.iter()

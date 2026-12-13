@@ -15,6 +15,7 @@ pub(crate) mod globals;
 pub mod idents;
 mod loader;
 pub mod migrate;
+pub mod migrate_pack;
 pub mod namespaces;
 pub mod params;
 mod passes;
@@ -522,6 +523,15 @@ pub fn compile_source_with(
     check_source_with(source, filename, pack_dir, supplied).outcome
 }
 
+pub fn compile_source_in(
+    source: &str,
+    filename: &Path,
+    root: CompileRoot<'_>,
+    supplied: &BTreeMap<String, String>,
+) -> Result<CompiledWorkflow> {
+    on_compile_stack(|| check_bound(source, filename, root, Binding::Supplied(supplied)).outcome)
+}
+
 pub fn check_file_with(
     path: &Path,
     pack_dir: &Path,
@@ -722,7 +732,10 @@ fn compile_source_here(
     )
     .map_err(parse_error)?;
     let lane = idents::declared_lane(&ast);
-    let idents = idents::scan(&ast, lane);
+    if root.edition == Edition::Three {
+        migrate::validate_edition_three(&ast, lane)?;
+    }
+    let idents = idents::scan(&ast, lane, root.edition);
     let globals = edition_globals(lane, root.edition);
     state.context_mut().deps = deps::locate(root.directory)?;
     state
@@ -906,6 +919,11 @@ fn catching_panics<T>(evaluate: impl FnOnce() -> T) -> Result<T> {
 pub fn edition_globals(lane: WorkflowType, edition: Edition) -> Globals {
     match edition {
         Edition::One | Edition::Two => lane_globals(lane),
+        Edition::Three => {
+            let mut builder = GlobalsBuilder::standard();
+            globals::register_namespaces(&mut builder, lane, edition);
+            builder.build()
+        }
     }
 }
 
@@ -919,7 +937,7 @@ pub fn lane_globals(lane: WorkflowType) -> Globals {
         WorkflowType::Custom => builder.with(globals::scored).with(globals::routed),
         WorkflowType::Autoresearch => builder.with(globals::scored),
     };
-    globals::register_namespaces(&mut builder, lane);
+    globals::register_namespaces(&mut builder, lane, Edition::One);
     builder.build()
 }
 

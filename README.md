@@ -515,7 +515,7 @@ Slack sink without taking credentials or delivery options. Import call-specific 
 `load("@crucible//calls", "Budget", "Item")`: `Budget(cost = 2, wall_clock = "30m")`
 bounds a child call, and `Item()` binds its mapped item.
 
-Legacy helpers and report destination dictionaries remain supported. To adopt namespaced constructors, value methods, typed destinations, and imported helpers
+Editions 1 and 2 retain legacy helpers and report destination dictionaries. To adopt namespaced constructors, value methods, typed destinations, and imported helpers
 with canonical IR verification:
 
 ```bash
@@ -531,9 +531,25 @@ local helper modules use the consuming pack's edition. Nested manifests do not
 change either rule. Library editions do not change the pack's workflow lane,
 host environment, secrets, or runtime authority. Invalid library editions fail
 compilation after the vendored pin is checked. Editions 1 and 2 currently share
-the same DSL surface. [Edition 3's design](docs/adr/ADR-0083.md) reserves the next
-edition for the syntax cleanup; it remains unsupported until migration and
-enforcement ship together.
+the same DSL surface. [Edition 3](docs/adr/ADR-0083.md) requires namespaced
+constructors, typed report destinations, and imported `Budget`/`Item` helpers.
+Use `task.Optional(value)` for an output-field collision, `task.Each(items, max = N)`
+for bounded literal-list fan-out, and `task.Repeat(times = N)` for repeated fan-out.
+
+To upgrade an Edition 2 pack, including its local helpers:
+
+```bash
+crucible plan migrate --file workflow.star --manifest crucible.toml --edition 3
+crucible plan migrate --file workflow.star --manifest crucible.toml --edition 3 --write
+```
+
+The first command previews verified changes. `--check` exits nonzero if changes
+remain. Verification compiles all declared entry points and variants with defaults
+and required-parameter placeholders, and requires identical canonical IR. Pinned
+libraries stay unchanged. Ambiguous argument spreads or remaining legacy syntax
+block the migration before it writes. The manifest is installed last; failed
+installation rolls back earlier replacements. Edition 1 packs must first adopt
+Edition 2 and explicitly declare their host environment.
 
 The reference does not contain two rules:
 

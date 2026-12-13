@@ -174,7 +174,7 @@ mod tests {
         let source = "load(\"@bad//helper.star\", \"value\")\nworkflow.Playbook([])\n";
         for declaration in [
             "edition = 99",
-            "edition = 3",
+            "edition = 4",
             "edition = -1",
             "edition = \"2\"",
             "edition = [",
@@ -307,7 +307,7 @@ mod tests {
         .unwrap();
         let error = crate::errors::report(&read(dir.path()).unwrap_err());
         assert!(!error.contains("secret-value"), "{error}");
-        assert!(error.contains("supports 1 and 2"), "{error}");
+        assert!(error.contains("supports 1 and 2 and 3"), "{error}");
         std::fs::write(
             &manifest,
             " ".repeat(crate::plan::starlark::error::MAX_SOURCE_BYTES + 1),
@@ -333,5 +333,101 @@ mod tests {
         std::fs::remove_file(&manifest).unwrap();
         std::fs::hard_link(outside.path(), &manifest).unwrap();
         assert!(read(dir.path()).unwrap_err().message().contains("names"));
+    }
+
+    #[test]
+    fn edition_three_preserves_graph_bytes_and_exposes_collision_safe_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        let old = "read = command(\"read\", run = \"true\", emits = {\"ready\": \"boolean\"})\ngate = route(\"gate\", decider = output(read), questions = {\"ready\": noul(ask = \"ready?\", drop = [\"no\", \"uncertain\"])})\na = command(\"a\", run = \"true\", when = gate.ready.any_of(\"yes\"), emits = [\"optional\"])\nb = command(\"b\", run = \"true\", depends_on = [optional(a)], over = repeat(times = 2))\nworkflow.Playbook([read, gate, a, b])\n";
+        let before = compile_source(old, &file, dir.path()).unwrap();
+        std::fs::write(dir.path().join("crucible.toml"), "edition = 3\n").unwrap();
+        let modern = old
+            .replace("command(", "task.Command(")
+            .replace("optional(a)", "task.Optional(a)")
+            .replace("route(", "task.Route(")
+            .replace("output(", "route.Output(")
+            .replace("noul(", "route.Noul(")
+            .replace("repeat(", "task.Repeat(");
+        let after = compile_source(&modern, &file, dir.path()).unwrap();
+        assert_eq!(before.canonical_json, after.canonical_json);
+        assert_eq!(after.workflow.edition, Edition::Three);
+        let error = compile_source(
+            &modern.replace("task.Optional(a)", "a.optional()"),
+            &file,
+            dir.path(),
+        )
+        .unwrap_err();
+        assert!(error.message().contains("task.Optional"), "{error}");
+    }
+
+    #[test]
+    fn edition_three_rejects_legacy_calls_keywords_and_dynamic_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("crucible.toml"), "edition = 3\n").unwrap();
+        let file = dir.path().join("workflow.star");
+        for (source, expected) in [
+            (
+                "a = command(\"a\", run = \"true\")\nworkflow.Playbook([a])",
+                "task.Command",
+            ),
+            (
+                "workflow(type = \"playbook\", tasks = [])",
+                "workflow.Playbook",
+            ),
+            (
+                "def unused():\n    task.Command(\"a\", max_rounds = 2)\nworkflow.Playbook([])",
+                "task.SendBack",
+            ),
+            (
+                "kw = {\"max_rounds\": 2}\na = task.Command(\"a\", run = \"true\", **kw)\nworkflow.Playbook([a])",
+                "max_rounds",
+            ),
+            (
+                "dest = {\"kind\": \"slack\"}\na = task.Report(\"a\", destination = dest)\nworkflow.Playbook([a])",
+                "report.Slack",
+            ),
+            (
+                "f = report\na = f(\"a\")\nworkflow.Playbook([a])",
+                "task.Report",
+            ),
+        ] {
+            let error = compile_source(source, &file, dir.path()).unwrap_err();
+            let report = crate::errors::report(&error);
+            assert!(report.contains(expected), "{report}");
+            assert!(report.contains("workflow.star:"), "{report}");
+        }
+    }
+
+    #[test]
+    fn deferred_library_calls_validate_arguments_in_their_defining_edition() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("deps/lib")).unwrap();
+        let helper = "def make():\n    a = task.Command(\"a\", run = \"true\")\n    kw = {\"max_rounds\": 2}\n    b = task.Command(\"b\", run = \"true\", depends_on = [a], revise = a, **kw)\n    return [a, b]\n";
+        std::fs::write(root.join("deps/lib/helper.star"), helper).unwrap();
+        let source =
+            "load(\"@lib//helper.star\", renamed = \"make\")\nworkflow.Playbook(renamed())\n";
+        pin(root, "edition = 3\n", &["lib"]);
+        let legacy = compile_source(source, &root.join("workflow.star"), root).unwrap();
+        assert_eq!(legacy.workflow.edition, Edition::Three);
+        assert_eq!(
+            legacy.source_editions[&Root::Dep("lib".parse().unwrap())],
+            Edition::One
+        );
+        std::fs::write(root.join("deps/lib/crucible.toml"), "edition = 3\n").unwrap();
+        pin(root, "edition = 1\n", &["lib"]);
+        let error = compile_source(source, &root.join("workflow.star"), root).unwrap_err();
+        let report = crate::errors::report(&error);
+        assert!(report.contains("max_rounds"), "{report}");
+        assert!(report.contains("deps/lib/helper.star:4:"), "{report}");
+        std::fs::write(
+            root.join("deps/lib/helper.star"),
+            helper.replace("revise = a, **kw", "revise = task.SendBack(a, rounds = 2)"),
+        )
+        .unwrap();
+        pin(root, "edition = 1\n", &["lib"]);
+        let modern = compile_source(source, &root.join("workflow.star"), root).unwrap();
+        assert_eq!(legacy.canonical_json, modern.canonical_json);
     }
 }

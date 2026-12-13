@@ -34,6 +34,7 @@ pub(crate) struct Idents {
     callees: BTreeSet<String>,
     bindings: BTreeSet<String>,
     lane: WorkflowType,
+    edition: crate::manifest::edition::Edition,
     /// The evaluator knows only the call site, so an unknown-kwarg error can point at the whole
     /// call and nothing narrower. A multi-line `agent(...)` then underlines fourteen lines to
     /// say one of them is misspelled. The AST knows where each argument was written.
@@ -41,9 +42,14 @@ pub(crate) struct Idents {
     helpers: BTreeMap<String, &'static str>,
 }
 
-pub(crate) fn scan(module: &AstModule, lane: WorkflowType) -> Idents {
+pub(crate) fn scan(
+    module: &AstModule,
+    lane: WorkflowType,
+    edition: crate::manifest::edition::Edition,
+) -> Idents {
     let mut idents = Idents {
         lane,
+        edition,
         ..Idents::default()
     };
     for load in module.loads() {
@@ -185,6 +191,9 @@ pub(crate) fn narrow(error: CompileError, idents: &Idents) -> CompileError {
     let (function, argument) = match inner.as_ref() {
         CompileError::UnknownArgument {
             function, argument, ..
+        }
+        | CompileError::EditionArgument {
+            function, argument, ..
         } => (Some(namespaces::canonical(function)), argument.as_str()),
         // Both come from the `session =` argument of an agent or propose call, and `session`
         // is a kwarg on nothing else, so the call site alone identifies it.
@@ -322,7 +331,23 @@ impl Idents {
             };
         }
         if self.callees.contains(name) {
-            let lane = dsl_functions(self.lane);
+            if self.edition == crate::manifest::edition::Edition::Three
+                && let Some(replacement) = namespaces::modern_name(name, self.lane)
+            {
+                return CompileError::EditionSyntax {
+                    syntax: name.to_owned(),
+                    replacement: replacement.to_owned(),
+                };
+            }
+            let lane = if self.edition == crate::manifest::edition::Edition::Three {
+                namespaces::ALIASES
+                    .iter()
+                    .filter(|alias| alias.lane.includes(self.lane))
+                    .map(|alias| alias.name)
+                    .collect()
+            } else {
+                dsl_functions(self.lane)
+            };
             let reachable = lane
                 .iter()
                 .copied()
@@ -397,7 +422,7 @@ mod tests {
     fn a_live_scope_error_still_yields_the_undefined_name() {
         let source = "candidate = 1\nmissing_name\n";
         let ast = AstModule::parse("workflow.star", source.to_owned(), &Dialect::Standard).unwrap();
-        let idents = scan(&ast, WorkflowType::default());
+        let idents = scan(&ast, WorkflowType::default(), Default::default());
         let globals: Globals = GlobalsBuilder::standard().build();
         let error = Module::with_temp_heap(|module| {
             let mut eval = Evaluator::new(&module);
@@ -419,7 +444,7 @@ mod tests {
     fn callees_are_told_apart_from_variables() {
         let source = "a = agnt(name = \"a\")\nworkflow([candidat])\n";
         let ast = AstModule::parse("workflow.star", source.to_owned(), &Dialect::Standard).unwrap();
-        let idents = scan(&ast, WorkflowType::default());
+        let idents = scan(&ast, WorkflowType::default(), Default::default());
         assert!(matches!(
             idents.undefined("agnt"),
             CompileError::UnknownFunction { .. }

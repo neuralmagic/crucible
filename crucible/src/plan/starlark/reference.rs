@@ -1222,7 +1222,8 @@ pub fn markdown() -> String {
          `crucible/src/plan/starlark/reference.rs`, not this file. -->\n\n",
     );
     out.push_str(&dialect_sentence());
-    out.push_str("\n\n## Namespaced constructors\n\nThese names work in existing editions and preserve the compiled graph and lane restrictions. `route.Model`, `route.Human`, `route.Output`, and the question constructors take the same arguments as their flat forms. `workflow.Playbook`, `workflow.Autoresearch`, and `workflow.Custom` select the lane before evaluation, accept tasks positionally or by name plus the remaining workflow options, and reject an explicit `type` argument. Legacy `route(...)` and `workflow(...)` calls remain available. `crucible plan migrate --file workflow.star --namespaces --write` adopts them after verifying canonical IR equality. Local bindings of either constructor or namespace and dynamic workflow declarations are left unchanged. The manifest edition is unchanged.\n\n| Namespaced form | Flat form | Availability |\n| --- | --- | --- |\n");
+    out.push_str("\n\n## Editions\n\nEdition 3 requires the namespaced surface, value methods, typed report destinations, and imported call helpers. Flat constructors and deprecated keyword aliases are available only in editions 1 and 2. `task.Each(items, max = N)`, `task.Optional(value)`, and `task.Repeat(times = N)` preserve literal lists, field collisions, opaque receivers, and repeated fan-out. The tables below document all supported editions; deprecated argument rows apply only to editions 1 and 2.\n\nUse `crucible plan migrate --file workflow.star --manifest crucible.toml --edition 3 --write` to migrate an Edition 2 pack after canonical-IR verification. Without `--write`, it previews changes; `--check` fails when changes remain. Edition 1 must first adopt Edition 2 host-environment declarations. Pinned libraries retain their own source editions and are never rewritten.\n");
+    out.push_str("\n\n## Namespaced constructors\n\nThese names work in existing editions and preserve the compiled graph and lane restrictions. `route.Model`, `route.Human`, `route.Output`, and the question constructors take the same arguments as their flat forms. `workflow.Playbook`, `workflow.Autoresearch`, and `workflow.Custom` select the lane before evaluation, accept tasks positionally or by name plus the remaining workflow options, and reject an explicit `type` argument. Legacy `route(...)` and `workflow(...)` calls remain available in editions 1 and 2. `crucible plan migrate --file workflow.star --namespaces --write` adopts them after verifying canonical IR equality. Local bindings of either constructor or namespace and dynamic workflow declarations are left unchanged. The manifest edition is unchanged.\n\n| Namespaced form | Flat form | Availability |\n| --- | --- | --- |\n");
     for alias in crate::plan::starlark::namespaces::ALIASES {
         let flat = match alias.target.workflow_type() {
             Some(lane) => format!(
@@ -1246,9 +1247,9 @@ pub fn markdown() -> String {
          for the normative rules, see the [implementation contract](./crucible-contract.md).\n\n",
     );
 
-    out.push_str("## Report destinations and call helpers\n\nUse `destination = report.Slack()` to select the operator-configured Slack sink. It takes no arguments and grants no endpoint, channel, credential, or payload authority. Legacy `report(...)` calls and `{\"kind\": \"slack\"}` destinations remain valid.\n\nLoad `Budget` and `Item` from `@crucible//calls`: `load(\"@crucible//calls\", \"Budget\", \"Item\")`. Use `Budget(cost = 2, wall_clock = \"30m\")` for call budgets and `Item()` for a mapped call parameter. Both support import aliases and keep the flat helpers' validation and routed-lane restrictions. Flat `budget()` and `item()` remain available in existing editions.\n\nNamespace migration also adopts simple Slack destination dictionaries and imports these helpers under unbound names. It preserves comments, skips locally overridden helpers, and leaves commented or extended destination dictionaries unchanged. Every verified rewrite must preserve canonical IR.\n\n");
+    out.push_str("## Report destinations and call helpers\n\nUse `destination = report.Slack()` to select the operator-configured Slack sink. It takes no arguments and grants no endpoint, channel, credential, or payload authority. Legacy `report(...)` calls and `{\"kind\": \"slack\"}` destinations remain valid in editions 1 and 2.\n\nLoad `Budget` and `Item` from `@crucible//calls`: `load(\"@crucible//calls\", \"Budget\", \"Item\")`. Use `Budget(cost = 2, wall_clock = \"30m\")` for call budgets and `Item()` for a mapped call parameter. Both support import aliases and keep the flat helpers' validation and routed-lane restrictions. Flat `budget()` and `item()` remain available in editions 1 and 2.\n\nNamespace migration also adopts simple Slack destination dictionaries and imports these helpers under unbound names. It preserves comments, skips locally overridden helpers, and leaves commented or extended destination dictionaries unchanged. Every verified rewrite must preserve canonical IR.\n\n");
 
-    out.push_str("## Value methods\n\n`producer.items.each(max = 4)` is equivalent to `each(producer.items, max = 4)`. The receiver must be a declared list output (including a route pick or block export); literal lists still use `each([...], max = 4)`. `branch.optional()` is equivalent to `optional(branch)` in playbook and custom lanes. Both methods take only named options, preserve all existing bounds and join checks, and produce the same IR as the flat helpers.\n\nDeclared output fields, block result/export fields, and route question names take precedence over methods. If a task declares `optional`, use `optional(task)` to mark the dependency; `task.optional` remains its output. An output named `each` remains readable and supports `task.each.each(max = 4)`. The existing `files` reservation is unchanged.\n\n`crucible plan migrate --file workflow.star --namespaces --write` also adopts these methods when the receiver and collision safety can be proven. Ambiguous bindings, dynamic output declarations, argument spreads, literal lists, and string task names retain the flat form. The rewrite must preserve canonical IR.\n\n");
+    out.push_str("## Value methods\n\n`producer.items.each(max = 4)` is equivalent to `each(producer.items, max = 4)`. The receiver must be a declared list output (including a route pick or block export); literal lists use `task.Each([...], max = 4)` in edition 3. `branch.optional()` is equivalent to `optional(branch)` in playbook and custom lanes. Both methods take only named options, preserve all existing bounds and join checks, and produce the same IR as the flat helpers.\n\nDeclared output fields, block result/export fields, and route question names take precedence over methods. If a task declares `optional`, use `task.Optional(task)` in edition 3 or `optional(task)` in earlier editions to mark the dependency; `task.optional` remains its output. An output named `each` remains readable and supports `task.each.each(max = 4)`. The existing `files` reservation is unchanged.\n\n`crucible plan migrate --file workflow.star --namespaces --write` also adopts these methods when the receiver and collision safety can be proven. Ambiguous bindings, dynamic output declarations, argument spreads, literal lists, and string task names retain the flat form. The rewrite must preserve canonical IR.\n\n");
     for method in method_functions() {
         out.push_str(&format!(
             "### `{}()`\n\n{}\n\n",
@@ -1357,12 +1358,15 @@ pub fn markdown() -> String {
 /// The same surface as data, for tooling that generates or validates a workflow source.
 pub fn json() -> serde_json::Value {
     serde_json::json!({
+        "editions": [1, 2, 3],
         "methods": method_functions().iter().map(|method| serde_json::json!({
             "name": method.name, "purpose": method.purpose, "lane": match method.lane { Lane::Common => "common", Lane::Routed => "routed", Lane::Scored => "scored", Lane::Playbook => "playbook" },
             "kwargs": method.kwargs.iter().map(|kwarg| serde_json::json!({"name": kwarg.name, "type": kwarg.ty})).collect::<Vec<_>>(),
-            "collision_policy": "declared fields and route questions take precedence; optional(task) remains available",
+            "editions": [1, 2, 3],
+            "collision_policy": "declared fields and route questions take precedence; task.Optional(value) is available in every edition",
         })).collect::<Vec<_>>(),
         "aliases": crate::plan::starlark::namespaces::ALIASES.iter().map(|alias| serde_json::json!({
+            "editions": [1, 2, 3],
             "name": alias.name, "namespace": alias.namespace, "member": alias.member, "function": alias.target.function(), "workflow_type": alias.target.workflow_type().map(crate::plan::starlark::namespaces::workflow_name),
         })).collect::<Vec<_>>(),
         "functions": functions()
@@ -1370,6 +1374,7 @@ pub fn json() -> serde_json::Value {
             .chain(namespaced_functions())
             .map(|function| serde_json::json!({
                 "name": function.name,
+                "editions": if function.name.contains('.') { vec![1, 2, 3] } else { vec![1, 2] },
                 "lane": match function.lane {
                     Lane::Common => "common",
                     Lane::Scored => "scored",
@@ -1382,6 +1387,7 @@ pub fn json() -> serde_json::Value {
                     .iter()
                     .map(|kwarg| serde_json::json!({
                         "name": kwarg.name,
+                        "editions": if function.name.contains('.') && kwarg.replaced_by.is_none() { vec![1, 2, 3] } else { vec![1, 2] },
                         "type": kwarg.ty,
                         "purpose": kwarg.purpose,
                         "replaced_by": kwarg.replaced_by,
@@ -1543,5 +1549,37 @@ mod tests {
                 row.name
             );
         }
+    }
+
+    #[test]
+    fn tooling_metadata_identifies_the_editions_of_functions_and_arguments() {
+        let metadata = crate::plan::starlark::reference::json();
+        let functions = metadata["functions"].as_array().unwrap();
+        let function = |name| {
+            functions
+                .iter()
+                .find(|function| function["name"] == name)
+                .unwrap()
+        };
+        assert_eq!(function("command")["editions"], serde_json::json!([1, 2]));
+        assert_eq!(
+            function("task.Command")["editions"],
+            serde_json::json!([1, 2, 3])
+        );
+        let arguments = function("task.Command")["kwargs"].as_array().unwrap();
+        assert_eq!(
+            arguments
+                .iter()
+                .find(|argument| argument["name"] == "max_rounds")
+                .unwrap()["editions"],
+            serde_json::json!([1, 2])
+        );
+        assert_eq!(
+            arguments
+                .iter()
+                .find(|argument| argument["name"] == "run")
+                .unwrap()["editions"],
+            serde_json::json!([1, 2, 3])
+        );
     }
 }

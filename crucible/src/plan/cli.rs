@@ -125,6 +125,8 @@ pub struct MigrationOptions {
     pub check: bool,
     pub skip_verify: bool,
     pub namespaces: bool,
+    pub edition: Option<crate::plan::starlark::migrate_pack::Target>,
+    pub manifest: Option<std::path::PathBuf>,
 }
 
 pub fn migrate_workflow(file: &Path, options: MigrationOptions) -> Result<()> {
@@ -133,7 +135,31 @@ pub fn migrate_workflow(file: &Path, options: MigrationOptions) -> Result<()> {
         check,
         skip_verify,
         namespaces,
+        edition,
+        manifest,
     } = options;
+    if edition.is_some() {
+        let manifest = manifest
+            .unwrap_or_else(|| crate::plan::starlark::parent_or_cwd(file).join("crucible.toml"));
+        let migration = crate::plan::starlark::migrate_pack::prepare(&manifest, file)?;
+        let count = migration.files().count();
+        if check && migration.changed() {
+            return Err(PendingMigrations {
+                path: manifest,
+                count,
+            }
+            .into());
+        }
+        if write {
+            migration.apply()?;
+        } else if !check {
+            for file in migration.files() {
+                println!("migrate {}", file.display());
+            }
+            println!("verified edition 3 migration: {count} file(s)");
+        }
+        return Ok(());
+    }
     let source = std::fs::read_to_string(file)
         .with_context(|| format!("reading workflow {}", file.display()))?;
     let migration = if namespaces {

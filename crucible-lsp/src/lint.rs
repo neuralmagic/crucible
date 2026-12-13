@@ -19,6 +19,7 @@ pub struct LintContext<'a> {
     pub reference: &'a Reference,
     /// The lane the pack's entry declares; `None` when there is no entry to ask.
     pub lane: Option<WorkflowType>,
+    pub edition: Option<crucible::manifest::edition::Edition>,
     pub pack: &'a Pack,
     pub sandboxes: Option<&'a BTreeSet<String>>,
     /// Every parameter the pack provably reads, or `None` when a read cannot be ruled out.
@@ -93,7 +94,7 @@ fn span(range: &Range<usize>) -> Span {
 fn starlark_lints(module: &AstModule, cx: &LintContext<'_>) -> Vec<Finding> {
     let globals = cx
         .reference
-        .globals(cx.lane.unwrap_or(WorkflowType::Custom))
+        .globals(cx.lane.unwrap_or(WorkflowType::Custom), cx.edition)
         .clone()
         .into_iter()
         .collect();
@@ -167,7 +168,10 @@ impl Lints<'_> {
     /// Only names the lane installs count.
     fn shadowed_builtins(&mut self) {
         let reference = self.cx.reference;
-        let globals = reference.globals(self.cx.lane.unwrap_or(WorkflowType::Custom));
+        let globals = reference.globals(
+            self.cx.lane.unwrap_or(WorkflowType::Custom),
+            self.cx.edition,
+        );
         let shadows: Vec<_> = self
             .index
             .bindings
@@ -203,12 +207,30 @@ impl Lints<'_> {
                         &call.callee,
                         call.span.start,
                         self.cx.lane,
+                        self.cx.edition,
                     )
                     .is_some()
                 {
                     self.unknown_arguments(call);
                 }
                 continue;
+            }
+            if self.cx.edition == Some(crucible::manifest::edition::Edition::Three)
+                && !call.callee.contains('.')
+                && let Some(replacement) = crucible::plan::starlark::namespaces::modern_name(
+                    &call.callee,
+                    self.cx.lane.unwrap_or(WorkflowType::Custom),
+                )
+            {
+                self.push(
+                    call.callee_span.clone(),
+                    DiagnosticSeverity::ERROR,
+                    "edition-syntax",
+                    format!(
+                        "`{}` is unavailable in edition 3; use {replacement}",
+                        call.callee
+                    ),
+                );
             }
             self.wrong_lane(call);
             self.unknown_arguments(call);
@@ -248,6 +270,7 @@ impl Lints<'_> {
             &call.callee,
             call.span.start,
             self.cx.lane,
+            self.cx.edition,
         ) else {
             return;
         };
@@ -305,14 +328,25 @@ impl Lints<'_> {
                 let replacement = kwarg.replaced_by?;
                 Some((
                     at.clone(),
-                    format!("`{name}` is deprecated; write `{replacement}`"),
+                    format!(
+                        "`{name}` is deprecated; write `{}`",
+                        if self.cx.edition == Some(crucible::manifest::edition::Edition::Three) {
+                            crucible::plan::starlark::namespaces::modern_replacement(replacement)
+                        } else {
+                            replacement.to_owned()
+                        }
+                    ),
                 ))
             })
             .collect();
         for (at, message) in deprecated {
             self.push(
                 at,
-                DiagnosticSeverity::WARNING,
+                if self.cx.edition == Some(crucible::manifest::edition::Edition::Three) {
+                    DiagnosticSeverity::ERROR
+                } else {
+                    DiagnosticSeverity::WARNING
+                },
                 "deprecated-argument",
                 message,
             );
@@ -569,6 +603,7 @@ mod tests {
             &LintContext {
                 reference: &fixture.reference,
                 lane: index.lane,
+                edition: None,
                 pack: &fixture.pack,
                 sandboxes: sandboxes.as_ref(),
                 param_reads: reads,

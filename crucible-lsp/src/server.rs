@@ -469,6 +469,7 @@ impl LanguageServer for Backend {
             callee,
             offset,
             snapshot.context.lane,
+            snapshot.context.edition,
         ) else {
             return Ok(None);
         };
@@ -548,8 +549,9 @@ impl LanguageServer for Backend {
         else {
             return Ok(None);
         };
+        let edition = state.docs.get(&uri).and_then(|doc| doc.context.edition);
         drop(state);
-        let actions = fix::rewrites(&index, text.as_str(), &self.reference)
+        let actions = fix::rewrites(&index, text.as_str(), &self.reference, edition)
             .into_iter()
             .filter(|rewrite| {
                 rewrite

@@ -2009,7 +2009,7 @@ mod tests {
     /// older engine never runs a newer pack under the wrong rules.
     #[test]
     fn an_unknown_edition_is_refused_at_parse() {
-        let text = "edition = 3\n[repo]\npath = \".\"\n[agent]\nbackend = \"command\"\nagent_cmd = \
+        let text = "edition = 4\n[repo]\npath = \".\"\n[agent]\nbackend = \"command\"\nagent_cmd = \
                     \"x\"\ngoal = \"g\"\n";
         let error = format!(
             "{:#}",
@@ -2019,7 +2019,7 @@ mod tests {
         );
         assert!(
             error.contains(
-                "edition = 3 is not an edition this engine supports; it supports 1 and 2"
+                "edition = 4 is not an edition this engine supports; it supports 1 and 2 and 3"
             ),
             "{error}"
         );
