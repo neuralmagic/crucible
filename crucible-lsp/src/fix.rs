@@ -20,7 +20,12 @@ pub fn rewrites(index: &Index, source: &str, reference: &Reference) -> Vec<Rewri
         .iter()
         .filter(|call| {
             reference.function(&call.callee).is_some()
-                && index.resolve(&call.callee, call.span.start).is_none()
+                && index
+                    .resolve(
+                        crucible::plan::starlark::namespaces::root(&call.callee),
+                        call.span.start,
+                    )
+                    .is_none()
         })
         .flat_map(|call| {
             let site = Site { call, source };
@@ -177,7 +182,7 @@ impl Site<'_> {
     }
 
     fn bound(&self) -> Option<Rewrite> {
-        if self.call.callee != "evaluate" {
+        if self.call.canonical() != "evaluate" {
             return None;
         }
         let (_, threshold) = self.arg("threshold")?;
@@ -238,7 +243,7 @@ impl Site<'_> {
     }
 
     fn decider(&self) -> Option<Rewrite> {
-        if self.call.callee != "route" || self.arg("decider").is_some() {
+        if self.call.canonical() != "route" || self.arg("decider").is_some() {
             return None;
         }
         let set = |name: &str| {

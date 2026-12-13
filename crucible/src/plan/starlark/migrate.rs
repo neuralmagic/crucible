@@ -10,12 +10,15 @@ use std::path::Path;
 use starlark_syntax::codemap::{Span, Spanned};
 use starlark_syntax::syntax::AstModule;
 use starlark_syntax::syntax::ast::{
-    ArgumentP, AssignTarget, AstArgument, AstExpr, AstLiteral, AstStmt, Expr, Stmt,
+    ArgumentP, AssignTarget, AstArgument, AstAssignTarget, AstExpr, AstLiteral, AstStmt, Expr,
+    ParameterP, Stmt,
 };
 
 use crate::plan::starlark::{
     compile_source_with, declared_params, dialect, parse_error, placeholder,
 };
+
+use crate::plan::starlark::namespaces;
 
 const MAX_PASSES: usize = 10_000;
 
@@ -59,6 +62,8 @@ struct CallArg {
 #[derive(Debug, Clone)]
 struct CallSite {
     callee: String,
+    written: String,
+    callee_span: Range<usize>,
     args: Vec<CallArg>,
 }
 
@@ -73,6 +78,31 @@ fn byte_range(span: Span) -> Range<usize> {
     span.begin().get() as usize..span.end().get() as usize
 }
 
+fn collect_target(target: &AstAssignTarget, out: &mut Collected) {
+    match &target.node {
+        AssignTarget::Identifier(name) => {
+            out.shadowed.insert(name.node.ident.clone());
+        }
+        AssignTarget::Tuple(items) => {
+            for item in items {
+                collect_target(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_parameters(params: &[starlark_syntax::syntax::ast::AstParameter], out: &mut Collected) {
+    for parameter in params {
+        if let Some(name) = parameter.node.ident() {
+            out.shadowed.insert(name.node.ident.clone());
+        }
+        if let ParameterP::Normal(_, _, Some(default)) = &parameter.node {
+            collect_expr(default, out);
+        }
+    }
+}
+
 fn collect_stmt(stmt: &AstStmt, out: &mut Collected) {
     match &stmt.node {
         Stmt::Statements(stmts) => {
@@ -81,21 +111,26 @@ fn collect_stmt(stmt: &AstStmt, out: &mut Collected) {
             }
         }
         Stmt::Assign(assign) => {
+            collect_target(&assign.lhs, out);
             if let AssignTarget::Identifier(ident) = &assign.lhs.node {
                 let name = ident.node.ident.clone();
                 out.shadowed.insert(name.clone());
                 if let Expr::Call(callee, _) = &assign.rhs.node
-                    && let Expr::Identifier(func) = &callee.node
-                    && func.node.ident == "route"
+                    && let Some(func) = namespaces::callee(&callee.node)
+                    && namespaces::canonical(&func) == "route"
                 {
                     out.routes.insert(name);
                 }
             }
             collect_expr(&assign.rhs, out);
         }
-        Stmt::AssignModify(_, _, rhs) => collect_expr(rhs, out),
+        Stmt::AssignModify(target, _, rhs) => {
+            collect_target(target, out);
+            collect_expr(rhs, out);
+        }
         Stmt::Def(def) => {
             out.shadowed.insert(def.name.node.ident.clone());
+            collect_parameters(&def.params, out);
             collect_stmt(&def.body, out);
         }
         Stmt::Load(load) => {
@@ -113,6 +148,7 @@ fn collect_stmt(stmt: &AstStmt, out: &mut Collected) {
             collect_stmt(&branches.1, out);
         }
         Stmt::For(for_stmt) => {
+            collect_target(&for_stmt.var, out);
             collect_expr(&for_stmt.over, out);
             collect_stmt(&for_stmt.body, out);
         }
@@ -124,10 +160,12 @@ fn collect_stmt(stmt: &AstStmt, out: &mut Collected) {
 fn collect_expr(expr: &AstExpr, out: &mut Collected) {
     match &expr.node {
         Expr::Call(callee, args) => {
-            if let Expr::Identifier(ident) = &callee.node {
+            if let Some(name) = namespaces::callee(&callee.node) {
                 let call_args = args.args.iter().filter_map(extract_arg).collect::<Vec<_>>();
                 out.calls.push(CallSite {
-                    callee: ident.node.ident.clone(),
+                    callee: namespaces::canonical(&name).to_owned(),
+                    written: name,
+                    callee_span: byte_range(callee.span),
                     args: call_args,
                 });
             }
@@ -169,13 +207,20 @@ fn collect_expr(expr: &AstExpr, out: &mut Collected) {
         Expr::Not(inner) | Expr::Minus(inner) | Expr::Plus(inner) | Expr::BitNot(inner) => {
             collect_expr(inner, out);
         }
-        Expr::Lambda(lambda) => collect_expr(&lambda.body, out),
+        Expr::Lambda(lambda) => {
+            collect_parameters(&lambda.params, out);
+            collect_expr(&lambda.body, out);
+        }
         Expr::ListComprehension(body, first, rest) => {
             collect_expr(body, out);
+            collect_target(&first.var, out);
             collect_expr(&first.over, out);
             for clause in rest {
                 match clause {
-                    starlark_syntax::syntax::ast::ClauseP::For(f) => collect_expr(&f.over, out),
+                    starlark_syntax::syntax::ast::ClauseP::For(f) => {
+                        collect_target(&f.var, out);
+                        collect_expr(&f.over, out);
+                    }
                     starlark_syntax::syntax::ast::ClauseP::If(c) => collect_expr(c, out),
                 }
             }
@@ -183,10 +228,14 @@ fn collect_expr(expr: &AstExpr, out: &mut Collected) {
         Expr::DictComprehension(kv, first, rest) => {
             collect_expr(&kv.0, out);
             collect_expr(&kv.1, out);
+            collect_target(&first.var, out);
             collect_expr(&first.over, out);
             for clause in rest {
                 match clause {
-                    starlark_syntax::syntax::ast::ClauseP::For(f) => collect_expr(&f.over, out),
+                    starlark_syntax::syntax::ast::ClauseP::For(f) => {
+                        collect_target(&f.var, out);
+                        collect_expr(&f.over, out);
+                    }
                     starlark_syntax::syntax::ast::ClauseP::If(c) => collect_expr(c, out),
                 }
             }
@@ -614,7 +663,9 @@ fn next_edit(source: &str, filename: &Path) -> Result<Option<Edit>, MigrateError
     let mut collected = Collected::default();
     collect_stmt(module.statement(), &mut collected);
     for call in &collected.calls {
-        if !is_dsl_task(&call.callee) || collected.shadowed.contains(&call.callee) {
+        if !is_dsl_task(&call.callee)
+            || collected.shadowed.contains(namespaces::root(&call.written))
+        {
             continue;
         }
         let site = Site {
@@ -674,12 +725,70 @@ fn probe_params(source: &str, filename: &Path) -> BTreeMap<String, String> {
     bound
 }
 
+pub fn migrate_namespaced(source: &str, filename: &Path) -> Result<Migration, MigrateError> {
+    let mut migration = migrate_source(source, filename)?;
+    let module = AstModule::parse(
+        &filename.display().to_string(),
+        migration.source.clone(),
+        &dialect(),
+    )
+    .map_err(parse_error)?;
+    let mut collected = Collected::default();
+    collect_stmt(module.statement(), &mut collected);
+    let lane = crate::plan::starlark::idents::declared_lane(&module);
+    let mut edits = Vec::new();
+    for call in &collected.calls {
+        if call.written != call.callee || collected.shadowed.contains(&call.callee) {
+            continue;
+        }
+        let Some(alias) = namespaces::ALIASES
+            .iter()
+            .find(|alias| alias.function == call.callee && alias.lane.includes(lane))
+        else {
+            continue;
+        };
+        if collected.shadowed.contains(alias.namespace) {
+            continue;
+        }
+        edits.push((call.callee_span.clone(), alias.name.to_owned()));
+        migration
+            .changes
+            .push(format!("{}() → {}()", call.callee, alias.name));
+    }
+    migration.source = apply_edit(
+        &migration.source,
+        &Edit {
+            title: String::new(),
+            edits,
+        },
+    );
+    Ok(migration)
+}
+
+pub fn migrate_namespaced_and_verify(
+    source: &str,
+    filename: &Path,
+    pack_dir: &Path,
+) -> Result<Migration, MigrateError> {
+    let migration = migrate_namespaced(source, filename)?;
+    verify(source, filename, pack_dir, migration)
+}
+
 pub fn migrate_and_verify(
     source: &str,
     filename: &Path,
     pack_dir: &Path,
 ) -> Result<Migration, MigrateError> {
     let migration = migrate_source(source, filename)?;
+    verify(source, filename, pack_dir, migration)
+}
+
+fn verify(
+    source: &str,
+    filename: &Path,
+    pack_dir: &Path,
+    migration: Migration,
+) -> Result<Migration, MigrateError> {
     if !migration.changed() {
         return Ok(migration);
     }

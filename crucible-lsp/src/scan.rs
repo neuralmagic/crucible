@@ -202,7 +202,24 @@ impl Scanner {
     }
 
     fn ident(&mut self, name: String, span: Range<usize>) {
-        let dotted = self.dotted;
+        let mut dotted = self.dotted;
+        let mut name = name;
+        if dotted
+            && let Some(Token::Ident {
+                name: object,
+                dotted: false,
+                ..
+            }) = &self.run_mut().last
+        {
+            let qualified = format!("{object}.{name}");
+            if crucible::plan::starlark::namespaces::ALIASES
+                .iter()
+                .any(|alias| alias.name == qualified)
+            {
+                name = qualified;
+                dotted = false;
+            }
+        }
         self.push(Token::Ident { name, span, dotted });
     }
 
@@ -408,6 +425,17 @@ mod tests {
     fn at(source: &str) -> (String, usize) {
         let offset = source.find('|').expect("cursor marker");
         (source.replacen('|', "", 1), offset)
+    }
+
+    #[test]
+    fn namespace_calls_are_recognized_without_treating_arbitrary_methods_as_constructors() {
+        let structure = scan("x = task.Command(\"x\", run = \"true\")\ny = other.Command()\n");
+        let callees: Vec<_> = structure
+            .frames
+            .iter()
+            .filter_map(|frame| frame.callee.as_deref())
+            .collect();
+        assert_eq!(callees, ["task.Command"]);
     }
 
     #[test]

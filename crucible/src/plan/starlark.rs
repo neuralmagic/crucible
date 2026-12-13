@@ -13,6 +13,7 @@ pub(crate) mod globals;
 pub mod idents;
 mod loader;
 pub mod migrate;
+pub mod namespaces;
 pub mod params;
 mod passes;
 pub mod placeholder;
@@ -845,7 +846,8 @@ fn catching_panics<T>(evaluate: impl FnOnce() -> T) -> Result<T> {
 /// they are absent, so `measure` in a playbook is an unknown name rather than a name that
 /// compiles and fails validation later.
 pub fn lane_globals(lane: WorkflowType) -> Globals {
-    let builder = GlobalsBuilder::standard().with(globals::common);
+    let mut builder = GlobalsBuilder::standard().with(globals::common);
+    namespaces::register(&mut builder, lane);
     match lane {
         WorkflowType::Playbook => builder
             .with(globals::routed)

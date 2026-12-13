@@ -25,7 +25,10 @@ fn names(rule: &str) -> BTreeSet<String> {
         .and_then(|rest| rest.split_once(')'))
         .map(|(names, _)| names)
         .expect("alternation");
-    inner.split('|').map(str::to_owned).collect()
+    inner
+        .split('|')
+        .map(|name| name.replace("\\.", "."))
+        .collect()
 }
 
 fn assert_same(rule: &str, expected: BTreeSet<String>) {

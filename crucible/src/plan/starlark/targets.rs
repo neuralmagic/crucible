@@ -27,6 +27,7 @@ use starlark_syntax::syntax::ast::{
 use starlark_syntax::syntax::uniplate::Visit;
 
 use crate::plan::starlark::error::CompileError;
+use crate::plan::starlark::namespaces;
 
 type Result<T> = std::result::Result<T, CompileError>;
 
@@ -426,8 +427,8 @@ impl Reader {
         }
         if let Visit::Expr(expression) = &node
             && let Expr::Call(function, arguments) = &expression.node
-            && let Expr::Identifier(name) = &function.node
-            && matches!(name.node.ident.as_str(), "call" | "watch")
+            && let Some(name) = namespaces::callee(&function.node)
+            && matches!(namespaces::canonical(&name), "call" | "watch")
             && let Err(error) = self.use_site(&arguments.args)
         {
             self.error = Some(error);

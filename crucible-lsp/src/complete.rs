@@ -41,6 +41,10 @@ impl Completer<'_> {
         }
         let word = self.snapshot.word_before(offset);
         if let Some(object) = self.snapshot.receiver(word.start) {
+            let members = self.namespace_members(&object, &word, offset);
+            if !members.is_empty() {
+                return members;
+            }
             let fields = self.fields(&object, &word);
             return if fields.is_empty() {
                 self.answer_methods(&object, &word)
@@ -84,6 +88,40 @@ impl Completer<'_> {
     fn constructor(&self, callee: &str, offset: usize) -> Option<&Function> {
         self.reference
             .resolve(self.snapshot.index.as_deref(), callee, offset)
+    }
+
+    fn namespace_members(
+        &self,
+        object: &str,
+        word: &Range<usize>,
+        offset: usize,
+    ) -> Vec<CompletionItem> {
+        if self
+            .snapshot
+            .index
+            .as_ref()
+            .is_some_and(|index| index.resolve(object, offset).is_some())
+        {
+            return Vec::new();
+        }
+        crucible::plan::starlark::namespaces::ALIASES
+            .iter()
+            .filter(|alias| {
+                alias.namespace == object
+                    && self
+                        .snapshot
+                        .context
+                        .lane
+                        .is_none_or(|lane| alias.lane.includes(lane))
+            })
+            .filter_map(|alias| {
+                let function = self.reference.function(alias.name)?;
+                let mut item = self.item(alias.member, CompletionItemKind::FUNCTION, word);
+                item.detail = Some(docs::signature_label(function).0);
+                item.documentation = Some(docs::function_documentation(function));
+                Some(self.snippet(item, format!("{}($0)", alias.member)))
+            })
+            .collect()
     }
 
     fn edit(&self, range: Range<usize>, new_text: String) -> Option<CompletionTextEdit> {
@@ -230,7 +268,7 @@ impl Completer<'_> {
         let Some(call) = index.emitting_call(object) else {
             return Vec::new();
         };
-        let (argument, detail) = match call.callee.as_str() {
+        let (argument, detail) = match call.canonical() {
             "route" => ("questions", format!("question of route {object}")),
             callee if TASK_CONSTRUCTORS.contains(&callee) => {
                 ("emits", format!("emitted by {object}"))
@@ -268,7 +306,7 @@ impl Completer<'_> {
             .snapshot
             .receiver(object)
             .and_then(|object| index.emitting_call(&object))
-            .and_then(|call| match call.callee.as_str() {
+            .and_then(|call| match call.canonical() {
                 "route" => call.kwarg("questions"),
                 callee if TASK_CONSTRUCTORS.contains(&callee) => call.kwarg("emits"),
                 _ => None,
@@ -309,49 +347,56 @@ impl Completer<'_> {
                 .collect()
         };
         match self.snapshot.string_slot(literal) {
-            StringSlot::Positional { callee, index: 0 } => match callee.as_str() {
-                "prompt_file" => self.paths(typed, offset, Want::File { extension: None }),
-                "schema_file" => self.paths(
-                    typed,
-                    offset,
-                    Want::File {
-                        extension: Some(".json"),
-                    },
-                ),
-                "load" => {
-                    let mut items = self.paths(
+            StringSlot::Positional { callee, index: 0 } => {
+                match crucible::plan::starlark::namespaces::canonical(&callee) {
+                    "prompt_file" => self.paths(typed, offset, Want::File { extension: None }),
+                    "schema_file" => self.paths(
                         typed,
                         offset,
                         Want::File {
-                            extension: Some(".star"),
+                            extension: Some(".json"),
                         },
-                    );
-                    items.extend(self.reference.modules.iter().map(|module| {
-                        let mut item = self.item(module.label, CompletionItemKind::MODULE, &whole);
-                        item.documentation = Some(markdown(module.purpose));
-                        item
-                    }));
-                    items
+                    ),
+                    "load" => {
+                        let mut items = self.paths(
+                            typed,
+                            offset,
+                            Want::File {
+                                extension: Some(".star"),
+                            },
+                        );
+                        items.extend(self.reference.modules.iter().map(|module| {
+                            let mut item =
+                                self.item(module.label, CompletionItemKind::MODULE, &whole);
+                            item.documentation = Some(markdown(module.purpose));
+                            item
+                        }));
+                        items
+                    }
+                    "param" => self
+                        .snapshot
+                        .context
+                        .params
+                        .iter()
+                        .map(|spec| {
+                            let mut item =
+                                self.item(&spec.name, CompletionItemKind::VARIABLE, &whole);
+                            item.detail = Some(spec.ty.as_str().to_owned());
+                            item.documentation = Some(markdown(&docs::param_markdown(spec)));
+                            item
+                        })
+                        .collect(),
+                    _ => Vec::new(),
                 }
-                "param" => self
-                    .snapshot
-                    .context
-                    .params
-                    .iter()
-                    .map(|spec| {
-                        let mut item = self.item(&spec.name, CompletionItemKind::VARIABLE, &whole);
-                        item.detail = Some(spec.ty.as_str().to_owned());
-                        item.documentation = Some(markdown(&docs::param_markdown(spec)));
-                        item
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            },
+            }
             StringSlot::Positional { callee, .. } if callee == "load" => {
                 values(self.loadable(literal, offset), CompletionItemKind::VARIABLE)
             }
             StringSlot::Positional { .. } => Vec::new(),
-            StringSlot::Kwarg { callee, name } => match (callee.as_str(), name.as_str()) {
+            StringSlot::Kwarg { callee, name } => match (
+                crucible::plan::starlark::namespaces::canonical(&callee),
+                name.as_str(),
+            ) {
                 ("report", "template") => self.paths(typed, offset, Want::File { extension: None }),
                 ("skill", "skill") => self.paths(typed, offset, Want::Skill),
                 ("agent" | "skill", "sandbox") => values(
@@ -485,7 +530,7 @@ fn type_of(index: &Index, value: &ValueKind) -> Option<String> {
         ),
         ValueKind::Call(call) => index
             .call(*call)
-            .filter(|c| c.callee == "schema_file")
+            .filter(|c| c.canonical() == "schema_file")
             .map(|_| "schema".to_owned()),
         _ => None,
     }
@@ -603,6 +648,23 @@ mod tests {
             Some(CompletionTextEdit::Edit(edit)) => edit.new_text.clone(),
             _ => String::new(),
         }
+    }
+
+    #[test]
+    fn namespaces_offer_members_arguments_and_task_outputs() {
+        let case = case();
+        let members = case.labels("task.|", "");
+        assert!(members.contains(&"Command".to_owned()), "{members:?}");
+        let kwargs = case.labels("x = task.Command(name = \"x\", |)", "");
+        assert!(kwargs.contains(&"run".to_owned()), "{kwargs:?}");
+        assert!(!kwargs.contains(&"name".to_owned()));
+        let outputs = case.labels(
+            "x = task.Command(\"x\", run = \"true\", emits = {\"items\": \"list\"})\nx.|",
+            "x = task.Command(\"x\", run = \"true\", emits = {\"items\": \"list\"})\n",
+        );
+        assert!(outputs.contains(&"items".to_owned()), "{outputs:?}");
+        let shadowed = case.labels("task = 1\ntask.|", "task = 1\n");
+        assert!(!shadowed.contains(&"Command".to_owned()));
     }
 
     #[test]

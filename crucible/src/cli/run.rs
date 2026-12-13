@@ -235,7 +235,16 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
                 write,
                 check,
                 skip_verify,
-            } => crate::plan::cli::migrate_workflow(file, *write, *check, *skip_verify),
+                namespaces,
+            } => crate::plan::cli::migrate_workflow(
+                file,
+                crate::plan::cli::MigrationOptions {
+                    write: *write,
+                    check: *check,
+                    skip_verify: *skip_verify,
+                    namespaces: *namespaces,
+                },
+            ),
             crate::cli::PlanAction::Run(run_args) => {
                 let crate::cli::PlanRunArgs {
                     file,

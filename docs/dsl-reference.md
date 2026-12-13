@@ -4,6 +4,40 @@
 
 The dialect is Starlark with assignments, `if`, `for`, comprehensions, `def`, `lambda`, `load()`, at the top level or inside a `def`. Every one of them runs at compile time: the compiled plan is a static graph, so a loop in the source unrolls into tasks rather than becoming a cycle.
 
+## Namespaced constructors
+
+These aliases work in existing editions and preserve the flat constructor's arguments, lane, and compiled graph. `crucible plan migrate --file workflow.star --namespaces --write` adopts them after verifying canonical IR equality. Local bindings of either constructor or namespace are left unchanged. The manifest edition is unchanged.
+
+| Namespaced form | Flat form | Availability |
+| --- | --- | --- |
+| `task.Agent` | `agent` | Common |
+| `task.Skill` | `skill` | Common |
+| `task.Command` | `command` | Common |
+| `task.Evaluate` | `evaluate` | Common |
+| `task.Report` | `report` | Common |
+| `task.Session` | `session` | Common |
+| `task.Defaults` | `task_defaults` | Common |
+| `task.Others` | `others` | Common |
+| `task.SendBack` | `send_back` | Common |
+| `task.Route` | `route` | Routed |
+| `task.Call` | `call` | Routed |
+| `task.Watch` | `watch` | Routed |
+| `task.Block` | `block` | Playbook |
+| `task.Loop` | `loop` | Playbook |
+| `pack.prompt` | `prompt_file` | Common |
+| `pack.schema` | `schema_file` | Common |
+| `pack.param` | `param` | Common |
+| `scored.Propose` | `propose` | Scored |
+| `scored.Apply` | `apply` | Scored |
+| `scored.Measure` | `measure` | Scored |
+| `scored.Grade` | `grade` | Scored |
+| `scored.Decide` | `decide` | Scored |
+| `scored.TopK` | `top_k` | Scored |
+| `scored.Default` | `default_autoresearch` | Scored |
+| `bound.AtLeast` | `at_least` | Common |
+| `bound.AtMost` | `at_most` | Common |
+
+
 `prompt_file()`, `schema_file()`, and `load()` are the only file access, all confined below the pack directory or a library it vendors (`@name//path`), and a loaded module cannot re-export what it loaded. The surface has no processes, network access, clock, or randomness.
 
 For what the engine does with the compiled graph, see [Work graphs](./work-graphs.md); for the normative rules, see the [implementation contract](./crucible-contract.md).
