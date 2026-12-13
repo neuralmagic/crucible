@@ -14,6 +14,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod follow;
 pub mod network;
+pub(crate) mod spotlight;
 pub mod watch;
 
 use serde_json::Value;

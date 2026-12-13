@@ -215,6 +215,7 @@ pub(crate) fn scrolled(key: &str, body: El, p: &Paint) -> El {
             stick_bottom: false,
         })
         .scroll_edge_fade(8.0)
+        .scroll_anchor()
         .child(body);
     p.k.scroll_bar(area).w_full().grow(1.0).min_h(0.0)
 }

@@ -184,9 +184,17 @@ pub(crate) fn sidebar(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
             SidebarRow::new("Playbook library")
                 .icon(&oc::GRID_PLUS)
                 .selected(app.page == crate::Page::Playbooks)
-                .on_select(|app: &mut App, _: &mut Tx| app.toggle_page(crate::Page::Playbooks))
+                .on_select(|app: &mut App, tx: &mut Tx| {
+                    tx.motion(crate::ui::motion::NAVIGATE);
+                    app.cluster_spotlight.clear_transient();
+                    app.toggle_page(crate::Page::Playbooks);
+                })
                 .build(p.k)
                 .key("nav-playbooks")
+                .children(crate::ui::motion::navigation_mark(
+                    app.page == crate::Page::Playbooks,
+                    p,
+                ))
                 .mx(8.0)
                 .mb(12.0)
         }))
@@ -225,16 +233,26 @@ fn pages_nav(app: &App, p: &Paint) -> El {
         let on = app.page.group() == Some(group);
         let (entry, key) = row_(group.id(), group.title(), glyph, on, badge);
         entry
-            .on_select(move |app: &mut App, _: &mut Tx| app.toggle_group(group))
+            .on_select(move |app: &mut App, tx: &mut Tx| {
+                tx.motion(crate::ui::motion::NAVIGATE);
+                app.cluster_spotlight.clear_transient();
+                app.toggle_group(group);
+            })
             .build(p.k)
             .key(key)
+            .children(crate::ui::motion::navigation_mark(on, p))
     };
     let page = |page: crate::Page, glyph: &'static Icon| {
         let (entry, key) = row_(page.id(), page.title(), glyph, app.page == page, 0);
         entry
-            .on_select(move |app: &mut App, _: &mut Tx| app.toggle_page(page))
+            .on_select(move |app: &mut App, tx: &mut Tx| {
+                tx.motion(crate::ui::motion::NAVIGATE);
+                app.cluster_spotlight.clear_transient();
+                app.toggle_page(page);
+            })
             .build(p.k)
             .key(key)
+            .children(crate::ui::motion::navigation_mark(app.page == page, p))
     };
     col()
         .key("pages-nav")

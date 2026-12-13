@@ -5,7 +5,7 @@
 mod fleet;
 mod hardware;
 
-use rune::{Color, El, Tx, col, el, icon, row, text};
+use rune::{Color, El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, TextInput};
 use rune_theme_opencode::icons as oc;
 
@@ -15,7 +15,7 @@ use crate::kueue::{Holder, Queue, Snapshot, Workload, short};
 use crate::ui::desk::{card, frame, heading, none, now, scrolled, stacked};
 use crate::ui::sidebar::age;
 use crate::ui::theme::hex;
-use crate::ui::{Paint, SECTION, tag, working};
+use crate::ui::{Paint, SECTION, motion, tag, working};
 
 const SERIES: [&str; 8] = [
     "#4c8dff", "#e6a23c", "#3fb68b", "#c678dd", "#e06c75", "#56b6c2", "#d19a66", "#98c379",
@@ -45,7 +45,13 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
             Button::new("All clusters")
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
-                .on_press(|app: &mut App| app.kueue_focus = None)
+                .on_press_tx(|app: &mut App, tx| {
+                    tx.motion(motion::NAVIGATE);
+                    app.cluster_spotlight.clear_transient();
+                    if let Some(context) = app.kueue_focus.take() {
+                        tx.focus(format!("clusters-open-{context}"), true);
+                    }
+                })
                 .build(p.k)
                 .key("clusters-all")
         }))
@@ -93,9 +99,9 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
             .readings
             .iter()
             .find(|reading| reading.context == *context);
-        body = body.child(cluster(context, reading, app, now, p));
+        body = body.child(motion::page(cluster(context, reading, app, now, p)));
     } else if !watched.is_empty() {
-        body = body.child(fleet::view(app, p));
+        body = body.child(motion::page(fleet::view(app, p)));
     }
     page.child(scrolled("clusters-scroll", body, p))
 }
@@ -166,7 +172,9 @@ fn cluster(context: &str, reading: Option<&Reading>, app: &App, now: i64, p: &Pa
         .label(format!("{} details", short(context)))
         .focusable(true)
         .hover(p.c.hover)
-        .on_press(move |app: &mut App| {
+        .on_press_tx(move |app: &mut App, tx| {
+            motion::hold(tx, &key);
+            app.cluster_spotlight.clear_transient();
             if !app.kueue_toggled.remove(&key) {
                 app.kueue_toggled.insert(key.clone());
             }
@@ -174,17 +182,8 @@ fn cluster(context: &str, reading: Option<&Reading>, app: &App, now: i64, p: &Pa
         .w_full()
         .gap(10.0)
         .center_y()
-        .child(
-            icon(
-                if open {
-                    &oc::CHEVRON_DOWN
-                } else {
-                    &oc::CHEVRON_RIGHT
-                },
-                12.0,
-            )
-            .color(p.c.text_faint),
-        )
+        .expanded(open)
+        .child(motion::chevron(open, 12.0, p))
         .child(
             text(short(context).to_string())
                 .font(p.display(SECTION))
@@ -216,10 +215,7 @@ fn cluster(context: &str, reading: Option<&Reading>, app: &App, now: i64, p: &Pa
                 .font(p.mono(11.0, 420.0))
                 .color(p.c.text_faint)
         }));
-    if !open {
-        return card(&format!("cluster-{context}"), head, p);
-    }
-    let body = match reading.map(|reading| &reading.snapshot) {
+    let body = open.then(|| match reading.map(|reading| &reading.snapshot) {
         None => row()
             .key("cluster-reading")
             .gap(8.0)
@@ -260,10 +256,14 @@ fn cluster(context: &str, reading: Option<&Reading>, app: &App, now: i64, p: &Pa
                         .child(queues(context, shown, snapshot, app, now, p))
                 })
         }
-    };
+    });
     card(
         &format!("cluster-{context}"),
-        col().w_full().gap(14.0).child(head).child(body),
+        col()
+            .w_full()
+            .gap(14.0)
+            .child(head)
+            .child(motion::fold(&format!("cluster-body-{context}"), body)),
         p,
     )
 }
@@ -389,15 +389,7 @@ fn node(node: Node, now: i64, p: &Paint) -> El {
             .child(el().w(p.hair).h_full().fill(p.c.border_muted))
     };
     let fold = match node.open {
-        Some(open) => icon(
-            if open {
-                &oc::CHEVRON_DOWN
-            } else {
-                &oc::CHEVRON_RIGHT
-            },
-            12.0,
-        )
-        .color(p.c.text_faint),
+        Some(open) => motion::chevron(open, 12.0, p),
         None => el().size(12.0, 12.0),
     };
     let label = text(node.label.clone())
@@ -455,7 +447,9 @@ fn node(node: Node, now: i64, p: &Paint) -> El {
             .focusable(true)
             .hover(p.c.hover)
             .radius(p.k.radius.sm)
-            .on_press(move |app: &mut App| {
+            .expanded(node.open.unwrap_or(false))
+            .on_press_tx(move |app: &mut App, tx| {
+                motion::hold(tx, &key);
                 if !app.kueue_toggled.remove(&key) {
                     app.kueue_toggled.insert(key.clone());
                 }

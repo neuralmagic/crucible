@@ -29,6 +29,7 @@ mod launch;
 mod launcher;
 mod library;
 mod log;
+mod motion;
 mod pack;
 mod palette;
 mod playbook_overview;
