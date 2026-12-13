@@ -583,7 +583,8 @@ mod tests {
         copy(&example, &pack);
         let workflow = pack.join("workflow.star");
         let good = std::fs::read_to_string(&workflow).unwrap();
-        let broken = good.replacen("draft = agent(", "draft = agent((", 1);
+        let broken = good.replacen("draft = task.Agent(", "draft = task.Agent((", 1);
+        assert_ne!(broken, good);
 
         let lsp = Lsp::spawn();
         lsp.show(&workflow, &broken);
@@ -593,7 +594,10 @@ mod tests {
             .iter()
             .find(|p| p.severity == Severity::Error)
             .unwrap();
-        let line = broken.lines().position(|l| l.contains("agent((")).unwrap();
+        let line = broken
+            .lines()
+            .position(|l| l.contains("task.Agent(("))
+            .unwrap();
         assert!(error.start.line as usize >= line, "{error:?}");
 
         lsp.show(&workflow, &good);
