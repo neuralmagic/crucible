@@ -1018,12 +1018,6 @@ fn draft_version(app: &App, p: &Paint, layer: &mut Vec<El>) -> Option<El> {
             .font(p.k.ty.small)
             .color(p.c.text_muted),
         );
-        section = section.child(
-            text("Runs the saved controller version. Local edits are not included.")
-                .font(p.k.ty.small)
-                .color(p.c.text_muted)
-                .wrap(),
-        );
     }
     if !draft.remote.branches.is_empty() && launcher.rerun.is_none() && launcher.schedule.is_none()
     {
@@ -1039,10 +1033,7 @@ fn draft_version(app: &App, p: &Paint, layer: &mut Vec<El>) -> Option<El> {
     }
     if launcher.digest.is_none() && launcher.stage != Stage::Reading {
         section = section.child(problem(
-            &format!(
-                "This branch cannot launch yet. {}",
-                draft.diagnostics.join("; ")
-            ),
+            &format!("Cannot launch: {}", draft.diagnostics.join("; ")),
             p,
         ));
     }

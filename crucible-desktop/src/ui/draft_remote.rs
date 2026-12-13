@@ -8,13 +8,8 @@ use crate::ui::{Paint, banner};
 
 pub(crate) fn view(entry: &Entry, remote: &RemoteDraft, app: &App, p: &Paint) -> El {
     let library = &app.remote.library;
-    let mut body = col().w_full().gap(8.0).key("draft-remote-setup").child(
-        row().w_full().child(
-            Button::new(if library.remote_setup_expanded {
-                "Hide remote setup"
-            } else {
-                "Remote setup"
-            })
+    let header = row().w_full().center_y().child(
+        Button::new("Remote setup")
             .variant(ButtonVariant::Ghost)
             .on_press(|app: &mut App| {
                 app.remote.library.remote_setup_expanded =
@@ -23,8 +18,31 @@ pub(crate) fn view(entry: &Entry, remote: &RemoteDraft, app: &App, p: &Paint) ->
             })
             .build(p.k)
             .key("draft-remote-toggle"),
-        ),
     );
+    #[cfg(not(target_arch = "wasm32"))]
+    let header = if entry.editable
+        && app
+            .remote
+            .working
+            .as_ref()
+            .is_none_or(|working| working.draft != entry.id)
+    {
+        header.child(row().grow(1.0)).child(
+            Button::new("Clone")
+                .variant(ButtonVariant::Outline)
+                .disabled(app.remote.draft_busy)
+                .on_press(|app: &mut App| app.pull_draft())
+                .build(p.k)
+                .key("overview-draft-pull"),
+        )
+    } else {
+        header
+    };
+    let mut body = col()
+        .w_full()
+        .gap(8.0)
+        .key("draft-remote-setup")
+        .child(header);
     if !library.remote_setup_expanded {
         return body;
     }
@@ -76,14 +94,7 @@ pub(crate) fn view(entry: &Entry, remote: &RemoteDraft, app: &App, p: &Paint) ->
             .build(p.k)
             .key("draft-remote-copy"),
     );
-    body = body.child(controls).child(
-        text(match library.remote_setup {
-            RemoteSetup::Existing => "Run inside your repository.",
-            RemoteSetup::Clone => "Create a new working copy.",
-        })
-        .font(p.k.ty.small)
-        .color(p.c.text_muted),
-    );
+    body = body.child(controls);
     body.child(
         col()
             .w_full()
@@ -103,7 +114,7 @@ pub(crate) fn view(entry: &Entry, remote: &RemoteDraft, app: &App, p: &Paint) ->
             ),
     )
     .child(
-        text("When prompted: username crucible · password your controller API key.")
+        text("Username: crucible · Password: controller API key")
             .font(p.k.ty.small)
             .color(p.c.text_muted)
             .wrap(),

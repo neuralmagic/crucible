@@ -19,7 +19,7 @@ pub(crate) fn view(app: &App, p: &Paint) -> El {
             row()
                 .w_full()
                 .center_y()
-                .child(heading("Git timeline", p).grow(1.0))
+                .child(heading("History", p).grow(1.0))
                 .children(
                     timeline
                         .history
@@ -283,20 +283,12 @@ fn commit_detail(entry: &DraftHistoryEntry, app: &App, p: &Paint) -> El {
                 .color(p.c.text_base)
                 .grow(1.0),
             )
-            .child(flag(
-                if entry.schema_digest.is_some() {
-                    "Compiles"
-                } else {
-                    "Needs fixes"
-                },
-                if entry.schema_digest.is_some() {
-                    Tone::Success
-                } else {
-                    Tone::Warning
-                },
-                None,
-                p,
-            )),
+            .children(
+                entry
+                    .schema_digest
+                    .is_none()
+                    .then(|| flag("Needs fixes", Tone::Warning, None, p)),
+            ),
     );
     detail = detail.child(note(
         format!(

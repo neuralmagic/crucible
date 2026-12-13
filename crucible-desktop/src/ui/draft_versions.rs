@@ -24,31 +24,20 @@ pub(crate) fn section(entry: &Entry, overview: &Overview, app: &App, p: &Paint) 
             .center_y()
             .gap(8.0)
             .key("draft-versions-heading")
-            .child(heading("Draft versions", p).grow(1.0))
+            .child(heading("Versions", p).grow(1.0))
             .child(
-                Button::new(if expanded {
-                    "Collapse"
-                } else {
-                    "Branches & history"
-                })
-                .variant(ButtonVariant::Ghost)
-                .on_press(|app: &mut App| app.toggle_draft_versions())
-                .build(p.k)
-                .key("draft-versions-toggle"),
+                Button::new(if expanded { "Collapse" } else { "History" })
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|app: &mut App| app.toggle_draft_versions())
+                    .build(p.k)
+                    .key("draft-versions-toggle"),
             ),
     );
     let remote = match &overview.draft {
         Ok(Some(remote)) if remote.git_url.is_some() => remote,
-        Ok(_) => return section.child(note("Git-backed versions require a controller update.", p)),
+        Ok(_) => return section.child(note("Update controller to enable Git history.", p)),
         Err(error) => return section.child(banner(error, p)),
     };
-    section = section.child(
-        note(
-            "Each save keeps a version. Launch uses the controller’s copy.",
-            p,
-        )
-        .key("draft-versions-help"),
-    );
     let branches = app
         .remote
         .library
@@ -71,10 +60,10 @@ pub(crate) fn section(entry: &Entry, overview: &Overview, app: &App, p: &Paint) 
             branch: branch.name.clone(),
         };
         let status = if branch.compiles {
-            "Ready to launch".to_string()
+            "Ready".to_string()
         } else {
             format!(
-                "{} compile {}",
+                "{} {}",
                 branch.diagnostics,
                 if branch.diagnostics == 1 {
                     "diagnostic"
@@ -90,13 +79,9 @@ pub(crate) fn section(entry: &Entry, overview: &Overview, app: &App, p: &Paint) 
             .flex_wrap()
             .key(format!("draft-branch-row-{}", branch.name))
             .child(
-                text(if expanded {
-                    branch.name.clone()
-                } else {
-                    "Saved on the controller".to_string()
-                })
-                .font(p.k.ty.ui)
-                .color(p.c.text_base),
+                text(branch.name.clone())
+                    .font(p.k.ty.ui)
+                    .color(p.c.text_base),
             )
             .children((expanded && branch.is_default).then(|| tag("Default", p)))
             .children(expanded.then(|| note(short_commit(&branch.commit_oid), p)))
@@ -116,9 +101,9 @@ pub(crate) fn section(entry: &Entry, overview: &Overview, app: &App, p: &Paint) 
         {
             line = line.child(
                 Button::new(if branch.compiles {
-                    if expanded { "Launch branch" } else { "Launch" }
+                    "Launch"
                 } else {
-                    "View diagnostics"
+                    "Diagnostics"
                 })
                 .variant(ButtonVariant::Outline)
                 .on_press(move |app: &mut App| app.open_launcher(target.clone()))
@@ -147,77 +132,61 @@ pub(crate) fn section(entry: &Entry, overview: &Overview, app: &App, p: &Paint) 
             .gap(8.0)
             .flex_wrap()
             .key("draft-local-copy");
-        match working {
-            None => {
-                local = local.child(note("Edit a copy on this device.", p).grow(1.0));
-                if entry.editable {
-                    local = local.child(
-                        Button::new("Get working copy")
-                            .variant(ButtonVariant::Outline)
-                            .disabled(app.remote.draft_busy)
-                            .on_press(|app: &mut App| app.pull_draft())
-                            .build(p.k)
-                            .key("overview-draft-pull"),
-                    );
-                }
-            }
-            Some(working) => {
-                let branch = working.branch.as_deref().unwrap_or("main");
-                let head = remote.branches.iter().find(|entry| entry.name == branch);
-                let state = if app.remote.working_edited {
-                    "Unsaved changes"
-                } else if head
-                    .is_some_and(|head| Some(&head.commit_oid) == working.commit_oid.as_ref())
-                {
-                    "Up to date"
-                } else {
-                    "Local and controller revisions differ"
-                };
-                local = local
-                    .child(note(
-                        if expanded {
-                            format!("This device · {branch}")
-                        } else {
-                            "This device".to_string()
-                        },
-                        p,
-                    ))
-                    .child(flag(
-                        state,
-                        if app.remote.working_edited
-                            || head.is_none_or(|head| {
-                                Some(&head.commit_oid) != working.commit_oid.as_ref()
-                            })
-                        {
-                            Tone::Warning
-                        } else {
-                            Tone::Success
-                        },
-                        None,
-                        p,
-                    ))
-                    .child(row().grow(1.0));
-                let path = working.dir.join("crucible.toml");
+        if let Some(working) = working {
+            let branch = working.branch.as_deref().unwrap_or("main");
+            let head = remote.branches.iter().find(|entry| entry.name == branch);
+            let state = if app.remote.working_edited {
+                "Unsaved changes"
+            } else if head.is_some_and(|head| Some(&head.commit_oid) == working.commit_oid.as_ref())
+            {
+                "Up to date"
+            } else {
+                "Revisions differ"
+            };
+            local = local
+                .child(note(
+                    if expanded {
+                        format!("Local · {branch}")
+                    } else {
+                        "Local".to_string()
+                    },
+                    p,
+                ))
+                .child(flag(
+                    state,
+                    if app.remote.working_edited
+                        || head.is_none_or(|head| {
+                            Some(&head.commit_oid) != working.commit_oid.as_ref()
+                        })
+                    {
+                        Tone::Warning
+                    } else {
+                        Tone::Success
+                    },
+                    None,
+                    p,
+                ))
+                .child(row().grow(1.0));
+            let path = working.dir.join("crucible.toml");
+            local = local.child(
+                Button::new("Open editor")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(move |app: &mut App| app.open_path_in_editor(&path, 1))
+                    .build(p.k)
+                    .key("overview-draft-editor"),
+            );
+            if entry.editable {
                 local = local.child(
-                    Button::new("Open editor")
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(move |app: &mut App| app.open_path_in_editor(&path, 1))
+                    Button::new("Get latest")
+                        .variant(ButtonVariant::Outline)
+                        .disabled(app.remote.draft_busy || app.remote.working_edited)
+                        .on_press(|app: &mut App| app.pull_draft())
                         .build(p.k)
-                        .key("overview-draft-editor"),
+                        .key("overview-draft-pull"),
                 );
-                if entry.editable {
-                    local = local.child(
-                        Button::new("Get latest")
-                            .variant(ButtonVariant::Outline)
-                            .disabled(app.remote.draft_busy || app.remote.working_edited)
-                            .on_press(|app: &mut App| app.pull_draft())
-                            .build(p.k)
-                            .key("overview-draft-pull"),
-                    );
-                }
             }
+            section = section.child(local);
         }
-        section = section.child(local);
         if working.is_some() && entry.editable {
             section = section.child(
                 row()
@@ -227,7 +196,7 @@ pub(crate) fn section(entry: &Entry, overview: &Overview, app: &App, p: &Paint) 
                     .key("draft-save-row")
                     .child(
                         TextInput::new(&app.run.draft_commit_msg)
-                            .placeholder("Describe your changes (optional)")
+                            .placeholder("Commit message (optional)")
                             .on_edit(|app: &mut App| &mut app.run.draft_commit_msg)
                             .build(p.k)
                             .grow(1.0)
@@ -237,7 +206,7 @@ pub(crate) fn section(entry: &Entry, overview: &Overview, app: &App, p: &Paint) 
                         Button::new(if app.remote.draft_busy {
                             "Syncing…"
                         } else {
-                            "Save to controller"
+                            "Commit & push"
                         })
                         .variant(ButtonVariant::Submit)
                         .disabled(app.remote.draft_busy)
