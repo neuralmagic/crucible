@@ -21,6 +21,7 @@ use starlark::values::{
 };
 use starlark_syntax::codemap::FileSpan;
 
+use crate::plan::diag;
 use crate::plan::ir::TaskName;
 use crate::plan::starlark::call::{BudgetValue, EnumValue, ItemValue, ParamRefValue, TargetValue};
 use crate::plan::starlark::ctor::{assemble, constructor, validated};
@@ -980,25 +981,59 @@ pub(crate) fn register_namespaces(builder: &mut GlobalsBuilder, lane: WorkflowTy
                 .iter()
                 .filter(|alias| alias.namespace == namespace && alias.lane.includes(lane))
             {
-                builder.set(alias.member, Constructor(alias.function));
+                builder.set(alias.member, Constructor(alias));
             }
         });
+    }
+    builder.set("workflow", NamespaceValue(NamespaceKind::Workflow));
+    if lane != WorkflowType::Autoresearch {
+        builder.set("route", NamespaceValue(NamespaceKind::Route));
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NamespaceKind {
+    Route,
+    Workflow,
+}
+
+impl NamespaceKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Route => "route",
+            Self::Workflow => "workflow",
+        }
     }
 }
 
 #[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
-struct Constructor(&'static str);
+struct NamespaceValue(#[allocative(skip)] NamespaceKind);
 
-starlark_simple_value!(Constructor);
+starlark_simple_value!(NamespaceValue);
 
-impl Display for Constructor {
+impl Display for NamespaceValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(self.0.name())
     }
 }
 
-#[starlark_value(type = "workflow_constructor")]
-impl<'v> StarlarkValue<'v> for Constructor {
+#[starlark_value(type = "function")]
+impl<'v> StarlarkValue<'v> for NamespaceValue {
+    fn get_attr(&self, attribute: &str, heap: Heap<'v>) -> Option<Value<'v>> {
+        namespaces::ALIASES
+            .iter()
+            .find(|alias| alias.namespace == self.0.name() && alias.member == attribute)
+            .map(|alias| heap.alloc(Constructor(alias)))
+    }
+
+    fn dir_attr(&self) -> Vec<String> {
+        namespaces::ALIASES
+            .iter()
+            .filter(|alias| alias.namespace == self.0.name())
+            .map(|alias| alias.member.to_owned())
+            .collect()
+    }
+
     fn invoke(
         &self,
         _me: Value<'v>,
@@ -1013,6 +1048,78 @@ impl<'v> StarlarkValue<'v> for Constructor {
             .into_iter()
             .map(|(name, value)| (name.as_str().to_owned(), value))
             .collect();
-        dispatch(self.0, positional, named, eval)
+        dispatch(self.0.name(), positional, named, eval)
+    }
+}
+
+#[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
+struct Constructor(#[allocative(skip)] &'static namespaces::Alias);
+
+starlark_simple_value!(Constructor);
+
+impl Display for Constructor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.target.function())
+    }
+}
+
+#[starlark_value(type = "workflow_constructor")]
+impl<'v> StarlarkValue<'v> for Constructor {
+    fn invoke(
+        &self,
+        _me: Value<'v>,
+        args: &Arguments<'v, '_>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        let mut positional = UnpackTuple {
+            items: args.positions(eval.heap())?.collect(),
+        };
+        let mut named: SmallMap<String, Value<'v>> = args
+            .names_map()?
+            .into_iter()
+            .map(|(name, value)| (name.as_str().to_owned(), value))
+            .collect();
+        if let namespaces::Target::Workflow(lane) = self.0.target {
+            let failure = if named.contains_key("type") {
+                Some(CompileError::FixedWorkflowType {
+                    constructor: self.0.name,
+                    lane: namespaces::workflow_name(lane),
+                })
+            } else if !positional.items.is_empty()
+                && (positional.items.len() != 1 || named.contains_key("tasks"))
+            {
+                Some(CompileError::WorkflowTasks {
+                    constructor: self.0.name,
+                })
+            } else {
+                let known = dsl::known_kwargs("workflow");
+                named
+                    .keys()
+                    .filter(|name| !known.contains(&name.as_str()))
+                    .min()
+                    .map(|unknown| CompileError::UnknownArgument {
+                        function: self.0.name.to_owned(),
+                        argument: unknown.clone(),
+                        suggestion: diag::suggest(
+                            unknown,
+                            known.iter().copied().filter(|name| *name != "type"),
+                        )
+                        .map(str::to_owned),
+                    })
+            };
+            if let Some(error) = failure {
+                let (state, at) = compile_site(eval)?;
+                state.record(located(&at, error));
+                return Ok(eval.heap().alloc(PoisonValue));
+            }
+            if let Some(tasks) = positional.items.pop() {
+                named.insert("tasks".to_owned(), tasks);
+            }
+            named.insert(
+                "type".to_owned(),
+                eval.heap().alloc(namespaces::workflow_name(lane)),
+            );
+        }
+        dispatch(self.0.target.function(), positional, named, eval)
     }
 }

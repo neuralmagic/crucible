@@ -64,6 +64,7 @@ struct CallSite {
     callee: String,
     written: String,
     callee_span: Range<usize>,
+    dynamic: bool,
     args: Vec<CallArg>,
 }
 
@@ -170,6 +171,10 @@ fn collect_expr(expr: &AstExpr, out: &mut Collected) {
                     callee: namespaces::canonical(&name).to_owned(),
                     written: name,
                     callee_span: byte_range(callee.span),
+                    dynamic: args
+                        .args
+                        .iter()
+                        .any(|arg| matches!(arg.node, ArgumentP::Args(_) | ArgumentP::KwArgs(_))),
                     args: call_args,
                 });
             }
@@ -321,6 +326,7 @@ struct Site<'a> {
     call: &'a CallSite,
     source: &'a str,
     routes: &'a BTreeSet<String>,
+    shadowed: &'a BTreeSet<String>,
 }
 
 impl<'a> Site<'a> {
@@ -349,6 +355,49 @@ impl<'a> Site<'a> {
 
     fn whole(&self, index: usize) -> Range<usize> {
         self.start(index)..self.end(index)
+    }
+
+    fn remove_workflow_type(&self, index: usize) -> Vec<(Range<usize>, String)> {
+        let mut argument = self.whole(index);
+        let comma = match next_token(self.source, argument.end) {
+            Some((at, ',')) => Some(at),
+            _ if index > 0 => next_token(self.source, self.end(index - 1))
+                .filter(|(_, token)| *token == ',')
+                .map(|(at, _)| at),
+            _ => None,
+        };
+        let mut edits = Vec::new();
+        if let Some(comma) = comma {
+            if comma >= argument.end && self.source[argument.end..comma].trim().is_empty() {
+                argument.end = comma + 1;
+            } else {
+                edits.push((comma..comma + 1, String::new()));
+            }
+        }
+        let whitespace = self.source[argument.end..]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .map(char::len_utf8)
+            .sum::<usize>();
+        argument.end += whitespace;
+        let line_start = self.source[..argument.start]
+            .rfind('\n')
+            .map_or(0, |at| at + 1);
+        if self.source[line_start..argument.start].trim().is_empty() {
+            if self.source[argument.end..].starts_with("\r\n") {
+                argument.start = line_start;
+                argument.end += 2;
+            } else if self.source[argument.end..].starts_with('\n') {
+                argument.start = line_start;
+                argument.end += 1;
+            }
+        }
+        let comments = self.source[argument.clone()]
+            .split_inclusive('\n')
+            .filter_map(|line| line.find('#').map(|at| &line[at..]))
+            .collect::<String>();
+        edits.push((argument, comments));
+        edits
     }
 
     fn removal(&self, mut removed: Vec<usize>) -> Vec<(Range<usize>, String)> {
@@ -569,7 +618,9 @@ impl<'a> Site<'a> {
         }
         if let Some((_, decider)) = self.arg("decider")
             && let Expr::Call(callee, args) = &decider.value.node
-            && matches!(&callee.node, Expr::Identifier(id) if id.node.ident == "output")
+            && let Some(name) = namespaces::callee(&callee.node)
+            && namespaces::canonical(&name) == "output"
+            && !self.shadowed.contains(namespaces::root(&name))
         {
             let task_expr = args.args.iter().find_map(|a| match &a.node {
                 ArgumentP::Positional(v) => Some(v),
@@ -589,9 +640,10 @@ impl<'a> Site<'a> {
         {
             for (_, q) in entries {
                 if let Expr::Call(callee, args) = &q.node
-                    && let Expr::Identifier(func) = &callee.node
+                    && let Some(name) = namespaces::callee(&callee.node)
+                    && !self.shadowed.contains(namespaces::root(&name))
                 {
-                    let key = match func.node.ident.as_str() {
+                    let key = match namespaces::canonical(&name) {
                         "choice" => "options",
                         "pick" => "source",
                         _ => continue,
@@ -647,6 +699,20 @@ impl<'a> Site<'a> {
     }
 }
 
+fn next_token(source: &str, start: usize) -> Option<(usize, char)> {
+    let mut comment = false;
+    for (offset, character) in source[start..].char_indices() {
+        if character == '\n' {
+            comment = false;
+        } else if character == '#' {
+            comment = true;
+        } else if !comment && !character.is_whitespace() {
+            return Some((start + offset, character));
+        }
+    }
+    None
+}
+
 fn apply_edit(source: &str, edit: &Edit) -> String {
     let mut edits = edit.edits.clone();
     edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
@@ -676,6 +742,7 @@ fn next_edit(source: &str, filename: &Path) -> Result<Option<Edit>, MigrateError
             call,
             source,
             routes: &collected.routes,
+            shadowed: &collected.shadowed,
         };
         if let Some(edit) = site.next_edit() {
             return Ok(Some(edit));
@@ -744,14 +811,41 @@ pub fn migrate_namespaced(source: &str, filename: &Path) -> Result<Migration, Mi
         if call.written != call.callee || collected.shadowed.contains(&call.callee) {
             continue;
         }
-        let Some(alias) = namespaces::ALIASES
-            .iter()
-            .find(|alias| alias.function == call.callee)
-        else {
+        let site = Site {
+            call,
+            source: &migration.source,
+            routes: &collected.routes,
+            shadowed: &collected.shadowed,
+        };
+        let workflow_type = if call.callee == "workflow" {
+            if call.dynamic {
+                continue;
+            }
+            let lane = match site.arg("type") {
+                Some((_, argument)) => {
+                    str_lit(&argument.value).and_then(crate::plan::workflow::WorkflowType::parse)
+                }
+                None => Some(crate::plan::workflow::WorkflowType::Autoresearch),
+            };
+            let Some(lane) = lane else {
+                continue;
+            };
+            Some(lane)
+        } else {
+            None
+        };
+        let Some(alias) = namespaces::ALIASES.iter().find(|alias| {
+            alias.target.function() == call.callee && alias.target.workflow_type() == workflow_type
+        }) else {
             continue;
         };
         if collected.shadowed.contains(alias.namespace) {
             continue;
+        }
+        if workflow_type.is_some()
+            && let Some((index, _)) = site.arg("type")
+        {
+            edits.extend(site.remove_workflow_type(index));
         }
         edits.push((call.callee_span.clone(), alias.name.to_owned()));
         migration

@@ -491,10 +491,12 @@ workflow(type = \"playbook\", tasks = [review, gate, make(param(\"repo\"))])\n";
     #[test]
     fn hover_only_resolves_namespace_members_on_bare_receivers() {
         let case = case();
-        for (source, namespace) in [
-            ("pack.prompt", true),
-            ("obj.pack.prompt", false),
-            ("obj. pack.prompt", false),
+        for (source, member, namespace) in [
+            ("pack.prompt", "prompt", true),
+            ("route.Model", "Model", true),
+            ("workflow.Playbook", "Playbook", true),
+            ("obj.pack.prompt", "prompt", false),
+            ("obj. pack.prompt", "prompt", false),
         ] {
             let snapshot = Snapshot::new(
                 Some(case.entry.clone()),
@@ -507,7 +509,7 @@ workflow(type = \"playbook\", tasks = [review, gate, make(param(\"repo\"))])\n";
                 snapshot: &snapshot,
                 read: &read,
             };
-            let hover = navigator.hover(source.rfind("prompt").unwrap());
+            let hover = navigator.hover(source.rfind(member).unwrap());
             assert_eq!(hover.is_some(), namespace, "{source}: {hover:?}");
         }
     }

@@ -475,6 +475,13 @@ pub enum CompileError {
         suggestion: Option<String>,
     },
 
+    #[error("{constructor}() accepts one task list, positionally or as tasks = [...], never both")]
+    WorkflowTasks { constructor: &'static str },
+    #[error("{constructor}() selects type = {lane:?}; omit the type argument")]
+    FixedWorkflowType {
+        constructor: &'static str,
+        lane: &'static str,
+    },
     #[error("workflow type must be `autoresearch` or `custom`, got {got:?}")]
     UnknownWorkflowType { got: String },
     #[error("workflow tasks must be a list of task constructor values")]

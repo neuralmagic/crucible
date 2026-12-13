@@ -1166,8 +1166,16 @@ pub fn namespaced_functions() -> Vec<Function> {
         .filter_map(|alias| {
             let mut function = functions()
                 .into_iter()
-                .find(|function| function.name == alias.function)?;
+                .find(|function| function.name == alias.target.function())?;
             function.name = alias.name;
+            if let Some(lane) = alias.target.workflow_type() {
+                function.kwargs.retain(|kwarg| kwarg.name != "type");
+                function.purpose = match lane {
+                    crate::plan::workflow::WorkflowType::Playbook => "Declare a playbook: one pass through the graph, with no judge.",
+                    crate::plan::workflow::WorkflowType::Autoresearch => "Declare an autoresearch graph with a candidate, application, measurement, and decision.",
+                    crate::plan::workflow::WorkflowType::Custom => "Declare an arbitrary graph that requires custom-workflow capability admission.",
+                };
+            }
             Some(function)
         })
         .collect()
@@ -1182,11 +1190,18 @@ pub fn markdown() -> String {
          `crucible/src/plan/starlark/reference.rs`, not this file. -->\n\n",
     );
     out.push_str(&dialect_sentence());
-    out.push_str("\n\n## Namespaced constructors\n\nThese aliases work in existing editions and preserve the flat constructor's arguments, lane, and compiled graph. `crucible plan migrate --file workflow.star --namespaces --write` adopts them after verifying canonical IR equality. Local bindings of either constructor or namespace are left unchanged. The manifest edition is unchanged.\n\n| Namespaced form | Flat form | Availability |\n| --- | --- | --- |\n");
+    out.push_str("\n\n## Namespaced constructors\n\nThese names work in existing editions and preserve the compiled graph and lane restrictions. `route.Model`, `route.Human`, `route.Output`, and the question constructors take the same arguments as their flat forms. `workflow.Playbook`, `workflow.Autoresearch`, and `workflow.Custom` select the lane before evaluation, accept tasks positionally or by name plus the remaining workflow options, and reject an explicit `type` argument. Legacy `route(...)` and `workflow(...)` calls remain available. `crucible plan migrate --file workflow.star --namespaces --write` adopts them after verifying canonical IR equality. Local bindings of either constructor or namespace and dynamic workflow declarations are left unchanged. The manifest edition is unchanged.\n\n| Namespaced form | Flat form | Availability |\n| --- | --- | --- |\n");
     for alias in crate::plan::starlark::namespaces::ALIASES {
+        let flat = match alias.target.workflow_type() {
+            Some(lane) => format!(
+                "workflow(type = {:?}, ...)",
+                crate::plan::starlark::namespaces::workflow_name(lane)
+            ),
+            None => alias.target.function().to_owned(),
+        };
         out.push_str(&format!(
-            "| `{}` | `{}` | {:?} |\n",
-            alias.name, alias.function, alias.lane
+            "| `{}` | `{flat}` | {:?} |\n",
+            alias.name, alias.lane
         ));
     }
 
@@ -1288,10 +1303,11 @@ pub fn markdown() -> String {
 pub fn json() -> serde_json::Value {
     serde_json::json!({
         "aliases": crate::plan::starlark::namespaces::ALIASES.iter().map(|alias| serde_json::json!({
-            "name": alias.name, "namespace": alias.namespace, "member": alias.member, "function": alias.function,
+            "name": alias.name, "namespace": alias.namespace, "member": alias.member, "function": alias.target.function(), "workflow_type": alias.target.workflow_type().map(crate::plan::starlark::namespaces::workflow_name),
         })).collect::<Vec<_>>(),
         "functions": functions()
-            .iter()
+            .into_iter()
+            .chain(namespaced_functions())
             .map(|function| serde_json::json!({
                 "name": function.name,
                 "lane": match function.lane {

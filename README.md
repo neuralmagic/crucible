@@ -494,14 +494,26 @@ crucible plan dsl-reference           # markdown
 crucible plan dsl-reference --format json
 ```
 
-Existing editions also accept `task.Command`, `task.Block`, `pack.prompt`, and the
-`scored` and `bound` namespaces. To adopt these aliases with canonical IR verification:
+Existing editions also accept the `task`, `pack`, `scored`, `bound`, `route`, and
+`workflow` namespaces. Use `task.Route` with deciders such as `route.Model` or
+`route.Human` and questions such as `route.Noul` or `route.Choice`.
+`workflow.Playbook`, `workflow.Autoresearch`, and `workflow.Custom` select the lane
+without a `type=` argument:
+
+```python
+read = task.Command("read", run = "./read.sh")
+workflow.Playbook([read], result = read)
+```
+
+Legacy `route(...)` and `workflow(...)` remain callable. To adopt the namespaced
+forms with canonical IR verification:
 
 ```bash
 crucible plan migrate --file workflow.star --namespaces --write
 ```
 
-The migration preserves local bindings and leaves the manifest edition unchanged.
+The migration preserves local bindings, leaves dynamic workflow declarations alone, and
+keeps the manifest edition unchanged.
 
 The reference does not contain two rules:
 

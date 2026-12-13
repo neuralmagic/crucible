@@ -53,7 +53,7 @@ pub(crate) fn scan(module: &AstModule, lane: WorkflowType) -> Idents {
     idents
 }
 
-/// The lane a source declares, read from `workflow(type = ...)` before the source is evaluated.
+/// The lane declared by `workflow(type = ...)` or a `workflow` namespace constructor.
 /// The lane decides which constructors exist, so it has to be known before the globals are built.
 /// An unreadable or absent declaration yields the default and the evaluator reports the real
 /// error, which keeps this pre-pass out of the business of diagnosing anything.
@@ -66,9 +66,17 @@ pub fn declared_lane(module: &AstModule) -> WorkflowType {
 fn find_lane<'a>(node: Visit<'a, AstNoPayload>, lane: &mut WorkflowType) {
     if let Visit::Expr(expression) = &node
         && let Expr::Call(function, arguments) = &expression.node
-        && let Expr::Identifier(name) = &function.node
-        && name.node.ident == "workflow"
+        && let Some(name) = namespaces::callee(&function.node)
+        && namespaces::canonical(&name) == "workflow"
     {
+        if let Some(declared) = namespaces::ALIASES
+            .iter()
+            .find(|alias| alias.name == name)
+            .and_then(|alias| alias.target.workflow_type())
+        {
+            *lane = declared;
+            return;
+        }
         for argument in arguments.args.iter() {
             if let ArgumentP::Named(key, value) = &argument.node
                 && key.node == "type"
@@ -149,12 +157,13 @@ pub(crate) fn narrow(error: CompileError, idents: &Idents) -> CompileError {
     let (function, argument) = match inner.as_ref() {
         CompileError::UnknownArgument {
             function, argument, ..
-        } => (Some(function.as_str()), argument.as_str()),
+        } => (Some(namespaces::canonical(function)), argument.as_str()),
         // Both come from the `session =` argument of an agent or propose call, and `session`
         // is a kwarg on nothing else, so the call site alone identifies it.
         CompileError::UndeclaredSession { .. } | CompileError::SessionWrongType => {
             (None, "session")
         }
+        CompileError::FixedWorkflowType { .. } => (Some("workflow"), "type"),
         CompileError::WhenNotAnAnswer => (None, "when"),
         CompileError::InvalidExecution(_) => (None, "image"),
         CompileError::StructuredExecution { argument, .. } => (None, *argument),
