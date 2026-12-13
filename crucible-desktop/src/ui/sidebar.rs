@@ -39,7 +39,23 @@ fn logo(app: &App, p: &Paint) -> El {
         .role("button")
         .label("Crucible")
         .focusable(true)
-        .on_press(|app: &mut App| app.logo.click())
+        .on_press(|app: &mut App| {
+            let candidates = match app.backend {
+                Backend::Controller => app
+                    .visible_playbooks()
+                    .iter()
+                    .map(|book| (book.id.clone(), book.verdict() == Verdict::Running))
+                    .collect::<Vec<_>>(),
+                Backend::Local => app
+                    .visible_packs()
+                    .map(|pack| (pack.name.clone(), pack.verdict == Verdict::Running))
+                    .collect(),
+            };
+            app.logo.click(&candidates);
+        })
+        .on_drawn_layout(|app: &mut App, [x, y, w, h]| {
+            app.logo.source = [x + w * 0.72, y + h * 0.35]
+        })
         .on_hover_change(|app: &mut App, on, _| {
             if on {
                 app.logo.react(crate::logo::Reaction::Hover);
@@ -181,6 +197,7 @@ pub(crate) fn sidebar(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
 
     col()
         .key("sidebar")
+        .on_drawn_layout(|app: &mut App, [x, y, _, _]| app.logo.origin = [x, y])
         .w(p.tune.sidebar)
         .h_full()
         .min_h(0.0)
@@ -221,7 +238,12 @@ pub(crate) fn sidebar(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         }))
         .children(crate::ui::about::update_notice(app, p))
         .child(account(app, source, p, layer))
-        .children(app.logo.spilling().then(|| spill(p)))
+        .children(
+            app.logo
+                .spill()
+                .filter(|_| !p.reduced_motion)
+                .map(|flight| spill(&flight, app.logo.origin)),
+        )
 }
 
 /// The controller's pages, under the playbooks. Setup pages are behind the gear.
@@ -526,6 +548,7 @@ fn pack_list(app: &App, p: &Paint) -> El {
     }
     p.k.scroll_bar(list)
         .key("packs-pane")
+        .on_drawn_layout(|app: &mut App, rect| app.logo.viewport = rect)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -729,7 +752,7 @@ fn live_rows(app: &App, rows: &[Row], now: i64, p: &Paint) -> Vec<El> {
             let mut item = SidebarRow::new(playbook.id.clone())
                 .subtitle(row_meta(playbook))
                 .height(ROW * p.k.text_scale())
-                .status(status)
+                .status(lava_status(status, &playbook.id, app, p))
                 .selected(current == Some(playbook.id.as_str()))
                 .on_select(move |app: &mut App, _: &mut Tx| app.select(Selection::playbook(&id)));
             if playbook.landed > 0 {
@@ -744,10 +767,6 @@ fn live_rows(app: &App, rows: &[Row], now: i64, p: &Paint) -> Vec<El> {
             item.build(p.k)
                 .help(tip)
                 .key(format!("live-{}", playbook.id))
-                .children(
-                    (app.logo.spilling() && playbook.verdict() == Verdict::Running)
-                        .then(|| burning(p)),
-                )
         })
         .collect()
 }
@@ -785,80 +804,115 @@ fn pack_row(app: &App, pack: &PackView, p: &Paint) -> El {
     SidebarRow::new(pack.name.clone())
         .subtitle(subtitle)
         .height(ROW * p.k.text_scale())
-        .status(verdict_status(pack.verdict, p))
+        .status(lava_status(
+            verdict_status(pack.verdict, p),
+            &pack.name,
+            app,
+            p,
+        ))
         .selected(selected)
         .on_select(move |app: &mut App, _: &mut Tx| app.select(Selection::Local(name.clone())))
         .build(p.k)
         .key(format!("pack-{}", pack.name))
-        .children((app.logo.spilling() && pack.verdict == Verdict::Running).then(|| burning(p)))
 }
 
-fn spill(p: &Paint) -> El {
-    const DRIP: &[rune::Beat] = &[
-        rune::Beat::new(0.0).opacity(0.0).translate(0.0, 0.0),
-        rune::Beat::new(0.15).opacity(0.9).translate(0.0, 6.0),
-        rune::Beat::new(2.5).opacity(0.75).translate(-70.0, 450.0),
-        rune::Beat::new(3.2).opacity(0.0).translate(-70.0, 580.0),
-    ];
+fn lava_status(status: RowStatus, key: &str, app: &App, p: &Paint) -> RowStatus {
+    let RowStatus::Other(mark) = status else {
+        return status;
+    };
+    let target = key.to_string();
+    RowStatus::Other(
+        row()
+            .size(IGNITION, IGNITION)
+            .center()
+            .on_drawn_layout(move |app: &mut App, rect| {
+                app.logo.icons.insert(target.clone(), rect);
+            })
+            .child(mark)
+            .children(
+                app.logo
+                    .fire(key)
+                    .map(|age| burning_icon(age, p.reduced_motion)),
+            ),
+    )
+}
+
+fn spill(flight: &crate::logo::Spill, origin: [f32; 2]) -> El {
     el().key("lava-spill")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .clip_soft(0.0)
         .a11y_hidden()
-        .children((0u16..9).map(|i| {
-            el().key(format!("lava-drop-{i}"))
-                .absolute(p.inset + 25.0 + f32::from(i) * 2.0, 35.0)
-                .size(3.0, 6.0 + f32::from(i % 3) * 3.0)
-                .fill(crate::ui::theme::hex(if i % 2 == 0 {
-                    "#FFB020"
-                } else {
-                    "#E8590C"
-                }))
-                .sequence(rune::Sequence::new(DRIP).delay(f64::from(i) * 0.12))
-                .a11y_hidden()
+        .children((0u16..12).filter_map(|i| {
+            let [x, y] = flight.drop(f32::from(i) * 0.035)?;
+            let side = if i == 0 { 9.0 } else { 5.0 };
+            Some(
+                el().key(format!("lava-drop-{i}"))
+                    .absolute(x - origin[0] - side / 2.0, y - origin[1] - side / 2.0)
+                    .size(side, side)
+                    .fill(crate::ui::theme::hex("#F46A18"))
+                    .child(
+                        el().absolute(1.0, 1.0)
+                            .size(side - 2.0, side - 2.0)
+                            .fill(crate::ui::theme::hex("#FFE680")),
+                    ),
+            )
         }))
 }
 
-fn burning(p: &Paint) -> El {
-    const EMBER: &[rune::Beat] = &[
-        rune::Beat::new(0.0).opacity(0.0).translate(0.0, 2.0),
-        rune::Beat::new(0.3).opacity(0.9).translate(0.0, 0.0),
-        rune::Beat::new(1.5).opacity(0.7).translate(2.0, -6.0),
-        rune::Beat::new(2.8).opacity(0.0).translate(-1.0, -14.0),
-    ];
-    const WARM: &[rune::Beat] = &[
-        rune::Beat::new(0.0).opacity(0.0),
-        rune::Beat::new(0.8).opacity(0.18),
-        rune::Beat::new(2.4).opacity(0.10),
-        rune::Beat::new(4.0).opacity(0.0),
-    ];
-    let color = crate::ui::theme::hex("#E8590C");
-    el().key("lava-row")
+fn burning_icon(age: f32, reduced: bool) -> El {
+    let fade = ((3.85 - age) / 1.1).clamp(0.0, 1.0);
+    let heat = crate::ui::theme::hex("#FF791F");
+    let mut fire = el()
+        .key("lava-icon-fire")
         .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
+        .size(IGNITION, IGNITION)
+        .opacity(fade)
         .a11y_hidden()
         .child(
-            el().absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .radius(p.k.radius.sm)
-                .fill(color)
-                .sequence(rune::Sequence::new(WARM).delay(0.5)),
+            el().absolute(-10.0, -10.0)
+                .size(32.0, 32.0)
+                .radius(16.0)
+                .fill(heat)
+                .opacity(0.22),
         )
-        .children((0u16..8).map(|i| {
-            el().key(format!("row-ember-{i}"))
-                .absolute(4.0 + f32::from(i) * 34.0, ROW - 5.0)
-                .size(2.0, 4.0 + f32::from(i % 3) * 2.0)
-                .fill(crate::ui::theme::hex(if i % 2 == 0 {
-                    "#FFB020"
-                } else {
-                    "#E8590C"
-                }))
-                .sequence(rune::Sequence::new(EMBER).delay(0.6 + f64::from(i) * 0.16))
-                .a11y_hidden()
-        }))
+        .child(
+            el().absolute(-1.0, -1.0)
+                .size(14.0, 14.0)
+                .radius(7.0)
+                .border(2.0, heat),
+        );
+    if reduced {
+        return fire;
+    }
+    let flare = (1.0 - age / 0.3).max(0.0);
+    fire = fire.child(
+        el().absolute(-8.0 - age.min(0.3) * 30.0, -8.0 - age.min(0.3) * 30.0)
+            .size(28.0 + age.min(0.3) * 60.0, 28.0 + age.min(0.3) * 60.0)
+            .radius(30.0)
+            .border(2.0, crate::ui::theme::hex("#FFF3B0"))
+            .opacity(flare),
+    );
+    fire.children((0u16..7).map(|i| {
+        let phase = age * 11.0 + f32::from(i) * 2.3;
+        let height = 10.0 + (phase.sin() + 1.0) * 4.0 + if i == 3 { 8.0 } else { 0.0 };
+        let x = f32::from(i) * 3.0 - 4.0;
+        el().key(format!("icon-flame-{i}"))
+            .absolute(x, 9.0 - height)
+            .size(3.0, height)
+            .fill(heat)
+            .child(
+                el().absolute(0.0, height * 0.45)
+                    .size(3.0, height * 0.55)
+                    .fill(crate::ui::theme::hex("#FFD85A")),
+            )
+    }))
+    .child(
+        el().absolute(2.0, 3.0)
+            .size(8.0, 7.0)
+            .fill(crate::ui::theme::hex("#FFF3B0")),
+    )
 }
 
 pub(crate) fn verdict_color(verdict: Verdict, p: &Paint) -> Color {

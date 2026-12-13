@@ -46,6 +46,11 @@ pub(crate) struct Logo {
     last_click: Option<f64>,
     clicks: u8,
     spill_until: Option<f64>,
+    pub(crate) source: [f32; 2],
+    pub(crate) origin: [f32; 2],
+    pub(crate) viewport: [f32; 4],
+    pub(crate) icons: BTreeMap<String, [f32; 4]>,
+    target: Option<String>,
 }
 
 impl Logo {
@@ -54,7 +59,7 @@ impl Logo {
         self.signal.reaction = reaction;
     }
 
-    pub(crate) fn click(&mut self) {
+    pub(crate) fn click(&mut self, candidates: &[(String, bool)]) {
         self.clicks = if self.last_click.is_some_and(|last| self.clock - last < 0.65) {
             self.clicks.saturating_add(1)
         } else {
@@ -63,7 +68,12 @@ impl Logo {
         self.last_click = Some(self.clock);
         if self.clicks >= 5 {
             self.clicks = 0;
-            self.spill_until = Some(self.clock + 5.0);
+            self.target = candidates
+                .iter()
+                .filter(|(key, _)| self.visible_icon(key).is_some())
+                .min_by_key(|(_, running)| !running)
+                .map(|(key, _)| key.clone());
+            self.spill_until = self.target.as_ref().map(|_| self.clock + 5.0);
             self.react(Reaction::Overflow);
         } else {
             self.react(Reaction::Touch);
@@ -76,11 +86,47 @@ impl Logo {
 
     pub(crate) fn due(&self) -> Option<f64> {
         self.spill_until
+            .map(|until| until.min(self.clock + 1.0 / 60.0))
     }
 
     pub(crate) fn tick(&mut self, clock: f64) -> bool {
         self.clock = clock;
         if self.spill_until.is_some_and(|until| clock >= until) {
+            self.spill_until = None;
+            self.target = None;
+            return true;
+        }
+        self.spilling()
+    }
+
+    fn visible_icon(&self, key: &str) -> Option<[f32; 2]> {
+        let [x, y, w, h] = *self.icons.get(key)?;
+        let [left, top, width, height] = self.viewport;
+        (x >= left && y >= top && x + w <= left + width && y + h <= top + height)
+            .then_some([x + w / 2.0, y + h / 2.0])
+    }
+
+    pub(crate) fn spill(&self) -> Option<Spill> {
+        let target = self.visible_icon(self.target.as_deref()?)?;
+        let remaining = self.spill_until? - self.clock;
+        let age =
+            std::time::Duration::from_secs_f64((5.0 - remaining).clamp(0.0, 5.0)).as_secs_f32();
+        Some(Spill {
+            source: self.source,
+            target,
+            age,
+        })
+    }
+
+    pub(crate) fn fire(&self, key: &str) -> Option<f32> {
+        let spill = self.spill()?;
+        (self.target.as_deref() == Some(key) && spill.age >= FLIGHT).then_some(spill.age - FLIGHT)
+    }
+
+    pub(crate) fn retain(&mut self, keys: &BTreeSet<String>) -> bool {
+        self.icons.retain(|key, _| keys.contains(key));
+        if self.target.as_ref().is_some_and(|key| !keys.contains(key)) {
+            self.target = None;
             self.spill_until = None;
             return true;
         }
@@ -134,7 +180,30 @@ impl Logo {
 
     pub(crate) fn reset_remote(&mut self) {
         self.remote.clear();
+        self.spill_until = None;
+        self.target = None;
+        self.icons.clear();
         self.connected = None;
+    }
+}
+
+pub(crate) const FLIGHT: f32 = 1.15;
+
+pub(crate) struct Spill {
+    pub(crate) source: [f32; 2],
+    pub(crate) target: [f32; 2],
+    pub(crate) age: f32,
+}
+
+impl Spill {
+    pub(crate) fn drop(&self, delay: f32) -> Option<[f32; 2]> {
+        let t = (self.age - delay) / FLIGHT;
+        if !(0.0..=1.0).contains(&t) {
+            return None;
+        }
+        let [sx, sy] = self.source;
+        let [tx, ty] = self.target;
+        Some([sx + (tx - sx) * t, sy + (ty - sy) * t * t])
     }
 }
 
@@ -191,22 +260,87 @@ mod tests {
 
     #[test]
     fn five_quick_clicks_spill_once_and_the_spill_expires() {
-        let mut logo = Logo::default();
+        let mut logo = Logo {
+            viewport: [0.0, 0.0, 300.0, 600.0],
+            ..Logo::default()
+        };
+        logo.icons.insert("row".into(), [200.0, 200.0, 12.0, 12.0]);
+        let candidates = [("row".into(), true)];
         for i in 0..4 {
             logo.tick(f64::from(i) * 0.15);
-            logo.click();
+            logo.click(&candidates);
             assert!(!logo.spilling());
         }
         logo.tick(0.6);
-        logo.click();
+        logo.click(&candidates);
         assert!(logo.spilling());
         assert_eq!(logo.signal.reaction, Reaction::Overflow);
-        assert_eq!(logo.due(), Some(5.6));
+        assert!(logo.due().is_some_and(|due| due < 0.62));
         assert!(logo.tick(5.6));
         assert!(!logo.spilling());
         assert_eq!(logo.due(), None);
         logo.tick(10.0);
-        logo.click();
+        logo.click(&candidates);
+        assert!(!logo.spilling());
+    }
+    #[test]
+    fn lava_lands_on_a_visible_running_icon_before_it_ignites() {
+        let mut logo = Logo {
+            viewport: [0.0, 100.0, 300.0, 300.0],
+            source: [110.0, 20.0],
+            ..Logo::default()
+        };
+        logo.icons.insert("done".into(), [260.0, 120.0, 12.0, 12.0]);
+        logo.icons
+            .insert("offscreen".into(), [260.0, 420.0, 12.0, 12.0]);
+        logo.icons
+            .insert("running".into(), [260.0, 200.0, 12.0, 12.0]);
+        let candidates = [
+            ("done".into(), false),
+            ("offscreen".into(), true),
+            ("running".into(), true),
+        ];
+        for _ in 0..5 {
+            logo.click(&candidates);
+        }
+        assert_eq!(logo.target.as_deref(), Some("running"));
+        logo.tick(f64::from(crate::logo::FLIGHT) - 0.01);
+        assert_eq!(logo.fire("running"), None);
+        logo.tick(f64::from(crate::logo::FLIGHT));
+        assert_eq!(logo.spill().unwrap().drop(0.0), Some([266.0, 206.0]));
+        assert_eq!(logo.fire("running"), Some(0.0));
+        assert_eq!(logo.fire("done"), None);
+        logo.icons
+            .insert("running".into(), [280.0, 240.0, 12.0, 12.0]);
+        assert_eq!(logo.spill().unwrap().target, [286.0, 246.0]);
+        logo.icons
+            .insert("running".into(), [280.0, 440.0, 12.0, 12.0]);
+        assert!(logo.spill().is_none());
+        assert_eq!(logo.fire("running"), None);
+        assert!(logo.retain(&["done".into()].into_iter().collect()));
+        assert!(!logo.spilling());
+    }
+
+    #[test]
+    fn the_easter_egg_uses_a_visible_finished_row_when_nothing_is_running() {
+        let mut logo = Logo {
+            viewport: [0.0, 100.0, 300.0, 300.0],
+            ..Logo::default()
+        };
+        logo.icons.insert("done".into(), [260.0, 120.0, 12.0, 12.0]);
+        let candidates = [("done".into(), false)];
+        for _ in 0..5 {
+            logo.click(&candidates);
+        }
+        assert_eq!(logo.target.as_deref(), Some("done"));
+        logo.tick(2.0);
+        assert!(logo.fire("done").is_some());
+        logo.tick(5.0);
+        assert!(logo.fire("done").is_none());
+        assert!(logo.spill().is_none());
+        for _ in 0..5 {
+            logo.click(&[]);
+        }
         assert!(!logo.spilling());
     }
 }
