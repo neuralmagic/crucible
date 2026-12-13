@@ -52,6 +52,7 @@ pub fn compile_workflow(
         let canonical_json = serde_json::to_string_pretty(&authored.workflow)
             .context("serializing workflow JSON")?;
         let compiled = crate::plan::starlark::CompiledWorkflow {
+            source_editions: BTreeMap::new(),
             workflow: authored.workflow,
             canonical_json,
             prompt_files: Vec::new(),

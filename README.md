@@ -525,6 +525,16 @@ crucible plan migrate --file workflow.star --namespaces --write
 The migration preserves local bindings, leaves dynamic workflow declarations alone, and
 keeps the manifest edition unchanged.
 
+Vendored Starlark libraries select their source edition with a top-level `edition`
+in their own root's `crucible.toml`. A missing manifest or key means Edition 1;
+local helper modules use the consuming pack's edition. Nested manifests do not
+change either rule. Library editions do not change the pack's workflow lane,
+host environment, secrets, or runtime authority. Invalid library editions fail
+compilation after the vendored pin is checked. Editions 1 and 2 currently share
+the same DSL surface. [Edition 3's design](docs/adr/ADR-0083.md) reserves the next
+edition for the syntax cleanup; it remains unsupported until migration and
+enforcement ship together.
+
 The reference does not contain two rules:
 
 - `type = "autoresearch"` must end in `decide()`, with valid propose, apply, and measurement

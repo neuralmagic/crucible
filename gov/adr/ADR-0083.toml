@@ -1,0 +1,57 @@
+#:schema ../schema/adr.schema.json
+
+[govctl]
+id = "ADR-0083"
+title = "Edition 3 scopes DSL syntax to each source root without changing IR"
+status = "proposed"
+date = "2026-12-13"
+refs = [
+    "ADR-0058",
+    "ADR-0071",
+    "ADR-0081",
+    "RFC-0001:C-WORKFLOW",
+    "RFC-0001:C-DEPS",
+    "RFC-0001:C-COMMANDS",
+]
+
+[content]
+context = """
+The compatible namespaces, value methods, typed report destination, and imported call helpers are available in editions 1 and 2. Removing their old spellings requires an opt-in source contract. Vendored libraries currently share the consuming pack's globals, so raising the pack edition would otherwise require upgrading every library at once.
+
+[[ADR-0058]] and [[ADR-0071]] assigned edition 3 to declared-input delivery and plan IR v2. That delivery remains a proposal. The DSL cleanup changes authoring syntax and does not require changing how tasks receive data or how a plan is serialized."""
+decision = """
+**Edition assignment.** Edition 3 is the source-language cleanup described below. It retains edition 2's declared host environment and plan IR v1. It changes no execution, input delivery, output disclosure, task metadata, or authorization semantics. This supersedes the edition-3 assignment in [[ADR-0058]] and [[ADR-0071]], without accepting or rejecting declared-input delivery: that proposal still requires IR v2 and a future edition whose number is unassigned.
+
+**Source surface.** Edition 3 uses task.Agent, Skill, Command, Evaluate, Report, Route, Call, Watch, Session, Defaults, Others, SendBack, Block, and Loop; pack.prompt, schema, and param; scored.Propose, Apply, Measure, Grade, Decide, TopK, and Default; bound.AtLeast and AtMost; route.Model, Human, Output, Noul, Choice, Pick, and Score; and workflow.Playbook, Autoresearch, and Custom. Report destinations use report.Slack(). Budget and Item are imported from @crucible//calls, which retains its existing target constructors and import aliases. Namespace members retain their current lane restrictions and arguments. Pure Starlark builtins remain available.
+
+Value methods replace flat each and optional. Declared output fields, block exports/results, and route questions keep precedence over methods; no new field name is reserved. Edition 3 adds task.Optional(value) as the explicit escape hatch for an optional-field collision or an opaque task receiver. Output fields named each remain readable through value.each.each(max = N). Existing editions keep optional(value).
+
+Edition 3 removes the flat DSL constructors replaced above, including callable route, workflow, and report, and removes legacy report destination dictionaries. It refuses deprecated argument aliases max_fanout, max_rounds, direction, answers, otherwise, min_confidence, source, human, review, and files only on constructors where those arguments are deprecated; an unrelated argument or emitted field with the same spelling is unaffected. The typed replacement forms and existing primitive type aliases remain. Editions 1 and 2 retain their currently accepted syntax and compile to the same canonical bytes.
+
+**Root ownership.** The consuming manifest supplies the pack's edition. Every file in that pack root, including local helper modules, uses it. Each pinned library root reads only the top-level edition from its own crucible.toml; a missing file or missing key means edition 1, independently of the caller. Other library manifest sections do not grant authority, declare transitive dependencies, or select the consuming lane. A nested manifest does not start a new source root. The pack's dependency declarations remain the only library-resolution authority. Relative loads stay in their root; @name// switches to that pinned root. Imported functions retain the source contract of their defining module even when invoked by another root; constructor argument checks use the source of the call, not a mutable current-edition flag. Module caching must not reuse an evaluation across different root contracts.
+
+**Execution ownership.** The pack controls the workflow lane, host environment, secrets, calls.lock, execution policy, and compiled workflow edition. A library's edition controls its source syntax only. An edition-1 helper called by an edition-3 pack cannot restore inherited host env or expose a constructor forbidden in the consuming lane. All roots share the existing source, evaluation, task, and embedded-content budgets.
+
+**Failure and integrity.** Library editions are read from the vendored tree after pin verification and before evaluating that library. Missing declarations default; malformed TOML, invalid or unsupported editions, unreadable files, links, and oversized manifests refuse compilation with the offending manifest location. A source-root manifest is bounded to 256 KiB and must be a regular file under the same confinement as loaded source. Edition metadata is compile-time context, absent from canonical workflow JSON and plan digests.
+
+**Rollout.** First land root-aware edition resolution for supported editions 1 and 2 and this design record. Keep edition 3 unsupported until the new globals, constructor validation, diagnostics, and verified migration are implemented together. Then ship plan migrate --edition 3: migrate only the pack's sources, never rewrite pinned libraries, verify canonical IR equality with the correct pre/post editions, and update the manifest only after every source and validation succeeds. A remaining dynamic or ambiguous legacy use is a migration blocker with an actionable location; it must not produce a partial edition bump. Per-root LSP analysis and edition-aware suggestions must match compilation. Representative mixed-edition, deferred-helper, import-alias, lane, runtime-authority, and resume-byte compatibility tests are release gates."""
+consequences = """
+An author can upgrade the pack's syntax without editing pinned libraries. Library authors can select a supported syntax edition independently, including a newer edition than the consumer, while the consumer still governs execution.
+
+The compiler carries source-root editions separately from the runtime workflow edition. Editions 1 and 2 currently share a DSL surface; this phase makes their ownership explicit and refuses invalid library declarations. Edition 3 is not accepted prematurely.
+
+Declared inputs no longer conflict with the DSL migration's edition number. Their separate delivery contract and IR-v2 migration remain unfinished proposal work."""
+
+[[content.alternatives]]
+text = "Compile every library under the consuming pack's edition"
+status = "rejected"
+pros = ["One set of globals per compilation."]
+cons = ["Every pinned library must upgrade when the pack does; imported helpers can silently change meaning."]
+rejection_reason = "A source contract belongs to the tree that owns the source."
+
+[[content.alternatives]]
+text = "Combine DSL cleanup with declared-input delivery and IR v2"
+status = "rejected"
+pros = ["One opt-in for both changes."]
+cons = ["A syntax migration would require rewriting task input delivery and changing plan bytes."]
+rejection_reason = "The syntax cleanup has a canonical-IR-preserving migration; delivery is a separate contract change."

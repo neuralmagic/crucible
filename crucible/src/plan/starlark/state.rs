@@ -134,6 +134,7 @@ pub(crate) const PLAYBOOK_FUNCTIONS: &[&str] = &["block", "loop"];
 pub(crate) struct CompileContext {
     pub(crate) pack_dir: PathBuf,
     pub(crate) deps: BTreeMap<DepName, PathBuf>,
+    pub(crate) editions: BTreeMap<Root, crate::manifest::edition::Edition>,
     pub(crate) params: BTreeMap<String, ParamValue>,
     pub(crate) supplied: BTreeSet<String>,
     pub(crate) prompt_files: BTreeSet<PathBuf>,
@@ -201,6 +202,7 @@ pub(crate) enum PathKind {
     Prompt,
     Schema,
     Module,
+    Manifest,
     Lock,
 }
 
@@ -210,6 +212,7 @@ impl PathKind {
             PathKind::Prompt => "reading prompt metadata",
             PathKind::Schema => "reading schema metadata",
             PathKind::Module => "reading module metadata",
+            PathKind::Manifest => "reading edition manifest metadata",
             PathKind::Lock => "reading call lock metadata",
         }
     }
@@ -219,6 +222,7 @@ impl PathKind {
             PathKind::Prompt => "prompt_file",
             PathKind::Schema => "schema_file",
             PathKind::Module => "load",
+            PathKind::Manifest => "edition",
             PathKind::Lock => "call",
         }
     }
@@ -228,6 +232,7 @@ impl PathKind {
             PathKind::Prompt => "resolving prompt file",
             PathKind::Schema => "resolving schema file",
             PathKind::Module => "resolving module file",
+            PathKind::Manifest => "resolving edition manifest",
             PathKind::Lock => "resolving call lock",
         }
     }
@@ -237,6 +242,7 @@ impl PathKind {
             PathKind::Prompt => "reading prompt file",
             PathKind::Schema => "reading schema file",
             PathKind::Module => "reading module file",
+            PathKind::Manifest => "reading edition manifest",
             PathKind::Lock => "reading call lock",
         }
     }
@@ -272,7 +278,7 @@ impl std::fmt::Display for PathRejection {
 }
 
 impl PathRejection {
-    fn at(self, kind: PathKind, raw: &str) -> CompileError {
+    pub(crate) fn at(self, kind: PathKind, raw: &str) -> CompileError {
         match self {
             PathRejection::File(error) => CompileError::File(error),
             why => CompileError::PathRejected {
@@ -365,7 +371,7 @@ impl CompileContext {
             .cloned()
     }
 
-    fn resolve_under(
+    pub(crate) fn resolve_under(
         dir: &Path,
         raw: &str,
         kind: PathKind,
@@ -642,6 +648,7 @@ impl CompileState {
             inner: RefCell::new(CompileContext {
                 pack_dir: pack_dir.to_path_buf(),
                 deps: BTreeMap::new(),
+                editions: BTreeMap::new(),
                 params: BTreeMap::new(),
                 supplied: BTreeSet::new(),
                 prompt_files: BTreeSet::new(),

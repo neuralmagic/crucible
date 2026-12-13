@@ -8,6 +8,7 @@ mod block;
 mod call;
 pub mod combinators;
 mod ctor;
+mod editions;
 pub mod error;
 mod fanout;
 pub(crate) mod globals;
@@ -33,6 +34,7 @@ use starlark_syntax::codemap::FileSpan;
 use starlark_syntax::syntax::AstModule;
 
 use crate::errors::FileError;
+use crate::manifest::edition::Edition;
 use crate::plan::deps;
 use crate::plan::ir::{Task, TaskName};
 use crate::plan::starlark::error::{CompileError, MAX_SOURCE_BYTES, Site, SourceAnchor, Warning};
@@ -48,8 +50,24 @@ pub(crate) use crate::plan::starlark::state::{
     EXTERNAL_CLOSE, EXTERNAL_OPEN, dsl_functions, known_kwargs, replacement,
 };
 
+#[derive(Clone, Copy)]
+pub struct CompileRoot<'a> {
+    pub directory: &'a Path,
+    pub edition: Edition,
+}
+
+impl<'a> CompileRoot<'a> {
+    pub fn read(directory: &'a Path) -> Result<Self> {
+        Ok(Self {
+            directory,
+            edition: editions::read(directory)?,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct CompiledWorkflow {
+    pub source_editions: BTreeMap<deps::Root, Edition>,
     pub workflow: WorkflowCfg,
     /// Pack-relative prompts embedded in the task IR.
     pub prompt_files: Vec<PathBuf>,
@@ -141,6 +159,17 @@ impl CompileError {
                 errors.iter().flat_map(CompileError::anchors).collect()
             }
             CompileError::Parse { at, .. } => at.iter().cloned().collect(),
+            CompileError::EditionManifest {
+                path, line, column, ..
+            } => vec![SourceAnchor {
+                file: path.display().to_string(),
+                span: error::SourceSpan {
+                    begin_line: *line,
+                    begin_column: *column,
+                    end_line: *line,
+                    end_column: *column,
+                },
+            }],
             CompileError::DroppedTasks { sites }
             | CompileError::LateSessionDeclaration { sites }
             | CompileError::UnboundSessions { sites } => sites
@@ -230,9 +259,17 @@ pub fn compile_launch_file(
     pack_dir: &Path,
     supplied: &BTreeMap<String, String>,
 ) -> Result<CompiledWorkflow> {
+    compile_launch_file_in(path, CompileRoot::read(pack_dir)?, supplied)
+}
+
+pub fn compile_launch_file_in(
+    path: &Path,
+    root: CompileRoot<'_>,
+    supplied: &BTreeMap<String, String>,
+) -> Result<CompiledWorkflow> {
     let source =
         std::fs::read_to_string(path).map_err(FileError::at("reading workflow source", path))?;
-    on_compile_stack(|| check_bound(&source, path, pack_dir, Binding::Launch(supplied)).outcome)
+    on_compile_stack(|| check_bound(&source, path, root, Binding::Launch(supplied)).outcome)
 }
 
 /// Compile `workflow.star` into the manifest's `[workflow]` block.
@@ -247,7 +284,15 @@ pub fn materialize_manifest(
     manifest_path: &Path,
     params: &BTreeMap<String, String>,
 ) -> std::result::Result<CompiledWorkflow, MaterializeError> {
-    let compiled = compile_file_with(source_path, parent_or_cwd(manifest_path), params)?;
+    let source = std::fs::read_to_string(source_path)
+        .map_err(FileError::at("reading workflow source", source_path))?;
+    let root = CompileRoot {
+        directory: parent_or_cwd(manifest_path),
+        edition: editions::read_manifest(manifest_path)?,
+    };
+    let compiled = on_compile_stack(|| {
+        check_bound(&source, source_path, root, Binding::Supplied(params)).outcome
+    })?;
     materialize_compiled(source_path, manifest_path, compiled)
 }
 
@@ -502,7 +547,7 @@ pub fn check_source_with(
         Ok(check_bound(
             source,
             filename,
-            pack_dir,
+            CompileRoot::read(pack_dir)?,
             Binding::Supplied(supplied),
         ))
     })
@@ -513,9 +558,14 @@ pub fn check_source_with(
     })
 }
 
-fn check_bound(source: &str, filename: &Path, pack_dir: &Path, binding: Binding<'_>) -> Checked {
-    let state = CompileState::new(pack_dir, filename);
-    let outcome = compile_source_here(&state, source, filename, pack_dir, binding);
+fn check_bound(
+    source: &str,
+    filename: &Path,
+    root: CompileRoot<'_>,
+    binding: Binding<'_>,
+) -> Checked {
+    let state = CompileState::new(root.directory, filename);
+    let outcome = compile_source_here(&state, source, filename, root, binding);
     let warnings = state.take_warnings();
     let sketch = outcome.is_err().then(|| take_sketch(&state)).flatten();
     Checked {
@@ -533,6 +583,10 @@ fn check_bound(source: &str, filename: &Path, pack_dir: &Path, binding: Binding<
 ///
 /// [ADR-0074]: ../../../docs/adr/ADR-0074.md
 pub fn compile_refresh_file(path: &Path, pack_dir: &Path) -> Result<CompiledWorkflow> {
+    compile_refresh_file_in(path, CompileRoot::read(pack_dir)?)
+}
+
+pub fn compile_refresh_file_in(path: &Path, root: CompileRoot<'_>) -> Result<CompiledWorkflow> {
     let source =
         std::fs::read_to_string(path).map_err(FileError::at("reading workflow source", path))?;
     on_compile_stack(|| {
@@ -541,7 +595,7 @@ pub fn compile_refresh_file(path: &Path, pack_dir: &Path) -> Result<CompiledWork
         if producers.is_empty() {
             return Err(CompileError::RefreshWithoutProducers);
         }
-        let probed = probe_choice_producers(&source, path, pack_dir, &producers)?;
+        let probed = probe_choice_producers(&source, path, root, &producers)?;
         let mut workflow = probed.workflow;
         let keep: BTreeSet<String> = closure(&workflow, producers.keys().map(String::as_str))
             .into_iter()
@@ -614,11 +668,11 @@ fn closure<'a, 'r>(
 fn probe_choice_producers(
     source: &str,
     filename: &Path,
-    pack_dir: &Path,
+    root: CompileRoot<'_>,
     producers: &BTreeMap<String, String>,
 ) -> Result<CompiledWorkflow> {
     let probe = |second| {
-        check_bound(source, filename, pack_dir, Binding::Probe(second))
+        check_bound(source, filename, root, Binding::Probe(second))
             .outcome
             .map_err(|inner| CompileError::ChoiceProbeFailed {
                 inner: Box::new(inner),
@@ -652,7 +706,7 @@ fn compile_source_here(
     state: &CompileState,
     source: &str,
     filename: &Path,
-    pack_dir: &Path,
+    root: CompileRoot<'_>,
     binding: Binding<'_>,
 ) -> Result<CompiledWorkflow> {
     if source.len() > MAX_SOURCE_BYTES {
@@ -669,8 +723,12 @@ fn compile_source_here(
     .map_err(parse_error)?;
     let lane = idents::declared_lane(&ast);
     let idents = idents::scan(&ast, lane);
-    let globals = lane_globals(lane);
-    state.context_mut().deps = deps::locate(pack_dir)?;
+    let globals = edition_globals(lane, root.edition);
+    state.context_mut().deps = deps::locate(root.directory)?;
+    state
+        .context_mut()
+        .editions
+        .insert(deps::Root::Pack, root.edition);
     state.context_mut().lane = lane;
     {
         let mut context = state.context_mut();
@@ -707,7 +765,7 @@ fn compile_source_here(
             }
         }
     }
-    let loader = match loader::resolve(&ast, state, &globals, source.len(), lane) {
+    let loader = match loader::resolve(&ast, state, source.len(), lane) {
         Ok(loader) => loader,
         Err(error) => return state.conclude(Err(error)),
     };
@@ -745,7 +803,7 @@ fn compile_source_here(
     check_choice_producers(&declared_params, &workflow)?;
     let producers = choice_producers(&declared_params);
     if matches!(binding, Binding::Supplied(_)) && !producers.is_empty() {
-        probe_choice_producers(source, filename, pack_dir, &producers)?;
+        probe_choice_producers(source, filename, root, &producers)?;
     }
     if !context.sessions.is_empty() && !context.string_session_refs.is_empty() {
         let refs: Vec<Site> = context
@@ -765,8 +823,10 @@ fn compile_source_here(
         return Err(CompileError::UnboundSessions { sites: unbound });
     }
     workflow.params = std::mem::take(&mut context.params);
+    workflow.edition = root.edition;
     let canonical_json = serde_json::to_string_pretty(&workflow)? + "\n";
     Ok(CompiledWorkflow {
+        source_editions: context.editions.clone(),
         workflow,
         prompt_files: std::mem::take(&mut context.prompt_files)
             .into_iter()
@@ -841,6 +901,12 @@ fn catching_panics<T>(evaluate: impl FnOnce() -> T) -> Result<T> {
             .unwrap_or_else(|| "a panic with no message".to_owned());
         CompileError::EvalPanic { detail }
     })
+}
+
+pub fn edition_globals(lane: WorkflowType, edition: Edition) -> Globals {
+    match edition {
+        Edition::One | Edition::Two => lane_globals(lane),
+    }
 }
 
 /// The globals one lane sees. The scored constructors are not merely refused for a playbook,

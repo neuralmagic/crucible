@@ -664,11 +664,7 @@ fn extract_params_schema(
     let compile_error = |e| RegisterError::Compile(crucible::errors::report(&e));
     let schema = declared_params(&text, &source).map_err(compile_error)?;
     if refreshable(&schema) {
-        crucible::plan::starlark::compile_refresh_file(
-            &source,
-            crucible::plan::starlark::parent_or_cwd(&source),
-        )
-        .map_err(compile_error)?;
+        crucible::plan::starlark::compile_refresh_file(&source, pack).map_err(compile_error)?;
     }
     let digest = schema_digest(&schema).map_err(RegisterError::Internal)?;
     Ok((schema, digest))
@@ -682,11 +678,10 @@ pub(crate) fn compiled_plan(
     variant: Option<&VariantName>,
 ) -> Result<crucible::plan::ir::ValidPlan, String> {
     let source = workflow_source(root, variant).map_err(|e| e.to_string())?;
-    let pack_dir = crucible::plan::starlark::parent_or_cwd(&source);
     let compiled = if is_refresh(params) {
-        crucible::plan::starlark::compile_refresh_file(&source, pack_dir)
+        crucible::plan::starlark::compile_refresh_file(&source, root)
     } else {
-        crucible::plan::starlark::compile_launch_file(&source, pack_dir, params)
+        crucible::plan::starlark::compile_launch_file(&source, root, params)
     }
     .map_err(|e| crucible::errors::report(&e))?;
     compiled
@@ -1796,6 +1791,35 @@ mod tests {
 
     /// Registration stores what the engine computes from the manifest, and a bump that widens it
     /// is reported before anyone accepts it.
+    #[test]
+    fn nested_workflows_use_the_pack_root_for_editions_and_local_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::testing::fixtures::write_playbook_pack(dir.path(), "");
+        let manifest = root.join("crucible.toml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(
+            &manifest,
+            format!(
+                "edition = 2\n{}",
+                text.replace("workflow.star", "flows/workflow.star")
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("flows")).unwrap();
+        std::fs::write(root.join("flows/crucible.toml"), "edition = 99\n").unwrap();
+        std::fs::write(
+            root.join("helper.star"),
+            "def make():\n    return command(\"one\", run = \"true\")\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("flows/workflow.star"),
+            "load(\"helper.star\", \"make\")\nworkflow.Playbook([make()])\n",
+        )
+        .unwrap();
+        compiled_plan(&root, &std::collections::BTreeMap::new(), None).unwrap();
+    }
+
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
     async fn a_bump_that_widens_the_exposure_is_reported_and_presented(pool: PgPool) {
         let dir = tempfile::tempdir().expect("tempdir");

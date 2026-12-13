@@ -1293,10 +1293,14 @@ impl Manifest {
         let declared = workflow.workflow_type;
         let file = workflow.file.clone().unwrap_or_default();
         let source = manifest_dir.join(&file);
+        let root = crate::plan::starlark::CompileRoot {
+            directory: manifest_dir,
+            edition: self.edition,
+        };
         let compiled = if launch.refresh() {
-            crate::plan::starlark::compile_refresh_file(&source, manifest_dir)
+            crate::plan::starlark::compile_refresh_file_in(&source, root)
         } else {
-            crate::plan::starlark::compile_launch_file(&source, manifest_dir, &declared_params)
+            crate::plan::starlark::compile_launch_file_in(&source, root, &declared_params)
         }
         .with_context(|| format!("compiling [workflow].file = {file:?}"))?;
         if compiled.workflow.workflow_type != declared {

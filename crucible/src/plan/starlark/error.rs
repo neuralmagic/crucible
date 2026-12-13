@@ -210,6 +210,15 @@ pub enum CompileError {
     },
     #[error("workflow source is {bytes} bytes; maximum is {MAX_SOURCE_BYTES}")]
     SourceTooLarge { bytes: usize },
+    #[error("{}:{line}:{column}: {message}", path.display())]
+    EditionManifest {
+        path: std::path::PathBuf,
+        line: u32,
+        column: u32,
+        message: String,
+    },
+    #[error("no source edition is resolved for {root:?}")]
+    EditionRootMissing { root: crate::plan::deps::Root },
     #[error(
         "the workflow evaluator panicked: {detail}. This is a defect in the evaluator, not in \
          the workflow, but the workflow is what reached it."
