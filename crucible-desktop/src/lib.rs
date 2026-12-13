@@ -580,6 +580,7 @@ pub struct App {
     pub kueue_search: TextEdit,
     pub kueue_focus: Option<String>,
     pub kueue_toggled: std::collections::HashSet<String>,
+    pub(crate) cluster_spotlight: kueue::spotlight::Spotlight,
     /// The approvals each profile was last seen waiting on, to say when they grow.
     approvals_known: HashMap<String, usize>,
     copied: HashMap<String, rune_kit::CopyButtonState>,

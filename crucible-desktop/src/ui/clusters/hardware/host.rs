@@ -1,18 +1,17 @@
 use std::collections::BTreeMap;
 
-use rune::{El, col, el, icon, row, text};
+use rune::{El, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize};
-use rune_theme_opencode::icons as oc;
 
 use crate::App;
 use crate::kueue::GpuNode;
 use crate::kueue::network::{Interface, InterfaceKind, LinkState, Report};
-use crate::ui::Paint;
 use crate::ui::clusters::hardware::{
-    amount, disclosure, model, muted, node_key, status, toggle, warning,
+    amount, disclosure, model, muted, node_events, node_key, status, toggle, warning,
 };
 use crate::ui::desk::now;
 use crate::ui::sidebar::age;
+use crate::ui::{Paint, motion};
 
 fn speed(mbps: Option<u64>) -> String {
     match mbps {
@@ -80,7 +79,8 @@ pub(crate) fn map(context: &str, nodes: &[&GpuNode], app: &App, p: &Paint) -> El
         } else {
             summary = summary.child(muted("Interface report unavailable", p));
         }
-        map = map.child(
+        let anchor = format!("map-{key}");
+        map = map.child(node_events(
             row()
                 .key(format!("map-{key}"))
                 .role("button")
@@ -94,18 +94,8 @@ pub(crate) fn map(context: &str, nodes: &[&GpuNode], app: &App, p: &Paint) -> El
                 .fill(if selected { p.c.hover } else { p.c.layer_01 })
                 .hover(p.c.hover)
                 .radius(p.k.radius.sm)
-                .on_press(move |app: &mut App| toggle(app, &key))
-                .child(
-                    icon(
-                        if selected {
-                            &oc::CHEVRON_DOWN
-                        } else {
-                            &oc::CHEVRON_RIGHT
-                        },
-                        10.0,
-                    )
-                    .color(p.c.text_faint),
-                )
+                .expanded(selected)
+                .child(motion::chevron(selected, 10.0, p))
                 .child(
                     col()
                         .w(250.0)
@@ -131,13 +121,14 @@ pub(crate) fn map(context: &str, nodes: &[&GpuNode], app: &App, p: &Paint) -> El
                 )
                 .child(text(node_status).font(p.k.ty.small).color(color).w(64.0))
                 .child(summary.grow(1.0).min_w(0.0)),
-        );
-        if selected {
-            map = map.child(
-                crate::ui::clusters::hardware::details(context, node, app, p)
-                    .key(format!("details-{}", node_key(context, node))),
-            );
-        }
+            context,
+            node,
+            anchor,
+        ));
+        map = map.child(motion::fold(
+            &key,
+            selected.then(|| crate::ui::clusters::hardware::details(context, node, app, p)),
+        ));
     }
     map
 }
@@ -222,6 +213,7 @@ fn interfaces(context: &str, node: &GpuNode, report: &Report, app: &App, p: &Pai
         );
         body = body.child(disclosure(key.clone(), summary, open, p));
         if !open {
+            body = body.child(motion::fold(&key, None));
             continue;
         }
         let inactive_key = format!("{key}-inactive");
@@ -255,7 +247,7 @@ fn interfaces(context: &str, node: &GpuNode, report: &Report, app: &App, p: &Pai
                 ))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press(move |app: &mut App| toggle(app, &inactive_key))
+                .on_press_tx(move |app: &mut App, tx| toggle(app, &inactive_key, tx))
                 .build(p.k)
                 .key(format!("{key}-inactive-toggle")),
             );
@@ -263,7 +255,7 @@ fn interfaces(context: &str, node: &GpuNode, report: &Report, app: &App, p: &Pai
         if interface_kind == InterfaceKind::InfiniBand {
             table = table.child(muted("IP-over-InfiniBand host state · physical RDMA link health and speed are not reported", p).wrap());
         }
-        body = body.child(table);
+        body = body.child(motion::fold(&key, Some(table)));
     }
     body
 }
@@ -314,7 +306,7 @@ pub(crate) fn details(context: &str, node: &GpuNode, app: &App, p: &Paint) -> El
         let key = format!("network-resources-{}", node_key(context, node));
         let open = app.kueue_toggled.contains(&key);
         body = body.child(disclosure(
-            key,
+            key.clone(),
             format!(
                 "Kubernetes network resources · {}",
                 node.network.resources.len()
@@ -358,7 +350,9 @@ pub(crate) fn details(context: &str, node: &GpuNode, app: &App, p: &Paint) -> El
                         ),
                 );
             }
-            body = body.child(table);
+            body = body.child(motion::fold(&key, Some(table)));
+        } else {
+            body = body.child(motion::fold(&key, None));
         }
     }
     body

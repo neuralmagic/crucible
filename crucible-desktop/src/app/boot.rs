@@ -115,6 +115,7 @@ pub(crate) fn init() -> App {
         kueue_search: TextEdit::new(""),
         kueue_focus: None,
         kueue_toggled: std::collections::HashSet::new(),
+        cluster_spotlight: crate::kueue::spotlight::Spotlight::default(),
         approvals_known: HashMap::new(),
         copied: HashMap::new(),
         picks: None,

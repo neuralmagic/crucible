@@ -4,8 +4,8 @@ use rune::{El, col, row, text};
 
 use crate::App;
 use crate::kueue::short;
-use crate::ui::Paint;
 use crate::ui::desk::none;
+use crate::ui::{Paint, motion};
 
 pub(crate) fn view(app: &App, p: &Paint) -> El {
     let label = |value: String| text(value).font(p.k.ty.small).color(p.c.text_muted);
@@ -108,7 +108,10 @@ pub(crate) fn view(app: &App, p: &Paint) -> El {
                 .py(10.0)
                 .hover(p.c.hover)
                 .radius(p.k.radius.sm)
-                .on_press(move |app: &mut App| {
+                .on_press_tx(move |app: &mut App, tx| {
+                    tx.motion(motion::NAVIGATE);
+                    app.cluster_spotlight.clear_transient();
+                    tx.focus(format!("cluster-fold\u{1f}{name}"), true);
                     app.kueue_focus = Some(name.clone());
                     if context_matches && !app.kueue_search.text.trim().is_empty() {
                         app.kueue_search = rune::TextEdit::new("");
