@@ -198,7 +198,12 @@ impl Lints<'_> {
                 if self
                     .cx
                     .reference
-                    .resolve(Some(self.index), &call.callee, call.span.start)
+                    .resolve(
+                        Some(self.index),
+                        &call.callee,
+                        call.span.start,
+                        self.cx.lane,
+                    )
                     .is_some()
                 {
                     self.unknown_arguments(call);
@@ -238,11 +243,12 @@ impl Lints<'_> {
     }
 
     fn unknown_arguments(&mut self, call: &Call) {
-        let Some(function) =
-            self.cx
-                .reference
-                .resolve(Some(self.index), &call.callee, call.span.start)
-        else {
+        let Some(function) = self.cx.reference.resolve(
+            Some(self.index),
+            &call.callee,
+            call.span.start,
+            self.cx.lane,
+        ) else {
             return;
         };
         let known: Vec<&str> = function.kwargs.iter().map(|k| k.name).collect();
@@ -996,5 +1002,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn value_methods_keep_keyword_and_implied_dependency_diagnostics() {
+        let fixture = fixture();
+        let source = "read = task.Command(\"read\", run = \"true\", emits = {\"items\": \"list\"})\nfan = task.Command(\"fan\", run = \"true\", over = read.items.each(mx = 4), depends_on = [read])\nx = read.optional(task = read)\nworkflow.Playbook([read, fan])\n";
+        let found = lint(&fixture, source, None);
+        assert_eq!(coded(&found, "unknown-argument").len(), 2, "{found:?}");
+        assert_eq!(coded(&found, "implied-dependency").len(), 1, "{found:?}");
+        let source = source.replace(
+            "emits = {\"items\": \"list\"}",
+            "emits = {\"items\": \"list\", \"optional\": \"list\"}",
+        );
+        let found = lint(&fixture, &source, None);
+        assert_eq!(coded(&found, "unknown-argument").len(), 1, "{found:?}");
+        let source = "def helper(output):\n    return output.each(custom = 1)\n";
+        assert!(coded(&lint(&fixture, source, None), "unknown-argument").is_empty());
     }
 }

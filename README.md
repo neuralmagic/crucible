@@ -505,8 +505,13 @@ read = task.Command("read", run = "./read.sh")
 workflow.Playbook([read], result = read)
 ```
 
-Legacy `route(...)` and `workflow(...)` remain callable. To adopt the namespaced
-forms with canonical IR verification:
+Use `producer.items.each(max = 4)` for bounded mapping and `branch.optional()` for
+optional dependencies in routed lanes. Declared fields win collisions: if a task emits
+`optional`, use `optional(task)`; an output named `each` supports `task.each.each(max = 4)`.
+Block results, exports, and route questions follow the same rule.
+
+Legacy helpers remain callable. To adopt namespaced constructors and value methods
+with canonical IR verification:
 
 ```bash
 crucible plan migrate --file workflow.star --namespaces --write

@@ -69,11 +69,12 @@ impl Navigator<'_> {
         }
         let name = snapshot.text.slice(word.clone());
         if let Some(object) = snapshot.receiver(word.start) {
-            if snapshot.root_receiver(word.start).as_deref() == Some(object.as_str())
+            if let Some(receiver) = snapshot.receiver_path(word.start)
                 && let Some(function) = self.reference.resolve(
                     snapshot.index.as_deref(),
-                    &format!("{object}.{name}"),
+                    &format!("{receiver}.{name}"),
                     offset,
+                    snapshot.context.lane,
                 )
             {
                 return Some((docs::function_markdown(function), word));
@@ -92,14 +93,19 @@ impl Navigator<'_> {
                 .iter()
                 .any(|slot| slot.key.as_ref().is_some_and(|key| key.span == word))
             && let Some(callee) = frame.callee.as_deref()
-            && let Some(function) = self.reference.resolve(index, callee, offset)
+            && let Some(function) =
+                self.reference
+                    .resolve(index, callee, offset, snapshot.context.lane)
             && let Some(kwarg) = function.kwargs.iter().find(|k| k.name == name)
         {
             return Some((docs::kwarg_markdown(function, kwarg), word));
         }
         if let Some(function) = binding
             .is_some()
-            .then(|| self.reference.resolve(index, name, offset))
+            .then(|| {
+                self.reference
+                    .resolve(index, name, offset, snapshot.context.lane)
+            })
             .flatten()
         {
             return Some((docs::function_markdown(function), word));
@@ -635,5 +641,45 @@ workflow(type = \"playbook\", tasks = [review, gate, make(param(\"repo\"))])\n";
             .map(|s| s.name)
             .collect();
         assert_eq!(names, ["keep"]);
+    }
+    #[test]
+    fn hover_explains_value_methods_without_hiding_output_fields() {
+        let case = case();
+        for (declaration, expression, needle) in [
+            (
+                "emits = {\"items\": \"list\"}",
+                "read.items.each",
+                "same bounds",
+            ),
+            (
+                "emits = {\"items\": \"list\"}",
+                "read.optional",
+                "dependency optional",
+            ),
+            (
+                "emits = {\"optional\": \"list\"}",
+                "read.optional",
+                "field of task.Command",
+            ),
+        ] {
+            let source = format!(
+                "read = task.Command(\"read\", run = \"true\", {declaration})\nx = {expression}\n"
+            );
+            let snapshot = Snapshot::new(
+                Some(case.entry.clone()),
+                Arc::new(Text::new(source.clone())),
+                Some(Arc::new(Index::build(
+                    &parse(&source, &case.entry).unwrap(),
+                ))),
+                case.snapshot.context.clone(),
+            );
+            let navigator = Navigator {
+                reference: &case.reference,
+                snapshot: &snapshot,
+                read: &read,
+            };
+            let hover = navigator.hover(source.rfind('.').unwrap() + 1).unwrap().0;
+            assert!(hover.contains(needle), "{hover}");
+        }
     }
 }

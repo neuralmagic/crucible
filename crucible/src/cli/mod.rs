@@ -340,7 +340,7 @@ pub(crate) enum PlanAction {
         skip_verify: bool,
         #[arg(
             long,
-            help = "Adopt compatible task, pack, scored, and bound namespaces without changing the pack edition."
+            help = "Adopt compatible namespaces and value methods without changing the pack edition."
         )]
         namespaces: bool,
     },

@@ -542,3 +542,40 @@ fn a_parse_error_is_reported_without_a_compile() {
     assert_eq!(codes(&found), ["parse"]);
     client.shutdown();
 }
+
+#[test]
+fn value_methods_have_signatures_and_preserve_output_completion() {
+    let (_root, dir) = pack();
+    let entry = dir.join("workflow.star");
+    let source = "read = task.Command(\"read\", run = \"true\", emits = {\"optional\": \"list\"})\nfan = task.Command(\"fan\", run = \"true\", over = read.optional.each(max = 4))\nworkflow.Playbook([read, fan])\n";
+    std::fs::write(&entry, source).unwrap();
+    let entry_uri = uri(&entry);
+    let mut client = Client::spawn();
+    initialize(&mut client, &dir);
+    client.notify("textDocument/didOpen", json!({"textDocument": {"uri": entry_uri, "languageId": "starlark", "version": 1, "text": source}}));
+    assert!(
+        client
+            .diagnostics(&entry_uri, <[Value]>::is_empty)
+            .is_empty()
+    );
+    let at = |needle, n| json!({"textDocument": {"uri": entry_uri}, "position": position(source, needle, n)});
+    let signature = client.request("textDocument/signatureHelp", at("max =", 2));
+    assert_eq!(
+        signature["signatures"][0]["label"],
+        "output.each(max: int | None)"
+    );
+    assert_eq!(signature["activeParameter"], 0);
+    let completion = client.request("textDocument/completion", at("read.optional.each", 5));
+    let items = completion.as_array().unwrap();
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["label"], "optional");
+    assert_eq!(items[0]["kind"], 5);
+    let hover = client.request("textDocument/hover", at(".each", 2));
+    assert!(
+        hover["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("same bounds")
+    );
+    client.shutdown();
+}

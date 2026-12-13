@@ -462,6 +462,14 @@ pub enum CompileError {
         function: String,
         suggestion: Option<String>,
     },
+    #[error(".{method}() takes no positional arguments; use named options")]
+    MethodPositional { method: String },
+    #[error(
+        "{task}.optional names a declared output field; use optional({task:?}) to mark the dependency optional"
+    )]
+    OptionalFieldCollision { task: String },
+    #[error("output reference {reference:?} is not callable")]
+    OutputNotCallable { reference: String },
     #[error("{function}() takes exactly one positional argument")]
     NotOnePositional { function: String },
     #[error("{function}() received the wrong value type")]

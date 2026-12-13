@@ -45,12 +45,44 @@ impl Completer<'_> {
             if !members.is_empty() {
                 return members;
             }
-            let fields = self.fields(&object, &word);
-            return if fields.is_empty() {
-                self.answer_methods(&object, &word)
+            let mut fields = if self.snapshot.root_receiver(word.start).is_some() {
+                self.fields(&object, &word)
             } else {
-                fields
+                Vec::new()
             };
+            let receiver = self.snapshot.receiver_path(word.start);
+            if let Some(receiver) = receiver {
+                for method in &self.reference.methods {
+                    let Some((_, name)) = method.name.rsplit_once('.') else {
+                        continue;
+                    };
+                    if self
+                        .reference
+                        .resolve(
+                            self.snapshot.index.as_deref(),
+                            &format!("{receiver}.{name}"),
+                            offset,
+                            self.snapshot.context.lane,
+                        )
+                        .is_some()
+                    {
+                        let mut item = self.item(name, CompletionItemKind::METHOD, &word);
+                        item.documentation = Some(docs::function_documentation(method));
+                        fields.push(self.snippet(
+                            item,
+                            if method.kwargs.is_empty() {
+                                format!("{name}()")
+                            } else {
+                                format!("{name}($0)")
+                            },
+                        ));
+                    }
+                }
+            }
+            if fields.is_empty() || self.snapshot.root_receiver(word.start).is_none() {
+                fields.extend(self.answer_methods(&object, &word));
+            }
+            return fields;
         }
         let call = structure.call_at(offset);
         if let Some(call) = call
@@ -86,8 +118,12 @@ impl Completer<'_> {
 
     /// The DSL constructor a call at `offset` reaches, unless a local binding took the name.
     fn constructor(&self, callee: &str, offset: usize) -> Option<&Function> {
-        self.reference
-            .resolve(self.snapshot.index.as_deref(), callee, offset)
+        self.reference.resolve(
+            self.snapshot.index.as_deref(),
+            callee,
+            offset,
+            self.snapshot.context.lane,
+        )
     }
 
     fn namespace_members(
@@ -951,18 +987,18 @@ mod tests {
                       bare = block(name = \"bare\", tasks = [probe])\n";
         assert_eq!(
             case.labels(&format!("{parsed}x = command(when = screen.|"), parsed),
-            ["advance"]
+            ["advance", "optional"]
         );
         assert_eq!(
             case.labels(
                 &format!("{parsed}x = command(when = screen.advance.|"),
                 parsed
             ),
-            ["any_of", "otherwise"]
+            ["each", "any_of", "otherwise"]
         );
-        assert!(
-            case.labels(&format!("{parsed}x = command(when = bare.|"), parsed)
-                .is_empty()
+        assert_eq!(
+            case.labels(&format!("{parsed}x = command(when = bare.|"), parsed),
+            ["optional"]
         );
     }
 
@@ -977,14 +1013,14 @@ mod tests {
             case.context(),
             false,
         );
-        assert_eq!(labels(&items), ["verdict", "links"]);
+        assert_eq!(labels(&items), ["verdict", "links", "optional"]);
         assert_eq!(
             items[0].detail.as_deref(),
             Some("\"ok\" | \"bad\" · emitted by review")
         );
         assert_eq!(
             case.labels(&format!("{parsed}x = agent(when = gate.|"), parsed),
-            ["ship"]
+            ["ship", "optional"]
         );
         assert_eq!(
             case.labels(&format!("{parsed}x = agent(when = gate.ship.|"), parsed),
@@ -999,7 +1035,7 @@ mod tests {
                 &format!("{parsed}x = agent(when = review.verdict.|"),
                 parsed
             ),
-            ["any_of", "otherwise"]
+            ["each", "any_of", "otherwise"]
         );
         assert!(
             case.labels(&format!("{parsed}x = agent(when = review.nope.|"), parsed)
@@ -1019,5 +1055,59 @@ mod tests {
         let parsed = "def agent(**kw):\n    return kw\n";
         let names = case.labels(&format!("{parsed}agent(|)"), parsed);
         assert!(!names.contains(&"prompt".to_owned()));
+    }
+
+    #[test]
+    fn value_methods_complete_only_on_proven_receivers_and_preserve_fields() {
+        let case = case();
+        let parsed = "read = task.Command(\"read\", run = \"true\", emits = {\"each\": \"list\", \"optional\": \"list\"})\nplain = task.Command(\"plain\", run = \"true\")\nbox = task.Block(\"box\", tasks = [read], exports = {\"items\": read.each})\n";
+        let items = case.complete(
+            &format!("{parsed}x = read.|"),
+            parsed,
+            case.context(),
+            false,
+        );
+        assert_eq!(labels(&items), ["each", "optional"]);
+        assert!(
+            items
+                .iter()
+                .all(|item| item.kind == Some(CompletionItemKind::FIELD))
+        );
+        for receiver in ["read.each", "read.optional", "box.items"] {
+            assert!(
+                case.labels(&format!("{parsed}x = {receiver}.|"), parsed)
+                    .contains(&"each".to_owned())
+            );
+        }
+        assert_eq!(
+            case.labels(&format!("{parsed}x = plain.|"), parsed),
+            ["optional"]
+        );
+        assert_eq!(
+            case.labels(&format!("{parsed}x = read.each.each(|)"), parsed),
+            ["max"]
+        );
+        assert!(
+            case.labels(&format!("{parsed}x = unknown.|"), parsed)
+                .is_empty()
+        );
+        let mut context = case.context();
+        context.lane = Some(WorkflowType::Autoresearch);
+        assert!(
+            case.complete(&format!("{parsed}x = plain.|"), parsed, context, false)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn output_fields_named_after_namespaces_offer_value_methods() {
+        let case = case();
+        for field in ["task", "route", "pack", "scored", "bound", "workflow"] {
+            let parsed = format!(
+                "read = task.Command(\"read\", run = \"true\", emits = {{\"{field}\": \"list\"}})\n"
+            );
+            let names = case.labels(&format!("{parsed}x = read.{field}.|"), &parsed);
+            assert_eq!(names, ["each", "any_of", "otherwise"], "{field}");
+        }
     }
 }

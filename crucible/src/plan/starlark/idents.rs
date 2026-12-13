@@ -110,7 +110,15 @@ fn walk<'a>(node: Visit<'a, AstNoPayload>, codemap: &CodeMap, idents: &mut Ident
         },
         Visit::Expr(expression) => {
             if let Expr::Call(function, arguments) = &expression.node
-                && let Some(name) = namespaces::callee(&function.node)
+                && let Some(name) =
+                    namespaces::callee(&function.node).or_else(|| match &function.node {
+                        Expr::Dot(_, member)
+                            if matches!(member.node.as_str(), "each" | "optional") =>
+                        {
+                            Some(member.node.clone())
+                        }
+                        _ => None,
+                    })
             {
                 idents.callees.insert(name.clone());
                 let named: BTreeMap<String, FileSpan> = arguments
@@ -162,6 +170,9 @@ pub(crate) fn narrow(error: CompileError, idents: &Idents) -> CompileError {
         // is a kwarg on nothing else, so the call site alone identifies it.
         CompileError::UndeclaredSession { .. } | CompileError::SessionWrongType => {
             (None, "session")
+        }
+        CompileError::FanoutNotInteger | CompileError::FanoutOutOfRange { .. } => {
+            (Some("each"), "max")
         }
         CompileError::FixedWorkflowType { .. } => (Some("workflow"), "type"),
         CompileError::WhenNotAnAnswer => (None, "when"),
