@@ -137,11 +137,12 @@ async fn put_files(
 
 /// Every `(table, column)` that pins a stored tree. Aliases and draft or binding provenance name
 /// trees without keeping them.
-const TREE_PINS: [(&str, &str); 7] = [
+const TREE_PINS: [(&str, &str); 8] = [
     ("playbooks", "tree_digest"),
     ("playbook_revisions", "tree_digest"),
     ("pack_imports", "tree_digest"),
     ("playbook_draft_versions", "tree_digest"),
+    ("draft_commits", "tree_digest"),
     ("playbook_standing_launches", "adopted_tree_digest"),
     ("pack_tarballs", "tree_digest"),
     ("scopes", "tree_digest"),

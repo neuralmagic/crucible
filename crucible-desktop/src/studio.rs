@@ -131,8 +131,22 @@ impl App {
 
     /// Keep the working copy in step with the shown run and with what its watcher last read.
     pub fn refresh_working(&mut self) -> bool {
-        let draft = self.draft_target().map(|(draft, _)| draft);
         let mut changed = false;
+        if let Ok(mut pending) = self.commit_msg_pending.lock()
+            && let Some(result) = pending.take()
+        {
+            match result {
+                Ok(msg) => {
+                    self.run.draft_commit_msg = rune::TextEdit::new(&msg);
+                    self.run.draft_note = None;
+                }
+                Err(error) => {
+                    self.run.draft_note = Some(Err(error));
+                }
+            }
+            changed = true;
+        }
+        let draft = self.draft_target().map(|(draft, _)| draft);
         if self.remote.working_sent != draft {
             self.remote.working_watch.watch(draft.as_deref());
             self.remote.working_sent = draft;
@@ -185,15 +199,45 @@ impl App {
         self.remote.live_client.pull(&draft, template.as_deref());
     }
 
+    pub fn edit_commit_msg_in_editor(&mut self) {
+        let Some(working) = self.remote.working.as_ref() else {
+            return;
+        };
+        let initial = self.run.draft_commit_msg.text.clone();
+        let dir = working.dir.clone();
+        let commit_editor_command = self.settings.commit_editor_command.clone();
+        let editor_custom = self.settings.editor_custom;
+        let editor_command = self.settings.editor_command.clone();
+        let editor = self.settings.editor;
+        let slot = std::sync::Arc::clone(&self.commit_msg_pending);
+        std::thread::spawn(move || {
+            let result = crate::editor::edit_commit_message(
+                &initial,
+                &dir,
+                &commit_editor_command,
+                editor_custom,
+                &editor_command,
+                editor,
+            );
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(result);
+            }
+        });
+    }
+
     /// Save the working copy as its draft's next version.
     pub fn save_draft(&mut self) {
         let Some(working) = self.remote.working.clone() else {
             return;
         };
+        let message = {
+            let trimmed = self.run.draft_commit_msg.text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
         self.remote.draft_busy = true;
         self.run.draft_note = None;
         self.remote.draft_after = self.remote.replies;
-        self.remote.live_client.save(working);
+        self.remote.live_client.save(working, message);
     }
 
     pub fn show_pack(&mut self, source: PackSource) {
@@ -204,6 +248,14 @@ impl App {
     /// Launch the working copy's draft.
     pub fn launch_working(&mut self) {
         if let Some(working) = &self.remote.working {
+            if working
+                .branch
+                .as_deref()
+                .is_some_and(|branch| branch != "main")
+            {
+                self.run.draft_note = Some(Err("The desktop launch form currently targets main. Launch this branch through the draft API, or switch to main first.".to_string()));
+                return;
+            }
             let target = Target::Draft(working.draft.clone());
             self.open_launcher(target);
         }
@@ -224,6 +276,7 @@ impl App {
                 self.run.pack_source = Some(PackSource::Working);
                 self.run.pack_file = None;
                 self.run.draft_note = note.map(Ok);
+                self.run.draft_commit_msg = rune::TextEdit::new("");
                 self.reread_history();
             }
             Err(error) => self.run.draft_note = Some(Err(error)),

@@ -1094,6 +1094,10 @@ pub struct DraftHistoryEntry {
     /// Absent when the controller has no stored tree to compare.
     #[serde(default)]
     pub changes: Option<Vec<DraftChangedFile>>,
+    #[serde(default)]
+    pub commit_oid: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

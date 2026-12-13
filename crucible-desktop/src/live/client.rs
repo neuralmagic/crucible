@@ -262,9 +262,8 @@ impl Client {
         });
     }
 
-    /// Save `working` as its draft's next version.
-    pub fn save(&self, working: Working) {
-        self.start(Action::Save(working));
+    pub fn save(&self, working: Working, message: Option<String>) {
+        self.start(Action::Save { working, message });
     }
 
     /// Connect again with whatever crux's config now holds.
