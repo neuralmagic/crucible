@@ -32,9 +32,7 @@ pub(crate) fn section(entry: &Entry, overview: &Overview, app: &App, p: &Paint) 
                     "Branches & history"
                 })
                 .variant(ButtonVariant::Ghost)
-                .on_press(|app: &mut App| {
-                    app.remote.library.versions_expanded = !app.remote.library.versions_expanded
-                })
+                .on_press(|app: &mut App| app.toggle_draft_versions())
                 .build(p.k)
                 .key("draft-versions-toggle"),
             ),
@@ -45,14 +43,29 @@ pub(crate) fn section(entry: &Entry, overview: &Overview, app: &App, p: &Paint) 
         Err(error) => return section.child(banner(error, p)),
     };
     section = section.child(
-        note("Every save keeps a version you can compare. Launch uses the controller’s saved version; edits on this device need to be saved first.", p)
-            .key("draft-versions-help"),
+        note(
+            "Each save keeps a version. Launch uses the controller’s copy.",
+            p,
+        )
+        .key("draft-versions-help"),
     );
-    for branch in remote
-        .branches
-        .iter()
-        .filter(|branch| expanded || branch.is_default)
-    {
+    let branches = app
+        .remote
+        .library
+        .timeline
+        .history
+        .as_ref()
+        .and_then(|history| history.as_ref().ok())
+        .map(|graph| &graph.branches)
+        .filter(|_| expanded)
+        .unwrap_or(&remote.branches);
+    for branch in branches.iter().filter(|branch| {
+        if expanded {
+            branch.name == app.remote.library.timeline.branch
+        } else {
+            branch.is_default
+        }
+    }) {
         let target = Target::DraftBranch {
             id: entry.id.clone(),
             branch: branch.name.clone(),
@@ -117,14 +130,8 @@ pub(crate) fn section(entry: &Entry, overview: &Overview, app: &App, p: &Paint) 
     }
     if !expanded && remote.branches.len() > 1 {
         section = section.child(
-            note(
-                format!(
-                    "{} other branches · Expand to choose a branch or compare saves",
-                    remote.branches.len() - 1
-                ),
-                p,
-            )
-            .key("draft-other-branches"),
+            note(format!("{} other branches", remote.branches.len() - 1), p)
+                .key("draft-other-branches"),
         );
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -142,13 +149,7 @@ pub(crate) fn section(entry: &Entry, overview: &Overview, app: &App, p: &Paint) 
             .key("draft-local-copy");
         match working {
             None => {
-                local = local.child(
-                    note(
-                        "Want to make changes? Get a copy to edit on this device.",
-                        p,
-                    )
-                    .grow(1.0),
-                );
+                local = local.child(note("Edit a copy on this device.", p).grow(1.0));
                 if entry.editable {
                     local = local.child(
                         Button::new("Get working copy")
@@ -164,7 +165,7 @@ pub(crate) fn section(entry: &Entry, overview: &Overview, app: &App, p: &Paint) 
                 let branch = working.branch.as_deref().unwrap_or("main");
                 let head = remote.branches.iter().find(|entry| entry.name == branch);
                 let state = if app.remote.working_edited {
-                    "Changes on this device"
+                    "Unsaved changes"
                 } else if head
                     .is_some_and(|head| Some(&head.commit_oid) == working.commit_oid.as_ref())
                 {
@@ -257,64 +258,18 @@ pub(crate) fn section(entry: &Entry, overview: &Overview, app: &App, p: &Paint) 
         }
     }
     if expanded {
-        section = section.child(heading("Recent saves on main", p).key("draft-history-heading"));
-        match &overview.history {
-            Err(error) => section = section.child(banner(error, p)),
-            Ok(history) if history.is_empty() => {
-                section = section.child(note("No saved versions yet.", p))
-            }
-            Ok(history) => {
-                for saved in history.iter().take(5) {
-                    section = section.child(
-                        row()
-                            .w_full()
-                            .gap(12.0)
-                            .center_y()
-                            .key(format!("draft-history-{}", saved.version))
-                            .child(note(
-                                saved
-                                    .commit_oid
-                                    .as_deref()
-                                    .map(short_commit)
-                                    .unwrap_or_else(|| format!("v{}", saved.version)),
-                                p,
-                            ))
-                            .child(
-                                note(
-                                    saved
-                                        .message
-                                        .clone()
-                                        .filter(|message| !message.is_empty())
-                                        .unwrap_or_else(|| {
-                                            format!("Saved version {}", saved.version)
-                                        }),
-                                    p,
-                                )
-                                .grow(1.0),
-                            )
-                            .child(tag(
-                                if saved.schema_digest.is_some() {
-                                    "Compiles"
-                                } else {
-                                    "Needs fixes"
-                                },
-                                p,
-                            )),
-                    );
-                }
-                let id = entry.id.clone();
-                section = section.child(
-                    Button::new("Compare saved versions")
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(move |app: &mut App| {
-                            app.select(Selection::playbook(&id));
-                            app.show_pane(crate::workspace::PaneKind::History);
-                        })
-                        .build(p.k)
-                        .key("overview-draft-history"),
-                );
-            }
-        }
+        section = section.child(crate::ui::draft_timeline::view(app, p));
+        let id = entry.id.clone();
+        section = section.child(
+            Button::new("Compare saves")
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |app: &mut App| {
+                    app.select(Selection::playbook(&id));
+                    app.show_pane(crate::workspace::PaneKind::History);
+                })
+                .build(p.k)
+                .key("overview-draft-history"),
+        );
     }
     section
 }

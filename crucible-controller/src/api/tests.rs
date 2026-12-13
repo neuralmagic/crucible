@@ -3491,6 +3491,9 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/playbook-drafts/{id}/origin/files",
         "/api/playbook-drafts/{id}/history",
         "/api/playbook-drafts/{id}/diff",
+        "/api/playbook-drafts/{id}/commits/{oid}/diff",
+        "/api/playbook-drafts/{id}/branches",
+        "/api/playbook-drafts/{id}/branches/{branch}",
         "/api/playbook-drafts/{id}/tarball",
         "/api/playbook-drafts/{id}/versions",
         "/api/playbook-drafts/{id}/rename",
@@ -16633,5 +16636,74 @@ async fn a_draft_launch_refuses_a_changed_commit_even_when_its_schema_matches(
     assert_eq!(status, StatusCode::OK, "{run}");
     assert_eq!(run["launch"]["draft_ref"], "main");
     assert_eq!(run["launch"]["commit_oid"], commit);
+    Ok(())
+}
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn commit_diffs_include_feature_branch_changes_and_respect_draft_access(
+    pool: PgPool,
+) -> Result<()> {
+    let (db, _dir) = db_with(pool);
+    let app = app_with_admins(db, vec!["wren".to_string()]);
+    for id in ["timeline", "other-timeline"] {
+        let (status, body) = post_admin(
+            &app,
+            "/api/playbook-drafts",
+            serde_json::json!({"id": id, "description": "Timeline test"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let (status, branch) = post_admin(
+        &app,
+        "/api/playbook-drafts/timeline/branches",
+        serde_json::json!({"name": "feature/reporting", "from": "main"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{branch}");
+    let parent = branch["commit_oid"].as_str().expect("parent");
+    let (_, files) = get_json_object(&app, "/api/playbook-drafts/timeline/files").await;
+    let mut files = files["files"].clone();
+    files["README.md"] = serde_json::json!("A new report\n");
+    let (status, saved) = post_admin(&app, "/api/playbook-drafts/timeline/versions", serde_json::json!({"files": files, "branch": "feature/reporting", "base_commit": parent, "message": "Add reporting notes"})).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, history) = get_json(
+        &app,
+        "/api/playbook-drafts/timeline/history?branch=feature%2Freporting",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(history[0]["parent_oids"], serde_json::json!([parent]));
+    assert_eq!(history[1]["parent_oids"], serde_json::json!([]));
+    let commit = history[0]["commit_oid"].as_str().expect("commit");
+    let path = format!("/api/playbook-drafts/timeline/commits/{commit}/diff");
+    let (status, diff) = get_json_object(&app, &path).await;
+    assert_eq!(status, StatusCode::OK, "{diff}");
+    assert_eq!(diff["commit_oid"], commit);
+    assert_eq!(diff["parent_oid"], parent);
+    assert_eq!(diff["files"][0]["path"], "README.md");
+    assert_eq!(diff["files"][0]["change"], "added");
+    assert!(
+        diff["files"][0]["unified"]
+            .as_str()
+            .expect("patch")
+            .contains("+A new report")
+    );
+    let (status, root) = get_json_object(
+        &app,
+        &format!("/api/playbook-drafts/timeline/commits/{parent}/diff"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{root}");
+    assert!(root["parent_oid"].is_null());
+    assert_eq!(root["files"].as_array().expect("root files").len(), 2);
+    let (status, _) = get_json_object(
+        &app,
+        &format!("/api/playbook-drafts/other-timeline/commits/{commit}/diff"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = send(&app, "GET", &path, "alice", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     Ok(())
 }

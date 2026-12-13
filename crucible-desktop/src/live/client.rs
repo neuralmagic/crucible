@@ -93,6 +93,7 @@ impl Shared {
         match reply {
             Reply::Overview(overview) => self.snapshot.overview = Some(Arc::new(overview)),
             Reply::TagsSaved(saved) => self.snapshot.tags_saved = Some(saved),
+            Reply::Timeline(response) => self.snapshot.timeline = Some(Arc::new(response)),
             Reply::Prepared { target, result } => {
                 self.snapshot.prepared = Some(Prepared {
                     seq,
@@ -140,6 +141,10 @@ impl Client {
             entry: Box::new(entry),
             request,
         });
+    }
+
+    pub fn timeline(&self, request: crate::draft_timeline::Request) {
+        self.start(Action::Timeline(request));
     }
 
     pub fn save_tags(&self, save: crate::library::overview::TagSave) {

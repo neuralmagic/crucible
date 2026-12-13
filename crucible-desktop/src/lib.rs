@@ -17,6 +17,7 @@ mod cron;
 mod diff;
 mod dock_tile;
 mod draft;
+mod draft_timeline;
 mod draft_versions;
 mod editor;
 mod filter;

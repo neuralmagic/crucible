@@ -1097,6 +1097,8 @@ pub struct DraftHistoryEntry {
     #[serde(default)]
     pub commit_oid: Option<String>,
     #[serde(default)]
+    pub parent_oids: Option<Vec<String>>,
+    #[serde(default)]
     pub message: Option<String>,
 }
 

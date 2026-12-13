@@ -43,6 +43,9 @@ impl App {
         }
         self.remote.history_loaded = snapshot.history_loaded;
         self.answer_overview(snapshot.overview, snapshot.tags_saved);
+        if let Some(response) = snapshot.timeline {
+            self.remote.library.timeline.accept(&response);
+        }
         self.answer_rerun(snapshot.reran);
         self.answer_launcher(snapshot.prepared, snapshot.launched);
         self.answer_draft(snapshot.synced);

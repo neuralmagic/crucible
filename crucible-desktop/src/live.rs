@@ -519,6 +519,7 @@ pub struct Snapshot {
     pub history_loaded: Option<String>,
     pub overview: Option<Arc<crate::library::overview::Overview>>,
     pub tags_saved: Option<crate::library::overview::TagsSaved>,
+    pub timeline: Option<Arc<crate::draft_timeline::Response>>,
     pub prepared: Option<Prepared>,
     pub launched: Option<Launched>,
     pub reran: Option<Reran>,

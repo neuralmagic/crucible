@@ -45,6 +45,7 @@ impl App {
         if self.remote.library.selected.as_deref() != Some(key) {
             self.run.draft_note = None;
             self.remote.library.versions_expanded = false;
+            self.remote.library.timeline.reset();
         }
         self.page = Page::Playbooks;
         self.remote.library.selected = Some(key.to_string());
@@ -67,7 +68,41 @@ impl App {
         library.overview = None;
         library.tag_editor = None;
         self.page = Page::Playbooks;
+        let timeline =
+            (library.versions_expanded && entry.target().branch().is_some()).then(|| {
+                let branch = library.timeline.branch.clone();
+                library.timeline.load(&entry.id, &branch)
+            });
         self.remote.live_client.overview(entry, library.request);
+        if let Some(request) = timeline {
+            self.remote.live_client.timeline(request);
+        }
+    }
+
+    pub fn toggle_draft_versions(&mut self) {
+        self.remote.library.versions_expanded = !self.remote.library.versions_expanded;
+        if self.remote.library.versions_expanded && self.remote.library.timeline.history.is_none() {
+            self.refresh_timeline();
+        }
+    }
+
+    pub fn refresh_timeline(&mut self) {
+        let Some(overview) = self.remote.library.overview.as_ref() else {
+            return;
+        };
+        let branch = self.remote.library.timeline.branch.clone();
+        let request = self
+            .remote
+            .library
+            .timeline
+            .load(overview.target.id(), &branch);
+        self.remote.live_client.timeline(request);
+    }
+
+    pub fn pick_timeline_commit(&mut self, oid: &str) {
+        if let Some(request) = self.remote.library.timeline.select(oid) {
+            self.remote.live_client.timeline(request);
+        }
     }
 
     pub fn edit_playbook_tags(&mut self) {

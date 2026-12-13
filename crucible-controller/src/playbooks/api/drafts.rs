@@ -866,6 +866,7 @@ pub struct DraftHistoryEntryDto {
     /// to compare.
     pub changes: Option<Vec<DraftChangedFileDto>>,
     pub commit_oid: Option<String>,
+    pub parent_oids: Option<Vec<String>>,
     pub message: Option<String>,
 }
 
@@ -878,6 +879,7 @@ impl From<HistoryEntry> for DraftHistoryEntryDto {
                 .changes
                 .map(|changes| changes.into_iter().map(Into::into).collect()),
             commit_oid: e.commit_oid,
+            parent_oids: e.parent_oids,
             message: e.message,
         }
     }
@@ -1002,6 +1004,43 @@ pub(crate) async fn get_playbook_draft_diff(
         Ok(Some(diff)) => Json(DraftDiffDto::from(diff)).into_response(),
         Ok(None) => not_found(format!("no draft {id:?} at that version")),
         Err(e) => draft_refusal(e),
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DraftCommitDiffDto {
+    pub commit_oid: String,
+    pub parent_oid: Option<String>,
+    pub files: Vec<DraftFileDiffDto>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/playbook-drafts/{id}/commits/{oid}/diff",
+    params(("id" = String, Path, description = "Draft id"), ("oid" = String, Path, description = "Full commit id")),
+    responses(
+        (status = 200, description = "Changes against the first parent, or an empty tree for the root commit", body = DraftCommitDiffDto),
+        (status = 404, description = "Draft or commit unavailable", body = ErrorBody)
+    )
+)]
+pub(crate) async fn get_playbook_draft_commit_diff(
+    State(state): State<ApiState>,
+    caller: crate::authz::Caller,
+    Path((id, oid)): Path<(String, String)>,
+) -> Response {
+    if let Err(refused) =
+        readable_draft(&state, &caller, &id, crate::authz::action::Verb::Read).await
+    {
+        return refused;
+    }
+    match crate::playbooks::draft_history::commit_diff(state.db.pool(), &id, &oid).await {
+        Ok(diff) => Json(DraftCommitDiffDto {
+            commit_oid: diff.commit_oid,
+            parent_oid: diff.parent_oid,
+            files: diff.files.into_iter().map(Into::into).collect(),
+        })
+        .into_response(),
+        Err(error) => draft_refusal(error),
     }
 }
 

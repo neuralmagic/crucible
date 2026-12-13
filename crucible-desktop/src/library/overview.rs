@@ -13,7 +13,6 @@ pub struct Overview {
     pub target: Target,
     pub schema: Result<Value, String>,
     pub draft: Result<Option<crate::draft_versions::RemoteDraft>, String>,
-    pub history: Result<Vec<crux::dto::DraftHistoryEntry>, String>,
     pub secrets: Result<Vec<DeclaredSecret>, String>,
     pub runs: Result<Vec<crux::dto::PlaybookRun>, String>,
     pub schedules: Result<Vec<crux::dto::Schedule>, String>,
@@ -62,7 +61,6 @@ impl Overview {
             request,
             schema: Err(error.clone()),
             draft: Err(error.clone()),
-            history: Err(error.clone()),
             secrets: Err(error.clone()),
             runs: Err(error.clone()),
             schedules: Err(error),
@@ -112,15 +110,8 @@ impl Overview {
             .await
             .map(Some)
         };
-        let history = async {
-            if target.branch().is_none() {
-                return Ok(Vec::new());
-            }
-            within("draft history", c.client.draft_history(target.id())).await
-        };
-        let (draft, history, schema, secrets, runs, schedules) = tokio::join!(
+        let (draft, schema, secrets, runs, schedules) = tokio::join!(
             draft,
-            history,
             schema,
             secrets,
             within(
@@ -147,7 +138,6 @@ impl Overview {
             target,
             schema,
             draft,
-            history,
             secrets,
             runs,
             schedules,

@@ -41,6 +41,7 @@ pub struct HistoryEntry {
     /// `None` when this save or the previous one has no stored tree to compare.
     pub changes: Option<Vec<ChangedFile>>,
     pub commit_oid: Option<String>,
+    pub parent_oids: Option<Vec<String>>,
     pub message: Option<String>,
 }
 
@@ -95,6 +96,7 @@ pub async fn history(pool: &PgPool, id: &str) -> Result<Vec<HistoryEntry>> {
                 previous: row.try_get("previous")?,
                 changes,
                 commit_oid: row.try_get("commit_oid")?,
+                parent_oids: None,
                 message: row.try_get("commit_message")?,
             })
         })
@@ -120,13 +122,20 @@ pub async fn branch_history(
     .await
     .context("reading branch head for history")
     .map_err(DraftError::Internal)?;
-    let Some(mut cursor) = head else {
+    let Some(head) = head else {
         return Ok(Vec::new());
     };
 
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    while seen.insert(cursor.clone()) && out.len() < 200 {
+    let mut pending = std::collections::VecDeque::from([head]);
+    while let Some(cursor) = pending.pop_front() {
+        if out.len() >= 200 {
+            break;
+        }
+        if !seen.insert(cursor.clone()) {
+            continue;
+        }
         let row = sqlx::query(
             "SELECT c.commit_oid, c.tree_digest, c.parent_oids, c.message, c.author,
                     c.schema_digest, c.diagnostics, c.core_rev, c.created_at,
@@ -233,12 +242,10 @@ pub async fn branch_history(
             previous: None,
             changes,
             commit_oid: Some(commit_oid),
+            parent_oids: Some(parent_oids.clone()),
             message: (!message.is_empty()).then_some(message),
         });
-        match first_parent {
-            Some(next) => cursor = next,
-            None => break,
-        }
+        pending.extend(parent_oids);
     }
     Ok(out)
 }
@@ -297,6 +304,57 @@ pub async fn diff(
         .await
         .context("joining the draft diff worker")?;
     Ok(Some(VersionDiff { from, to, files }))
+}
+
+#[derive(Debug)]
+pub struct CommitDiff {
+    pub commit_oid: String,
+    pub parent_oid: Option<String>,
+    pub files: Vec<FileDiff>,
+}
+
+async fn commit_tree(
+    pool: &PgPool,
+    id: &str,
+    oid: &str,
+) -> Result<(PackTree, Vec<String>), DraftError> {
+    let row = sqlx::query("SELECT tree_digest, parent_oids FROM draft_commits WHERE draft_id = $1 AND commit_oid = $2")
+        .bind(id).bind(oid).fetch_optional(pool).await.context("reading draft commit for comparison")?
+        .ok_or_else(|| DraftError::NotFound(format!("draft {id:?} has no commit {oid:?}")))?;
+    let digest: String = row
+        .try_get("tree_digest")
+        .context("reading commit tree digest")?;
+    let digest = digest
+        .parse()
+        .map_err(|e: String| DraftError::Internal(anyhow::anyhow!(e)))?;
+    let parents: serde_json::Value = row
+        .try_get("parent_oids")
+        .context("reading commit parents")?;
+    let parents = serde_json::from_value(parents).context("decoding commit parents")?;
+    let tree = crate::playbooks::pack_trees::get_tree(pool, &digest)
+        .await
+        .context("loading commit tree")?
+        .ok_or_else(|| {
+            DraftError::NotFound(format!("draft {id:?} commit {oid:?} has no stored tree"))
+        })?;
+    Ok((tree, parents))
+}
+
+pub async fn commit_diff(pool: &PgPool, id: &str, oid: &str) -> Result<CommitDiff, DraftError> {
+    let (after, parents) = commit_tree(pool, id, oid).await?;
+    let parent_oid = parents.first().cloned();
+    let before = match &parent_oid {
+        Some(parent) => Some(commit_tree(pool, id, parent).await?.0),
+        None => None,
+    };
+    let files = tokio::task::spawn_blocking(move || diff_trees(before.as_ref(), &after))
+        .await
+        .context("joining the commit diff worker")?;
+    Ok(CommitDiff {
+        commit_oid: oid.to_string(),
+        parent_oid,
+        files,
+    })
 }
 
 fn diff_trees(before: Option<&PackTree>, after: &PackTree) -> Vec<FileDiff> {

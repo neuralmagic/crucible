@@ -41,6 +41,7 @@ pub struct Library {
     pub tag_editor: Option<TagEditor>,
     pub tag_input: TextEdit,
     pub versions_expanded: bool,
+    pub timeline: crate::draft_timeline::Timeline,
 }
 
 #[derive(Default)]

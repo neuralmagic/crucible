@@ -41,6 +41,7 @@ pub(in crate::live) enum Action {
         request: u64,
     },
     SaveTags(crate::library::overview::TagSave),
+    Timeline(crate::draft_timeline::Request),
     /// Read a target's params schema and the admin caps, for a launch form.
     Prepare(Target),
     Launch {
@@ -99,6 +100,7 @@ pub(in crate::live) enum Action {
 pub(in crate::live) enum Reply {
     Overview(crate::library::overview::Overview),
     TagsSaved(crate::library::overview::TagsSaved),
+    Timeline(crate::draft_timeline::Response),
     Prepared {
         target: Target,
         result: Result<Form, String>,
@@ -164,6 +166,7 @@ impl Action {
                 Reply::Overview(crate::library::overview::Overview::read(&c, *entry, request).await)
             }
             Action::SaveTags(save) => Reply::TagsSaved(save.run(&c).await),
+            Action::Timeline(request) => Reply::Timeline(request.read(&c).await),
             Action::Prepare(target) => {
                 let result = prepare(&c, &target).await;
                 Reply::Prepared { target, result }
@@ -237,6 +240,10 @@ impl Action {
             Action::Overview { entry, request } => Reply::Overview(
                 crate::library::overview::Overview::failed(entry.target(), request, why),
             ),
+            Action::Timeline(request) => Reply::Timeline(crate::draft_timeline::Response {
+                request,
+                result: Err(why),
+            }),
             Action::SaveTags(save) => Reply::TagsSaved(crate::library::overview::TagsSaved {
                 request: save.request,
                 target: save.target,
