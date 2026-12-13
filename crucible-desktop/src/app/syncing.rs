@@ -35,6 +35,12 @@ impl App {
         self.remote.registered = snapshot.registered;
         self.remote.shareable = snapshot.shareable;
         self.remote.catalog = snapshot.catalog;
+        if let Some(key) = self.remote.library.pending_open.take()
+            && self.page == crate::Page::Playbooks
+            && self.remote.library.selected.as_deref() == Some(&key)
+        {
+            self.open_playbook_overview(&key);
+        }
         self.remote.history_loaded = snapshot.history_loaded;
         self.answer_overview(snapshot.overview, snapshot.tags_saved);
         self.answer_rerun(snapshot.reran);

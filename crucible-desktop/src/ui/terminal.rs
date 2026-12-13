@@ -28,6 +28,7 @@ pub(crate) fn terminal_fullscreen(pane: &Pane, app: &App, p: &Paint) -> El {
         .gap(10.0)
         .center_y()
         .window_drag()
+        .child(crate::ui::navigation::controls(app, p))
         .fill(p.c.layer_01)
         .child(icon(&oc::CONSOLE, 14.0).color(status_color))
         .child(

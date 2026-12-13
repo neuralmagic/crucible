@@ -235,6 +235,7 @@ pub(crate) fn settings_pane(app: &App, p: &Paint) -> El {
                         .center_y()
                         .gap(10.0)
                         .window_drag()
+                        .child(crate::ui::navigation::controls(app, p))
                         .child(
                             text("Settings")
                                 .font(p.display(TITLE))

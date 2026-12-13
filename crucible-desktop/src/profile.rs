@@ -588,6 +588,7 @@ impl crate::App {
     }
 
     fn connect(&mut self, target: Target) {
+        self.history.clear();
         self.logo.reset_remote();
         self.artifacts.clear();
         self.remote = crate::remote::Remote::new(

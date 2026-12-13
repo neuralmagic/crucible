@@ -1,5 +1,8 @@
 //! The Triggers page: what launches playbooks without a person, schedules then webhooks.
 
+use crate::history::{Detail, Place};
+use crate::ui::navigation::ViewLink;
+
 use std::collections::BTreeMap;
 
 use crux::dto::{Webhook, WebhookDelivery, WebhookSecret};
@@ -213,7 +216,12 @@ fn webhook_row(hook: &Webhook, open: bool, app: &App, now: i64, p: &Paint) -> El
                     app.remote.desk.webhook = if open { None } else { Some(picked.clone()) };
                 })
                 .build(p.k)
-                .key(format!("webhook-open-{}", hook.id)),
+                .key(format!("webhook-open-{}", hook.id))
+                .view_link(if open {
+                    Place::page(crate::Page::Triggers)
+                } else {
+                    Place::detail(Detail::Webhook(hook.id.clone()))
+                }),
         )
 }
 

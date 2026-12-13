@@ -61,7 +61,7 @@ rand = "0.10"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 gloo-timers = { version = "0.3", features = ["futures"] }
-web-sys = { version = "0.3", features = ["Window", "Location", "WebSocket", "BinaryType", "MessageEvent", "CloseEvent", "ErrorEvent"] }
+web-sys = { version = "0.3", features = ["Window", "Location", "History", "Event", "EventTarget", "WebSocket", "BinaryType", "MessageEvent", "CloseEvent", "ErrorEvent"] }
 js-sys = "0.3"
 vt100 = "0.15"
 jiff = { version = "0.2", features = ["js"] }

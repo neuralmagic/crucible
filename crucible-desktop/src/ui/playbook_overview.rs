@@ -1,3 +1,5 @@
+use crate::history::{Detail, Place};
+use crate::ui::navigation::ViewLink;
 use rune::{El, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, TextInput};
 
@@ -32,7 +34,8 @@ pub(crate) fn page(entry: &Entry, app: &App, p: &Paint) -> El {
             app.remote.library.tag_editor = None;
         })
         .build(p.k)
-        .key("library-back");
+        .key("library-back")
+        .view_link(Place::page(Page::Playbooks));
     let header = frame(
         "overview",
         "Playbook overview",
@@ -71,7 +74,8 @@ pub(crate) fn page(entry: &Entry, app: &App, p: &Paint) -> El {
                     })
                 })
                 .build(p.k)
-                .key("overview-runs"),
+                .key("overview-runs")
+                .view_link(Place::selection(Selection::playbook(&entry.id))),
         );
     }
     actions = actions.child(crate::ui::library::favorite_button(entry, app, p));
@@ -356,7 +360,11 @@ fn runs(overview: &Overview, p: &Paint) -> El {
                             .variant(ButtonVariant::Ghost)
                             .on_press(move |app: &mut App| app.follow(&link))
                             .build(p.k)
-                            .key(format!("overview-run-{}", run.key)),
+                            .key(format!("overview-run-{}", run.key))
+                            .view_link(Place::selection(Selection::Live {
+                                playbook: overview.target.id().to_string(),
+                                launch: Some(run.key.clone()),
+                            })),
                     ),
                 )
                 .child(body(
@@ -410,7 +418,8 @@ fn schedules(overview: &Overview, p: &Paint) -> El {
                 .variant(ButtonVariant::Ghost)
                 .on_press(|app: &mut App| app.page = Page::Triggers)
                 .build(p.k)
-                .key("overview-triggers"),
+                .key("overview-triggers")
+                .view_link(Place::page(Page::Triggers)),
         ),
     )
 }
@@ -462,7 +471,8 @@ fn related(entry: &Entry, app: &App, p: &Paint) -> El {
                     Button::new(other.id.clone())
                         .variant(ButtonVariant::Ghost)
                         .on_press(move |app: &mut App| app.open_playbook_overview(&key))
-                        .build(p.k),
+                        .build(p.k)
+                        .view_link(Place::detail(Detail::Overview(other.key()))),
                 ),
         );
     }

@@ -32,6 +32,7 @@ pub struct Library {
     pub sort: Sort,
     pub owner: Option<String>,
     pub selected: Option<String>,
+    pub pending_open: Option<String>,
     pub tag: Option<String>,
     pub favorites_only: bool,
     pub request: u64,

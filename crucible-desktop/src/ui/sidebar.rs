@@ -1,5 +1,8 @@
 //! The sidebar: the brand, the pages, search and filters, and the playbooks or packs.
 
+use crate::history::Place;
+use crate::ui::navigation::ViewLink;
+
 use crate::filter::{Filters, LandedFilter, OriginFilter, OwnerFilter};
 use crate::ignition::Spark;
 use crate::live::{LaunchStatus, LiveDraft, LivePlaybook, LiveView, Row};
@@ -214,6 +217,7 @@ pub(crate) fn sidebar(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                 })
                 .build(p.k)
                 .key("nav-playbooks")
+                .view_link(Place::page(crate::Page::Playbooks))
                 .children(crate::ui::motion::navigation_mark(
                     app.page == crate::Page::Playbooks,
                     p,
@@ -260,6 +264,15 @@ fn pages_nav(app: &App, p: &Paint) -> El {
     };
     let group = |group: crate::Group, glyph: &'static Icon, badge: usize| {
         let on = app.page.group() == Some(group);
+        let destination =
+            if group == crate::Group::Inbox && app.waiting() == 0 && app.approvals_waiting() > 0 {
+                crate::Page::Approvals
+            } else {
+                app.tabs(group)
+                    .first()
+                    .copied()
+                    .unwrap_or(crate::Page::Runs)
+            };
         let (entry, key) = row_(group.id(), group.title(), glyph, on, badge);
         entry
             .on_select(move |app: &mut App, tx: &mut Tx| {
@@ -269,6 +282,7 @@ fn pages_nav(app: &App, p: &Paint) -> El {
             })
             .build(p.k)
             .key(key)
+            .view_link(Place::page(destination))
             .children(crate::ui::motion::navigation_mark(on, p))
     };
     let page = |page: crate::Page, glyph: &'static Icon| {
@@ -281,6 +295,7 @@ fn pages_nav(app: &App, p: &Paint) -> El {
             })
             .build(p.k)
             .key(key)
+            .view_link(Place::page(page))
             .children(crate::ui::motion::navigation_mark(app.page == page, p))
     };
     col()
@@ -767,6 +782,7 @@ fn live_rows(app: &App, rows: &[Row], now: i64, p: &Paint) -> Vec<El> {
             item.build(p.k)
                 .help(tip)
                 .key(format!("live-{}", playbook.id))
+                .view_link(Place::selection(Selection::playbook(&playbook.id)))
         })
         .collect()
 }
@@ -790,7 +806,9 @@ fn draft_row(draft: &LiveDraft, current: Option<&str>, now: i64, p: &Paint) -> E
     if draft.saved > 0 {
         item = item.detail(age(draft.saved, now));
     }
-    item.build(p.k).key(format!("draft-{}", draft.id))
+    item.build(p.k)
+        .key(format!("draft-{}", draft.id))
+        .view_link(Place::selection(Selection::playbook(&draft.id)))
 }
 
 fn pack_row(app: &App, pack: &PackView, p: &Paint) -> El {
@@ -814,6 +832,7 @@ fn pack_row(app: &App, pack: &PackView, p: &Paint) -> El {
         .on_select(move |app: &mut App, _: &mut Tx| app.select(Selection::Local(name.clone())))
         .build(p.k)
         .key(format!("pack-{}", pack.name))
+        .view_link(Place::selection(Selection::Local(pack.name.clone())))
 }
 
 fn lava_status(status: RowStatus, key: &str, app: &App, p: &Paint) -> RowStatus {

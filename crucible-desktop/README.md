@@ -359,6 +359,16 @@ which `crux` reads, and `CRUCIBLE_MCP_URL` and `CRUCIBLE_MCP_TOKEN`.
 
 ## Links
 
+Back and Forward sit beside the view title and use the existing keyboard shortcuts.
+History includes playbook overviews, individual runs, and cluster and settings drill-downs.
+Switching controller profiles clears that history.
+
+In the browser build, navigation uses real links under the current app mount, such as
+`/next/#/playbooks/draft%3Atriage` and `/next/#/runs/triage/launch/playbook%3Atriage%3A123`.
+Links can be bookmarked, reloaded, or opened in another tab. Browser Back and Forward stay
+in sync with the app controls. Run and task copy buttons produce web URLs in the browser
+and native app links on desktop; both pin the displayed launch.
+
 The app opens `crucible-playbooks://` links, so a run can be handed to someone, or to an agent,
 as a link:
 
