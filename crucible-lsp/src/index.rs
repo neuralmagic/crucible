@@ -24,6 +24,7 @@ const MAX_RESULT_HOPS: usize = 16;
 pub struct Index {
     /// The declared lane, when the source calls `workflow()` or `default_autoresearch()`.
     pub lane: Option<WorkflowType>,
+    pub methods: crucible::plan::starlark::combinators::Facts,
     pub bindings: Vec<Binding>,
     pub calls: Vec<Call>,
     pub loads: Vec<Load>,
@@ -154,7 +155,10 @@ impl Value {
 
 impl Index {
     pub fn build(module: &AstModule) -> Index {
-        let mut index = Index::default();
+        let mut index = Index {
+            methods: crucible::plan::starlark::combinators::Facts::build(module),
+            ..Index::default()
+        };
         let mut walker = Walker {
             index: &mut index,
             scope: None,
@@ -227,10 +231,15 @@ impl Index {
         let mut implied: Vec<(&str, &'static str)> = Vec::new();
         if let Some(over) = call.kwarg("over") {
             let list = match over.kind {
-                ValueKind::Call(each) => self
-                    .calls
-                    .get(each)
-                    .and_then(|each| each.positional(0).or_else(|| each.kwarg("list"))),
+                ValueKind::Call(each) => self.calls.get(each).and_then(|each| {
+                    if self.methods.method(&each.callee, self.lane)
+                        == Some(crucible::plan::starlark::combinators::Method::Each)
+                    {
+                        Some(over)
+                    } else {
+                        each.positional(0).or_else(|| each.kwarg("list"))
+                    }
+                }),
                 _ => Some(over),
             };
             implied.extend(
@@ -507,6 +516,14 @@ impl Walker<'_> {
                     _ => {
                         self.expr(function);
                         crucible::plan::starlark::namespaces::callee(&function.node)
+                            .or_else(|| {
+                                let path =
+                                    crucible::plan::starlark::combinators::path(&function.node)?;
+                                crucible::plan::starlark::combinators::Method::named(
+                                    path.rsplit_once('.')?.1,
+                                )?;
+                                Some(path)
+                            })
                             .map(|name| (name, bytes(function.span)))
                     }
                 };

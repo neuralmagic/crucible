@@ -16,6 +16,7 @@ use tower_lsp_server::ls_types::{
 
 pub struct Reference {
     pub functions: Vec<Function>,
+    pub methods: Vec<Function>,
     pub modules: Vec<reference::modules::Module>,
     /// Starlark's standard globals and their rendered documentation.
     builtins: BTreeMap<String, String>,
@@ -55,6 +56,7 @@ impl Reference {
                 .into_iter()
                 .chain(reference::namespaced_functions())
                 .collect(),
+            methods: reference::method_functions(),
             modules: reference::modules::modules(),
             builtins,
             functions_builtin,
@@ -78,6 +80,14 @@ impl Reference {
         callee: &str,
         offset: usize,
     ) -> Option<&Function> {
+        if let Some(method) = index.and_then(|index| index.methods.method(callee, index.lane)) {
+            return self.methods.iter().find(|function| {
+                function
+                    .name
+                    .rsplit_once('.')
+                    .is_some_and(|(_, name)| name == method.name())
+            });
+        }
         let binding = index.and_then(|index| {
             index.resolve(crucible::plan::starlark::namespaces::root(callee), offset)
         });
@@ -296,7 +306,7 @@ mod tests {
     #[test]
     fn every_constructor_has_a_signature_with_one_offset_per_argument() {
         let reference = Reference::new();
-        for function in &reference.functions {
+        for function in reference.functions.iter().chain(&reference.methods) {
             let (label, offsets) = signature_label(function);
             let expected = if function.kwargs.is_empty() {
                 usize::from(function.positional.is_some())

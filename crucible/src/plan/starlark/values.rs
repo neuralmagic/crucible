@@ -2,10 +2,6 @@
 //! compiler data, and nothing here reaches into the compiler except to refuse a call: a workflow
 //! can only pass these along to another constructor.
 //!
-//! A task has exactly one attribute shape, `task.field`, which names one of the fields that task
-//! declared it emits and yields another opaque value. It exists because `over = discover.targets`
-//! is the clearest way to say what a fan-out runs over, and because naming the field in the
-//! source is what lets a typo be a compile error rather than an empty list at run time.
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Display};
@@ -30,7 +26,7 @@ use crate::plan::ir::{
     Decider, Declared, Emits, OutputField, OutputRef, Revise, Task, TaskKind, TaskName,
 };
 use crate::plan::starlark::error::CompileError;
-use crate::plan::workflow::WorkflowCfg;
+use crate::plan::workflow::{WorkflowCfg, WorkflowType};
 
 /// A `session(...)` declaration: a durable conversation name plus optional agent
 /// defaults that materialize onto the agent tasks bound to it.
@@ -49,7 +45,10 @@ impl SessionDecl {
 }
 
 #[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
-pub(crate) struct TaskValue(#[allocative(skip)] pub(crate) Task);
+pub(crate) struct TaskValue(
+    #[allocative(skip)] pub(crate) Task,
+    #[allocative(skip)] pub(crate) MethodContext,
+);
 
 starlark_simple_value!(TaskValue);
 
@@ -61,11 +60,26 @@ impl Display for TaskValue {
 
 #[starlark_value(type = "task")]
 impl<'v> StarlarkValue<'v> for TaskValue {
-    /// Any attribute yields a reference; whether the field was declared is decided where the
-    /// reference is used. starlark's own missing-attribute error would say nothing about
-    /// `emits`, and the constructor that consumes the reference is where a useful message can
-    /// name the task, the field, and what the task does declare.
     fn get_attr(&self, attribute: &str, heap: Heap<'v>) -> Option<Value<'v>> {
+        if attribute == "optional" && self.1.lane != WorkflowType::Autoresearch {
+            let declared = match &self.0.task {
+                TaskKind::Route { questions, .. } => {
+                    questions.keys().any(|id| id.as_str() == attribute)
+                }
+                _ => self.0.effective_emits().is_some_and(|emits| {
+                    matches!(
+                        emits.field(attribute),
+                        Declared::Typed(_) | Declared::Untyped
+                    )
+                }),
+            };
+            if !declared {
+                return Some(heap.alloc(ValueMethod {
+                    subject: MethodSubject::Optional(self.0.name.clone()),
+                    context: self.1,
+                }));
+            }
+        }
         if let TaskKind::Route { questions, .. } = &self.0.task {
             let asked = QuestionId::new(attribute)
                 .ok()
@@ -73,6 +87,7 @@ impl<'v> StarlarkValue<'v> for TaskValue {
             return Some(match asked {
                 Some((question, asked)) if asked.pick_source().is_some() => {
                     heap.alloc(OutputRefValue {
+                        methods: self.1,
                         reference: OutputRef {
                             task: self.0.name.clone(),
                             field: OutputField(question.to_string()),
@@ -83,12 +98,16 @@ impl<'v> StarlarkValue<'v> for TaskValue {
                         )])),
                     })
                 }
-                Some((question, asked)) => heap.alloc(AnswerRefValue(AnswerRef {
-                    task: self.0.name.clone(),
-                    question: question.clone(),
-                    asked: asked.clone(),
-                })),
+                Some((question, asked)) => heap.alloc(AnswerRefValue(
+                    AnswerRef {
+                        task: self.0.name.clone(),
+                        question: question.clone(),
+                        asked: asked.clone(),
+                    },
+                    self.1,
+                )),
                 None => heap.alloc(OutputRefValue {
+                    methods: self.1,
                     reference: OutputRef {
                         task: self.0.name.clone(),
                         field: OutputField(attribute.to_owned()),
@@ -116,6 +135,7 @@ impl<'v> StarlarkValue<'v> for TaskValue {
             );
         }
         Some(heap.alloc(OutputRefValue {
+            methods: self.1,
             reference: OutputRef {
                 task: self.0.name.clone(),
                 field: OutputField(attribute.to_owned()),
@@ -143,6 +163,8 @@ pub(crate) struct OutputRefValue {
     pub(crate) reference: OutputRef,
     #[allocative(skip)]
     pub(crate) declared: Emits,
+    #[allocative(skip)]
+    pub(crate) methods: MethodContext,
 }
 
 impl OutputRefValue {
@@ -189,6 +211,15 @@ impl Display for OutputRefValue {
 #[starlark_value(type = "output")]
 impl<'v> StarlarkValue<'v> for OutputRefValue {
     fn get_attr(&self, attribute: &str, heap: Heap<'v>) -> Option<Value<'v>> {
+        if attribute == "each" {
+            return Some(heap.alloc(ValueMethod {
+                subject: MethodSubject::Each {
+                    reference: self.reference.clone(),
+                    declared: self.declared.clone(),
+                },
+                context: self.methods,
+            }));
+        }
         let method = AnswerMethodKind::named(attribute)?;
         Some(heap.alloc(AnswerMethod {
             subject: Subject::Field {
@@ -197,6 +228,86 @@ impl<'v> StarlarkValue<'v> for OutputRefValue {
             },
             method,
         }))
+    }
+
+    fn dir_attr(&self) -> Vec<String> {
+        ["each", "any_of", "otherwise"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn invoke(
+        &self,
+        _me: Value<'v>,
+        args: &Arguments<'v, '_>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        (self.methods.invoke)(
+            &MethodSubject::OutputCall {
+                reference: self.reference.clone(),
+                declared: self.declared.clone(),
+            },
+            self.methods,
+            args,
+            eval,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MethodContext {
+    pub(crate) lane: WorkflowType,
+    pub(crate) invoke: for<'v> fn(
+        &MethodSubject,
+        MethodContext,
+        &Arguments<'v, '_>,
+        &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>>,
+}
+
+#[derive(Debug)]
+pub(crate) enum MethodSubject {
+    Each {
+        reference: OutputRef,
+        declared: Emits,
+    },
+    Optional(TaskName),
+    OutputCall {
+        reference: OutputRef,
+        declared: Emits,
+    },
+}
+
+#[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
+struct ValueMethod {
+    #[allocative(skip)]
+    subject: MethodSubject,
+    #[allocative(skip)]
+    context: MethodContext,
+}
+
+starlark_simple_value!(ValueMethod);
+
+impl Display for ValueMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.subject {
+            MethodSubject::Each { reference, .. } => write!(f, "{reference}.each"),
+            MethodSubject::Optional(task) => write!(f, "{task}.optional"),
+            MethodSubject::OutputCall { reference, .. } => write!(f, "{reference}"),
+        }
+    }
+}
+
+#[starlark_value(type = "workflow_method")]
+impl<'v> StarlarkValue<'v> for ValueMethod {
+    fn invoke(
+        &self,
+        _me: Value<'v>,
+        args: &Arguments<'v, '_>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        (self.context.invoke)(&self.subject, self.context, args, eval)
     }
 }
 
@@ -224,7 +335,10 @@ pub(crate) struct AnswerRef {
 }
 
 #[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
-pub(crate) struct AnswerRefValue(#[allocative(skip)] pub(crate) AnswerRef);
+pub(crate) struct AnswerRefValue(
+    #[allocative(skip)] pub(crate) AnswerRef,
+    #[allocative(skip)] pub(crate) MethodContext,
+);
 
 starlark_simple_value!(AnswerRefValue);
 
@@ -242,6 +356,25 @@ impl<'v> StarlarkValue<'v> for AnswerRefValue {
             subject: Subject::Question(self.0.clone()),
             method,
         }))
+    }
+    fn invoke(
+        &self,
+        _me: Value<'v>,
+        args: &Arguments<'v, '_>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        (self.1.invoke)(
+            &MethodSubject::OutputCall {
+                reference: OutputRef {
+                    task: self.0.task.clone(),
+                    field: OutputField(self.0.question.to_string()),
+                },
+                declared: Emits::Fields(vec![OutputField(self.0.question.to_string())]),
+            },
+            self.1,
+            args,
+            eval,
+        )
     }
 }
 
@@ -822,3 +955,197 @@ impl Display for LoopValue {
 
 #[starlark_value(type = "loop")]
 impl<'v> StarlarkValue<'v> for LoopValue {}
+
+#[cfg(test)]
+mod tests {
+    use crate::plan::starlark::compile_source;
+
+    const SOURCE: &str = r#"read = task.Command("read", run = "true", emits = {"items": "list", "ready": "boolean"})
+gate = task.Route("gate", decider = route.Output(read), questions = {"ready": route.Noul(ask = "ready?", drop = ["no", "uncertain"])})
+branch = task.Command("branch", run = "true", when = gate.ready.any_of("yes"))
+fan = task.Command("fan", run = "true", over = each(read.items, max = 4))
+join = task.Command("join", run = "true", depends_on = [optional(branch), fan])
+workflow.Playbook([read, gate, branch, fan, join])
+"#;
+
+    #[test]
+    fn method_combinators_compile_to_the_flat_helpers_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        let methods = SOURCE
+            .replace("each(read.items, max = 4)", "read.items.each(max = 4)")
+            .replace("optional(branch)", "branch.optional()");
+        let before = compile_source(SOURCE, &file, dir.path()).unwrap();
+        let after = compile_source(&methods, &file, dir.path()).unwrap();
+        assert_eq!(before.canonical_json, after.canonical_json);
+    }
+
+    #[test]
+    fn emitted_method_names_keep_their_output_meaning() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        for field in ["each", "optional"] {
+            let source = SOURCE.replace("items", field);
+            let methods = source.replace(
+                &format!("each(read.{field}, max = 4)"),
+                &format!("read.{field}.each(max = 4)"),
+            );
+            assert_eq!(
+                compile_source(&source, &file, dir.path())
+                    .unwrap()
+                    .canonical_json,
+                compile_source(&methods, &file, dir.path())
+                    .unwrap()
+                    .canonical_json
+            );
+        }
+        let source = SOURCE.replace(
+            "branch = task.Command(\"branch\",",
+            "branch = task.Command(\"branch\", emits = [\"optional\"],",
+        );
+        compile_source(&source, &file, dir.path()).unwrap();
+        let error = compile_source(
+            &source.replace("optional(branch)", "branch.optional()"),
+            &file,
+            dir.path(),
+        )
+        .unwrap_err();
+        let error = crate::errors::report(&error);
+        assert!(error.contains("use optional(\"branch\")"), "{error}");
+        assert!(error.contains("workflow.star:5:"), "{error}");
+    }
+
+    #[test]
+    fn optional_methods_are_absent_from_the_autoresearch_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        let source =
+            "x = task.Command(\"x\", run = \"true\")\nx.optional()\nworkflow.Autoresearch([x])\n";
+        let error = crate::errors::report(&compile_source(source, &file, dir.path()).unwrap_err());
+        assert!(error.contains("not callable"), "{error}");
+        assert!(error.contains("workflow.star:2:"), "{error}");
+    }
+
+    #[test]
+    fn method_arguments_keep_validation_and_precise_typo_hints() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        for (expression, needle) in [
+            ("read.items.each(mx = 4)", "did you mean \"max\""),
+            (
+                "read.items.each(list = read.items)",
+                "unknown argument \"list\"",
+            ),
+            ("read.items.each(4)", "takes no positional arguments"),
+            ("read.items.each(max = 0)", "outside 1..="),
+            ("read.items.each(max = True)", "must be an integer"),
+            ("read.items.each(max = 1000000)", "outside 1..="),
+            ("read.missing.each(max = 4)", "missing"),
+            ("read.ready.each(max = 4)", "list"),
+        ] {
+            let source = SOURCE.replace("each(read.items, max = 4)", expression);
+            let error =
+                crate::errors::report(&compile_source(&source, &file, dir.path()).unwrap_err());
+            assert!(error.contains(needle), "{expression}: {error}");
+            assert!(error.contains("workflow.star:4:"), "{error}");
+        }
+        for expression in ["branch.optional(1)", "branch.optional(task = branch)"] {
+            let source = SOURCE.replace("optional(branch)", expression);
+            assert!(compile_source(&source, &file, dir.path()).is_err());
+        }
+        let source = SOURCE.replace(
+            "each(read.items, max = 4)",
+            "read.items.each(\n    mx = 4,\n)",
+        );
+        let error = crate::errors::report(&compile_source(&source, &file, dir.path()).unwrap_err());
+        assert!(error.contains("workflow.star:5:"), "{error}");
+    }
+
+    #[test]
+    fn blocks_and_route_picks_preserve_method_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        for declaration in [
+            "task.Block(\"read\", tasks = [body], result = body)",
+            "task.Block(\"read\", tasks = [body], exports = {\"optional\": body.optional, \"ready\": body.ready})",
+        ] {
+            let source = SOURCE.replace("items", "optional").replacen(
+                "read = task.Command(\"read\", run = \"true\", emits = {\"optional\": \"list\", \"ready\": \"boolean\"})",
+                &format!("body = task.Command(\"body\", run = \"true\", emits = {{\"optional\": \"list\", \"ready\": \"boolean\"}})\nread = {declaration}"),
+                1,
+            );
+            let methods = source.replace(
+                "each(read.optional, max = 4)",
+                "read.optional.each(max = 4)",
+            );
+            assert_eq!(
+                compile_source(&source, &file, dir.path())
+                    .unwrap()
+                    .canonical_json,
+                compile_source(&methods, &file, dir.path())
+                    .unwrap()
+                    .canonical_json,
+            );
+            let error = crate::errors::report(
+                &compile_source(
+                    &source.replace("optional(branch)", "read.optional()"),
+                    &file,
+                    dir.path(),
+                )
+                .unwrap_err(),
+            );
+            assert!(error.contains("use optional(\"read\")"), "{error}");
+        }
+        let source = SOURCE.replace("ready", "optional");
+        let error = crate::errors::report(
+            &compile_source(
+                &source.replace("optional(branch)", "gate.optional()"),
+                &file,
+                dir.path(),
+            )
+            .unwrap_err(),
+        );
+        assert!(error.contains("use optional(\"gate\")"), "{error}");
+        let source = r#"seed = task.Command("seed", run = "true", emits = {"items": "list"})
+gate = task.Route("gate", decider = route.Human(), questions = {"optional": route.Pick(ask = "which?", source = seed.items, multiple = True)})
+fan = task.Command("fan", run = "true", over = each(gate.optional, max = 2))
+workflow.Playbook([seed, gate, fan])
+"#;
+        assert_eq!(
+            compile_source(source, &file, dir.path())
+                .unwrap()
+                .canonical_json,
+            compile_source(
+                &source.replace(
+                    "each(gate.optional, max = 2)",
+                    "gate.optional.each(max = 2)"
+                ),
+                &file,
+                dir.path()
+            )
+            .unwrap()
+            .canonical_json,
+        );
+    }
+
+    #[test]
+    fn loaded_helpers_can_invoke_and_return_bound_methods() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        std::fs::write(dir.path().join("helpers.star"), "def mapped(output):\n    return output.each\ndef dependency(task):\n    return task.optional()\n").unwrap();
+        let source = format!(
+            "load(\"helpers.star\", \"mapped\", \"dependency\")\n{}",
+            SOURCE
+                .replace("each(read.items, max = 4)", "mapped(read.items)(max = 4)")
+                .replace("optional(branch)", "dependency(branch)")
+        );
+        assert_eq!(
+            compile_source(SOURCE, &file, dir.path())
+                .unwrap()
+                .canonical_json,
+            compile_source(&source, &file, dir.path())
+                .unwrap()
+                .canonical_json,
+        );
+    }
+}

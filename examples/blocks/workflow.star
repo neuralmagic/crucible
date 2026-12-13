@@ -32,7 +32,7 @@ score = command(
 trials = block(
     name = "trials",
     depends_on = [search],
-    over = each(setup.configs, max = 4),
+    over = setup.configs.each(max = 4),
     tasks = [build, score],
     result = score,
 )

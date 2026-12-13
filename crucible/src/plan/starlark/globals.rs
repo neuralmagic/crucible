@@ -29,9 +29,9 @@ use crate::plan::starlark::error::{CompileError, MAX_NESTING_DEPTH};
 use crate::plan::starlark::state::{self as dsl, StateMissing};
 use crate::plan::starlark::values::{
     AnswerRefValue, BoundValue, BrokenTask, CONVERTED, CallFileValue, DeciderValue, EachValue,
-    ExternalText, LoopValue, OptionalValue, OthersValue, OutputRefValue, PoisonValue,
-    QuestionValue, SchemaValue, SendBackValue, SessionValue, TaskDefaultsValue, TaskValue,
-    WhenValue, WorkflowValue,
+    ExternalText, LoopValue, MethodContext, MethodSubject, OptionalValue, OthersValue,
+    OutputRefValue, PoisonValue, QuestionValue, SchemaValue, SendBackValue, SessionValue,
+    TaskDefaultsValue, TaskValue, WhenValue, WorkflowValue,
 };
 use crate::plan::starlark::{namespaces, targets};
 use crate::plan::workflow::{WorkflowCfg, WorkflowType};
@@ -401,7 +401,7 @@ fn target<'v>(
         })
         .map_err(|error| located(&at, error));
     match built {
-        Ok(value) => Ok(alloc(eval.heap(), value)),
+        Ok(value) => Ok(alloc(eval.heap(), value, state.context_mut().lane)),
         Err(error) => Err(state.throw(error)),
     }
 }
@@ -573,7 +573,7 @@ pub(crate) fn dispatch<'v>(
         return Ok(failed(heap));
     }
     match call(function, args, kwargs, state, &at) {
-        Ok(value) => Ok(alloc(heap, value)),
+        Ok(value) => Ok(alloc(heap, value, state.context_mut().lane)),
         Err(error) => {
             if let Some(name) = &broken {
                 state.mark_broken(name, error.message());
@@ -582,6 +582,87 @@ pub(crate) fn dispatch<'v>(
             Ok(failed(heap))
         }
     }
+}
+
+fn invoke_method<'v>(
+    subject: &MethodSubject,
+    methods: MethodContext,
+    args: &Arguments<'v, '_>,
+    eval: &mut Evaluator<'v, '_, '_>,
+) -> starlark::Result<Value<'v>> {
+    let (state, at) = compile_site(eval)?;
+    let has_positional = args.positions(eval.heap())?.next().is_some();
+    let named: SmallMap<String, Value<'v>> = args
+        .names_map()?
+        .into_iter()
+        .map(|(name, value)| (name.as_str().to_owned(), value))
+        .collect();
+    let (function, allowed): (&str, &[&str]) = match subject {
+        MethodSubject::Each { .. } => ("each", &["max"]),
+        MethodSubject::Optional(_) => ("optional", &[]),
+        MethodSubject::OutputCall {
+            reference,
+            declared,
+        } => {
+            let error = if reference.field.0 == "optional"
+                && matches!(
+                    declared.field("optional"),
+                    crate::plan::ir::Declared::Typed(_) | crate::plan::ir::Declared::Untyped
+                ) {
+                CompileError::OptionalFieldCollision {
+                    task: reference.task.0.clone(),
+                }
+            } else {
+                CompileError::OutputNotCallable {
+                    reference: reference.to_string(),
+                }
+            };
+            state.record(located(&at, error));
+            return Ok(eval.heap().alloc(PoisonValue));
+        }
+    };
+    let error = if has_positional {
+        Some(CompileError::MethodPositional {
+            method: function.to_owned(),
+        })
+    } else {
+        named
+            .keys()
+            .filter(|name| !allowed.contains(&name.as_str()))
+            .min()
+            .map(|name| CompileError::UnknownArgument {
+                function: function.to_owned(),
+                argument: name.clone(),
+                suggestion: diag::suggest(name, allowed.iter().copied()).map(str::to_owned),
+            })
+    };
+    if let Some(error) = error {
+        state.record(located(&at, error));
+        return Ok(eval.heap().alloc(PoisonValue));
+    }
+    let (function, receiver) = match subject {
+        MethodSubject::Each {
+            reference,
+            declared,
+        } => (
+            "each",
+            eval.heap().alloc(OutputRefValue {
+                reference: reference.clone(),
+                declared: declared.clone(),
+                methods,
+            }),
+        ),
+        MethodSubject::Optional(name) => ("optional", eval.heap().alloc(name.0.as_str())),
+        MethodSubject::OutputCall { .. } => return Ok(eval.heap().alloc(PoisonValue)),
+    };
+    dispatch(
+        function,
+        UnpackTuple {
+            items: vec![receiver],
+        },
+        named,
+        eval,
+    )
 }
 
 fn task_named(entry: Value<'_>) -> Option<TaskName> {
@@ -907,14 +988,27 @@ fn plain(text: &str) -> dsl::Result<String> {
     Ok(text.to_owned())
 }
 
-fn alloc<'v>(heap: Heap<'v>, value: dsl::Value) -> Value<'v> {
-    alloc_at(heap, value, 0)
+fn alloc<'v>(heap: Heap<'v>, value: dsl::Value, lane: WorkflowType) -> Value<'v> {
+    alloc_at(
+        heap,
+        value,
+        0,
+        MethodContext {
+            lane,
+            invoke: invoke_method,
+        },
+    )
 }
 
 /// The mirror of [`convert_at`]. A value that reached the tables is already bounded, so a level
 /// past the bound means the tables themselves built one and the list is truncated rather than
 /// the process aborted.
-fn alloc_at<'v>(heap: Heap<'v>, value: dsl::Value, depth: usize) -> Value<'v> {
+fn alloc_at<'v>(
+    heap: Heap<'v>,
+    value: dsl::Value,
+    depth: usize,
+    methods: MethodContext,
+) -> Value<'v> {
     if depth > MAX_NESTING_DEPTH {
         return Value::new_none();
     }
@@ -927,15 +1021,16 @@ fn alloc_at<'v>(heap: Heap<'v>, value: dsl::Value, depth: usize) -> Value<'v> {
         dsl::Value::List(items) => {
             let items: Vec<Value<'v>> = items
                 .into_iter()
-                .map(|item| alloc_at(heap, item, depth + 1))
+                .map(|item| alloc_at(heap, item, depth + 1, methods))
                 .collect();
             heap.alloc(AllocList(items))
         }
         dsl::Value::External(segments) => heap.alloc(ExternalText(segments)),
         // A dictionary never travels back out: the constructors consume it.
         dsl::Value::Map(_) | dsl::Value::Ordered(_) => Value::new_none(),
-        dsl::Value::Task(task) => heap.alloc(TaskValue(*task)),
+        dsl::Value::Task(task) => heap.alloc(TaskValue(*task, methods)),
         dsl::Value::Output(output) => heap.alloc(OutputRefValue {
+            methods,
             declared: match output.ty {
                 None => crate::plan::ir::Emits::Fields(vec![output.reference.field.clone()]),
                 Some(ty) => crate::plan::ir::Emits::Typed(BTreeMap::from([(
@@ -947,7 +1042,7 @@ fn alloc_at<'v>(heap: Heap<'v>, value: dsl::Value, depth: usize) -> Value<'v> {
         }),
         dsl::Value::Session(session) => heap.alloc(SessionValue(session)),
         dsl::Value::Question(question) => heap.alloc(QuestionValue(question)),
-        dsl::Value::Answer(answer) => heap.alloc(AnswerRefValue(answer)),
+        dsl::Value::Answer(answer) => heap.alloc(AnswerRefValue(answer, methods)),
         dsl::Value::Workflow(workflow) => heap.alloc(WorkflowValue(workflow)),
         dsl::Value::Schema(schema) => heap.alloc(SchemaValue(schema)),
         dsl::Value::Optional(name) => heap.alloc(OptionalValue(name)),

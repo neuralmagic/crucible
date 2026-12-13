@@ -52,6 +52,26 @@ These names work in existing editions and preserve the compiled graph and lane r
 
 For what the engine does with the compiled graph, see [Work graphs](./work-graphs.md); for the normative rules, see the [implementation contract](./crucible-contract.md).
 
+## Value methods
+
+`producer.items.each(max = 4)` is equivalent to `each(producer.items, max = 4)`. The receiver must be a declared list output (including a route pick or block export); literal lists still use `each([...], max = 4)`. `branch.optional()` is equivalent to `optional(branch)` in playbook and custom lanes. Both methods take only named options, preserve all existing bounds and join checks, and produce the same IR as the flat helpers.
+
+Declared output fields, block result/export fields, and route question names take precedence over methods. If a task declares `optional`, use `optional(task)` to mark the dependency; `task.optional` remains its output. An output named `each` remains readable and supports `task.each.each(max = 4)`. The existing `files` reservation is unchanged.
+
+`crucible plan migrate --file workflow.star --namespaces --write` also adopts these methods when the receiver and collision safety can be proven. Ambiguous bindings, dynamic output declarations, argument spreads, literal lists, and string task names retain the flat form. The rewrite must preserve canonical IR.
+
+### `output.each()`
+
+Map over this declared output field, with the same bounds and IR as each(field, max = ...).
+
+| Argument | Type | Purpose |
+| --- | --- | --- |
+| `max` | `int \| None` | Maximum fan-out; the same bound accepted by each(). |
+
+### `task.optional()`
+
+Mark this dependency optional under an all join. Declared fields and route questions named optional take precedence; use optional(task) in that case.
+
 ## Every lane
 
 Available in every workflow type, playbooks included.

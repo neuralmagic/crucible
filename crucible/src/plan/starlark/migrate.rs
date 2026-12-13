@@ -18,7 +18,7 @@ use crate::plan::starlark::{
     compile_source_with, declared_params, dialect, parse_error, placeholder,
 };
 
-use crate::plan::starlark::namespaces;
+use crate::plan::starlark::{combinators, namespaces};
 
 const MAX_PASSES: usize = 10_000;
 
@@ -327,6 +327,7 @@ struct Site<'a> {
     source: &'a str,
     routes: &'a BTreeSet<String>,
     shadowed: &'a BTreeSet<String>,
+    facts: &'a combinators::Facts,
 }
 
 impl<'a> Site<'a> {
@@ -357,7 +358,7 @@ impl<'a> Site<'a> {
         self.start(index)..self.end(index)
     }
 
-    fn remove_workflow_type(&self, index: usize) -> Vec<(Range<usize>, String)> {
+    fn remove_argument(&self, index: usize) -> Vec<(Range<usize>, String)> {
         let mut argument = self.whole(index);
         let comma = match next_token(self.source, argument.end) {
             Some((at, ',')) => Some(at),
@@ -583,6 +584,16 @@ impl<'a> Site<'a> {
         let mut implied = Vec::new();
         if let Some((_, over)) = self.arg("over") {
             let target = match &over.value.node {
+                Expr::Call(callee, _)
+                    if combinators::path(&callee.node).is_some_and(|path| {
+                        self.facts.method(&path, None) == Some(combinators::Method::Each)
+                    }) =>
+                {
+                    match &callee.node {
+                        Expr::Dot(receiver, _) => Some(receiver.as_ref()),
+                        _ => None,
+                    }
+                }
                 Expr::Call(callee, args) if matches!(&callee.node, Expr::Identifier(id) if id.node.ident == "each") => {
                     args.args.iter().find_map(|a| match &a.node {
                         ArgumentP::Positional(v) => Some(v),
@@ -730,6 +741,7 @@ fn next_edit(source: &str, filename: &Path) -> Result<Option<Edit>, MigrateError
         &dialect(),
     )
     .map_err(parse_error)?;
+    let facts = combinators::Facts::build(&module);
     let mut collected = Collected::default();
     collect_stmt(module.statement(), &mut collected);
     for call in &collected.calls {
@@ -743,6 +755,7 @@ fn next_edit(source: &str, filename: &Path) -> Result<Option<Edit>, MigrateError
             source,
             routes: &collected.routes,
             shadowed: &collected.shadowed,
+            facts: &facts,
         };
         if let Some(edit) = site.next_edit() {
             return Ok(Some(edit));
@@ -804,6 +817,7 @@ pub fn migrate_namespaced(source: &str, filename: &Path) -> Result<Migration, Mi
         &dialect(),
     )
     .map_err(parse_error)?;
+    let facts = combinators::Facts::build(&module);
     let mut collected = Collected::default();
     collect_stmt(module.statement(), &mut collected);
     let mut edits = Vec::new();
@@ -816,6 +830,7 @@ pub fn migrate_namespaced(source: &str, filename: &Path) -> Result<Migration, Mi
             source: &migration.source,
             routes: &collected.routes,
             shadowed: &collected.shadowed,
+            facts: &facts,
         };
         let workflow_type = if call.callee == "workflow" {
             if call.dynamic {
@@ -845,12 +860,77 @@ pub fn migrate_namespaced(source: &str, filename: &Path) -> Result<Migration, Mi
         if workflow_type.is_some()
             && let Some((index, _)) = site.arg("type")
         {
-            edits.extend(site.remove_workflow_type(index));
+            edits.extend(site.remove_argument(index));
         }
         edits.push((call.callee_span.clone(), alias.name.to_owned()));
         migration
             .changes
             .push(format!("{}() → {}()", call.callee, alias.name));
+    }
+    migration.source = apply_edit(
+        &migration.source,
+        &Edit {
+            title: String::new(),
+            edits,
+        },
+    );
+    migrate_methods(migration, filename)
+}
+
+fn migrate_methods(mut migration: Migration, filename: &Path) -> Result<Migration, MigrateError> {
+    let module = AstModule::parse(
+        &filename.display().to_string(),
+        migration.source.clone(),
+        &dialect(),
+    )
+    .map_err(parse_error)?;
+    let facts = combinators::Facts::build(&module);
+    let mut collected = Collected::default();
+    collect_stmt(module.statement(), &mut collected);
+    let mut edits = Vec::new();
+    for call in &collected.calls {
+        let Some(method) = combinators::Method::named(&call.written) else {
+            continue;
+        };
+        if call.dynamic || collected.shadowed.contains(&call.written) {
+            continue;
+        }
+        let receiver =
+            call.args
+                .iter()
+                .enumerate()
+                .find(|(_, argument)| match (&argument.name, method) {
+                    (None, _) => true,
+                    (Some((name, _)), combinators::Method::Each) => name == "list",
+                    _ => false,
+                });
+        let Some((index, receiver)) = receiver else {
+            continue;
+        };
+        let Some(path) = combinators::path(&receiver.value.node) else {
+            continue;
+        };
+        if facts.method(&format!("{path}.{}", method.name()), None) != Some(method) {
+            continue;
+        }
+        let site = Site {
+            call,
+            source: &migration.source,
+            routes: &collected.routes,
+            shadowed: &collected.shadowed,
+            facts: &facts,
+        };
+        if site.text(receiver).contains(['#', '\n', '\r']) {
+            continue;
+        }
+        edits.push((
+            call.callee_span.clone(),
+            format!("{path}.{}", method.name()),
+        ));
+        edits.extend(site.remove_argument(index));
+        migration
+            .changes
+            .push(format!("{}() → .{}()", method.name(), method.name()));
     }
     migration.source = apply_edit(
         &migration.source,

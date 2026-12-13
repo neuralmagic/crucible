@@ -105,6 +105,26 @@ impl Snapshot {
         (!object.is_empty()).then(|| self.text.slice(object).to_owned())
     }
 
+    pub fn receiver_path(&self, start: usize) -> Option<String> {
+        let mut cursor = start;
+        let mut parts = Vec::new();
+        loop {
+            let before = self.source()[..cursor].trim_end();
+            if !before.ends_with('.') {
+                break;
+            }
+            let end = before[..before.len() - 1].trim_end().len();
+            let word = self.word_before(end);
+            if word.is_empty() {
+                return None;
+            }
+            parts.push(self.text.slice(word.clone()).to_owned());
+            cursor = word.start;
+        }
+        parts.reverse();
+        (!parts.is_empty()).then(|| parts.join("."))
+    }
+
     pub fn root_receiver(&self, start: usize) -> Option<String> {
         let receiver = self.receiver(start)?;
         let object = self.word_before(start.checked_sub(1)?);

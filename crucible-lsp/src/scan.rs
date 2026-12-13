@@ -204,21 +204,14 @@ impl Scanner {
     fn ident(&mut self, name: String, span: Range<usize>) {
         let mut dotted = self.dotted;
         let mut name = name;
-        if dotted
-            && let Some(Token::Ident {
-                name: object,
-                dotted: false,
-                ..
-            }) = &self.run_mut().last
-        {
-            let qualified = format!("{object}.{name}");
-            if crucible::plan::starlark::namespaces::ALIASES
+        if dotted && let Some(Token::Ident { name: object, .. }) = &self.run_mut().last {
+            name = format!("{object}.{name}");
+            dotted = !crucible::plan::starlark::namespaces::ALIASES
                 .iter()
-                .any(|alias| alias.name == qualified)
-            {
-                name = qualified;
-                dotted = false;
-            }
+                .any(|alias| alias.name == name)
+                && !name.rsplit_once('.').is_some_and(|(_, member)| {
+                    crucible::plan::starlark::combinators::Method::named(member).is_some()
+                });
         }
         self.push(Token::Ident { name, span, dotted });
     }

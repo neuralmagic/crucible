@@ -6,6 +6,7 @@
 mod authored;
 mod block;
 mod call;
+pub mod combinators;
 mod ctor;
 pub mod error;
 mod fanout;
