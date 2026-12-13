@@ -669,4 +669,133 @@ workflow(type = "playbook", tasks = [source, model_gate, human_gate])
             assert!(!kwargs.iter().any(|kwarg| kwarg["name"] == "type"));
         }
     }
+
+    #[test]
+    fn fixed_workflow_typo_hints_only_offer_accepted_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        for (argument, value, suggested) in [
+            ("typ", "\"playbook\"", None),
+            ("taks", "[x]", Some("tasks")),
+        ] {
+            let source = format!(
+                "x = task.Command(\"x\", run = \"true\")\nworkflow.Playbook(\n    tasks = [x],\n    {argument} = {value},\n)\n"
+            );
+            let error = crate::errors::report(
+                &compile_source(&source, &dir.path().join("workflow.star"), dir.path())
+                    .unwrap_err(),
+            );
+            assert!(
+                error.contains("workflow.Playbook() has unknown argument"),
+                "{error}"
+            );
+            assert!(error.contains("workflow.star:4:"), "{error}");
+            assert!(!error.contains("did you mean \"type\""), "{error}");
+            if let Some(suggested) = suggested {
+                assert!(
+                    error.contains(&format!("did you mean {suggested:?}")),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lane_migration_preserves_comments_around_the_removed_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        for declaration in [
+            "workflow(\n    tasks = [x],  # core pipeline tasks\n    type = \"playbook\",\n)\n",
+            "workflow(\n    type = \"playbook\", # fixed lane\n    # pipeline tasks\n    tasks = [x],\n)\n",
+            "workflow(\n    tasks = [x], # core pipeline tasks\n    # fixed lane\n    type = \"playbook\" # lane suffix\n)\n",
+            "workflow(\n    tasks = [x], # tasks\n    type = \"playbook\", # lane\n    # public result\n    result = x,\n)\n",
+            "workflow(\n    type = \"playbook\" # , ' ) ü\n    , tasks = [x],\n)\n",
+            "workflow(type = \"playbook\", tasks = [x])\n",
+            "workflow(\n    type = # fixed lane\n        \"playbook\",\n    tasks = [x],\n)\n",
+        ] {
+            for newline in ["\n", "\r\n"] {
+                let source = format!("x = task.Command(\"x\", run = \"true\")\n{declaration}")
+                    .replace('\n', newline);
+                let migrated =
+                    migrate::migrate_namespaced_and_verify(&source, &file, dir.path()).unwrap();
+                let comments = |source: &str| {
+                    source
+                        .lines()
+                        .filter_map(|line| {
+                            line.split_once('#').map(|(_, comment)| comment.to_owned())
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    comments(&migrated.source),
+                    comments(&source),
+                    "{}",
+                    migrated.source
+                );
+                assert!(migrated.source.contains("workflow.Playbook("));
+                assert!(
+                    !migrate::migrate_namespaced_and_verify(&migrated.source, &file, dir.path())
+                        .unwrap()
+                        .changed()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn namespaced_route_helpers_remove_only_implied_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        for (decider, question, downstream) in [
+            (
+                "route.Output(read)",
+                "route.Noul(ask = \"ok?\", drop = [\"yes\", \"no\", \"uncertain\"])",
+                "",
+            ),
+            (
+                "route.Human()",
+                "route.Pick(ask = \"items?\", source = read.items)",
+                "",
+            ),
+            (
+                "route.Model(min_confidence = 0.8)",
+                "route.Choice(ask = \"items?\", options = read.items)",
+                "child = task.Command(\"child\", run = \"true\", when = gate.ok.otherwise())\n",
+            ),
+        ] {
+            let tasks = if downstream.is_empty() {
+                "read, gate"
+            } else {
+                "read, gate, child"
+            };
+            let source = format!(
+                "read = task.Command(\"read\", run = \"true\", emits = {{\"ok\": \"boolean\", \"items\": \"list\"}})\ngate = task.Route(\"gate\", decider = {decider}, questions = {{\"ok\": {question}}}, depends_on = [read])\n{downstream}workflow.Playbook([{tasks}])\n"
+            );
+            let migrated =
+                migrate::migrate_namespaced_and_verify(&source, &file, dir.path()).unwrap();
+            assert!(migrated.changed(), "{source}");
+            assert!(
+                !migrated.source.contains("depends_on"),
+                "{}",
+                migrated.source
+            );
+            assert!(
+                !migrate::migrate_namespaced_and_verify(&migrated.source, &file, dir.path())
+                    .unwrap()
+                    .changed()
+            );
+        }
+        for helper in [
+            "route.Output(read)",
+            "route.Choice(options = read.items)",
+            "route.Pick(source = read.items)",
+        ] {
+            let source = format!(
+                "route = local\ngate = task.Route(\"gate\", decider = {helper}, questions = {{\"q\": {helper}}}, depends_on = [read])\n"
+            );
+            assert_eq!(
+                migrate::migrate_source(&source, &file).unwrap().source,
+                source
+            );
+        }
+    }
 }

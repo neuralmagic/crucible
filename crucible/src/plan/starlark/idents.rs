@@ -157,7 +157,7 @@ pub(crate) fn narrow(error: CompileError, idents: &Idents) -> CompileError {
     let (function, argument) = match inner.as_ref() {
         CompileError::UnknownArgument {
             function, argument, ..
-        } => (Some(function.as_str()), argument.as_str()),
+        } => (Some(namespaces::canonical(function)), argument.as_str()),
         // Both come from the `session =` argument of an agent or propose call, and `session`
         // is a kwarg on nothing else, so the call site alone identifies it.
         CompileError::UndeclaredSession { .. } | CompileError::SessionWrongType => {

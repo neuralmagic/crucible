@@ -21,6 +21,7 @@ use starlark::values::{
 };
 use starlark_syntax::codemap::FileSpan;
 
+use crate::plan::diag;
 use crate::plan::ir::TaskName;
 use crate::plan::starlark::call::{BudgetValue, EnumValue, ItemValue, ParamRefValue, TargetValue};
 use crate::plan::starlark::ctor::{assemble, constructor, validated};
@@ -1091,7 +1092,20 @@ impl<'v> StarlarkValue<'v> for Constructor {
                     constructor: self.0.name,
                 })
             } else {
-                None
+                let known = dsl::known_kwargs("workflow");
+                named
+                    .keys()
+                    .filter(|name| !known.contains(&name.as_str()))
+                    .min()
+                    .map(|unknown| CompileError::UnknownArgument {
+                        function: self.0.name.to_owned(),
+                        argument: unknown.clone(),
+                        suggestion: diag::suggest(
+                            unknown,
+                            known.iter().copied().filter(|name| *name != "type"),
+                        )
+                        .map(str::to_owned),
+                    })
             };
             if let Some(error) = failure {
                 let (state, at) = compile_site(eval)?;

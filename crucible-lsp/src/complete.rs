@@ -187,6 +187,7 @@ impl Completer<'_> {
         ty: Option<&str>,
     ) -> Vec<CompletionItem> {
         let mut seen = BTreeSet::new();
+        let mut shadowed = BTreeSet::new();
         let mut items = Vec::new();
         if ty == Some("bool") {
             for value in ["True", "False"] {
@@ -204,6 +205,7 @@ impl Completer<'_> {
                 .collect();
             visible.sort_by_key(|b| b.scope.as_ref().map_or(usize::MAX, Range::len));
             for binding in visible {
+                shadowed.insert(binding.name.clone());
                 if !seen.insert(binding.name.clone()) {
                     continue;
                 }
@@ -217,7 +219,7 @@ impl Completer<'_> {
         let lane = self.snapshot.context.lane;
         for function in &self.reference.functions {
             if lane.is_some_and(|lane| !function.lane.includes(lane))
-                || seen.contains(crucible::plan::starlark::namespaces::root(function.name))
+                || shadowed.contains(crucible::plan::starlark::namespaces::root(function.name))
                 || !seen.insert(function.name.to_owned())
             {
                 continue;
@@ -657,7 +659,7 @@ mod tests {
     #[test]
     fn namespace_names_in_question_fields_offer_answer_methods() {
         let case = case();
-        for name in ["task", "pack", "scored", "bound"] {
+        for name in ["task", "pack", "scored", "bound", "route", "workflow"] {
             let parsed = format!(
                 "gate = task.Route(\"gate\", decider = human(), questions = {{\"{name}\": noul(ask = \"go?\")}})\n"
             );
@@ -669,7 +671,7 @@ mod tests {
     #[test]
     fn expression_completion_does_not_offer_shadowed_namespaces() {
         let case = case();
-        for name in ["task", "pack", "scored", "bound"] {
+        for name in ["task", "pack", "scored", "bound", "route", "workflow"] {
             let typed = format!("def build({name}):\n    x = {}|\n", &name[..2]);
             let parsed = format!("def build({name}):\n    x = {name}\n");
             let names = case.labels(&typed, &parsed);
@@ -680,6 +682,29 @@ mod tests {
                     .any(|candidate| candidate.starts_with(&format!("{name}."))),
                 "{names:?}"
             );
+        }
+    }
+
+    #[test]
+    fn callable_namespaces_are_offered_in_expression_completion() {
+        let case = case();
+        for typed in ["x = |", "task.Route(\"gate\", decider = |)"] {
+            let names = case.labels(typed, "");
+            for name in [
+                "route",
+                "route.Model",
+                "route.Human",
+                "route.Output",
+                "workflow",
+                "workflow.Playbook",
+                "workflow.Autoresearch",
+                "workflow.Custom",
+            ] {
+                assert!(
+                    names.contains(&name.to_owned()),
+                    "{typed}: missing {name} in {names:?}"
+                );
+            }
         }
     }
 
