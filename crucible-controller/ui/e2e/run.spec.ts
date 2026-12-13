@@ -182,6 +182,23 @@ test.describe('the run task graph', () => {
     await expect(page.getByText('captured from a task that failed')).toBeVisible();
   });
 
+  test('opens a captured JSON file from a mapped call', async ({ page }) => {
+    await stubApi(page);
+    const instance = '{"ticket":"abc"}';
+    const key = `experiment[${instance}]/summary.json`;
+    const body = '{"tokens":42}';
+    const files = '/api/runs/RUN-0412/files';
+    await page.route(`**${files}`, (route) =>
+      route.fulfill({ json: { files: [{ task: 'experiment', instance, path: 'summary.json', size_bytes: body.length, key }] } }),
+    );
+    await page.route((url) => decodeURIComponent(url.pathname) === `${files}/${key}`, (route) =>
+      route.fulfill({ body, contentType: 'application/json' }),
+    );
+    await ready(page, RUN);
+    await page.locator('[id="crucible.run-files"]').getByRole('button', { name: key }).click();
+    await expect(page.locator('.monaco-editor .view-lines')).toContainText('"tokens"');
+  });
+
   /// A captured html page, such as a build trace, renders in place the way flow.html does: in an
   /// iframe sandboxed to scripts alone, so the page runs but cannot reach the controller.
   test('renders a captured html page in a script-only sandbox', async ({ page }) => {
