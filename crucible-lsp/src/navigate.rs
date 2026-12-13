@@ -69,11 +69,13 @@ impl Navigator<'_> {
         }
         let name = snapshot.text.slice(word.clone());
         if let Some(object) = snapshot.receiver(word.start) {
-            if let Some(function) = self.reference.resolve(
-                snapshot.index.as_deref(),
-                &format!("{object}.{name}"),
-                offset,
-            ) {
+            if snapshot.root_receiver(word.start).as_deref() == Some(object.as_str())
+                && let Some(function) = self.reference.resolve(
+                    snapshot.index.as_deref(),
+                    &format!("{object}.{name}"),
+                    offset,
+                )
+            {
                 return Some((docs::function_markdown(function), word));
             }
             return self.hover_field(&object, name).map(|text| (text, word));
@@ -483,6 +485,30 @@ workflow(type = \"playbook\", tasks = [review, gate, make(param(\"repo\"))])\n";
             let target = self.navigator().definition(self.at(needle, n))?;
             let source = read(&target.path)?;
             Some((target.path, source[target.bytes].to_owned()))
+        }
+    }
+
+    #[test]
+    fn hover_only_resolves_namespace_members_on_bare_receivers() {
+        let case = case();
+        for (source, namespace) in [
+            ("pack.prompt", true),
+            ("obj.pack.prompt", false),
+            ("obj. pack.prompt", false),
+        ] {
+            let snapshot = Snapshot::new(
+                Some(case.entry.clone()),
+                Arc::new(Text::new(source.to_owned())),
+                None,
+                case.snapshot.context.clone(),
+            );
+            let navigator = Navigator {
+                reference: &case.reference,
+                snapshot: &snapshot,
+                read: &read,
+            };
+            let hover = navigator.hover(source.rfind("prompt").unwrap());
+            assert_eq!(hover.is_some(), namespace, "{source}: {hover:?}");
         }
     }
 

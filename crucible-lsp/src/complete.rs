@@ -96,6 +96,9 @@ impl Completer<'_> {
         word: &Range<usize>,
         offset: usize,
     ) -> Vec<CompletionItem> {
+        if self.snapshot.root_receiver(word.start).as_deref() != Some(object) {
+            return Vec::new();
+        }
         if self
             .snapshot
             .index
@@ -214,6 +217,7 @@ impl Completer<'_> {
         let lane = self.snapshot.context.lane;
         for function in &self.reference.functions {
             if lane.is_some_and(|lane| !function.lane.includes(lane))
+                || seen.contains(crucible::plan::starlark::namespaces::root(function.name))
                 || !seen.insert(function.name.to_owned())
             {
                 continue;
@@ -647,6 +651,35 @@ mod tests {
         match &item.text_edit {
             Some(CompletionTextEdit::Edit(edit)) => edit.new_text.clone(),
             _ => String::new(),
+        }
+    }
+
+    #[test]
+    fn namespace_names_in_question_fields_offer_answer_methods() {
+        let case = case();
+        for name in ["task", "pack", "scored", "bound"] {
+            let parsed = format!(
+                "gate = task.Route(\"gate\", decider = human(), questions = {{\"{name}\": noul(ask = \"go?\")}})\n"
+            );
+            let names = case.labels(&format!("{parsed}gate.{name}.|"), &parsed);
+            assert_eq!(names, ["any_of", "otherwise"], "{name}: {names:?}");
+        }
+    }
+
+    #[test]
+    fn expression_completion_does_not_offer_shadowed_namespaces() {
+        let case = case();
+        for name in ["task", "pack", "scored", "bound"] {
+            let typed = format!("def build({name}):\n    x = {}|\n", &name[..2]);
+            let parsed = format!("def build({name}):\n    x = {name}\n");
+            let names = case.labels(&typed, &parsed);
+            assert!(names.contains(&name.to_owned()), "{names:?}");
+            assert!(
+                !names
+                    .iter()
+                    .any(|candidate| candidate.starts_with(&format!("{name}."))),
+                "{names:?}"
+            );
         }
     }
 

@@ -105,6 +105,12 @@ impl Snapshot {
         (!object.is_empty()).then(|| self.text.slice(object).to_owned())
     }
 
+    pub fn root_receiver(&self, start: usize) -> Option<String> {
+        let receiver = self.receiver(start)?;
+        let object = self.word_before(start.checked_sub(1)?);
+        (!self.source()[..object.start].trim_end().ends_with('.')).then_some(receiver)
+    }
+
     pub fn string_slot(&self, literal: &Literal) -> StringSlot {
         let Some(frame_index) = literal.frame else {
             return StringSlot::Other;

@@ -88,7 +88,11 @@ fn collect_target(target: &AstAssignTarget, out: &mut Collected) {
                 collect_target(item, out);
             }
         }
-        _ => {}
+        AssignTarget::Index(pair) => {
+            collect_expr(&pair.0, out);
+            collect_expr(&pair.1, out);
+        }
+        AssignTarget::Dot(object, _) => collect_expr(object, out),
     }
 }
 
@@ -735,7 +739,6 @@ pub fn migrate_namespaced(source: &str, filename: &Path) -> Result<Migration, Mi
     .map_err(parse_error)?;
     let mut collected = Collected::default();
     collect_stmt(module.statement(), &mut collected);
-    let lane = crate::plan::starlark::idents::declared_lane(&module);
     let mut edits = Vec::new();
     for call in &collected.calls {
         if call.written != call.callee || collected.shadowed.contains(&call.callee) {
@@ -743,7 +746,7 @@ pub fn migrate_namespaced(source: &str, filename: &Path) -> Result<Migration, Mi
         }
         let Some(alias) = namespaces::ALIASES
             .iter()
-            .find(|alias| alias.function == call.callee && alias.lane.includes(lane))
+            .find(|alias| alias.function == call.callee)
         else {
             continue;
         };
@@ -859,6 +862,55 @@ ask = route(name = "ask", decider = human(review = "review.md", timeout = "1h"),
 src = route(name = "src", decider = output(scan), questions = {"q": noul(ask = "q?")})
 workflow(type = "playbook", tasks = [scan, author, gate, a, b, c, fan, review, ask, src])
 "#;
+
+    #[test]
+    fn namespace_migration_covers_library_constructors_without_guessing_a_lane() {
+        let source = "def build(src):\n    gate = route(\"gate\", decider = output(src))\n    job = call(\"job\", target = target)\n    observed = watch(\"observed\", target = target)\n    step = command(\"step\", run = \"true\")\n    return block(\"unit\", tasks = [gate, job, observed, step], loop = loop(again = gate.ok))\n";
+        for suffix in ["", "workflow(type = lane, tasks = [])\n"] {
+            let source = format!("{source}{suffix}");
+            let result = crate::plan::starlark::migrate::migrate_namespaced(
+                &source,
+                Path::new("helpers.star"),
+            )
+            .unwrap();
+            for member in ["Route", "Call", "Watch", "Command", "Block", "Loop"] {
+                assert!(
+                    result.source.contains(&format!("task.{member}(")),
+                    "{}",
+                    result.source
+                );
+            }
+            assert!(
+                !crate::plan::starlark::migrate::migrate_namespaced(
+                    &result.source,
+                    Path::new("helpers.star")
+                )
+                .unwrap()
+                .changed()
+            );
+        }
+    }
+
+    #[test]
+    fn namespace_migration_visits_assignment_target_expressions() {
+        let source = "params = {\"key\": {\"type\": \"string\", \"default\": \"x\"}}\nitems = {}\nitems[param(\"key\")] = command(\"c\", run = \"true\")\nworkflow(type = \"playbook\", tasks = [items[param(\"key\")]])\n";
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        let result = crate::plan::starlark::migrate::migrate_namespaced_and_verify(
+            source,
+            &file,
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(result.source.matches("pack.param(").count(), 2);
+        for source in [
+            "items[param(\"key\")] += 1\n",
+            "items[param(\"key\")].field = 1\n",
+        ] {
+            let result = crate::plan::starlark::migrate::migrate_namespaced(source, &file).unwrap();
+            assert!(result.source.contains("pack.param("), "{}", result.source);
+        }
+    }
 
     #[test]
     fn migrates_deprecated_arguments_and_verifies_identical_ir() {
