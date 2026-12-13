@@ -10,6 +10,7 @@ These names work in existing editions and preserve the compiled graph and lane r
 
 | Namespaced form | Flat form | Availability |
 | --- | --- | --- |
+| `report.Slack` | `{"kind": "slack"}` | Common |
 | `task.Agent` | `agent` | Common |
 | `task.Skill` | `skill` | Common |
 | `task.Command` | `command` | Common |
@@ -51,6 +52,14 @@ These names work in existing editions and preserve the compiled graph and lane r
 `prompt_file()`, `schema_file()`, and `load()` are the only file access, all confined below the pack directory or a library it vendors (`@name//path`), and a loaded module cannot re-export what it loaded. The surface has no processes, network access, clock, or randomness.
 
 For what the engine does with the compiled graph, see [Work graphs](./work-graphs.md); for the normative rules, see the [implementation contract](./crucible-contract.md).
+
+## Report destinations and call helpers
+
+Use `destination = report.Slack()` to select the operator-configured Slack sink. It takes no arguments and grants no endpoint, channel, credential, or payload authority. Legacy `report(...)` calls and `{"kind": "slack"}` destinations remain valid.
+
+Load `Budget` and `Item` from `@crucible//calls`: `load("@crucible//calls", "Budget", "Item")`. Use `Budget(cost = 2, wall_clock = "30m")` for call budgets and `Item()` for a mapped call parameter. Both support import aliases and keep the flat helpers' validation and routed-lane restrictions. Flat `budget()` and `item()` remain available in existing editions.
+
+Namespace migration also adopts simple Slack destination dictionaries and imports these helpers under unbound names. It preserves comments, skips locally overridden helpers, and leaves commented or extended destination dictionaries unchanged. Every verified rewrite must preserve canonical IR.
 
 ## Value methods
 
@@ -268,7 +277,7 @@ Takes one positional argument, `name`.
 | Argument | Type | Purpose |
 | --- | --- | --- |
 | `name` | `str` | Task identity, unique within the workflow. |
-| `destination` | `dict` | The sink to publish to, as `{"kind": "slack"}`. The controller holds its endpoint and credential. |
+| `destination` | `report.Slack() \| dict` | The sink to publish to, as `report.Slack()` or `{"kind": "slack"}`. The controller holds its endpoint and credential. |
 | `template` | `str` | Pack file rendered into the card body. Reads `verdict`, `spent_usd`, `passed`, `failed`, `tasks` (first 20), `run`, `run_url`, and `result`. Every inserted value is escaped for Slack. |
 | `result` | `task` | The task whose declared fields the card and `result.output` carry; `result.status` alone when it did not pass. |
 | `severity_field` | `str` | A declared field of `result` whose value ("good", "warning", "danger") picks the card accent; any other value is neutral. |
@@ -632,7 +641,7 @@ Imported with `load()`, like a pack's own modules. A name a module exports is no
 
 ### `@crucible//calls`
 
-The targets `call()` and `watch()` take. Each is written in `workflow.star`, inline in the call or bound to a top-level name, from literals and other values of this module, so the controller can pin it in `calls.lock` without running the source. An inline target is pinned under its task's name, a bound one under the name it is bound to, which lets several calls share one pin.
+The targets `call()` and `watch()` take, plus the runtime `Budget()` and `Item()` helpers. Each target is written in `workflow.star`, inline in the call or bound to a top-level name, from literals and other values of this module, so the controller can pin it in `calls.lock` without running the source. An inline target is pinned under its task's name, a bound one under the name it is bound to, which lets several calls share one pin.
 
 #### `playbook()`
 
@@ -710,6 +719,22 @@ Takes `name` positionally or by name.
 | --- | --- | --- |
 | `name` | `str` | The PipelineRun's name. |
 | `results` | `list[str]` | Task results the watch outputs for it. |
+
+#### `Budget()`
+
+A call's ceilings for its target run.
+
+| Argument | Type | Purpose |
+| --- | --- | --- |
+| `cost` | `number` | The target run's cost ceiling in dollars. |
+| `wall_clock` | `duration` | The target run's wall-clock ceiling, such as `"30m"`. |
+
+#### `Item()`
+
+A mapped call's own item, as a value in `params`.
+
+| Argument | Type | Purpose |
+| --- | --- | --- |
 
 #### `event`
 

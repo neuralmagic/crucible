@@ -28,10 +28,10 @@ use crate::plan::starlark::ctor::{assemble, constructor, validated};
 use crate::plan::starlark::error::{CompileError, MAX_NESTING_DEPTH};
 use crate::plan::starlark::state::{self as dsl, StateMissing};
 use crate::plan::starlark::values::{
-    AnswerRefValue, BoundValue, BrokenTask, CONVERTED, CallFileValue, DeciderValue, EachValue,
-    ExternalText, LoopValue, MethodContext, MethodSubject, OptionalValue, OthersValue,
-    OutputRefValue, PoisonValue, QuestionValue, SchemaValue, SendBackValue, SessionValue,
-    TaskDefaultsValue, TaskValue, WhenValue, WorkflowValue,
+    AnswerRefValue, BoundValue, BrokenTask, CONVERTED, CallFileValue, DeciderValue,
+    DestinationValue, EachValue, ExternalText, LoopValue, MethodContext, MethodSubject,
+    OptionalValue, OthersValue, OutputRefValue, PoisonValue, QuestionValue, SchemaValue,
+    SendBackValue, SessionValue, TaskDefaultsValue, TaskValue, WhenValue, WorkflowValue,
 };
 use crate::plan::starlark::{namespaces, targets};
 use crate::plan::workflow::{WorkflowCfg, WorkflowType};
@@ -323,6 +323,9 @@ pub(crate) fn routed(builder: &mut GlobalsBuilder) {
 
 pub(crate) fn calls(builder: &mut GlobalsBuilder) {
     target_constructors(builder);
+    for alias in namespaces::CALL_HELPERS {
+        builder.set(alias.member, Constructor(alias));
+    }
     for (name, _) in targets::ENUMS {
         builder.set(name, EnumValue(name));
     }
@@ -974,6 +977,9 @@ fn convert_at(value: Value<'_>, depth: usize) -> dsl::Result<dsl::Value> {
     if let Some(budget) = BudgetValue::from_value(value) {
         return Ok(dsl::Value::Budget(budget.0));
     }
+    if let Some(destination) = DestinationValue::from_value(value) {
+        return Ok(dsl::Value::Destination(destination.0));
+    }
     if let Some(target) = TargetValue::from_value(value) {
         return Ok(dsl::Value::Target(target.0.clone()));
     }
@@ -1059,6 +1065,7 @@ fn alloc_at<'v>(
         dsl::Value::CallFile(file) => heap.alloc(CallFileValue(file)),
         dsl::Value::Item => heap.alloc(ItemValue),
         dsl::Value::Budget(budget) => heap.alloc(BudgetValue(budget)),
+        dsl::Value::Destination(destination) => heap.alloc(DestinationValue(destination)),
         dsl::Value::Target(built) => heap.alloc(TargetValue(built)),
         dsl::Value::Poison => heap.alloc(PoisonValue),
     }
@@ -1082,6 +1089,7 @@ pub(crate) fn register_namespaces(builder: &mut GlobalsBuilder, lane: WorkflowTy
         });
     }
     builder.set("workflow", NamespaceValue(NamespaceKind::Workflow));
+    builder.set("report", NamespaceValue(NamespaceKind::Report));
     if lane != WorkflowType::Autoresearch {
         builder.set("route", NamespaceValue(NamespaceKind::Route));
     }
@@ -1089,6 +1097,7 @@ pub(crate) fn register_namespaces(builder: &mut GlobalsBuilder, lane: WorkflowTy
 
 #[derive(Clone, Copy, Debug)]
 enum NamespaceKind {
+    Report,
     Route,
     Workflow,
 }
@@ -1096,6 +1105,7 @@ enum NamespaceKind {
 impl NamespaceKind {
     fn name(self) -> &'static str {
         match self {
+            Self::Report => "report",
             Self::Route => "route",
             Self::Workflow => "workflow",
         }

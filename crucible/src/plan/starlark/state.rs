@@ -811,6 +811,7 @@ pub(crate) enum Value {
     CallFile(CallFile),
     Item,
     Budget(crucible_contract::calls::CallBudget),
+    Destination(ReportDestination),
     Target(targets::Built),
     Poison,
     Opaque,
@@ -1778,6 +1779,7 @@ pub(crate) fn take_report_destination(
     named: &mut BTreeMap<String, Value>,
 ) -> Result<ReportDestination> {
     let mut object = match take_value(named, "destination")? {
+        Value::Destination(destination) => return Ok(destination),
         Value::Map(object) => object,
         _ => return Err(CompileError::ReportDestinationNotObject),
     };

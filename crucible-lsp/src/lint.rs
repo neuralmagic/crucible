@@ -1020,4 +1020,19 @@ mod tests {
         let source = "def helper(output):\n    return output.each(custom = 1)\n";
         assert!(coded(&lint(&fixture, source, None), "unknown-argument").is_empty());
     }
+
+    #[test]
+    fn destination_and_call_helper_arguments_have_diagnostics() {
+        let fixture = fixture();
+        let source = "load(\"@crucible//calls\", B = \"Budget\", I = \"Item\")\nx = report.Slack(channel = \"x\")\ny = B(cots = 1)\nz = I(key = 1)\nworkflow.Playbook([])\n";
+        let found = lint(&fixture, source, None);
+        let unknown = coded(&found, "unknown-argument");
+        assert_eq!(unknown.len(), 3, "{found:?}");
+        assert!(
+            unknown
+                .iter()
+                .any(|finding| finding.message.contains("cost")),
+            "{found:?}"
+        );
+    }
 }

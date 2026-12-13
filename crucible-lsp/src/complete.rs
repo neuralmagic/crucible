@@ -103,7 +103,7 @@ impl Completer<'_> {
                     .filter_map(|s| s.key.as_ref().map(|k| k.name.as_str()))
                     .collect();
                 let mut items = self.kwargs(function, &used, &word);
-                if function.kwargs.is_empty() {
+                if function.kwargs.is_empty() && function.positional.is_some() {
                     items.extend(self.expression(offset, &word, None));
                 }
                 return items;
@@ -1109,5 +1109,30 @@ mod tests {
             let names = case.labels(&format!("{parsed}x = read.{field}.|"), &parsed);
             assert_eq!(names, ["each", "any_of", "otherwise"], "{field}");
         }
+    }
+
+    #[test]
+    fn report_destinations_and_imported_call_helpers_offer_their_surface() {
+        let case = case();
+        assert_eq!(case.labels("x = report.|", ""), ["Slack"]);
+        assert!(case.labels("x = report.Slack(|)", "").is_empty());
+        let names = case.labels("load(\"@crucible//calls\", \"|\")", "");
+        assert!(names.contains(&"Budget".to_owned()) && names.contains(&"Item".to_owned()));
+        let parsed = "load(\"@crucible//calls\", B = \"Budget\", I = \"Item\")\n";
+        assert!(case.labels(&format!("{parsed}x = I(|)"), parsed).is_empty());
+        assert_eq!(
+            case.labels(&format!("{parsed}x = B(|)"), parsed),
+            ["cost", "wall_clock"]
+        );
+        let parsed =
+            "report = task.Command(\"r\", run = \"true\", emits = {\"Slack\": \"list\"})\n";
+        let items = case.complete(
+            &format!("{parsed}x = report.|"),
+            parsed,
+            case.context(),
+            false,
+        );
+        let slack = items.iter().find(|item| item.label == "Slack").unwrap();
+        assert_eq!(slack.kind, Some(CompletionItemKind::FIELD));
     }
 }

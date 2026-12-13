@@ -956,6 +956,24 @@ impl Display for LoopValue {
 #[starlark_value(type = "loop")]
 impl<'v> StarlarkValue<'v> for LoopValue {}
 
+#[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
+pub(crate) struct DestinationValue(
+    #[allocative(skip)] pub(crate) crate::plan::ir::ReportDestination,
+);
+
+starlark_simple_value!(DestinationValue);
+
+impl Display for DestinationValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            crate::plan::ir::ReportDestination::Slack(_) => f.write_str("report.Slack()"),
+        }
+    }
+}
+
+#[starlark_value(type = "report_destination")]
+impl<'v> StarlarkValue<'v> for DestinationValue {}
+
 #[cfg(test)]
 mod tests {
     use crate::plan::starlark::compile_source;
@@ -1157,5 +1175,46 @@ workflow.Playbook([seed, gate, fan])
         let error = crate::errors::report(&compile_source(source, &file, dir.path()).unwrap_err());
         assert!(error.contains("not callable"), "{error}");
         assert!(!error.contains("use optional"), "{error}");
+    }
+
+    #[test]
+    fn typed_report_destinations_preserve_the_legacy_graph_and_loaded_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        std::fs::write(dir.path().join("summary.md.j2"), "Run: {{ verdict }}").unwrap();
+        let source = "r = report(\"r\", template = \"summary.md.j2\", destination = {\"kind\": \"slack\"})\nworkflow.Playbook([r])\n";
+        let before = compile_source(source, &file, dir.path()).unwrap();
+        let typed = source.replace("{\"kind\": \"slack\"}", "report.Slack()");
+        assert_eq!(
+            before.canonical_json,
+            compile_source(&typed, &file, dir.path())
+                .unwrap()
+                .canonical_json
+        );
+        std::fs::write(dir.path().join("dest.star"), "slack = report.Slack()\n").unwrap();
+        let loaded = format!(
+            "load(\"dest.star\", \"slack\")\n{}",
+            typed.replace("destination = report.Slack()", "destination = slack")
+        );
+        assert_eq!(
+            before.canonical_json,
+            compile_source(&loaded, &file, dir.path())
+                .unwrap()
+                .canonical_json
+        );
+        for destination in [
+            "report.Slack(webhook = \"secret-value\")",
+            "report.Slack(channel = \"secret-value\")",
+            "report.Slack(blocks = [])",
+            "report.Slack(1)",
+            "report.Slack",
+            "{\"kind\": \"slack\", \"channel\": \"secret-value\"}",
+        ] {
+            let source = source.replace("{\"kind\": \"slack\"}", destination);
+            let error =
+                crate::errors::report(&compile_source(&source, &file, dir.path()).unwrap_err());
+            assert!(error.contains("workflow.star:1:"), "{error}");
+            assert!(!error.contains("secret-value"), "{error}");
+        }
     }
 }

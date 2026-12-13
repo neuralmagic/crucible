@@ -64,7 +64,31 @@ pub struct Alias {
     pub lane: Lane,
 }
 
+pub const CALL_HELPERS: &[Alias] = &[
+    Alias {
+        name: "Budget",
+        namespace: "@crucible//calls",
+        member: "Budget",
+        target: Target::Function("budget"),
+        lane: Lane::Routed,
+    },
+    Alias {
+        name: "Item",
+        namespace: "@crucible//calls",
+        member: "Item",
+        target: Target::Function("item"),
+        lane: Lane::Routed,
+    },
+];
+
 pub const ALIASES: &[Alias] = &[
+    Alias {
+        name: "report.Slack",
+        namespace: "report",
+        member: "Slack",
+        target: Target::Function("report.Slack"),
+        lane: Lane::Common,
+    },
     Alias {
         name: "task.Agent",
         namespace: "task",

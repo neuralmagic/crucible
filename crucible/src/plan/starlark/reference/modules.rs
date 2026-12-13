@@ -27,9 +27,9 @@ fn outputs_kwargs(first: Kwarg) -> Vec<Kwarg> {
 }
 
 pub fn modules() -> Vec<Module> {
-    vec![Module {
+    let mut modules = vec![Module {
         label: crate::plan::starlark::targets::MODULE,
-        purpose: "The targets `call()` and `watch()` take. Each is written in `workflow.star`, \
+        purpose: "The targets `call()` and `watch()` take, plus the runtime `Budget()` and `Item()` helpers. Each target is written in `workflow.star`, \
                   inline in the call or bound to a top-level name, from literals and other \
                   values of this module, so the controller can pin it in `calls.lock` without \
                   running the source. An inline target is pinned under its task's name, a bound \
@@ -163,7 +163,17 @@ pub fn modules() -> Vec<Module> {
             &["push", "pull_request"],
             "The Pipelines-as-Code event a Tekton watch follows.",
         )],
-    }]
+    }];
+    for helper in crate::plan::starlark::namespaces::CALL_HELPERS {
+        if let Some(mut function) = crate::plan::starlark::reference::functions()
+            .into_iter()
+            .find(|function| function.name == helper.target.function())
+        {
+            function.name = helper.member;
+            modules[0].functions.push(function);
+        }
+    }
+    modules
 }
 
 pub(crate) fn markdown(out: &mut String) {
@@ -227,7 +237,14 @@ mod tests {
             let documented: Vec<&str> = function.kwargs.iter().map(|k| k.name).collect();
             assert_eq!(
                 documented,
-                targets::arguments(function.name),
+                crate::plan::starlark::namespaces::CALL_HELPERS
+                    .iter()
+                    .find(|helper| helper.member == function.name)
+                    .map(|helper| crate::plan::starlark::state::known_kwargs(
+                        helper.target.function()
+                    )
+                    .to_vec())
+                    .unwrap_or_else(|| targets::arguments(function.name)),
                 "{}",
                 function.name
             );

@@ -446,8 +446,8 @@ pub fn functions() -> Vec<Function> {
                 name_kwarg(),
                 Kwarg::new(
                     "destination",
-                    "dict",
-                    "The sink to publish to, as `{\"kind\": \"slack\"}`. The controller holds \
+                    "report.Slack() | dict",
+                    "The sink to publish to, as `report.Slack()` or `{\"kind\": \"slack\"}`. The controller holds \
                      its endpoint and credential.",
                 ),
                 Kwarg::new(
@@ -1187,6 +1187,15 @@ pub fn namespaced_functions() -> Vec<Function> {
     crate::plan::starlark::namespaces::ALIASES
         .iter()
         .filter_map(|alias| {
+            if alias.name == "report.Slack" {
+                return Some(Function {
+                    name: "report.Slack",
+                    lane: Lane::Common,
+                    purpose: "Select the operator-configured Slack destination. Takes no credentials, channels, or payload arguments.",
+                    positional: None,
+                    kwargs: vec![],
+                });
+            }
             let mut function = functions()
                 .into_iter()
                 .find(|function| function.name == alias.target.function())?;
@@ -1220,6 +1229,7 @@ pub fn markdown() -> String {
                 "workflow(type = {:?}, ...)",
                 crate::plan::starlark::namespaces::workflow_name(lane)
             ),
+            None if alias.name == "report.Slack" => "{\"kind\": \"slack\"}".to_owned(),
             None => alias.target.function().to_owned(),
         };
         out.push_str(&format!(
@@ -1235,6 +1245,8 @@ pub fn markdown() -> String {
          For what the engine does with the compiled graph, see [Work graphs](./work-graphs.md); \
          for the normative rules, see the [implementation contract](./crucible-contract.md).\n\n",
     );
+
+    out.push_str("## Report destinations and call helpers\n\nUse `destination = report.Slack()` to select the operator-configured Slack sink. It takes no arguments and grants no endpoint, channel, credential, or payload authority. Legacy `report(...)` calls and `{\"kind\": \"slack\"}` destinations remain valid.\n\nLoad `Budget` and `Item` from `@crucible//calls`: `load(\"@crucible//calls\", \"Budget\", \"Item\")`. Use `Budget(cost = 2, wall_clock = \"30m\")` for call budgets and `Item()` for a mapped call parameter. Both support import aliases and keep the flat helpers' validation and routed-lane restrictions. Flat `budget()` and `item()` remain available in existing editions.\n\nNamespace migration also adopts simple Slack destination dictionaries and imports these helpers under unbound names. It preserves comments, skips locally overridden helpers, and leaves commented or extended destination dictionaries unchanged. Every verified rewrite must preserve canonical IR.\n\n");
 
     out.push_str("## Value methods\n\n`producer.items.each(max = 4)` is equivalent to `each(producer.items, max = 4)`. The receiver must be a declared list output (including a route pick or block export); literal lists still use `each([...], max = 4)`. `branch.optional()` is equivalent to `optional(branch)` in playbook and custom lanes. Both methods take only named options, preserve all existing bounds and join checks, and produce the same IR as the flat helpers.\n\nDeclared output fields, block result/export fields, and route question names take precedence over methods. If a task declares `optional`, use `optional(task)` to mark the dependency; `task.optional` remains its output. An output named `each` remains readable and supports `task.each.each(max = 4)`. The existing `files` reservation is unchanged.\n\n`crucible plan migrate --file workflow.star --namespaces --write` also adopts these methods when the receiver and collision safety can be proven. Ambiguous bindings, dynamic output declarations, argument spreads, literal lists, and string task names retain the flat form. The rewrite must preserve canonical IR.\n\n");
     for method in method_functions() {

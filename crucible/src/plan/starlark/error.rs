@@ -531,7 +531,9 @@ pub enum CompileError {
     UnknownTopKDirection { got: String },
     #[error("report destination kind must be `slack`, got {got:?}")]
     UnknownReportDestination { got: String },
-    #[error("report destination must be an object such as {{\"kind\": \"slack\"}}")]
+    #[error(
+        "report destination must be report.Slack() or an object such as {{\"kind\": \"slack\"}}"
+    )]
     ReportDestinationNotObject,
     #[error("slack report destination has unknown parameter {parameter:?}")]
     UnknownSlackDestinationParameter { parameter: String },
