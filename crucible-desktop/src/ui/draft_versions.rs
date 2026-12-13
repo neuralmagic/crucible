@@ -18,6 +18,7 @@ pub(crate) fn section(entry: &Entry, overview: &Overview, app: &App, p: &Paint) 
         .gap(10.0)
         .key("draft-versions");
     let expanded = app.remote.library.versions_expanded;
+    let available = matches!(&overview.draft, Ok(Some(remote)) if remote.git_url.is_some());
     section = section.child(
         row()
             .w_full()
@@ -25,13 +26,13 @@ pub(crate) fn section(entry: &Entry, overview: &Overview, app: &App, p: &Paint) 
             .gap(8.0)
             .key("draft-versions-heading")
             .child(heading("Versions", p).grow(1.0))
-            .child(
+            .children(available.then(|| {
                 Button::new(if expanded { "Collapse" } else { "History" })
                     .variant(ButtonVariant::Ghost)
                     .on_press(|app: &mut App| app.toggle_draft_versions())
                     .build(p.k)
-                    .key("draft-versions-toggle"),
-            ),
+                    .key("draft-versions-toggle")
+            })),
     );
     let remote = match &overview.draft {
         Ok(Some(remote)) if remote.git_url.is_some() => remote,
