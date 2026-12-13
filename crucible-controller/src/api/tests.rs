@@ -3490,6 +3490,8 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/playbook-drafts/{id}/preview",
         "/api/playbook-drafts/{id}/origin/files",
         "/api/playbook-drafts/{id}/history",
+        "/api/playbook-drafts/{id}/branches",
+        "/api/playbook-drafts/{id}/branches/{branch}",
         "/api/playbook-drafts/{id}/diff",
         "/api/playbook-drafts/{id}/tarball",
         "/api/playbook-drafts/{id}/versions",
