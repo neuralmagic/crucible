@@ -467,8 +467,6 @@ pub(crate) struct DraftBranchPin<'a> {
     pub(crate) tree_digest: &'a crucible_contract::pack_tree::TreeDigest,
 }
 
-/// Adopt a launch targeting a specific git branch and commit on a draft. Re-reads `draft_refs` and
-/// `draft_commits` `FOR SHARE` to ensure the branch tip and schema match what was authorized.
 #[allow(clippy::disallowed_macros)]
 pub(crate) async fn adopt_draft_branch_launch(
     pool: &PgPool,

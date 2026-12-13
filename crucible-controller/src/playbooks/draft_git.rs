@@ -22,7 +22,6 @@ pub const DEFAULT_BRANCH: &str = "main";
 pub const DEFAULT_REF: &str = "refs/heads/main";
 const MAX_BRANCH_NAME_LEN: usize = 128;
 
-/// Validate a short branch name and return its full `refs/heads/<name>` reference.
 pub fn branch_ref(branch: &str) -> Result<String, DraftError> {
     let trimmed = branch.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_BRANCH_NAME_LEN {
@@ -71,7 +70,6 @@ pub struct ReceivePackResponse {
     pub body: Vec<u8>,
 }
 
-/// Load all stored git objects and direct refs for `draft_id`.
 pub(crate) async fn load_repo_state(
     conn: &mut PgConnection,
     draft_id: &str,
@@ -108,8 +106,6 @@ pub(crate) async fn load_repo_state(
     Ok((objects, refs))
 }
 
-/// Lazily backfill `draft_git_objects`, `draft_commits`, and `draft_refs` for a draft whose
-/// versions were written before git storage existed. No-op once `draft_refs` has any row.
 pub(crate) async fn ensure_initialized(tx: &mut PgConnection, draft_id: &str) -> Result<()> {
     let existing: Option<i32> =
         sqlx::query_scalar("SELECT 1 FROM draft_refs WHERE draft_id = $1 LIMIT 1")
@@ -290,7 +286,6 @@ pub(crate) async fn ensure_initialized(tx: &mut PgConnection, draft_id: &str) ->
     Ok(())
 }
 
-/// Record a Studio or MCP save as a git commit on `branch` inside the caller's save transaction.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_save_commit(
     tx: &mut PgConnection,
@@ -388,7 +383,6 @@ pub(crate) async fn record_save_commit(
     Ok(commit_oid)
 }
 
-/// Ensure a draft's git refs/commits are backfilled in its own short transaction.
 pub(crate) async fn ensure_initialized_pool(pool: &PgPool, draft_id: &str) -> Result<()> {
     let mut tx = pool.begin().await.context("opening git backfill tx")?;
     ensure_initialized(&mut tx, draft_id).await?;
@@ -396,7 +390,6 @@ pub(crate) async fn ensure_initialized_pool(pool: &PgPool, draft_id: &str) -> Re
     Ok(())
 }
 
-/// Lock `draft_id` `FOR UPDATE` and refuse if missing or retired.
 async fn lock_active_draft(tx: &mut PgConnection, draft_id: &str) -> Result<(), DraftError> {
     let locked: Option<Option<String>> =
         sqlx::query_scalar("SELECT retired_at FROM playbook_drafts WHERE id = $1 FOR UPDATE")
@@ -414,7 +407,6 @@ async fn lock_active_draft(tx: &mut PgConnection, draft_id: &str) -> Result<(), 
     }
 }
 
-/// List all `refs/heads/*` branches on a draft, `main` first then alphabetically.
 pub async fn list_branches(pool: &PgPool, draft_id: &str) -> Result<Vec<DraftBranch>> {
     ensure_initialized_pool(pool, draft_id).await?;
 
@@ -460,7 +452,6 @@ pub async fn list_branches(pool: &PgPool, draft_id: &str) -> Result<Vec<DraftBra
     Ok(out)
 }
 
-/// Create a new branch `name` pointing at `from_branch` (default `main`).
 pub async fn create_branch(
     pool: &PgPool,
     draft_id: &str,
@@ -558,7 +549,6 @@ pub async fn create_branch(
     })
 }
 
-/// Delete a non-default branch from a draft.
 pub async fn delete_branch(pool: &PgPool, draft_id: &str, name: &str) -> Result<(), DraftError> {
     let target_ref = branch_ref(name)?;
     if target_ref == DEFAULT_REF {
@@ -582,7 +572,6 @@ pub async fn delete_branch(pool: &PgPool, draft_id: &str, name: &str) -> Result<
     Ok(())
 }
 
-/// Read the text files and commit metadata at the tip of `branch`.
 pub async fn branch_files(
     pool: &PgPool,
     draft_id: &str,
@@ -649,7 +638,6 @@ pub async fn branch_files(
     }))
 }
 
-/// Read the compiled preview at the tip of `branch`.
 pub async fn branch_preview(
     pool: &PgPool,
     draft_id: &str,
@@ -715,7 +703,6 @@ pub async fn branch_preview(
     }))
 }
 
-/// Save a file map onto a non-default branch as a new git commit.
 pub async fn save_branch(
     pool: &PgPool,
     draft_id: &str,
@@ -827,7 +814,6 @@ pub async fn save_branch(
     ))
 }
 
-/// Resolve a branch's compiled launch metadata and tree digest for launching a draft branch.
 pub async fn branch_launch_head(
     pool: &PgPool,
     draft_id: &str,
@@ -882,7 +868,6 @@ pub async fn branch_launch_head(
     Ok(Some((commit_oid, tree_digest, latest)))
 }
 
-/// Serve `GET /info/refs?service=<service>` using `git <service> --stateless-rpc --advertise-refs`.
 pub async fn advertise_refs(
     pool: &PgPool,
     draft_id: &str,
@@ -899,7 +884,6 @@ pub async fn advertise_refs(
     Ok(body)
 }
 
-/// Serve `POST /git-upload-pack` using `git upload-pack --stateless-rpc`.
 pub async fn upload_pack(
     pool: &PgPool,
     draft_id: &str,
@@ -909,8 +893,6 @@ pub async fn upload_pack(
     run_git_rpc(bare.path(), "upload-pack", &[], request_body).await
 }
 
-/// Serve `POST /git-receive-pack` using `git receive-pack --stateless-rpc`, validating pack
-/// invariants and force-push policy before committing objects, refs, and compiled metadata.
 pub async fn receive_pack(
     pool: &PgPool,
     draft_id: &str,
@@ -945,7 +927,7 @@ pub async fn receive_pack(
     let git_stdout = run_git_rpc(bare.path(), "receive-pack", &[], request_body).await?;
 
     struct EvaluatedTip {
-        ref_name: String,
+        ref_name: Option<String>,
         commit_oid: String,
         info: crucible_vcs::bare_store::CommitInfo,
         pack: Deliverable,
@@ -969,6 +951,15 @@ pub async fn receive_pack(
         let new_refs = bare.list_refs()?;
         let mut failures: Vec<(String, String)> = Vec::new();
         let mut deleted_refs = Vec::new();
+        if let Err(error) = bare.check_new_object_budget(&known_oids, crucible_vcs::bare_store::ObjectBudget {
+            objects: 16_384,
+            bytes: 64 * 1024 * 1024,
+        }) {
+            let reason = format!("{error:#}");
+            let failures = new_refs.iter().filter(|(name, oid)| old_refs_for_check.get(*name) != Some(*oid))
+                .map(|(name, _)| (name.clone(), reason.clone())).collect();
+            return Ok(PushCheck::Rejected { failures });
+        }
 
         for (ref_name, old_oid) in &old_refs_for_check {
             if !new_refs.contains_key(ref_name) {
@@ -991,6 +982,18 @@ pub async fn receive_pack(
             }
         }
 
+        let new_objects = bare.harvest_new_objects(&known_oids)?;
+        let commits: Vec<_> = new_objects.iter().filter(|object| object.kind == GitObjectKind::Commit).collect();
+        let reject_history = |reason: String| PushCheck::Rejected {
+            failures: new_refs.iter().filter(|(name, oid)| old_refs_for_check.get(*name) != Some(*oid))
+                .map(|(name, _)| (name.clone(), reason.clone())).collect(),
+        };
+        if commits.len() > 128 {
+            return Ok(reject_history(format!("push introduces {} commits; the limit is 128", commits.len())));
+        }
+        if new_refs.len() > 256 {
+            return Ok(reject_history(format!("draft would have {} refs; the limit is 256", new_refs.len())));
+        }
         let mut updated = Vec::new();
         for (ref_name, new_oid) in &new_refs {
             if old_refs_for_check.get(ref_name) == Some(new_oid) {
@@ -1010,7 +1013,11 @@ pub async fn receive_pack(
                     continue;
                 }
             };
-            let entries = match bare.extract_tree(new_oid) {
+            let entries = match bare.extract_tree(new_oid, crucible_vcs::bare_store::TreeBudget {
+                entries: 16_384,
+                bytes: MAX_DRAFT_FILES * MAX_DRAFT_FILE_BYTES,
+                depth: 64,
+            }) {
                 Ok(e) => e,
                 Err(e) => {
                     failures.push((ref_name.clone(), format!("failed to read commit tree: {e}")));
@@ -1025,7 +1032,7 @@ pub async fn receive_pack(
                 }
             };
             updated.push(EvaluatedTip {
-                ref_name: ref_name.clone(),
+                ref_name: Some(ref_name.clone()),
                 commit_oid: new_oid.clone(),
                 info,
                 pack,
@@ -1035,9 +1042,28 @@ pub async fn receive_pack(
         }
 
         if !failures.is_empty() {
+            for ref_name in updated.iter().filter_map(|tip| tip.ref_name.as_ref()).chain(deleted_refs.iter()) {
+                if !failures.iter().any(|(failed, _)| failed == ref_name) {
+                    failures.push((ref_name.clone(), "push refused because another ref failed validation".to_string()));
+                }
+            }
             return Ok(PushCheck::Rejected { failures });
         }
-        let new_objects = bare.harvest_new_objects(&known_oids)?;
+        for object in commits {
+            if updated.iter().any(|tip| tip.commit_oid == object.oid) { continue; }
+            let info = bare.commit_info(&object.oid)?;
+            let entries = match bare.extract_tree(&object.oid, crucible_vcs::bare_store::TreeBudget {
+                entries: 16_384, bytes: MAX_DRAFT_FILES * MAX_DRAFT_FILE_BYTES, depth: 64,
+            }) {
+                Ok(entries) => entries,
+                Err(error) => return Ok(reject_history(format!("commit {}: {error:#}", object.oid))),
+            };
+            let (pack, compiled, declared_blueprints) = match validate_and_compile_entries(&entries) {
+                Ok(result) => result,
+                Err(reason) => return Ok(reject_history(format!("commit {}: {reason}", object.oid))),
+            };
+            updated.push(EvaluatedTip { ref_name: None, commit_oid: object.oid.clone(), info, pack, compiled, declared_blueprints });
+        }
         Ok(PushCheck::Accepted {
             new_objects,
             updated,
@@ -1116,18 +1142,14 @@ pub async fn receive_pack(
                 .await
                 .map_err(DraftError::Internal)?;
 
-                upsert_ref(
-                    &mut tx,
-                    draft_id,
-                    &tip.ref_name,
-                    &tip.commit_oid,
-                    author,
-                    &now,
-                )
-                .await
-                .map_err(DraftError::Internal)?;
+                let Some(ref_name) = tip.ref_name.as_deref() else {
+                    continue;
+                };
+                upsert_ref(&mut tx, draft_id, ref_name, &tip.commit_oid, author, &now)
+                    .await
+                    .map_err(DraftError::Internal)?;
 
-                if tip.ref_name == DEFAULT_REF {
+                if ref_name == DEFAULT_REF {
                     let current: i64 = sqlx::query_scalar(
                         "SELECT COALESCE(MAX(version), 0) FROM playbook_draft_versions WHERE draft_id = $1",
                     )
@@ -1198,10 +1220,7 @@ pub async fn receive_pack(
                     }
                 }
 
-                let short_ref = tip
-                    .ref_name
-                    .strip_prefix("refs/heads/")
-                    .unwrap_or(&tip.ref_name);
+                let short_ref = ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name);
                 if tip.compiled.diagnostics.is_empty() {
                     sideband_lines.push(format!(
                         "crucible: {short_ref} compiled cleanly ({tree_digest})"
@@ -1504,10 +1523,13 @@ async fn run_git_rpc(
     stdin_bytes: &[u8],
 ) -> Result<Vec<u8>, DraftError> {
     let mut cmd = tokio::process::Command::new("git");
-    cmd.arg(subcmd)
+    cmd.arg("-c")
+        .arg("receive.unpackLimit=0")
+        .arg(subcmd)
         .arg("--stateless-rpc")
         .args(extra_args)
         .arg(repo_dir)
+        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1515,18 +1537,30 @@ async fn run_git_rpc(
         .spawn()
         .with_context(|| format!("spawning git {subcmd}"))
         .map_err(DraftError::Internal)?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(stdin_bytes)
-            .await
-            .with_context(|| format!("writing git {subcmd} stdin"))
-            .map_err(DraftError::Internal)?;
-        drop(stdin);
-    }
-    let output = child
-        .wait_with_output()
+    let stdin = child.stdin.take();
+    let exchange = async {
+        let write = async {
+            if let Some(mut stdin) = stdin {
+                stdin
+                    .write_all(stdin_bytes)
+                    .await
+                    .with_context(|| format!("writing git {subcmd} stdin"))?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let read = async {
+            child
+                .wait_with_output()
+                .await
+                .with_context(|| format!("waiting on git {subcmd}"))
+        };
+        let ((), output) = tokio::try_join!(write, read)?;
+        Ok::<_, anyhow::Error>(output)
+    };
+    let output = tokio::time::timeout(std::time::Duration::from_secs(60), exchange)
         .await
-        .with_context(|| format!("waiting on git {subcmd}"))
+        .with_context(|| format!("git {subcmd} exceeded the 60-second RPC limit"))
+        .map_err(DraftError::Internal)?
         .map_err(DraftError::Internal)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

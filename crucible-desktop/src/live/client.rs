@@ -262,7 +262,6 @@ impl Client {
         });
     }
 
-    /// Save `working` as its draft's next version, with an optional git commit message.
     pub fn save(&self, working: Working, message: Option<String>) {
         self.start(Action::Save { working, message });
     }

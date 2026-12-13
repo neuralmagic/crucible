@@ -40,9 +40,7 @@ pub struct HistoryEntry {
     pub previous: Option<i64>,
     /// `None` when this save or the previous one has no stored tree to compare.
     pub changes: Option<Vec<ChangedFile>>,
-    /// Git commit SHA backing this entry, when initialized in the git store.
     pub commit_oid: Option<String>,
-    /// Git commit message, when present.
     pub message: Option<String>,
 }
 
@@ -103,8 +101,6 @@ pub async fn history(pool: &PgPool, id: &str) -> Result<Vec<HistoryEntry>> {
         .collect()
 }
 
-/// First-parent git commit history for `branch`, newest first, with changed files against each
-/// commit's first parent.
 pub async fn branch_history(
     pool: &PgPool,
     id: &str,

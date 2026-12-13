@@ -458,7 +458,6 @@ pub struct RunView {
     pub pack_source: Option<PackSource>,
     /// What the last pull or save said.
     pub draft_note: Option<Result<String, String>>,
-    /// Optional git commit message attached to the next draft save.
     pub draft_commit_msg: TextEdit,
     /// Where the last brief for an agent was written, or why it was not.
     pub handoff_note: Option<Result<PathBuf, String>>,

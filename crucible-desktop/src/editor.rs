@@ -336,7 +336,6 @@ pub fn run_command(template: &str, path: &Path, line: usize, dir: &Path) -> Resu
         .map_err(|e| format!("running the editor command: {e}"))
 }
 
-/// Strip `#` comment lines and surrounding whitespace from an edited commit message buffer.
 pub fn parse_commit_message(raw: &str) -> String {
     raw.lines()
         .filter(|line| !line.starts_with('#'))
@@ -346,8 +345,6 @@ pub fn parse_commit_message(raw: &str) -> String {
         .to_string()
 }
 
-/// Open a temporary commit-message file in the configured commit editor (or `$VISUAL`/`$EDITOR`
-/// / configured editor CLI with `--wait`), wait for it to close, and return the cleaned message.
 pub fn edit_commit_message(
     initial: &str,
     dir: &Path,
@@ -396,10 +393,7 @@ pub fn edit_commit_message(
         if let Some(app) = from_command(&env_ed) {
             let (bin, _) = app.cli();
             format!("{bin} --wait {quoted}")
-        } else if let Some(term) = Terminal::ALL
-            .into_iter()
-            .find(|t| t.installed(Os::HOST))
-        {
+        } else if let Some(term) = Terminal::ALL.into_iter().find(|t| t.installed(Os::HOST)) {
             let tpl = term
                 .command(Os::HOST, &env_ed)
                 .replace("open -na ", "open -W -na ");
@@ -453,8 +447,8 @@ pub fn edit_commit_message(
         let _ = std::fs::remove_file(&path);
         return Err(format!("commit editor exited with {status}"));
     }
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let raw =
+        std::fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let _ = std::fs::remove_file(&path);
     Ok(parse_commit_message(&raw))
 }

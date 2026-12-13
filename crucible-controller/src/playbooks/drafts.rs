@@ -778,7 +778,6 @@ pub async fn save_version(
     save_version_with_message(pool, id, files, actor, base_version, None).await
 }
 
-/// Like [`save_version`], recording an optional git commit message on the new commit.
 pub async fn save_version_with_message(
     pool: &PgPool,
     id: &str,
@@ -1158,7 +1157,6 @@ pub async fn exposure_of(
     extract_tree_exposure(tree).await.map(Some)
 }
 
-/// Recompute the exposure of a stored `tree1:` pack tree with the linked engine.
 pub async fn exposure_of_tree(
     pool: &PgPool,
     digest: &TreeDigest,

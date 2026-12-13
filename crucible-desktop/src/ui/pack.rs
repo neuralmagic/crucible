@@ -207,6 +207,11 @@ fn toolbar(app: &App, pack: &PackFiles, p: &Paint) -> El {
                     .key("pack-commit-editor"),
             );
     }
+    let git_working = app
+        .remote
+        .working
+        .as_ref()
+        .is_some_and(|working| working.git_url.is_some());
     bar.child(
         Button::new("Pull")
             .variant(ButtonVariant::Neutral)
@@ -216,18 +221,18 @@ fn toolbar(app: &App, pack: &PackFiles, p: &Paint) -> El {
             .help(if edited {
                 "Save or undo your edits first".to_string()
             } else {
-                format!("Replace with draft {draft}'s newest save")
+                format!("Pull draft {draft}'s latest changes")
             })
             .key("pack-pull"),
     )
     .child(
-        Button::new("Save")
+        Button::new(if git_working { "Commit & push" } else { "Save" })
             .variant(if edited {
                 ButtonVariant::Submit
             } else {
                 ButtonVariant::Neutral
             })
-            .disabled(!edited)
+            .disabled(!edited && !git_working)
             .on_press(|app: &mut App| app.save_draft())
             .build(p.k)
             .key("pack-save"),

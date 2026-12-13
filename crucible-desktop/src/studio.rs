@@ -199,8 +199,6 @@ impl App {
         self.remote.live_client.pull(&draft, template.as_deref());
     }
 
-    /// Open the configured commit editor (or `$VISUAL`/`$EDITOR`) to compose the draft commit
-    /// message on a background thread.
     pub fn edit_commit_msg_in_editor(&mut self) {
         let Some(working) = self.remote.working.as_ref() else {
             return;
@@ -250,6 +248,14 @@ impl App {
     /// Launch the working copy's draft.
     pub fn launch_working(&mut self) {
         if let Some(working) = &self.remote.working {
+            if working
+                .branch
+                .as_deref()
+                .is_some_and(|branch| branch != "main")
+            {
+                self.run.draft_note = Some(Err("The desktop launch form currently targets main. Launch this branch through the draft API, or switch to main first.".to_string()));
+                return;
+            }
             let target = Target::Draft(working.draft.clone());
             self.open_launcher(target);
         }

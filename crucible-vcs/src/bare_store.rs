@@ -16,8 +16,18 @@ pub enum BareStoreError {
     ObjectTampered { expected: String, actual: String },
     #[error("empty path in git tree")]
     EmptyPath,
+    #[error("git tree path {path:?} exceeds the extraction limit of {limit}")]
+    TreeBudget { path: String, limit: String },
     #[error("path conflict at {0:?}: both file and directory")]
     PathConflict(String),
+    #[error(
+        "git object {oid} exceeds the push budget of {max_objects} objects and {max_bytes} expanded bytes"
+    )]
+    ObjectBudget {
+        oid: String,
+        max_objects: usize,
+        max_bytes: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +89,17 @@ pub struct GitObject {
     pub content: Vec<u8>,
 }
 
+pub struct TreeBudget {
+    pub entries: usize,
+    pub bytes: usize,
+    pub depth: usize,
+}
+
+pub struct ObjectBudget {
+    pub objects: usize,
+    pub bytes: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct CommitSpec<'a> {
     pub author_name: &'a str,
@@ -112,9 +133,6 @@ pub struct BareRepo {
 }
 
 impl BareRepo {
-    /// Create a scratch bare repository populated with `objects`, `refs`, and `HEAD` pointing at
-    /// `refs/heads/{head_branch}`. Refuses any object whose bytes no longer hash to its recorded
-    /// OID.
     pub fn hydrate(
         objects: &[GitObject],
         refs: &[(String, String)],
@@ -152,14 +170,10 @@ impl BareRepo {
         self.dir.path()
     }
 
-    /// Re-open the bare repository from disk so objects written by an external `git` subprocess
-    /// (such as `git receive-pack`) are visible to libgit2.
     fn reopen(&self) -> Result<git2::Repository> {
         git2::Repository::open_bare(self.dir.path()).context("reopening scratch bare git repo")
     }
 
-    /// Write `files` as a tree, create a commit with `spec`, and advance `refs/heads/{branch}` to
-    /// the new commit OID.
     pub fn commit_files(
         &self,
         branch: &str,
@@ -191,7 +205,6 @@ impl BareRepo {
         Ok(oid.to_string())
     }
 
-    /// Return every object in the repository whose OID is not in `known_oids`.
     pub fn harvest_new_objects(&self, known_oids: &HashSet<String>) -> Result<Vec<GitObject>> {
         let repo = self.reopen()?;
         let odb = repo.odb().context("opening bare repo odb for harvest")?;
@@ -218,7 +231,50 @@ impl BareRepo {
         Ok(out)
     }
 
-    /// Return all direct references in the repository as `ref_name -> oid`.
+    pub fn check_new_object_budget(
+        &self,
+        known_oids: &HashSet<String>,
+        budget: ObjectBudget,
+    ) -> Result<()> {
+        let repo = self.reopen()?;
+        let odb = repo.odb().context("opening bare repo object budget")?;
+        let mut objects = 0usize;
+        let mut bytes = 0usize;
+        let mut failure = None;
+        odb.foreach(|oid| {
+            let hex = oid.to_string();
+            if known_oids.contains(&hex) {
+                return true;
+            }
+            let size = match odb.read_header(*oid).context("reading git object size") {
+                Ok((size, _)) => size,
+                Err(error) => {
+                    failure = Some(error);
+                    return false;
+                }
+            };
+            if objects >= budget.objects || size > budget.bytes.saturating_sub(bytes) {
+                failure = Some(
+                    BareStoreError::ObjectBudget {
+                        oid: hex,
+                        max_objects: budget.objects,
+                        max_bytes: budget.bytes,
+                    }
+                    .into(),
+                );
+                return false;
+            }
+            objects += 1;
+            bytes += size;
+            true
+        })
+        .context("enumerating git object budget")?;
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     pub fn list_refs(&self) -> Result<BTreeMap<String, String>> {
         let repo = self.reopen()?;
         let mut out = BTreeMap::new();
@@ -234,7 +290,6 @@ impl BareRepo {
         Ok(out)
     }
 
-    /// Whether `ancestor_oid` is equal to or an ancestor of `descendant_oid`.
     pub fn is_ancestor(&self, ancestor_oid: &str, descendant_oid: &str) -> Result<bool> {
         if ancestor_oid == descendant_oid {
             return Ok(true);
@@ -248,7 +303,6 @@ impl BareRepo {
             .with_context(|| format!("checking ancestry {ancestor_oid} -> {descendant_oid}"))
     }
 
-    /// Metadata of a stored commit.
     pub fn commit_info(&self, commit_oid: &str) -> Result<CommitInfo> {
         let repo = self.reopen()?;
         let oid = git2::Oid::from_str(commit_oid)
@@ -267,8 +321,11 @@ impl BareRepo {
         })
     }
 
-    /// Walk `commit_oid`'s tree recursively and return every file entry.
-    pub fn extract_tree(&self, commit_oid: &str) -> Result<Vec<ExtractedEntry>> {
+    pub fn extract_tree(
+        &self,
+        commit_oid: &str,
+        mut budget: TreeBudget,
+    ) -> Result<Vec<ExtractedEntry>> {
         let repo = self.reopen()?;
         let oid = git2::Oid::from_str(commit_oid)
             .with_context(|| format!("parsing commit oid {commit_oid:?}"))?;
@@ -277,7 +334,7 @@ impl BareRepo {
             .with_context(|| format!("loading commit {commit_oid}"))?;
         let tree = commit.tree().context("loading commit tree")?;
         let mut entries = Vec::new();
-        walk_tree(&repo, &tree, "", &mut entries)?;
+        walk_tree(&repo, &tree, "", &mut entries, &mut budget)?;
         Ok(entries)
     }
 }
@@ -346,6 +403,7 @@ fn walk_tree(
     tree: &git2::Tree<'_>,
     prefix: &str,
     out: &mut Vec<ExtractedEntry>,
+    budget: &mut TreeBudget,
 ) -> Result<()> {
     for entry in tree.iter() {
         let name = entry.name().context("non-utf8 entry name in git tree")?;
@@ -354,17 +412,42 @@ fn walk_tree(
         } else {
             format!("{prefix}/{name}")
         };
+        if budget.entries == 0 {
+            return Err(BareStoreError::TreeBudget {
+                path,
+                limit: "tree entry count".to_string(),
+            }
+            .into());
+        }
+        budget.entries -= 1;
         match entry.filemode() {
             0o040000 => {
                 let sub = repo
                     .find_tree(entry.id())
                     .with_context(|| format!("loading subtree {path}"))?;
-                walk_tree(repo, &sub, &path, out)?;
+                if budget.depth == 0 {
+                    return Err(BareStoreError::TreeBudget {
+                        path,
+                        limit: "tree depth".to_string(),
+                    }
+                    .into());
+                }
+                budget.depth -= 1;
+                walk_tree(repo, &sub, &path, out, budget)?;
+                budget.depth += 1;
             }
             0o120000 => {
                 let blob = repo
                     .find_blob(entry.id())
                     .with_context(|| format!("loading symlink blob {path}"))?;
+                if blob.size() > budget.bytes {
+                    return Err(BareStoreError::TreeBudget {
+                        path,
+                        limit: "expanded tree bytes".to_string(),
+                    }
+                    .into());
+                }
+                budget.bytes -= blob.size();
                 out.push(ExtractedEntry {
                     path,
                     content: blob.content().to_vec(),
@@ -384,6 +467,14 @@ fn walk_tree(
                 let blob = repo
                     .find_blob(entry.id())
                     .with_context(|| format!("loading blob {path}"))?;
+                if blob.size() > budget.bytes {
+                    return Err(BareStoreError::TreeBudget {
+                        path,
+                        limit: "expanded tree bytes".to_string(),
+                    }
+                    .into());
+                }
+                budget.bytes -= blob.size();
                 out.push(ExtractedEntry {
                     path,
                     content: blob.content().to_vec(),
@@ -399,6 +490,137 @@ fn walk_tree(
 #[cfg(test)]
 mod tests {
     use crate::bare_store::*;
+
+    #[test]
+    fn packed_pushes_are_visible_to_the_object_and_ref_store() {
+        let bare = BareRepo::hydrate(&[], &[], "main").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let path = bare.path().to_str().unwrap();
+        crate::cli::git(root.path(), ["clone", path, "working"])
+            .read()
+            .unwrap();
+        let working = root.path().join("working");
+        crate::cli::git(working.as_path(), ["config", "user.name", "test"])
+            .read()
+            .unwrap();
+        crate::cli::git(
+            working.as_path(),
+            ["config", "user.email", "test@example.com"],
+        )
+        .read()
+        .unwrap();
+        crate::cli::git(bare.path(), ["config", "receive.unpackLimit", "0"])
+            .read()
+            .unwrap();
+        std::fs::write(working.join("README.md"), "packed").unwrap();
+        crate::cli::git(working.as_path(), ["add", "."])
+            .read()
+            .unwrap();
+        crate::cli::git(working.as_path(), ["commit", "-m", "Pack"])
+            .read()
+            .unwrap();
+        crate::cli::git(working.as_path(), ["push", "origin", "HEAD:main"])
+            .read()
+            .unwrap();
+        let head = crate::cli::git(working.as_path(), ["rev-parse", "HEAD"])
+            .read()
+            .unwrap();
+        assert_eq!(
+            bare.list_refs()
+                .unwrap()
+                .get("refs/heads/main")
+                .map(String::as_str),
+            Some(head.trim())
+        );
+        assert!(
+            !bare
+                .harvest_new_objects(&HashSet::new())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn object_and_tree_budgets_refuse_work_before_materializing_it() {
+        let bare = BareRepo::hydrate(&[], &[], "main").unwrap();
+        let oid = bare
+            .commit_files(
+                "main",
+                &BTreeMap::from([
+                    ("one.txt".to_string(), vec![b'x'; 32]),
+                    ("nested/two.txt".to_string(), vec![b'x'; 32]),
+                ]),
+                &CommitSpec {
+                    author_name: "test",
+                    author_email: "test@example.com",
+                    message: "Pack",
+                    parents: &[],
+                    timestamp_secs: 1,
+                },
+            )
+            .unwrap();
+        assert!(
+            bare.check_new_object_budget(
+                &HashSet::new(),
+                ObjectBudget {
+                    objects: 1,
+                    bytes: 1024
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            bare.check_new_object_budget(
+                &HashSet::new(),
+                ObjectBudget {
+                    objects: 128,
+                    bytes: 1
+                }
+            )
+            .is_err()
+        );
+        bare.check_new_object_budget(
+            &HashSet::new(),
+            ObjectBudget {
+                objects: 128,
+                bytes: 1024,
+            },
+        )
+        .unwrap();
+        assert!(
+            bare.extract_tree(
+                &oid,
+                TreeBudget {
+                    entries: 128,
+                    bytes: 32,
+                    depth: 64
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            bare.extract_tree(
+                &oid,
+                TreeBudget {
+                    entries: 1,
+                    bytes: 1024,
+                    depth: 64
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            bare.extract_tree(
+                &oid,
+                TreeBudget {
+                    entries: 128,
+                    bytes: 1024,
+                    depth: 0
+                }
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn commit_harvest_and_rehydrate_roundtrips_nested_files() {
@@ -424,7 +646,16 @@ mod tests {
         let refs: Vec<(String, String)> = bare.list_refs().expect("refs").into_iter().collect();
 
         let rehydrated = BareRepo::hydrate(&harvested, &refs, "main").expect("rehydrate");
-        let extracted = rehydrated.extract_tree(&oid).expect("extract");
+        let extracted = rehydrated
+            .extract_tree(
+                &oid,
+                TreeBudget {
+                    entries: 128,
+                    bytes: 1024,
+                    depth: 64,
+                },
+            )
+            .expect("extract");
         let back: BTreeMap<String, Vec<u8>> =
             extracted.into_iter().map(|e| (e.path, e.content)).collect();
         assert_eq!(back, files);

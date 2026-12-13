@@ -12,6 +12,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod git;
+
 use crate::net::Handle;
 use crucible_contract::pack_tree::walk_dir;
 use rune::Waker;
@@ -32,11 +34,8 @@ pub struct Working {
     pub base: i64,
     /// The tree digest at `base`, so an edit shows without asking the controller.
     synced: String,
-    /// Git Smart HTTP clone URL when pulled from a git-backed controller.
     pub git_url: Option<String>,
-    /// Active local git branch when `dir` is a git working copy.
     pub branch: Option<String>,
-    /// Active local git HEAD commit SHA when `dir` is a git working copy.
     pub commit_oid: Option<String>,
 }
 
@@ -95,8 +94,6 @@ pub fn dir(root: &Path, draft: &str) -> PathBuf {
     root.join(file_name(draft))
 }
 
-/// Read the current branch name and HEAD commit SHA directly from `<dir>/.git/` so the 1s
-/// working-copy watcher spawns no subprocesses.
 fn read_git_head(dir: &Path) -> (Option<String>, Option<String>) {
     let git_dir = dir.join(".git");
     let Ok(head) = fs::read_to_string(git_dir.join("HEAD")) else {
@@ -165,7 +162,6 @@ impl Working {
         })
     }
 
-    /// Clone or pull `draft` as a real git working copy from `git_url` into `<root>/<draft>/`.
     pub fn clone_or_pull_git(
         root: &Path,
         draft: &str,
@@ -175,43 +171,17 @@ impl Working {
     ) -> Result<Working, String> {
         let name = file_name(draft);
         let dir = root.join(&name);
-        fs::create_dir_all(root).map_err(|e| format!("creating {}: {e}", root.display()))?;
-        let run = |cwd: &Path, args: &[&str]| -> Result<(), String> {
-            let mut cmd = std::process::Command::new("git");
-            cmd.current_dir(cwd).env("GIT_TERMINAL_PROMPT", "0");
-            if let Some(tok) = token.filter(|t| !t.is_empty()) {
-                cmd.arg("-c")
-                    .arg(format!("http.extraHeader=Authorization: Bearer {tok}"));
-            }
-            let out = cmd
-                .args(args)
-                .output()
-                .map_err(|e| format!("running git {:?}: {e}", args))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "git {:?} failed: {}",
-                    args,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
-            }
-            Ok(())
-        };
-
-        if dir.join(".git").exists() {
-            run(&dir, &["remote", "set-url", "origin", git_url])?;
-            run(&dir, &["fetch", "origin"])?;
-            let target_branch = read_git_head(&dir)
-                .0
-                .unwrap_or_else(|| "main".to_string());
-            let remote_ref = format!("origin/{target_branch}");
-            run(&dir, &["reset", "--hard", &remote_ref])?;
-        } else {
-            if dir.exists() {
-                fs::remove_dir_all(&dir)
-                    .map_err(|e| format!("clearing {}: {e}", dir.display()))?;
-            }
-            run(root, &["clone", git_url, &name])?;
+        if Working::open(root, draft)
+            .is_some_and(|working| working.git_url.as_deref().is_some_and(|url| url != git_url))
+        {
+            return Err(
+                "Pull refused: this working copy belongs to another controller".to_string(),
+            );
         }
+        fs::create_dir_all(root).map_err(|e| format!("creating {}: {e}", root.display()))?;
+        git::Remote::new(git_url, token)
+            .and_then(|remote| remote.pull(root, &dir, &name))
+            .map_err(|error| error.to_string())?;
 
         let (_, digest) = read(&dir)?;
         let (branch, commit_oid) = read_git_head(&dir);
@@ -226,6 +196,23 @@ impl Working {
         };
         working.saved(root, version, digest)?;
         Ok(working)
+    }
+
+    pub fn commit_and_push(
+        &self,
+        git_url: &str,
+        token: Option<&str>,
+        message: Option<&str>,
+    ) -> Result<(String, String), String> {
+        if self.git_url.as_deref() != Some(git_url) {
+            return Err(
+                "Save refused: this working copy belongs to another controller".to_string(),
+            );
+        }
+        let saved = git::Remote::new(git_url, token)
+            .and_then(|remote| remote.save(&self.dir, message))
+            .map_err(|error| error.to_string())?;
+        Ok((saved.branch, git::committed_digest(&self.dir, &saved.oid)?))
     }
 
     /// Replace the working copy of `draft` with `files` at `version`.
@@ -319,14 +306,13 @@ impl WorkingCopy {
         let edited_suffix = if edited { ", edited" } else { "" };
         let origin = match (&working.branch, &working.commit_oid) {
             (Some(branch), Some(oid)) => format!(
-                "git \u{00b7} {branch} @ {} \u{00b7} draft {} at version {}{edited_suffix}",
+                "git \u{00b7} {branch} @ {} \u{00b7} draft {}{edited_suffix}",
                 &oid[..oid.len().min(7)],
                 working.draft,
-                working.base,
             ),
             (Some(branch), None) => format!(
-                "git \u{00b7} {branch} \u{00b7} draft {} at version {}{edited_suffix}",
-                working.draft, working.base,
+                "git \u{00b7} {branch} \u{00b7} draft {}{edited_suffix}",
+                working.draft,
             ),
             _ => format!(
                 "working copy of draft {} at version {}{edited_suffix}",

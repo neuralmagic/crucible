@@ -451,12 +451,38 @@ pub(in crate::live) async fn pull(
         }
         (Err(error), None) => return Err(error),
     };
-    let git_url = c.git_draft_url(draft);
-    let working = match Working::clone_or_pull_git(root, draft, files.version, &git_url, c.token())
-    {
-        Ok(working) => working,
-        Err(_) => Working::write(root, draft, files.version, &files.files)?,
-    };
+    #[derive(serde::Deserialize)]
+    struct Detail {
+        #[serde(default)]
+        git_url: Option<String>,
+    }
+    let detail: Detail = within(
+        "the draft's Git support",
+        c.client.get(&format!(
+            "/api/playbook-drafts/{}",
+            crux::client::encode(draft)
+        )),
+    )
+    .await?;
+    let git_url = detail.git_url.map(|_| c.git_draft_url(draft)).transpose()?;
+    let token = c.token().map(str::to_owned);
+    let root = root.to_path_buf();
+    let draft = draft.to_owned();
+    let working = crate::net::blocking(move || match git_url {
+        Some(url) => {
+            Working::clone_or_pull_git(&root, &draft, files.version, &url, token.as_deref())
+        }
+        None if crate::draft::dir(&root, &draft).exists()
+            && !Working::open(&root, &draft).is_some_and(|working| {
+                working.git_url.is_none() && !working.dir.join(".git").exists() && !working.edited()
+            }) =>
+        {
+            Err("Pull refused: preserve the existing working copy before replacing it".to_string())
+        }
+        None => Working::write(&root, &draft, files.version, &files.files),
+    })
+    .await
+    .ok_or_else(stopped)??;
     Ok((working, note))
 }
 
@@ -538,6 +564,20 @@ async fn save(
     let (files, digest) = crate::draft::read(&working.dir)?;
     if files.is_empty() {
         return Err("The working copy holds no files".to_string());
+    }
+    if working.git_url.is_some() {
+        let git_url = c.git_draft_url(&working.draft)?;
+        let token = c.token().map(str::to_owned);
+        let message = message.map(str::to_owned);
+        let root = root.to_path_buf();
+        return crate::net::blocking(move || {
+            let (branch, committed_digest) =
+                working.commit_and_push(&git_url, token.as_deref(), message.as_deref())?;
+            working.saved(&root, working.base, committed_digest)?;
+            Ok((working, Some(format!("Pushed branch {branch}"))))
+        })
+        .await
+        .ok_or_else(stopped)?;
     }
     let saved = within(
         "the save",

@@ -53,7 +53,6 @@ impl CoDraft {
         format!("{}/playbooks/drafts/{draft_id}", self.base)
     }
 
-    /// The Git Smart HTTP clone URL for one draft.
     pub fn git_url(&self, draft_id: &str) -> String {
         format!("{}/git/drafts/{draft_id}.git", self.base)
     }
@@ -117,8 +116,11 @@ impl CoDraft {
              Clone any existing draft directly over Git Smart HTTP using your `crk_...` API key \
              as the HTTP Basic password (or `Authorization: Bearer $CONTROLLER_API_TOKEN`):\n\n\
              ```sh\n\
-             git -c http.extraHeader=\"Authorization: Bearer $CONTROLLER_API_TOKEN\" \\\n\
-               clone {}/git/drafts/<draft_id>.git\n\
+             GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader \
+\
+             GIT_CONFIG_VALUE_0=\"Authorization: Bearer $CONTROLLER_API_TOKEN\" \
+\
+               git clone {}/git/drafts/<draft_id>.git\n\
              ```\n\n\
              - Edit files locally with your normal tools, commit, and `git push`.\n\
              - `git push` compiles the pushed tip and prints `file:line:col` diagnostics directly \

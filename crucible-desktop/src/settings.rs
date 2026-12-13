@@ -275,8 +275,6 @@ pub struct Settings {
     pub editor_custom: bool,
     /// A shell command with `{file}` and `{line}`, for editors that are not apps.
     pub editor_command: String,
-    /// Optional command for editing draft commit messages; empty uses `$VISUAL`/`$EDITOR` or the
-    /// configured editor above with `--wait`.
     pub commit_editor_command: String,
     pub github_client_id: String,
     pub gitlab_apps: BTreeMap<String, String>,

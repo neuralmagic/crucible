@@ -26,7 +26,6 @@ struct InfoRefsQuery {
     service: Option<String>,
 }
 
-/// Mount the Git Smart HTTP routes with their own Basic/Bearer auth adapter.
 pub(crate) fn router(state: ApiState, guard: HumanOrKeyGuard) -> Router {
     Router::new()
         .route("/git/drafts/{repo}/info/refs", get(info_refs))
@@ -42,9 +41,6 @@ pub(crate) fn router(state: ApiState, guard: HumanOrKeyGuard) -> Router {
         .with_state(state)
 }
 
-/// Accept `Authorization: Basic` (password or username holding a `crk_` API key or static token)
-/// in addition to `Bearer`, and attach `WWW-Authenticate: Basic` on 401 so stock `git` clients
-/// complete credential negotiation.
 async fn require_git_auth(
     State(both): State<HumanOrKeyGuard>,
     mut req: Request,
@@ -321,35 +317,47 @@ mod tests {
         (format!("{addr}"), handle)
     }
 
-    async fn run_git(cwd: &Path, args: &[&str]) -> Output {
-        tokio::process::Command::new("git")
-            .current_dir(cwd)
-            .env("GIT_AUTHOR_NAME", "tester")
-            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-            .env("GIT_COMMITTER_NAME", "tester")
-            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args(args)
-            .output()
-            .await
-            .expect("run git")
+    struct TestGit<'a> {
+        key: &'a str,
     }
 
-    async fn assert_git_ok(cwd: &Path, args: &[&str]) -> Output {
-        let out = run_git(cwd, args).await;
-        assert!(
-            out.status.success(),
-            "git {:?} failed:\nstdout: {}\nstderr: {}",
-            args,
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr),
-        );
-        out
+    impl TestGit<'_> {
+        async fn run(&self, cwd: &Path, args: &[&str]) -> Output {
+            tokio::process::Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "http.extraHeader")
+                .env(
+                    "GIT_CONFIG_VALUE_0",
+                    format!("Authorization: Bearer {}", self.key),
+                )
+                .args(args)
+                .output()
+                .await
+                .expect("run git")
+        }
+
+        async fn ok(&self, cwd: &Path, args: &[&str]) -> Output {
+            let out = self.run(cwd, args).await;
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr).replace(self.key, "[REDACTED]")
+            );
+            out
+        }
     }
 
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
     async fn git_clone_commit_push_and_studio_interop_roundtrip(pool: PgPool) {
         let key = mint_test_key(&pool, "wren").await;
+        let git = TestGit { key: &key };
         create(
             &pool,
             "studio",
@@ -363,10 +371,10 @@ mod tests {
 
         let (addr, server) = start_git_server(pool.clone()).await;
         let work = tempfile::tempdir().expect("work dir");
-        let repo_url = format!("http://x-token:{key}@{addr}/git/drafts/studio.git");
+        let repo_url = format!("http://{addr}/git/drafts/studio.git");
         let clone_dir = work.path().join("studio");
 
-        assert_git_ok(work.path(), &["clone", &repo_url, "studio"]).await;
+        git.ok(work.path(), &["clone", &repo_url, "studio"]).await;
         assert_eq!(
             std::fs::read_to_string(clone_dir.join("crucible.toml")).expect("read manifest"),
             SKELETON_MANIFEST
@@ -374,9 +382,21 @@ mod tests {
 
         let updated_workflow = SKELETON_WORKFLOW.replace("echo hello", "echo from-git");
         std::fs::write(clone_dir.join("workflow.star"), &updated_workflow).expect("write");
-        assert_git_ok(&clone_dir, &["add", "workflow.star"]).await;
-        assert_git_ok(&clone_dir, &["commit", "-m", "edit via git"]).await;
-        let push = assert_git_ok(&clone_dir, &["push", "origin", "main"]).await;
+        git.ok(&clone_dir, &["add", "workflow.star"]).await;
+        git.ok(&clone_dir, &["commit", "-m", "edit via git"]).await;
+        std::fs::write(clone_dir.join("README.md"), "two commits in one push").expect("write");
+        git.ok(&clone_dir, &["add", "README.md"]).await;
+        git.ok(&clone_dir, &["commit", "-m", "second git commit"])
+            .await;
+        let push = git.ok(&clone_dir, &["push", "origin", "main"]).await;
+        let history = crate::playbooks::draft_history::branch_history(&pool, "studio", "main")
+            .await
+            .expect("history");
+        assert_eq!(
+            history.len(),
+            3,
+            "history includes both pushed commits and the initial save"
+        );
         let stderr = String::from_utf8_lossy(&push.stderr);
         assert!(
             stderr.contains("crucible: main compiled cleanly (tree1:"),
@@ -399,7 +419,8 @@ mod tests {
             .await
             .expect("studio save");
 
-        assert_git_ok(&clone_dir, &["pull", "--rebase", "origin", "main"]).await;
+        git.ok(&clone_dir, &["pull", "--rebase", "origin", "main"])
+            .await;
         assert_eq!(
             std::fs::read_to_string(clone_dir.join("notes.md")).expect("read notes"),
             "saved in studio\n"
@@ -410,9 +431,9 @@ mod tests {
             "this is not valid starlark (\n",
         )
         .expect("write broken");
-        assert_git_ok(&clone_dir, &["add", "workflow.star"]).await;
-        assert_git_ok(&clone_dir, &["commit", "-m", "broken wip"]).await;
-        let broken_push = assert_git_ok(&clone_dir, &["push", "origin", "main"]).await;
+        git.ok(&clone_dir, &["add", "workflow.star"]).await;
+        git.ok(&clone_dir, &["commit", "-m", "broken wip"]).await;
+        let broken_push = git.ok(&clone_dir, &["push", "origin", "main"]).await;
         let broken_stderr = String::from_utf8_lossy(&broken_push.stderr);
         assert!(
             broken_stderr.contains("crucible: main saved with"),
@@ -427,6 +448,7 @@ mod tests {
         pool: PgPool,
     ) {
         let key = mint_test_key(&pool, "wren").await;
+        let git = TestGit { key: &key };
         create(
             &pool,
             "branches",
@@ -440,20 +462,22 @@ mod tests {
 
         let (addr, server) = start_git_server(pool.clone()).await;
         let work = tempfile::tempdir().expect("work dir");
-        let repo_url = format!("http://x-token:{key}@{addr}/git/drafts/branches.git");
+        let repo_url = format!("http://{addr}/git/drafts/branches.git");
         let clone_dir = work.path().join("branches");
 
-        assert_git_ok(work.path(), &["clone", &repo_url, "branches"]).await;
-        assert_git_ok(&clone_dir, &["checkout", "-b", "feat/exp"]).await;
+        git.ok(work.path(), &["clone", &repo_url, "branches"]).await;
+        git.ok(&clone_dir, &["checkout", "-b", "feat/exp"]).await;
         std::fs::write(clone_dir.join("exp.md"), "v1\n").expect("write");
-        assert_git_ok(&clone_dir, &["add", "exp.md"]).await;
-        assert_git_ok(&clone_dir, &["commit", "-m", "exp v1"]).await;
-        assert_git_ok(&clone_dir, &["push", "origin", "feat/exp"]).await;
+        git.ok(&clone_dir, &["add", "exp.md"]).await;
+        git.ok(&clone_dir, &["commit", "-m", "exp v1"]).await;
+        git.ok(&clone_dir, &["push", "origin", "feat/exp"]).await;
 
         std::fs::write(clone_dir.join("exp.md"), "v2 amended\n").expect("write");
-        assert_git_ok(&clone_dir, &["add", "exp.md"]).await;
-        assert_git_ok(&clone_dir, &["commit", "--amend", "-m", "exp v2"]).await;
-        assert_git_ok(&clone_dir, &["push", "--force", "origin", "feat/exp"]).await;
+        git.ok(&clone_dir, &["add", "exp.md"]).await;
+        git.ok(&clone_dir, &["commit", "--amend", "-m", "exp v2"])
+            .await;
+        git.ok(&clone_dir, &["push", "--force", "origin", "feat/exp"])
+            .await;
 
         let branches = draft_git::list_branches(&pool, "branches")
             .await
@@ -461,11 +485,14 @@ mod tests {
         let names: Vec<&str> = branches.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names, vec!["main", "feat/exp"]);
 
-        assert_git_ok(&clone_dir, &["checkout", "main"]).await;
+        git.ok(&clone_dir, &["checkout", "main"]).await;
         std::fs::write(clone_dir.join("main.md"), "amended\n").expect("write");
-        assert_git_ok(&clone_dir, &["add", "main.md"]).await;
-        assert_git_ok(&clone_dir, &["commit", "--amend", "-m", "rewrite main"]).await;
-        let force_main = run_git(&clone_dir, &["push", "--force", "origin", "main"]).await;
+        git.ok(&clone_dir, &["add", "main.md"]).await;
+        git.ok(&clone_dir, &["commit", "--amend", "-m", "rewrite main"])
+            .await;
+        let force_main = git
+            .run(&clone_dir, &["push", "--force", "origin", "main"])
+            .await;
         assert!(!force_main.status.success(), "force-push to main must fail");
         let stderr = String::from_utf8_lossy(&force_main.stderr);
         assert!(
@@ -473,7 +500,9 @@ mod tests {
             "unexpected stderr: {stderr}"
         );
 
-        let delete_main = run_git(&clone_dir, &["push", "origin", "--delete", "main"]).await;
+        let delete_main = git
+            .run(&clone_dir, &["push", "origin", "--delete", "main"])
+            .await;
         assert!(!delete_main.status.success(), "deleting main must fail");
         let del_stderr = String::from_utf8_lossy(&delete_main.stderr);
         assert!(
@@ -488,6 +517,7 @@ mod tests {
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
     async fn push_refuses_symlinks_and_excluded_paths(pool: PgPool) {
         let key = mint_test_key(&pool, "wren").await;
+        let git = TestGit { key: &key };
         create(
             &pool,
             "guarded",
@@ -501,15 +531,30 @@ mod tests {
 
         let (addr, server) = start_git_server(pool.clone()).await;
         let work = tempfile::tempdir().expect("work dir");
-        let repo_url = format!("http://x-token:{key}@{addr}/git/drafts/guarded.git");
+        let repo_url = format!("http://{addr}/git/drafts/guarded.git");
         let clone_dir = work.path().join("guarded");
 
-        assert_git_ok(work.path(), &["clone", &repo_url, "guarded"]).await;
+        git.ok(work.path(), &["clone", &repo_url, "guarded"]).await;
         std::os::unix::fs::symlink("crucible.toml", clone_dir.join("link.toml"))
             .expect("create symlink");
-        assert_git_ok(&clone_dir, &["add", "link.toml"]).await;
-        assert_git_ok(&clone_dir, &["commit", "-m", "add symlink"]).await;
-        let sym_push = run_git(&clone_dir, &["push", "origin", "main"]).await;
+        git.ok(&clone_dir, &["add", "link.toml"]).await;
+        git.ok(&clone_dir, &["commit", "-m", "add symlink"]).await;
+        git.ok(&clone_dir, &["branch", "valid-companion", "HEAD~1"])
+            .await;
+        let sym_push = git
+            .run(&clone_dir, &["push", "origin", "main", "valid-companion"])
+            .await;
+        let refs = git
+            .ok(
+                &clone_dir,
+                &["ls-remote", "origin", "refs/heads/valid-companion"],
+            )
+            .await;
+        assert!(
+            refs.stdout.is_empty(),
+            "a refused push must not create its valid companion branch"
+        );
+        assert!(String::from_utf8_lossy(&sym_push.stderr).contains("valid-companion"));
         assert!(!sym_push.status.success(), "symlink push must be refused");
         assert!(
             String::from_utf8_lossy(&sym_push.stderr).contains("symlink"),
@@ -517,12 +562,13 @@ mod tests {
             String::from_utf8_lossy(&sym_push.stderr)
         );
 
-        assert_git_ok(&clone_dir, &["reset", "--hard", "HEAD~1"]).await;
+        git.ok(&clone_dir, &["reset", "--hard", "HEAD~1"]).await;
         std::fs::create_dir_all(clone_dir.join("state")).expect("mkdir state");
         std::fs::write(clone_dir.join("state/leak.txt"), "nope\n").expect("write");
-        assert_git_ok(&clone_dir, &["add", "state/leak.txt"]).await;
-        assert_git_ok(&clone_dir, &["commit", "-m", "add excluded dir"]).await;
-        let excl_push = run_git(&clone_dir, &["push", "origin", "main"]).await;
+        git.ok(&clone_dir, &["add", "state/leak.txt"]).await;
+        git.ok(&clone_dir, &["commit", "-m", "add excluded dir"])
+            .await;
+        let excl_push = git.run(&clone_dir, &["push", "origin", "main"]).await;
         assert!(
             !excl_push.status.success(),
             "excluded path push must be refused"
@@ -539,6 +585,7 @@ mod tests {
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
     async fn lazy_backfill_makes_pre_git_draft_cloneable_with_full_history(pool: PgPool) {
         let key = mint_test_key(&pool, "wren").await;
+        let git = TestGit { key: &key };
         create(
             &pool,
             "legacy",
@@ -577,14 +624,9 @@ mod tests {
         let work = tempfile::tempdir().expect("work dir");
         let repo_url = format!("http://{addr}/git/drafts/legacy.git");
         let clone_dir = work.path().join("legacy");
-        let auth_header = format!("http.extraHeader=Authorization: Bearer {key}");
 
-        assert_git_ok(
-            work.path(),
-            &["-c", &auth_header, "clone", &repo_url, "legacy"],
-        )
-        .await;
-        let log = assert_git_ok(&clone_dir, &["log", "--format=%s"]).await;
+        git.ok(work.path(), &["clone", &repo_url, "legacy"]).await;
+        let log = git.ok(&clone_dir, &["log", "--format=%s"]).await;
         let messages: Vec<&str> = std::str::from_utf8(&log.stdout)
             .expect("utf8")
             .lines()

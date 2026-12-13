@@ -255,9 +255,7 @@ pub struct PlaybookDraftDetail {
     pub versions: Vec<DraftVersionDto>,
     /// Secrets a blueprint left for this draft to bind.
     pub placeholders: Vec<PlaceholderDto>,
-    /// Git Smart HTTP clone URL for this draft.
     pub git_url: String,
-    /// Active git branches on this draft (`main` first).
     pub branches: Vec<DraftBranchDto>,
 }
 
@@ -603,7 +601,6 @@ pub(crate) struct VersionQuery {
     /// Which save to read; omitted ⇒ the newest.
     #[serde(default)]
     version: Option<i64>,
-    /// Which git branch to read; omitted or `main` reads the default branch.
     #[serde(default)]
     branch: Option<String>,
 }
@@ -699,7 +696,6 @@ pub(crate) async fn get_playbook_draft_preview(
     }
 }
 
-/// `GET /api/playbook-drafts/{id}/branches` — list git branches on a draft.
 #[utoipa::path(
     get,
     path = "/api/playbook-drafts/{id}/branches",
@@ -736,7 +732,6 @@ pub(crate) struct CreateBranchBody {
     from: Option<String>,
 }
 
-/// `POST /api/playbook-drafts/{id}/branches` — create a new git branch on a draft.
 #[utoipa::path(
     post,
     path = "/api/playbook-drafts/{id}/branches",
@@ -776,7 +771,6 @@ pub(crate) async fn create_playbook_draft_branch(
     }
 }
 
-/// `DELETE /api/playbook-drafts/{id}/branches/{branch}` — delete a non-default git branch.
 #[utoipa::path(
     delete,
     path = "/api/playbook-drafts/{id}/branches/{branch}",
@@ -871,9 +865,7 @@ pub struct DraftHistoryEntryDto {
     /// The files that differ from `previous_version`; null when either save has no stored tree
     /// to compare.
     pub changes: Option<Vec<DraftChangedFileDto>>,
-    /// Git commit SHA backing this save, when initialized in the git store.
     pub commit_oid: Option<String>,
-    /// Git commit message, when present.
     pub message: Option<String>,
 }
 
@@ -894,7 +886,6 @@ impl From<HistoryEntry> for DraftHistoryEntryDto {
 #[derive(Debug, Deserialize, ToSchema, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub(crate) struct HistoryQuery {
-    /// Optional git branch to read commit history from; omitted reads `main`.
     #[serde(default)]
     branch: Option<String>,
 }
@@ -921,11 +912,7 @@ pub(crate) async fn get_playbook_draft_history(
     {
         return Ok(refused);
     }
-    if let Some(branch) = query
-        .branch
-        .as_deref()
-        .filter(|b| !b.is_empty() && *b != "main")
-    {
+    if let Some(branch) = query.branch.as_deref().filter(|b| !b.is_empty()) {
         return match crate::playbooks::draft_history::branch_history(state.db.pool(), &id, branch)
             .await
         {
@@ -1102,13 +1089,10 @@ pub(crate) struct SaveDraftBody {
     /// the version that overtook it; omitted appends blind.
     #[serde(default)]
     base_version: Option<i64>,
-    /// Target git branch to save onto; omitted or `main` saves to the default branch.
     #[serde(default)]
     branch: Option<String>,
-    /// Expected commit OID on `branch` for optimistic concurrency.
     #[serde(default)]
     base_commit: Option<String>,
-    /// Optional git commit message.
     #[serde(default)]
     message: Option<String>,
 }
@@ -1499,7 +1483,6 @@ pub(crate) struct LaunchDraftBody {
     /// Rerun a finished run of this draft from some of its tasks, against the newest save.
     #[serde(default)]
     rerun: Option<crate::runs::api::rerun::RerunBody>,
-    /// Optional git branch to launch; omitted or `main` launches the default branch.
     #[serde(default)]
     branch: Option<String>,
 }

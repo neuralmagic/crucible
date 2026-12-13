@@ -160,6 +160,7 @@ impl Connector {
         let wire = crux::client::HttpTransport::with_client(&config, self.target.http()?)
             .map_err(|error| format!("{error:#}"))?;
         let acting = self.target.act_as().cloned();
+        let git_as_self = acting.is_none();
         let cached = self.store.as_ref().filter(|_| acting.is_none());
         let wire = match acting {
             Some(act_as) => wire.acting_as(act_as),
@@ -192,6 +193,7 @@ impl Connector {
             runtime,
             git_base,
             token,
+            git_as_self,
         };
         *open = Some(connection.clone());
         Ok(connection)
@@ -225,15 +227,19 @@ pub struct Connection {
     runtime: Handle,
     git_base: String,
     token: Option<String>,
+    git_as_self: bool,
 }
 
 impl Connection {
-    pub fn git_draft_url(&self, draft: &str) -> String {
-        format!(
+    pub fn git_draft_url(&self, draft: &str) -> Result<String, String> {
+        if !self.git_as_self {
+            return Err("Git operations are unavailable while acting as another identity; return to your own identity first".to_string());
+        }
+        Ok(format!(
             "{}/git/drafts/{}.git",
             self.git_base,
             crux::client::encode(draft)
-        )
+        ))
     }
 
     pub fn token(&self) -> Option<&str> {

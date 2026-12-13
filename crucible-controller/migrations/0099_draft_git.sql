@@ -1,7 +1,3 @@
--- 0098_draft_git.sql — git objects, refs, and compiled commits for playbook drafts. Additive:
--- existing linear playbook_draft_versions rows stay intact and are lazily backfilled into git
--- commits on first git access or save.
-
 CREATE TABLE draft_git_objects (
     draft_id   TEXT  NOT NULL REFERENCES playbook_drafts(id) ON DELETE CASCADE ON UPDATE CASCADE,
     oid        TEXT  NOT NULL CHECK (oid ~ '^[0-9a-f]{40}$'),
