@@ -350,6 +350,8 @@ pub(crate) struct PlaybookRun {
     pub origin: LaunchOrigin,
     /// The draft version this launch froze; `None` when `playbook` names a registered pack.
     pub draft_version: Option<i64>,
+    pub draft_ref: Option<String>,
+    pub commit_oid: Option<String>,
     /// The schedule this launch belongs to: the one that fired it, or the one whose cursor it was
     /// opted into advancing.
     pub schedule: Option<String>,

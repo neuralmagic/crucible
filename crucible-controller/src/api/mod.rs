@@ -111,6 +111,7 @@ pub(crate) mod tests;
         crate::playbooks::api::drafts::get_playbook_draft_origin_files,
         crate::playbooks::api::drafts::get_playbook_draft_history,
         crate::playbooks::api::drafts::get_playbook_draft_diff,
+        crate::playbooks::api::drafts::get_playbook_draft_commit_diff,
         crate::playbooks::api::drafts::get_playbook_draft_tarball,
         crate::playbooks::api::drafts::save_playbook_draft,
         crate::playbooks::api::drafts::delete_playbook_draft,
@@ -336,6 +337,7 @@ pub(crate) mod tests;
         crate::playbooks::api::drafts::DraftHistoryEntryDto,
         crate::playbooks::api::drafts::DraftChangedFileDto,
         crate::playbooks::api::drafts::DraftDiffDto,
+        crate::playbooks::api::drafts::DraftCommitDiffDto,
         crate::playbooks::api::drafts::DraftFileDiffDto,
         crate::playbooks::draft_history::FileChange,
         crate::playbooks::api::drafts::StaleBaseBody,
@@ -579,6 +581,9 @@ pub fn router(state: ApiState) -> Router {
         ))
         .routes(routes!(
             crate::playbooks::api::drafts::get_playbook_draft_diff
+        ))
+        .routes(routes!(
+            crate::playbooks::api::drafts::get_playbook_draft_commit_diff
         ))
         .routes(routes!(
             crate::playbooks::api::drafts::get_playbook_draft_tarball

@@ -237,6 +237,7 @@ pub(crate) async fn list_playbook_runs(
                p.schema_digest AS "current_schema_digest?", page.max_cost AS "max_cost!",
                page.max_time AS "max_time!", page.advance_dedupe AS "advance_dedupe!",
                page.origin AS "origin!", page.draft_version AS "draft_version?",
+               page.draft_ref AS "draft_ref?", page.commit_oid AS "commit_oid?",
                page.dedupe_schedule AS "dedupe_schedule?",
                page.status AS "status!", page.parked_reason AS "parked_reason?",
                page.agent_provider AS "agent_provider?", page.agent_model AS "agent_model?",
@@ -245,7 +246,7 @@ pub(crate) async fn list_playbook_runs(
                page.created_by AS "created_by?", page.created_at AS "created_at!"
         FROM (
             SELECT pl.key, pl.playbook, pl.params, pl.schema_digest, pl.max_cost, pl.max_time,
-                   pl.advance_dedupe, pl.origin, pl.draft_version, pl.dedupe_schedule,
+                   pl.advance_dedupe, pl.origin, pl.draft_version, pl.draft_ref, pl.commit_oid, pl.dedupe_schedule,
                    pl.created_by, pl.created_at,
                    i.status, i.parked_reason, i.agent_provider, i.agent_model
             FROM playbook_launches pl
@@ -293,6 +294,8 @@ pub(crate) async fn list_playbook_runs(
                 advance_dedupe: r.advance_dedupe,
                 origin: LaunchOrigin::parse(&r.origin)?,
                 draft_version: r.draft_version,
+                draft_ref: r.draft_ref,
+                commit_oid: r.commit_oid,
                 schedule: r.dedupe_schedule,
                 status: Status::parse(&r.status)?,
                 parked_reason: r.parked_reason,

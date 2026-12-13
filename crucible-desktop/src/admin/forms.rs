@@ -97,6 +97,11 @@ impl ScheduleForm {
         max_time: &str,
         digest: Option<&str>,
     ) -> Result<serde_json::Value, String> {
+        if target.branch().is_some_and(|branch| branch != "main") {
+            return Err(
+                "Schedules currently follow main. Switch to main to create a schedule.".to_string(),
+            );
+        }
         let cron = self.cron.text.split_whitespace().collect::<Vec<_>>();
         if cron.len() != 5 {
             return Err("A cron expression has five fields, like 0 9 * * MON-FRI".to_string());
@@ -115,7 +120,7 @@ impl ScheduleForm {
         };
         let target_kind = match target {
             crate::live::Target::Playbook(_) => "adopted",
-            crate::live::Target::Draft(_) => "draft_head",
+            crate::live::Target::Draft(_) | crate::live::Target::DraftBranch { .. } => "draft_head",
         };
         let fields = [
             ("owner", serde_json::json!(self.owner)),
@@ -247,5 +252,34 @@ pub fn valid_grantee(grantee: &str) -> bool {
             !name.is_empty() && !name.contains(':') && !name.chars().any(char::is_whitespace)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn scheduling_a_feature_branch_never_silently_falls_back_to_main() {
+        let form = crate::admin::forms::ScheduleForm::new("user:wren");
+        let target = crate::live::Target::DraftBranch {
+            id: "hello-world".to_string(),
+            branch: "feature/reporting".to_string(),
+        };
+        let refusal = form.body(&target, &serde_json::json!({}), 1.0, "30m", Some("digest"));
+        assert_eq!(
+            refusal,
+            Err(
+                "Schedules currently follow main. Switch to main to create a schedule.".to_string()
+            )
+        );
+        assert!(
+            form.body(
+                &crate::live::Target::Draft("hello-world".to_string()),
+                &serde_json::json!({}),
+                1.0,
+                "30m",
+                Some("digest")
+            )
+            .is_ok()
+        );
     }
 }

@@ -45,7 +45,7 @@ pub fn launch_body(
     rerun: Option<&Rerun>,
 ) -> Value {
     let params = match (target, params) {
-        (Target::Draft(_), Value::Object(object)) => Value::Object(
+        (Target::Draft(_) | Target::DraftBranch { .. }, Value::Object(object)) => Value::Object(
             object
                 .into_iter()
                 .map(|(name, value)| {
@@ -64,8 +64,11 @@ pub fn launch_body(
         "max_cost": max_cost,
         "max_time": max_time,
     });
-    if let (Target::Draft(_), Some(digest)) = (target, digest) {
+    if let Some(digest) = digest.filter(|_| target.branch().is_some()) {
         body["schema_digest"] = Value::String(digest.to_string());
+    }
+    if let Some(branch) = target.branch() {
+        body["branch"] = Value::String(branch.to_string());
     }
     if let Some(rerun) = rerun {
         body["rerun"] = serde_json::json!({ "of": rerun.run, "from": rerun.from });
@@ -108,6 +111,16 @@ impl App {
     /// The draft the shown run's pack is edited in, and the registered playbook a new one
     /// starts from: the draft itself for a draft run, else the user's own draft of the playbook.
     pub fn draft_target(&self) -> Option<(String, Option<String>)> {
+        if self.page == crate::Page::Playbooks
+            && let Some(entry) = self
+                .remote
+                .catalog
+                .entries()
+                .find(|entry| Some(entry.key()) == self.remote.library.selected)
+            && matches!(entry.kind, crate::library::Kind::Draft { .. })
+        {
+            return Some((entry.id.clone(), None));
+        }
         let Some(launch) = self.selected_live() else {
             return self.selected_draft().map(|draft| (draft.id.clone(), None));
         };
@@ -248,15 +261,19 @@ impl App {
     /// Launch the working copy's draft.
     pub fn launch_working(&mut self) {
         if let Some(working) = &self.remote.working {
-            if working
-                .branch
-                .as_deref()
-                .is_some_and(|branch| branch != "main")
-            {
-                self.run.draft_note = Some(Err("The desktop launch form currently targets main. Launch this branch through the draft API, or switch to main first.".to_string()));
+            if working.branch.as_deref() == Some("detached") {
+                self.run.draft_note = Some(Err(
+                    "Choose a branch in your working copy before launching it.".to_string(),
+                ));
                 return;
             }
-            let target = Target::Draft(working.draft.clone());
+            let target = match working.branch.as_deref() {
+                Some(branch) => Target::DraftBranch {
+                    id: working.draft.clone(),
+                    branch: branch.to_string(),
+                },
+                _ => Target::Draft(working.draft.clone()),
+            };
             self.open_launcher(target);
         }
     }
@@ -278,6 +295,11 @@ impl App {
                 self.run.draft_note = note.map(Ok);
                 self.run.draft_commit_msg = rune::TextEdit::new("");
                 self.reread_history();
+                if self.page == crate::Page::Playbooks
+                    && let Some(key) = self.remote.library.selected.clone()
+                {
+                    self.open_playbook_overview(&key);
+                }
             }
             Err(error) => self.run.draft_note = Some(Err(error)),
         }
@@ -307,7 +329,13 @@ impl App {
         let record = self.selected_detail()?.launch.as_ref()?;
         let run = record.runs.first()?.run_id.clone();
         let target = match record.launch.draft_version {
-            Some(_) => Target::Draft(launch.id.clone()),
+            Some(_) => match record.launch.draft_ref.as_deref() {
+                Some(branch) => Target::DraftBranch {
+                    id: launch.id.clone(),
+                    branch: branch.to_string(),
+                },
+                None => Target::Draft(launch.id.clone()),
+            },
             None if self.remote.registered.iter().any(|id| id == &launch.id) => {
                 Target::Playbook(launch.id.clone())
             }
@@ -543,8 +571,27 @@ mod tests {
                 "max_cost": 3.0,
                 "max_time": "20m",
                 "schema_digest": "sha256:cc",
+                "branch": "main",
             })
         );
+    }
+
+    #[test]
+    fn a_branch_launch_keeps_its_branch_and_stringifies_params() {
+        let body = launch_body(
+            &Target::DraftBranch {
+                id: "triage-me".into(),
+                branch: "feature/reporting".into(),
+            },
+            json!({"limit": 2}),
+            3.0,
+            "20m",
+            Some("sha256:cc"),
+            None,
+        );
+        assert_eq!(body["branch"], "feature/reporting");
+        assert_eq!(body["params"], json!({"limit": "2"}));
+        assert_eq!(body["schema_digest"], "sha256:cc");
     }
 
     #[test]

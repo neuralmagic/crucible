@@ -866,6 +866,7 @@ pub struct DraftHistoryEntryDto {
     /// to compare.
     pub changes: Option<Vec<DraftChangedFileDto>>,
     pub commit_oid: Option<String>,
+    pub parent_oids: Option<Vec<String>>,
     pub message: Option<String>,
 }
 
@@ -878,6 +879,7 @@ impl From<HistoryEntry> for DraftHistoryEntryDto {
                 .changes
                 .map(|changes| changes.into_iter().map(Into::into).collect()),
             commit_oid: e.commit_oid,
+            parent_oids: e.parent_oids,
             message: e.message,
         }
     }
@@ -1002,6 +1004,43 @@ pub(crate) async fn get_playbook_draft_diff(
         Ok(Some(diff)) => Json(DraftDiffDto::from(diff)).into_response(),
         Ok(None) => not_found(format!("no draft {id:?} at that version")),
         Err(e) => draft_refusal(e),
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DraftCommitDiffDto {
+    pub commit_oid: String,
+    pub parent_oid: Option<String>,
+    pub files: Vec<DraftFileDiffDto>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/playbook-drafts/{id}/commits/{oid}/diff",
+    params(("id" = String, Path, description = "Draft id"), ("oid" = String, Path, description = "Full commit id")),
+    responses(
+        (status = 200, description = "Changes against the first parent, or an empty tree for the root commit", body = DraftCommitDiffDto),
+        (status = 404, description = "Draft or commit unavailable", body = ErrorBody)
+    )
+)]
+pub(crate) async fn get_playbook_draft_commit_diff(
+    State(state): State<ApiState>,
+    caller: crate::authz::Caller,
+    Path((id, oid)): Path<(String, String)>,
+) -> Response {
+    if let Err(refused) =
+        readable_draft(&state, &caller, &id, crate::authz::action::Verb::Read).await
+    {
+        return refused;
+    }
+    match crate::playbooks::draft_history::commit_diff(state.db.pool(), &id, &oid).await {
+        Ok(diff) => Json(DraftCommitDiffDto {
+            commit_oid: diff.commit_oid,
+            parent_oid: diff.parent_oid,
+            files: diff.files.into_iter().map(Into::into).collect(),
+        })
+        .into_response(),
+        Err(error) => draft_refusal(error),
     }
 }
 
@@ -1485,6 +1524,8 @@ pub(crate) struct LaunchDraftBody {
     rerun: Option<crate::runs::api::rerun::RerunBody>,
     #[serde(default)]
     branch: Option<String>,
+    #[serde(default)]
+    expected_commit: Option<String>,
 }
 
 /// `POST /api/playbook-drafts/{id}/launch` — test-fire a draft. The values are validated against
@@ -1528,8 +1569,11 @@ pub(crate) async fn launch_playbook_draft(
         .branch
         .as_deref()
         .map(str::trim)
-        .filter(|b| !b.is_empty() && *b != "main")
-        .map(str::to_string);
+        .filter(|branch| {
+            !branch.is_empty() && (*branch != "main" || body.expected_commit.is_some())
+        })
+        .map(str::to_string)
+        .or_else(|| body.expected_commit.as_ref().map(|_| "main".to_string()));
     let (latest, branch_pin) = match branch_target.as_deref() {
         Some(branch) => {
             match crate::playbooks::draft_git::branch_launch_head(state.db.pool(), &id, branch)
@@ -1548,6 +1592,13 @@ pub(crate) async fn launch_playbook_draft(
             Err(e) => return ApiError::from(e).into_response(),
         },
     };
+    if let Some(expected) = body.expected_commit.as_deref()
+        && branch_pin
+            .as_ref()
+            .is_none_or(|(_, actual, _)| actual != expected)
+    {
+        return (StatusCode::CONFLICT, Json(ErrorBody::new("This draft branch changed after the launch form opened. Refresh the form and review the new revision."))).into_response();
+    }
     let version = latest.version;
     let Some(head) = DraftHead::compiled(draft, latest) else {
         return invalid_fields(vec![crate::playbooks::registry::FieldError {

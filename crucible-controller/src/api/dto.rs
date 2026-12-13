@@ -1570,6 +1570,8 @@ mod tests {
                 advance_dedupe: true,
                 origin: crate::model::LaunchOrigin::Deferred,
                 draft_version: None,
+                draft_ref: None,
+                commit_oid: None,
                 schedule: Some("nightly".to_string()),
                 status: crate::model::Status::Done,
                 parked_reason: None,

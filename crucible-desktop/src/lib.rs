@@ -17,6 +17,8 @@ mod cron;
 mod diff;
 mod dock_tile;
 mod draft;
+mod draft_timeline;
+mod draft_versions;
 mod editor;
 mod filter;
 mod finder;
@@ -242,6 +244,8 @@ pub enum Stage {
 /// far, and the ceilings, prefilled from the playbook's newest launch.
 pub struct Launcher {
     pub target: Target,
+    pub draft: Option<draft_versions::Launch>,
+    pub choosing_branch: bool,
     pub stage: Stage,
     pub fields: Vec<form::Field>,
     pub answers: Vec<form::Answer>,
