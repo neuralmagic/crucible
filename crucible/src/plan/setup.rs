@@ -104,6 +104,22 @@ impl Loaded {
             .with_context(|| format!("creating state dir {}", self.paths.state.display()))
     }
 
+    /// Socket for host tasks, with a private listener for a local playbook using only the socket.
+    pub fn buildit_socket(&self) -> crate::openshell::buildit::RunSocket {
+        let mut socket = self.paths.buildit_socket();
+        if self.manifest.workflow.as_ref().is_some_and(|w| {
+            w.workflow_type == crate::plan::workflow::WorkflowType::Playbook
+                && w.servers.is_empty()
+                && !w.is_unresolved()
+                && crate::plan::ir::block::every_task(&w.tasks)
+                    .into_iter()
+                    .all(|(_, task)| task.task.model_ask().is_none())
+        }) {
+            socket.local_run_id = std::env::var(crucible_contract::buildit::ENV_LOCAL_RUN_ID).ok();
+        }
+        socket
+    }
+
     /// What `[workflow].env` passes to the run's `command` and `evaluate` tasks.
     pub fn host_env(&self) -> Result<crate::host_env::HostEnv> {
         Ok(self

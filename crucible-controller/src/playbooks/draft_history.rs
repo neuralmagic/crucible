@@ -40,20 +40,24 @@ pub struct HistoryEntry {
     pub previous: Option<i64>,
     /// `None` when this save or the previous one has no stored tree to compare.
     pub changes: Option<Vec<ChangedFile>>,
+    pub commit_oid: Option<String>,
+    pub parent_oids: Option<Vec<String>>,
+    pub message: Option<String>,
 }
 
 pub async fn history(pool: &PgPool, id: &str) -> Result<Vec<HistoryEntry>> {
     let rows = sqlx::query(
         r#"WITH v AS (
                SELECT version, tree_digest, schema_digest, diagnostics, core_rev, created_by,
-                      created_at,
+                      created_at, commit_oid,
                       LAG(version) OVER w AS previous,
                       LAG(tree_digest) OVER w AS previous_digest
                FROM playbook_draft_versions WHERE draft_id = $1
                WINDOW w AS (ORDER BY version)
            )
            SELECT v.version, v.tree_digest, v.schema_digest, v.diagnostics, v.core_rev,
-                  v.created_by, v.created_at, v.previous,
+                  v.created_by, v.created_at, v.previous, v.commit_oid,
+                  c.message AS commit_message,
                   CASE WHEN v.tree_digest IS NOT NULL
                             AND (v.previous IS NULL OR v.previous_digest IS NOT NULL)
                   THEN COALESCE((
@@ -68,7 +72,10 @@ pub async fn history(pool: &PgPool, id: &str) -> Result<Vec<HistoryEntry>> {
                                  WHERE digest = v.previous_digest) o ON o.path = n.path
                       WHERE n.sha256 IS DISTINCT FROM o.sha256
                   ), '[]'::jsonb) END AS changes
-           FROM v ORDER BY v.version DESC"#,
+           FROM v
+           LEFT JOIN draft_commits c
+             ON c.draft_id = $1 AND c.commit_oid = v.commit_oid
+           ORDER BY v.version DESC"#,
     )
     .bind(id)
     .fetch_all(pool)
@@ -88,9 +95,159 @@ pub async fn history(pool: &PgPool, id: &str) -> Result<Vec<HistoryEntry>> {
                 version: DraftVersionRow::from_row(row)?,
                 previous: row.try_get("previous")?,
                 changes,
+                commit_oid: row.try_get("commit_oid")?,
+                parent_oids: None,
+                message: row.try_get("commit_message")?,
             })
         })
         .collect()
+}
+
+pub async fn branch_history(
+    pool: &PgPool,
+    id: &str,
+    branch: &str,
+) -> Result<Vec<HistoryEntry>, DraftError> {
+    let ref_name = crate::playbooks::draft_git::branch_ref(branch)?;
+    crate::playbooks::draft_git::ensure_initialized_pool(pool, id)
+        .await
+        .map_err(DraftError::Internal)?;
+
+    let head: Option<String> = sqlx::query_scalar(
+        "SELECT commit_oid FROM draft_refs WHERE draft_id = $1 AND ref_name = $2",
+    )
+    .bind(id)
+    .bind(&ref_name)
+    .fetch_optional(pool)
+    .await
+    .context("reading branch head for history")
+    .map_err(DraftError::Internal)?;
+    let Some(head) = head else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = std::collections::VecDeque::from([head]);
+    while let Some(cursor) = pending.pop_front() {
+        if out.len() >= 200 {
+            break;
+        }
+        if !seen.insert(cursor.clone()) {
+            continue;
+        }
+        let row = sqlx::query(
+            "SELECT c.commit_oid, c.tree_digest, c.parent_oids, c.message, c.author,
+                    c.schema_digest, c.diagnostics, c.core_rev, c.created_at,
+                    (SELECT MAX(v.version) FROM playbook_draft_versions v
+                     WHERE v.draft_id = c.draft_id AND v.commit_oid = c.commit_oid) AS version
+             FROM draft_commits c
+             WHERE c.draft_id = $1 AND c.commit_oid = $2",
+        )
+        .bind(id)
+        .bind(&cursor)
+        .fetch_optional(pool)
+        .await
+        .context("reading draft commit for history")
+        .map_err(DraftError::Internal)?;
+        let Some(row) = row else {
+            break;
+        };
+        let parent_oids_val: serde_json::Value = row
+            .try_get("parent_oids")
+            .map_err(|e| DraftError::Internal(e.into()))?;
+        let parent_oids: Vec<String> = serde_json::from_value(parent_oids_val)
+            .context("decoding parent_oids")
+            .map_err(DraftError::Internal)?;
+        let first_parent = parent_oids.first().cloned();
+        let tree_digest_str: String = row
+            .try_get("tree_digest")
+            .map_err(|e| DraftError::Internal(e.into()))?;
+        let parent_tree_digest: Option<String> = match &first_parent {
+            Some(p_oid) => sqlx::query_scalar(
+                "SELECT tree_digest FROM draft_commits WHERE draft_id = $1 AND commit_oid = $2",
+            )
+            .bind(id)
+            .bind(p_oid)
+            .fetch_optional(pool)
+            .await
+            .context("reading parent commit tree digest")
+            .map_err(DraftError::Internal)?,
+            None => None,
+        };
+        let changes_val: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT COALESCE((
+                 SELECT jsonb_agg(jsonb_build_object(
+                     'path', COALESCE(n.path, o.path),
+                     'change', CASE WHEN o.path IS NULL THEN 'added'
+                                    WHEN n.path IS NULL THEN 'removed'
+                                    ELSE 'modified' END))
+                 FROM (SELECT path, sha256 FROM pack_tree_files WHERE digest = $1) n
+                 FULL JOIN (SELECT path, sha256 FROM pack_tree_files WHERE digest = $2) o
+                   ON o.path = n.path
+                 WHERE n.sha256 IS DISTINCT FROM o.sha256
+             ), '[]'::jsonb)",
+        )
+        .bind(&tree_digest_str)
+        .bind(&parent_tree_digest)
+        .fetch_one(pool)
+        .await
+        .context("computing commit changed files")
+        .map_err(DraftError::Internal)?;
+        let mut changes: Option<Vec<ChangedFile>> = changes_val
+            .map(serde_json::from_value)
+            .transpose()
+            .context("decoding commit changed files")
+            .map_err(DraftError::Internal)?;
+        if let Some(c) = &mut changes {
+            c.sort();
+        }
+        let diagnostics_val: serde_json::Value = row
+            .try_get("diagnostics")
+            .map_err(|e| DraftError::Internal(e.into()))?;
+        let version_num: i64 = row
+            .try_get::<Option<i64>, _>("version")
+            .map_err(|e| DraftError::Internal(e.into()))?
+            .unwrap_or(0);
+        let commit_oid: String = row
+            .try_get("commit_oid")
+            .map_err(|e| DraftError::Internal(e.into()))?;
+        let message: String = row
+            .try_get("message")
+            .map_err(|e| DraftError::Internal(e.into()))?;
+        out.push(HistoryEntry {
+            version: DraftVersionRow {
+                version: version_num,
+                tree_digest: Some(
+                    tree_digest_str
+                        .parse()
+                        .map_err(|e: String| DraftError::Internal(anyhow::anyhow!(e)))?,
+                ),
+                schema_digest: row
+                    .try_get("schema_digest")
+                    .map_err(|e| DraftError::Internal(e.into()))?,
+                diagnostics: serde_json::from_value(diagnostics_val)
+                    .context("decoding commit diagnostics")
+                    .map_err(DraftError::Internal)?,
+                core_rev: row
+                    .try_get("core_rev")
+                    .map_err(|e| DraftError::Internal(e.into()))?,
+                created_by: row
+                    .try_get("author")
+                    .map_err(|e| DraftError::Internal(e.into()))?,
+                created_at: row
+                    .try_get("created_at")
+                    .map_err(|e| DraftError::Internal(e.into()))?,
+            },
+            previous: None,
+            changes,
+            commit_oid: Some(commit_oid),
+            parent_oids: Some(parent_oids.clone()),
+            message: (!message.is_empty()).then_some(message),
+        });
+        pending.extend(parent_oids);
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +304,57 @@ pub async fn diff(
         .await
         .context("joining the draft diff worker")?;
     Ok(Some(VersionDiff { from, to, files }))
+}
+
+#[derive(Debug)]
+pub struct CommitDiff {
+    pub commit_oid: String,
+    pub parent_oid: Option<String>,
+    pub files: Vec<FileDiff>,
+}
+
+async fn commit_tree(
+    pool: &PgPool,
+    id: &str,
+    oid: &str,
+) -> Result<(PackTree, Vec<String>), DraftError> {
+    let row = sqlx::query("SELECT tree_digest, parent_oids FROM draft_commits WHERE draft_id = $1 AND commit_oid = $2")
+        .bind(id).bind(oid).fetch_optional(pool).await.context("reading draft commit for comparison")?
+        .ok_or_else(|| DraftError::NotFound(format!("draft {id:?} has no commit {oid:?}")))?;
+    let digest: String = row
+        .try_get("tree_digest")
+        .context("reading commit tree digest")?;
+    let digest = digest
+        .parse()
+        .map_err(|e: String| DraftError::Internal(anyhow::anyhow!(e)))?;
+    let parents: serde_json::Value = row
+        .try_get("parent_oids")
+        .context("reading commit parents")?;
+    let parents = serde_json::from_value(parents).context("decoding commit parents")?;
+    let tree = crate::playbooks::pack_trees::get_tree(pool, &digest)
+        .await
+        .context("loading commit tree")?
+        .ok_or_else(|| {
+            DraftError::NotFound(format!("draft {id:?} commit {oid:?} has no stored tree"))
+        })?;
+    Ok((tree, parents))
+}
+
+pub async fn commit_diff(pool: &PgPool, id: &str, oid: &str) -> Result<CommitDiff, DraftError> {
+    let (after, parents) = commit_tree(pool, id, oid).await?;
+    let parent_oid = parents.first().cloned();
+    let before = match &parent_oid {
+        Some(parent) => Some(commit_tree(pool, id, parent).await?.0),
+        None => None,
+    };
+    let files = tokio::task::spawn_blocking(move || diff_trees(before.as_ref(), &after))
+        .await
+        .context("joining the commit diff worker")?;
+    Ok(CommitDiff {
+        commit_oid: oid.to_string(),
+        parent_oid,
+        files,
+    })
 }
 
 fn diff_trees(before: Option<&PackTree>, after: &PackTree) -> Vec<FileDiff> {

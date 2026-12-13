@@ -108,6 +108,11 @@ pub(crate) fn page(entry: &Entry, app: &App, p: &Paint) -> El {
         .child(actions)
         .child(tags(entry, app, p));
     let mut content = col().w_full().gap(16.0).child(hero);
+    if matches!(entry.kind, Kind::Draft { .. })
+        && let Some(overview) = overview
+    {
+        content = content.child(crate::ui::draft_versions::section(entry, overview, app, p));
+    }
     if let Some(dispatch) = &entry.dispatch
         && !dispatch.dispatchable
     {
@@ -230,14 +235,7 @@ fn access(entry: &Entry, p: &Paint) -> El {
             },
             p,
         ))
-        .child(body(
-            if entry.public {
-                "Public blueprint · readable by every user"
-            } else {
-                "Visible to your account under the controller's access policy"
-            },
-            p,
-        ))
+        .children(entry.public.then(|| body("Public blueprint", p)))
 }
 
 fn inputs(overview: &Overview, p: &Paint) -> El {
@@ -386,7 +384,7 @@ fn schedules(overview: &Overview, p: &Paint) -> El {
         Err(error) => return card.child(banner(error, p)),
     };
     if schedules.is_empty() {
-        card = card.child(body("No schedules visible for this playbook.", p));
+        card = card.child(body("No schedules", p));
     }
     for schedule in schedules {
         card = card
@@ -480,13 +478,13 @@ fn related(entry: &Entry, app: &App, p: &Paint) -> El {
 }
 
 fn tags(entry: &Entry, app: &App, p: &Paint) -> El {
-    let mut block = col().w_full().gap(8.0).child(heading("Tags", p));
+    let mut block = col().w_full().gap(8.0);
     let Some(tags) = &entry.tags else {
-        return block.child(body(
-            "Shared tags will be available after the controller is updated.",
-            p,
-        ));
+        return block.child(body("Tags need a controller update", p));
     };
+    if !tags.is_empty() || app.remote.library.tag_editor.is_some() {
+        block = block.child(heading("Tags", p));
+    }
     if let Some(editor) = &app.remote.library.tag_editor {
         let input = TextInput::new(&app.remote.library.tag_input)
             .placeholder("gpu, validation, team/platform")
@@ -524,8 +522,8 @@ fn tags(entry: &Entry, app: &App, p: &Paint) -> El {
         );
     }
     let mut chips = row().gap(6.0).flex_wrap();
-    if tags.is_empty() {
-        chips = chips.child(body("No tags yet", p));
+    if tags.is_empty() && !entry.editable {
+        chips = chips.child(body("No tags", p));
     }
     for label in tags {
         let label = label.clone();
@@ -541,11 +539,15 @@ fn tags(entry: &Entry, app: &App, p: &Paint) -> El {
     }
     if entry.editable {
         chips = chips.child(
-            Button::new("Edit tags")
-                .variant(ButtonVariant::Ghost)
-                .on_press(|app: &mut App| app.edit_playbook_tags())
-                .build(p.k)
-                .key("overview-tags-edit"),
+            Button::new(if tags.is_empty() {
+                "Add tags"
+            } else {
+                "Edit tags"
+            })
+            .variant(ButtonVariant::Ghost)
+            .on_press(|app: &mut App| app.edit_playbook_tags())
+            .build(p.k)
+            .key("overview-tags-edit"),
         );
     }
     block.child(chips)

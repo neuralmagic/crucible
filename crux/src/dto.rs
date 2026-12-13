@@ -1094,6 +1094,12 @@ pub struct DraftHistoryEntry {
     /// Absent when the controller has no stored tree to compare.
     #[serde(default)]
     pub changes: Option<Vec<DraftChangedFile>>,
+    #[serde(default)]
+    pub commit_oid: Option<String>,
+    #[serde(default)]
+    pub parent_oids: Option<Vec<String>>,
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -1745,6 +1751,10 @@ pub struct LaunchRecord {
     pub origin: String,
     #[serde(default)]
     pub draft_version: Option<i64>,
+    #[serde(default)]
+    pub draft_ref: Option<String>,
+    #[serde(default)]
+    pub commit_oid: Option<String>,
     #[serde(default)]
     pub schedule: Option<String>,
     #[serde(default)]

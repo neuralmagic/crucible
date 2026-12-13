@@ -399,7 +399,7 @@ pub(crate) fn prep_plan_runner_with_params(
         .as_ref()
         .map(|w| w.servers.clone())
         .unwrap_or_default();
-    args.buildit_socket = Some(p.buildit_socket());
+    args.buildit_socket = Some(loaded.buildit_socket());
     loaded.runner(args)
 }
 

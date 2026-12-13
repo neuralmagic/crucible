@@ -41,6 +41,7 @@ pub(in crate::live) enum Action {
         request: u64,
     },
     SaveTags(crate::library::overview::TagSave),
+    Timeline(crate::draft_timeline::Request),
     /// Read a target's params schema and the admin caps, for a launch form.
     Prepare(Target),
     Launch {
@@ -60,7 +61,10 @@ pub(in crate::live) enum Action {
         template: Option<String>,
     },
     /// Save a working copy as its draft's next version.
-    Save(Working),
+    Save {
+        working: Working,
+        message: Option<String>,
+    },
     /// Push a pack folder as the next version of the draft named after it, creating the draft on
     /// first drop, and test-fire it under these ceilings.
     Drop {
@@ -96,6 +100,7 @@ pub(in crate::live) enum Action {
 pub(in crate::live) enum Reply {
     Overview(crate::library::overview::Overview),
     TagsSaved(crate::library::overview::TagsSaved),
+    Timeline(crate::draft_timeline::Response),
     Prepared {
         target: Target,
         result: Result<Form, String>,
@@ -161,6 +166,7 @@ impl Action {
                 Reply::Overview(crate::library::overview::Overview::read(&c, *entry, request).await)
             }
             Action::SaveTags(save) => Reply::TagsSaved(save.run(&c).await),
+            Action::Timeline(request) => Reply::Timeline(request.read(&c).await),
             Action::Prepare(target) => {
                 let result = prepare(&c, &target).await;
                 Reply::Prepared { target, result }
@@ -184,9 +190,9 @@ impl Action {
                 let result = pull(&c, dirs.drafts.as_deref(), &draft, template.as_deref()).await;
                 Reply::Synced { draft, result }
             }
-            Action::Save(working) => {
+            Action::Save { working, message } => {
                 let draft = working.draft.clone();
-                let result = save(&c, dirs.drafts.as_deref(), working).await;
+                let result = save(&c, dirs.drafts.as_deref(), working, message.as_deref()).await;
                 Reply::Synced { draft, result }
             }
             Action::Drop {
@@ -234,6 +240,10 @@ impl Action {
             Action::Overview { entry, request } => Reply::Overview(
                 crate::library::overview::Overview::failed(entry.target(), request, why),
             ),
+            Action::Timeline(request) => Reply::Timeline(crate::draft_timeline::Response {
+                request,
+                result: Err(why),
+            }),
             Action::SaveTags(save) => Reply::TagsSaved(crate::library::overview::TagsSaved {
                 request: save.request,
                 target: save.target,
@@ -256,7 +266,7 @@ impl Action {
                 draft,
                 result: Err(why),
             },
-            Action::Save(working) => Reply::Synced {
+            Action::Save { working, .. } => Reply::Synced {
                 draft: working.draft,
                 result: Err(why),
             },
@@ -335,21 +345,48 @@ pub(in crate::live) async fn prepare(c: &Connection, target: &Target) -> Result<
     let client = &c.client;
     let registered = match target {
         Target::Playbook(id) => Some(id.as_str()),
-        Target::Draft(_) => None,
+        Target::Draft(_) | Target::DraftBranch { .. } => None,
     };
     let schema = async {
         match target {
             Target::Playbook(id) => {
                 let schema =
                     within("the params schema", client.playbook_schema::<Value>(id)).await?;
-                Ok::<_, String>((schema, None))
+                Ok::<_, String>((schema, None, None))
             }
-            Target::Draft(id) => {
-                let head: crux::dto::DraftCompile =
-                    within("the draft's schema", client.draft_preview(id, None)).await?;
+            Target::Draft(id) | Target::DraftBranch { id, .. } => {
+                let remote: crate::draft_versions::RemoteDraft = within(
+                    "the draft's branches",
+                    client.get(&format!(
+                        "/api/playbook-drafts/{}",
+                        crux::client::encode(id)
+                    )),
+                )
+                .await?;
+                let branch = target.branch().unwrap_or("main");
+                let commit = remote
+                    .branches
+                    .iter()
+                    .find(|entry| entry.name == branch)
+                    .map(|entry| entry.commit_oid.clone());
+                let head: crux::dto::DraftCompile = within(
+                    "the draft's schema",
+                    client.get(&crate::draft_versions::preview_path(id, branch)),
+                )
+                .await?;
+                let diagnostics = head
+                    .diagnostics
+                    .iter()
+                    .map(|diagnostic| diagnostic.message.clone())
+                    .collect();
                 Ok((
                     head.params_schema.unwrap_or(Value::Null),
                     head.schema_digest,
+                    Some(crate::draft_versions::Launch {
+                        remote,
+                        commit,
+                        diagnostics,
+                    }),
                 ))
             }
         }
@@ -360,11 +397,12 @@ pub(in crate::live) async fn prepare(c: &Connection, target: &Target) -> Result<
         within("the dispatch targets", client.dispatch_targets(registered)),
         within("the providers", client.providers()),
     );
-    let (schema, digest) = schema?;
+    let (schema, digest, draft) = schema?;
     let caps: crux::dto::PlaybookCaps = caps?;
     Ok(Form {
         schema,
         digest,
+        draft,
         max_cost: caps.max_cost,
         max_time: caps.max_time,
         targets: targets?,
@@ -390,7 +428,9 @@ async fn send_launch(
     }
     let ack: crux::dto::LaunchAck = match target {
         Target::Playbook(id) => within("the launch", c.client.launch(id, &body)).await?,
-        Target::Draft(id) => within("the launch", c.client.launch_draft(id, &body)).await?,
+        Target::Draft(id) | Target::DraftBranch { id, .. } => {
+            within("the launch", c.client.launch_draft(id, &body)).await?
+        }
     };
     Ok(ack.key)
 }
@@ -448,7 +488,38 @@ pub(in crate::live) async fn pull(
         }
         (Err(error), None) => return Err(error),
     };
-    let working = Working::write(root, draft, files.version, &files.files)?;
+    #[derive(serde::Deserialize)]
+    struct Detail {
+        #[serde(default)]
+        git_url: Option<String>,
+    }
+    let detail: Detail = within(
+        "the draft's Git support",
+        c.client.get(&format!(
+            "/api/playbook-drafts/{}",
+            crux::client::encode(draft)
+        )),
+    )
+    .await?;
+    let git_url = detail.git_url.map(|_| c.git_draft_url(draft)).transpose()?;
+    let token = c.token().map(str::to_owned);
+    let root = root.to_path_buf();
+    let draft = draft.to_owned();
+    let working = crate::net::blocking(move || match git_url {
+        Some(url) => {
+            Working::clone_or_pull_git(&root, &draft, files.version, &url, token.as_deref())
+        }
+        None if crate::draft::dir(&root, &draft).exists()
+            && !Working::open(&root, &draft).is_some_and(|working| {
+                working.git_url.is_none() && !working.dir.join(".git").exists() && !working.edited()
+            }) =>
+        {
+            Err("Pull refused: preserve the existing working copy before replacing it".to_string())
+        }
+        None => Working::write(&root, &draft, files.version, &files.files),
+    })
+    .await
+    .ok_or_else(stopped)??;
     Ok((working, note))
 }
 
@@ -524,15 +595,31 @@ async fn save(
     c: &Connection,
     drafts: Option<&Path>,
     mut working: Working,
+    message: Option<&str>,
 ) -> Result<(Working, Option<String>), String> {
     let root = drafts.ok_or("no home directory for working copies")?;
     let (files, digest) = crate::draft::read(&working.dir)?;
     if files.is_empty() {
         return Err("The working copy holds no files".to_string());
     }
+    if working.git_url.is_some() {
+        let git_url = c.git_draft_url(&working.draft)?;
+        let token = c.token().map(str::to_owned);
+        let message = message.map(str::to_owned);
+        let root = root.to_path_buf();
+        return crate::net::blocking(move || {
+            let (branch, committed_digest) =
+                working.commit_and_push(&git_url, token.as_deref(), message.as_deref())?;
+            working.saved(&root, working.base, committed_digest)?;
+            Ok((working, Some(format!("Saved to controller · {branch}"))))
+        })
+        .await
+        .ok_or_else(stopped)?;
+    }
     let saved = within(
         "the save",
-        c.client.save_draft(&working.draft, &files, working.base),
+        c.client
+            .save_draft_with_message(&working.draft, &files, working.base, message),
     )
     .await?;
     match saved {

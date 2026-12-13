@@ -78,6 +78,12 @@ pub(crate) fn launch_view(launch: Option<&PlaybookLaunch>, p: &Paint) -> El {
     if let Some(version) = record.draft_version {
         how = how.item_mono("draft", format!("version {version}"));
     }
+    if let Some(branch) = &record.draft_ref {
+        how = how.item_mono("branch", branch.clone());
+    }
+    if let Some(commit) = &record.commit_oid {
+        how = how.item_mono("commit", commit.clone());
+    }
     if let Some(schedule) = &record.schedule {
         how = how.item_mono("schedule", schedule.clone());
     }

@@ -17,6 +17,8 @@ mod cron;
 mod diff;
 mod dock_tile;
 mod draft;
+mod draft_timeline;
+mod draft_versions;
 mod editor;
 mod filter;
 mod finder;
@@ -242,6 +244,8 @@ pub enum Stage {
 /// far, and the ceilings, prefilled from the playbook's newest launch.
 pub struct Launcher {
     pub target: Target,
+    pub draft: Option<draft_versions::Launch>,
+    pub choosing_branch: bool,
     pub stage: Stage,
     pub fields: Vec<form::Field>,
     pub answers: Vec<form::Answer>,
@@ -458,6 +462,7 @@ pub struct RunView {
     pub pack_source: Option<PackSource>,
     /// What the last pull or save said.
     pub draft_note: Option<Result<String, String>>,
+    pub draft_commit_msg: TextEdit,
     /// Where the last brief for an agent was written, or why it was not.
     pub handoff_note: Option<Result<PathBuf, String>>,
 }
@@ -604,6 +609,8 @@ pub struct App {
     opening: Option<Open>,
     /// The editor command field in Settings.
     pub editor_command: TextEdit,
+    pub commit_editor_command: TextEdit,
+    pub commit_msg_pending: std::sync::Arc<std::sync::Mutex<Option<Result<String, String>>>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub forge: std::collections::BTreeMap<forge::Account, forge::session::Session>,
     #[cfg(not(target_arch = "wasm32"))]

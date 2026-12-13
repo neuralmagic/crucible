@@ -101,10 +101,42 @@ impl App {
         }
     }
 
+    pub fn choose_launch_branch(&mut self, branch: &str) {
+        let Some(launcher) = &mut self.remote.launcher else {
+            return;
+        };
+        if launcher.stage == Stage::Sending
+            || launcher.rerun.is_some()
+            || launcher.schedule.is_some()
+        {
+            return;
+        }
+        if !launcher.draft.as_ref().is_some_and(|draft| {
+            draft
+                .remote
+                .branches
+                .iter()
+                .any(|entry| entry.name == branch)
+        }) {
+            return;
+        }
+        launcher.target = Target::DraftBranch {
+            id: launcher.target.id().to_string(),
+            branch: branch.to_string(),
+        };
+        launcher.choosing_branch = false;
+        launcher.stage = Stage::Reading;
+        launcher.refusal = None;
+        launcher.after = self.remote.replies;
+        self.remote.live_client.prepare(launcher.target.clone());
+    }
+
     /// Opens a launch form for `target` and asks for its schema.
     pub fn open_launcher(&mut self, target: Target) {
         self.remote.launcher = Some(Launcher {
             target: target.clone(),
+            draft: None,
+            choosing_branch: false,
             stage: Stage::Reading,
             fields: Vec::new(),
             answers: Vec::new(),
@@ -200,6 +232,13 @@ impl App {
             launcher.digest.as_deref(),
             launcher.rerun.as_ref(),
         );
+        if let Some(commit) = launcher
+            .draft
+            .as_ref()
+            .and_then(|draft| draft.commit.as_ref())
+        {
+            body["expected_commit"] = serde_json::json!(commit);
+        }
         runs_on.pin(&mut body);
         launcher.stage = Stage::Sending;
         launcher.after = self.remote.replies;
@@ -331,9 +370,15 @@ impl App {
             })
             .and(self.selected_detail())
             .and_then(|detail| detail.launch.as_ref());
+        let entered = self
+            .remote
+            .launcher
+            .as_ref()
+            .filter(|launcher| launcher.filled > 0)
+            .and_then(|launcher| form::params(&launcher.fields, &launcher.answers).ok());
         let previous = match &stored {
             Some(stored) => Some(serde_json::Value::Object(stored.params.clone())),
-            None => shown.map(|record| record.launch.params.clone()),
+            None => entered.or_else(|| shown.map(|record| record.launch.params.clone())),
         };
         let before = match &stored {
             Some(stored) => runs_on::RunsOn::from(stored),
@@ -350,11 +395,13 @@ impl App {
             Ok(live::Form {
                 schema,
                 digest,
+                draft,
                 max_cost,
                 max_time,
                 targets,
                 providers,
             }) => {
+                launcher.draft = draft;
                 launcher.runs_on = runs_on::RunsOnForm::new(&targets, &providers, before);
                 launcher.digest = digest;
                 launcher.fields = form::fields(&schema);

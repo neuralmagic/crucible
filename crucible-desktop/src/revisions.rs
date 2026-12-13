@@ -213,8 +213,12 @@ pub fn placement(range: Range, version: i64) -> Placement {
 /// `diff` as one patch for the diff view: each file's unified diff under a `diff --git` line,
 /// which is also what marks a file that is not text.
 pub fn patch(diff: &DraftDiff) -> String {
+    patch_files(&diff.files)
+}
+
+pub fn patch_files(files: &[crux::dto::DraftFileDiff]) -> String {
     let mut out = String::new();
-    for file in &diff.files {
+    for file in files {
         out.push_str(&format!("diff --git a/{0} b/{0}\n", file.path));
         match (&file.unified, file.change) {
             (Some(unified), _) => out.push_str(unified),

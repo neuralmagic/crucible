@@ -1580,8 +1580,22 @@ impl Client {
         files: &std::collections::BTreeMap<String, String>,
         base_version: i64,
     ) -> Result<DraftSave> {
+        self.save_draft_with_message(id, files, base_version, None)
+            .await
+    }
+
+    pub async fn save_draft_with_message(
+        &self,
+        id: &str,
+        files: &std::collections::BTreeMap<String, String>,
+        base_version: i64,
+        message: Option<&str>,
+    ) -> Result<DraftSave> {
         let path = format!("/api/playbook-drafts/{}/versions", encode(id));
-        let body = serde_json::json!({ "files": files, "base_version": base_version });
+        let mut body = serde_json::json!({ "files": files, "base_version": base_version });
+        if let Some(msg) = message.map(str::trim).filter(|m| !m.is_empty()) {
+            body["message"] = serde_json::Value::String(msg.to_string());
+        }
         let (status, text) = self
             .transport
             .send(reqwest::Method::POST, &path, Some(&body))

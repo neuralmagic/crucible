@@ -89,6 +89,12 @@ A local run starts with an empty environment. It keeps only `PATH`, `HOME`, `USE
 Put any other variable that a run needs in `CONTROLLER_LOCAL_SECRET_ALLOWLIST`. The pack must
 disclose the variable as an agent credential before a run gets it.
 
+A command-only playbook with a local buildit grant and no `[workflow].servers`
+reaches buildit through `CRUCIBLE_BUILDIT_SOCKET`. Each controller launch owns its
+socket and builder Jobs, so a parent and its called playbooks can build concurrently.
+Playbooks that request an MCP server or run a model task use the configured
+server endpoint.
+
 ## Webhooks
 
 The recipe serves the webhook delivery listener on `127.0.0.1:8871`.

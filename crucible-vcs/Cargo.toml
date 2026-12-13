@@ -9,4 +9,5 @@ edition.workspace = true
 anyhow.workspace = true
 duct.workspace = true
 git2.workspace = true
+tempfile = "3"
 thiserror.workspace = true

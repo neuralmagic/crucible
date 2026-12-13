@@ -40,6 +40,11 @@ pub struct Library {
     pub overview: Option<Arc<overview::Overview>>,
     pub tag_editor: Option<TagEditor>,
     pub tag_input: TextEdit,
+    pub versions_expanded: bool,
+    pub remote_setup_expanded: bool,
+    pub remote_setup: crate::draft_versions::RemoteSetup,
+    pub remote_setup_copied: Option<String>,
+    pub timeline: crate::draft_timeline::Timeline,
 }
 
 #[derive(Default)]
@@ -202,9 +207,9 @@ struct Origin {
     rev: Option<String>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Permission {
+pub enum Permission {
     Launch,
     Update,
     #[serde(other)]

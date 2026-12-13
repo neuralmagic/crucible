@@ -3,6 +3,7 @@
 pub(crate) mod admission;
 pub(crate) mod blueprints;
 pub(crate) mod drafts;
+pub(crate) mod git_http;
 pub(crate) mod images;
 pub(crate) mod import;
 pub(crate) mod providers;
