@@ -41,6 +41,9 @@ pub struct Library {
     pub tag_editor: Option<TagEditor>,
     pub tag_input: TextEdit,
     pub versions_expanded: bool,
+    pub remote_setup_expanded: bool,
+    pub remote_setup: crate::draft_versions::RemoteSetup,
+    pub remote_setup_copied: Option<String>,
     pub timeline: crate::draft_timeline::Timeline,
 }
 

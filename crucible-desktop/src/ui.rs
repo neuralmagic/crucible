@@ -15,6 +15,7 @@ mod decisions;
 mod desk;
 mod detail;
 mod dock;
+mod draft_remote;
 mod draft_timeline;
 mod draft_versions;
 mod files;

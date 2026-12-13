@@ -257,6 +257,7 @@ pub(crate) fn section(entry: &Entry, overview: &Overview, app: &App, p: &Paint) 
             );
         }
     }
+    section = section.child(crate::ui::draft_remote::view(entry, remote, app, p));
     if expanded {
         section = section.child(crate::ui::draft_timeline::view(app, p));
         let id = entry.id.clone();

@@ -46,6 +46,8 @@ impl App {
             self.run.draft_note = None;
             self.remote.library.versions_expanded = false;
             self.remote.library.timeline.reset();
+            self.remote.library.remote_setup_expanded = false;
+            self.remote.library.remote_setup_copied = None;
         }
         self.page = Page::Playbooks;
         self.remote.library.selected = Some(key.to_string());
