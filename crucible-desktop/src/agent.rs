@@ -497,6 +497,7 @@ impl App {
             return false;
         }
         self.ignition.launched(draft.clone());
+        self.logo.launched(newest.clone());
         self.select(crate::Selection::Live {
             playbook: draft,
             launch: Some(newest),

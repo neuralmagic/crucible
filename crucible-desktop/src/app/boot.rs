@@ -93,7 +93,7 @@ pub(crate) fn init() -> App {
         ignition: ignition::Ignition::default(),
         afterglows: Default::default(),
         runs_unfolded: Default::default(),
-        logo_clicks: 0,
+        logo: crate::logo::Logo::default(),
         logo_screen: [0.0; 2],
         targets: HashMap::from([(name, (target, keeper))]),
         profile_form: None,
@@ -215,6 +215,7 @@ pub(crate) fn setup(app: &mut App, waker: Waker) {
 /// loop once per finished snapshot.
 pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = app.ignition.tick(clock);
+    changed |= app.logo.tick(clock);
     if app.afterglows.tick(clock) {
         tx.animated();
         changed = true;
@@ -311,9 +312,13 @@ pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     app.sync_checks();
-    for due in [app.ignition.due(clock), app.afterglows.due(clock)]
-        .into_iter()
-        .flatten()
+    for due in [
+        app.ignition.due(clock),
+        app.afterglows.due(clock),
+        app.logo.due(),
+    ]
+    .into_iter()
+    .flatten()
     {
         tx.wake_at(due);
     }

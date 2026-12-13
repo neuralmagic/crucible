@@ -35,15 +35,21 @@ fn logo(app: &App, p: &Paint) -> El {
             .child(icon(&oc::BRANCH, 12.0).color(Color::WHITE));
     }
     el().key("logo")
-        .size(30.0, 30.0)
+        .size(38.0, 38.0)
         .role("button")
         .label("Crucible")
-        .on_press(|app: &mut App| app.logo_clicks += 1)
+        .focusable(true)
+        .on_press(|app: &mut App| app.logo.click())
+        .on_hover_change(|app: &mut App, on, _| {
+            if on {
+                app.logo.react(crate::logo::Reaction::Hover);
+            }
+        })
         .on_screen_layout(|app: &mut App, [x, y, _, _]| app.logo_screen = [x, y])
         .child(
             rune::effect(gfx::MOLTEN)
                 .effect_data([
-                    app.logo_clicks as f32,
+                    f32::from(app.logo.signal.revision),
                     if live_work(app) { 1.0 } else { 0.0 },
                     app.logo_screen[0],
                     app.logo_screen[1],
@@ -215,6 +221,7 @@ pub(crate) fn sidebar(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         }))
         .children(crate::ui::about::update_notice(app, p))
         .child(account(app, source, p, layer))
+        .children(app.logo.spilling().then(|| spill(p)))
 }
 
 /// The controller's pages, under the playbooks. Setup pages are behind the gear.
@@ -737,6 +744,10 @@ fn live_rows(app: &App, rows: &[Row], now: i64, p: &Paint) -> Vec<El> {
             item.build(p.k)
                 .help(tip)
                 .key(format!("live-{}", playbook.id))
+                .children(
+                    (app.logo.spilling() && playbook.verdict() == Verdict::Running)
+                        .then(|| burning(p)),
+                )
         })
         .collect()
 }
@@ -779,6 +790,75 @@ fn pack_row(app: &App, pack: &PackView, p: &Paint) -> El {
         .on_select(move |app: &mut App, _: &mut Tx| app.select(Selection::Local(name.clone())))
         .build(p.k)
         .key(format!("pack-{}", pack.name))
+        .children((app.logo.spilling() && pack.verdict == Verdict::Running).then(|| burning(p)))
+}
+
+fn spill(p: &Paint) -> El {
+    const DRIP: &[rune::Beat] = &[
+        rune::Beat::new(0.0).opacity(0.0).translate(0.0, 0.0),
+        rune::Beat::new(0.15).opacity(0.9).translate(0.0, 6.0),
+        rune::Beat::new(2.5).opacity(0.75).translate(-70.0, 450.0),
+        rune::Beat::new(3.2).opacity(0.0).translate(-70.0, 580.0),
+    ];
+    el().key("lava-spill")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .clip_soft(0.0)
+        .a11y_hidden()
+        .children((0u16..9).map(|i| {
+            el().key(format!("lava-drop-{i}"))
+                .absolute(p.inset + 25.0 + f32::from(i) * 2.0, 35.0)
+                .size(3.0, 6.0 + f32::from(i % 3) * 3.0)
+                .fill(crate::ui::theme::hex(if i % 2 == 0 {
+                    "#FFB020"
+                } else {
+                    "#E8590C"
+                }))
+                .sequence(rune::Sequence::new(DRIP).delay(f64::from(i) * 0.12))
+                .a11y_hidden()
+        }))
+}
+
+fn burning(p: &Paint) -> El {
+    const EMBER: &[rune::Beat] = &[
+        rune::Beat::new(0.0).opacity(0.0).translate(0.0, 2.0),
+        rune::Beat::new(0.3).opacity(0.9).translate(0.0, 0.0),
+        rune::Beat::new(1.5).opacity(0.7).translate(2.0, -6.0),
+        rune::Beat::new(2.8).opacity(0.0).translate(-1.0, -14.0),
+    ];
+    const WARM: &[rune::Beat] = &[
+        rune::Beat::new(0.0).opacity(0.0),
+        rune::Beat::new(0.8).opacity(0.18),
+        rune::Beat::new(2.4).opacity(0.10),
+        rune::Beat::new(4.0).opacity(0.0),
+    ];
+    let color = crate::ui::theme::hex("#E8590C");
+    el().key("lava-row")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .a11y_hidden()
+        .child(
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .radius(p.k.radius.sm)
+                .fill(color)
+                .sequence(rune::Sequence::new(WARM).delay(0.5)),
+        )
+        .children((0u16..8).map(|i| {
+            el().key(format!("row-ember-{i}"))
+                .absolute(4.0 + f32::from(i) * 34.0, ROW - 5.0)
+                .size(2.0, 4.0 + f32::from(i % 3) * 2.0)
+                .fill(crate::ui::theme::hex(if i % 2 == 0 {
+                    "#FFB020"
+                } else {
+                    "#E8590C"
+                }))
+                .sequence(rune::Sequence::new(EMBER).delay(0.6 + f64::from(i) * 0.16))
+                .a11y_hidden()
+        }))
 }
 
 pub(crate) fn verdict_color(verdict: Verdict, p: &Paint) -> Color {

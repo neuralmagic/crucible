@@ -46,6 +46,7 @@ mod library;
 mod link;
 mod live;
 mod logline;
+mod logo;
 mod lsp;
 mod model;
 mod net;
@@ -552,7 +553,7 @@ pub struct App {
     pub afterglows: afterglow::Afterglows,
     pub runs_unfolded: HashSet<String>,
     /// Clicks on the molten logo, which slosh it.
-    pub logo_clicks: u32,
+    pub(crate) logo: logo::Logo,
     /// The logo's top-left on screen, in points; a window move sloshes it.
     pub logo_screen: [f32; 2],
     /// Every profile started so far, with what it keeps running.
@@ -667,6 +668,15 @@ pub fn run() {
         poll: Some(poll),
         on_key: Some(commands::on_key),
         scenes: &[
+            ("logo-launch", |app: &mut App| {
+                app.logo.react(logo::Reaction::Launch)
+            }),
+            ("logo-success", |app: &mut App| {
+                app.logo.react(logo::Reaction::Success)
+            }),
+            ("logo-failure", |app: &mut App| {
+                app.logo.react(logo::Reaction::Failure)
+            }),
             // `CRUCIBLE_TAB` shows that pane (tasks, timeline, graph, pack, files, report, launch
             // or log), `CRUCIBLE_FILE` the captured file the Files pane shows, by key, and
             // `CRUCIBLE_PICK` opens that task's card.
