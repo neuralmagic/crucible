@@ -90,7 +90,7 @@ pub(crate) fn view(app: &App, p: &Paint) -> El {
 fn point(station: &Station<'_>) -> [f32; 2] {
     [
         38.0 + f32::from(station.column) * 148.0,
-        38.0 + f32::from(station.lane) * 64.0,
+        22.0 + f32::from(station.lane) * 32.0,
     ]
 }
 
@@ -140,7 +140,7 @@ fn subway(graph: &Graph, stations: &[Station<'_>], selected: Option<&str>, p: &P
         .iter()
         .map(|station| point(station)[1])
         .fold(0.0_f32, f32::max)
-        + 54.0;
+        + 36.0;
     let mut shape = Shape::new();
     for station in stations {
         let [x, y] = point(station);
@@ -215,13 +215,8 @@ fn subway(graph: &Graph, stations: &[Station<'_>], selected: Option<&str>, p: &P
                         p.c.layer_01
                     }),
             );
-        drawing = drawing.child(node).child(
-            text(short_commit(oid))
-                .font(p.mono(10.0, 400.0))
-                .color(if active { color } else { p.c.text_muted })
-                .absolute(x - 26.0, y - 26.0),
-        );
-        let mut labels = row().gap(4.0).absolute(x - 26.0, y + 15.0);
+        drawing = drawing.child(node);
+        let mut labels = row().gap(4.0).absolute(x + 16.0, y + 6.0);
         for branch in graph
             .branches
             .iter()
@@ -231,7 +226,7 @@ fn subway(graph: &Graph, stations: &[Station<'_>], selected: Option<&str>, p: &P
             let target = oid.clone();
             labels = labels.child(
                 el().px(8.0)
-                    .py(4.0)
+                    .py(2.0)
                     .radius(5.0)
                     .fill(color.alpha(0.12))
                     .border(1.0, color.alpha(0.4))
