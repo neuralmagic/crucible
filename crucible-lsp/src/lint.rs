@@ -593,6 +593,36 @@ mod tests {
     }
 
     #[test]
+    fn workflow_members_drive_lane_and_argument_diagnostics() {
+        let fixture = fixture();
+        for (source, callee) in [
+            (
+                "m = scored.Measure(\"m\")\nworkflow.Playbook([m])\n",
+                "scored.Measure",
+            ),
+            (
+                "r = route.Model()\nworkflow.Autoresearch([])\n",
+                "route.Model",
+            ),
+            (
+                "b = task.Block(\"b\", tasks = [])\nworkflow.Custom([b])\n",
+                "task.Block",
+            ),
+        ] {
+            let found = lint(&fixture, source, None);
+            let wrong = coded(&found, "wrong-lane");
+            assert_eq!(wrong.len(), 1, "{found:?}");
+            assert_eq!(covered(source, wrong[0]), callee);
+        }
+        let found = lint(
+            &fixture,
+            "workflow.Playbook(tasks = [], type = \"custom\")",
+            None,
+        );
+        assert_eq!(coded(&found, "unknown-argument").len(), 1, "{found:?}");
+    }
+
+    #[test]
     fn a_binding_that_hides_a_constructor_or_builtin_is_flagged() {
         let fixture = fixture();
         let source = "agent = 1\ndef len(x):\n    return x\nfine = 2\n";

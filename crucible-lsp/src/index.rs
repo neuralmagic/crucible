@@ -729,4 +729,17 @@ mod tests {
             1
         );
     }
+
+    #[test]
+    fn workflow_members_select_the_indexed_lane() {
+        for (member, lane) in [
+            ("Playbook", WorkflowType::Playbook),
+            ("Autoresearch", WorkflowType::Autoresearch),
+            ("Custom", WorkflowType::Custom),
+        ] {
+            let index = index(&format!("workflow.{member}(tasks = [])"));
+            assert_eq!(index.lane, Some(lane));
+            assert_eq!(index.calls[0].canonical(), "workflow");
+        }
+    }
 }

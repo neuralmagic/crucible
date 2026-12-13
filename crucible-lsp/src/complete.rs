@@ -701,6 +701,33 @@ mod tests {
     }
 
     #[test]
+    fn workflow_and_route_members_offer_their_own_arguments() {
+        let case = case();
+        assert_eq!(
+            case.labels("workflow.|", ""),
+            ["Playbook", "Autoresearch", "Custom"]
+        );
+        for member in ["Playbook", "Autoresearch", "Custom"] {
+            let kwargs = case.labels(&format!("workflow.{member}(|)"), "");
+            assert!(kwargs.contains(&"tasks".to_owned()), "{kwargs:?}");
+            assert!(kwargs.contains(&"result".to_owned()), "{kwargs:?}");
+            assert!(!kwargs.contains(&"type".to_owned()), "{kwargs:?}");
+        }
+        let kwargs = case.labels("route.Model(|)", "");
+        assert!(kwargs.contains(&"min_confidence".to_owned()), "{kwargs:?}");
+        let mut autoresearch = case.context();
+        autoresearch.lane = Some(WorkflowType::Autoresearch);
+        assert!(case.complete("route.|", "", autoresearch, false).is_empty());
+        for namespace in ["route", "workflow"] {
+            let source = format!("{namespace} = None\n");
+            assert!(
+                case.labels(&format!("{source}{namespace}.|"), &source)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
     fn a_call_offers_the_arguments_not_yet_written() {
         let case = case();
         let items = case.complete("a = agent(name = \"a\", |)", "", case.context(), false);

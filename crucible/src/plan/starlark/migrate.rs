@@ -64,6 +64,7 @@ struct CallSite {
     callee: String,
     written: String,
     callee_span: Range<usize>,
+    dynamic: bool,
     args: Vec<CallArg>,
 }
 
@@ -170,6 +171,10 @@ fn collect_expr(expr: &AstExpr, out: &mut Collected) {
                     callee: namespaces::canonical(&name).to_owned(),
                     written: name,
                     callee_span: byte_range(callee.span),
+                    dynamic: args
+                        .args
+                        .iter()
+                        .any(|arg| matches!(arg.node, ArgumentP::Args(_) | ArgumentP::KwArgs(_))),
                     args: call_args,
                 });
             }
@@ -744,14 +749,40 @@ pub fn migrate_namespaced(source: &str, filename: &Path) -> Result<Migration, Mi
         if call.written != call.callee || collected.shadowed.contains(&call.callee) {
             continue;
         }
-        let Some(alias) = namespaces::ALIASES
-            .iter()
-            .find(|alias| alias.function == call.callee)
-        else {
+        let site = Site {
+            call,
+            source: &migration.source,
+            routes: &collected.routes,
+        };
+        let workflow_type = if call.callee == "workflow" {
+            if call.dynamic {
+                continue;
+            }
+            let lane = match site.arg("type") {
+                Some((_, argument)) => {
+                    str_lit(&argument.value).and_then(crate::plan::workflow::WorkflowType::parse)
+                }
+                None => Some(crate::plan::workflow::WorkflowType::Autoresearch),
+            };
+            let Some(lane) = lane else {
+                continue;
+            };
+            Some(lane)
+        } else {
+            None
+        };
+        let Some(alias) = namespaces::ALIASES.iter().find(|alias| {
+            alias.target.function() == call.callee && alias.target.workflow_type() == workflow_type
+        }) else {
             continue;
         };
         if collected.shadowed.contains(alias.namespace) {
             continue;
+        }
+        if workflow_type.is_some()
+            && let Some((index, _)) = site.arg("type")
+        {
+            edits.extend(site.removal(vec![index]));
         }
         edits.push((call.callee_span.clone(), alias.name.to_owned()));
         migration

@@ -25,11 +25,42 @@ impl Lane {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Function(&'static str),
+    Workflow(WorkflowType),
+}
+
+impl Target {
+    pub fn function(self) -> &'static str {
+        match self {
+            Self::Function(name) => name,
+            Self::Workflow(_) => "workflow",
+        }
+    }
+
+    pub fn workflow_type(self) -> Option<WorkflowType> {
+        match self {
+            Self::Workflow(lane) => Some(lane),
+            Self::Function(_) => None,
+        }
+    }
+}
+
+pub fn workflow_name(lane: WorkflowType) -> &'static str {
+    match lane {
+        WorkflowType::Playbook => "playbook",
+        WorkflowType::Autoresearch => "autoresearch",
+        WorkflowType::Custom => "custom",
+    }
+}
+
+#[derive(Debug)]
 pub struct Alias {
     pub name: &'static str,
     pub namespace: &'static str,
     pub member: &'static str,
-    pub function: &'static str,
+    pub target: Target,
     pub lane: Lane,
 }
 
@@ -38,182 +69,252 @@ pub const ALIASES: &[Alias] = &[
         name: "task.Agent",
         namespace: "task",
         member: "Agent",
-        function: "agent",
+        target: Target::Function("agent"),
         lane: Lane::Common,
     },
     Alias {
         name: "task.Skill",
         namespace: "task",
         member: "Skill",
-        function: "skill",
+        target: Target::Function("skill"),
         lane: Lane::Common,
     },
     Alias {
         name: "task.Command",
         namespace: "task",
         member: "Command",
-        function: "command",
+        target: Target::Function("command"),
         lane: Lane::Common,
     },
     Alias {
         name: "task.Evaluate",
         namespace: "task",
         member: "Evaluate",
-        function: "evaluate",
+        target: Target::Function("evaluate"),
         lane: Lane::Common,
     },
     Alias {
         name: "task.Report",
         namespace: "task",
         member: "Report",
-        function: "report",
+        target: Target::Function("report"),
         lane: Lane::Common,
     },
     Alias {
         name: "task.Session",
         namespace: "task",
         member: "Session",
-        function: "session",
+        target: Target::Function("session"),
         lane: Lane::Common,
     },
     Alias {
         name: "task.Defaults",
         namespace: "task",
         member: "Defaults",
-        function: "task_defaults",
+        target: Target::Function("task_defaults"),
         lane: Lane::Common,
     },
     Alias {
         name: "task.Others",
         namespace: "task",
         member: "Others",
-        function: "others",
+        target: Target::Function("others"),
         lane: Lane::Common,
     },
     Alias {
         name: "task.SendBack",
         namespace: "task",
         member: "SendBack",
-        function: "send_back",
+        target: Target::Function("send_back"),
         lane: Lane::Common,
     },
     Alias {
         name: "task.Route",
         namespace: "task",
         member: "Route",
-        function: "route",
+        target: Target::Function("route"),
         lane: Lane::Routed,
     },
     Alias {
         name: "task.Call",
         namespace: "task",
         member: "Call",
-        function: "call",
+        target: Target::Function("call"),
         lane: Lane::Routed,
     },
     Alias {
         name: "task.Watch",
         namespace: "task",
         member: "Watch",
-        function: "watch",
+        target: Target::Function("watch"),
         lane: Lane::Routed,
     },
     Alias {
         name: "task.Block",
         namespace: "task",
         member: "Block",
-        function: "block",
+        target: Target::Function("block"),
         lane: Lane::Playbook,
     },
     Alias {
         name: "task.Loop",
         namespace: "task",
         member: "Loop",
-        function: "loop",
+        target: Target::Function("loop"),
         lane: Lane::Playbook,
     },
     Alias {
         name: "pack.prompt",
         namespace: "pack",
         member: "prompt",
-        function: "prompt_file",
+        target: Target::Function("prompt_file"),
         lane: Lane::Common,
     },
     Alias {
         name: "pack.schema",
         namespace: "pack",
         member: "schema",
-        function: "schema_file",
+        target: Target::Function("schema_file"),
         lane: Lane::Common,
     },
     Alias {
         name: "pack.param",
         namespace: "pack",
         member: "param",
-        function: "param",
+        target: Target::Function("param"),
         lane: Lane::Common,
     },
     Alias {
         name: "scored.Propose",
         namespace: "scored",
         member: "Propose",
-        function: "propose",
+        target: Target::Function("propose"),
         lane: Lane::Scored,
     },
     Alias {
         name: "scored.Apply",
         namespace: "scored",
         member: "Apply",
-        function: "apply",
+        target: Target::Function("apply"),
         lane: Lane::Scored,
     },
     Alias {
         name: "scored.Measure",
         namespace: "scored",
         member: "Measure",
-        function: "measure",
+        target: Target::Function("measure"),
         lane: Lane::Scored,
     },
     Alias {
         name: "scored.Grade",
         namespace: "scored",
         member: "Grade",
-        function: "grade",
+        target: Target::Function("grade"),
         lane: Lane::Scored,
     },
     Alias {
         name: "scored.Decide",
         namespace: "scored",
         member: "Decide",
-        function: "decide",
+        target: Target::Function("decide"),
         lane: Lane::Scored,
     },
     Alias {
         name: "scored.TopK",
         namespace: "scored",
         member: "TopK",
-        function: "top_k",
+        target: Target::Function("top_k"),
         lane: Lane::Scored,
     },
     Alias {
         name: "scored.Default",
         namespace: "scored",
         member: "Default",
-        function: "default_autoresearch",
+        target: Target::Function("default_autoresearch"),
         lane: Lane::Scored,
     },
     Alias {
         name: "bound.AtLeast",
         namespace: "bound",
         member: "AtLeast",
-        function: "at_least",
+        target: Target::Function("at_least"),
         lane: Lane::Common,
     },
     Alias {
         name: "bound.AtMost",
         namespace: "bound",
         member: "AtMost",
-        function: "at_most",
+        target: Target::Function("at_most"),
+        lane: Lane::Common,
+    },
+    Alias {
+        name: "route.Model",
+        namespace: "route",
+        member: "Model",
+        target: Target::Function("model"),
+        lane: Lane::Routed,
+    },
+    Alias {
+        name: "route.Human",
+        namespace: "route",
+        member: "Human",
+        target: Target::Function("human"),
+        lane: Lane::Routed,
+    },
+    Alias {
+        name: "route.Output",
+        namespace: "route",
+        member: "Output",
+        target: Target::Function("output"),
+        lane: Lane::Routed,
+    },
+    Alias {
+        name: "route.Noul",
+        namespace: "route",
+        member: "Noul",
+        target: Target::Function("noul"),
+        lane: Lane::Routed,
+    },
+    Alias {
+        name: "route.Choice",
+        namespace: "route",
+        member: "Choice",
+        target: Target::Function("choice"),
+        lane: Lane::Routed,
+    },
+    Alias {
+        name: "route.Pick",
+        namespace: "route",
+        member: "Pick",
+        target: Target::Function("pick"),
+        lane: Lane::Routed,
+    },
+    Alias {
+        name: "route.Score",
+        namespace: "route",
+        member: "Score",
+        target: Target::Function("score"),
+        lane: Lane::Routed,
+    },
+    Alias {
+        name: "workflow.Playbook",
+        namespace: "workflow",
+        member: "Playbook",
+        target: Target::Workflow(WorkflowType::Playbook),
+        lane: Lane::Common,
+    },
+    Alias {
+        name: "workflow.Autoresearch",
+        namespace: "workflow",
+        member: "Autoresearch",
+        target: Target::Workflow(WorkflowType::Autoresearch),
+        lane: Lane::Common,
+    },
+    Alias {
+        name: "workflow.Custom",
+        namespace: "workflow",
+        member: "Custom",
+        target: Target::Workflow(WorkflowType::Custom),
         lane: Lane::Common,
     },
 ];
@@ -222,7 +323,7 @@ pub fn canonical(name: &str) -> &str {
     ALIASES
         .iter()
         .find(|alias| alias.name == name)
-        .map_or(name, |alias| alias.function)
+        .map_or(name, |alias| alias.target.function())
 }
 
 pub fn root(name: &str) -> &str {
@@ -276,7 +377,15 @@ workflow(type = "playbook", tasks = [unit], defaults = task_defaults(isolated = 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("workflow.star");
         let result = migrate::migrate_namespaced_and_verify(source, &file, dir.path()).unwrap();
-        for name in ["task.Command", "task.Route", "task.Block", "task.Defaults"] {
+        for name in [
+            "task.Command",
+            "task.Route",
+            "task.Block",
+            "task.Defaults",
+            "route.Output",
+            "route.Noul",
+            "workflow.Playbook",
+        ] {
             assert!(result.source.contains(name), "{}", result.source);
         }
         assert!(
@@ -368,7 +477,196 @@ workflow(type = "playbook", tasks = [unit], defaults = task_defaults(isolated = 
             let result =
                 migrate::migrate_namespaced(&source, std::path::Path::new("workflow.star"))
                     .unwrap();
-            assert_eq!(result.source, source);
+            assert_eq!(
+                result.source,
+                source.replace("workflow(type = \"playbook\", ", "workflow.Playbook(")
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_workflow_constructors_preserve_each_lanes_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        let scored = "p = propose(\"p\")\na = apply(\"a\", depends_on = [p])\nm = measure(\"m\", depends_on = [a])\nd = decide(\"d\", measurement = m)\n";
+        for (prefix, declaration, expected) in [
+            (
+                "x = command(\"x\", run = \"true\")\n",
+                "workflow(type = \"playbook\", tasks = [x])",
+                "workflow.Playbook",
+            ),
+            (
+                "x = command(\"x\", run = \"true\")\n",
+                "workflow(tasks = [x], type = \"custom\", result = x)",
+                "workflow.Custom",
+            ),
+            (
+                scored,
+                "workflow(tasks = [p, a, m, d], result = d, type = \"autoresearch\",)",
+                "workflow.Autoresearch",
+            ),
+            (
+                scored,
+                "workflow(tasks = [p, a, m, d], result = d)",
+                "workflow.Autoresearch",
+            ),
+        ] {
+            let source = format!("{prefix}{declaration}\n");
+            let migrated =
+                migrate::migrate_namespaced_and_verify(&source, &file, dir.path()).unwrap();
+            assert!(migrated.source.contains(expected), "{}", migrated.source);
+            assert!(!migrated.source.contains("type ="), "{}", migrated.source);
+            assert!(
+                !migrate::migrate_namespaced_and_verify(&migrated.source, &file, dir.path())
+                    .unwrap()
+                    .changed()
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_workflows_accept_a_positional_task_list_and_named_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = "x = task.Command(\"x\", run = \"true\")\nworkflow.Playbook([x], result = x, defaults = task.Defaults(isolated = True))\n";
+        compile_source(source, &dir.path().join("workflow.star"), dir.path()).unwrap();
+    }
+
+    #[test]
+    fn fixed_workflows_refuse_lane_overrides_and_duplicate_task_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        for arguments in [
+            "tasks = [x],\n    type = \"playbook\"",
+            "tasks = [x],\n    type = \"custom\"",
+            "tasks = [x],\n    **{\"type\": \"playbook\"}",
+        ] {
+            let source = format!(
+                "x = task.Command(\"x\", run = \"true\")\nworkflow.Playbook({arguments})\n"
+            );
+            let error =
+                crate::errors::report(&compile_source(&source, &file, dir.path()).unwrap_err());
+            assert!(
+                error.contains(
+                    "workflow.Playbook() selects type = \"playbook\"; omit the type argument"
+                ),
+                "{error}"
+            );
+            assert!(error.contains("workflow.star:"), "{error}");
+            if !arguments.contains("**") {
+                assert!(error.contains("workflow.star:3:"), "{error}");
+            }
+        }
+        for arguments in ["[x], tasks = [x]", "[x], [x]"] {
+            let source = format!(
+                "x = task.Command(\"x\", run = \"true\")\nworkflow.Playbook({arguments})\n"
+            );
+            assert!(compile_source(&source, &file, dir.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn fixed_workflows_select_capabilities_before_evaluation() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        for (source, absent) in [
+            (
+                "x = task.Block(\"x\", tasks = [])\nworkflow.Custom(tasks = [x], result = x)",
+                "Block",
+            ),
+            (
+                "x = route.Model()\nworkflow.Autoresearch(tasks = [])",
+                "route",
+            ),
+            (
+                "x = scored.Measure(\"x\")\nworkflow.Playbook(tasks = [x])",
+                "scored",
+            ),
+        ] {
+            let error =
+                crate::errors::report(&compile_source(source, &file, dir.path()).unwrap_err());
+            assert!(error.contains(absent), "{error}");
+            assert!(error.contains("workflow.star:1:"), "{error}");
+        }
+        std::fs::write(dir.path().join("helper.star"), "def build():\n    gate = task.Route(\"gate\", decider = route.Model(min_confidence = 0.8), questions = {\"ok\": route.Noul(ask = \"ok?\", drop = [\"yes\", \"no\", \"uncertain\"])})\n    return task.Block(\"unit\", tasks = [gate])\n").unwrap();
+        compile_source(
+            "load(\"helper.star\", \"build\")\nworkflow.Playbook([build()])",
+            &file,
+            dir.path(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn route_members_migrate_every_decider_and_question_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        let source = r#"source = command("source", run = "true", emits = {"items": "list"})
+model_gate = route("model", decider = model(min_confidence = 0.8), questions = {
+    "ok": noul(ask = "ok?", drop = ["yes", "no", "uncertain"]),
+    "kind": choice(ask = "kind?", options = ["first", "second"], drop = ["first", "second", "uncertain"]),
+    "risk": score(ask = "risk?", levels = ["low", "high"], drop = ["low", "high", "uncertain"]),
+})
+human_gate = route("human", decider = human(), depends_on = [source], questions = {"items": pick(ask = "items?", source = source.items, multiple = True)})
+workflow(type = "playbook", tasks = [source, model_gate, human_gate])
+"#;
+        let migrated = migrate::migrate_namespaced_and_verify(source, &file, dir.path()).unwrap();
+        for member in ["Model", "Human", "Noul", "Choice", "Pick", "Score"] {
+            assert!(
+                migrated.source.contains(&format!("route.{member}(")),
+                "{}",
+                migrated.source
+            );
+        }
+        let legacy_route = migrated.source.replace("task.Route(", "route(");
+        compile_source(&legacy_route, &file, dir.path()).unwrap();
+    }
+
+    #[test]
+    fn namespace_migration_leaves_dynamic_workflows_and_shadowed_roots_untouched() {
+        let file = std::path::Path::new("workflow.star");
+        for source in [
+            "workflow(type = lane, tasks = tasks)\n",
+            "workflow(tasks = tasks, **options)\n",
+            "workflow(*args)\n",
+            "workflow = custom\nworkflow(type = \"playbook\", tasks = tasks)\n",
+            "route = custom\ndecider = model(min_confidence = 0.8)\n",
+        ] {
+            assert_eq!(
+                migrate::migrate_namespaced(source, file).unwrap().source,
+                source
+            );
+        }
+        let source = "def build():\n    return human()\n";
+        assert_eq!(
+            migrate::migrate_namespaced(source, file).unwrap().source,
+            "def build():\n    return route.Human()\n"
+        );
+    }
+
+    #[test]
+    fn route_member_typos_offer_the_correct_member_at_the_call_site() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = "decider = route.Modle()\nworkflow.Playbook([])\n";
+        let error = crate::errors::report(
+            &compile_source(source, &dir.path().join("workflow.star"), dir.path()).unwrap_err(),
+        );
+        assert!(error.contains("Model"), "{error}");
+        assert!(error.contains("workflow.star:1:"), "{error}");
+    }
+
+    #[test]
+    fn the_reference_describes_fixed_workflow_arguments_for_agents() {
+        let reference = reference::json();
+        let functions = reference["functions"].as_array().unwrap();
+        for member in ["Playbook", "Autoresearch", "Custom"] {
+            let name = format!("workflow.{member}");
+            let function = functions
+                .iter()
+                .find(|function| function["name"] == name)
+                .unwrap();
+            let kwargs = function["kwargs"].as_array().unwrap();
+            assert!(kwargs.iter().any(|kwarg| kwarg["name"] == "tasks"));
+            assert!(!kwargs.iter().any(|kwarg| kwarg["name"] == "type"));
         }
     }
 }

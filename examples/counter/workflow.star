@@ -28,8 +28,7 @@ measurement = scored.Grade(
 )
 decision = scored.Decide(name = "decide", measurement = measurement)
 
-workflow(
-    type = "autoresearch",
+workflow.Autoresearch(
     tasks = [candidate, applied, shape, score, measurement, decision],
     result = decision,
 )

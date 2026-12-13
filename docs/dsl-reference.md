@@ -6,7 +6,7 @@ The dialect is Starlark with assignments, `if`, `for`, comprehensions, `def`, `l
 
 ## Namespaced constructors
 
-These aliases work in existing editions and preserve the flat constructor's arguments, lane, and compiled graph. `crucible plan migrate --file workflow.star --namespaces --write` adopts them after verifying canonical IR equality. Local bindings of either constructor or namespace are left unchanged. The manifest edition is unchanged.
+These names work in existing editions and preserve the compiled graph and lane restrictions. `route.Model`, `route.Human`, `route.Output`, and the question constructors take the same arguments as their flat forms. `workflow.Playbook`, `workflow.Autoresearch`, and `workflow.Custom` select the lane before evaluation, accept tasks positionally or by name plus the remaining workflow options, and reject an explicit `type` argument. Legacy `route(...)` and `workflow(...)` calls remain available. `crucible plan migrate --file workflow.star --namespaces --write` adopts them after verifying canonical IR equality. Local bindings of either constructor or namespace and dynamic workflow declarations are left unchanged. The manifest edition is unchanged.
 
 | Namespaced form | Flat form | Availability |
 | --- | --- | --- |
@@ -36,6 +36,16 @@ These aliases work in existing editions and preserve the flat constructor's argu
 | `scored.Default` | `default_autoresearch` | Scored |
 | `bound.AtLeast` | `at_least` | Common |
 | `bound.AtMost` | `at_most` | Common |
+| `route.Model` | `model` | Routed |
+| `route.Human` | `human` | Routed |
+| `route.Output` | `output` | Routed |
+| `route.Noul` | `noul` | Routed |
+| `route.Choice` | `choice` | Routed |
+| `route.Pick` | `pick` | Routed |
+| `route.Score` | `score` | Routed |
+| `workflow.Playbook` | `workflow(type = "playbook", ...)` | Common |
+| `workflow.Autoresearch` | `workflow(type = "autoresearch", ...)` | Common |
+| `workflow.Custom` | `workflow(type = "custom", ...)` | Common |
 
 
 `prompt_file()`, `schema_file()`, and `load()` are the only file access, all confined below the pack directory or a library it vendors (`@name//path`), and a loaded module cannot re-export what it loaded. The surface has no processes, network access, clock, or randomness.

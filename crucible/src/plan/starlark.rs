@@ -846,16 +846,14 @@ fn catching_panics<T>(evaluate: impl FnOnce() -> T) -> Result<T> {
 /// they are absent, so `measure` in a playbook is an unknown name rather than a name that
 /// compiles and fails validation later.
 pub fn lane_globals(lane: WorkflowType) -> Globals {
-    let mut builder = GlobalsBuilder::standard().with(globals::common);
+    let builder = GlobalsBuilder::standard().with(globals::common);
+    let mut builder = match lane {
+        WorkflowType::Playbook => builder.with(globals::routed).with(globals::playbook),
+        WorkflowType::Custom => builder.with(globals::scored).with(globals::routed),
+        WorkflowType::Autoresearch => builder.with(globals::scored),
+    };
     globals::register_namespaces(&mut builder, lane);
-    match lane {
-        WorkflowType::Playbook => builder
-            .with(globals::routed)
-            .with(globals::playbook)
-            .build(),
-        WorkflowType::Custom => builder.with(globals::scored).with(globals::routed).build(),
-        WorkflowType::Autoresearch => builder.with(globals::scored).build(),
-    }
+    builder.build()
 }
 
 #[cfg(test)]

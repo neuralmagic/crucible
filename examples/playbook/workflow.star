@@ -60,7 +60,6 @@ publish_report = task.Report(
     required = True,
 )
 
-workflow(
-    type = "playbook",
+workflow.Playbook(
     tasks = [draft, shape, polish] + auditors + [roundup, publish_report],
 )
