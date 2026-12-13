@@ -1,6 +1,9 @@
 //! The Decisions page: decision requests waiting on the signed-in user, and for the one picked
 //! its evidence, its questions and the answer form.
 
+use crate::history::{Detail, Place};
+use crate::ui::navigation::ViewLink;
+
 use rune::{El, Tx, col, row, text};
 
 use rune_kit::{Button, ButtonVariant, Markdown, SidebarRow, TextInput};
@@ -43,7 +46,8 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
                     Button::new(format!("View approvals ({approvals})"))
                         .on_press(|app: &mut App| app.page = Page::Approvals)
                         .build(p.k)
-                        .key("decisions-view-approvals"),
+                        .key("decisions-view-approvals")
+                        .view_link(Place::page(Page::Approvals)),
                 ),
             );
         }
@@ -63,6 +67,7 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
                 .on_select(move |app: &mut App, _: &mut Tx| app.remote.desk.pick_decision(&id))
                 .build(p.k)
                 .key(format!("decision-{}", decision.id))
+                .view_link(Place::detail(Detail::Decision(decision.id.clone())))
         })
         .collect();
     let queue = if rows.is_empty() {

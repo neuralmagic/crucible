@@ -1,3 +1,5 @@
+use crate::history::Place;
+use crate::ui::navigation::ViewLink;
 use rune::{El, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, TextInput};
 use rune_theme_opencode::icons as oc;
@@ -47,6 +49,25 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
         .and_then(|key| catalog.entries().find(|entry| &entry.key() == key))
     {
         return crate::ui::playbook_overview::page(entry, app, p);
+    }
+    if library.selected.is_some() {
+        let message = if catalog.registered.is_none() || catalog.drafts.is_none() {
+            reading("playbook", p)
+        } else {
+            banner(
+                "This playbook is unavailable or you no longer have access to it.",
+                p,
+            )
+        };
+        return page.child(message).child(
+            Button::new("Back to library")
+                .on_press(|app: &mut App| {
+                    app.remote.library.selected = None;
+                    app.remote.library.pending_open = None;
+                })
+                .build(p.k)
+                .view_link(Place::page(crate::Page::Playbooks)),
+        );
     }
     let favorites = app.favorite_keys();
     let favorite_count = catalog
@@ -297,7 +318,8 @@ fn entry_card(entry: &Entry, expanded: bool, app: &App, p: &Paint) -> El {
                 .variant(ButtonVariant::Outline)
                 .on_press(move |app: &mut App| app.open_playbook_overview(&open))
                 .build(p.k)
-                .key(format!("library-details-{key}")),
+                .key(format!("library-details-{key}"))
+                .view_link(Place::detail(crate::history::Detail::Overview(key.clone()))),
         );
     }
     if app.remote.live.launches_of(&entry.id).next().is_some() {
@@ -312,7 +334,8 @@ fn entry_card(entry: &Entry, expanded: bool, app: &App, p: &Paint) -> El {
                     })
                 })
                 .build(p.k)
-                .key(format!("library-runs-{key}")),
+                .key(format!("library-runs-{key}"))
+                .view_link(Place::selection(Selection::playbook(&entry.id))),
         );
     }
     if entry.launchable {

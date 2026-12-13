@@ -1,5 +1,8 @@
 //! The selected pack or launch: its header, its figures and its panes.
 
+use crate::history::Place;
+use crate::ui::navigation::ViewLink;
+
 use crate::live::{LiveDetail, LiveDraft, LivePlaybook, LiveView};
 use crate::logline::activity;
 use crate::model::{PackView, Verdict};
@@ -290,6 +293,19 @@ pub(crate) fn detail(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
             .center()
             .gap(8.0)
             .padding(28.0)
+            .child(
+                row()
+                    .absolute(28.0, 0.0)
+                    .h(TITLE_BAND)
+                    .center_y()
+                    .gap(10.0)
+                    .child(crate::ui::navigation::controls(app, p))
+                    .child(
+                        text("Playbooks")
+                            .font(p.display(TITLE))
+                            .color(p.c.text_base),
+                    ),
+            )
             .child(icon(&oc::CHECKLIST, 28.0).color(p.c.icon_faint))
             .child(
                 text("No playbook selected")
@@ -499,9 +515,8 @@ fn cancel_note(app: &App, p: &Paint) -> Option<El> {
     )
 }
 
-/// Copies the `crucible-playbooks://` link to the run on screen.
 fn link_button(app: &App, p: &Paint) -> Option<El> {
-    let url = app.link_here(None)?.url();
+    let url = app.share_url(None)?;
     Some(
         copy(url.clone(), "copy-link", p)
             .label("Copy link")
@@ -574,6 +589,7 @@ fn header(pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                 .gap(10.0)
                 .center_y()
                 .window_drag()
+                .child(crate::ui::navigation::controls(app, p))
                 .children(breadcrumb(app, p))
                 .child(
                     text(pane.title.clone())
@@ -680,6 +696,7 @@ fn breadcrumb(app: &App, p: &Paint) -> Option<El> {
                     .on_press(move |app: &mut App| app.select(back.clone()))
                     .build(p.k)
                     .key("back-to-runs")
+                    .view_link(Place::selection(Selection::playbook(playbook)))
                     .matched(title_flight(playbook)),
             )
             .child(icon(&oc::CHEVRON_RIGHT, 14.0).color(p.c.icon_faint)),

@@ -22,6 +22,7 @@ pub(crate) fn expanded(document: &Document, app: &App, p: &Paint) -> El {
                 .w_full()
                 .gap(12.0)
                 .center_y()
+                .child(crate::ui::navigation::controls(app, p))
                 .child(
                     Button::new("Back")
                         .variant(ButtonVariant::Neutral)

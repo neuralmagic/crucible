@@ -1,6 +1,9 @@
 //! The Teams page: every team the caller may see, and for one they own, its members, name and
 //! audit trail.
 
+use crate::history::{Detail, Place};
+use crate::ui::navigation::ViewLink;
+
 use crux::dto::{MemberKind, Team, TeamMember, TeamRole};
 use rune::{El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, SidebarRow, TextInput};
@@ -59,6 +62,7 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
                 .on_select(move |app: &mut App, _: &mut Tx| app.remote.desk.pick_team(&slug))
                 .build(p.k)
                 .key(format!("team-{}", team.slug))
+                .view_link(Place::detail(Detail::Team(team.slug.clone())))
         })
         .collect();
     let picked = app

@@ -72,10 +72,7 @@ pub(crate) fn task_list(
         }
         let open = app.run.expanded.as_deref() == Some(task.name.as_str());
         let rerun = rerunnable && !task.state().is_running();
-        let link = open
-            .then(|| app.link_here(Some(&task.name)))
-            .flatten()
-            .map(|link| link.url());
+        let link = open.then(|| app.share_url(Some(&task.name))).flatten();
         let shown = Shown {
             open,
             rerun,

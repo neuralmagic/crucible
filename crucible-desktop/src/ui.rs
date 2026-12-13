@@ -30,6 +30,9 @@ mod launcher;
 mod library;
 mod log;
 mod motion;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use motion::NAVIGATE;
+mod navigation;
 mod pack;
 mod palette;
 mod playbook_overview;

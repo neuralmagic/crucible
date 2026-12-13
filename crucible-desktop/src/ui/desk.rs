@@ -1,5 +1,8 @@
 //! What the management pages share: their frame, read states, and the last action's outcome.
 
+use crate::history::Place;
+use crate::ui::navigation::ViewLink;
+
 use rune::{Color, El, ScrollSpec, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Loader};
 
@@ -33,6 +36,7 @@ pub(crate) fn frame(
                 .gap(10.0)
                 .center_y()
                 .window_drag()
+                .child(crate::ui::navigation::controls(app, p))
                 .child(
                     text(
                         app.page
@@ -62,33 +66,35 @@ pub(crate) fn group_tabs(app: &App, p: &Paint) -> Option<El> {
     if tabs.len() < 2 {
         return None;
     }
-    let options: Vec<(String, String)> = tabs
-        .iter()
-        .map(|page| {
-            let count = match page {
-                Page::Decisions => app.waiting(),
-                Page::Approvals => app.approvals_waiting(),
-                _ => 0,
-            };
-            let label = if count > 0 {
-                format!("{} {count}", page.tab())
-            } else {
-                page.tab().to_string()
-            };
-            (page.id().to_string(), label)
-        })
-        .collect();
-    Some(pills(
-        "group-tabs",
-        &options,
-        Some(app.page.id()),
-        move |app: &mut App, id: &str| {
-            if let Some(page) = tabs.iter().find(|page| page.id() == id) {
-                app.page = *page;
-            }
-        },
-        p,
-    ))
+    Some(
+        row()
+            .key("group-tabs")
+            .gap(6.0)
+            .flex_wrap()
+            .children(tabs.into_iter().map(|page| {
+                let count = match page {
+                    Page::Decisions => app.waiting(),
+                    Page::Approvals => app.approvals_waiting(),
+                    _ => 0,
+                };
+                let label = if count > 0 {
+                    format!("{} {count}", page.tab())
+                } else {
+                    page.tab().to_string()
+                };
+                Button::new(label)
+                    .variant(if page == app.page {
+                        rune_kit::ButtonVariant::Submit
+                    } else {
+                        rune_kit::ButtonVariant::Outline
+                    })
+                    .on_press(move |app: &mut App| app.page = page)
+                    .build(p.k)
+                    .radius(999.0)
+                    .key(format!("group-tabs-{}", page.id()))
+                    .view_link(Place::page(page))
+            })),
+    )
 }
 
 /// The newest action's outcome, or a spinner while one is on its way.

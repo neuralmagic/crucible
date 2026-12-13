@@ -2,6 +2,9 @@
 //! quota is one bar, split by the namespaces holding its GPUs, with those holders listed
 //! under it and the cluster's waiting GPU workloads last.
 
+use crate::history::Place;
+use crate::ui::navigation::ViewLink;
+
 mod fleet;
 mod hardware;
 
@@ -54,6 +57,7 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
                 })
                 .build(p.k)
                 .key("clusters-all")
+                .view_link(Place::page(crate::Page::Clusters))
         }))
         .child(
             Button::new("Refresh")

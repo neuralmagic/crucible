@@ -1,6 +1,9 @@
 //! The runs page: every launch of one playbook stacked over a time axis, on a calendar, and as a
 //! list, in UTC. Picking one opens its run.
 
+use crate::history::Place;
+use crate::ui::navigation::ViewLink;
+
 use std::collections::HashSet;
 
 use rune::{Color, El, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
@@ -86,8 +89,10 @@ pub(crate) fn runs_page(
                     row()
                         .w_full()
                         .h(52.0)
+                        .gap(10.0)
                         .center_y()
                         .window_drag()
+                        .child(crate::ui::navigation::controls(app, p))
                         .child(
                             text(playbook.to_string())
                                 .font(p.display(TITLE))
@@ -501,6 +506,7 @@ fn mark(launch: &LivePlaybook, height: f32, p: &Paint) -> El {
         .help(says)
         .matched(Flight::Mark.id(&launch.key))
         .on_press(open(launch, Flight::Mark))
+        .view_link(Place::selection(Selection::launch(launch)))
 }
 
 fn band(verdict: Verdict) -> u8 {
@@ -777,7 +783,8 @@ fn cell(d: &Day, busiest: usize, today: i64, landed: &[(i64, &LivePlaybook)], p:
             .hover(p.c.hover)
             .focusable(true)
             .matched(Flight::Cell.id(&launch.key))
-            .on_press(open(launch, Flight::Cell)),
+            .on_press(open(launch, Flight::Cell))
+            .view_link(Place::selection(Selection::launch(launch))),
         None => c,
     }
 }
@@ -996,6 +1003,7 @@ fn list_row(nest: Nested, now: i64, columns: Columns, p: &Paint) -> El {
         .focusable(true)
         .matched(Flight::Row.id(&launch.key))
         .on_press(open(launch, Flight::Row))
+        .view_link(Place::selection(Selection::launch(launch)))
         .child(row().size(16.0, 16.0).center().child(glyph))
         .child(
             row()

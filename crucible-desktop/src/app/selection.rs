@@ -282,6 +282,35 @@ impl App {
         }
     }
 
+    pub fn share_url(&self, task: Option<&str>) -> Option<String> {
+        let link = self.link_here(task)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Some(link.url())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let place = match link {
+                Link::Launch {
+                    playbook,
+                    key,
+                    task,
+                } => crate::history::Place {
+                    task,
+                    ..crate::history::Place::selection(Selection::Live {
+                        playbook,
+                        launch: Some(key),
+                    })
+                },
+                Link::Local { pack } => crate::history::Place::selection(Selection::Local(pack)),
+                _ => return None,
+            };
+            let mut url = url::Url::parse(&web_sys::window()?.location().href().ok()?).ok()?;
+            url.set_fragment(place.address().strip_prefix('#'));
+            Some(url.to_string())
+        }
+    }
+
     pub fn select(&mut self, selection: Selection) {
         if self.selection.as_ref() != Some(&selection) {
             self.forget_run_view();

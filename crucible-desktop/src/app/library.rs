@@ -42,6 +42,8 @@ impl App {
     }
 
     pub fn open_playbook_overview(&mut self, key: &str) {
+        self.page = Page::Playbooks;
+        self.remote.library.selected = Some(key.to_string());
         let Some(entry) = self
             .remote
             .catalog
@@ -49,9 +51,13 @@ impl App {
             .find(|e| e.key() == key)
             .cloned()
         else {
+            self.remote.library.pending_open = (self.remote.catalog.registered.is_none()
+                || self.remote.catalog.drafts.is_none())
+            .then(|| key.to_string());
             return;
         };
         let library = &mut self.remote.library;
+        library.pending_open = None;
         library.selected = Some(key.to_string());
         library.request += 1;
         library.overview = None;

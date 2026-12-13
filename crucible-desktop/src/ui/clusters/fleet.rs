@@ -1,3 +1,5 @@
+use crate::history::Place;
+use crate::ui::navigation::ViewLink;
 use std::collections::BTreeSet;
 
 use rune::{El, col, row, text};
@@ -117,6 +119,9 @@ pub(crate) fn view(app: &App, p: &Paint) -> El {
                         app.kueue_search = rune::TextEdit::new("");
                     }
                 })
+                .view_link(Place::detail(crate::history::Detail::Cluster(
+                    context.clone(),
+                )))
                 .child(
                     text(short(context).to_string())
                         .font(p.k.ty.ui_medium)

@@ -590,6 +590,8 @@ pub struct App {
     window: Option<rune::WindowHandle>,
     /// The places the window showed, to go back and forward through.
     history: history::History,
+    #[cfg(target_arch = "wasm32")]
+    browser_navigation: Option<history::browser::Browser>,
     waker: Option<Waker>,
     release: update::Check,
     /// Where a text field's edits land once its form has closed.
@@ -776,7 +778,7 @@ pub fn run() {
     #[cfg(feature = "hot")]
     rune::run(spec);
     #[cfg(target_arch = "wasm32")]
-    rune::App::new(spec).on_open_url(open_link).run();
+    history::browser::mount(rune::App::new(spec).on_open_url(open_link)).run();
     #[cfg(not(any(feature = "hot", target_arch = "wasm32")))]
     {
         let app = rune::App::new(spec);

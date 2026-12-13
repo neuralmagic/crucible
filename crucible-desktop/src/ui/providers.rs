@@ -1,6 +1,9 @@
 //! The Providers page: the inference services runs may talk to, and the form that registers or
 //! edits one.
 
+use crate::history::{Detail, Place};
+use crate::ui::navigation::ViewLink;
+
 use crux::dto::{Provider, ProviderKind};
 use rune::{El, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, SidebarRow, Switch, TextArea, TextInput};
@@ -80,6 +83,7 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
                 })
                 .build(p.k)
                 .key(format!("provider-{}", provider.id))
+                .view_link(Place::detail(Detail::Provider(provider.id.clone())))
         })
         .collect();
     let picked = app

@@ -122,6 +122,8 @@ pub(crate) fn init() -> App {
         menu_bar: None,
         window: None,
         history: history::History::default(),
+        #[cfg(target_arch = "wasm32")]
+        browser_navigation: None,
         waker: None,
         release: update::Check::default(),
         scratch: TextEdit::new(""),
@@ -306,7 +308,11 @@ pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     app.sync_kueue();
     app.sync_tray();
     let place = app.place();
-    app.history.saw(place);
+    changed |= app.history.saw(place.clone());
+    #[cfg(target_arch = "wasm32")]
+    if let Some(browser) = &mut app.browser_navigation {
+        browser.write(&place, app.history.id(), false);
+    }
     changed |= app.refresh_working();
     changed |= app.refresh_agent();
     changed |= app.finish_sign_in();
