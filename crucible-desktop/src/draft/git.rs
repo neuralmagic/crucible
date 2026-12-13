@@ -95,7 +95,10 @@ impl<'a> Remote<'a> {
         self.run(dir, &["fetch", "--", self.url, &reference])?;
         local(dir, &["merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD"])
             .map_err(|_| GitError::Diverged)?;
-        local(dir, &["merge", "--ff-only", "FETCH_HEAD"])?;
+        local(
+            dir,
+            &["merge", "--ff-only", "--no-overwrite-ignore", "FETCH_HEAD"],
+        )?;
         Ok(())
     }
 
@@ -295,6 +298,27 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("notes.md")).unwrap(),
             "keep"
+        );
+    }
+
+    #[test]
+    fn pulling_preserves_ignored_files_that_the_remote_starts_tracking() {
+        let root = tempfile::tempdir().unwrap();
+        let url = seed(root.path());
+        let remote = Remote::new(&url, None).unwrap();
+        let dir = root.path().join("working");
+        remote.pull(root.path(), &dir, "working").unwrap();
+        std::fs::write(dir.join(".git/info/exclude"), "notes.md\n").unwrap();
+        std::fs::write(dir.join("notes.md"), "local notes").unwrap();
+        let seed = root.path().join("seed");
+        std::fs::write(seed.join("notes.md"), "remote notes").unwrap();
+        local(&seed, &["add", "."]).unwrap();
+        local(&seed, &["commit", "-m", "Add notes"]).unwrap();
+        local(&seed, &["push", "origin", "main"]).unwrap();
+        assert!(remote.pull(root.path(), &dir, "working").is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("notes.md")).unwrap(),
+            "local notes"
         );
     }
 }
