@@ -507,6 +507,24 @@ pub(crate) struct CompiledTree {
     pub(crate) agent: Option<crate::playbooks::dispatch::PackAgent>,
 }
 
+impl CompiledTree {
+    pub(crate) fn git_state(&self) -> Result<crate::playbooks::draft_git_store::CommitCompilation> {
+        Ok(crate::playbooks::draft_git_store::CommitCompilation {
+            params_schema: self.params_schema.clone(),
+            schema_digest: self.schema_digest.clone(),
+            graph: self
+                .graph
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()
+                .context("serializing draft graph")?,
+            diagnostics: serde_json::to_value(&self.diagnostics)
+                .context("serializing draft diagnostics")?,
+            agent: self.agent.clone(),
+        })
+    }
+}
+
 /// Compile a draft tree with the pinned engine. Blocking.
 pub(crate) fn compile_tree(root: &Path) -> CompiledTree {
     match crate::playbooks::preview::preview_pack(
@@ -906,13 +924,13 @@ pub async fn save_version_with_message(
         .filter(|m| !m.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("version {next_version}"));
-    let commit_oid = crate::playbooks::draft_git::record_save_commit(
+    let commit_oid = crate::playbooks::draft_git_store::record_save_commit(
         &mut tx,
         id,
-        crate::playbooks::draft_git::DEFAULT_BRANCH,
+        crate::playbooks::draft_git_store::DEFAULT_BRANCH,
         &pack,
         &tree_digest,
-        &compiled,
+        &compiled.git_state()?,
         &core_rev,
         actor,
         &commit_msg,

@@ -7,6 +7,7 @@ pub mod choices;
 pub mod co_draft;
 pub mod dispatch;
 pub mod draft_git;
+pub(crate) mod draft_git_store;
 pub mod draft_history;
 pub mod drafts;
 pub mod exposure;
