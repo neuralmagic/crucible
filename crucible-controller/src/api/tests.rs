@@ -16559,3 +16559,79 @@ async fn a_real_blocks_run_serves_its_graph_evidence_and_crux_views(pool: PgPool
 }
 
 mod playbook_tags;
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_draft_launch_refuses_a_changed_commit_even_when_its_schema_matches(
+    pool: PgPool,
+) -> Result<()> {
+    let (db, _dir) = db_with(pool);
+    let app = app_with_playbook_caps(
+        db.clone(),
+        vec!["wren".to_string()],
+        crate::config::PlaybookCaps {
+            max_cost: 10.0,
+            max_time: crate::model::MaxTime::parse("2h").expect("cap"),
+        },
+    );
+    let (status, created) = post_admin(
+        &app,
+        "/api/playbook-drafts",
+        serde_json::json!({"id": "revision-check", "description": "Revision guard"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let (_, detail) = get_json_object(&app, "/api/playbook-drafts/revision-check").await;
+    let old_commit = detail["branches"][0]["commit_oid"]
+        .as_str()
+        .expect("commit");
+    let (_, files) = get_json_object(&app, "/api/playbook-drafts/revision-check/files").await;
+    let mut changed = files["files"].clone();
+    changed["README.md"] = serde_json::json!("content changed without changing the form");
+    let (status, saved) = post_admin(
+        &app,
+        "/api/playbook-drafts/revision-check/versions",
+        serde_json::json!({"files": changed}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(created["schema_digest"], saved["schema_digest"]);
+    let (status, refusal) = post_admin(&app, "/api/playbook-drafts/revision-check/launch", serde_json::json!({
+        "params": {}, "max_cost": 1.0, "max_time": "30m", "branch": "main", "expected_commit": old_commit,
+        "schema_digest": saved["schema_digest"],
+    })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert!(
+        refusal["error"]
+            .as_str()
+            .expect("error")
+            .contains("changed")
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playbook_launches")
+        .fetch_one(db.pool())
+        .await?;
+    assert_eq!(count, 0);
+    let (_, refreshed) = get_json_object(&app, "/api/playbook-drafts/revision-check").await;
+    let commit = refreshed["branches"][0]["commit_oid"]
+        .as_str()
+        .expect("commit");
+    let (status, ack) = post_admin(
+        &app,
+        "/api/playbook-drafts/revision-check/launch",
+        serde_json::json!({
+            "params": {}, "max_cost": 1.0, "max_time": "30m", "branch": "main",
+            "expected_commit": commit, "schema_digest": saved["schema_digest"],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{ack}");
+    let key = ack["key"].as_str().expect("launch key");
+    let (status, run) = get_json_object(
+        &app,
+        &format!("/api/playbook-runs/{}", crux::client::encode(key)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert_eq!(run["launch"]["draft_ref"], "main");
+    assert_eq!(run["launch"]["commit_oid"], commit);
+    Ok(())
+}

@@ -388,12 +388,21 @@ impl std::fmt::Display for LaunchStatus {
 pub enum Target {
     Playbook(String),
     Draft(String),
+    DraftBranch { id: String, branch: String },
 }
 
 impl Target {
+    pub fn branch(&self) -> Option<&str> {
+        match self {
+            Self::Draft(_) => Some("main"),
+            Self::DraftBranch { branch, .. } => Some(branch),
+            Self::Playbook(_) => None,
+        }
+    }
+
     pub fn id(&self) -> &str {
         match self {
-            Target::Playbook(id) | Target::Draft(id) => id,
+            Target::Playbook(id) | Target::Draft(id) | Target::DraftBranch { id, .. } => id,
         }
     }
 }
@@ -402,6 +411,7 @@ impl Target {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Form {
     pub schema: Value,
+    pub draft: Option<crate::draft_versions::Launch>,
     /// A draft's schema digest, so a save that lands meanwhile refuses the launch.
     pub digest: Option<String>,
     /// The admin caps: dollars and a duration such as `3h`.

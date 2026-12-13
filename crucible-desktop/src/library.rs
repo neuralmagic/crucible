@@ -40,6 +40,7 @@ pub struct Library {
     pub overview: Option<Arc<overview::Overview>>,
     pub tag_editor: Option<TagEditor>,
     pub tag_input: TextEdit,
+    pub versions_expanded: bool,
 }
 
 #[derive(Default)]
@@ -202,9 +203,9 @@ struct Origin {
     rev: Option<String>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Permission {
+pub enum Permission {
     Launch,
     Update,
     #[serde(other)]

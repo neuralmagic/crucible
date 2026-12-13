@@ -108,6 +108,11 @@ pub(crate) fn page(entry: &Entry, app: &App, p: &Paint) -> El {
         .child(actions)
         .child(tags(entry, app, p));
     let mut content = col().w_full().gap(16.0).child(hero);
+    if matches!(entry.kind, Kind::Draft { .. })
+        && let Some(overview) = overview
+    {
+        content = content.child(crate::ui::draft_versions::section(entry, overview, app, p));
+    }
     if let Some(dispatch) = &entry.dispatch
         && !dispatch.dispatchable
     {

@@ -53,6 +53,8 @@ pub struct PlaybookRunDto {
     pub origin: String,
     /// The draft version this launch froze; null when `playbook` names a registered pack.
     pub draft_version: Option<i64>,
+    pub draft_ref: Option<String>,
+    pub commit_oid: Option<String>,
     /// The schedule this launch belongs to: the one that fired it, or the one whose cursor it was
     /// opted into advancing.
     pub schedule: Option<String>,
@@ -103,6 +105,8 @@ impl From<PlaybookRun> for PlaybookRunDto {
             advance_dedupe: r.advance_dedupe,
             origin: r.origin.as_str().to_string(),
             draft_version: r.draft_version,
+            draft_ref: r.draft_ref,
+            commit_oid: r.commit_oid,
             schedule: r.schedule,
             status: r.status.as_str().to_string(),
             parked_reason: r.parked_reason,

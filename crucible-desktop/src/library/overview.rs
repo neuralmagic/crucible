@@ -12,6 +12,8 @@ pub struct Overview {
     pub request: u64,
     pub target: Target,
     pub schema: Result<Value, String>,
+    pub draft: Result<Option<crate::draft_versions::RemoteDraft>, String>,
+    pub history: Result<Vec<crux::dto::DraftHistoryEntry>, String>,
     pub secrets: Result<Vec<DeclaredSecret>, String>,
     pub runs: Result<Vec<crux::dto::PlaybookRun>, String>,
     pub schedules: Result<Vec<crux::dto::Schedule>, String>,
@@ -59,6 +61,8 @@ impl Overview {
             target,
             request,
             schema: Err(error.clone()),
+            draft: Err(error.clone()),
+            history: Err(error.clone()),
             secrets: Err(error.clone()),
             runs: Err(error.clone()),
             schedules: Err(error),
@@ -72,7 +76,7 @@ impl Overview {
                 Target::Playbook(id) => {
                     within("the input schema", c.client.playbook_schema(id)).await
                 }
-                Target::Draft(id) => {
+                Target::Draft(id) | Target::DraftBranch { id, .. } => {
                     let preview: crux::dto::DraftCompile =
                         within("the draft preview", c.client.draft_preview(id, None)).await?;
                     preview.params_schema.ok_or_else(|| "The latest draft has no compiled input schema. Resolve its diagnostics and save again.".to_string())
@@ -86,7 +90,7 @@ impl Overview {
                         within("the pinned pack", c.client.playbook(id)).await?;
                     pack.files
                 }
-                Target::Draft(id) => {
+                Target::Draft(id) | Target::DraftBranch { id, .. } => {
                     let pack: crux::dto::DraftFiles =
                         within("the draft files", c.client.draft_files(id, None)).await?;
                     pack.files
@@ -94,7 +98,29 @@ impl Overview {
             };
             declared_secrets(&files, entry.variant.as_deref())
         };
-        let (schema, secrets, runs, schedules) = tokio::join!(
+        let draft = async {
+            if target.branch().is_none() {
+                return Ok(None);
+            }
+            within(
+                "draft versions",
+                c.client.get(&format!(
+                    "/api/playbook-drafts/{}",
+                    crux::client::encode(target.id())
+                )),
+            )
+            .await
+            .map(Some)
+        };
+        let history = async {
+            if target.branch().is_none() {
+                return Ok(Vec::new());
+            }
+            within("draft history", c.client.draft_history(target.id())).await
+        };
+        let (draft, history, schema, secrets, runs, schedules) = tokio::join!(
+            draft,
+            history,
             schema,
             secrets,
             within(
@@ -112,7 +138,7 @@ impl Overview {
                 .into_iter()
                 .filter(|s| {
                     s.playbook == target.id()
-                        && (matches!(target, Target::Draft(_)) == (s.target_kind == "draft_head"))
+                        && (target.branch().is_some() == (s.target_kind == "draft_head"))
                 })
                 .collect()
         });
@@ -120,6 +146,8 @@ impl Overview {
             request,
             target,
             schema,
+            draft,
+            history,
             secrets,
             runs,
             schedules,
@@ -155,7 +183,7 @@ impl TagSave {
         }
         let kind = match self.target {
             Target::Playbook(_) => "playbooks",
-            Target::Draft(_) => "playbook-drafts",
+            Target::Draft(_) | Target::DraftBranch { .. } => "playbook-drafts",
         };
         let path = format!(
             "/api/{kind}/{}/tags",

@@ -338,21 +338,48 @@ pub(in crate::live) async fn prepare(c: &Connection, target: &Target) -> Result<
     let client = &c.client;
     let registered = match target {
         Target::Playbook(id) => Some(id.as_str()),
-        Target::Draft(_) => None,
+        Target::Draft(_) | Target::DraftBranch { .. } => None,
     };
     let schema = async {
         match target {
             Target::Playbook(id) => {
                 let schema =
                     within("the params schema", client.playbook_schema::<Value>(id)).await?;
-                Ok::<_, String>((schema, None))
+                Ok::<_, String>((schema, None, None))
             }
-            Target::Draft(id) => {
-                let head: crux::dto::DraftCompile =
-                    within("the draft's schema", client.draft_preview(id, None)).await?;
+            Target::Draft(id) | Target::DraftBranch { id, .. } => {
+                let remote: crate::draft_versions::RemoteDraft = within(
+                    "the draft's branches",
+                    client.get(&format!(
+                        "/api/playbook-drafts/{}",
+                        crux::client::encode(id)
+                    )),
+                )
+                .await?;
+                let branch = target.branch().unwrap_or("main");
+                let commit = remote
+                    .branches
+                    .iter()
+                    .find(|entry| entry.name == branch)
+                    .map(|entry| entry.commit_oid.clone());
+                let head: crux::dto::DraftCompile = within(
+                    "the draft's schema",
+                    client.get(&crate::draft_versions::preview_path(id, branch)),
+                )
+                .await?;
+                let diagnostics = head
+                    .diagnostics
+                    .iter()
+                    .map(|diagnostic| diagnostic.message.clone())
+                    .collect();
                 Ok((
                     head.params_schema.unwrap_or(Value::Null),
                     head.schema_digest,
+                    Some(crate::draft_versions::Launch {
+                        remote,
+                        commit,
+                        diagnostics,
+                    }),
                 ))
             }
         }
@@ -363,11 +390,12 @@ pub(in crate::live) async fn prepare(c: &Connection, target: &Target) -> Result<
         within("the dispatch targets", client.dispatch_targets(registered)),
         within("the providers", client.providers()),
     );
-    let (schema, digest) = schema?;
+    let (schema, digest, draft) = schema?;
     let caps: crux::dto::PlaybookCaps = caps?;
     Ok(Form {
         schema,
         digest,
+        draft,
         max_cost: caps.max_cost,
         max_time: caps.max_time,
         targets: targets?,
@@ -393,7 +421,9 @@ async fn send_launch(
     }
     let ack: crux::dto::LaunchAck = match target {
         Target::Playbook(id) => within("the launch", c.client.launch(id, &body)).await?,
-        Target::Draft(id) => within("the launch", c.client.launch_draft(id, &body)).await?,
+        Target::Draft(id) | Target::DraftBranch { id, .. } => {
+            within("the launch", c.client.launch_draft(id, &body)).await?
+        }
     };
     Ok(ack.key)
 }
@@ -574,7 +604,7 @@ async fn save(
             let (branch, committed_digest) =
                 working.commit_and_push(&git_url, token.as_deref(), message.as_deref())?;
             working.saved(&root, working.base, committed_digest)?;
-            Ok((working, Some(format!("Pushed branch {branch}"))))
+            Ok((working, Some(format!("Saved to controller · {branch}"))))
         })
         .await
         .ok_or_else(stopped)?;

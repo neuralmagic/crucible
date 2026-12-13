@@ -1750,6 +1750,10 @@ pub struct LaunchRecord {
     #[serde(default)]
     pub draft_version: Option<i64>,
     #[serde(default)]
+    pub draft_ref: Option<String>,
+    #[serde(default)]
+    pub commit_oid: Option<String>,
+    #[serde(default)]
     pub schedule: Option<String>,
     #[serde(default)]
     pub agent_provider: Option<String>,

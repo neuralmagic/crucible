@@ -1485,6 +1485,8 @@ pub(crate) struct LaunchDraftBody {
     rerun: Option<crate::runs::api::rerun::RerunBody>,
     #[serde(default)]
     branch: Option<String>,
+    #[serde(default)]
+    expected_commit: Option<String>,
 }
 
 /// `POST /api/playbook-drafts/{id}/launch` — test-fire a draft. The values are validated against
@@ -1528,8 +1530,11 @@ pub(crate) async fn launch_playbook_draft(
         .branch
         .as_deref()
         .map(str::trim)
-        .filter(|b| !b.is_empty() && *b != "main")
-        .map(str::to_string);
+        .filter(|branch| {
+            !branch.is_empty() && (*branch != "main" || body.expected_commit.is_some())
+        })
+        .map(str::to_string)
+        .or_else(|| body.expected_commit.as_ref().map(|_| "main".to_string()));
     let (latest, branch_pin) = match branch_target.as_deref() {
         Some(branch) => {
             match crate::playbooks::draft_git::branch_launch_head(state.db.pool(), &id, branch)
@@ -1548,6 +1553,13 @@ pub(crate) async fn launch_playbook_draft(
             Err(e) => return ApiError::from(e).into_response(),
         },
     };
+    if let Some(expected) = body.expected_commit.as_deref()
+        && branch_pin
+            .as_ref()
+            .is_none_or(|(_, actual, _)| actual != expected)
+    {
+        return (StatusCode::CONFLICT, Json(ErrorBody::new("This draft branch changed after the launch form opened. Refresh the form and review the new revision."))).into_response();
+    }
     let version = latest.version;
     let Some(head) = DraftHead::compiled(draft, latest) else {
         return invalid_fields(vec![crate::playbooks::registry::FieldError {

@@ -4,7 +4,7 @@
 use rune::{El, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, DescriptionList, Dialog, Field, Loader,
-    SegmentedControl, Switch, TextArea, TextInput,
+    SegmentedControl, Select, Switch, TextArea, TextInput,
 };
 use rune_theme_opencode::icons as oc;
 
@@ -121,9 +121,15 @@ pub(crate) fn sheet(app: &App, p: &Paint, layer: &mut Vec<El>) {
                     .color(p.c.text_muted),
             ),
         Stage::Failed(error) => problem(error, p),
+        Stage::Ready | Stage::Sending
+            if launcher.target.branch().is_some() && launcher.digest.is_none() =>
+        {
+            el()
+        }
         Stage::Ready | Stage::Sending => form(app, p, layer),
     };
-    let blocked = launcher.rerun.as_ref().and_then(|r| r.blocked()).is_some();
+    let blocked = launcher.rerun.as_ref().and_then(|r| r.blocked()).is_some()
+        || (launcher.target.branch().is_some() && launcher.digest.is_none());
     let (verb, going) = if launcher.rerun.is_some() {
         ("Rerun", "Rerunning\u{2026}")
     } else if launcher.schedule.is_some() {
@@ -161,7 +167,7 @@ pub(crate) fn sheet(app: &App, p: &Paint, layer: &mut Vec<El>) {
     let title = match (&launcher.target, &launcher.rerun) {
         (target, Some(_)) => format!("Rerun {}", target.id()),
         (target, None) if editing => format!("Edit schedule of {}", target.id()),
-        (Target::Draft(id), None) => format!("Launch draft {id}"),
+        (Target::Draft(id) | Target::DraftBranch { id, .. }, None) => format!("Launch draft {id}"),
         (Target::Playbook(id), None) => format!("Launch {id}"),
     };
     let body = col()
@@ -177,6 +183,7 @@ pub(crate) fn sheet(app: &App, p: &Paint, layer: &mut Vec<El>) {
             stick_bottom: false,
         })
         .scroll_edge_fade(8.0)
+        .children(draft_version(app, p, layer))
         .child(body);
     let overlay_start = layer.len();
     Dialog::new("launcher", title)
@@ -624,6 +631,17 @@ fn file_pick(app: &App, i: usize, name: &str, invalid: bool, width: f32, p: &Pai
 
 /// Launch now, or save a schedule that launches on a cron.
 fn when(app: &App, p: &Paint) -> El {
+    if app.remote.launcher.as_ref().is_some_and(|launcher| {
+        launcher
+            .target
+            .branch()
+            .is_some_and(|branch| branch != "main")
+    }) {
+        return text("Run now · To schedule this draft, choose main.")
+            .font(p.k.ty.small)
+            .color(p.c.text_muted)
+            .wrap();
+    }
     let scheduled = app
         .remote
         .launcher
@@ -733,7 +751,7 @@ fn runs_on(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(label("Runs on", "", false, p))
+        .child(text("Runs on").font(p.k.ty.ui_medium).color(p.c.text_base))
         .child(
             text(form.summary())
                 .font(p.k.ty.ui)
@@ -941,4 +959,92 @@ fn set_time(app: &mut App, frac: f32) {
         let time = Scale::minutes(cap).at(frac).round() as u64;
         launcher.time = TextEdit::new(duration(time));
     }
+}
+
+fn draft_version(app: &App, p: &Paint, layer: &mut Vec<El>) -> Option<El> {
+    let launcher = app.remote.launcher.as_ref()?;
+    let draft = launcher.draft.as_ref()?;
+    let branch = launcher.target.branch()?;
+    let mut section = col().w_full().gap(8.0).py(12.0);
+    if !draft.remote.branches.is_empty() && launcher.rerun.is_none() && launcher.schedule.is_none()
+    {
+        let labels: Vec<&str> = draft
+            .remote
+            .branches
+            .iter()
+            .map(|branch| branch.name.as_str())
+            .collect();
+        section = section.child(text("Branch").font(p.k.ty.small).color(p.c.text_muted));
+        section = section.child(
+            Select::new("launch-branch", &labels)
+                .label("Branch")
+                .appearance(rune_kit::SelectAppearance::Field)
+                .current(Some(branch))
+                .width(INNER)
+                .open(launcher.choosing_branch)
+                .on_toggle(|app: &mut App| {
+                    if let Some(launcher) = &mut app.remote.launcher
+                        && launcher.stage != Stage::Sending
+                    {
+                        launcher.choosing_branch = !launcher.choosing_branch;
+                    }
+                })
+                .on_close(|app: &mut App| {
+                    if let Some(launcher) = &mut app.remote.launcher {
+                        launcher.choosing_branch = false;
+                    }
+                })
+                .on_choose(|app: &mut App, branch: &str, _: &mut Tx| {
+                    app.choose_launch_branch(branch)
+                })
+                .build(p.k, layer),
+        );
+    }
+    if launcher.rerun.is_some() || launcher.schedule.is_some() {
+        section = section.child(
+            text(format!("Branch: {branch}"))
+                .font(p.k.ty.small)
+                .color(p.c.text_muted),
+        );
+    }
+    if launcher.stage != Stage::Reading
+        && let Some(commit) = &draft.commit
+    {
+        section = section.child(
+            text(format!(
+                "Controller revision {}",
+                crate::draft_versions::short_commit(commit)
+            ))
+            .font(p.k.ty.small)
+            .color(p.c.text_muted),
+        );
+        section = section.child(
+            text("Runs the saved controller version. Local edits are not included.")
+                .font(p.k.ty.small)
+                .color(p.c.text_muted)
+                .wrap(),
+        );
+    }
+    if !draft.remote.branches.is_empty() && launcher.rerun.is_none() && launcher.schedule.is_none()
+    {
+        let branch = branch.to_string();
+        section = section.child(
+            Button::new("Refresh revision")
+                .variant(ButtonVariant::Ghost)
+                .disabled(matches!(launcher.stage, Stage::Reading | Stage::Sending))
+                .on_press(move |app: &mut App| app.choose_launch_branch(&branch))
+                .build(p.k)
+                .key("launch-refresh-revision"),
+        );
+    }
+    if launcher.digest.is_none() && launcher.stage != Stage::Reading {
+        section = section.child(problem(
+            &format!(
+                "This branch cannot launch yet. {}",
+                draft.diagnostics.join("; ")
+            ),
+            p,
+        ));
+    }
+    Some(section.key("launch-draft-version"))
 }

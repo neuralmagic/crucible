@@ -42,6 +42,10 @@ impl App {
     }
 
     pub fn open_playbook_overview(&mut self, key: &str) {
+        if self.remote.library.selected.as_deref() != Some(key) {
+            self.run.draft_note = None;
+            self.remote.library.versions_expanded = false;
+        }
         self.page = Page::Playbooks;
         self.remote.library.selected = Some(key.to_string());
         let Some(entry) = self
@@ -151,7 +155,9 @@ impl App {
                 let catalog = Arc::make_mut(&mut self.remote.catalog);
                 let loaded = match saved.target {
                     crate::live::Target::Playbook(_) => &mut catalog.registered,
-                    crate::live::Target::Draft(_) => &mut catalog.drafts,
+                    crate::live::Target::Draft(_) | crate::live::Target::DraftBranch { .. } => {
+                        &mut catalog.drafts
+                    }
                 };
                 if let Some(Ok(entries)) = loaded
                     && let Some(entry) = entries.iter_mut().find(|e| e.target() == saved.target)
