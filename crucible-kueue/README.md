@@ -8,7 +8,8 @@ cluster with a stock OIDC provider and plain RBAC.
 
 Tools: `whoami`, `queues_list`, `queue_describe`, `hardware_describe`, `workload_plan`,
 `workload_submit`, `workload_status`, `workload_list`, `workload_logs`, `workload_results`,
-`workload_stop`, `workload_resume`, `workload_scale`, `workload_delete`.
+`workload_stop`, `workload_resume`, `workload_scale`, `workload_delete`, `environment_create`,
+`environment_status`, `environment_apply`, `environment_delete`.
 
 Submittable kinds: batch/v1 Job, ray.io/v1 RayJob, leaderworkerset.x-k8s.io/v1 LeaderWorkerSet,
 apps/v1 Deployment, apps/v1 StatefulSet, jobset.x-k8s.io/v1alpha2 JobSet, kubeflow.org/v1
@@ -48,6 +49,15 @@ Plan, submit and `workload_status` answer `service`: its `name`, its `host`
 (`<name>.<namespace>.svc.<cluster domain>`) and `ports`. The ports are part of the plan hash. A
 Service of that name that is not the workload's refuses the submit. A RayJob, JobSet or
 PyTorchJob is refused: its controller makes its own Services.
+
+When the server tunnels exposed workloads (`--expose-mode tunnel`, the crucible backend), the
+Service serves the tunnel port and the exposed ports both, and a NetworkPolicy of the workload's
+name, owned like the Service, decides who reaches which: anyone the tunnel port, whose SPIRE mTLS
+admits only the run's loop pod; the run's own workloads in the namespace (its `run-id` label) the
+exposed ports, directly at `host`; and the workload's pods each other, on any port. So a run's
+eval or benchmark Job reaches the server it exposed with no proxy, and nothing else in the cluster
+reaches its ports, its pods' addresses included. `service` says so in `connect_via` (the loop pod
+and its sandboxes) and `direct_from`. The cluster's network plugin must enforce NetworkPolicy.
 
 A server that must not outlive a time limit is a Job with `expose`: `activeDeadlineSeconds` ends
 it, and `ttlSecondsAfterFinished` deletes it and its Service. A Deployment has neither field.
@@ -103,6 +113,75 @@ listed, not collected. The files are in the pod's log and are deleted with the p
 them before `finished_retention_seconds` passes, and before `workload_stop` or
 `workload_delete`. A Job that exceeds its `activeDeadlineSeconds` loses its pods and their
 files. `whoami` answers `results_max_bytes`, or null on a server that collects none.
+
+## Environments
+
+An environment is a disposable vcluster for running against a platform
+the cluster does not run: its own API server, CRDs and controllers in one host namespace, its pods
+on the host's nodes. The server provisions it through the LLMWorkloadEnvironment operator
+(`llm.redhat.com/v1alpha1`, mode `VCluster`) and reads the guest's kubeconfig on each call from
+the Secret the operator names in the object's status; it never answers it.
+
+Environments are compiled in only with the `environments` cargo feature (off by default): build
+the image with `--build-arg FEATURES=environments`, and render `crucible deploy kueue` from a
+`crucible` built with `kueue-environments` so the RBAC below is granted. Without the feature the
+`environment_*` tools are not served and the workload tools take no `environment`.
+
+- `environment_create {name, queue, duration_seconds}` creates one in the call's namespace; its
+  pods are admitted through `queue`'s ClusterQueue. With a concurrency policy loaded, `queue` only
+  picks the pool and the ClusterQueue is the run's own bounded one, so an environment's pods
+  count against the same run, workflow and team caps as its other workloads. Lifetimes run from
+  15 minutes to 12 hours (default 4); the operator deletes it at expiry.
+- A run's environment is stored as `<name>-<8 hex digits of its run id's digest>`, and every tool
+  takes the plain `name`. One run may hold several under different names, up to
+  `--max-environments-per-run` (default 4). A person's is stored under the name given.
+- The sandbox's SPIFFE ID is recorded on the object in the actor annotation, as on workloads.
+- `environment_status` answers the operator's conditions and expiry, and `ready` once the guest
+  answers and the backing namespace holds the operator's LocalQueue `default`. Otherwise
+  `problems` says why.
+- `environment_apply {name, objects}` server-side applies objects into the guest, in order, any
+  kind, stopping at the first refusal.
+- `/environments/{name}/k8s` (and `/namespaces/{namespace}/environments/{name}/k8s`) reverse-proxies
+  the guest Kubernetes API using the caller's bearer token, ownership check, RBAC review (`get` on
+  `llmworkloadenvironments` with `kueue.read` for `GET`/`HEAD`, `update` with `kueue.submit` for
+  writes), and guest policy guard, so `kubectl` and `helm` can target the vcluster without the
+  guest admin kubeconfig leaving `crucible-kueue`. In Python (`crucible_kueue`),
+  `with client.environment_kubeconfig(name):` writes a temporary `KUBECONFIG` pointing at this
+  proxy for the duration of the block.
+- `environment_delete` deletes one this run created.
+- `workload_plan`, `workload_submit`, `workload_status`, `workload_logs`, `workload_results`,
+  `workload_scale`, `workload_stop`, `workload_resume` and `workload_delete` take `environment`: the object is in the
+  guest's `default` namespace and the queue is the environment's. Queue positions and Kueue
+  Workloads are read in the backing namespace. A submit there creates no task, and `expose` is
+  refused.
+  An `--env-secret` Secret the workload names is copied from the environment's own namespace
+  into the guest's `default` namespace on plan (dry run) and submit, labelled as the server's and
+  refreshed each time; a guest Secret of that name the server did not make is refused.
+
+The operator labels the backing namespace for the host's Kueue and gives it a LocalQueue `default`,
+which Kueue assigns to every synced pod without a queue label, so the guest's pods are admitted and
+counted like any other with nothing in the guest cooperating. Before any write into a guest the
+server applies one MutatingAdmissionPolicy there, which removes `runAsUser` and `fsGroup` so the
+host assigns them and sets `HOME=/tmp` where a container has none. Objects named `crucible-kueue-*`
+are refused by `environment_apply`.
+
+A call in an environment is checked on the `llmworkloadenvironments` object: `get` to read, `update`
+to act, `create` (and the queue) to create, `delete` to delete. The host needs the operator with its
+Kueue integration on.
+
+What the server's service account needs beyond a build without environments:
+
+| Where | Resource | Verbs | Why |
+| --- | --- | --- | --- |
+| served namespaces | `llmworkloadenvironments.llm.redhat.com` | create, get, list, delete | the environment objects |
+| served namespaces | `secrets` | get | the guest kubeconfig the operator publishes beside the environment, and the `--env-secret` Secrets copied into guests |
+| cluster-wide | `localqueues`, `workloads` (`kueue.x-k8s.io`) | get, list | backing namespaces are created per environment |
+| cluster-wide | `localqueues/pendingworkloads` (`visibility.kueue.x-k8s.io`) | get, list | queue position in a backing namespace |
+
+It creates no namespaces: the operator creates and deletes the backing namespace `env-<object
+name>`. Callers need `create`, `get`, `update` and `delete` on `llmworkloadenvironments` in the
+namespace. The operator admits only a ClusterQueue named in the landing namespace's
+`llm.redhat.com/allowed-cluster-queues` annotation.
 
 ## Tasks
 
@@ -190,9 +269,12 @@ crucible-kueue \
 
 | Flag (env `CRUCIBLE_KUEUE_*`) | Default | Meaning |
 |---|---|---|
+| `--tls-cert` (`TLS_CERT`) | unset | PEM certificate chain for serving HTTPS; must be set with `--tls-key`. Hot-reloaded on file change |
+| `--tls-key` (`TLS_KEY`) | unset | PEM private key for serving HTTPS; must be set with `--tls-cert`. Hot-reloaded on file change |
 | `--label-domain` (`LABEL_DOMAIN`) | `crucible.dev` | Domain of the stamped keys: `managed-by`, `run-id`, `launched-by`, `workload`, `plan-hash`, `stopped-replicas`, `actor`, `task-cancelled` |
 | `--ownership` (`OWNERSHIP`) | `managed` | `managed` or `rbac` |
 | `--allowlist-profile` (`ALLOWLIST_PROFILE`) | `strict` | `strict`, `tenant`, or a TOML file |
+| `--env-secret` (`ENV_SECRETS`) | none | Secrets a pod's env may read through `secretKeyRef` (repeat or comma-separate) under a profile that admits no other `secretKeyRef`; one not listed is refused. The caller must still be allowed to `get` it |
 | `--user-claim` (`USER_CLAIM`) | `kube_user` | Claim naming the Kubernetes user |
 | `--user-prefix` (`USER_PREFIX`) | empty | Prepended to the user claim's value |
 | `--groups-claim` (`GROUPS_CLAIM`) | `kube_groups` | Claim listing groups, for `--kube-authz token` |
@@ -229,6 +311,11 @@ caller's to set. Both refuse host namespaces and paths, privileged containers an
 capabilities, service accounts and their tokens, `nodeName`, `schedulerName` and
 `runtimeClassName`. A refused field's error lists the fields allowed beside it.
 
+`env_secrets` (or `--env-secret`) opens one door in `strict`: an env value from a `secretKeyRef`
+naming one of those Secrets, and nothing else that reaches it (no volume, no `envFrom`). A model
+token is the usual case: `--env-secret hf-token`, with the caller's RBAC granting `get` on just
+that Secret.
+
 A file starts from either and adds or removes entries:
 
 ```toml
@@ -242,7 +329,7 @@ volume_sources = ["persistentVolumeClaim"]
 ```
 
 The lists are `pod`, `container`, `resources`, `volume_sources`, `projected_sources`,
-`env_sources`, `env_from`, `reserved_domains`, `allowed_labels` and `allowed_annotations`.
+`env_sources`, `env_from`, `env_secrets`, `reserved_domains`, `allowed_labels` and `allowed_annotations`.
 `--tool-policy` tightens further with CEL.
 
 ## Deploy
@@ -257,13 +344,21 @@ crucible deploy apply --kueue --issuer <CONTROLLER_AGENT_ISSUER> --profile <prof
 The server's identity gets get/list on `clusterqueues`, `resourceflavors`, and `nodes`
 cluster-wide; in the workload namespace only, get/list on `localqueues`, get/list/patch on
 `workloads`, get/list on `localqueues/pendingworkloads` in `visibility.kueue.x-k8s.io`,
-create/get/list/patch/delete on each submittable kind under its own API group, get/create on services, and get/list on pods, `pods/log`, and
+create/get/list/patch/delete on each submittable kind under its own API group, get/create on services and `networkpolicies`, and get/list on pods, `pods/log`, and
 events (discovery of the kinds needs no grant); cluster-wide it may also create `subjectaccessreviews` and, with `kube_authz = "openshift"`,
 list `groups.user.openshift.io`. The server trusts runs' tokens from `--issuer` (the controller's
 `CONTROLLER_AGENT_ISSUER`) with keys from `run_jwks_uri` (default the issuer's
 `/.well-known/jwks.json`; a plain-http URI adds `--insecure-jwks-http`), and its `--resource` is
 its Service URL. `--allowed-host` is set to the Service DNS name. The image is `docker/Containerfile.kueue`,
 and the render names it as `--results-image` too.
+
+Setting `tls = true` under `[kueue]` switches the Service URL to `https://` and requires
+`cert-manager` (`cert-manager.io/v1` CRDs) in the target cluster. The render emits a self-signed
+`Issuer` (`crucible-kueue-selfsigned`), a CA `Certificate`/`Issuer` (`crucible-kueue-ca`), and a
+serving `Certificate` (`crucible-kueue-tls`), mounts `crucible-kueue-tls` onto `crucible-kueue`
+with `--tls-cert`/`--tls-key` and HTTPS probes, and mounts `crucible-kueue-ca` (`ca.crt`) into
+loop pods with `CRUCIBLE_KUEUE_CA_CERT` so `crucible-kueue-client`, `kubectl`, and `helm` trust the
+serving certificate and send bearer tokens over TLS.
 
 ## Test
 

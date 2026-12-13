@@ -1,17 +1,20 @@
 //! The sidebar: the brand, the pages, search and filters, and the playbooks or packs.
 
+use crate::history::Place;
+use crate::ui::navigation::ViewLink;
+
 use crate::filter::{Filters, LandedFilter, OriginFilter, OwnerFilter};
 use crate::ignition::Spark;
 use crate::live::{LaunchStatus, LiveDraft, LivePlaybook, LiveView, Row};
 use crate::model::{PackView, Verdict};
 use crate::net::Down;
 use crate::ui::account::account;
-use crate::ui::{Paint, TITLE_BAND, Tone, fx, note, pulsing, rule};
+use crate::ui::{Paint, TITLE_BAND, Tone, fx, live_mark, note, rule};
 use crate::{App, Backend, Selection, gfx};
 use rune::{Color, El, Icon, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::shell::RowStatus;
 use rune_kit::{
-    Button, ButtonVariant, IconButton, IconButtonVariant, SegmentedControl, SidebarRow, Spinner,
+    Button, ButtonVariant, IconButton, IconButtonVariant, Loader, SegmentedControl, SidebarRow,
     TextInput,
 };
 use rune_theme_opencode::icons as oc;
@@ -35,15 +38,37 @@ fn logo(app: &App, p: &Paint) -> El {
             .child(icon(&oc::BRANCH, 12.0).color(Color::WHITE));
     }
     el().key("logo")
-        .size(30.0, 30.0)
+        .size(38.0, 38.0)
         .role("button")
         .label("Crucible")
-        .on_press(|app: &mut App| app.logo_clicks += 1)
+        .focusable(true)
+        .on_press(|app: &mut App| {
+            let candidates = match app.backend {
+                Backend::Controller => app
+                    .visible_playbooks()
+                    .iter()
+                    .map(|book| (book.id.clone(), book.verdict() == Verdict::Running))
+                    .collect::<Vec<_>>(),
+                Backend::Local => app
+                    .visible_packs()
+                    .map(|pack| (pack.name.clone(), pack.verdict == Verdict::Running))
+                    .collect(),
+            };
+            app.logo.click(&candidates);
+        })
+        .on_drawn_layout(|app: &mut App, [x, y, w, h]| {
+            app.logo.source = [x + w * 0.72, y + h * 0.35]
+        })
+        .on_hover_change(|app: &mut App, on, _| {
+            if on {
+                app.logo.react(crate::logo::Reaction::Hover);
+            }
+        })
         .on_screen_layout(|app: &mut App, [x, y, _, _]| app.logo_screen = [x, y])
         .child(
             rune::effect(gfx::MOLTEN)
                 .effect_data([
-                    app.logo_clicks as f32,
+                    f32::from(app.logo.signal.revision),
                     if live_work(app) { 1.0 } else { 0.0 },
                     app.logo_screen[0],
                     app.logo_screen[1],
@@ -97,7 +122,15 @@ pub(crate) fn sidebar(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         .center_y()
         .gap(6.0)
         .child(logo(app, p))
-        .child(text("Playbooks").font(p.sized(BRAND)).color(p.c.text_base));
+        .child(if p.kitsch() {
+            text("Playbooks!")
+                .font(p.display(BRAND.italic()))
+                .color(p.fail)
+        } else {
+            text("Playbooks")
+                .font(p.display(BRAND))
+                .color(p.c.text_base)
+        });
 
     let band = row()
         .key("title-band")
@@ -167,11 +200,31 @@ pub(crate) fn sidebar(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
 
     col()
         .key("sidebar")
+        .on_drawn_layout(|app: &mut App, [x, y, _, _]| app.logo.origin = [x, y])
         .w(p.tune.sidebar)
         .h_full()
         .min_h(0.0)
         .fill(p.c.page)
         .child(band)
+        .children((app.backend == Backend::Controller).then(|| {
+            SidebarRow::new("Playbook library")
+                .icon(&oc::GRID_PLUS)
+                .selected(app.page == crate::Page::Playbooks)
+                .on_select(|app: &mut App, tx: &mut Tx| {
+                    tx.motion(crate::ui::motion::NAVIGATE);
+                    app.cluster_spotlight.clear_transient();
+                    app.toggle_page(crate::Page::Playbooks);
+                })
+                .build(p.k)
+                .key("nav-playbooks")
+                .view_link(Place::page(crate::Page::Playbooks))
+                .children(crate::ui::motion::navigation_mark(
+                    app.page == crate::Page::Playbooks,
+                    p,
+                ))
+                .mx(8.0)
+                .mb(12.0)
+        }))
         .child(head)
         .child(rule("sidebar-head-rule", false, p))
         .child(pack_list(app, p))
@@ -187,7 +240,14 @@ pub(crate) fn sidebar(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                 .px(12.0)
                 .pt(8.0)
         }))
+        .children(crate::ui::about::update_notice(app, p))
         .child(account(app, source, p, layer))
+        .children(
+            app.logo
+                .spill()
+                .filter(|_| !p.reduced_motion)
+                .map(|flight| spill(&flight, app.logo.origin)),
+        )
 }
 
 /// The controller's pages, under the playbooks. Setup pages are behind the gear.
@@ -195,7 +255,7 @@ fn pages_nav(app: &App, p: &Paint) -> El {
     let row_ = |key: &str, title: &str, glyph: &'static Icon, on: bool, badge: usize| {
         let mut entry = SidebarRow::new(title)
             .icon(glyph)
-            .height(28.0 * p.text)
+            .height(28.0 * p.k.text_scale())
             .selected(on);
         if badge > 0 {
             entry = entry.badge(badge.to_string());
@@ -204,18 +264,39 @@ fn pages_nav(app: &App, p: &Paint) -> El {
     };
     let group = |group: crate::Group, glyph: &'static Icon, badge: usize| {
         let on = app.page.group() == Some(group);
+        let destination =
+            if group == crate::Group::Inbox && app.waiting() == 0 && app.approvals_waiting() > 0 {
+                crate::Page::Approvals
+            } else {
+                app.tabs(group)
+                    .first()
+                    .copied()
+                    .unwrap_or(crate::Page::Runs)
+            };
         let (entry, key) = row_(group.id(), group.title(), glyph, on, badge);
         entry
-            .on_select(move |app: &mut App, _: &mut Tx| app.toggle_group(group))
+            .on_select(move |app: &mut App, tx: &mut Tx| {
+                tx.motion(crate::ui::motion::NAVIGATE);
+                app.cluster_spotlight.clear_transient();
+                app.toggle_group(group);
+            })
             .build(p.k)
             .key(key)
+            .view_link(Place::page(destination))
+            .children(crate::ui::motion::navigation_mark(on, p))
     };
     let page = |page: crate::Page, glyph: &'static Icon| {
         let (entry, key) = row_(page.id(), page.title(), glyph, app.page == page, 0);
         entry
-            .on_select(move |app: &mut App, _: &mut Tx| app.toggle_page(page))
+            .on_select(move |app: &mut App, tx: &mut Tx| {
+                tx.motion(crate::ui::motion::NAVIGATE);
+                app.cluster_spotlight.clear_transient();
+                app.toggle_page(page);
+            })
             .build(p.k)
             .key(key)
+            .view_link(Place::page(page))
+            .children(crate::ui::motion::navigation_mark(app.page == page, p))
     };
     col()
         .key("pages-nav")
@@ -231,6 +312,7 @@ fn pages_nav(app: &App, p: &Paint) -> El {
         ))
         .child(page(crate::Page::Triggers, &oc::STATUS))
         .child(page(crate::Page::Blueprints, &oc::GRID_PLUS))
+        .child(page(crate::Page::Clusters, &oc::DOT_GRID))
         .child(group(crate::Group::Activity, &oc::CHECKLIST, 0))
 }
 
@@ -387,7 +469,7 @@ fn filter_row(
     pick: impl Fn(&mut App, usize, &mut Tx) + Clone + 'static,
     p: &Paint,
 ) -> El {
-    let label_w = FILTER_LABEL * p.text;
+    let label_w = FILTER_LABEL * p.k.text_scale();
     row()
         .key(format!("filter-{}", slug(label)))
         .w_full()
@@ -452,7 +534,7 @@ fn pack_list(app: &App, p: &Paint) -> El {
                         .px(8.0)
                         .py(8.0)
                         .center_y()
-                        .child(Spinner::new().size(12.0).build(p.k))
+                        .child(Loader::new().size(12.0).build(p.k))
                         .child(
                             text("Contacting the controller\u{2026}")
                                 .font(p.k.ty.ui)
@@ -481,6 +563,7 @@ fn pack_list(app: &App, p: &Paint) -> El {
     }
     p.k.scroll_bar(list)
         .key("packs-pane")
+        .on_drawn_layout(|app: &mut App, rect| app.logo.viewport = rect)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -494,7 +577,7 @@ fn unavailable(error: &Down, app: &App, p: &Paint) -> El {
             .gap(8.0)
             .padding(10.0)
             .center_y()
-            .child(Spinner::new().size(14.0).build(p.k))
+            .child(Loader::new().size(14.0).build(p.k))
             .child(
                 text(format!("{what}\u{2026}"))
                     .font(p.k.ty.ui)
@@ -508,7 +591,7 @@ fn unavailable(error: &Down, app: &App, p: &Paint) -> El {
         row()
             .gap(8.0)
             .center_y()
-            .child(Spinner::new().size(14.0).build(p.k))
+            .child(Loader::new().size(14.0).build(p.k))
             .child(
                 text("Waiting for the browser\u{2026}")
                     .font(p.k.ty.ui)
@@ -618,16 +701,11 @@ pub(crate) fn age(landed: i64, now: i64) -> String {
     }
 }
 
-/// The status slot of a sidebar row: a spinner while running, a filled dot for a verdict, an
+/// The status slot of a sidebar row: a ringed dot while running, a filled dot for a verdict, an
 /// empty ring for a pack that never ran.
 fn verdict_status(verdict: Verdict, p: &Paint) -> RowStatus {
     match verdict {
-        Verdict::Running => RowStatus::Other(pulsing(
-            p,
-            Spinner::new().size(12.0).color(p.live).build(p.k),
-            p.live,
-            12.0,
-        )),
+        Verdict::Running => RowStatus::Other(live_mark(p, 9.0)),
         Verdict::NotRun | Verdict::Unfinished => {
             RowStatus::Other(el().size(7.0, 7.0).radius(3.5).border(1.0, p.c.text_faint))
         }
@@ -688,8 +766,8 @@ fn live_rows(app: &App, rows: &[Row], now: i64, p: &Paint) -> Vec<El> {
             };
             let mut item = SidebarRow::new(playbook.id.clone())
                 .subtitle(row_meta(playbook))
-                .height(ROW * p.text)
-                .status(status)
+                .height(ROW * p.k.text_scale())
+                .status(lava_status(status, &playbook.id, app, p))
                 .selected(current == Some(playbook.id.as_str()))
                 .on_select(move |app: &mut App, _: &mut Tx| app.select(Selection::playbook(&id)));
             if playbook.landed > 0 {
@@ -704,6 +782,7 @@ fn live_rows(app: &App, rows: &[Row], now: i64, p: &Paint) -> Vec<El> {
             item.build(p.k)
                 .help(tip)
                 .key(format!("live-{}", playbook.id))
+                .view_link(Place::selection(Selection::playbook(&playbook.id)))
         })
         .collect()
 }
@@ -720,14 +799,16 @@ fn draft_row(draft: &LiveDraft, current: Option<&str>, now: i64, p: &Paint) -> E
     let id = draft.id.clone();
     let mut item = SidebarRow::new(draft.id.clone())
         .subtitle(draft_meta(draft))
-        .height(ROW * p.text)
+        .height(ROW * p.k.text_scale())
         .status(verdict_status(Verdict::NotRun, p))
         .selected(current == Some(draft.id.as_str()))
         .on_select(move |app: &mut App, _: &mut Tx| app.select(Selection::playbook(&id)));
     if draft.saved > 0 {
         item = item.detail(age(draft.saved, now));
     }
-    item.build(p.k).key(format!("draft-{}", draft.id))
+    item.build(p.k)
+        .key(format!("draft-{}", draft.id))
+        .view_link(Place::selection(Selection::playbook(&draft.id)))
 }
 
 fn pack_row(app: &App, pack: &PackView, p: &Paint) -> El {
@@ -740,12 +821,119 @@ fn pack_row(app: &App, pack: &PackView, p: &Paint) -> El {
     };
     SidebarRow::new(pack.name.clone())
         .subtitle(subtitle)
-        .height(ROW * p.text)
-        .status(verdict_status(pack.verdict, p))
+        .height(ROW * p.k.text_scale())
+        .status(lava_status(
+            verdict_status(pack.verdict, p),
+            &pack.name,
+            app,
+            p,
+        ))
         .selected(selected)
         .on_select(move |app: &mut App, _: &mut Tx| app.select(Selection::Local(name.clone())))
         .build(p.k)
         .key(format!("pack-{}", pack.name))
+        .view_link(Place::selection(Selection::Local(pack.name.clone())))
+}
+
+fn lava_status(status: RowStatus, key: &str, app: &App, p: &Paint) -> RowStatus {
+    let RowStatus::Other(mark) = status else {
+        return status;
+    };
+    let target = key.to_string();
+    RowStatus::Other(
+        row()
+            .size(IGNITION, IGNITION)
+            .center()
+            .on_drawn_layout(move |app: &mut App, rect| {
+                app.logo.icons.insert(target.clone(), rect);
+            })
+            .child(mark)
+            .children(
+                app.logo
+                    .fire(key)
+                    .map(|fire| burning_icon(&fire, p.reduced_motion)),
+            ),
+    )
+}
+
+fn spill(flight: &crate::logo::Spill, origin: [f32; 2]) -> El {
+    el().key("lava-spill")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .clip_soft(0.0)
+        .a11y_hidden()
+        .children((0u16..flight.kind.drops()).filter_map(|i| {
+            let [x, y] = flight.drop(f32::from(i) * 0.035)?;
+            let side = if i == 0 { 9.0 } else { 5.0 } * flight.kind.strength();
+            Some(
+                el().key(format!("lava-drop-{i}"))
+                    .absolute(x - origin[0] - side / 2.0, y - origin[1] - side / 2.0)
+                    .size(side, side)
+                    .fill(crate::ui::theme::hex("#F46A18"))
+                    .child(
+                        el().absolute(1.0, 1.0)
+                            .size(side - 2.0, side - 2.0)
+                            .fill(crate::ui::theme::hex("#FFE680")),
+                    ),
+            )
+        }))
+}
+
+fn burning_icon(fire: &crate::logo::Fire, reduced: bool) -> El {
+    let age = fire.age;
+    let strength = fire.kind.strength();
+    let fade = ((fire.kind.duration() - fire.kind.flight() - age) / 1.1).clamp(0.0, 1.0);
+    let heat = crate::ui::theme::hex("#FF791F");
+    let mut fire = el()
+        .key("lava-icon-fire")
+        .absolute(0.0, 0.0)
+        .size(IGNITION, IGNITION)
+        .opacity(fade)
+        .a11y_hidden()
+        .child(
+            el().absolute(-10.0, -10.0)
+                .size(32.0, 32.0)
+                .radius(16.0)
+                .fill(heat)
+                .opacity(0.22),
+        )
+        .child(
+            el().absolute(-1.0, -1.0)
+                .size(14.0, 14.0)
+                .radius(7.0)
+                .border(2.0, heat),
+        );
+    if reduced {
+        return fire;
+    }
+    let flare = (1.0 - age / 0.3).max(0.0);
+    fire = fire.child(
+        el().absolute(-8.0 - age.min(0.3) * 30.0, -8.0 - age.min(0.3) * 30.0)
+            .size(28.0 + age.min(0.3) * 60.0, 28.0 + age.min(0.3) * 60.0)
+            .radius(30.0)
+            .border(2.0, crate::ui::theme::hex("#FFF3B0"))
+            .opacity(flare),
+    );
+    fire.children((0u16..7).map(|i| {
+        let phase = age * 11.0 + f32::from(i) * 2.3;
+        let height = (10.0 + (phase.sin() + 1.0) * 4.0 + if i == 3 { 8.0 } else { 0.0 }) * strength;
+        let x = f32::from(i) * 3.0 - 4.0;
+        el().key(format!("icon-flame-{i}"))
+            .absolute(x, 9.0 - height)
+            .size(3.0, height)
+            .fill(heat)
+            .child(
+                el().absolute(0.0, height * 0.45)
+                    .size(3.0, height * 0.55)
+                    .fill(crate::ui::theme::hex("#FFD85A")),
+            )
+    }))
+    .child(
+        el().absolute(2.0, 3.0)
+            .size(8.0, 7.0)
+            .fill(crate::ui::theme::hex("#FFF3B0")),
+    )
 }
 
 pub(crate) fn verdict_color(verdict: Verdict, p: &Paint) -> Color {

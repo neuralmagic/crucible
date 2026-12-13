@@ -67,7 +67,21 @@ pub async fn fetch_server_skills(
     token: Option<&str>,
     skills_dir: &str,
 ) -> Vec<MaterializedSkillFile> {
-    let client = match reqwest::Client::builder().timeout(FETCH_TIMEOUT).build() {
+    let mut builder = reqwest::Client::builder().timeout(FETCH_TIMEOUT);
+    let ca_paths = [
+        std::env::var(crate::deploy::profile::KueueCfg::ENV_CA_CERT).ok(),
+        Some("/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt".to_string()),
+    ];
+    for path in ca_paths.into_iter().flatten() {
+        if let Ok(pem) = std::fs::read(&path)
+            && let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem)
+        {
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+    }
+    let client = match builder.build() {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(server = server_name, error = %e, "building MCP skill client failed");

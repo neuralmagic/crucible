@@ -23,13 +23,8 @@ use crate::plan::output::{Finished, Output, json_line, run_echoed};
 use crate::plan::task_runner::TaskRunner;
 use crucible_contract::TransportCause;
 
-/// Upstream results as JSON, set only while they fit [`INPUTS_ENV_MAX`].
-pub const INPUTS_ENV: &str = "CRUCIBLE_INPUTS";
-/// Path to a file holding the same JSON, always set.
-pub const INPUTS_FILE_ENV: &str = "CRUCIBLE_INPUTS_FILE";
-/// Linux refuses any one environment string over 128 KiB, and the whole environment shares
-/// `ARG_MAX` with argv.
-const INPUTS_ENV_MAX: usize = 64 * 1024;
+use crate::plan::INPUTS_ENV_MAX;
+pub use crate::plan::{INPUTS_ENV, INPUTS_FILE_ENV};
 /// The run's buildit socket, set for command and evaluate tasks alone; `buildit` calls the server
 /// there.
 pub const BUILDIT_SOCKET_ENV: &str = "CRUCIBLE_BUILDIT_SOCKET";
@@ -66,6 +61,9 @@ impl TaskRunner for ShellRunner {
         lane: Option<&Lane<'_>>,
     ) -> Attempt {
         let deadline = lane.and_then(Lane::deadline);
+        if let Err(error) = crate::plan::ir::execution::require_local(task, "the shell runner") {
+            return Attempt::failed(0.0, error.to_string());
+        }
         if task.isolation.is_some() {
             // Fail loud: a runner that quietly ran an isolation-marked task in the shared
             // workdir would hand back a result the plan's author has no reason to trust.
@@ -107,8 +105,79 @@ impl ShellRunner {
         deadline: Option<Deadline>,
         lane: Option<&Lane<'_>>,
     ) -> Attempt {
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").current_dir(&self.workdir);
+        if let Err(error) = crate::plan::ir::execution::require_local(task, "the shell runner") {
+            return Attempt::failed(0.0, error.to_string());
+        }
+        let container = matches!(
+            task.execution,
+            Some(crucible_contract::execution::Execution::Container { .. })
+        );
+        if container {
+            let service = if self.buildit_socket.is_some() {
+                Some("buildit socket")
+            } else if self.github {
+                Some("GitHub")
+            } else if self.kueue_tunnel_proxy.is_some() {
+                Some("Kueue tunnel")
+            } else if !self.task_servers.is_empty() {
+                Some("workflow MCP servers")
+            } else {
+                None
+            };
+            if let Some(service) = service {
+                return Attempt::failed(
+                    0.0,
+                    crate::plan::ir::execution::ExecutionRefused::Service {
+                        task: task.name.0.clone(),
+                        service,
+                    }
+                    .to_string(),
+                );
+            }
+        }
+        let workdir = match crate::plan::ir::execution::working_directory(task, &self.workdir) {
+            Ok(directory) => directory,
+            Err(error) => return Attempt::failed(0.0, error.to_string()),
+        };
+        let mut cmd = match &task.task {
+            TaskKind::Command {
+                command: crucible_contract::command::CommandSpec::Exec(command),
+            }
+            | TaskKind::Evaluate {
+                command: crucible_contract::command::CommandSpec::Exec(command),
+                ..
+            } => {
+                let executable = std::path::Path::new(command.executable());
+                let mut cmd = Command::new(
+                    if executable.is_relative() && executable.components().count() > 1 {
+                        match workdir.canonicalize() {
+                            Ok(root) => root.join(executable),
+                            Err(source) => {
+                                return Attempt::failed(
+                                    0.0,
+                                    crate::plan::ir::execution::ExecutionRefused::Directory {
+                                        task: task.name.0.clone(),
+                                        directory: workdir.to_string_lossy().into_owned(),
+                                        source,
+                                    }
+                                    .to_string(),
+                                );
+                            }
+                        }
+                    } else {
+                        executable.to_owned()
+                    },
+                );
+                cmd.args(command.args());
+                cmd
+            }
+            _ => {
+                let mut cmd = Command::new("sh");
+                cmd.arg("-c");
+                cmd
+            }
+        };
+        cmd.current_dir(&workdir);
         if matches!(
             task.task,
             TaskKind::Command { .. } | TaskKind::Evaluate { .. }
@@ -147,7 +216,9 @@ impl ShellRunner {
         }
         match &task.task {
             TaskKind::Command { command } | TaskKind::Evaluate { command, .. } => {
-                cmd.arg(command);
+                if let crucible_contract::command::CommandSpec::Shell(script) = command {
+                    cmd.arg(script);
+                }
                 if let Some(socket) = &self.buildit_socket {
                     cmd.env(BUILDIT_SOCKET_ENV, socket);
                 }
@@ -158,6 +229,12 @@ impl ShellRunner {
                     match crucible_contract::task_servers::encode(&self.task_servers) {
                         Ok(servers) => {
                             cmd.env(crucible_contract::task_servers::ENV_TASK_SERVERS, servers);
+                            if let Ok(ca) =
+                                std::env::var(crate::deploy::profile::KueueCfg::ENV_CA_CERT)
+                                && !ca.trim().is_empty()
+                            {
+                                cmd.env(crate::deploy::profile::KueueCfg::ENV_CA_CERT, ca);
+                            }
                         }
                         Err(e) => {
                             return Attempt::failed(
@@ -225,6 +302,15 @@ impl ShellRunner {
                     format!("call {alias} refused: this runner does not dispatch call targets"),
                 );
             }
+            TaskKind::Block(_) => {
+                return Attempt::failed(
+                    0.0,
+                    format!(
+                        "block {} refused: a runner runs the tasks a block holds",
+                        task.name
+                    ),
+                );
+            }
             TaskKind::Report {
                 template,
                 result,
@@ -287,7 +373,26 @@ impl ShellRunner {
                 lane.record_output(output);
             }
         };
-        let out = match run_echoed(&mut cmd, deadline, &task.name.0, std::io::stderr(), record) {
+        let finished = if container {
+            match crate::plan::podman::run(
+                crate::plan::podman::Invocation {
+                    task,
+                    workspace: &self.workdir,
+                    working_dir: &workdir,
+                    process: &cmd,
+                    env: &self.env,
+                    inputs_file: inputs_file.path(),
+                    deadline,
+                },
+                record,
+            ) {
+                Ok(finished) => Ok(finished),
+                Err(error) => return Attempt::failed(0.0, format!("task {}: {error}", task.name)),
+            }
+        } else {
+            run_echoed(&mut cmd, deadline, &task.name.0, std::io::stderr(), record)
+        };
+        let out = match finished {
             Ok(Finished::Exited(out)) => out,
             Ok(Finished::Killed(deadline)) => return Attempt::timed_out(0.0, deadline),
             Err(e) => {
@@ -527,6 +632,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,
@@ -554,6 +660,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,
@@ -1209,7 +1316,7 @@ mod tests {
         let evaluate = |name: &str, score: f64| Task {
             name: name.into(),
             task: TaskKind::Evaluate {
-                command: format!("echo '{{\"score\": {score}}}'"),
+                command: format!("echo '{{\"score\": {score}}}'").into(),
                 threshold: Some(10.0),
                 direction: Some(Direction::Lower),
             },
@@ -1217,6 +1324,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: Join::All,
             stage: Stage::Iteration,
@@ -1247,7 +1355,7 @@ mod tests {
         let evaluate = |name: &str, output: &str| Task {
             name: name.into(),
             task: TaskKind::Evaluate {
-                command: format!("echo '{output}'"),
+                command: format!("echo '{output}'").into(),
                 threshold: Some(1.0),
                 direction: Some(Direction::Lower),
             },
@@ -1255,6 +1363,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: false,
+            execution: None,
             isolation: None,
             join: Join::All,
             stage: Stage::Iteration,
@@ -1292,7 +1401,7 @@ mod tests {
         let evaluate = |name: &str, output: &str| Task {
             name: name.into(),
             task: TaskKind::Evaluate {
-                command: format!("echo '{output}'"),
+                command: format!("echo '{output}'").into(),
                 threshold: None,
                 direction: None,
             },
@@ -1300,6 +1409,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: false,
+            execution: None,
             isolation: None,
             join: Join::All,
             stage: Stage::Iteration,
@@ -1334,6 +1444,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: false,
+            execution: None,
             isolation: None,
             join: Join::All,
             stage: Stage::Iteration,
@@ -1379,6 +1490,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,
@@ -1430,6 +1542,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,
@@ -1541,6 +1654,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,
@@ -1588,6 +1702,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,
@@ -1652,6 +1767,37 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_container_requests_never_fall_back_to_the_host_or_a_prepared_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shell = ShellRunner {
+            workdir: dir.path().to_owned(),
+            ..runner()
+        };
+        let mut task = command("container", "touch executed; echo '{}'", &[]);
+        task.execution = Some(crate::plan::ir::execution::Execution::Container {
+            working_dir: None,
+            resources: Some(
+                serde_json::from_value(serde_json::json!({"requests":{"cpu_millis":500}})).unwrap(),
+            ),
+            image: "alpine:3.21".to_owned().try_into().unwrap(),
+        });
+        for isolated in [false, true] {
+            task.isolation = isolated.then_some(crate::plan::ir::Isolation::Worktree);
+            let attempt = if isolated {
+                shell.run_in_prepared_worktree(&task, &BTreeMap::new(), None, None)
+            } else {
+                shell.run(&task, 1, &BTreeMap::new(), None)
+            };
+            assert!(
+                matches!(attempt.outcome, AttemptOutcome::Fail { .. }),
+                "{:?}",
+                attempt.outcome
+            );
+            assert!(!dir.path().join("executed").exists());
+        }
+    }
+
+    #[test]
     fn end_to_end_tournament_with_real_processes() {
         // The wide shape: two proposers (scripted agents), two real measures, one fold.
         // Scores are computed by the measure commands, not injected by the test.
@@ -1670,6 +1816,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,
@@ -1705,6 +1852,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,
@@ -2049,5 +2197,76 @@ mod tests {
         let output = r.output.as_ref().unwrap();
         assert_eq!(output["pass"], true);
         assert_eq!(output["logs"][0], "job-a.log");
+    }
+    #[test]
+    fn exec_arguments_stay_literal_and_run_in_the_selected_workspace_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("app")).unwrap();
+        let script = dir.path().join("app/tool");
+        std::fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$1\" > received\nprintf '%s\\n' '{\"pass\":true,\"score\":7}'\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let literal = "$(touch escaped) a b ; $HOME";
+        for kind in ["command", "evaluate"] {
+            let task: Task = serde_json::from_value(serde_json::json!({
+                "name":"run", "kind":kind,
+                "command":{"executable":"./tool","args":[literal]},
+                "execution":{"kind":"process","working_dir":"app"}
+            }))
+            .unwrap();
+            let mut shell = ShellRunner {
+                workdir: dir.path().to_owned(),
+                ..runner()
+            };
+            let attempt = shell.run(&task, 1, &BTreeMap::new(), None);
+            assert!(
+                matches!(attempt.outcome, AttemptOutcome::Pass(_)),
+                "{:?}",
+                attempt.outcome
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("app/received")).unwrap(),
+                format!("{literal}\n")
+            );
+            assert!(!dir.path().join("app/escaped").exists());
+            assert!(!dir.path().join("received").exists());
+        }
+    }
+
+    #[test]
+    fn working_directory_escapes_and_unsupported_resources_fail_before_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("escape")).unwrap();
+        std::fs::write(dir.path().join("file"), "not a directory").unwrap();
+        for execution in [
+            serde_json::json!({"kind":"process","working_dir":"escape"}),
+            serde_json::json!({"kind":"process","working_dir":"missing"}),
+            serde_json::json!({"kind":"process","working_dir":"file"}),
+            serde_json::json!({"kind":"process","resources":{"limits":{"memory_mib":256}}}),
+            serde_json::json!({"kind":"process","resources":{"requests":{"cpu_millis":500}}}),
+        ] {
+            let mut task = command("refuse", "touch executed; echo '{}'", &[]);
+            task.execution = Some(serde_json::from_value(execution).unwrap());
+            let mut shell = ShellRunner {
+                workdir: dir.path().to_owned(),
+                ..runner()
+            };
+            for isolated in [false, true] {
+                task.isolation = isolated.then_some(crate::plan::ir::Isolation::Worktree);
+                let attempt = if isolated {
+                    shell.run_in_prepared_worktree(&task, &BTreeMap::new(), None, None)
+                } else {
+                    shell.run(&task, 1, &BTreeMap::new(), None)
+                };
+                assert!(
+                    matches!(attempt.outcome, AttemptOutcome::Fail { .. }),
+                    "{:?}",
+                    attempt.outcome
+                );
+                assert!(!dir.path().join("executed").exists());
+                assert!(!outside.path().join("executed").exists());
+            }
+        }
     }
 }

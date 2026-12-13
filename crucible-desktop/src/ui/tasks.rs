@@ -5,17 +5,17 @@ mod rounds;
 
 use crucible_contract::session::{BlockedReasonKind, TaskStatus, TransportCause};
 use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Spinner};
+use rune_kit::{Button, ButtonVariant, ControlSize};
 use rune_theme_opencode::icons as oc;
 use serde_json::Value;
 
+use crate::App;
 use crate::live::calls::{self, Jump, LiveCall};
 use crate::logline::{Activity, LogLine, activity};
 use crate::session::{InstanceCounts, LinkView, Outcome, TaskState, TaskView};
 use crate::ui::tasks::expanded::expanded;
 use crate::ui::tasks::rounds::{round_of, round_spend, round_strip};
-use crate::ui::{Paint, Tone, flag, fx, meter, pulsing, tag};
-use crate::{App, gfx};
+use crate::ui::{Paint, Tone, flag, meter, tag, working};
 
 const LINK_CHIPS: usize = 4;
 
@@ -61,13 +61,18 @@ pub(crate) fn task_list(
     }
     let rerunnable = app.rerunnable().is_some();
     let editable = app.shown_preview().is_some_and(|p| p.source.is_some());
-    for task in tasks {
+    for task in ordered_tasks(tasks) {
+        if tasks.iter().any(|parent| {
+            parent.is_block()
+                && parent.name != task.name
+                && crate::session::within(&task.name, &parent.name)
+                && app.run.folded.contains(&parent.name)
+        }) {
+            continue;
+        }
         let open = app.run.expanded.as_deref() == Some(task.name.as_str());
         let rerun = rerunnable && !task.state().is_running();
-        let link = open
-            .then(|| app.link_here(Some(&task.name)))
-            .flatten()
-            .map(|link| link.url());
+        let link = open.then(|| app.share_url(Some(&task.name))).flatten();
         let shown = Shown {
             open,
             rerun,
@@ -78,6 +83,95 @@ pub(crate) fn task_list(
         list = list.child(card(task, tasks, &activity(log, &task.name), shown, p));
     }
     list
+}
+
+pub(crate) fn execution_table(task: &TaskView, p: &Paint) -> El {
+    let mut table = col()
+        .w_full()
+        .gap(4.0)
+        .key(format!("executions-{}", task.name));
+    if task.executions.is_empty() {
+        return table;
+    }
+    table = table.child(
+        text("Executions · status · time · spend · output")
+            .font(p.k.ty.small)
+            .color(p.c.text_muted),
+    );
+    for execution in &task.executions {
+        let path = execution.key.clone();
+        let ancestors: Vec<_> = task
+            .name
+            .match_indices('/')
+            .map(|(at, _)| &task.name[..at])
+            .collect();
+        let blocks = crucible_contract::path::Blocks::of(ancestors);
+        let scope = if task.is_block() {
+            path.clone()
+        } else {
+            blocks
+                .parse(&path)
+                .ok()
+                .and_then(|path| path.parent())
+                .map_or_else(|| path.clone(), |parent| parent.to_string())
+        };
+        let selected = task.name.clone();
+        let result = execution.result.as_ref();
+        let timing = result.map_or_else(
+            || "—".to_owned(),
+            |r| format!("{:.2}s · ${:.4}", r.secs, r.cost_usd),
+        );
+        let output = result
+            .and_then(|r| r.output.as_ref())
+            .map(output_preview)
+            .unwrap_or_default();
+        let reason = task
+            .loop_stops
+            .get(&execution.key)
+            .map_or("", |reason| reason.label());
+        table = table.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(button(&path.clone(), p, move |app: &mut App| {
+                    app.select_execution(Some(scope.clone()));
+                    app.run.expanded = Some(selected.clone());
+                }))
+                .child(
+                    text(format!("{} · {timing} {reason}", execution.state().label()))
+                        .font(p.k.ty.small)
+                        .color(p.c.text_muted),
+                )
+                .child(
+                    text(output)
+                        .font(p.mono(10.5, 400.0))
+                        .color(p.c.text_base)
+                        .grow(1.0)
+                        .truncate()
+                        .selectable(true),
+                ),
+        );
+    }
+    table
+}
+
+fn output_preview(value: &Value) -> String {
+    let brief = |value: &Value| match value {
+        Value::String(value) => value.chars().take(64).collect(),
+        Value::Array(items) => format!("[{} items]", items.len()),
+        Value::Object(fields) => format!("{{{} fields}}", fields.len()),
+        _ => value.to_string(),
+    };
+    match value.as_object() {
+        Some(fields) => fields
+            .iter()
+            .take(6)
+            .map(|(key, value)| format!("{key}: {}", brief(value)))
+            .collect::<Vec<_>>()
+            .join(" · "),
+        None => brief(value),
+    }
 }
 
 /// How a card shows: open or not, and what its open panel offers.
@@ -103,13 +197,59 @@ fn card(task: &TaskView, tasks: &[TaskView], activity: &Activity, shown: Shown, 
     let name = task.name.clone();
 
     let mut title = row().w_full().gap(8.0).center_y().child(
-        text(task.name.clone())
+        text(task.short_name().to_string())
             .font(p.mono(12.5, 500.0))
             .color(p.c.text_base)
             .shrink()
             .truncate(),
     );
-    if task.is_fanout() {
+    if let Some(phase) = task.phase {
+        title = title.child(tag(phase, p));
+    }
+    if task.loop_stops.len() == 1
+        && let Some(reason) = task.loop_stops.values().next()
+    {
+        title = title.child(tag(reason.label(), p));
+    }
+    if task.section == "catch" {
+        title = title.child(flag("catch", Tone::Warning, None, p));
+    } else if task.section == "ensure" {
+        title = title.child(tag("ensure", p));
+    }
+    if task.is_block() {
+        let block = task.name.clone();
+        title = title.child(
+            Button::new("Fold / unfold")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |app: &mut App, tx: &mut rune::Tx| {
+                    app.hold_graph_view(tx);
+                    app.toggle_folded(&block);
+                })
+                .build(p.k),
+        );
+        title = title.child(tag("block", p));
+        if let Some(loop_label) = task.loop_label(task.rounds.last().map(|r| r.n)) {
+            title = title.child(tag(&format!("loop {loop_label}"), p));
+        }
+        if task.is_fanout() {
+            let total = if !task.instances.is_empty() {
+                task.instances.len()
+            } else if !task.over_items.is_empty() {
+                task.over_items.len()
+            } else {
+                task.repeat.map_or(0, |r| usize::try_from(r).unwrap_or(0))
+            };
+            title = title.child(tag(
+                &if total > 0 {
+                    format!("\u{d7}{total}")
+                } else {
+                    "fan-out".to_string()
+                },
+                p,
+            ));
+        }
+    } else if task.is_fanout() {
         let total = task.instances.len();
         title = title.child(tag(
             &if total > 0 {
@@ -175,7 +315,7 @@ fn card(task: &TaskView, tasks: &[TaskView], activity: &Activity, shown: Shown, 
         body = body.child(expanded(task, tasks, rerun, editable, link, target, p));
     }
 
-    row()
+    let card = row()
         .key(format!("task-{}", task.name))
         .role("listitem")
         .label(format!("{} \u{2014} {}", task.name, state_label(state)))
@@ -197,14 +337,63 @@ fn card(task: &TaskView, tasks: &[TaskView], activity: &Activity, shown: Shown, 
         .press(p.c.pressed)
         .focusable(true)
         .on_press(move |app: &mut App| app.toggle_task(&name))
-        .children(state.is_running().then(|| {
-            fx(gfx::SHIMMER, gfx::data(p.live, p.tune.shimmer), 0.0).radius(p.k.radius.lg)
-        }))
         .child(row().size(16.0, 18.0).center().child(state_mark(state, p)))
-        .child(body.grow(1.0).min_w(0.0))
+        .child(body.grow(1.0).min_w(0.0));
+    let depth = task.depth();
+    if depth == 0 {
+        return card;
+    }
+    let indent = f32::from(u16::try_from(depth).unwrap_or(u16::MAX)) * 16.0;
+    row()
+        .key(format!("nested-{}", task.name))
+        .w_full()
+        .pl(indent)
+        .gap(8.0)
+        .child(el().w(2.0).h_full().radius(1.0).fill(p.c.border_base))
+        .child(card.grow(1.0).min_w(0.0))
 }
 
-/// The task's state as an icon: a ring while pending, a spinner while running, then a check, a
+fn ordered_tasks(tasks: &[TaskView]) -> Vec<&TaskView> {
+    let mut out = Vec::with_capacity(tasks.len());
+    let mut visited = vec![false; tasks.len()];
+    for (i, task) in tasks.iter().enumerate() {
+        if task.parent.is_empty() || !tasks.iter().any(|t| t.name == task.parent) {
+            push_tree(tasks, i, &mut visited, &mut out);
+        }
+    }
+    for (i, task) in tasks.iter().enumerate() {
+        if !visited[i] {
+            out.push(task);
+        }
+    }
+    out
+}
+
+fn push_tree<'a>(
+    tasks: &'a [TaskView],
+    i: usize,
+    visited: &mut [bool],
+    out: &mut Vec<&'a TaskView>,
+) {
+    if visited[i] {
+        return;
+    }
+    visited[i] = true;
+    let task = &tasks[i];
+    out.push(task);
+    if !task.is_block() {
+        return;
+    }
+    for section in ["", "task", "catch", "ensure"] {
+        for (c, child) in tasks.iter().enumerate() {
+            if child.parent == task.name && child.section == section {
+                push_tree(tasks, c, visited, out);
+            }
+        }
+    }
+}
+
+/// The task's state as an icon: a ring while pending, a turning arc while running, then a check, a
 /// cross or a ban sign.
 pub(crate) fn state_mark(state: TaskState, p: &Paint) -> El {
     let glyph = |g, ink| icon(g, 16.0).color(ink);
@@ -213,12 +402,7 @@ pub(crate) fn state_mark(state: TaskState, p: &Paint) -> El {
             .size(12.0, 12.0)
             .radius(6.0)
             .border(1.0, p.c.text_faint),
-        TaskState::Running(_) => pulsing(
-            p,
-            Spinner::new().size(14.0).color(p.live).build(p.k),
-            p.live,
-            16.0,
-        ),
+        TaskState::Running(_) => working(p, 14.0),
         TaskState::Settled(status) => match status {
             TaskStatus::Pass => glyph(&oc::CIRCLE_CHECK, p.pass),
             TaskStatus::Skipped | TaskStatus::NotTaken => {
@@ -255,7 +439,6 @@ fn streamed_card(name: &str, p: &Paint) -> El {
         .radius(p.k.radius.lg)
         .fill(p.c.layer_01)
         .border(p.hair, p.c.border_muted)
-        .child(fx(gfx::SHIMMER, gfx::data(p.live, p.tune.shimmer), 0.0).radius(p.k.radius.lg))
         .child(
             row()
                 .size(16.0, 18.0)
@@ -383,8 +566,10 @@ fn stopped_why(result: &Outcome) -> Option<String> {
             BlockedReasonKind::RequiredTaskFailed => "a required task failed",
             BlockedReasonKind::BudgetCeiling => "the budget ran out",
             BlockedReasonKind::WallClockCeiling => "the time cap ran out",
+            BlockedReasonKind::DispatchCeiling => "the dispatch cap ran out",
             BlockedReasonKind::DependencyDidNotPass => "a dependency did not pass",
             BlockedReasonKind::StagingRefused => "staging was refused",
+            BlockedReasonKind::Unknown => "a reason this build does not know",
         };
         return Some(match &blocked.task {
             Some(task) => format!("blocked: {reason} ({task})"),
@@ -500,7 +685,7 @@ fn link_chip(link: &LinkView, p: &Paint) -> El {
     row()
         .role("link")
         .label(format!("Open {}", link.url))
-        .h(20.0 * p.text)
+        .h(20.0 * p.k.text_scale())
         .px(8.0)
         .gap(5.0)
         .center_y()
@@ -531,29 +716,6 @@ fn provider_mark(provider: &str) -> String {
         "jira" => "JIRA".to_string(),
         other => other.to_uppercase(),
     }
-}
-
-pub(crate) fn fact_row(label: &str, value: String, p: &Paint) -> El {
-    row()
-        .w_full()
-        .gap(8.0)
-        .child(
-            text(label.to_string())
-                .font(p.k.ty.small)
-                .color(p.c.text_faint)
-                .w(58.0)
-                .pt(1.0),
-        )
-        .child(
-            text(value)
-                .font(p.mono(10.5, 400.0))
-                .color(p.c.text_base)
-                .grow(1.0)
-                .min_w(0.0)
-                .selectable(true)
-                .selection_color(p.k.selection())
-                .wrap(),
-        )
 }
 
 pub(crate) fn section(label: &str, p: &Paint) -> El {
@@ -591,7 +753,8 @@ pub(crate) fn count(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use crate::logline::LogLine;
-    use crate::ui::tasks::{count, duration, output_headline, streamed_tasks};
+    use crate::session::RunFold;
+    use crate::ui::tasks::{count, duration, ordered_tasks, output_headline, streamed_tasks};
     use serde_json::json;
 
     #[test]
@@ -649,5 +812,34 @@ mod tests {
         assert_eq!(duration(42.0), "42s");
         assert_eq!(duration(245.0), "4m 05s");
         assert_eq!(duration(7_380.0), "2h 03m");
+    }
+
+    #[test]
+    fn nested_tasks_order_under_their_parent_block_by_section() {
+        let mut fold = RunFold::default();
+        for line in include_str!("../../../crucible/tests/fixtures/blocks-session.jsonl").lines() {
+            fold.apply_line(line);
+        }
+        let names: Vec<&str> = ordered_tasks(&fold.tasks)
+            .into_iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "setup",
+                "search",
+                "search/step",
+                "trials",
+                "trials/build",
+                "trials/score",
+                "pick",
+                "ship",
+                "ship/submit",
+                "ship/wait",
+                "ship/diagnose",
+                "ship/cleanup",
+            ]
+        );
     }
 }

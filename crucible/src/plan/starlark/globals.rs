@@ -17,13 +17,16 @@ use starlark::values::{Heap, Value, ValueLike};
 use starlark_syntax::codemap::FileSpan;
 
 use crate::plan::ir::TaskName;
-use crate::plan::starlark as dsl;
 use crate::plan::starlark::call::{BudgetValue, EnumValue, ItemValue, ParamRefValue, TargetValue};
+use crate::plan::starlark::ctor::{assemble, constructor, validated};
+use crate::plan::starlark::error::{CompileError, MAX_NESTING_DEPTH};
+use crate::plan::starlark::state::{self as dsl, StateMissing};
 use crate::plan::starlark::targets;
 use crate::plan::starlark::values::{
-    AnswerRefValue, BoundValue, CONVERTED, CallFileValue, DeciderValue, EachValue, ExternalText,
-    OptionalValue, OthersValue, OutputRefValue, QuestionValue, SchemaValue, SendBackValue,
-    SessionValue, TaskDefaultsValue, TaskValue, WhenValue, WorkflowValue,
+    AnswerRefValue, BoundValue, BrokenTask, CONVERTED, CallFileValue, DeciderValue, EachValue,
+    ExternalText, LoopValue, OptionalValue, OthersValue, OutputRefValue, PoisonValue,
+    QuestionValue, SchemaValue, SendBackValue, SessionValue, TaskDefaultsValue, TaskValue,
+    WhenValue, WorkflowValue,
 };
 use crate::plan::workflow::{WorkflowCfg, WorkflowType};
 
@@ -40,6 +43,9 @@ const POSITIONAL: &[&str] = &[
 /// Constructors whose one positional argument binds to a named one.
 const LEADING: &[(&str, &str)] = &[
     ("each", "list"),
+    ("repeat", "times"),
+    ("loop", "again"),
+    ("block", "name"),
     ("send_back", "tasks"),
     ("at_least", "bound"),
     ("at_most", "bound"),
@@ -70,6 +76,14 @@ pub(crate) fn common(builder: &mut GlobalsBuilder) {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         dispatch("each", args, kwargs, eval)
+    }
+
+    fn repeat<'v>(
+        #[starlark(args)] args: UnpackTuple<Value<'v>>,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        dispatch("repeat", args, kwargs, eval)
     }
 
     fn others<'v>(
@@ -404,7 +418,7 @@ fn credential_declared(
         Some(serde_json::Value::String(name)) => state
             .context_mut()
             .call_credential(ctor, argument, name, wanted),
-        Some(_) => Err(dsl::CompileError::CallTargetInvalid {
+        Some(_) => Err(CompileError::CallTargetInvalid {
             detail: format!("{ctor}(): {argument} takes the name of a [[secret]]"),
         }),
     }
@@ -422,7 +436,7 @@ fn target_value<'v>(
             named.insert(slot.to_owned(), convert(*value)?);
         }
         _ => {
-            return Err(dsl::CompileError::PositionalArgument {
+            return Err(CompileError::PositionalArgument {
                 function: ctor.to_owned(),
             });
         }
@@ -494,17 +508,111 @@ pub(crate) fn scored(builder: &mut GlobalsBuilder) {
     }
 }
 
-fn dispatch<'v>(
+#[starlark_module]
+pub(crate) fn playbook(builder: &mut GlobalsBuilder) {
+    fn block<'v>(
+        #[starlark(args)] args: UnpackTuple<Value<'v>>,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        dispatch("block", args, kwargs, eval)
+    }
+
+    fn r#loop<'v>(
+        #[starlark(args)] args: UnpackTuple<Value<'v>>,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        dispatch("loop", args, kwargs, eval)
+    }
+}
+
+pub(crate) fn dispatch<'v>(
     function: &'static str,
     args: UnpackTuple<Value<'v>>,
     kwargs: SmallMap<String, Value<'v>>,
     eval: &mut Evaluator<'v, '_, '_>,
 ) -> starlark::Result<Value<'v>> {
     let (state, at) = compile_site(eval)?;
-    match call(function, args, kwargs, state, &at) {
-        Ok(value) => Ok(alloc(eval.heap(), value)),
-        Err(error) => Err(state.throw(error)),
+    let heap = eval.heap();
+    let broken = TASKS
+        .contains(&function)
+        .then(|| {
+            kwargs
+                .get("name")
+                .or_else(|| args.items.first())
+                .and_then(|value| value.unpack_str())
+        })
+        .flatten()
+        .and_then(|name| TaskName::declared(name).ok());
+    let written: Vec<TaskName> = kwargs
+        .get("depends_on")
+        .and_then(|listed| ListRef::from_value(*listed))
+        .map(|listed| listed.iter().filter_map(task_named).collect())
+        .unwrap_or_default();
+    let failed = |heap: Heap<'v>| match broken.clone() {
+        Some(name) => {
+            state.sketch_broken(&name, written.clone());
+            heap.alloc(BrokenTask(name))
+        }
+        None => heap.alloc(PoisonValue),
+    };
+    let follows_an_error = args
+        .items
+        .iter()
+        .chain(kwargs.values())
+        .any(|value| tainted(*value, 0))
+        || (ENDS.contains(&function) && state.has_errors());
+    if follows_an_error {
+        return Ok(failed(heap));
     }
+    match call(function, args, kwargs, state, &at) {
+        Ok(value) => Ok(alloc(heap, value)),
+        Err(error) => {
+            if let Some(name) = &broken {
+                state.mark_broken(name, error.message());
+            }
+            state.record(error);
+            Ok(failed(heap))
+        }
+    }
+}
+
+fn task_named(entry: Value<'_>) -> Option<TaskName> {
+    if let Some(task) = TaskValue::from_value(entry) {
+        return Some(task.0.name.clone());
+    }
+    if let Some(broken) = BrokenTask::from_value(entry) {
+        return Some(broken.0.clone());
+    }
+    OptionalValue::from_value(entry).map(|optional| optional.0.clone())
+}
+
+const TASKS: &[&str] = &[
+    "agent", "skill", "command", "evaluate", "route", "report", "call", "watch", "top_k", "block",
+    "propose", "apply", "measure", "grade", "decide",
+];
+
+const ENDS: &[&str] = &["workflow", "default_autoresearch"];
+
+fn tainted(value: Value<'_>, depth: usize) -> bool {
+    if depth > MAX_NESTING_DEPTH {
+        return false;
+    }
+    if PoisonValue::from_value(value).is_some() {
+        return true;
+    }
+    let inside = |value: Value<'_>| tainted(value, depth + 1);
+    if let Some(list) = ListRef::from_value(value) {
+        return list.iter().any(inside);
+    }
+    if let Some(tuple) = TupleRef::from_value(value) {
+        return tuple.iter().any(inside);
+    }
+    if let Some(dict) = DictRef::from_value(value) {
+        return dict.iter().any(|(key, value)| inside(key) || inside(value));
+    }
+    false
 }
 
 /// The compile state on the evaluator, and the call being evaluated.
@@ -516,7 +624,7 @@ fn compile_site<'a>(
         .and_then(|extra| extra.downcast_ref::<dsl::CompileState>())
     else {
         return Err(starlark::Error::new_native(anyhow::Error::new(
-            dsl::StateMissing,
+            StateMissing,
         )));
     };
     let at = eval
@@ -526,10 +634,10 @@ fn compile_site<'a>(
 }
 
 /// Attach the call site to an error that does not already carry a location.
-fn located(at: &FileSpan, error: dsl::CompileError) -> dsl::CompileError {
+fn located(at: &FileSpan, error: CompileError) -> CompileError {
     match error {
-        located @ dsl::CompileError::At { .. } => located,
-        error => dsl::CompileError::At {
+        located @ CompileError::At { .. } => located,
+        error => CompileError::At {
             at: at.clone(),
             inner: Box::new(error),
         },
@@ -547,7 +655,7 @@ fn call<'v>(
         let one_positional = || {
             located(
                 at,
-                dsl::CompileError::NotOnePositional {
+                CompileError::NotOnePositional {
                     function: function.to_owned(),
                 },
             )
@@ -569,7 +677,7 @@ fn call<'v>(
             ("optional", dsl::Value::Task(task)) => Ok(dsl::Value::Optional(task.name)),
             ("optional", dsl::Value::String(name)) => Ok(dsl::Value::Optional(TaskName(name))),
             ("workflow", dsl::Value::List(tasks)) => dsl::task_list("workflow", tasks)
-                .and_then(|tasks| dsl::assemble(tasks, Default::default(), state))
+                .and_then(|tasks| assemble(tasks, Default::default(), state))
                 .and_then(|tasks| {
                     let workflow = WorkflowCfg {
                         workflow_type: WorkflowType::Autoresearch,
@@ -583,15 +691,14 @@ fn call<'v>(
                         servers: Vec::new(),
                         history_record: None,
                     };
-                    workflow.validate()?;
-                    Ok(dsl::Value::Workflow(workflow))
+                    validated(workflow, state)
                 }),
             ("default_autoresearch", dsl::Value::List(tasks)) => {
                 dsl::task_list("default_autoresearch", tasks)
                     .and_then(dsl::default_autoresearch)
                     .map(dsl::Value::Workflow)
             }
-            _ => Err(dsl::CompileError::WrongPositionalType {
+            _ => Err(CompileError::WrongPositionalType {
                 function: function.to_owned(),
             }),
         };
@@ -607,7 +714,7 @@ fn call<'v>(
         _ => {
             return Err(located(
                 at,
-                dsl::CompileError::PositionalArgument {
+                CompileError::PositionalArgument {
                     function: function.to_owned(),
                 },
             ));
@@ -626,7 +733,7 @@ fn call<'v>(
         .chain(leading.map(|(argument, value)| Ok((argument.to_owned(), convert(value)?))))
         .collect::<dsl::Result<BTreeMap<String, dsl::Value>>>()
         .map_err(|error| located(at, error))?;
-    dsl::constructor(function, named, state, at).map_err(|error| located(at, error))
+    constructor(function, named, state, at).map_err(|error| located(at, error))
 }
 
 /// A starlark argument as the constructor tables see it. Anything outside the DSL's own value
@@ -645,7 +752,7 @@ fn convert_ordered(value: Value<'_>) -> dsl::Result<dsl::Value> {
     dict.iter()
         .map(|(key, value)| match key.unpack_str() {
             Some(key) => Ok((plain(key)?, convert_at(value, 1)?)),
-            None => Err(dsl::CompileError::DictKeyNotString),
+            None => Err(CompileError::DictKeyNotString),
         })
         .collect::<dsl::Result<Vec<_>>>()
         .map(dsl::Value::Ordered)
@@ -659,8 +766,8 @@ fn convert_ordered(value: Value<'_>) -> dsl::Result<dsl::Value> {
 /// satisfied. A value deeper than [`dsl::MAX_NESTING_DEPTH`] has no legitimate origin, since a
 /// source may not nest that far either.
 fn convert_at(value: Value<'_>, depth: usize) -> dsl::Result<dsl::Value> {
-    if depth > dsl::MAX_NESTING_DEPTH {
-        return Err(dsl::CompileError::ValueTooDeep { depth });
+    if depth > MAX_NESTING_DEPTH {
+        return Err(CompileError::ValueTooDeep { depth });
     }
     if value.is_none() {
         return Ok(dsl::Value::None);
@@ -672,7 +779,7 @@ fn convert_at(value: Value<'_>, depth: usize) -> dsl::Result<dsl::Value> {
         return Ok(dsl::Value::Int(integer));
     }
     if value.get_type() == "int" {
-        return Err(dsl::CompileError::IntegerTooWide);
+        return Err(CompileError::IntegerTooWide);
     }
     if let Some(float) = value.downcast_ref::<StarlarkFloat>() {
         return Ok(dsl::Value::Float(float.0));
@@ -701,7 +808,7 @@ fn convert_at(value: Value<'_>, depth: usize) -> dsl::Result<dsl::Value> {
             .iter()
             .map(|(key, value)| match key.unpack_str() {
                 Some(key) => Ok((plain(key)?, convert_at(value, depth + 1)?)),
-                None => Err(dsl::CompileError::DictKeyNotString),
+                None => Err(CompileError::DictKeyNotString),
             })
             .collect::<dsl::Result<BTreeMap<String, dsl::Value>>>()
             .map(dsl::Value::Map);
@@ -714,6 +821,9 @@ fn convert_at(value: Value<'_>, depth: usize) -> dsl::Result<dsl::Value> {
     }
     if let Some(task) = TaskValue::from_value(value) {
         return Ok(dsl::Value::Task(Box::new(task.0.clone())));
+    }
+    if let Some(broken) = BrokenTask::from_value(value) {
+        return Ok(dsl::Value::Task(Box::new(dsl::placeholder(&broken.0))));
     }
     if let Some(output) = OutputRefValue::from_value(value) {
         return output.resolve().map(dsl::Value::Output);
@@ -741,6 +851,9 @@ fn convert_at(value: Value<'_>, depth: usize) -> dsl::Result<dsl::Value> {
     }
     if let Some(each) = EachValue::from_value(value) {
         return Ok(dsl::Value::Each(each.0.clone()));
+    }
+    if let Some(looping) = LoopValue::from_value(value) {
+        return Ok(dsl::Value::Loop(looping.0.clone()));
     }
     if let Some(send_back) = SendBackValue::from_value(value) {
         return Ok(dsl::Value::SendBack(send_back.0.clone()));
@@ -783,7 +896,7 @@ fn convert_at(value: Value<'_>, depth: usize) -> dsl::Result<dsl::Value> {
 /// into [`CONVERTED`] placeholders.
 fn plain(text: &str) -> dsl::Result<String> {
     if text.contains(CONVERTED) {
-        return Err(dsl::CompileError::ExternalConverted);
+        return Err(CompileError::ExternalConverted);
     }
     Ok(text.to_owned())
 }
@@ -796,7 +909,7 @@ fn alloc<'v>(heap: Heap<'v>, value: dsl::Value) -> Value<'v> {
 /// past the bound means the tables themselves built one and the list is truncated rather than
 /// the process aborted.
 fn alloc_at<'v>(heap: Heap<'v>, value: dsl::Value, depth: usize) -> Value<'v> {
-    if depth > dsl::MAX_NESTING_DEPTH {
+    if depth > MAX_NESTING_DEPTH {
         return Value::new_none();
     }
     match value {
@@ -834,6 +947,7 @@ fn alloc_at<'v>(heap: Heap<'v>, value: dsl::Value, depth: usize) -> Value<'v> {
         dsl::Value::Optional(name) => heap.alloc(OptionalValue(name)),
         dsl::Value::When(when) => heap.alloc(WhenValue(when)),
         dsl::Value::Each(each) => heap.alloc(EachValue(each)),
+        dsl::Value::Loop(looping) => heap.alloc(LoopValue(looping)),
         dsl::Value::SendBack(revise) => heap.alloc(SendBackValue(revise)),
         dsl::Value::Bound(bound) => heap.alloc(BoundValue(bound)),
         dsl::Value::Decider(decider) => heap.alloc(DeciderValue(decider)),
@@ -844,5 +958,6 @@ fn alloc_at<'v>(heap: Heap<'v>, value: dsl::Value, depth: usize) -> Value<'v> {
         dsl::Value::Item => heap.alloc(ItemValue),
         dsl::Value::Budget(budget) => heap.alloc(BudgetValue(budget)),
         dsl::Value::Target(built) => heap.alloc(TargetValue(built)),
+        dsl::Value::Poison => heap.alloc(PoisonValue),
     }
 }

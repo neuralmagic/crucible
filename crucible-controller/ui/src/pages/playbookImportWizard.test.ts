@@ -94,6 +94,7 @@ function row(overrides: Partial<PackImportDto> = {}): PackImportDto {
     created_at: '2026-08-23T00:00:00Z',
     resolved_by: null,
     resolved_at: null,
+    actions: ['read', 'update', 'approve'],
     ...overrides,
   };
 }
@@ -101,6 +102,7 @@ function row(overrides: Partial<PackImportDto> = {}): PackImportDto {
 function playbook(overrides: Partial<PlaybookDto> = {}): PlaybookDto {
   return {
     id: 'survey',
+    tags: [],
     description: 'reads a paper',
     owner: 'user:alice',
     actions: ['read', 'launch'],

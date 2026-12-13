@@ -113,6 +113,7 @@ impl From<DraftOrigin> for DraftOriginDto {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PlaybookDraftDto {
     pub id: String,
+    pub tags: Vec<String>,
     pub description: String,
     /// What this draft is based on; null when it started from the skeleton.
     pub origin: Option<DraftOriginDto>,
@@ -142,6 +143,7 @@ impl PlaybookDraftDto {
     fn new(s: DraftSummary, actions: Vec<crate::authz::action::Verb>) -> Self {
         let DraftRow {
             id,
+            tags,
             description,
             origin,
             graduation_repo,
@@ -156,6 +158,7 @@ impl PlaybookDraftDto {
         } = s.draft;
         PlaybookDraftDto {
             id,
+            tags,
             description,
             origin: origin.map(DraftOriginDto::from),
             graduation_repo,
@@ -184,7 +187,11 @@ dto! {
         pub tree_digest: Option<String> = v.tree_digest.as_ref().map(|t| t.to_string()),
         /// Null when this save did not compile.
         pub schema_digest: Option<String>,
-        pub diagnostics: i64 = v.diagnostics.len() as i64,
+        pub diagnostics: i64 = v
+            .diagnostics
+            .iter()
+            .filter(|d| d.kind != crate::playbooks::drafts::DiagnosticKind::Warning)
+            .count() as i64,
         pub core_rev: String,
         pub created_by: Option<String>,
         pub created_at: String,
@@ -446,7 +453,7 @@ pub(crate) async fn create_playbook_draft(
 /// The draft `id` names, decided for `verb` against its owner; a caller who may not read it is
 /// told it does not exist.
 #[allow(clippy::result_large_err)]
-async fn readable_draft(
+pub(crate) async fn readable_draft(
     state: &ApiState,
     caller: &crate::authz::Caller,
     id: &str,
@@ -566,7 +573,12 @@ pub(crate) async fn get_playbook_draft(
     let summary = DraftSummary {
         latest_version: latest.map_or(0, |v| v.version),
         compiles: latest.is_some_and(|v| v.schema_digest.is_some()),
-        diagnostics: latest.map_or(0, |v| v.diagnostics.len()),
+        diagnostics: latest.map_or(0, |v| {
+            v.diagnostics
+                .iter()
+                .filter(|d| d.kind != crate::playbooks::drafts::DiagnosticKind::Warning)
+                .count()
+        }),
         draft,
     };
     let git_url = match state.public_url.as_deref() {
@@ -1612,11 +1624,18 @@ pub(crate) async fn launch_playbook_draft(
         Ok(v) => v,
         Err(refusal) => return refusal,
     };
-    let rerun =
-        match crate::runs::api::rerun::admit_launch(&state, &id, true, body.rerun.as_ref()).await {
-            Ok(rerun) => rerun,
-            Err(refusal) => return refusal.into_response(),
-        };
+    let rerun = match crate::runs::api::rerun::admit_launch(
+        &state,
+        &id,
+        true,
+        body.rerun.as_ref(),
+        &authorized.params,
+    )
+    .await
+    {
+        Ok(rerun) => rerun,
+        Err(refusal) => return refusal.into_response(),
+    };
     let actor = saver.actor.as_deref();
     let owner = caller.subject_principal().map(|p| p.to_string());
     let dispatch_target = saver.dispatch_target.clone();

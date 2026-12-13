@@ -106,6 +106,11 @@ pub fn render(profile: &DeployProfile, opts: &RenderOpts, target: &KueueTarget) 
         )?;
     }
     push("ServiceAccount", yaml(&service_account(cfg)))?;
+    if cfg.tls {
+        for (what, obj) in cert_manager_objects(cfg) {
+            push(what, yaml(&obj))?;
+        }
+    }
     push(
         "Deployment",
         yaml(&deployment(
@@ -320,6 +325,17 @@ fn args(
             cfg.allowlist_profile.as_str().to_string(),
         ]);
     }
+    for secret in &cfg.secrets {
+        args.extend(["--env-secret".to_string(), secret.to_string()]);
+    }
+    if cfg.tls {
+        args.extend([
+            "--tls-cert".to_string(),
+            format!("{}/tls.crt", KueueCfg::TLS_MOUNT_DIR),
+            "--tls-key".to_string(),
+            format!("{}/tls.key", KueueCfg::TLS_MOUNT_DIR),
+        ]);
+    }
     if jwks.scheme() == "http" {
         args.push("--insecure-jwks-http".to_string());
     }
@@ -339,6 +355,7 @@ fn deployment(
         http_get: Some(core::HTTPGetAction {
             path: Some("/healthz".to_string()),
             port: IntOrString::String(PORT_NAME.to_string()),
+            scheme: cfg.tls.then(|| "HTTPS".to_string()),
             ..Default::default()
         }),
         initial_delay_seconds: Some(initial),
@@ -388,6 +405,14 @@ fn deployment(
             }),
             ..Default::default()
         }),
+        volume_mounts: cfg.tls.then(|| {
+            vec![core::VolumeMount {
+                name: "tls".to_string(),
+                mount_path: KueueCfg::TLS_MOUNT_DIR.to_string(),
+                read_only: Some(true),
+                ..Default::default()
+            }]
+        }),
         ..Default::default()
     };
     Ok(apps::Deployment {
@@ -409,6 +434,16 @@ fn deployment(
                         name: pull_secret.to_string(),
                     }]),
                     containers: vec![container],
+                    volumes: cfg.tls.then(|| {
+                        vec![core::Volume {
+                            name: "tls".to_string(),
+                            secret: Some(core::SecretVolumeSource {
+                                secret_name: Some(KueueCfg::TLS_SECRET_NAME.to_string()),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }]
+                    }),
                     affinity,
                     ..Default::default()
                 }),
@@ -417,6 +452,87 @@ fn deployment(
         }),
         ..Default::default()
     })
+}
+
+fn cert_manager_objects(cfg: &KueueCfg) -> Vec<(&'static str, serde_json::Value)> {
+    let ns = cfg.namespace.as_str();
+    let short_host = format!("{}.{}.svc", KueueCfg::SERVICE_NAME, ns);
+    let full_host = cfg.service_host();
+    vec![
+        (
+            "self-signed Issuer",
+            serde_json::json!({
+                "apiVersion": "cert-manager.io/v1",
+                "kind": "Issuer",
+                "metadata": {
+                    "name": "crucible-kueue-selfsigned",
+                    "namespace": ns,
+                    "labels": labels(),
+                },
+                "spec": { "selfSigned": {} },
+            }),
+        ),
+        (
+            "CA Certificate",
+            serde_json::json!({
+                "apiVersion": "cert-manager.io/v1",
+                "kind": "Certificate",
+                "metadata": {
+                    "name": KueueCfg::TLS_CA_SECRET_NAME,
+                    "namespace": ns,
+                    "labels": labels(),
+                },
+                "spec": {
+                    "isCA": true,
+                    "commonName": KueueCfg::TLS_CA_SECRET_NAME,
+                    "secretName": KueueCfg::TLS_CA_SECRET_NAME,
+                    "privateKey": { "algorithm": "ECDSA", "size": 256 },
+                    "issuerRef": {
+                        "name": "crucible-kueue-selfsigned",
+                        "kind": "Issuer",
+                        "group": "cert-manager.io",
+                    },
+                },
+            }),
+        ),
+        (
+            "CA Issuer",
+            serde_json::json!({
+                "apiVersion": "cert-manager.io/v1",
+                "kind": "Issuer",
+                "metadata": {
+                    "name": KueueCfg::TLS_CA_SECRET_NAME,
+                    "namespace": ns,
+                    "labels": labels(),
+                },
+                "spec": {
+                    "ca": { "secretName": KueueCfg::TLS_CA_SECRET_NAME },
+                },
+            }),
+        ),
+        (
+            "TLS Certificate",
+            serde_json::json!({
+                "apiVersion": "cert-manager.io/v1",
+                "kind": "Certificate",
+                "metadata": {
+                    "name": KueueCfg::TLS_SECRET_NAME,
+                    "namespace": ns,
+                    "labels": labels(),
+                },
+                "spec": {
+                    "secretName": KueueCfg::TLS_SECRET_NAME,
+                    "dnsNames": [short_host, full_host],
+                    "privateKey": { "algorithm": "ECDSA", "size": 256 },
+                    "issuerRef": {
+                        "name": KueueCfg::TLS_CA_SECRET_NAME,
+                        "kind": "Issuer",
+                        "group": "cert-manager.io",
+                    },
+                },
+            }),
+        ),
+    ]
 }
 
 fn service(cfg: &KueueCfg) -> core::Service {
@@ -441,6 +557,8 @@ const KUEUE_GROUP: &str = "kueue.x-k8s.io";
 /// The label the Red Hat build of Kueue manages a namespace's workloads under.
 const KUEUE_MANAGED_LABEL: &str = "kueue.openshift.io/managed";
 const VISIBILITY_GROUP: &str = "visibility.kueue.x-k8s.io";
+const ENVIRONMENT_GROUP: &str = "llm.redhat.com";
+const ENVIRONMENTS: &str = "llmworkloadenvironments";
 const WORKLOAD_VERBS: &[&str] = &["create", "get", "list", "patch", "delete"];
 
 /// Cluster-scoped reads (queue capacity and hardware are cluster facts) and the reviews that
@@ -459,6 +577,18 @@ fn cluster_role(authz: KubeAuthz) -> rbac::ClusterRole {
             &["create"],
         ),
     ];
+    if cfg!(feature = "kueue-environments") {
+        rules.push(rule(
+            &[KUEUE_GROUP],
+            &["localqueues", "workloads"],
+            &["get", "list"],
+        ));
+        rules.push(rule(
+            &[VISIBILITY_GROUP],
+            &["localqueues/pendingworkloads"],
+            &["get", "list"],
+        ));
+    }
     if authz == KubeAuthz::Openshift {
         rules.push(rule(&["user.openshift.io"], &["groups"], &["list"]));
     }
@@ -511,8 +641,17 @@ fn workload_cluster_role(cfg: &KueueCfg) -> rbac::ClusterRole {
                 ),
                 rule(&[""], &["pods", "pods/log", "events"], &["get", "list"]),
                 rule(&[""], &["services"], &["get", "create"]),
+                rule(
+                    &["networking.k8s.io"],
+                    &["networkpolicies"],
+                    &["get", "create"],
+                ),
             ]
             .into_iter()
+            .chain(environment_rule(&["create", "get", "list", "delete"]))
+            .chain(
+                cfg!(feature = "kueue-environments").then(|| rule(&[""], &["secrets"], &["get"])),
+            )
             .chain(copies)
             .collect(),
         ),
@@ -529,10 +668,15 @@ fn workload_binding(cfg: &KueueCfg, namespace: &KubeName) -> rbac::RoleBinding {
 }
 
 /// The group every run's token carries.
+/// Access to environments, in a build that serves them.
+fn environment_rule(verbs: &[&str]) -> Option<rbac::PolicyRule> {
+    cfg!(feature = "kueue-environments").then(|| rule(&[ENVIRONMENT_GROUP], &[ENVIRONMENTS], verbs))
+}
+
 const RUNS_GROUP: &str = "crucible:runs";
 
 /// Every verb crucible-kueue's access checks can ask of a caller, with Secret reads limited to
-/// the profile's pull secrets.
+/// the profile's `secrets`.
 fn caller_cluster_role(cfg: &KueueCfg) -> rbac::ClusterRole {
     let mut rules = vec![
         rule(&[KUEUE_GROUP], &["localqueues"], &["get", "list", "use"]),
@@ -540,6 +684,9 @@ fn caller_cluster_role(cfg: &KueueCfg) -> rbac::ClusterRole {
         rule(&[""], &["pods", "pods/log", "events"], &["get", "list"]),
         rule(&[""], &["services"], &["create"]),
     ];
+    rules.extend(environment_rule(&[
+        "create", "get", "list", "update", "delete",
+    ]));
     if cfg.allowlist_profile == crate::deploy::profile::KueueAllowlist::Tenant {
         rules.push(rule(&[""], &["persistentvolumeclaims"], &["get"]));
     }
@@ -548,12 +695,7 @@ fn caller_cluster_role(cfg: &KueueCfg) -> rbac::ClusterRole {
         rules.push(rule(&[kind.0], &[plural], CALLER_KIND_VERBS));
         rules.push(rule(&[kind.0], &[&format!("{plural}/scale")], &["update"]));
     }
-    let mut readable: Vec<String> =
-        if cfg.allowlist_profile == crate::deploy::profile::KueueAllowlist::Tenant {
-            cfg.secrets.iter().map(ToString::to_string).collect()
-        } else {
-            Vec::new()
-        };
+    let mut readable: Vec<String> = cfg.secrets.iter().map(ToString::to_string).collect();
     readable.sort();
     readable.dedup();
     if !readable.is_empty() {
@@ -1077,10 +1219,10 @@ mod tests {
         assert!(toml::from_str::<DeployProfile>(&empty).is_err());
     }
 
-    /// `strict` is the server's own default and takes no flag; `tenant` is passed, and only it
-    /// lets runs read the Secrets the profile names.
+    /// `strict` is the server's own default and takes no flag; `tenant` is passed. Under either,
+    /// runs may read exactly the Secrets the profile names, and the server admits them as env.
     #[test]
-    fn the_allowlist_profile_decides_the_flag_and_which_secrets_runs_read() {
+    fn the_allowlist_profile_decides_the_flag_and_the_profiles_secrets_are_readable() {
         let secrets = |rendered: &[serde_json::Value]| -> Option<serde_json::Value> {
             find(rendered, "ClusterRole", "crucible-kueue-caller")["rules"]
                 .as_array()
@@ -1089,13 +1231,21 @@ mod tests {
                 .find(|r| r["resources"] == serde_json::json!(["secrets"]))
                 .map(|r| r["resourceNames"].clone())
         };
+        let env_secrets = |rendered: &[serde_json::Value]| -> Vec<String> {
+            args(rendered)
+                .windows(2)
+                .filter(|w| w[0] == "--env-secret")
+                .map(|w| w[1].clone())
+                .collect()
+        };
         let with = |tables: &str| PROFILE.replace("[kueue]", &format!("[kueue]\n{tables}"));
 
         let strict = docs(&with(
             "pull_secrets = [\"quay-pull\"]\nsecrets = [\"hf-token\"]",
         ));
         assert!(!args(&strict).iter().any(|a| a == "--allowlist-profile"));
-        assert_eq!(secrets(&strict), None);
+        assert_eq!(secrets(&strict), Some(serde_json::json!(["hf-token"])));
+        assert_eq!(env_secrets(&strict), ["hf-token"]);
 
         let tenant = docs(&with(
             "allowlist_profile = \"tenant\"\npull_secrets = [\"quay-pull\"]\nsecrets = [\"hf-token\"]",
@@ -1111,6 +1261,7 @@ mod tests {
 
         let none = docs(&with("allowlist_profile = \"tenant\""));
         assert_eq!(secrets(&none), None, "tenant alone reads no Secret");
+        assert!(env_secrets(&none).is_empty());
         assert!(
             toml::from_str::<DeployProfile>(&with("allowlist_profile = \"open\"")).is_err(),
             "only the two named profiles"
@@ -1118,7 +1269,7 @@ mod tests {
     }
 
     /// The caller role is bound to `crucible:runs` in exactly the shared namespaces, and reads
-    /// only the profile's pull secrets.
+    /// no pull secret.
     #[test]
     fn the_caller_role_is_bound_to_runs_only_in_the_shared_namespaces() {
         let shared = PROFILE.replace(
@@ -1157,6 +1308,54 @@ mod tests {
     }
 
     #[test]
+    fn environments_are_granted_only_by_a_build_with_the_feature() {
+        let rendered = docs(PROFILE);
+        let grants = |role: &str, group: &str, resource: &str, verb: &str| {
+            find(&rendered, "ClusterRole", role)["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| {
+                    let has = |key: &str, want: &str| {
+                        r[key]
+                            .as_array()
+                            .is_some_and(|v| v.iter().any(|v| v == want))
+                    };
+                    has("apiGroups", group) && has("resources", resource) && has("verbs", verb)
+                })
+        };
+        let on = cfg!(feature = "kueue-environments");
+        for (role, group, resource, verb) in [
+            (
+                "crucible-kueue-workloads",
+                ENVIRONMENT_GROUP,
+                ENVIRONMENTS,
+                "create",
+            ),
+            ("crucible-kueue-workloads", "", "secrets", "get"),
+            (
+                "crucible-kueue-caller",
+                ENVIRONMENT_GROUP,
+                ENVIRONMENTS,
+                "update",
+            ),
+            ("crucible-kueue-cluster", KUEUE_GROUP, "workloads", "list"),
+            (
+                "crucible-kueue-cluster",
+                VISIBILITY_GROUP,
+                "localqueues/pendingworkloads",
+                "get",
+            ),
+        ] {
+            assert_eq!(
+                grants(role, group, resource, verb),
+                on,
+                "{role} {resource} {verb}"
+            );
+        }
+    }
+
+    #[test]
     fn run_pull_secrets_has_the_controller_write_them_and_the_server_copy_them() {
         let plain = docs(PROFILE);
         assert!(!plain.iter().any(|d| {
@@ -1170,7 +1369,12 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|r| r["resources"] == serde_json::json!(["secrets"]))
+                .any(|r| {
+                    r["resources"] == serde_json::json!(["secrets"])
+                        && r["verbs"]
+                            .as_array()
+                            .is_some_and(|v| v.iter().any(|v| v == "create"))
+                })
         };
         assert!(!creates_secrets(&plain));
 
@@ -1500,7 +1704,10 @@ mod tests {
             .collect();
         let mut expected: Vec<(String, String)> = crucible_kueue_kinds()
             .into_iter()
-            .chain([("", "services")])
+            .chain([("", "services"), ("networking.k8s.io", "networkpolicies")])
+            .chain(
+                cfg!(feature = "kueue-environments").then_some((ENVIRONMENT_GROUP, ENVIRONMENTS)),
+            )
             .map(|(g, r)| (g.to_string(), r.to_string()))
             .collect();
         let mut granted_sorted = granted.clone();
@@ -1602,5 +1809,31 @@ mod tests {
             cfg.service_host(),
             "crucible-kueue.crucible-system.svc.corp.example"
         );
+    }
+
+    #[test]
+    fn tls_renders_cert_manager_objects_and_https_url() {
+        let text = PROFILE.replace("kube_authz", "tls = true\n        kube_authz");
+        let prof = profile(&text);
+        let cfg = prof.kueue.as_ref().unwrap();
+        assert_eq!(
+            cfg.url(),
+            "https://crucible-kueue.crucible-system.svc.cluster.local:8850/mcp"
+        );
+        let yaml = render(
+            &prof,
+            &crate::deploy::RenderOpts::default(),
+            &KueueTarget {
+                cluster: Some("ocp"),
+                issuer: "https://controller.example",
+                platform: Some(Platform::Openshift),
+            },
+        )
+        .unwrap();
+        assert!(yaml.contains("kind: Issuer"));
+        assert!(yaml.contains("kind: Certificate"));
+        assert!(yaml.contains("crucible-kueue-tls"));
+        assert!(yaml.contains("--tls-cert"));
+        assert!(yaml.contains("scheme: HTTPS"));
     }
 }

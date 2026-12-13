@@ -413,12 +413,36 @@ pub struct RunDetail {
     pub agent_tools: Vec<crate::runs::agent_tools::AgentTool>,
 }
 
+/// When a plan task runs: in the main graph, or once in the epilogue after it settles.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStageDto {
+    #[default]
+    Iteration,
+    Epilogue,
+}
+
+impl PlanStageDto {
+    fn from_wire(stage: &str) -> Self {
+        match stage {
+            "epilogue" => PlanStageDto::Epilogue,
+            _ => PlanStageDto::Iteration,
+        }
+    }
+}
+
 dto! {
     /// One node of a run's admitted work graph, as the engine declared it.
+    #[derive(Clone)]
     pub struct PlanTaskDto: From<t: crucible_contract::session::PlanTaskWire> {
         pub name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub execution: Option<crucible_contract::execution::Execution>,
+        #[serde(skip_serializing_if = "crucible_contract::command::CommandSpec::is_empty")]
+        pub command: crucible_contract::command::CommandSpec,
         /// `agent`, `command`, or a reducer name like `top_k`.
         pub kind: String,
+        pub stage: PlanStageDto = PlanStageDto::from_wire(&t.stage),
         /// The task names this one waits on — the DAG's edges.
         pub depends_on: Vec<String>,
         /// The durable agent session the task runs in; empty means a fresh turn.
@@ -436,6 +460,91 @@ dto! {
         pub when: String,
         /// `producer.field` references each instance receives narrowed to its own entry.
         pub keyed: Vec<String>,
+    }
+}
+
+/// A task inside a block, as the run's admitted plan declares it, named by its template path.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct NestedTaskDto {
+    #[serde(flatten)]
+    pub task: PlanTaskDto,
+    pub parent: String,
+    pub section: PlanSectionDto,
+}
+
+impl NestedTaskDto {
+    pub(crate) fn from_wire(wire: crucible_contract::session::PlanTaskWire) -> Option<Self> {
+        let section = PlanSectionDto::from_wire(&wire.section)?;
+        let parent = wire.parent.clone();
+        (!parent.is_empty()).then(|| NestedTaskDto {
+            task: PlanTaskDto::from(wire),
+            parent,
+            section,
+        })
+    }
+}
+
+/// Which of its block's lists holds a nested plan task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanSectionDto {
+    Task,
+    Catch,
+    Ensure,
+}
+
+impl PlanSectionDto {
+    fn from_wire(section: &str) -> Option<Self> {
+        match section {
+            "task" => Some(PlanSectionDto::Task),
+            "catch" => Some(PlanSectionDto::Catch),
+            "ensure" => Some(PlanSectionDto::Ensure),
+            _ => None,
+        }
+    }
+}
+
+/// What a block or a task mapped over given items declares beyond a plain task, by template path.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TaskShapeDto {
+    pub task: String,
+    pub block: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub exports: std::collections::BTreeMap<String, String>,
+    pub result: Option<String>,
+    #[serde(rename = "loop")]
+    pub looping: Option<PlanLoopDto>,
+    pub over_items: Vec<String>,
+    pub repeat: Option<u32>,
+}
+
+/// A loop as its block declares it: `again` names its task by template path.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PlanLoopDto {
+    pub again: String,
+    pub rounds: Option<u32>,
+    pub duration: Option<String>,
+}
+
+impl TaskShapeDto {
+    pub(crate) fn of(wire: &crucible_contract::session::PlanTaskWire) -> Option<Self> {
+        let block = wire.kind == crucible_contract::path::BLOCK_KIND;
+        if !block && wire.over_items.is_empty() && wire.repeat.is_none() {
+            return None;
+        }
+        Some(TaskShapeDto {
+            task: wire.name.clone(),
+            block,
+            exports: wire.exports.clone(),
+            result: (!wire.result.is_empty()).then(|| wire.result.clone()),
+            looping: (!wire.loop_again.is_empty()).then(|| PlanLoopDto {
+                again: wire.loop_again.clone(),
+                rounds: wire.loop_rounds,
+                duration: (!wire.loop_duration.is_empty()).then(|| wire.loop_duration.clone()),
+            }),
+            over_items: wire.over_items.clone(),
+            repeat: wire.repeat,
+        })
     }
 }
 
@@ -520,6 +629,10 @@ dto! {
 pub struct RunGraphDto {
     pub plan_version: i64,
     pub tasks: Vec<PlanTaskDto>,
+    pub nested: Vec<NestedTaskDto>,
+    pub shapes: Vec<TaskShapeDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loop_stops: Vec<LoopStopDto>,
     /// Every iteration's results, oldest first; a task may appear once per iteration.
     pub results: Vec<TaskResultDto>,
     /// The resolved output bounds of the pack this run executes, one per kind: what the pack
@@ -535,6 +648,46 @@ pub struct RunGraphDto {
     /// What each route decided, read from the session: one row per question per route node and
     /// per route instance, a mapped route's node tallying its instances.
     pub decisions: Vec<RouteDecisionDto>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct LoopStopDto {
+    pub task: String,
+    pub round: u32,
+    pub reason: LoopStopReasonDto,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopStopReasonDto {
+    Condition,
+    Rounds,
+    Duration,
+    Completed,
+    ParentCompleted,
+    ParentFailure,
+    Failure,
+    Budget,
+    Time,
+    Dispatch,
+}
+
+impl From<crucible_contract::frames::LoopStop> for LoopStopReasonDto {
+    fn from(reason: crucible_contract::frames::LoopStop) -> Self {
+        use crucible_contract::frames::LoopStop;
+        match reason {
+            LoopStop::Condition => Self::Condition,
+            LoopStop::Rounds => Self::Rounds,
+            LoopStop::Duration => Self::Duration,
+            LoopStop::Completed => Self::Completed,
+            LoopStop::ParentCompleted => Self::ParentCompleted,
+            LoopStop::ParentFailure => Self::ParentFailure,
+            LoopStop::Failure => Self::Failure,
+            LoopStop::Budget => Self::Budget,
+            LoopStop::Time => Self::Time,
+            LoopStop::Dispatch => Self::Dispatch,
+        }
+    }
 }
 
 /// One mapped task against the number of items its producer emitted.
@@ -586,7 +739,10 @@ impl OutputSourceDto {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct GraphOutputDto {
     pub kind: String,
+    /// The most writes a run may spend: the declared count, or the `max` a param-bound count declares.
     pub count: u32,
+    /// The workflow param whose run value is the count, when the pack bound one.
+    pub count_param: Option<String>,
     /// Null for a kind that addresses nothing.
     pub target: Option<OutputTargetDto>,
     /// The task that spends this bound. Null attaches it to the graph's sink.
@@ -631,6 +787,7 @@ impl From<(&crate::playbooks::exposure::ExposureOutput, &[TaskName])> for GraphO
         GraphOutputDto {
             kind: output.kind.clone(),
             count: output.count,
+            count_param: output.count_param.clone(),
             target: output.target.as_ref().map(OutputTargetDto::from),
             attached_to: crate::runs::model::producing_task(&output.kind, tasks).cloned(),
             source: OutputSourceDto::parse(output.source.as_deref()),
@@ -1227,12 +1384,38 @@ pub(crate) fn refused(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::api::dto::*;
+
+    #[test]
+    fn run_graph_tasks_retain_container_execution_from_the_admitted_plan() {
+        let wire = serde_json::from_value::<crucible_contract::session::PlanTaskWire>(serde_json::json!({
+            "name":"test", "kind":"command", "command":{"executable":"python3","args":["a b", ""]}, "execution":{"kind":"container", "image":"python:3.13-slim", "working_dir":"app", "resources":{"limits":{"memory_mib":4096}}}
+        })).unwrap();
+        let dto = serde_json::to_value(PlanTaskDto::from(wire)).unwrap();
+        assert_eq!(dto["execution"]["image"], "python:3.13-slim");
+        assert_eq!(dto["execution"]["resources"]["limits"]["memory_mib"], 4096);
+        assert_eq!(dto["command"]["args"], serde_json::json!(["a b", ""]));
+    }
+
+    #[test]
+    fn a_plan_task_carries_its_stage_and_an_unknown_one_reads_as_iteration() {
+        let dto = |stage: &str| {
+            let wire: crucible_contract::session::PlanTaskWire = serde_json::from_value(
+                serde_json::json!({"name": "publish", "kind": "report", "stage": stage}),
+            )
+            .unwrap();
+            serde_json::to_value(PlanTaskDto::from(wire)).unwrap()["stage"].clone()
+        };
+        assert_eq!(dto("epilogue"), "epilogue");
+        assert_eq!(dto("iteration"), "iteration");
+        assert_eq!(dto(""), "iteration");
+    }
 
     /// The registry's wire field spellings, which the SPA's launch surface reads directly.
     #[test]
     fn playbook_dto_field_spellings_are_the_wire_contract() {
         let dto = crate::playbooks::api::registry::PlaybookDto {
+            tags: Vec::new(),
             owner: "team:platform-administrators".to_string(),
             actions: vec![
                 crate::authz::action::Verb::Read,

@@ -91,6 +91,7 @@ pub(crate) async fn preview(
     db: &Db,
     run_id: &str,
     from: &[String],
+    params: Option<&BTreeMap<String, String>>,
 ) -> Result<RerunPreviewDto, RerunRefusal> {
     let (dispatch, launch) = parent(db, run_id).await?;
     let session = crate::runs::blob_store::get_run_session(db.pool(), run_id)
@@ -119,7 +120,10 @@ pub(crate) async fn preview(
             .map(|tree| (None, tree)),
     }
     .ok_or_else(|| RerunRefusal::NoPack(launch.playbook.clone()))?;
-    let params: BTreeMap<String, String> = launch.params.iter().cloned().collect();
+    let params: BTreeMap<String, String> = match params {
+        Some(params) => params.clone(),
+        None => launch.params.iter().cloned().collect(),
+    };
     let from: Vec<TaskName> = from.iter().cloned().map(TaskName).collect();
     let run = run_id.to_string();
     let playbook = launch.playbook.clone();
@@ -187,6 +191,7 @@ pub(crate) async fn admit(
     draft: bool,
     parent_run: &str,
     from: &[String],
+    params: &BTreeMap<String, String>,
 ) -> Result<(), RerunRefusal> {
     let (_, launch) = parent(db, parent_run).await?;
     if launch.playbook != playbook || launch.draft_version.is_some() != draft {
@@ -195,7 +200,7 @@ pub(crate) async fn admit(
             launch.playbook
         )));
     }
-    let preview = preview(db, parent_run, from).await?;
+    let preview = preview(db, parent_run, from, Some(params)).await?;
     if !preview.changed.is_empty() {
         return Err(RerunRefusal::Rerun(RerunError::DefinitionsChanged(
             preview.changed.into_iter().map(TaskName).collect(),
@@ -430,11 +435,11 @@ mod tests {
 
         let db = Db::new(pool.clone());
         assert!(matches!(
-            preview(&db, "run-pod-parent", &[]).await,
+            preview(&db, "run-pod-parent", &[], None).await,
             Err(RerunRefusal::NoGitMemory(run)) if run == "run-pod-parent"
         ));
         assert!(matches!(
-            admit(&db, "survey", false, "run-pod-parent", &[]).await,
+            admit(&db, "survey", false, "run-pod-parent", &[], &BTreeMap::new()).await,
             Err(RerunRefusal::NoGitMemory(run)) if run == "run-pod-parent"
         ));
 
@@ -455,11 +460,18 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(preview(&db, "run-pod-parent", &[]).await.is_ok());
+        assert!(preview(&db, "run-pod-parent", &[], None).await.is_ok());
         assert!(
-            admit(&db, "survey", false, "run-pod-parent", &[])
-                .await
-                .is_ok()
+            admit(
+                &db,
+                "survey",
+                false,
+                "run-pod-parent",
+                &[],
+                &BTreeMap::new()
+            )
+            .await
+            .is_ok()
         );
     }
 
@@ -470,7 +482,7 @@ mod tests {
         finished_run(&pool, "run-parent", "playbook:survey:1", &session(WORKFLOW)).await;
         let db = Db::new(pool.clone());
 
-        let failed = preview(&db, "run-parent", &[]).await.unwrap();
+        let failed = preview(&db, "run-parent", &[], None).await.unwrap();
         assert_eq!(
             failed
                 .reused
@@ -484,7 +496,7 @@ mod tests {
         assert_eq!(failed.draft_version, None);
         assert!(failed.changed.is_empty());
 
-        let from_fix = preview(&db, "run-parent", &["fix".to_string()])
+        let from_fix = preview(&db, "run-parent", &["fix".to_string()], None)
             .await
             .unwrap();
         assert_eq!(from_fix.rerun, ["check", "fix"]);
@@ -492,7 +504,7 @@ mod tests {
         // Editing the task being rerun is the point; editing one the rerun would reuse is named.
         pin(&pool, &WORKFLOW.replace("echo check", "echo checked")).await;
         assert!(
-            preview(&db, "run-parent", &[])
+            preview(&db, "run-parent", &[], None)
                 .await
                 .unwrap()
                 .changed
@@ -500,23 +512,59 @@ mod tests {
         );
         pin(&pool, &WORKFLOW.replace("echo fix", "echo fixed")).await;
         assert_eq!(
-            preview(&db, "run-parent", &[]).await.unwrap().changed,
+            preview(&db, "run-parent", &[], None).await.unwrap().changed,
             ["fix"]
         );
         assert!(
-            preview(&db, "run-parent", &["fix".to_string()])
+            preview(&db, "run-parent", &["fix".to_string()], None)
                 .await
                 .unwrap()
                 .changed
                 .is_empty()
         );
         assert!(matches!(
-            admit(&db, "survey", false, "run-parent", &[]).await,
+            admit(&db, "survey", false, "run-parent", &[], &BTreeMap::new()).await,
             Err(RerunRefusal::Rerun(_))
         ));
-        admit(&db, "survey", false, "run-parent", &["fix".to_string()])
+        admit(
+            &db,
+            "survey",
+            false,
+            "run-parent",
+            &["fix".to_string()],
+            &BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[sqlx::test(migrator = "crate::MIGRATOR")]
+    async fn a_rerun_launched_with_other_parameter_values_is_refused(pool: PgPool) {
+        let workflow = WORKFLOW.replace(
+            "params = {}",
+            "params = {\"target\": {\"type\": \"string\", \"default\": \"3.6\"}}",
+        );
+        pin(&pool, &workflow).await;
+        crate::testing::launch_playbook(&pool, "playbook:survey:1").await;
+        finished_run(
+            &pool,
+            "run-parent",
+            "playbook:survey:1",
+            &session(&workflow),
+        )
+        .await;
+        let db = Db::new(pool.clone());
+
+        let same = BTreeMap::from([("target".to_string(), "3.6".to_string())]);
+        admit(&db, "survey", false, "run-parent", &[], &same)
             .await
             .unwrap();
+        let other = BTreeMap::from([("target".to_string(), "3.7".to_string())]);
+        assert!(matches!(
+            admit(&db, "survey", false, "run-parent", &[], &other).await,
+            Err(RerunRefusal::Rerun(crucible::plan::rerun::RerunError::DefinitionsChanged(changed)))
+                if changed.len() == 2
+        ));
     }
 
     #[sqlx::test(migrator = "crate::MIGRATOR")]
@@ -525,7 +573,7 @@ mod tests {
         crate::testing::launch_playbook(&pool, "playbook:survey:1").await;
         let db = Db::new(pool.clone());
         assert!(matches!(
-            preview(&db, "nobody", &[]).await,
+            preview(&db, "nobody", &[], None).await,
             Err(RerunRefusal::NoRun(_))
         ));
 
@@ -533,7 +581,7 @@ mod tests {
         let open = open.rsplit_once('\n').unwrap().0;
         finished_run(&pool, "run-open", "playbook:survey:1", open).await;
         assert!(matches!(
-            preview(&db, "run-open", &[]).await,
+            preview(&db, "run-open", &[], None).await,
             Err(RerunRefusal::Rerun(
                 crucible::plan::rerun::RerunError::NotFinished
             ))
@@ -541,18 +589,18 @@ mod tests {
 
         finished_run(&pool, "run-done", "playbook:survey:1", &session(WORKFLOW)).await;
         assert!(matches!(
-            preview(&db, "run-done", &["nope".to_string()]).await,
+            preview(&db, "run-done", &["nope".to_string()], None).await,
             Err(RerunRefusal::Rerun(
                 crucible::plan::rerun::RerunError::UnknownTask(_)
             ))
         ));
         assert!(matches!(
-            admit(&db, "other", false, "run-done", &[]).await,
+            admit(&db, "other", false, "run-done", &[], &BTreeMap::new()).await,
             Err(RerunRefusal::NotPlaybook(_))
         ));
         assert!(
             matches!(
-                admit(&db, "survey", true, "run-done", &[]).await,
+                admit(&db, "survey", true, "run-done", &[], &BTreeMap::new()).await,
                 Err(RerunRefusal::NotPlaybook(_)),
             ),
             "a draft rerun may not reuse a registered launch's run"

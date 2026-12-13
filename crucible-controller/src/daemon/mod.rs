@@ -237,19 +237,20 @@ pub(crate) async fn agent_sources(
     db: &crate::client::Db,
     cfg: &crate::config::ControllerCfg,
 ) -> Vec<Arc<dyn DiscoverySource>> {
-    let (isolated, has_buildit) = match cfg.profile().await {
+    let (isolated, has_buildit, has_kueue) = match cfg.profile().await {
         Ok(profile) => (
             profile
                 .as_ref()
                 .is_some_and(|p| crucible::deploy::render::gateway::isolated(p)),
             profile.as_ref().is_some_and(|p| p.buildit.is_some()),
+            profile.as_ref().is_some_and(|p| p.kueue.is_some()),
         ),
         Err(e) => {
             tracing::warn!(
                 error = format!("{e:#}"),
-                "reading the deploy profile failed; the gateway and buildit sweeps run and reread it"
+                "reading the deploy profile failed; the gateway, buildit and environment sweeps run and reread it"
             );
-            (true, true)
+            (true, true, true)
         }
     };
     let mut sources: Vec<Arc<dyn DiscoverySource>> = Vec::new();
@@ -261,6 +262,12 @@ pub(crate) async fn agent_sources(
     }
     if has_buildit {
         sources.push(Arc::new(crate::runs::workpod::BuilditSweep::new(
+            db.clone(),
+            cfg.clone(),
+        )));
+    }
+    if has_kueue {
+        sources.push(Arc::new(crate::runs::workpod::EnvironmentSweep::new(
             db.clone(),
             cfg.clone(),
         )));

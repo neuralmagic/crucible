@@ -22,6 +22,12 @@ pub struct ResultsArgs {
     /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
     #[serde(default)]
     pub namespace: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(feature = "environments"), schemars(skip))]
+    #[schemars(
+        description = "An environment in the namespace (environment_create) to act in instead of the namespace itself: the workload goes to the guest's `default` namespace and the environment's queue."
+    )]
+    pub environment: Option<String>,
     /// The submitted object's kind.
     pub kind: WorkloadKind,
     /// metadata.name of the submitted object.
@@ -122,7 +128,7 @@ impl KueueMcp {
                 name: args.name,
             });
         }
-        let mut pods = self.pods_of(ns, args.kind, &obj).await?;
+        let mut pods = self.pods_of(c, args.kind, &obj).await?;
         pods.retain(collector::collects);
         pods.sort_by(|a, b| {
             (&b.metadata.creation_timestamp, report::pod_name(a))
@@ -174,7 +180,7 @@ impl KueueMcp {
             limit_bytes: i64::try_from(log_cap(collector.max_bytes)).ok(),
             ..LogParams::default()
         };
-        let api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
+        let api: Api<Pod> = Api::namespaced(self.objects(c), ns);
         let timeout = std::time::Duration::from_secs(crate::server::MAX_WAIT_SECONDS);
         let mut reader = Reader::new(collector.max_bytes);
         let mut damage = None;

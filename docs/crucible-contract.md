@@ -506,7 +506,20 @@ target = { fixed = "quay.io/aipcc" }
 [outputs.tracker-comment]
 count = 3
 target = { open = { scope = "PROJ-*", param = "issue_key" } }
+
+# A count may bind an int workflow parameter, with a ceiling: the run's count is that
+# parameter's value for the run, and `max` is the count before launch.
+[outputs.draft-pr]
+count = { max = 8, param = "batch_size" }
+target = { fixed = "neuralmagic/vllm" }
 ```
+
+A parameter-bound count must name a parameter the workflow declares, and its value for the run
+(what the launch's `--params` or a schedule's params set, else the declared default) must be a
+whole number from 0 to `max`; otherwise the run is refused before it starts. `crucible check`
+checks the default the same way, prints `count <batch_size, max 8>`, and the exposure JSON carries
+`"count": 8, "count_param": "batch_size"`. The broker, `crucible-git`, and the engine's own tally
+see the run's number. A dispatch outside a run (`crucible build`) uses `max`.
 
 A scope that admits any target (`"*"`, `"**"`, `""`) is rejected at validation. `gpu-capture`
 addresses nothing, so it takes a count and no target; every other kind requires one.

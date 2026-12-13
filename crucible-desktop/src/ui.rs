@@ -6,7 +6,9 @@ mod activity;
 mod admin;
 mod agent;
 mod approvals;
+mod artifacts;
 mod blueprints;
+mod clusters;
 mod compare;
 mod data;
 mod decisions;
@@ -20,13 +22,20 @@ mod graph_call;
 mod graph_find;
 mod graph_fx;
 mod graph_source;
+mod history_find;
 mod issues;
 mod keys;
 mod launch;
 mod launcher;
+mod library;
 mod log;
+mod motion;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use motion::NAVIGATE;
+mod navigation;
 mod pack;
 mod palette;
+mod playbook_overview;
 mod policy;
 mod profiles;
 mod providers;
@@ -39,7 +48,6 @@ mod secrets;
 mod settings;
 mod shares;
 mod sidebar;
-mod slider;
 mod tasks;
 mod teams;
 mod terminal;
@@ -49,9 +57,9 @@ mod transcript;
 mod triggers;
 mod webhook_form;
 
-use rune::{Color, Cx, El, Icon, TextStyle, Tx, el, icon, row, text};
+use rune::{Color, Cx, El, Family, Icon, TextStyle, Tx, el, icon, row, text};
 
-use rune_kit::{IconButton, IconButtonVariant, Kit, Palette, StateColors};
+use rune_kit::{CopyButton, Kit, Loader, Palette, StateColors};
 use rune_theme_opencode::icons as oc;
 
 use crate::logline::LogLine;
@@ -73,24 +81,53 @@ const TITLE: TextStyle = TextStyle::new(20.0, 640.0).lh(26.0).tracking(-0.2);
 const SECTION: TextStyle = TextStyle::new(13.0, 560.0).lh(16.0);
 struct Paint {
     k: &'static Kit,
+    display: &'static str,
     c: &'static Palette,
     dark: bool,
+    reduced_motion: bool,
     accent: Color,
     pass: Color,
     fail: Color,
     live: Color,
+    retro: Option<theme::Retro>,
     hair: f32,
     /// Points the window buttons take at the leading edge; 0 in full screen.
     inset: f32,
     tune: crate::tune::Tune,
-    /// What app-set text sizes are multiplied by.
-    text: f32,
+    copied: std::collections::HashSet<String>,
 }
 
 impl Paint {
+    fn kitsch(&self) -> bool {
+        self.retro.is_some_and(|retro| retro.kitsch)
+    }
+
+    fn pill(&self) -> f32 {
+        if self.retro.is_some() { 0.0 } else { 999.0 }
+    }
+
+    fn link(&self, label: String, style: TextStyle, ink: Color) -> El {
+        if !self.kitsch() {
+            return text(label).font(style).color(ink);
+        }
+        let span = rune::Span {
+            end: label.len() as u32,
+            underline: Some(self.c.text_accent),
+            ..rune::Span::default()
+        };
+        text(label)
+            .font(style)
+            .color(self.c.text_accent)
+            .spans(vec![span])
+    }
+
     /// `style` at the text size the user picked.
     fn sized(&self, style: TextStyle) -> TextStyle {
-        theme::scaled(style, self.text)
+        self.k.text(style)
+    }
+
+    fn display(&self, style: TextStyle) -> TextStyle {
+        self.sized(style.family(Family::Named(self.display)))
     }
 
     /// A monospaced style at `size` points, scaled to the picked text size.
@@ -118,22 +155,48 @@ impl Paint {
 }
 
 fn palette(app: &App, cx: &Cx<App>) -> Paint {
-    let dark = app.settings.appearance.dark(cx.system_dark());
-    let k = theme::kit(app.settings.theme, dark, app.settings.text_size);
+    let retro = theme::Retro::of(app.settings.theme);
+    let dark = retro.is_none() && app.settings.appearance.dark(cx.system_dark());
+    let k = theme::kit(
+        app.settings.theme,
+        dark,
+        app.settings.text_size,
+        cx.accent(),
+    );
     let c = &k.c;
     Paint {
         k,
         c,
         dark,
+        reduced_motion: cx.is_reduced_motion(),
         accent: c.text_accent,
         pass: c.success.fg,
         fail: c.danger.fg,
         live: c.warning.fg,
+        retro,
         hair: 1.0 / cx.env().scale,
         inset: cx.titlebar_inset(),
+        display: retro.map_or(app.settings.display_font.family(), |retro| retro.family),
         tune: crate::tune::Tune::read(&app.knobs),
-        text: app.settings.text_size.factor(),
+        copied: app
+            .copied
+            .iter()
+            .filter(|(_, state)| state.is_copied())
+            .map(|(key, _)| key.clone())
+            .collect(),
     }
+}
+
+fn copy(value: String, key: &str, p: &Paint) -> CopyButton {
+    let key = key.to_string();
+    CopyButton::new(value)
+        .copied(p.copied.contains(&key))
+        .on_copy(move |app: &mut App, tx: &mut Tx| {
+            app.copied
+                .entry(key.clone())
+                .or_default()
+                .trigger_tx(CopyButton::DEFAULT_DURATION, tx);
+        })
 }
 
 /// An effect slot covering its parent, painted by `crate::gfx` as effect `kind`.
@@ -146,21 +209,21 @@ fn fx(kind: u32, data: [f32; 4], bleed: f32) -> El {
         .h_full()
 }
 
-/// A breathing ring behind `mark`, in `color`.
-fn pulsing(p: &Paint, mark: El, color: Color, size: f32) -> El {
-    row()
-        .size(size, size)
-        .center()
+fn working(p: &Paint, size: f32) -> El {
+    Loader::new()
+        .size(size)
+        .color(p.live)
+        .period(1.6)
+        .build(p.k)
+}
+
+fn live_mark(p: &Paint, size: f32) -> El {
+    let core = size * 0.4;
+    el().size(size, size)
         .radius(size / 2.0)
-        .child(
-            fx(
-                gfx::PULSE,
-                gfx::data(color, p.tune.pulse),
-                p.tune.pulse_bleed,
-            )
-            .radius(size / 2.0),
-        )
-        .child(mark)
+        .border(1.5, p.live)
+        .center()
+        .child(el().size(core, core).radius(core / 2.0).fill(p.live))
 }
 
 /// A vertical or horizontal hairline in the border colour.
@@ -177,7 +240,7 @@ fn rule(key: &str, vertical: bool, p: &Paint) -> El {
 #[derive(Clone, Copy)]
 pub(crate) enum Flight {
     Row,
-    Dot,
+    Mark,
     Cell,
 }
 
@@ -185,7 +248,7 @@ impl Flight {
     pub(crate) fn id(self, key: &str) -> String {
         let from = match self {
             Flight::Row => "row",
-            Flight::Dot => "dot",
+            Flight::Mark => "mark",
             Flight::Cell => "cell",
         };
         format!("run-{key}-{from}")
@@ -202,7 +265,7 @@ fn tag(label: &str, p: &Paint) -> El {
     row()
         .role("status")
         .label(label.to_string())
-        .h(18.0 * p.text)
+        .h(18.0 * p.k.text_scale())
         .px(7.0)
         .center_y()
         .radius(999.0)
@@ -221,7 +284,7 @@ fn flag(label: &str, tone: Tone, glyph: Option<&'static Icon>, p: &Paint) -> El 
     row()
         .role("status")
         .label(label.to_string())
-        .h(20.0 * p.text)
+        .h(20.0 * p.k.text_scale())
         .px(8.0)
         .gap(4.0)
         .center_y()
@@ -267,11 +330,19 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         .child(rule("sidebar-edge", true, &p));
     let window = window
         .child(detail(app, &p, &mut layer))
-        .children(dock::ghost(app, &p))
         .children(
             (p.tune.grain > 0.0)
                 .then(|| fx(gfx::GRAIN, gfx::data(Color::WHITE, p.tune.grain), 0.0)),
+        )
+        .children(
+            p.kitsch()
+                .then(|| fx(gfx::WEBSAFE, [0.0; 4], 0.0).effect_backdrop(true)),
         );
+    let window = if let Some(document) = &app.artifacts.expanded {
+        artifacts::expanded(document, app, &p)
+    } else {
+        window
+    };
     let window = rune_knobs::side(
         window,
         &app.knobs,
@@ -300,8 +371,6 @@ struct Pane<'a> {
     verdict: Verdict,
     spent: f64,
     cap: f64,
-    passed: usize,
-    failed: usize,
     tasks: &'a [TaskView],
     time: String,
     time_note: Option<String>,
@@ -399,12 +468,10 @@ fn banner(message: &str, p: &Paint) -> El {
                 .max_lines(4)
                 .help(message.to_string()),
         )
-        .child({
-            let full = message.to_string();
-            IconButton::new(&oc::COPY)
-                .variant(IconButtonVariant::GhostMuted)
+        .child(
+            copy(message.to_string(), "banner-copy", p)
                 .label("Copy")
-                .on_press_tx(move |_: &mut App, tx: &mut Tx| tx.copy(full.clone()))
                 .build(p.k)
-        })
+                .key("banner-copy"),
+        )
 }

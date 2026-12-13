@@ -18,6 +18,7 @@ pub enum TaskKind {
     Engine,
     Route,
     Call,
+    Block,
     #[serde(other)]
     Other,
 }
@@ -40,12 +41,14 @@ pub enum Needs {
 }
 
 /// Which of a task's dependencies have to have passed before it runs. `Settled` waits for every
-/// dependency to reach a terminal status and runs whatever they settled as.
+/// dependency to reach a terminal status and runs whatever they settled as; a source spells it
+/// `finished` or `settled`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Join {
     All,
     Passed,
+    #[serde(alias = "finished")]
     Settled,
     #[serde(other)]
     Other,
@@ -69,9 +72,50 @@ pub struct WhenDto {
     pub labels: Vec<String>,
 }
 
+/// A task mapped over a list its source gives, or run a given number of times.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GivenDto {
+    #[serde(default)]
+    #[schema(required = true)]
+    pub items: Vec<String>,
+    pub repeat: Option<u32>,
+    pub max_fanout: Option<u32>,
+}
+
+/// Which of its block's lists holds a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Section {
+    Task,
+    Catch,
+    Ensure,
+}
+
+/// What a block declares beyond its lists, its tasks named by template path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct BlockDto {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub exports: std::collections::BTreeMap<String, String>,
+    pub result: Option<String>,
+    pub again: Option<String>,
+    pub rounds: Option<u32>,
+    pub duration: Option<String>,
+}
+
+/// A node of the graph: a root task by name, a task inside a block by template path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GraphNodeDto {
     pub name: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub section: Option<Section>,
+    #[serde(default)]
+    pub block: Option<BlockDto>,
+    #[serde(default)]
+    pub given: Option<GivenDto>,
+    #[serde(default)]
+    pub condition: Option<String>,
     pub kind: TaskKind,
     /// False for an advisory task: the graph runs on without it.
     pub required: bool,
@@ -79,6 +123,8 @@ pub struct GraphNodeDto {
     pub join: Join,
     /// The workspace the task runs in, as the engine resolved it; null for the shared one.
     pub isolation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<crucible_contract::execution::Execution>,
     /// Result fields the task declares.
     pub emits: Vec<String>,
     /// Workspace files the task declares.
@@ -105,9 +151,13 @@ pub struct GraphNodeDto {
     /// instructions plus the arguments the pack passed.
     pub prompt: Option<String>,
     /// What a command task runs.
-    pub command: Option<String>,
+    pub command: Option<crucible_contract::command::CommandSpec>,
     #[serde(default)]
     pub call: Option<CallDto>,
+    #[serde(default)]
+    pub broken: bool,
+    #[serde(default)]
+    pub errors: Vec<String>,
 }
 
 /// One dependency, from producer to consumer. The join and required flags are the consumer's:
@@ -138,20 +188,70 @@ pub struct WorkflowGraphDto {
     pub result: Option<String>,
     pub nodes: Vec<GraphNodeDto>,
     pub edges: Vec<GraphEdgeDto>,
+    #[serde(default)]
+    pub sketched: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct CompiledOver {
+struct CompiledRef {
     task: String,
     field: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+enum CompiledOver {
+    Items(Vec<String>),
+    Ref(CompiledRef),
+    Repeat { repeat: u32 },
+}
+
 #[derive(Debug, Deserialize)]
-struct CompiledWhen {
+#[serde(untagged)]
+enum CompiledWhen {
+    Route {
+        task: String,
+        question: String,
+        #[serde(default)]
+        is: Vec<String>,
+    },
+    Field(CompiledField),
+}
+
+#[derive(Debug, Deserialize)]
+struct CompiledField {
     task: String,
-    question: String,
+    field: String,
     #[serde(default)]
-    is: Vec<String>,
+    is: Vec<serde_json::Value>,
+}
+
+impl CompiledField {
+    fn label(&self, prefix: &str) -> String {
+        let mut label = format!("{prefix}{}.{}", self.task, self.field);
+        if !self.is.is_empty() {
+            let values: Vec<String> = self
+                .is
+                .iter()
+                .map(|v| match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .collect();
+            label.push_str(" in ");
+            label.push_str(&values.join("|"));
+        }
+        label
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CompiledLoop {
+    again: CompiledField,
+    #[serde(default)]
+    rounds: Option<u32>,
+    #[serde(default)]
+    duration: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -169,6 +269,8 @@ struct CompiledTask {
     #[serde(default)]
     isolation: Option<String>,
     #[serde(default)]
+    execution: Option<crucible_contract::execution::Execution>,
+    #[serde(default)]
     emits: crucible::plan::ir::Emits,
     #[serde(default)]
     emits_files: Vec<crucible_contract::emits::DeclaredFile>,
@@ -177,7 +279,7 @@ struct CompiledTask {
     #[serde(default)]
     max_fanout: Option<u32>,
     #[serde(default)]
-    keyed: Vec<CompiledOver>,
+    keyed: Vec<CompiledRef>,
     #[serde(default)]
     when: Option<CompiledWhen>,
     #[serde(default)]
@@ -193,11 +295,23 @@ struct CompiledTask {
     #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
-    command: Option<String>,
+    command: Option<crucible_contract::command::CommandSpec>,
     #[serde(default)]
     alias: Option<String>,
     #[serde(default)]
     target: Option<crucible_contract::calls::CallKind>,
+    #[serde(default)]
+    task: Vec<CompiledTask>,
+    #[serde(default)]
+    catch: Vec<CompiledTask>,
+    #[serde(default)]
+    ensure: Vec<CompiledTask>,
+    #[serde(default)]
+    result: Option<String>,
+    #[serde(default)]
+    exports: std::collections::BTreeMap<String, CompiledRef>,
+    #[serde(default, rename = "loop")]
+    looping: Option<CompiledLoop>,
 }
 
 fn any() -> Needs {
@@ -222,11 +336,21 @@ struct CompiledPlan {
     tasks: Vec<CompiledTask>,
 }
 
-fn when_dto(when: &CompiledWhen) -> WhenDto {
-    WhenDto {
-        route: when.task.clone(),
-        question: when.question.clone(),
-        labels: when.is.clone(),
+fn route_dto(when: &CompiledWhen, prefix: &str) -> Option<WhenDto> {
+    match when {
+        CompiledWhen::Route { task, question, is } => Some(WhenDto {
+            route: format!("{prefix}{task}"),
+            question: question.clone(),
+            labels: is.clone(),
+        }),
+        CompiledWhen::Field(_) => None,
+    }
+}
+
+fn when_task(when: &CompiledWhen) -> &str {
+    match when {
+        CompiledWhen::Route { task, .. } => task,
+        CompiledWhen::Field(field) => &field.task,
     }
 }
 
@@ -236,28 +360,38 @@ fn when_dto(when: &CompiledWhen) -> WhenDto {
 pub fn graph_from_compiled(compiled: &[u8]) -> Result<WorkflowGraphDto, String> {
     let plan: CompiledPlan = serde_json::from_slice(compiled)
         .map_err(|e| format!("the engine's compiled plan did not parse as JSON: {e}"))?;
+    let mut graph = WorkflowGraphDto {
+        workflow_type: plan.workflow_type,
+        result: plan.result,
+        nodes: Vec::new(),
+        edges: Vec::new(),
+        sketched: false,
+    };
+    reduce(plan.tasks, None, &mut graph);
+    Ok(graph)
+}
 
-    let over: std::collections::HashMap<&str, Option<&CompiledOver>> = plan
-        .tasks
+fn reduce(list: Vec<CompiledTask>, place: Option<(&str, Section)>, graph: &mut WorkflowGraphDto) {
+    let prefix = place.map_or_else(String::new, |(parent, _)| format!("{parent}/"));
+    let over: std::collections::HashMap<&str, Option<&CompiledOver>> = list
         .iter()
         .map(|t| (t.name.as_str(), t.over.as_ref()))
         .collect();
-    let mut edges = Vec::new();
-    for task in &plan.tasks {
+    for task in &list {
         for dep in &task.depends_on {
             let Some(dep_over) = over.get(dep.as_str()) else {
                 continue;
             };
-            edges.push(GraphEdgeDto {
-                from: dep.clone(),
-                to: task.name.clone(),
+            graph.edges.push(GraphEdgeDto {
+                from: format!("{prefix}{dep}"),
+                to: format!("{prefix}{}", task.name),
                 join: task.join,
                 required: task.required,
                 when: task
                     .when
                     .as_ref()
-                    .filter(|when| when.task == *dep)
-                    .map(when_dto),
+                    .filter(|when| when_task(when) == dep)
+                    .and_then(|when| route_dto(when, &prefix)),
                 aligned: task.over.is_some() && task.over.as_ref() == *dep_over,
                 keyed: task
                     .keyed
@@ -269,29 +403,77 @@ pub fn graph_from_compiled(compiled: &[u8]) -> Result<WorkflowGraphDto, String> 
         }
     }
 
-    let nodes = plan
-        .tasks
-        .into_iter()
-        .map(|task| GraphNodeDto {
-            name: task.name,
+    for task in list {
+        let name = format!("{prefix}{}", task.name);
+        let inner = format!("{name}/");
+        let (fanout, given) = match task.over {
+            Some(CompiledOver::Ref(over)) => (
+                Some(FanOutDto {
+                    over_task: format!("{prefix}{}", over.task),
+                    over_field: over.field,
+                    max_fanout: task.max_fanout,
+                }),
+                None,
+            ),
+            Some(CompiledOver::Items(items)) => (
+                None,
+                Some(GivenDto {
+                    items,
+                    repeat: None,
+                    max_fanout: task.max_fanout,
+                }),
+            ),
+            Some(CompiledOver::Repeat { repeat }) => (
+                None,
+                Some(GivenDto {
+                    items: Vec::new(),
+                    repeat: Some(repeat),
+                    max_fanout: task.max_fanout,
+                }),
+            ),
+            None => (None, None),
+        };
+        let block = (task.kind == TaskKind::Block).then(|| BlockDto {
+            exports: task
+                .exports
+                .iter()
+                .map(|(field, reference)| {
+                    (
+                        field.clone(),
+                        format!("{inner}{}.{}", reference.task, reference.field),
+                    )
+                })
+                .collect(),
+            result: task.result.as_ref().map(|r| format!("{inner}{r}")),
+            again: task.looping.as_ref().map(|l| l.again.label(&inner)),
+            rounds: task.looping.as_ref().and_then(|l| l.rounds),
+            duration: task.looping.as_ref().and_then(|l| l.duration.clone()),
+        });
+        graph.nodes.push(GraphNodeDto {
+            name: name.clone(),
+            parent: place.map(|(parent, _)| parent.to_string()),
+            section: place.map(|(_, section)| section),
+            block,
+            given,
+            condition: match &task.when {
+                Some(CompiledWhen::Field(field)) => Some(field.label(&prefix)),
+                _ => None,
+            },
             kind: task.kind,
             required: task.required,
             needs: task.needs,
             join: task.join,
             isolation: task.isolation,
+            execution: task.execution,
             emits: task.emits.names(),
             emits_files: task.emits_files.into_iter().map(|file| file.path).collect(),
-            fanout: task.over.map(|over| FanOutDto {
-                over_task: over.task,
-                over_field: over.field,
-                max_fanout: task.max_fanout,
-            }),
+            fanout,
             keyed: task
                 .keyed
                 .iter()
-                .map(|keyed| format!("{}.{}", keyed.task, keyed.field))
+                .map(|keyed| format!("{prefix}{}.{}", keyed.task, keyed.field))
                 .collect(),
-            when: task.when.as_ref().map(when_dto),
+            when: task.when.as_ref().and_then(|when| route_dto(when, &prefix)),
             questions: task.questions.into_keys().collect(),
             session: task.session,
             harness: task.harness,
@@ -303,15 +485,41 @@ pub fn graph_from_compiled(compiled: &[u8]) -> Result<WorkflowGraphDto, String> 
                 (TaskKind::Call, Some(alias), Some(target)) => Some(CallDto { alias, target }),
                 _ => None,
             },
-        })
-        .collect();
+            broken: false,
+            errors: Vec::new(),
+        });
+        for (section, body) in [
+            (Section::Task, task.task),
+            (Section::Catch, task.catch),
+            (Section::Ensure, task.ensure),
+        ] {
+            reduce(body, Some((&name, section)), graph);
+        }
+    }
+}
 
-    Ok(WorkflowGraphDto {
-        workflow_type: plan.workflow_type,
-        result: plan.result,
-        nodes,
-        edges,
-    })
+pub fn graph_from_sketch(
+    sketch: &crucible::plan::starlark::Sketch,
+) -> Result<WorkflowGraphDto, String> {
+    let encoded = serde_json::to_vec(&serde_json::json!({
+        "type": "playbook",
+        "task": sketch.tasks,
+    }))
+    .map_err(|e| format!("encoding sketched plan as JSON: {e}"))?;
+    let mut graph = graph_from_compiled(&encoded)?;
+    graph.sketched = true;
+    let broken: std::collections::BTreeSet<&str> =
+        sketch.broken.iter().map(|name| name.0.as_str()).collect();
+    for node in &mut graph.nodes {
+        node.broken = broken.contains(node.name.as_str());
+        if let Some(errors) = sketch
+            .task_errors
+            .get(&crucible::plan::ir::TaskName(node.name.clone()))
+        {
+            node.errors = errors.clone();
+        }
+    }
+    Ok(graph)
 }
 
 #[cfg(test)]
@@ -401,7 +609,10 @@ mod tests {
         assert_eq!(fan.command, None);
 
         let seed = node(&graph, "seed");
-        assert_eq!(seed.command.as_deref(), Some("./seed.sh --all"));
+        assert_eq!(
+            seed.command.as_ref().map(ToString::to_string).as_deref(),
+            Some("./seed.sh --all")
+        );
         assert_eq!(seed.prompt, None);
         assert_eq!(seed.model, None, "a command has no agent knobs");
     }
@@ -630,12 +841,132 @@ mod tests {
     }
 
     #[test]
+    fn a_block_reduces_to_its_node_and_each_of_its_tasks_by_template_path() {
+        let graph = graph_from_compiled(
+            br#"{"type":"playbook","task":[
+              {"name":"seed","kind":"command","command":"true","emits":{"configs":"list"}},
+              {"name":"search","kind":"block","depends_on":["seed"],"result":"step",
+               "loop":{"again":{"task":"step","field":"verdict","is":["more",true]},
+                       "rounds":60,"duration":"8h"},
+               "task":[
+                 {"name":"step","kind":"command","command":"true","depends_on":["seed"]},
+                 {"name":"fan","kind":"command","command":"true","depends_on":["step"],
+                  "over":{"task":"step","field":"items"},"keyed":[{"task":"step","field":"by"}],
+                  "when":{"task":"step","field":"go"}}
+               ],
+               "catch":[{"name":"triage","kind":"route","depends_on":[],"questions":{"q":{}}}],
+               "ensure":[{"name":"tidy","kind":"command","command":"true","depends_on":[],
+                          "when":{"task":"triage","question":"q","is":["yes"]}}]},
+              {"name":"each","kind":"block","depends_on":["search"],"over":["a","b"],
+               "max_fanout":2,"task":[{"name":"one","kind":"command","command":"true"}]},
+              {"name":"thrice","kind":"command","command":"true","over":{"repeat":3},
+               "join":"finished","depends_on":["each"]}
+            ]}"#,
+        )
+        .expect("reduces");
+        let names: Vec<(&str, Option<&str>, Option<Section>)> = graph
+            .nodes
+            .iter()
+            .map(|n| (n.name.as_str(), n.parent.as_deref(), n.section))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("seed", None, None),
+                ("search", None, None),
+                ("search/step", Some("search"), Some(Section::Task)),
+                ("search/fan", Some("search"), Some(Section::Task)),
+                ("search/triage", Some("search"), Some(Section::Catch)),
+                ("search/tidy", Some("search"), Some(Section::Ensure)),
+                ("each", None, None),
+                ("each/one", Some("each"), Some(Section::Task)),
+                ("thrice", None, None),
+            ]
+        );
+        let search = node(&graph, "search");
+        assert_eq!(search.kind, TaskKind::Block);
+        assert_eq!(
+            search.block,
+            Some(BlockDto {
+                exports: Default::default(),
+                result: Some("search/step".into()),
+                again: Some("search/step.verdict in more|true".into()),
+                rounds: Some(60),
+                duration: Some("8h".into()),
+            })
+        );
+        let fan = node(&graph, "search/fan");
+        assert_eq!(
+            fan.fanout,
+            Some(FanOutDto {
+                over_task: "search/step".into(),
+                over_field: "items".into(),
+                max_fanout: None,
+            })
+        );
+        assert_eq!(fan.keyed, ["search/step.by"]);
+        assert_eq!(fan.condition.as_deref(), Some("search/step.go"));
+        assert_eq!(fan.when, None, "a field condition is not a route's answer");
+        assert_eq!(
+            node(&graph, "search/tidy")
+                .when
+                .as_ref()
+                .map(|w| w.route.as_str()),
+            Some("search/triage")
+        );
+        assert_eq!(
+            node(&graph, "each").given,
+            Some(GivenDto {
+                items: vec!["a".into(), "b".into()],
+                repeat: None,
+                max_fanout: Some(2),
+            })
+        );
+        let thrice = node(&graph, "thrice");
+        assert_eq!(thrice.given.as_ref().and_then(|g| g.repeat), Some(3));
+        assert_eq!(thrice.join, Join::Settled, "finished reads as settled");
+        assert_eq!(node(&graph, "seed").block, None);
+
+        let edges: Vec<(&str, &str)> = graph
+            .edges
+            .iter()
+            .map(|e| (e.from.as_str(), e.to.as_str()))
+            .collect();
+        assert_eq!(
+            edges,
+            [
+                ("seed", "search"),
+                ("search", "each"),
+                ("each", "thrice"),
+                ("search/step", "search/fan"),
+            ],
+            "an edge joins two tasks of one list; a block's body draws none to its block's \
+             dependency"
+        );
+        assert!(
+            graph.edges[3].when.is_none() && graph.edges[3].keyed == ["by"],
+            "{:?}",
+            graph.edges[3]
+        );
+    }
+
+    #[test]
     fn a_plan_that_will_not_parse_is_an_error_not_an_empty_graph() {
         assert!(graph_from_compiled(b"not json").is_err());
         assert!(graph_from_compiled(b"[]").is_err());
         assert!(
             graph_from_compiled(br#"{"task":[]}"#).is_err(),
             "a plan with no workflow type is not a plan"
+        );
+    }
+
+    #[test]
+    fn graph_nodes_preserve_declared_container_execution() {
+        let graph = graph_from_compiled(br#"{"type":"playbook","task":[{"name":"test","kind":"command","execution":{"kind":"container","image":"python:3.13-slim"}}]}"#).unwrap();
+        let execution = node(&graph, "test").execution.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_value(execution).unwrap(),
+            serde_json::json!({"kind":"container","image":"python:3.13-slim"})
         );
     }
 }

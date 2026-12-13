@@ -22,6 +22,7 @@ pub mod openshell;
 pub mod outputs;
 pub mod paths;
 pub mod plan;
+pub(crate) mod podman;
 pub mod task_judge;
 pub mod turn_trace;
 pub mod workspace;

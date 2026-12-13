@@ -4,12 +4,12 @@ use crate::captured::{Captured, Opened};
 use crate::draft::Working;
 use crate::live::client::Dirs;
 use crate::live::reports::{build_report, build_runs_report, captured_file, file_on_disk};
-use crate::live::shape::{epoch, landed_label};
+use crate::live::shape::epoch;
 use crate::live::{DropOutcome, Form, Target, draft_id};
 use crate::net::{Connection, within};
 use crate::report::{Built, Gathered, Plugins, WantedRuns};
 use crate::revisions::{self, Revisions, Wanted};
-use jiff::tz::TimeZone;
+use crate::stamp;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -36,6 +36,11 @@ pub(in crate::live) enum Msg {
 
 /// What the window asks for that runs as a task of its own.
 pub(in crate::live) enum Action {
+    Overview {
+        entry: Box<crate::library::Entry>,
+        request: u64,
+    },
+    SaveTags(crate::library::overview::TagSave),
     /// Read a target's params schema and the admin caps, for a launch form.
     Prepare(Target),
     Launch {
@@ -92,6 +97,8 @@ pub(in crate::live) enum Action {
 
 /// What an [`Action`] came to.
 pub(in crate::live) enum Reply {
+    Overview(crate::library::overview::Overview),
+    TagsSaved(crate::library::overview::TagsSaved),
     Prepared {
         target: Target,
         result: Result<Form, String>,
@@ -140,7 +147,10 @@ pub(in crate::live) struct Read {
 impl Action {
     /// Whether the launch list changes when this lands.
     pub(in crate::live) fn launches(&self) -> bool {
-        matches!(self, Action::Launch { .. } | Action::Drop { .. })
+        matches!(
+            self,
+            Action::Launch { .. } | Action::Drop { .. } | Action::SaveTags(_)
+        )
     }
 
     pub(in crate::live) async fn run(
@@ -150,6 +160,10 @@ impl Action {
         reporting: &Arc<Reporting>,
     ) -> Reply {
         match self {
+            Action::Overview { entry, request } => {
+                Reply::Overview(crate::library::overview::Overview::read(&c, *entry, request).await)
+            }
+            Action::SaveTags(save) => Reply::TagsSaved(save.run(&c).await),
             Action::Prepare(target) => {
                 let result = prepare(&c, &target).await;
                 Reply::Prepared { target, result }
@@ -220,6 +234,14 @@ impl Action {
     /// The reply when there is no connection to run on.
     pub(in crate::live) fn failed(self, why: String, dirs: &Dirs) -> Reply {
         match self {
+            Action::Overview { entry, request } => Reply::Overview(
+                crate::library::overview::Overview::failed(entry.target(), request, why),
+            ),
+            Action::SaveTags(save) => Reply::TagsSaved(crate::library::overview::TagsSaved {
+                request: save.request,
+                target: save.target,
+                result: Err(why),
+            }),
             Action::Prepare(target) => Reply::Prepared {
                 target,
                 result: Err(why),
@@ -296,12 +318,11 @@ async fn read_revisions(c: &Connection, wanted: &Wanted) -> Result<revisions::Re
         c.client.draft_diff(draft, range.from, Some(range.to)),
     )
     .await?;
-    let zone = TimeZone::system();
     let landed = history
         .iter()
         .map(|entry| revisions::Landed {
             at: epoch(&entry.created_at),
-            label: landed_label(&entry.created_at, &zone),
+            label: stamp::utc(&entry.created_at).unwrap_or_else(|| entry.created_at.clone()),
         })
         .collect();
     Ok(revisions::Read {

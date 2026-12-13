@@ -16,6 +16,7 @@
 use crate::client::Db;
 use crate::runs::model::{NewCandidate, NewRun, TaskResult};
 use anyhow::{Context, Result};
+use crucible_contract::path::{BLOCK_KIND, Blocks, count_spend};
 use crucible_contract::session::PlanTaskWire;
 use crucible_contract::session::TaskStatus;
 use crucible_contract::{BlockedReasonKind, TaskBlocked};
@@ -96,6 +97,8 @@ enum Ev {
         plan_version: u32,
         #[serde(default)]
         tasks: Vec<PlanTaskWire>,
+        #[serde(default)]
+        nested: Vec<PlanTaskWire>,
     },
     TaskResult(Box<TaskResultWire>),
     Shutdown {
@@ -170,8 +173,8 @@ pub struct PrLink {
     pub(crate) branch: String,
 }
 
-/// One admitted work graph: its version and its task array serialized back to JSON, which is what
-/// `run_plans.graph_json` stores.
+/// One admitted work graph: its version and its task array, then its nested tasks, serialized back
+/// to JSON, which is what `run_plans.graph_json` stores.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedPlan {
     pub(crate) plan_version: i64,
@@ -344,30 +347,19 @@ fn blocked_cause(blocked: &TaskBlocked, note: &str) -> String {
         (BlockedReasonKind::RequiredTaskFailed, None) => "a required task failed".to_string(),
         (BlockedReasonKind::BudgetCeiling, _) => "budget ceiling reached".to_string(),
         (BlockedReasonKind::WallClockCeiling, _) => "wall-clock ceiling reached".to_string(),
+        (BlockedReasonKind::DispatchCeiling, _) => "dispatch ceiling reached".to_string(),
         (BlockedReasonKind::DependencyDidNotPass, _) => "dependency did not pass".to_string(),
         (BlockedReasonKind::StagingRefused, _) => format!("staging refused: {}", note.trim()),
+        (BlockedReasonKind::Unknown, _) => "a reason this controller does not know".to_string(),
     };
     format!("blocked: {why}")
-}
-
-/// Whether `task` is one instance of a fan-out node that also settled under its bare name.
-///
-/// A mapped node publishes one `task_result` per instance (`node[key]`) plus a rollup under the
-/// bare node name whose `cost_usd` is already the sum of its instances, and nothing on the wire
-/// marks either line. A declared task name may not contain a bracket, so `node[` … `]` names an
-/// instance and nothing else; requiring the rollup to be present keeps the instances counted if a
-/// run ever ends before its node settles.
-fn is_folded_instance(task: &str, results: &[TaskResult]) -> bool {
-    let Some((node, rest)) = task.split_once('[') else {
-        return false;
-    };
-    !node.is_empty() && rest.ends_with(']') && results.iter().any(|r| r.task == node)
 }
 
 /// Fold a session log's NDJSON into a [`ParsedRun`]. Torn/blank/foreign lines are skipped (a
 /// tailing reader's discipline), so a partially-written log still yields whatever completed.
 pub(crate) fn parse_session(content: &str) -> ParsedRun {
     let mut run = ParsedRun::default();
+    let mut blocks: Vec<PlanTaskWire> = Vec::new();
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -419,7 +411,15 @@ pub(crate) fn parse_session(content: &str) -> ParsedRun {
             Ev::PlanAdmitted {
                 plan_version,
                 tasks,
+                nested,
             } => {
+                blocks.extend(
+                    tasks
+                        .iter()
+                        .chain(&nested)
+                        .filter(|t| t.kind == BLOCK_KIND)
+                        .cloned(),
+                );
                 let plan_version: i64 = plan_version.into();
                 // The engine re-admits the same version every iteration, and the post-run
                 // epilogue admits a one-task stub under it too; the (run_id, plan_version)
@@ -437,7 +437,7 @@ pub(crate) fn parse_session(content: &str) -> ParsedRun {
                     else {
                         continue;
                     };
-                    for t in tasks {
+                    for t in tasks.into_iter().chain(nested) {
                         if !merged.iter().any(|m| m.name == t.name) {
                             merged.push(t);
                         }
@@ -450,7 +450,8 @@ pub(crate) fn parse_session(content: &str) -> ParsedRun {
                     // Re-serializing a value that just deserialized cleanly cannot fail, but the
                     // controller doesn't panic on a run's data: a plan that somehow won't
                     // round-trip is dropped like any other unreadable line.
-                    let Ok(graph_json) = serde_json::to_string(&tasks) else {
+                    let graph: Vec<PlanTaskWire> = tasks.into_iter().chain(nested).collect();
+                    let Ok(graph_json) = serde_json::to_string(&graph) else {
                         continue;
                     };
                     run.plans.push(ParsedPlan {
@@ -514,12 +515,13 @@ pub(crate) fn parse_session(content: &str) -> ParsedRun {
     // a graph once and publishes per-task costs without a running total. Summing the engine's own
     // numbers is what keeps that spend on the ledger.
     if run.cost_usd.is_none() {
-        let spent: f64 = run
-            .task_results
-            .iter()
-            .filter(|t| !is_folded_instance(&t.task, &run.task_results))
-            .filter_map(|t| t.cost_usd)
-            .sum();
+        let blocks = Blocks::from_admitted(&blocks, &[]);
+        let spent = count_spend(
+            run.task_results
+                .iter()
+                .map(|t| (t.task.as_str(), t.cost_usd.unwrap_or(0.0))),
+            &blocks,
+        );
         if spent > 0.0 {
             run.cost_usd = Some(spent);
         }
@@ -937,6 +939,31 @@ mod tests {
         assert_eq!(parse_session(&log).cost_usd, Some(0.75));
     }
 
+    #[test]
+    fn rows_inside_a_block_are_booked_once_under_the_row_that_covers_them() {
+        let row = |task: &str, cost: f64| {
+            format!(
+                r#"{{"v":1,"kind":"task_result","task":"{task}","status":"pass","cost_usd":{cost}}}"#
+            )
+        };
+        let log = [
+            r#"{"v":1,"kind":"plan_admitted","plan_version":1,"tasks":[{"name":"search","kind":"block"},{"name":"each","kind":"block"},{"name":"solo","kind":"command"},{"name":"fan","kind":"command"}],"nested":[{"name":"search/work","kind":"agent"},{"name":"each/inner","kind":"block"},{"name":"each/inner/x","kind":"agent"}]}"#.to_string(),
+            row("search[round-1]/work", 0.1),
+            row("search[round-2]/work", 0.2),
+            row("search", 0.3),
+            row("each[a]/inner/x", 0.4),
+            row("each[a]/inner", 0.4),
+            row("each[a]", 0.4),
+            row("each[b]/inner/x", 0.5),
+            row("solo", 0.05),
+            row("fan[k]", 0.1),
+            row("fan", 0.1),
+        ]
+        .join("\n");
+        let spent = parse_session(&log).cost_usd.unwrap();
+        assert!((spent - 1.35).abs() < 1e-9, "{spent}");
+    }
+
     /// A playbook run's product is what its tasks emitted: each passing task's `output`, keyed by
     /// task name, which is the document a schedule's cursor addresses. A retried task's last
     /// attempt wins, a failed one contributes nothing, and a log without outputs leaves it empty.
@@ -1313,6 +1340,22 @@ mod tests {
             5
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_task_the_dispatch_ceiling_blocked_names_it_and_an_unknown_reason_still_reads() {
+        for (reason, want) in [
+            ("dispatch_ceiling", "scan blocked: dispatch ceiling reached"),
+            (
+                "operator_veto",
+                "scan blocked: a reason this controller does not know",
+            ),
+        ] {
+            let log = format!(
+                r#"{{"v":1,"kind":"task_result","task":"scan","status":"blocked","iter":0,"note":"","blocked":{{"reason":"{reason}"}}}}"#
+            );
+            assert_eq!(parse_session(&log).failure_cause().as_deref(), Some(want));
+        }
     }
 
     #[test]

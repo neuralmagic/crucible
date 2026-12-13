@@ -734,12 +734,9 @@ fn read_start(dir: &Path) -> String {
     let Ok(record) = serde_json::from_str::<StartRecord>(&text) else {
         return String::new();
     };
-    let time: String = record
-        .started_at
-        .split_once('T')
-        .map(|(_, rest)| rest.chars().take(8).collect())
-        .unwrap_or_default();
-    time
+    crate::stamp::day_and_time(&record.started_at)
+        .map(|(_, time)| time)
+        .unwrap_or_default()
 }
 
 /// The binary the Run button spawns: an override beats the checkout's build, which beats `$PATH`.
@@ -941,7 +938,7 @@ mod tests {
         let demo = &live.packs[0];
         assert_eq!(demo.tasks.len(), 2);
         assert_eq!(demo.passed, 1);
-        assert_eq!(demo.started_at, "10:00:00");
+        assert_eq!(demo.started_at, "10:00:00Z");
 
         append(&pack, &[SECOND, SHUTDOWN]);
         let done = wait_for(&client, &mut seen, "the shutdown", |snapshot| {

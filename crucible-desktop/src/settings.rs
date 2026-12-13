@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::editor::Editor;
 use crate::profile::Profile;
-use crate::workspace::{Rails, Workspace};
+use crate::runs::Range;
+use crate::workspace::{Columns, Rails, Workspace};
 
 /// The colours the app paints with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,10 +24,21 @@ pub enum Theme {
     Midnight,
     Ember,
     Moss,
+    System,
+    Portal,
+    Catalog,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 4] = [Theme::Graphite, Theme::Midnight, Theme::Ember, Theme::Moss];
+    pub const ALL: [Theme; 7] = [
+        Theme::Graphite,
+        Theme::Midnight,
+        Theme::Ember,
+        Theme::Moss,
+        Theme::System,
+        Theme::Portal,
+        Theme::Catalog,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -34,6 +46,9 @@ impl Theme {
             Theme::Midnight => "Midnight",
             Theme::Ember => "Ember",
             Theme::Moss => "Moss",
+            Theme::System => "System",
+            Theme::Portal => "Portal",
+            Theme::Catalog => "Catalog",
         }
     }
 }
@@ -123,6 +138,64 @@ impl TextSize {
     }
 }
 
+/// Where an interface font is used: headings and figures, or everything else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontRole {
+    Display,
+    Text,
+}
+
+impl FontRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            FontRole::Display => "Display",
+            FontRole::Text => "Text",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiFont {
+    #[default]
+    Inter,
+    RedHatText,
+    RedHatDisplay,
+}
+
+impl UiFont {
+    pub const ALL: [UiFont; 3] = [UiFont::Inter, UiFont::RedHatText, UiFont::RedHatDisplay];
+
+    pub fn label(self) -> &'static str {
+        self.family()
+    }
+
+    pub fn family(self) -> &'static str {
+        match self {
+            UiFont::Inter => rune_theme_opencode::FAMILIES.0,
+            UiFont::RedHatText => "Red Hat Text",
+            UiFont::RedHatDisplay => "Red Hat Display",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            UiFont::Inter => "Bundled with the app (OFL), so it looks the same everywhere.",
+            UiFont::RedHatText | UiFont::RedHatDisplay => {
+                "Read from this machine's font store; never bundled."
+            }
+        }
+    }
+
+    fn file_names(self) -> &'static [&'static str] {
+        match self {
+            UiFont::Inter => &[],
+            UiFont::RedHatText => &["redhattext", "red-hat-text", "red_hat_text"],
+            UiFont::RedHatDisplay => &["redhatdisplay", "red-hat-display", "red_hat_display"],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LogFont {
@@ -165,12 +238,16 @@ impl LogFont {
 
 #[derive(Clone)]
 pub struct Settings {
+    pub display_font: UiFont,
+    pub text_font: UiFont,
+    pub ui_fonts: Vec<UiFont>,
     pub log_font: LogFont,
     pub log_pager: bool,
     /// The TX-02 face found on this machine, when there is one.
     pub tx02: Option<PathBuf>,
     /// The run workspace as the user last arranged it; `None` lays each run out by its graph.
     pub layout: Option<Workspace>,
+    columns: Option<toml::Value>,
     pub rails: Rails,
     pub theme: Theme,
     pub appearance: Appearance,
@@ -187,6 +264,7 @@ pub struct Settings {
     pub keychain: bool,
     /// Ask GitHub once a day whether a newer release exists.
     pub updates: bool,
+    dismissed_controller_updates: BTreeMap<String, String>,
     /// Announce the signed-in user's runs as they finish.
     pub notify: bool,
     /// Announce decision requests the signed-in user may answer as they open.
@@ -215,6 +293,9 @@ pub struct Settings {
     pub profile: Option<String>,
     /// The team each profile acts as (`team:<slug>`), by profile name.
     act_as: BTreeMap<String, String>,
+    runs_range: BTreeMap<String, String>,
+    pub kube_contexts: Vec<String>,
+    favorites: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     /// Where draft working copies are kept; `None` keeps them in the app's data directory.
     pub drafts_dir: Option<PathBuf>,
     /// The cost and time ceilings a pack folder dropped on the app is test-fired under.
@@ -231,12 +312,19 @@ pub struct Settings {
 #[serde(default)]
 struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
+    display_font: Option<UiFont>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_font: Option<UiFont>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     log_font: Option<LogFont>,
-    log_pager: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plain_log: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tx02_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    layout: Option<Workspace>,
+    layout: Option<toml::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<Workspace>,
     #[serde(skip_serializing_if = "Rails::is_fitted")]
     rails: Rails,
     #[serde(skip_serializing_if = "crate::filter::Filters::is_default")]
@@ -249,6 +337,8 @@ struct Config {
     compact_graph: Option<bool>,
     keychain: Option<bool>,
     check_updates: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dismissed_controller_updates: BTreeMap<String, String>,
     notify: Option<bool>,
     notify_decisions: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -277,6 +367,12 @@ struct Config {
     /// The team each profile acts as, by profile name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     act_as: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    runs_range: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    kube_contexts: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    favorites: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent: Option<crate::agent::Config>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -317,11 +413,31 @@ impl Settings {
             None if tx02.is_some() => LogFont::Tx02,
             None => LogFont::Plex,
         };
+        let ui_fonts: Vec<UiFont> = UiFont::ALL
+            .into_iter()
+            .filter(|font| font.file_names().is_empty() || installed(font.file_names()))
+            .collect();
+        let usable = |font: Option<UiFont>| {
+            font.filter(|font| ui_fonts.contains(font))
+                .unwrap_or_default()
+        };
+        let display_font = usable(config.display_font);
+        let text_font = usable(config.text_font);
         Settings {
+            display_font,
+            text_font,
+            ui_fonts,
             log_font,
-            log_pager: config.log_pager.unwrap_or(false),
+            log_pager: !config.plain_log.unwrap_or(false),
             tx02,
-            layout: config.layout.and_then(Workspace::repaired),
+            layout: config
+                .workspace
+                .or_else(|| {
+                    let columns = config.layout.clone()?.try_into::<Columns>().ok()?;
+                    Some(Workspace::from(columns))
+                })
+                .and_then(Workspace::repaired),
+            columns: config.layout,
             rails: config.rails,
             filters: config.filters,
             theme: config.theme,
@@ -335,6 +451,7 @@ impl Settings {
             compact_graph: config.compact_graph.unwrap_or(true),
             keychain: config.keychain.unwrap_or(false),
             updates: config.check_updates.unwrap_or(true),
+            dismissed_controller_updates: config.dismissed_controller_updates,
             notify: config.notify.unwrap_or(true),
             ask: config.notify_decisions.unwrap_or(true),
             editor: config.editor,
@@ -350,6 +467,9 @@ impl Settings {
             profiles: config.profiles,
             profile: config.profile,
             act_as: config.act_as,
+            runs_range: config.runs_range,
+            kube_contexts: config.kube_contexts,
+            favorites: config.favorites,
             drafts_dir: config.drafts_dir.filter(|dir| dir.is_absolute()),
             drop_max_cost: config
                 .drop_max_cost
@@ -391,6 +511,8 @@ impl Settings {
 
     pub fn remove_profile(&mut self, name: &str) {
         self.forge_links.remove(name);
+        self.favorites.remove(name);
+        self.dismissed_controller_updates.remove(name);
         if self.profiles.remove(name).is_some() {
             if self.profile.as_deref() == Some(name) {
                 self.profile = None;
@@ -457,6 +579,48 @@ impl Settings {
         }
     }
 
+    pub fn favorites(&self, scope: crate::library::FavoriteScope<'_>) -> Option<&BTreeSet<String>> {
+        self.favorites.get(scope.profile)?.get(scope.user)
+    }
+
+    pub fn toggle_favorite(&mut self, scope: crate::library::FavoriteScope<'_>, key: &str) {
+        if self.unreadable.is_some() || scope.user.is_empty() {
+            return;
+        }
+        let accounts = self.favorites.entry(scope.profile.to_string()).or_default();
+        let saved = accounts.entry(scope.user.to_string()).or_default();
+        if !saved.remove(key) {
+            saved.insert(key.to_string());
+        }
+        if saved.is_empty() {
+            accounts.remove(scope.user);
+        }
+        if accounts.is_empty() {
+            self.favorites.remove(scope.profile);
+        }
+        self.save();
+    }
+
+    pub fn runs_range(&self, playbook: &str) -> Range {
+        self.runs_range
+            .get(playbook)
+            .and_then(|saved| saved.parse().ok())
+            .unwrap_or_default()
+    }
+
+    pub fn set_runs_range(&mut self, playbook: &str, range: Range) {
+        let changed = match range {
+            Range::All => self.runs_range.remove(playbook).is_some(),
+            range => {
+                let saved = range.to_string();
+                self.runs_range.insert(playbook.to_string(), saved.clone()) != Some(saved)
+            }
+        };
+        if changed {
+            self.save();
+        }
+    }
+
     pub fn use_profile(&mut self, name: &str) {
         if self.profile.as_deref() != Some(name) {
             self.profile = Some(name.to_string());
@@ -490,6 +654,25 @@ impl Settings {
         &self.path
     }
 
+    pub fn font(&self, role: FontRole) -> UiFont {
+        match role {
+            FontRole::Display => self.display_font,
+            FontRole::Text => self.text_font,
+        }
+    }
+
+    pub fn set_font(&mut self, role: FontRole, font: UiFont) -> bool {
+        if !self.ui_fonts.contains(&font) || self.font(role) == font {
+            return false;
+        }
+        match role {
+            FontRole::Display => self.display_font = font,
+            FontRole::Text => self.text_font = font,
+        }
+        self.save();
+        true
+    }
+
     pub fn set_log_font(&mut self, font: LogFont) {
         if font == LogFont::Tx02 && self.tx02.is_none() {
             return;
@@ -500,6 +683,9 @@ impl Settings {
 
     pub fn set_layout(&mut self, layout: Option<Workspace>) {
         if self.layout != layout {
+            if layout.is_none() {
+                self.columns = None;
+            }
             self.layout = layout;
             self.save();
         }
@@ -510,6 +696,16 @@ impl Settings {
             self.rails = rails;
             self.save();
         }
+    }
+
+    pub fn toggle_kube_context(&mut self, context: &str) {
+        match self.kube_contexts.iter().position(|known| known == context) {
+            Some(at) => {
+                self.kube_contexts.remove(at);
+            }
+            None => self.kube_contexts.push(context.to_string()),
+        }
+        self.save();
     }
 
     pub fn set_theme(&mut self, theme: Theme) {
@@ -549,6 +745,20 @@ impl Settings {
 
     pub fn set_updates(&mut self, on: bool) {
         self.updates = on;
+        self.save();
+    }
+
+    pub fn controller_update_dismissed(&self, profile: &str, version: &str) -> bool {
+        self.dismissed_controller_updates
+            .get(profile)
+            .is_some_and(|dismissed| {
+                crate::version::beside(dismissed, version) == Some(std::cmp::Ordering::Equal)
+            })
+    }
+
+    pub fn dismiss_controller_update(&mut self, profile: &str, version: &str) {
+        self.dismissed_controller_updates
+            .insert(profile.to_string(), version.to_string());
         self.save();
     }
 
@@ -689,10 +899,13 @@ impl Settings {
             return;
         }
         let config = Config {
+            display_font: (self.display_font != UiFont::Inter).then_some(self.display_font),
+            text_font: (self.text_font != UiFont::Inter).then_some(self.text_font),
             log_font: Some(self.log_font),
-            log_pager: Some(self.log_pager),
+            plain_log: (!self.log_pager).then_some(true),
             tx02_path: None,
-            layout: self.layout.clone(),
+            layout: self.columns.clone(),
+            workspace: self.layout.clone(),
             rails: self.rails,
             filters: self.filters,
             theme: self.theme,
@@ -703,6 +916,7 @@ impl Settings {
             compact_graph: Some(self.compact_graph),
             keychain: Some(self.keychain),
             check_updates: Some(self.updates),
+            dismissed_controller_updates: self.dismissed_controller_updates.clone(),
             notify: Some(self.notify),
             notify_decisions: Some(self.ask),
             editor: self.editor,
@@ -719,6 +933,9 @@ impl Settings {
             view_plugins: Some(self.view_plugins),
             profile: self.profile.clone(),
             act_as: self.act_as.clone(),
+            runs_range: self.runs_range.clone(),
+            kube_contexts: self.kube_contexts.clone(),
+            favorites: self.favorites.clone(),
             profiles: self.profiles.clone(),
             drafts_dir: self.drafts_dir.clone(),
             drop_max_cost: Some(self.drop_max_cost),
@@ -766,8 +983,8 @@ pub fn fonts(settings: &Settings) -> &'static [&'static [u8]] {
     Box::leak(fonts.into_boxed_slice())
 }
 
-pub fn families() -> (&'static str, &'static str) {
-    rune_theme_opencode::FAMILIES
+pub fn families(settings: &Settings) -> (&'static str, &'static str) {
+    (settings.text_font.family(), rune_theme_opencode::FAMILIES.1)
 }
 
 /// Take the retired Tauri app's profiles, the one it opened by default and its drop ceilings,
@@ -804,7 +1021,13 @@ fn find_tx02() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    font_dirs().iter().find_map(|dir| scan(dir, 0))
+    font_dirs()
+        .iter()
+        .find_map(|dir| scan(dir, 0, &["tx-02", "tx02"]))
+}
+
+fn installed(names: &[&str]) -> bool {
+    font_dirs().iter().any(|dir| scan(dir, 0, names).is_some())
 }
 
 fn font_dirs() -> Vec<PathBuf> {
@@ -827,7 +1050,7 @@ fn font_dirs() -> Vec<PathBuf> {
 }
 
 /// Depth-bounded so a font tree with a symlink loop cannot hang the app at startup.
-fn scan(dir: &Path, depth: usize) -> Option<PathBuf> {
+fn scan(dir: &Path, depth: usize, names: &[&str]) -> Option<PathBuf> {
     if depth > 3 {
         return None;
     }
@@ -836,7 +1059,7 @@ fn scan(dir: &Path, depth: usize) -> Option<PathBuf> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if let Some(found) = scan(&path, depth + 1) {
+            if let Some(found) = scan(&path, depth + 1, names) {
                 return Some(found);
             }
             continue;
@@ -846,7 +1069,7 @@ fn scan(dir: &Path, depth: usize) -> Option<PathBuf> {
         if extension != "ttf" && extension != "otf" {
             continue;
         }
-        if !(name.contains("tx-02") || name.contains("tx02")) {
+        if !names.iter().any(|wanted| name.contains(wanted)) {
             continue;
         }
         if ["italic", "oblique", "bold", "semicondensed"]
@@ -883,6 +1106,46 @@ mod tests {
     use crate::settings::*;
 
     #[test]
+    fn a_column_layout_is_read_once_and_kept_for_older_versions_until_a_reset() {
+        use crate::workspace::PaneKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crucible-playbooks").join("config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let columns = r#"
+[[layout.columns]]
+share = 1.0
+
+[[layout.columns.groups]]
+tabs = ["log", "tasks"]
+active = "tasks"
+share = 1.0
+"#;
+        fs::write(&path, columns).unwrap();
+        let mut settings = Settings::load_from(path.clone());
+        let mut layout = settings.layout.clone().unwrap();
+        assert!(layout.showing(PaneKind::Tasks));
+        assert_eq!(layout.groups().count(), 1);
+
+        layout.activate(PaneKind::Graph);
+        settings.set_layout(Some(layout.clone()));
+        let text = fs::read_to_string(&path).unwrap();
+        let stored: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(
+            stored["layout"],
+            toml::from_str::<toml::Value>(columns).unwrap()["layout"],
+            "older versions still read the columns they wrote"
+        );
+        assert!(stored.get("workspace").is_some());
+        assert_eq!(Settings::load_from(path.clone()).layout, Some(layout));
+
+        settings.set_layout(None);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("layout") && !text.contains("workspace"));
+        assert_eq!(Settings::load_from(path.clone()).layout, None);
+    }
+
+    #[test]
     fn the_update_check_is_on_until_turned_off_and_stays_off() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("crucible-playbooks").join("config.toml");
@@ -895,6 +1158,44 @@ mod tests {
                 .unwrap()
                 .contains("check_updates = false")
         );
+    }
+
+    #[test]
+    fn dismissing_an_update_survives_restarts_but_not_a_new_version_or_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut settings = Settings::load_from(path.clone());
+        assert!(!settings.controller_update_dismissed("production", "0.9.8"));
+        settings.dismiss_controller_update("production", "0.9.8");
+        let read = Settings::load_from(path);
+        assert!(read.controller_update_dismissed("production", "0.9.8"));
+        assert!(read.controller_update_dismissed("production", "v0.9.8+rebuilt"));
+        assert!(!read.controller_update_dismissed("production", "0.9.9"));
+        assert!(!read.controller_update_dismissed("staging", "0.9.8"));
+        assert!(!read.controller_update_dismissed("production", "unknown"));
+    }
+
+    #[test]
+    fn the_log_pager_is_on_until_turned_off_and_stays_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crucible-playbooks").join("config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "log_pager = false\n").unwrap();
+        let mut settings = Settings::load_from(path.clone());
+        assert!(settings.log_pager);
+        settings.set_theme(Theme::Moss);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("log_pager") && !text.contains("plain_log"));
+        assert!(Settings::load_from(path.clone()).log_pager);
+        settings.set_log_pager(false);
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("plain_log = true")
+        );
+        assert!(!Settings::load_from(path.clone()).log_pager);
+        settings.set_log_pager(true);
+        assert!(Settings::load_from(path.clone()).log_pager);
     }
 
     #[test]
@@ -1021,6 +1322,144 @@ proxxy = "socks5://127.0.0.1:1080"
             "removing the profile in use forgets it"
         );
         assert!(!after.profiles().contains_key("jump"));
+    }
+
+    #[test]
+    fn watched_clusters_survive_switching_and_removing_controller_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut settings = Settings::load_from(path.clone());
+        settings
+            .set_profile_def(
+                "wdc",
+                &Profile {
+                    url: "https://wdc.example.com".to_string(),
+                    ..Profile::default()
+                },
+            )
+            .unwrap();
+        settings.toggle_kube_context("pirate");
+        settings.toggle_kube_context("wdc");
+        settings.use_profile("wdc");
+        settings.use_profile("default");
+        settings.remove_profile("wdc");
+        assert_eq!(Settings::load_from(path).kube_contexts, ["pirate", "wdc"]);
+    }
+
+    #[test]
+    fn favorites_survive_restarts_and_stay_with_their_profile_account_and_kind() {
+        use crate::library::FavoriteScope;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut settings = Settings::load_from(path.clone());
+        let scope = || FavoriteScope {
+            profile: "production",
+            user: "wren",
+        };
+        settings.toggle_favorite(scope(), "registered:triage");
+        settings.toggle_favorite(scope(), "draft:triage");
+        settings.toggle_favorite(
+            FavoriteScope {
+                profile: "local",
+                user: "wren",
+            },
+            "draft:local",
+        );
+        settings.toggle_favorite(
+            FavoriteScope {
+                profile: "production",
+                user: "robin",
+            },
+            "draft:other",
+        );
+        let read = Settings::load_from(path.clone());
+        let saved = read.favorites(scope()).unwrap();
+        assert_eq!(
+            saved.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["draft:triage", "registered:triage"]
+        );
+        assert!(
+            read.favorites(FavoriteScope {
+                profile: "production",
+                user: "robin"
+            })
+            .unwrap()
+            .contains("draft:other")
+        );
+        assert!(
+            read.favorites(FavoriteScope {
+                profile: "local",
+                user: "wren"
+            })
+            .unwrap()
+            .contains("draft:local")
+        );
+        assert!(
+            read.favorites(FavoriteScope {
+                profile: "local",
+                user: "robin"
+            })
+            .is_none()
+        );
+        settings.toggle_favorite(scope(), "registered:triage");
+        let read = Settings::load_from(path.clone());
+        assert_eq!(
+            read.favorites(scope())
+                .unwrap()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["draft:triage"]
+        );
+        settings.toggle_favorite(scope(), "draft:triage");
+        let read = Settings::load_from(path);
+        assert!(read.favorites(scope()).is_none());
+        assert!(
+            read.favorites(FavoriteScope {
+                profile: "production",
+                user: "robin"
+            })
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn the_timeline_range_is_kept_per_playbook_until_it_is_all_again() {
+        use crate::runs::Range;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crucible-playbooks").join("config.toml");
+        let mut settings = Settings::load_from(path.clone());
+        assert_eq!(settings.runs_range("triage"), Range::All);
+
+        settings.set_runs_range("triage", Range::Last(7));
+        settings.set_runs_range(
+            "backport",
+            Range::Days {
+                from: 20_780,
+                to: 20_783,
+            },
+        );
+        let read = Settings::load_from(path.clone());
+        assert_eq!(read.runs_range("triage"), Range::Last(7));
+        assert_eq!(
+            read.runs_range("backport"),
+            Range::Days {
+                from: 20_780,
+                to: 20_783
+            }
+        );
+        assert_eq!(read.runs_range("other"), Range::All);
+
+        settings.set_runs_range("triage", Range::All);
+        assert_eq!(
+            Settings::load_from(path.clone()).runs_range("triage"),
+            Range::All
+        );
+        settings.set_runs_range("backport", Range::All);
+        assert!(!fs::read_to_string(&path).unwrap().contains("runs_range"));
+
+        fs::write(&path, "[runs_range]\ntriage = \"soon\"\n").unwrap();
+        assert_eq!(Settings::load_from(path).runs_range("triage"), Range::All);
     }
 
     #[test]
@@ -1166,6 +1605,78 @@ proxxy = "socks5://127.0.0.1:1080"
     }
 
     #[test]
+    fn display_and_text_fonts_are_kept_apart_while_this_machine_can_draw_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crucible-playbooks").join("config.toml");
+        let mut settings = Settings::load_from(path.clone());
+        assert_eq!(settings.font(FontRole::Display), UiFont::Inter);
+        assert_eq!(settings.font(FontRole::Text), UiFont::Inter);
+        assert!(settings.ui_fonts.contains(&UiFont::Inter));
+
+        settings.ui_fonts = vec![UiFont::Inter];
+        assert!(
+            !settings.set_font(FontRole::Text, UiFont::RedHatText),
+            "a missing font is refused"
+        );
+        assert_eq!(settings.font(FontRole::Text), UiFont::Inter);
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap_or_default()
+                .contains("_font = \"red")
+        );
+
+        settings.ui_fonts = UiFont::ALL.to_vec();
+        assert!(settings.set_font(FontRole::Display, UiFont::RedHatDisplay));
+        assert!(settings.set_font(FontRole::Text, UiFont::RedHatText));
+        assert!(
+            !settings.set_font(FontRole::Text, UiFont::RedHatText),
+            "picking it again is a no-op"
+        );
+        assert_eq!(settings.font(FontRole::Display), UiFont::RedHatDisplay);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("display_font = \"red-hat-display\""),
+            "{text}"
+        );
+        assert!(text.contains("text_font = \"red-hat-text\""), "{text}");
+        assert_eq!(
+            families(&settings).0,
+            "Red Hat Text",
+            "the sans slot is the text font"
+        );
+
+        let reloaded = Settings::load_from(path.clone());
+        for (role, picked) in [
+            (FontRole::Display, UiFont::RedHatDisplay),
+            (FontRole::Text, UiFont::RedHatText),
+        ] {
+            let expected = if reloaded.ui_fonts.contains(&picked) {
+                picked
+            } else {
+                UiFont::Inter
+            };
+            assert_eq!(
+                reloaded.font(role),
+                expected,
+                "an uninstalled font falls back to Inter"
+            );
+        }
+
+        assert!(settings.set_font(FontRole::Display, UiFont::Inter));
+        assert!(settings.set_font(FontRole::Text, UiFont::Inter));
+        assert!(!fs::read_to_string(&path).unwrap().contains("_font = \"red"));
+    }
+
+    #[test]
+    fn the_font_scan_finds_red_hat_faces_by_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("redhat")).unwrap();
+        fs::write(dir.path().join("redhat/RedHatText-Regular.otf"), b"").unwrap();
+        assert!(scan(dir.path(), 0, UiFont::RedHatText.file_names()).is_some());
+        assert!(scan(dir.path(), 0, UiFont::RedHatDisplay.file_names()).is_none());
+    }
+
+    #[test]
     fn the_tx02_scan_ignores_italic_and_condensed_faces() {
         let dir = tempfile::tempdir().unwrap();
         for name in [
@@ -1176,7 +1687,10 @@ proxxy = "socks5://127.0.0.1:1080"
             fs::write(dir.path().join(name), b"").unwrap();
         }
         assert_eq!(
-            scan(dir.path(), 0).unwrap().file_name().unwrap(),
+            scan(dir.path(), 0, &["tx-02", "tx02"])
+                .unwrap()
+                .file_name()
+                .unwrap(),
             "TX-02-Regular.otf"
         );
     }

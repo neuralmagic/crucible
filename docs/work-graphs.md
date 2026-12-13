@@ -547,6 +547,11 @@ and a leading `.` in the key are written `%25`, `%2F`, `%5C`, `%00`, and `%2E`, 
 failed tasks and from passing tasks. `files` tells if the files of that task are present. A
 skipped, blocked, or transport-failed task stages no files.
 
+`stage = "epilogue"` is deprecated in a playbook source; the compiler warns and names `ensure`
+on a block that holds the graph as the replacement. The epilogue still runs, after every
+block's ensure has settled. Its `outcome` and staged files cover tasks in the root scope only,
+with a block listed by its own row.
+
 Epilogue results are advisory. They cannot undo the keep of the candidate. The engine writes
 their rows to the session log and RESULTS.md (`epilogue` / `epilogue-skip` /
 `epilogue-fail`). The PR body gets an "Epilogue checks (advisory)" section, with failures

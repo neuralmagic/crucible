@@ -19,8 +19,8 @@ name: Docker
 #   v<x.y.z>      release tags
 #   stable        crucible-buildit only: the newest release tag's build
 #
-# crucible-kueue (docker/Containerfile.kueue) is pushed to quay.io/crucible-ai alone, with the
-# first three tags.
+# crucible-kueue (docker/Containerfile.kueue) is pushed to quay.io/crucible-ai alone with
+# FEATURES=environments enabled by default, tagged with both standard and `environments-` aliases.
 on:
   push:
     branches: [main]
@@ -338,6 +338,9 @@ jobs:
             type=sha,format=short
             type=ref,event=tag
             type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,format=short,prefix=environments-sha-
+            type=ref,event=tag,prefix=environments-
+            type=raw,value=environments-latest,enable={{is_default_branch}}
 
       - name: Assemble multi-arch manifest
         env:

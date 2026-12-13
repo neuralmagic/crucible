@@ -352,7 +352,7 @@ export interface PillOptions {
 
 /// Whether a node is drawn as a one-line pill: a plain command task, once the graph is a run's.
 export function isPill(node: WorkflowGraphNode, pills: PillOptions | null): boolean {
-  return pills !== null && node.kind === 'command' && (node.fanout ?? null) === null;
+  return pills !== null && node.kind === 'command' && (node.fanout ?? null) === null && (node.execution ?? null) === null;
 }
 
 /// How wide a pill is: its name and whatever trails it, within a floor and a card's width.

@@ -420,8 +420,8 @@ fn sandbox_finding(e: &anyhow::Error) -> Option<String> {
             cause.downcast_ref::<manifest::ManifestError>(),
             Some(manifest::ManifestError::UnknownSandbox { .. })
         ) || matches!(
-            cause.downcast_ref::<crate::plan::ir::PlanError>(),
-            Some(crate::plan::ir::PlanError::SessionSpansSandboxes { .. })
+            cause.downcast_ref::<crate::plan::ir::error::PlanError>(),
+            Some(crate::plan::ir::error::PlanError::SessionSpansSandboxes { .. })
         );
         sandbox.then(|| cause.to_string())
     })
@@ -720,7 +720,7 @@ pub fn uninjected_script_warnings(m: &Manifest, manifest_dir: &Path) -> Vec<Stri
             TaskKind::Command { command } | TaskKind::Evaluate { command, .. } => command,
             _ => continue,
         };
-        for file in pack_files_named(command, manifest_dir) {
+        for file in pack_files_named(&command.to_string(), manifest_dir) {
             if !delivered.contains(file.as_str()) {
                 warnings.push(format!(
                     "task `{}` runs `{file}`, which the pack carries but no [workspace].inject \

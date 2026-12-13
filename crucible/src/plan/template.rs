@@ -41,6 +41,7 @@ pub fn iteration_template(
                 session: None,
                 needs: "any".to_string(),
                 required: true,
+                execution: None,
                 isolation: None,
                 join: Join::default(),
                 stage: Stage::Iteration,

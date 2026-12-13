@@ -38,6 +38,7 @@ impl App {
         let seen = self.remote.notified;
         for done in finished.iter().filter(|done| done.seq > seen) {
             self.remote.notified = done.seq;
+            self.logo.finished(&done.key, &done.status);
             let looking = notify::app_focused()
                 && self
                     .selected_live()
@@ -207,6 +208,40 @@ impl App {
             .launch(launcher.target.clone(), body, uploads);
     }
 
+    /// Launch only the tasks the form's offers come from, with no params, so the next form offers
+    /// fresh values. The form's ceilings bound it like any launch.
+    pub fn submit_refresh(&mut self) {
+        let Some(launcher) = &mut self.remote.launcher else {
+            return;
+        };
+        let (max_cost, max_time) = match form::ceilings(
+            &launcher.cost.text,
+            &launcher.time.text,
+            launcher.caps.0,
+            &launcher.caps.1,
+        ) {
+            Ok(ceilings) => ceilings,
+            Err(why) => {
+                launcher.refusal = Some(why);
+                return;
+            }
+        };
+        launcher.refusal = None;
+        let body = studio::launch_body(
+            &launcher.target,
+            serde_json::json!({ crate::form::CHOICES_REFRESH: "true" }),
+            max_cost,
+            &max_time,
+            launcher.digest.as_deref(),
+            None,
+        );
+        launcher.stage = Stage::Sending;
+        launcher.after = self.remote.replies;
+        self.remote
+            .live_client
+            .launch(launcher.target.clone(), body, Vec::new());
+    }
+
     pub fn pick_param_file(&mut self, i: usize, path: &std::path::Path) {
         let Some(launcher) = &mut self.remote.launcher else {
             return;
@@ -251,13 +286,15 @@ impl App {
                 Ok(key) => {
                     self.remote.launcher = None;
                     self.backend = Backend::Controller;
-                    self.ignition.launched(launched.playbook.clone());
+                    self.logo.form_launched(launched.playbook.clone());
+                    self.logo.launched(key.clone());
                     self.select(Selection::Live {
                         playbook: launched.playbook,
                         launch: Some(key),
                     });
                 }
                 Err(error) => {
+                    self.logo.react(crate::logo::Reaction::Failure);
                     if let Some(launcher) = &mut self.remote.launcher {
                         launcher.stage = Stage::Ready;
                         launcher.refusal = Some(form::Refusal::from(error.as_str()).0);
@@ -282,9 +319,16 @@ impl App {
             .and_then(|l| l.schedule.as_ref())
             .and_then(|s| s.stored.as_deref())
             .cloned();
+        let rerun = self
+            .remote
+            .launcher
+            .as_ref()
+            .is_some_and(|l| l.rerun.is_some());
         let shown = self
             .selected_live()
-            .filter(|live| live.id == prepared.target.id())
+            .filter(|live| {
+                prefills(self.selection.as_ref(), rerun) && live.id == prepared.target.id()
+            })
             .and(self.selected_detail())
             .and_then(|detail| detail.launch.as_ref());
         let previous = match &stored {
@@ -348,13 +392,44 @@ impl App {
         if pack.verdict != Verdict::Running {
             let name = pack.name.clone();
             self.local.launch(&name, MAX_TIME);
+            self.logo.launch_local(name);
         }
     }
 }
 
+/// Whether a new form starts from the shown run's params: only when the user picked that run or
+/// reruns it, never from the newest run a playbook shows by default.
+fn prefills(selection: Option<&Selection>, rerun: bool) -> bool {
+    rerun
+        || matches!(
+            selection,
+            Some(Selection::Live {
+                launch: Some(_),
+                ..
+            })
+        )
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::app::launching::{Due, rerun_due};
+    use crate::Selection;
+    use crate::app::launching::{Due, prefills, rerun_due};
+
+    #[test]
+    fn a_form_starts_from_a_runs_params_only_when_that_run_was_picked_or_is_rerun() {
+        let playbook = Selection::playbook("backport");
+        let run = Selection::Live {
+            playbook: "backport".into(),
+            launch: Some("run-1".into()),
+        };
+        assert!(
+            !prefills(Some(&playbook), false),
+            "the playbook's newest run was not picked"
+        );
+        assert!(!prefills(None, false));
+        assert!(prefills(Some(&run), false));
+        assert!(prefills(Some(&playbook), true));
+    }
 
     #[test]
     fn a_rerun_asked_from_a_note_opens_once_its_run_is_read_and_is_dropped_otherwise() {

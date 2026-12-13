@@ -424,6 +424,11 @@ pub fn render(
         let yaml = serde_norway::to_string(&obj).context("serializing buildit RBAC")?;
         out.push_str(&format!("---\n{yaml}"));
     }
+    for obj in r.kueue_environments_reaper_rbac() {
+        let yaml =
+            serde_norway::to_string(&obj).context("serializing kueue environments reaper RBAC")?;
+        out.push_str(&format!("---\n{yaml}"));
+    }
     if let Some(policy) = r.builder_netpol() {
         let yaml = serde_norway::to_string(&policy)
             .context("serializing the builder pods' NetworkPolicy")?;
@@ -928,8 +933,28 @@ impl Renderer<'_> {
             .map(|dir| dir.to_string_lossy().into_owned())
     }
 
+    fn kueue_tls_enabled(&self) -> bool {
+        let Some(kueue) = &self.profile.kueue else {
+            return false;
+        };
+        if !kueue.tls {
+            return false;
+        }
+        match self.opts.cluster.as_deref() {
+            Some(cluster) => kueue.serves(cluster),
+            None => kueue.serves(crate::deploy::profile::HUB_CLUSTER),
+        }
+    }
+
     fn env(&self) -> Result<Vec<core::EnvVar>> {
         let mut env = Vec::new();
+        if self.kueue_tls_enabled() {
+            env.push(core::EnvVar {
+                name: crate::deploy::profile::KueueCfg::ENV_CA_CERT.to_string(),
+                value: Some(crate::deploy::profile::KueueCfg::TLS_CA_CERT_PATH.to_string()),
+                ..Default::default()
+            });
+        }
         if self
             .profile
             .cluster
@@ -1276,6 +1301,13 @@ exit $rc
         if let Some(dir) = self.loop_spiffe_dir() {
             mounts.push(ro(LOOP_SPIFFE_VOLUME, &dir, None));
         }
+        if self.kueue_tls_enabled() {
+            mounts.push(ro(
+                "kueue-ca",
+                crate::deploy::profile::KueueCfg::TLS_CA_MOUNT_DIR,
+                None,
+            ));
+        }
         if self.profile.secrets.push_authfile.is_some() {
             mounts.push(ro("quay-push", PUSH_AUTHFILE_DIR, None));
         }
@@ -1347,6 +1379,23 @@ exit $rc
                 csi: Some(core::CSIVolumeSource {
                     driver: SPIFFE_CSI_DRIVER.to_string(),
                     read_only: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        if self.kueue_tls_enabled() {
+            volumes.push(core::Volume {
+                name: "kueue-ca".to_string(),
+                secret: Some(core::SecretVolumeSource {
+                    secret_name: Some(
+                        crate::deploy::profile::KueueCfg::TLS_CA_SECRET_NAME.to_string(),
+                    ),
+                    items: Some(vec![core::KeyToPath {
+                        key: "ca.crt".to_string(),
+                        path: "ca.crt".to_string(),
+                        ..Default::default()
+                    }]),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1819,6 +1868,16 @@ exit $rc
                     verbs: vec!["create".to_string(), "delete".to_string()],
                     ..Default::default()
                 },
+                rbac::PolicyRule {
+                    api_groups: Some(vec![String::new()]),
+                    resources: Some(vec!["configmaps".to_string()]),
+                    verbs: vec![
+                        "create".to_string(),
+                        "get".to_string(),
+                        "delete".to_string(),
+                    ],
+                    ..Default::default()
+                },
             ]),
         };
 
@@ -2136,6 +2195,32 @@ exit $rc
                 "crucible-buildit-reaper",
                 buildit.namespace.as_str(),
                 vec![rule("batch", &["jobs"], &["list", "delete"])],
+            ));
+        }
+        objects
+    }
+
+    fn kueue_environments_reaper_rbac(&self) -> Vec<SandboxRbacObject> {
+        if !cfg!(feature = "kueue-environments") {
+            return Vec::new();
+        }
+        let Some(kueue) = &self.profile.kueue else {
+            return Vec::new();
+        };
+        if self.profile.cluster.sandbox_readers.is_empty() {
+            return Vec::new();
+        }
+        let mut objects = Vec::new();
+        for ns in &kueue.workload_namespaces {
+            objects.extend(self.reader_grant(
+                "crucible-kueue-environments-reaper",
+                ns.as_str(),
+                vec![rbac::PolicyRule {
+                    api_groups: Some(vec!["llm.redhat.com".to_string()]),
+                    resources: Some(vec!["llmworkloadenvironments".to_string()]),
+                    verbs: vec!["list".to_string(), "delete".to_string()],
+                    ..Default::default()
+                }],
             ));
         }
         objects
@@ -5372,6 +5457,7 @@ mod tests {
                 ),
                 grant("", "persistentvolumeclaims", &[], &["get"]),
                 grant("", "secrets", &[], &["create", "delete"]),
+                grant("", "configmaps", &[], &["create", "delete", "get"]),
             ])
         );
         assert_eq!(

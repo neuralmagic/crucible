@@ -5,7 +5,7 @@
 struct U {
   // The slot in pass pixels: x, y, w, h.
   rect: vec4f,
-  // time, animate (0 or 1), device pixels per point, 0
+  // time, animate (0 or 1), device pixels per point, 1 when the target stores linear light
   p: vec4f,
 };
 @group(0) @binding(0) var bd: texture_2d<f32>;

@@ -5,7 +5,7 @@ struct Params {
   a: vec4f, // time, dt, gravity, sloshAmp
   b: vec4f, // sloshPeriod, stiffness, damping, rest density
   c: vec4f, // kick impulse x and y (this step), dither, particle count
-  d: vec4f, // frame, fleck, 0, 0
+  d: vec4f, // frame, fleck, reaction, energy
 };
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read_write> parts: array<vec4f>;
@@ -120,34 +120,59 @@ fn shadeCells(@builtin(global_invocation_id) gid: vec3u) {
   let id = cidx(x, y);
   let m = mask[id];
   let rest = P.b.w;
-  let frame = i32(P.d.x);
+  let time = P.a.x;
+  let energy = P.d.w;
+  let failed = P.d.z == 3.0;
+  let success = P.d.z == 2.0;
   let wall = rgb(0x241F1Cu);
   let rim = rgb(0x837D74u);
   let cavity = rgb(0x2A2622u);
   let ember = rgb(0x8A2C06u);
-  let melt = rgb(0xE8590Cu);
-  let hot = rgb(0xFFB020u);
+  let melt = mix(rgb(0xE8590Cu), rgb(0xD92B12u), select(0.0, energy * 0.7, failed));
+  let hot = mix(rgb(0xFFB020u), rgb(0xFFD56Au), select(0.0, energy, success));
   let white = rgb(0xFFF1B8u);
-
-  // Ground cells stay transparent: the canvas sits on the app's own surface.
+  let raw = f32(atomicLoad(&dens[id])) / FIX / rest;
+  let near = (densAt(x - 1, y, 0.0) + densAt(x + 1, y, 0.0)
+    + densAt(x, y - 1, 0.0) + densAt(x, y + 1, 0.0)) / (4.0 * rest);
+  let d = mix(raw, near, 0.28);
+  let heat = clamp(near * 0.22 + energy * 0.14, 0.0, 0.55);
   var v = 0u;
-  if (m == 1u) { v = pack(wall); }
-  else if (m == 2u) { v = pack(rim); }
-  else if (m >= 3u) {
-    let d = f32(atomicLoad(&dens[id])) / FIX / rest;
-    let above = densAt(x, y - 1, 0.0) / rest;
+  if (m == 1u) {
+    let edge = select(0.05, 0.14, x < G / 2);
+    v = pack(mix(wall + vec3f(edge), melt, heat));
+  } else if (m == 2u) {
+    let sheen = 0.12 * sin(f32(x) * 0.08) + select(0.0, 0.14, y < 15);
+    v = pack(mix(rim + vec3f(sheen), hot, energy * 0.28));
+  } else if (m >= 3u) {
     var c = cavity;
-    if (d >= 0.45) {
-      let fl = hash(vec3i(x / 2, y / 2 + frame / 14, 5));
-      c = melt;
-      if (d > 2.4) { c = ember; }
-      if (fl > 1.0 - P.d.y * 0.35) { c = hot; }
-      if (above < 0.25) { c = hot; if (hash(vec3i(x, frame / 6, 9)) > 0.85) { c = white; } }
-    } else if (d > 0.06) {
-      c = select(melt, hot, band(d, 2.0, x, y) > 0.5);
-      if (hash(vec3i(x, y, frame / 4)) > 0.8) { c = white; }
+    if (d >= 0.36) {
+      let flow = sin(f32(x) * 0.23 + sin(f32(y) * 0.17 + time * 0.7) * 1.6 - time * 0.8)
+        * cos(f32(y) * 0.21 - time * 0.55);
+      let warmth = band(clamp(0.42 + flow * 0.27 + energy * 0.18, 0.0, 1.0), 5.0, x, y);
+      c = mix(ember, melt, 0.55 + warmth * 0.45);
+      c = mix(c, hot, smoothstep(0.55, 0.95, warmth) * 0.65);
+      let above = densAt(x, y - 2, 0.0) / rest;
+      let crest = 1.0 - smoothstep(0.10, 0.65, above);
+      c = mix(c, hot, crest * 0.85);
+      c = mix(c, white, crest * (0.12 + energy * 0.3));
+    } else if (d > 0.05) {
+      c = mix(melt, hot, 0.6 + energy * 0.4);
+    } else {
+      c = mix(cavity, ember, clamp(near * 0.25, 0.0, 0.4));
     }
     v = pack(c);
+    if (m == 5u && d <= 0.05) { v = 0u; }
+    if (energy > 0.05 && m == 5u) {
+      for (var spark = 0; spark < 5; spark++) {
+        let seed = hash(vec3i(spark, 7, 13));
+        let life = fract(time * 0.6 + seed);
+        let sx = 25.0 + seed * 45.0 + sin(life * 5.0 + seed * 9.0) * 3.0;
+        let sy = 12.0 - life * 13.0;
+        if (abs(f32(x) - sx) < 0.8 && abs(f32(y) - sy) < 1.2 && life < energy) {
+          v = pack(mix(hot, white, 1.0 - life));
+        }
+      }
+    }
   }
   shade[id] = v;
 }

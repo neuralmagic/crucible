@@ -1,5 +1,5 @@
-//! The manifest allowlist as data. `strict` is crucible's: nothing that reaches a Secret, a
-//! volume claim, a toleration or a Kueue setting of the agent's choosing. `tenant` is for callers
+//! The manifest allowlist as data. `strict` is crucible's: nothing that reaches a Secret (beyond
+//! env values from the `env_secrets` it is given), a volume claim, a toleration or a Kueue setting of the agent's choosing. `tenant` is for callers
 //! whose own RBAC already covers those: it adds them and reserves only the server's label domain
 //! and the keys it sets. A TOML file can start from either and add or remove entries; a CEL tool
 //! policy can tighten any of them further.
@@ -26,6 +26,8 @@ pub struct Lists {
     pub env_sources: BTreeSet<String>,
     /// `envFrom[]` fields.
     pub env_from: BTreeSet<String>,
+    /// Secrets an `env[].valueFrom.secretKeyRef` may name when `env_sources` lacks `secretKeyRef`.
+    pub env_secrets: BTreeSet<String>,
     /// Label and annotation domains reserved for the server and the platform, besides the
     /// server's own label domain.
     pub reserved_domains: BTreeSet<String>,
@@ -48,7 +50,7 @@ impl Lists {
         }
     }
 
-    fn each(&self) -> [&BTreeSet<String>; 10] {
+    fn each(&self) -> [&BTreeSet<String>; 11] {
         [
             &self.pod,
             &self.container,
@@ -57,13 +59,14 @@ impl Lists {
             &self.projected_sources,
             &self.env_sources,
             &self.env_from,
+            &self.env_secrets,
             &self.reserved_domains,
             &self.allowed_labels,
             &self.allowed_annotations,
         ]
     }
 
-    fn each_mut(&mut self) -> [&mut BTreeSet<String>; 10] {
+    fn each_mut(&mut self) -> [&mut BTreeSet<String>; 11] {
         [
             &mut self.pod,
             &mut self.container,
@@ -72,6 +75,7 @@ impl Lists {
             &mut self.projected_sources,
             &mut self.env_sources,
             &mut self.env_from,
+            &mut self.env_secrets,
             &mut self.reserved_domains,
             &mut self.allowed_labels,
             &mut self.allowed_annotations,
@@ -197,6 +201,7 @@ impl Profile {
                 projected_sources: set(&["configMap", "downwardAPI"]),
                 env_sources: set(&["fieldRef", "resourceFieldRef", "configMapKeyRef"]),
                 env_from: set(&["configMapRef", "prefix"]),
+                env_secrets: BTreeSet::new(),
                 reserved_domains: set(&["kueue.x-k8s.io", "openshell.ai", "spiffe.io"]),
                 allowed_labels: BTreeSet::new(),
                 allowed_annotations: BTreeSet::new(),
@@ -229,6 +234,12 @@ impl Profile {
             BuiltIn::Strict => Self::strict(),
             BuiltIn::Tenant => Self::tenant(),
         }
+    }
+
+    /// The profile, also letting pods' env read each of `names` through `secretKeyRef`.
+    pub fn with_env_secrets(mut self, names: &[String]) -> Self {
+        self.lists.env_secrets.extend(names.iter().cloned());
+        self
     }
 
     /// `strict`, `tenant`, or a TOML file: `base = "strict"|"tenant"` with optional `[add]` and

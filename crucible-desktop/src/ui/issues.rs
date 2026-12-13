@@ -1,5 +1,8 @@
 //! The Issues page: the issues the controller works for itself, one in full, and parking it.
 
+use crate::history::{Detail, Place};
+use crate::ui::navigation::ViewLink;
+
 use crux::dto::{Issue, IssueDetail};
 use rune::{El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, SidebarRow, TextInput};
@@ -76,6 +79,7 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
                 })
                 .build(p.k)
                 .key(format!("issue-{}", issue.key))
+                .view_link(Place::detail(Detail::Issue(issue.key.clone())))
         })
         .collect();
     let shown = match (picked, &app.remote.admin.issue) {

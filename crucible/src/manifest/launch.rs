@@ -642,7 +642,7 @@ mod tests {
         assert_eq!(knobs(&tasks, "pair-a"), knobs(&tasks, "pair-b"));
         let build = tasks.iter().find(|t| t.name.0 == "build").expect("build");
         assert!(
-            matches!(&build.task, TaskKind::Command { command } if command == "true"),
+            matches!(&build.task, TaskKind::Command { command } if command == &crucible_contract::command::CommandSpec::from("true")),
             "a command task is untouched"
         );
     }

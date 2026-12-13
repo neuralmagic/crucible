@@ -1,11 +1,11 @@
-//! The Dock and the menu bar: a badge counting what waits on the person, the budget a pinned
-//! launch has used drawn on the Dock icon, the launches running on the profile in use in the Dock
-//! icon's menu, and a menu bar item listing them with the other profiles'.
+//! The Dock and the tray: a badge counting what waits on the person, the budget a pinned launch
+//! has used drawn on the Dock icon, the launches running on the profile in use in the Dock icon's
+//! menu, and a tray item listing them with the other profiles'.
 //!
-//! What they show is worked out from the app's state on every poll and handed to AppKit only when
-//! it changes.
+//! What they show is worked out from the app's state on every poll and handed to the system only
+//! when it changes.
 
-use rune_mac::status::Line;
+use rune::TrayItem;
 
 use crate::App;
 use crate::live::LivePlaybook;
@@ -13,11 +13,11 @@ use crate::live::LivePlaybook;
 /// What the Dock and the menu bar show.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shown {
-    pub badge: Option<String>,
+    pub badge: u32,
     /// The pinned launch's budget used, in thousandths, so a tiny change does not redraw.
     pub progress: Option<u16>,
     pub title: String,
-    pub lines: Vec<Line>,
+    pub lines: Vec<TrayItem>,
     /// The Dock icon's menu: the launches running on the profile in use.
     pub dock: Vec<Jump>,
 }
@@ -126,7 +126,7 @@ pub fn shown(
         0 => "\u{25c7}".to_string(),
         n => format!("\u{25c6} {n}"),
     };
-    let mut lines = vec![Line::Label(if running.is_empty() {
+    let mut lines = vec![label(if running.is_empty() {
         format!("Nothing running on {profile}")
     } else {
         format!("Running on {profile}")
@@ -134,38 +134,53 @@ pub fn shown(
     lines.extend(
         running
             .iter()
-            .map(|r| Line::item(format!("open:{}", r.key), r.line())),
+            .map(|r| TrayItem::action(format!("open:{}", r.key), r.line())),
     );
     if !running.is_empty() {
-        lines.push(Line::Separator);
-        lines.push(Line::Label("Budget on Dock".into()));
-        lines.push(Line::item("pin:", "None").checked(progress.is_none()));
-        lines.extend(running.iter().map(|r| {
-            Line::item(format!("pin:{}", r.key), r.playbook.clone())
-                .checked(pinned == Some(r.key.as_str()))
-        }));
+        lines.push(TrayItem::Separator);
+        let pins = running.iter().map(|r| {
+            TrayItem::check(
+                format!("pin:{}", r.key),
+                r.playbook.clone(),
+                pinned == Some(r.key.as_str()),
+            )
+        });
+        lines.push(TrayItem::submenu(
+            "Budget on Dock",
+            std::iter::once(TrayItem::check("pin:", "None", progress.is_none())).chain(pins),
+        ));
     }
-    for other in others.iter().filter(|o| !o.running.is_empty()) {
-        lines.push(Line::Separator);
-        lines.push(Line::Label(format!("Running on {}", other.name)));
-        lines.extend(
-            other
-                .running
-                .iter()
-                .map(|r| Line::item(format!("open@{}:{}", other.name, r.key), r.line())),
-        );
+    let elsewhere: Vec<TrayItem> = others
+        .iter()
+        .filter(|o| !o.running.is_empty())
+        .map(|other| {
+            TrayItem::submenu(
+                format!("Running on {} ({})", other.name, other.running.len()),
+                other
+                    .running
+                    .iter()
+                    .map(|r| TrayItem::action(format!("open@{}:{}", other.name, r.key), r.line())),
+            )
+        })
+        .collect();
+    if !elsewhere.is_empty() {
+        lines.push(TrayItem::Separator);
+        lines.extend(elsewhere);
     }
-    lines.push(Line::Separator);
+    lines.push(TrayItem::Separator);
     if waiting > 0 {
-        lines.push(Line::item("decisions", format!("{waiting} waiting on you")));
+        lines.push(TrayItem::action(
+            "decisions",
+            format!("{waiting} waiting on you"),
+        ));
     }
     for other in others.iter().filter(|o| o.waiting() > 0) {
-        lines.push(Line::item(
+        lines.push(TrayItem::action(
             format!("waiting@{}", other.name),
             format!("{} waiting on {}", other.waiting(), other.name),
         ));
     }
-    lines.push(Line::item("show", "Open Crucible Playbooks"));
+    lines.push(TrayItem::action("show", "Open Crucible Playbooks"));
     let badge = waiting
         + others
             .iter()
@@ -184,12 +199,16 @@ pub fn shown(
         })
         .collect();
     Shown {
-        badge: (badge > 0).then(|| badge.to_string()),
+        badge: u32::try_from(badge).unwrap_or(u32::MAX),
         progress,
         title,
         lines,
         dock,
     }
+}
+
+fn label(text: String) -> TrayItem {
+    TrayItem::action("", text).enabled(false)
 }
 
 /// What a pick from the menu does.
@@ -248,14 +267,23 @@ impl App {
         );
         self.announce_approvals();
         let last = self.tray.as_ref();
-        if last.map(|s| &s.badge) != Some(&now.badge) {
-            rune_mac::dock::set_badge(now.badge.as_deref());
+        if last.map(|s| s.badge) != Some(now.badge)
+            && let Some(window) = &self.window
+        {
+            window.set_taskbar(
+                rune::Taskbar::new().badge(now.badge, format!("{} waiting on you", now.badge)),
+            );
         }
         if last.map(|s| s.progress) != Some(now.progress) {
-            rune_mac::dock::set_progress(now.progress.map(|p| f64::from(p) / 1000.0));
+            crate::dock_tile::set_progress(now.progress.map(|p| f64::from(p) / 1000.0));
         }
-        if last.map(|s| (&s.title, &s.lines)) != Some((&now.title, &now.lines)) {
-            rune_mac::status::show(&now.title, &now.lines);
+        if let Some(menu) = &self.menu_bar {
+            if last.map(|s| &s.title) != Some(&now.title) {
+                menu.set_title(&now.title);
+            }
+            if last.map(|s| &s.lines) != Some(&now.lines) {
+                menu.set_menu(now.lines.clone());
+            }
         }
         if last.map(|s| &s.dock) != Some(&now.dock) {
             let items = now
@@ -341,9 +369,9 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use rune_mac::status::Line;
+    use rune::TrayItem;
 
-    use crate::tray::{Pick, Running, pick, shown};
+    use crate::tray::{Pick, Running, label, pick, shown};
 
     fn run(key: &str, cost: f64, cap: f64, elapsed: i64, max: Option<i64>) -> Running {
         Running {
@@ -387,15 +415,15 @@ mod tests {
     #[test]
     fn nothing_running_shows_no_progress_and_a_quiet_menu() {
         let s = shown("mpp", &[], 0, Some("gone"), &[]);
-        assert_eq!(s.badge, None);
+        assert_eq!(s.badge, 0);
         assert_eq!(s.progress, None);
         assert_eq!(s.title, "\u{25c7}");
         assert_eq!(
             s.lines,
             [
-                Line::Label("Nothing running on mpp".into()),
-                Line::Separator,
-                Line::item("show", "Open Crucible Playbooks"),
+                label("Nothing running on mpp".into()),
+                TrayItem::Separator,
+                TrayItem::action("show", "Open Crucible Playbooks"),
             ]
         );
     }
@@ -404,19 +432,28 @@ mod tests {
     fn a_pinned_launch_draws_its_budget_and_is_checked() {
         let running = [run("a", 1.0, 4.0, 0, None), run("b", 3.0, 4.0, 0, None)];
         let s = shown("mpp", &running, 2, Some("b"), &[]);
-        assert_eq!(s.badge.as_deref(), Some("2"));
+        assert_eq!(s.badge, 2);
         assert_eq!(s.progress, Some(750));
         assert_eq!(s.title, "\u{25c6} 2");
-        assert!(s.lines.contains(&Line::item("pin:b", "pb-b").checked(true)));
-        assert!(s.lines.contains(&Line::item("pin:", "None").checked(false)));
+        assert!(
+            s.lines.contains(&TrayItem::submenu(
+                "Budget on Dock",
+                [
+                    TrayItem::check("pin:", "None", false),
+                    TrayItem::check("pin:a", "pb-a", false),
+                    TrayItem::check("pin:b", "pb-b", true),
+                ]
+            )),
+            "the pins nest under one item"
+        );
         assert!(
             s.lines
-                .contains(&Line::item("decisions", "2 waiting on you"))
+                .contains(&TrayItem::action("decisions", "2 waiting on you"))
         );
-        let opens: Vec<&Line> = s
+        let opens: Vec<&TrayItem> = s
             .lines
             .iter()
-            .filter(|l| matches!(l, Line::Item { id, .. } if id.starts_with("open:")))
+            .filter(|l| matches!(l, TrayItem::Action { id, .. } if id.starts_with("open:")))
             .collect();
         assert_eq!(opens.len(), 2);
     }
@@ -439,21 +476,25 @@ mod tests {
         ];
         let s = shown("mpp", &[run("a", 0.0, 0.0, 0, None)], 1, None, &others);
         assert_eq!(s.title, "\u{25c6} 2", "running launches on every profile");
-        assert_eq!(s.badge.as_deref(), Some("4"));
-        assert!(s.lines.contains(&Line::Label("Running on wdc".into())));
+        assert_eq!(s.badge, 4);
         assert!(
-            s.lines
-                .iter()
-                .any(|l| matches!(l, Line::Item { id, .. } if id == "open@wdc:w"))
+            s.lines.contains(&TrayItem::submenu(
+                "Running on wdc (1)",
+                [TrayItem::action(
+                    "open@wdc:w",
+                    run("w", 1.0, 2.0, 60, None).line()
+                )]
+            )),
+            "another profile's runs nest under it"
         );
         assert!(
             s.lines
-                .contains(&Line::item("waiting@wdc", "3 waiting on wdc"))
+                .contains(&TrayItem::action("waiting@wdc", "3 waiting on wdc"))
         );
         assert!(
             !s.lines
                 .iter()
-                .any(|l| matches!(l, Line::Label(t) if t.contains("jump"))),
+                .any(|l| matches!(l, TrayItem::Action { label, .. } | TrayItem::Submenu { label, .. } if label.contains("jump"))),
             "a profile that does not answer lists nothing"
         );
         assert_eq!(

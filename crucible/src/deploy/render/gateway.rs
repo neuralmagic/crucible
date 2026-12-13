@@ -16,7 +16,7 @@
 //! Everything here is derived from the rendered loop pod and the profile; the controller creates
 //! these objects per run and supplies the per-run addresses and Secret names.
 
-use crate::deploy::profile::DeployProfile;
+use crate::deploy::profile::{DeployProfile, KueueCfg};
 use crate::deploy::render::pod::env_var;
 use crate::openshell::gateway::{
     AWS_SANDBOX_ROLE_ENV, AWS_WEB_IDENTITY_TOKEN_PATH, GATEWAY_CLIENT_TLS_DIR_ENV, GATEWAY_URL_ENV,
@@ -213,6 +213,7 @@ fn forwarded(name: &str) -> bool {
         || name == AWS_SANDBOX_ROLE_ENV
         || name == SUPERVISOR_IMAGE_ENV
         || name == SANDBOX_RUNTIME_IMAGE_ENV
+        || name == KueueCfg::ENV_CA_CERT
         || name == "OTEL_EXPORTER_OTLP_ENDPOINT"
         || name == "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
 }
@@ -297,6 +298,27 @@ pub fn gateway_pod(
                             .unwrap_or_default(),
                     }),
                     ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+    if env.iter().any(|e| e.name == KueueCfg::ENV_CA_CERT) {
+        mounts.push(core::VolumeMount {
+            name: "kueue-ca".to_string(),
+            mount_path: KueueCfg::TLS_CA_MOUNT_DIR.to_string(),
+            read_only: Some(true),
+            ..Default::default()
+        });
+        volumes.push(core::Volume {
+            name: "kueue-ca".to_string(),
+            config_map: Some(core::ConfigMapVolumeSource {
+                name: KueueCfg::TLS_CA_SECRET_NAME.to_string(),
+                items: Some(vec![core::KeyToPath {
+                    key: "ca.crt".to_string(),
+                    path: "ca.crt".to_string(),
+                    mode: None,
                 }]),
                 ..Default::default()
             }),
@@ -742,6 +764,58 @@ mod tests {
                 .flatten()
                 .any(|e| e.name == AWS_SANDBOX_ROLE_ENV),
             "the role is forwarded for the gateway to assume"
+        );
+    }
+
+    #[test]
+    fn a_kueue_ca_cert_mounts_the_ca_configmap_into_the_gateway_pod() {
+        let p = isolated_profile();
+        let names = GatewayNames::for_run_pod("crucible-run-a");
+        let without = gateway_pod(&p, &names, &loop_pod(), addresses());
+        let has_ca = |pod: &core::Pod| {
+            pod.spec
+                .as_ref()
+                .and_then(|s| s.volumes.as_ref())
+                .is_some_and(|v| v.iter().any(|v| v.name == "kueue-ca"))
+        };
+        assert!(!has_ca(&without), "no kueue CA env, no volume");
+
+        let mut with_ca = loop_pod();
+        with_ca.spec.as_mut().expect("spec").containers[0]
+            .env
+            .as_mut()
+            .expect("env")
+            .push(core::EnvVar {
+                name: KueueCfg::ENV_CA_CERT.into(),
+                value: Some(KueueCfg::TLS_CA_CERT_PATH.into()),
+                value_from: None,
+            });
+        let pod = gateway_pod(&p, &names, &with_ca, addresses());
+        assert!(has_ca(&pod));
+        let spec = pod.spec.expect("spec");
+        let cm = spec
+            .volumes
+            .iter()
+            .flatten()
+            .find(|v| v.name == "kueue-ca")
+            .and_then(|v| v.config_map.as_ref())
+            .expect("ConfigMap volume");
+        assert_eq!(cm.name, KueueCfg::TLS_CA_SECRET_NAME);
+        let container = &spec.containers[0];
+        let mount = container
+            .volume_mounts
+            .iter()
+            .flatten()
+            .find(|m| m.name == "kueue-ca")
+            .expect("mounted");
+        assert_eq!(mount.mount_path, KueueCfg::TLS_CA_MOUNT_DIR);
+        assert_eq!(mount.read_only, Some(true));
+        assert!(
+            container.env.iter().flatten().any(|e| {
+                e.name == KueueCfg::ENV_CA_CERT
+                    && e.value.as_deref() == Some(KueueCfg::TLS_CA_CERT_PATH)
+            }),
+            "the CA path env is forwarded for the gateway to pass to supervisors"
         );
     }
 

@@ -283,12 +283,14 @@ fn run_composite(mut args: Args, manifest_path: PathBuf) -> Result<()> {
     )?;
 
     // A composite has no single-repo [publish]; its forks are per component.
+    let unbound = std::collections::BTreeMap::new();
     let bounds = crate::cli::setup::run_bounds(
         &m.outputs,
         &m.build,
         Some(args.pr_repo.as_str()),
         &std::collections::BTreeMap::new(),
-    );
+        m.workflow.as_ref().map_or(&unbound, |w| &w.params),
+    )?;
     let frozen = crate::cli::setup::FrozenProjection {
         broker_env: crate::cli::setup::broker_bounds_env(&bounds, &p.session_log)?,
         disclosure: Some(crate::exposure::covered_from(
@@ -616,6 +618,7 @@ mod tests {
         let previous = SessionEvent::Shutdown {
             outcome: "done".to_string(),
             reason: "a previous run".to_string(),
+            dispatches: None,
         };
         std::fs::write(state.join("session.jsonl"), encode(&previous) + "\n").unwrap();
         let mut args = crate::args::Args::defaults().unwrap();
@@ -630,7 +633,9 @@ mod tests {
         let events: Vec<SessionEvent> = log.lines().filter_map(decode).collect();
         let [
             SessionEvent::Start { goal, gate, .. },
-            SessionEvent::Shutdown { outcome, reason },
+            SessionEvent::Shutdown {
+                outcome, reason, ..
+            },
         ] = &events[..]
         else {
             panic!("the log is not this run's header and shutdown: {log}");

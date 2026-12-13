@@ -1,11 +1,14 @@
 //! What the management pages share: their frame, read states, and the last action's outcome.
 
-use rune::{Color, El, ScrollSpec, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Spinner};
+use crate::history::Place;
+use crate::ui::navigation::ViewLink;
 
-use crate::App;
+use rune::{Color, El, ScrollSpec, col, el, row, text};
+use rune_kit::{Button, ButtonVariant, Loader};
+
 use crate::admin::Loaded;
 use crate::ui::{Paint, TITLE, banner};
+use crate::{App, Page};
 
 /// A management page: its title and a note beside it, then `body`.
 pub(crate) fn frame(
@@ -33,6 +36,7 @@ pub(crate) fn frame(
                 .gap(10.0)
                 .center_y()
                 .window_drag()
+                .child(crate::ui::navigation::controls(app, p))
                 .child(
                     text(
                         app.page
@@ -40,7 +44,7 @@ pub(crate) fn frame(
                             .map_or(title, |group| group.title())
                             .to_string(),
                     )
-                    .font(p.sized(TITLE))
+                    .font(p.display(TITLE))
                     .color(p.c.text_base),
                 )
                 .child(
@@ -62,21 +66,35 @@ pub(crate) fn group_tabs(app: &App, p: &Paint) -> Option<El> {
     if tabs.len() < 2 {
         return None;
     }
-    let options: Vec<(String, String)> = tabs
-        .iter()
-        .map(|page| (page.id().to_string(), page.tab().to_string()))
-        .collect();
-    Some(pills(
-        "group-tabs",
-        &options,
-        Some(app.page.id()),
-        move |app: &mut App, id: &str| {
-            if let Some(page) = tabs.iter().find(|page| page.id() == id) {
-                app.page = *page;
-            }
-        },
-        p,
-    ))
+    Some(
+        row()
+            .key("group-tabs")
+            .gap(6.0)
+            .flex_wrap()
+            .children(tabs.into_iter().map(|page| {
+                let count = match page {
+                    Page::Decisions => app.waiting(),
+                    Page::Approvals => app.approvals_waiting(),
+                    _ => 0,
+                };
+                let label = if count > 0 {
+                    format!("{} {count}", page.tab())
+                } else {
+                    page.tab().to_string()
+                };
+                Button::new(label)
+                    .variant(if page == app.page {
+                        rune_kit::ButtonVariant::Submit
+                    } else {
+                        rune_kit::ButtonVariant::Outline
+                    })
+                    .on_press(move |app: &mut App| app.page = page)
+                    .build(p.k)
+                    .radius(999.0)
+                    .key(format!("group-tabs-{}", page.id()))
+                    .view_link(Place::page(page))
+            })),
+    )
 }
 
 /// The newest action's outcome, or a spinner while one is on its way.
@@ -87,7 +105,7 @@ fn outcome(app: &App, p: &Paint) -> Option<El> {
                 .key("outcome")
                 .gap(8.0)
                 .center_y()
-                .child(Spinner::new().size(12.0).color(p.c.text_muted).build(p.k))
+                .child(Loader::new().size(12.0).color(p.c.text_muted).build(p.k))
                 .child(
                     text("Saving\u{2026}")
                         .font(p.k.ty.small)
@@ -125,7 +143,7 @@ pub(crate) fn reading(what: &str, p: &Paint) -> El {
         .key(format!("{}-loading", what.replace(' ', "-")))
         .gap(8.0)
         .center_y()
-        .child(Spinner::new().size(14.0).color(p.c.text_muted).build(p.k))
+        .child(Loader::new().size(14.0).color(p.c.text_muted).build(p.k))
         .child(
             text(format!("Reading {what}\u{2026}"))
                 .font(p.k.ty.ui)
@@ -203,6 +221,7 @@ pub(crate) fn scrolled(key: &str, body: El, p: &Paint) -> El {
             stick_bottom: false,
         })
         .scroll_edge_fade(8.0)
+        .scroll_anchor()
         .child(body);
     p.k.scroll_bar(area).w_full().grow(1.0).min_h(0.0)
 }

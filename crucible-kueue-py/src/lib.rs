@@ -35,7 +35,9 @@ fn raise(error: Error) -> PyErr {
             json!({"kind": "not_granted"})
         }
         Error::Token { .. } => json!({"kind": "token"}),
-        Error::Client(_) | Error::Http { .. } => json!({"kind": "transport"}),
+        Error::Client(_) | Error::CaCert { .. } | Error::Http { .. } => {
+            json!({"kind": "transport"})
+        }
         Error::Protocol { .. } | Error::ResultsPath { .. } => json!({"kind": "protocol"}),
         Error::NoResults { state, body, .. } => {
             json!({"kind": "no_results", "state": state, "body": body})
@@ -101,6 +103,24 @@ impl NativeClient {
             .map_err(raise)
     }
 
+    fn url(&self) -> String {
+        self.client.url().to_string()
+    }
+
+    fn token_file(&self) -> Option<String> {
+        match self.client.token() {
+            Token::File(path) => Some(path.to_string_lossy().into_owned()),
+            Token::Static(_) => None,
+        }
+    }
+
+    fn static_token(&self) -> Option<String> {
+        match self.client.token() {
+            Token::Static(token) => Some(token.clone()),
+            Token::File(_) => None,
+        }
+    }
+
     fn call<'py>(
         &self,
         py: Python<'py>,
@@ -125,7 +145,8 @@ impl NativeClient {
             .map_err(raise)
     }
 
-    #[pyo3(signature = (kind, name, until, namespace, timeout_seconds))]
+    #[pyo3(signature = (kind, name, until, namespace, environment, timeout_seconds))]
+    #[allow(clippy::too_many_arguments)]
     fn wait<'py>(
         &self,
         py: Python<'py>,
@@ -133,20 +154,29 @@ impl NativeClient {
         name: String,
         until: String,
         namespace: Option<String>,
+        environment: Option<String>,
         timeout_seconds: f64,
     ) -> PyResult<Bound<'py, PyAny>> {
         let timeout = timeout(timeout_seconds)?;
         let client = self.client.clone();
         future_into_py(py, async move {
             client
-                .wait(&kind, &name, &until, namespace.as_deref(), timeout)
+                .wait(
+                    &kind,
+                    &name,
+                    &until,
+                    namespace.as_deref(),
+                    environment.as_deref(),
+                    timeout,
+                )
                 .await
                 .map(|value| value.to_string())
                 .map_err(raise)
         })
     }
 
-    #[pyo3(signature = (kind, name, dest, namespace, pod))]
+    #[pyo3(signature = (kind, name, dest, namespace, environment, pod))]
+    #[allow(clippy::too_many_arguments)]
     fn results<'py>(
         &self,
         py: Python<'py>,
@@ -154,19 +184,28 @@ impl NativeClient {
         name: String,
         dest: PathBuf,
         namespace: Option<String>,
+        environment: Option<String>,
         pod: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client.clone();
         future_into_py(py, async move {
             client
-                .results(&kind, &name, &dest, namespace.as_deref(), pod.as_deref())
+                .results(
+                    &kind,
+                    &name,
+                    &dest,
+                    namespace.as_deref(),
+                    environment.as_deref(),
+                    pod.as_deref(),
+                )
                 .await
                 .map(written)
                 .map_err(raise)
         })
     }
 
-    #[pyo3(signature = (kind, name, dest, namespace, pod))]
+    #[pyo3(signature = (kind, name, dest, namespace, environment, pod))]
+    #[allow(clippy::too_many_arguments)]
     fn results_blocking(
         &self,
         py: Python<'_>,
@@ -174,14 +213,25 @@ impl NativeClient {
         name: &str,
         dest: PathBuf,
         namespace: Option<&str>,
+        environment: Option<&str>,
         pod: Option<&str>,
     ) -> PyResult<String> {
-        py.detach(|| get_runtime().block_on(self.client.results(kind, name, &dest, namespace, pod)))
-            .map(written)
-            .map_err(raise)
+        py.detach(|| {
+            get_runtime().block_on(self.client.results(
+                kind,
+                name,
+                &dest,
+                namespace,
+                environment,
+                pod,
+            ))
+        })
+        .map(written)
+        .map_err(raise)
     }
 
-    #[pyo3(signature = (kind, name, until, namespace, timeout_seconds))]
+    #[pyo3(signature = (kind, name, until, namespace, environment, timeout_seconds))]
+    #[allow(clippy::too_many_arguments)]
     fn wait_blocking(
         &self,
         py: Python<'_>,
@@ -189,11 +239,19 @@ impl NativeClient {
         name: &str,
         until: &str,
         namespace: Option<&str>,
+        environment: Option<&str>,
         timeout_seconds: f64,
     ) -> PyResult<String> {
         let timeout = timeout(timeout_seconds)?;
         py.detach(|| {
-            get_runtime().block_on(self.client.wait(kind, name, until, namespace, timeout))
+            get_runtime().block_on(self.client.wait(
+                kind,
+                name,
+                until,
+                namespace,
+                environment,
+                timeout,
+            ))
         })
         .map(|value| value.to_string())
         .map_err(raise)

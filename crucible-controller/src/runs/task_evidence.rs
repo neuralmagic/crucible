@@ -6,6 +6,7 @@
 //! and the resolved directory is checked against the run's own files root afterwards — a symlinked
 //! task directory does not get to read the rest of the disk.
 
+use crucible_contract::path::{Blocks, TaskPath};
 use crucible_contract::session::TaskStatus;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -56,11 +57,41 @@ pub(crate) fn files_root(scratch_root: &Path, run_id: &str) -> PathBuf {
 
 /// The one path segment `task`'s captured files live under, as the engine names it: a fan-out
 /// instance's key may hold a `/` and is escaped there. `None` when even that is no single segment.
+#[cfg(test)]
 pub fn task_segment(task: &str) -> Option<String> {
-    let segment = crucible::plan::ir::TaskName(task.to_owned())
-        .dir_name()
-        .into_owned();
+    task_segment_in(task, &Blocks::default())
+}
+
+pub fn task_segment_in(task: &str, blocks: &Blocks) -> Option<String> {
+    let segment = match blocks.parse(task) {
+        Ok(path)
+            if path
+                .components()
+                .any(|c| c.name.is_empty() || c.name == "." || c.name == "..") =>
+        {
+            return None;
+        }
+        Ok(path) => path.dir_name(),
+        Err(_) if task.contains('/') => return None,
+        Err(_) => task.to_owned(),
+    };
     safe_segment(&segment).then_some(segment)
+}
+
+pub fn execution_segment(task: &str) -> Option<String> {
+    task_segment_in(task, &blocks_above(task))
+}
+
+fn blocks_above(task: &str) -> Blocks {
+    let mut above = Vec::new();
+    let mut at = TaskPath::parse(task, |_| true)
+        .ok()
+        .and_then(|path| path.parent());
+    while let Some(path) = at {
+        at = path.parent();
+        above.push(path);
+    }
+    above.into_iter().collect()
 }
 
 /// One window of a log within [`MAX_LOG_BYTES`], cut on line boundaries.
@@ -205,18 +236,39 @@ impl SessionTaskResult {
 /// failing attempt after a passing one, which is why the status has to be carried rather than
 /// assumed.
 pub fn session_result(session: &str, task: &str) -> Option<SessionTaskResult> {
-    let mut found = None;
-    for line in session.lines() {
-        let Ok(Value::Object(event)) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if event.get("kind").and_then(Value::as_str) != Some("task_result") {
-            continue;
-        }
-        if event.get("task").and_then(Value::as_str) != Some(task) {
-            continue;
-        }
-        found = Some(SessionTaskResult {
+    session
+        .lines()
+        .rev()
+        .filter_map(task_result)
+        .find(|(name, _)| name == task)
+        .map(|(_, found)| found)
+}
+
+pub fn settled_result(session: &str, task: &str) -> Option<SessionTaskResult> {
+    let blocks = blocks_above(task);
+    session
+        .lines()
+        .rev()
+        .filter_map(task_result)
+        .find(|(name, _)| {
+            blocks
+                .parse(name)
+                .is_ok_and(|path| path.last().key.is_none() && path.template().to_string() == task)
+        })
+        .map(|(_, found)| found)
+}
+
+fn task_result(line: &str) -> Option<(String, SessionTaskResult)> {
+    let Ok(Value::Object(event)) = serde_json::from_str::<Value>(line) else {
+        return None;
+    };
+    if event.get("kind").and_then(Value::as_str) != Some("task_result") {
+        return None;
+    }
+    let task = event.get("task").and_then(Value::as_str)?.to_owned();
+    Some((
+        task,
+        SessionTaskResult {
             status: event
                 .get("status")
                 .and_then(Value::as_str)
@@ -224,9 +276,8 @@ pub fn session_result(session: &str, task: &str) -> Option<SessionTaskResult> {
                 .unwrap_or(TaskStatus::Fail),
             attempts: event.get("attempts").and_then(Value::as_i64),
             payload: event.get("output").cloned().filter(|o| !o.is_null()),
-        });
-    }
-    found
+        },
+    ))
 }
 
 /// The session log a run has: the store first, then the log a local run published in its own
@@ -253,16 +304,20 @@ pub async fn run_session(
 ///
 /// Until the node settles the producer's own `producer.field` list is the only count there is.
 pub fn fanout_width(session: &str, task: &str, over: &str) -> Option<usize> {
-    if let Some(folded) = session_result(session, task) {
-        let instances = folded.payload?.get("instances")?.as_u64()?;
-        return usize::try_from(instances).ok();
+    if let Some(folded) = settled_result(session, task) {
+        return folded_instances(&folded);
     }
     let (producer, field) = over.rsplit_once('.')?;
-    let emitted = session_result(session, producer)?;
+    let emitted = settled_result(session, producer)?;
     if !emitted.passed() {
         return None;
     }
-    Some(emitted.payload?.get(field)?.as_array()?.len())
+    Some(emitted.payload.as_ref()?.get(field)?.as_array()?.len())
+}
+
+pub fn folded_instances(folded: &SessionTaskResult) -> Option<usize> {
+    let instances = folded.payload.as_ref()?.get("instances")?.as_u64()?;
+    usize::try_from(instances).ok()
 }
 
 #[cfg(test)]
@@ -582,5 +637,32 @@ mod tests {
         assert_eq!(fanout_width(empty, "triage", "scan.issues"), Some(0));
         let folded = "{\"kind\":\"task_result\",\"task\":\"triage\",\"status\":\"pass\",\"output\":{\"instances\":0,\"passed\":0,\"failed\":0}}";
         assert_eq!(fanout_width(folded, "triage", "scan.issues"), Some(0));
+    }
+
+    #[test]
+    fn a_path_inside_a_block_is_one_segment_only_where_the_plan_holds_that_block() {
+        let blocks = crucible_contract::path::Blocks::of(["trials", "ship"]);
+        assert_eq!(
+            task_segment_in("trials[a/b]/score", &blocks).as_deref(),
+            Some("trials[a%2Fb]%2Fscore")
+        );
+        assert_eq!(
+            task_segment_in("ship/diagnose", &blocks).as_deref(),
+            Some("ship%2Fdiagnose")
+        );
+        for bad in ["pick/x", "../../etc", "ship/..", "ship/../x", "..", ""] {
+            assert_eq!(task_segment_in(bad, &blocks), None, "{bad:?}");
+        }
+        assert_eq!(
+            execution_segment("search[round-2]/step").as_deref(),
+            Some("search[round-2]%2Fstep")
+        );
+        assert_eq!(
+            execution_segment("review[llm-d/llm-d-router]").as_deref(),
+            Some("review[llm-d%2Fllm-d-router]")
+        );
+        for bad in ["../../../../etc", "a/..", "..", ""] {
+            assert_eq!(execution_segment(bad), None, "{bad:?}");
+        }
     }
 }

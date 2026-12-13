@@ -282,6 +282,45 @@ pub struct PlanTask {
     pub needs: String,
     #[serde(default)]
     pub required: bool,
+    #[serde(default)]
+    pub over: String,
+    #[serde(default)]
+    pub max_fanout: u32,
+}
+
+/// A task inside a block, named by its template path.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NestedTask {
+    #[serde(flatten)]
+    pub task: PlanTask,
+    pub parent: String,
+    pub section: String,
+}
+
+/// What a block or a task mapped over given items declares beyond a plain task.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TaskShape {
+    pub task: String,
+    #[serde(default)]
+    pub block: bool,
+    #[serde(default)]
+    pub result: Option<String>,
+    #[serde(default, rename = "loop")]
+    pub looping: Option<ShapeLoop>,
+    #[serde(default)]
+    pub over_items: Vec<String>,
+    #[serde(default)]
+    pub repeat: Option<u32>,
+}
+
+/// A block's loop: `again` names its task by template path.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ShapeLoop {
+    pub again: String,
+    #[serde(default)]
+    pub rounds: Option<u32>,
+    #[serde(default)]
+    pub duration: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -367,6 +406,8 @@ pub struct RunFile {
     #[serde(default)]
     pub path: String,
     #[serde(default)]
+    pub execution: String,
+    #[serde(default)]
     pub size_bytes: u64,
     /// What `crux run-file` takes to fetch this file's content.
     #[serde(default)]
@@ -380,6 +421,10 @@ pub struct RunGraph {
     pub plan_version: i64,
     #[serde(default)]
     pub tasks: Vec<PlanTask>,
+    #[serde(default)]
+    pub nested: Vec<NestedTask>,
+    #[serde(default)]
+    pub shapes: Vec<TaskShape>,
     /// Oldest first, every iteration. The renderer folds this to the latest per task.
     #[serde(default)]
     pub results: Vec<TaskResult>,
@@ -396,6 +441,9 @@ pub struct GraphOutput {
     pub kind: String,
     #[serde(default)]
     pub count: u32,
+    /// The workflow param whose run value is the count; `count` is then its declared `max`.
+    #[serde(default)]
+    pub count_param: Option<String>,
     #[serde(default)]
     pub target: Option<OutputTarget>,
     /// The task this bound hangs off; null attaches it to the graph's sink.
@@ -412,6 +460,14 @@ impl GraphOutput {
     /// bound would show less than the pack may write.
     pub fn is_declared(&self) -> bool {
         self.source.as_deref() != Some("engine-default")
+    }
+
+    /// The count as drawn: `3`, or `<batch_size, max 8>` for a param-bound count.
+    pub fn count_label(&self) -> String {
+        match &self.count_param {
+            Some(param) => format!("<{param}, max {}>", self.count),
+            None => self.count.to_string(),
+        }
     }
 }
 
@@ -1540,10 +1596,18 @@ pub struct DecisionQuestion {
     pub options: Vec<String>,
 }
 
-/// An upstream task's result the request shows.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct DecisionFile {
+    pub path: String,
+    pub media_type: String,
+    pub base64: String,
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct DecisionInput {
     pub task: String,
+    #[serde(default)]
+    pub files: Vec<DecisionFile>,
     #[serde(default)]
     pub status: String,
     #[serde(default)]

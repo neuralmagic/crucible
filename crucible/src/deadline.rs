@@ -18,6 +18,10 @@ pub enum Bound {
     Task(TaskTimeout),
     /// The run's wall-clock ceiling.
     Run(Duration),
+    Grace {
+        ceiling: Duration,
+        grace: Duration,
+    },
 }
 
 /// The run's wall-clock ceiling as the instant it falls.
@@ -25,6 +29,7 @@ pub enum Bound {
 pub struct RunCeiling {
     pub ends: Instant,
     pub ceiling: Duration,
+    pub grace: Option<Duration>,
 }
 
 impl RunCeiling {
@@ -38,6 +43,15 @@ impl RunCeiling {
         Some(RunCeiling {
             ends: at.checked_add(ceiling.saturating_sub(elapsed))?,
             ceiling,
+            grace: None,
+        })
+    }
+
+    pub fn graced(self, grace: Duration) -> Option<Self> {
+        Some(RunCeiling {
+            ends: self.ends.checked_add(grace)?,
+            grace: Some(grace),
+            ..self
         })
     }
 
@@ -68,7 +82,13 @@ impl Deadline {
         });
         let run = run.map(|r| Deadline {
             at: r.ends,
-            bound: Bound::Run(r.ceiling),
+            bound: match r.grace {
+                Some(grace) => Bound::Grace {
+                    ceiling: r.ceiling,
+                    grace,
+                },
+                None => Bound::Run(r.ceiling),
+            },
         });
         match (own, run) {
             (Some(own), Some(run)) if own.at < run.at => Some(own),
@@ -83,6 +103,11 @@ impl Deadline {
             Bound::Task(limit) => format!("timed out: the task ran past its {limit} limit"),
             Bound::Run(ceiling) => format!(
                 "timed out: the run reached its {} wall-clock ceiling",
+                Shown(ceiling)
+            ),
+            Bound::Grace { ceiling, grace } => format!(
+                "timed out: the {} ensure grace after the run's {} wall-clock ceiling ran out",
+                Shown(grace),
                 Shown(ceiling)
             ),
         }
@@ -390,6 +415,35 @@ mod tests {
             run.note(),
             "timed out: the run reached its 90s wall-clock ceiling"
         );
+    }
+
+    #[test]
+    fn a_graced_ceiling_ends_its_grace_later_and_names_both_limits() {
+        let now = Instant::now();
+        let run = RunCeiling::starting(now, Duration::from_secs(60)).unwrap();
+        let graced = run.graced(Duration::from_secs(30)).unwrap();
+        assert_eq!(graced.ends, now + Duration::from_secs(90));
+        assert_eq!(graced.ceiling, Duration::from_secs(60));
+        let deadline = Deadline::for_attempt(now, None, Some(graced)).unwrap();
+        assert_eq!(
+            deadline.bound,
+            Bound::Grace {
+                ceiling: Duration::from_secs(60),
+                grace: Duration::from_secs(30)
+            }
+        );
+        assert_eq!(
+            deadline.note(),
+            "timed out: the 30s ensure grace after the run's 1m wall-clock ceiling ran out"
+        );
+        let own = Deadline::for_attempt(now, Some(timeout("70s")), Some(graced)).unwrap();
+        assert_eq!(
+            own.bound,
+            Bound::Task(timeout("70s")),
+            "a task limit still wins"
+        );
+        let none = run.graced(Duration::ZERO).unwrap();
+        assert_eq!(none.ends, run.ends, "a zero grace ends with the ceiling");
     }
 
     /// The grandchild holds stdout open, so a kill that reached only the shell would leave the

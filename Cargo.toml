@@ -31,7 +31,7 @@ exclude = ["crucible-kueue-py", "third_party/dagre_rust", "third_party/graphlib_
 resolver = "3"
 
 [workspace.package]
-version = "0.9.6"
+version = "0.9.8"
 # Dual-licensed like the repo (LICENSE-MIT / LICENSE-APACHE); the public export's cargo-deny
 # licenses check requires every workspace crate to declare it.
 license = "MIT OR Apache-2.0"
@@ -79,6 +79,12 @@ k8s-openapi = { version = "0.29", features = ["v1_33"] }
 percent-encoding = "2"
 # CEL for MCP tool policy, at the controller's pin.
 cel = { git = "https://github.com/cel-rust/cel-rust", rev = "92f4376e200124e8dbafe5323a69cbe6bc3765c6" }
+
+# Full dev DWARF on ~1000 crates is most of target/; line tables keep backtraces source-mapped.
+# `CARGO_PROFILE_DEV_DEBUG=2` restores full debug info for a session that needs it.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "off"
 
 [profile.release]
 opt-level = 2

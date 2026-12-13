@@ -85,7 +85,7 @@ fn picker(candidates: &[&crate::live::LivePlaybook], base: &str, p: &Paint) -> E
                 .key(format!("compare-{}", launch.key))
                 .role("button")
                 .label(format!("Compare against {}", launch.created))
-                .h(22.0 * p.text)
+                .h(22.0 * p.k.text_scale())
                 .px(9.0)
                 .center_y()
                 .radius(999.0)

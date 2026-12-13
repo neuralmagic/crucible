@@ -10,8 +10,23 @@ use axum::extract::{FromRequest, Request};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
+use std::future::Future;
 use std::sync::Arc;
 use utoipa::ToSchema;
+
+tokio::task_local! {
+    static REQUEST_ID: String;
+}
+
+/// Run `future` with the request id the HTTP middleware minted, so every error and log line in
+/// the request names the same value.
+pub(crate) async fn with_request_id<F: Future>(request_id: String, future: F) -> F::Output {
+    REQUEST_ID.scope(request_id, future).await
+}
+
+pub(crate) fn current_request_id() -> Option<String> {
+    REQUEST_ID.try_with(Clone::clone).ok()
+}
 
 /// JSON request bodies and responses. Decoding goes through `serde_json::Value`, which is the
 /// only reader that carries the engine's arbitrary-precision numbers through tagged enums and
@@ -479,7 +494,8 @@ pub enum ApiError {
         action: crate::authz::action::Action,
         decision: crate::authz::decision::Decision,
     },
-    /// Something unplanned went wrong: a 500 that logs the error chain and names none of it.
+    /// Something unplanned went wrong: a 500 that logs the error chain under the request's id and
+    /// answers with it, naming none of the chain.
     Internal(anyhow::Error),
 }
 
@@ -527,10 +543,16 @@ impl IntoResponse for ApiError {
                     .into_response();
             }
             ApiError::Internal(e) => {
-                tracing::error!(error = format!("{e:#}"), "request failed");
+                let request_id =
+                    current_request_id().unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+                tracing::error!(
+                    request_id = %request_id,
+                    error = format!("{e:#}"),
+                    "request failed"
+                );
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal error".to_string(),
+                    format!("internal error (request id {request_id}; see the controller log)"),
                 )
             }
         };
@@ -622,7 +644,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_internal_error_answers_a_fixed_body_and_logs_its_chain() {
+    async fn an_internal_error_answers_its_request_id_and_logs_its_chain() {
         let log = Log::default();
         let writer = log.clone();
         let dispatch = tracing::Dispatch::new(
@@ -648,14 +670,35 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        assert_eq!(&body[..], br#"{"error":"internal error"}"#);
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let message = body["error"].as_str().unwrap();
+        let request_id = message
+            .strip_prefix("internal error (request id ")
+            .and_then(|rest| rest.strip_suffix("; see the controller log)"))
+            .unwrap();
+        assert!(!request_id.is_empty());
 
         let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         assert!(logged.contains("ERROR"), "{logged}");
         assert!(logged.contains("request failed"), "{logged}");
+        assert!(logged.contains(request_id), "{logged}");
         assert!(
             logged.contains("listing the api keys: connection reset by peer"),
             "{logged}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_internal_error_uses_the_request_scoped_id() {
+        let response = crate::api::state::with_request_id("req-scoped".to_string(), async {
+            ApiError::Internal(anyhow::Error::new(std::io::Error::other("boom"))).into_response()
+        })
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let message = body["error"].as_str().unwrap();
+        assert!(message.contains("req-scoped"), "{message}");
     }
 }

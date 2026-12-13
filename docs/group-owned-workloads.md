@@ -54,7 +54,7 @@ subjects: [{kind: Group, name: crucible:runs}]
 ```
 
 `crucible-kueue-caller` holds every verb the crucible-kueue access checks can ask of a caller,
-Secret reads narrowed to the profile's pull secrets; a render test walks the access checks, so a
+Secret reads narrowed to the profile's `[kueue] secrets`; a render test walks the access checks, so a
 new tool cannot ship without its RBAC. Making the namespace set explicit means adding a team
 namespace to `workload_namespaces` later never opens it to every run.
 

@@ -69,19 +69,12 @@ pub async fn cancel_runs(
         if !crate::runs::workpod::delete_for_sweep(dispatcher.as_ref(), &cluster, &ns, &pod).await {
             continue;
         }
-        crate::runs::workpod::teardown_run_gateway(
+        crate::runs::workpod::teardown_run_resources(
             dispatcher.as_ref(),
             &cluster,
             profile.as_deref(),
             &pod,
-            &ns,
-        )
-        .await;
-        crate::runs::workpod::teardown_run_buildit(
-            dispatcher.as_ref(),
-            &cluster,
-            profile.as_deref(),
-            &pod,
+            Some(&ns),
         )
         .await;
         if row.is_some() {

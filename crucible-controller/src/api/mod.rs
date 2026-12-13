@@ -89,6 +89,8 @@ pub(crate) mod tests;
         crate::issues::api::overrides::unpark_issue,
         crate::issues::api::reconcile_manual::trigger_reconcile,
         crate::playbooks::api::registry::register_playbook,
+        crate::playbooks::api::tags::set_playbook_tags,
+        crate::playbooks::api::tags::set_draft_tags,
         crate::playbooks::api::import::import_candidates,
         crate::playbooks::api::import::propose_pack_import,
         crate::playbooks::api::import::get_pack_import,
@@ -263,7 +265,12 @@ pub(crate) mod tests;
         crate::playbooks::api::images::RankImagesBody,
         dto::CandidateDto,
         dto::RunDetail,
+        dto::PlanStageDto,
         dto::PlanTaskDto,
+        dto::NestedTaskDto,
+        dto::PlanSectionDto,
+        dto::TaskShapeDto,
+        dto::PlanLoopDto,
         dto::TaskResultDto,
         dto::RunGraphDto,
         dto::FanOutCountDto,
@@ -287,6 +294,8 @@ pub(crate) mod tests;
         dto::KeptPrDto,
         dto::RepoHealthDto,
         crate::issues::api::overrides::OverrideAck,
+        crate::playbooks::api::tags::SetPlaybookTags,
+        crate::playbooks::api::tags::PlaybookTags,
         crate::playbooks::api::registry::RegisterPlaybookBody,
         crate::playbooks::api::registry::RegisterAck,
         crate::playbooks::api::import::ImportCandidatesBody,
@@ -338,6 +347,9 @@ pub(crate) mod tests;
         crate::playbooks::plan_graph::GraphNodeDto,
         crate::playbooks::plan_graph::GraphEdgeDto,
         crate::playbooks::plan_graph::FanOutDto,
+        crate::playbooks::plan_graph::GivenDto,
+        crate::playbooks::plan_graph::BlockDto,
+        crate::playbooks::plan_graph::Section,
         crate::playbooks::plan_graph::WhenDto,
         crate::playbooks::plan_graph::CallDto,
         crucible_contract::calls::CallKind,
@@ -523,6 +535,8 @@ pub fn router(state: ApiState) -> Router {
             crate::issues::api::reconcile_manual::trigger_reconcile
         ))
         .routes(routes!(crate::playbooks::api::registry::register_playbook))
+        .routes(routes!(crate::playbooks::api::tags::set_playbook_tags))
+        .routes(routes!(crate::playbooks::api::tags::set_draft_tags))
         .routes(routes!(crate::playbooks::api::import::import_candidates))
         .routes(routes!(crate::playbooks::api::import::propose_pack_import))
         .routes(routes!(crate::playbooks::api::import::get_pack_import))
@@ -886,26 +900,35 @@ pub(crate) async fn trace_requests(
         .extensions()
         .get::<crate::identity::auth::AuthPath>()
         .map_or("", |p| p.as_str());
+    let request_id = uuid::Uuid::now_v7().to_string();
     let span = tracing::info_span!(
         "http.request",
         otel.name = format!("{} {}", req.method(), route),
         otel.kind = "server",
         http.method = %req.method(),
         http.route = %route,
+        request_id = %request_id,
         user_agent.original = user_agent,
         enduser.id = caller,
         crucible.auth_path = auth_path,
         http.status_code = tracing::field::Empty,
         otel.status_code = tracing::field::Empty,
     );
+    let response_id = request_id.clone();
     async move {
-        let resp = next.run(req).await;
-        let span = tracing::Span::current();
-        span.record("http.status_code", resp.status().as_u16());
-        if resp.status().is_server_error() {
-            span.record("otel.status_code", "ERROR");
-        }
-        resp
+        crate::api::state::with_request_id(request_id, async move {
+            let mut resp = next.run(req).await;
+            let span = tracing::Span::current();
+            span.record("http.status_code", resp.status().as_u16());
+            if resp.status().is_server_error() {
+                span.record("otel.status_code", "ERROR");
+            }
+            if let Ok(value) = axum::http::HeaderValue::from_str(&response_id) {
+                resp.headers_mut().insert("x-request-id", value);
+            }
+            resp
+        })
+        .await
     }
     .instrument(span)
     .await

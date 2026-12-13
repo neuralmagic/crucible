@@ -326,7 +326,7 @@ mod tests {
     }
 
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn a_failed_query_answers_a_fixed_500_that_names_nothing_internal(pool: PgPool) {
+    async fn a_failed_query_answers_a_fixed_500_with_a_request_id(pool: PgPool) {
         let app = app(&pool, AuthPath::Session).await;
         sqlx::query("DROP TABLE api_keys CASCADE")
             .execute(&pool)
@@ -339,9 +339,19 @@ mod tests {
                 .body(Body::from(json!({"name": "ci"}).to_string()))
                 .unwrap(),
         ] {
-            let (status, bytes) = crate::testing::oneshot_bytes(&app, req).await;
+            let (status, headers, bytes) = crate::testing::oneshot_parts(&app, req).await;
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-            assert_eq!(&bytes[..], br#"{"error":"internal error"}"#);
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+            let message = body["error"].as_str().expect("error message");
+            let request_id = message
+                .strip_prefix("internal error (request id ")
+                .and_then(|rest| rest.strip_suffix("; see the controller log)"))
+                .expect("request id");
+            assert_eq!(
+                headers.get("x-request-id").and_then(|v| v.to_str().ok()),
+                Some(request_id),
+                "the response header and the error body name the same request"
+            );
         }
     }
 }

@@ -74,10 +74,20 @@ pub(crate) async fn get_task_evidence(
     State(state): State<ApiState>,
     Path((run_id, task)): Path<(String, String)>,
 ) -> ApiResult<Response> {
-    if !task_evidence::safe_segment(&run_id) || task_evidence::task_segment(&task).is_none() {
-        return Ok(bad_request(
-            "a run id is one path segment, and a task name names a directory of one",
-        ));
+    let bad =
+        || bad_request("a run id is one path segment, and a task name names a directory of one");
+    if !task_evidence::safe_segment(&run_id) {
+        return Ok(bad());
+    }
+    let declared = plan_tasks(state.db.pool(), &run_id).await?;
+    let blocks = crucible_contract::path::Blocks::of(
+        declared
+            .iter()
+            .filter(|t| t.kind == crucible_contract::path::BLOCK_KIND)
+            .map(|t| t.name.as_str()),
+    );
+    if task_evidence::task_segment_in(&task, &blocks).is_none() {
+        return Ok(bad());
     }
     let (run, results) = tokio::try_join!(
         crate::runs::store::get_run(state.db.pool(), &run_id),
@@ -89,7 +99,7 @@ pub(crate) async fn get_task_evidence(
 
     let mine: Vec<&crate::runs::model::TaskResult> =
         results.iter().filter(|r| r.task == task).collect();
-    if mine.is_empty() && !planned(state.db.pool(), &run_id, &task).await? {
+    if mine.is_empty() && !declared.iter().any(|t| t.name == task) {
         return Ok(not_found(format!("no task {task:?} in run {run_id}")));
     }
     let latest = mine.iter().max_by_key(|r| r.iter);
@@ -146,16 +156,17 @@ pub(crate) async fn get_task_evidence(
     .into_response())
 }
 
-/// Whether the run's newest admitted plan declares this task. A fan-out instance is never declared,
+/// The tasks the run's newest admitted plan declares. A fan-out instance is never declared,
 /// which is why a recorded result counts on its own.
-async fn planned(pool: &sqlx::PgPool, run_id: &str, task: &str) -> ApiResult<bool> {
+async fn plan_tasks(
+    pool: &sqlx::PgPool,
+    run_id: &str,
+) -> ApiResult<Vec<crucible_contract::session::PlanTaskWire>> {
     let Some(plan) = crate::runs::task_results::latest_run_plan(pool, run_id).await? else {
-        return Ok(false);
+        return Ok(Vec::new());
     };
-    let tasks: Vec<crucible_contract::session::PlanTaskWire> =
-        serde_json::from_str(&plan.graph_json)
-            .with_context(|| format!("decoding the stored task graph for run {run_id}"))?;
-    Ok(tasks.iter().any(|t| t.name == task))
+    Ok(serde_json::from_str(&plan.graph_json)
+        .with_context(|| format!("decoding the stored task graph for run {run_id}"))?)
 }
 
 /// A run's engine output, or where to find it.

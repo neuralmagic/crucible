@@ -271,6 +271,7 @@ fn refusal_headline(refusals: &[crate::playbooks::preflight::ImageRefusal]) -> &
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PlaybookDto {
     pub id: String,
+    pub tags: Vec<String>,
     pub description: String,
     pub source: PlaybookSourceDto,
     /// The git commit, or the tree digest of a draft-sourced pack.
@@ -340,6 +341,7 @@ impl PlaybookDto {
         let dispatch = PackDispatchDto::new(r.agent.as_ref(), cap, catalog);
         PlaybookDto {
             id: r.id,
+            tags: r.tags,
             description: r.description,
             source: r.source.into(),
             rev: r.rev,
@@ -743,13 +745,18 @@ pub(crate) async fn launch_playbook(
         Ok(v) => v,
         Err(refusal) => return refusal,
     };
-    let rerun =
-        match crate::runs::api::rerun::admit_launch(&state, &pack.id, false, body.rerun.as_ref())
-            .await
-        {
-            Ok(rerun) => rerun,
-            Err(refusal) => return refusal.into_response(),
-        };
+    let rerun = match crate::runs::api::rerun::admit_launch(
+        &state,
+        &pack.id,
+        false,
+        body.rerun.as_ref(),
+        &authorized.params,
+    )
+    .await
+    {
+        Ok(rerun) => rerun,
+        Err(refusal) => return refusal.into_response(),
+    };
     let actor = saver.actor.as_deref();
     let owner = caller.subject_principal().map(|p| p.to_string());
     let dispatch_target = saver.dispatch_target.clone();

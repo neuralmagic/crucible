@@ -23,6 +23,20 @@ struct Cli {
     /// Listen address.
     #[arg(long, env = "CRUCIBLE_KUEUE_BIND", default_value = "0.0.0.0:8850")]
     bind: String,
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_TLS_CERT",
+        requires = "tls_key",
+        help = "PEM certificate chain for serving HTTPS."
+    )]
+    tls_cert: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_TLS_KEY",
+        requires = "tls_cert",
+        help = "PEM private key for serving HTTPS."
+    )]
+    tls_key: Option<PathBuf>,
     /// Kubeconfig context; unset uses in-cluster config or the current context.
     #[arg(long, env = "CRUCIBLE_KUEUE_CONTEXT")]
     context: Option<String>,
@@ -112,6 +126,14 @@ struct Cli {
         default_value = "strict"
     )]
     allowlist_profile: String,
+    /// A Secret whose keys a pod's env may read through `secretKeyRef` under a profile that admits
+    /// no other: repeat for each, or comma-separate. The caller must still be allowed to `get` it.
+    #[arg(
+        long = "env-secret",
+        env = "CRUCIBLE_KUEUE_ENV_SECRETS",
+        value_delimiter = ','
+    )]
+    env_secrets: Vec<String>,
     /// Claim naming the caller's Kubernetes user.
     #[arg(long, env = "CRUCIBLE_KUEUE_USER_CLAIM", default_value = "kube_user")]
     user_claim: String,
@@ -245,6 +267,14 @@ struct Cli {
         help = "How `expose` serves workload ports: `tunnel` (default, SPIRE mTLS), `ghostunnel`, or `plaintext` (opt-in naked ClusterIP)"
     )]
     expose_mode: ExposeMode,
+    #[cfg(feature = "environments")]
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_MAX_ENVIRONMENTS_PER_RUN",
+        default_value_t = config::DEFAULT_MAX_ENVIRONMENTS_PER_RUN,
+        help = "The most environments one run may hold at a time"
+    )]
+    max_environments_per_run: usize,
     #[arg(
         long,
         env = "CRUCIBLE_KUEUE_TUNNEL_TRUST_DOMAIN",
@@ -335,7 +365,7 @@ impl Cli {
         Ok(Config {
             labels: Labels::new(&self.label_domain).managed_as(self.manager.clone()),
             ownership: self.ownership,
-            profile: Profile::load(&self.allowlist_profile)?,
+            profile: Profile::load(&self.allowlist_profile)?.with_env_secrets(&self.env_secrets),
             claims: ClaimMap {
                 user: self.user_claim.clone(),
                 user_prefix: self.user_prefix.clone(),
@@ -388,6 +418,10 @@ impl Cli {
                 }),
             cluster_hardware: Vec::new(),
             storage_class_details: Vec::new(),
+            #[cfg(feature = "environments")]
+            max_environments_per_run: self.max_environments_per_run,
+            #[cfg(not(feature = "environments"))]
+            max_environments_per_run: config::DEFAULT_MAX_ENVIRONMENTS_PER_RUN,
         })
     }
 }
@@ -570,13 +604,40 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&cli.bind)
         .await
         .with_context(|| format!("binding {}", cli.bind))?;
-    tracing::info!(bind = %cli.bind, path = crucible_kueue::MCP_PATH, "serving");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .context("serving http")
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    match (cli.tls_cert, cli.tls_key) {
+        (Some(cert), Some(key)) => {
+            let tls_listener = crucible_kueue::tls::TlsListener::bind(
+                listener,
+                crucible_kueue::tls::TlsFiles { cert, key },
+            )
+            .context("configuring tls listener")?;
+            tracing::info!(
+                bind = %cli.bind,
+                path = crucible_kueue::MCP_PATH,
+                tls = true,
+                "serving"
+            );
+            axum::serve(tls_listener, app)
+                .with_graceful_shutdown(shutdown)
+                .await
+                .context("serving https")
+        }
+        _ => {
+            tracing::info!(
+                bind = %cli.bind,
+                path = crucible_kueue::MCP_PATH,
+                tls = false,
+                "serving"
+            );
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown)
+                .await
+                .context("serving http")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -731,6 +792,8 @@ mod tests {
             "rbac",
             "--allowlist-profile",
             "tenant",
+            "--env-secret",
+            "hf-token,gated",
             "--user-claim",
             "preferred_username",
             "--user-prefix",
@@ -773,7 +836,10 @@ mod tests {
         );
         assert_eq!(c.labels.run_id, "kueue-mcp.example.com/run-id");
         assert_eq!(c.ownership, Ownership::Rbac);
-        assert_eq!(c.profile, Profile::tenant());
+        assert_eq!(
+            c.profile,
+            Profile::tenant().with_env_secrets(&["hf-token".into(), "gated".into()])
+        );
         assert_eq!(c.claims.user, "preferred_username");
         assert_eq!(c.claims.user_prefix, "oidc:");
         assert_eq!(c.claims.groups, "groups");

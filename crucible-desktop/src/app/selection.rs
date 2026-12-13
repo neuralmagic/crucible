@@ -8,7 +8,7 @@ use crate::logline::LogLine;
 use crate::model::PackView;
 use crate::pack::{PackFile, PackFiles};
 use crate::session::TaskView;
-use crate::settings::LogFont;
+use crate::settings::{FontRole, LogFont, UiFont};
 use crate::workspace::PaneKind;
 use crate::{App, Backend, GraphSource, Page, RunView, Selection, inspect, syntax};
 
@@ -282,6 +282,35 @@ impl App {
         }
     }
 
+    pub fn share_url(&self, task: Option<&str>) -> Option<String> {
+        let link = self.link_here(task)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Some(link.url())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let place = match link {
+                Link::Launch {
+                    playbook,
+                    key,
+                    task,
+                } => crate::history::Place {
+                    task,
+                    ..crate::history::Place::selection(Selection::Live {
+                        playbook,
+                        launch: Some(key),
+                    })
+                },
+                Link::Local { pack } => crate::history::Place::selection(Selection::Local(pack)),
+                _ => return None,
+            };
+            let mut url = url::Url::parse(&web_sys::window()?.location().href().ok()?).ok()?;
+            url.set_fragment(place.address().strip_prefix('#'));
+            Some(url.to_string())
+        }
+    }
+
     pub fn select(&mut self, selection: Selection) {
         if self.selection.as_ref() != Some(&selection) {
             self.forget_run_view();
@@ -293,6 +322,8 @@ impl App {
     }
 
     pub(crate) fn forget_run_view(&mut self) {
+        self.artifacts.expanded = None;
+        self.artifacts.saved = None;
         self.run = RunView::default();
     }
 
@@ -302,6 +333,25 @@ impl App {
         self.run.inspect.from = None;
         self.run.inspect.pick = Some(inspect::Pick::Instance(key.to_string()));
         self.show_pane(PaneKind::Data);
+    }
+
+    pub(crate) fn select_execution(&mut self, scope: Option<String>) {
+        self.run.execution_scope = scope.clone();
+        self.run.log_task = scope;
+        self.run_file = None;
+    }
+
+    pub(crate) fn hold_graph_view(&mut self, tx: &mut rune::Tx) {
+        let (scale, pan) = self.run.camera.resolved();
+        self.run
+            .camera
+            .set_view(rune_kit::zoom_pan::ZoomPanView::Held { scale, pan }, tx);
+    }
+
+    pub(crate) fn select_graph_task(&mut self, task: &str, from: Option<&str>) {
+        self.run.expanded = Some(task.to_owned());
+        self.run.inspect.from = from.map(str::to_owned);
+        self.run.inspect.pick = None;
     }
 
     pub fn toggle_folded(&mut self, task: &str) {
@@ -373,6 +423,12 @@ impl App {
             }
         }
         self.run.log_task = task.map(ToString::to_string);
+    }
+
+    pub fn set_font(&mut self, role: FontRole, font: UiFont, tx: &mut rune::Tx) {
+        if self.settings.set_font(role, font) && role == FontRole::Text {
+            tx.set_font_families(font.family(), rune_theme_opencode::FAMILIES.1);
+        }
     }
 
     pub fn set_log_font(&mut self, font: LogFont) {

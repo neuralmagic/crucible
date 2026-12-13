@@ -1,5 +1,8 @@
 //! Who is signed in, at the foot of the sidebar, and the menu it opens.
 
+use crate::history::Place;
+use crate::ui::navigation::ViewLink;
+
 use crate::live::LiveView;
 use crate::ui::Paint;
 use crate::{App, Backend};
@@ -182,6 +185,7 @@ pub(crate) fn account(app: &App, source: String, p: &Paint, layer: &mut Vec<El>)
                 .label("Settings")
                 .on_press(|app: &mut App| app.toggle_group(crate::Group::Settings))
                 .build(p.k)
-                .key("settings-open"),
+                .key("settings-open")
+                .view_link(Place::page(crate::Page::Settings)),
         )
 }

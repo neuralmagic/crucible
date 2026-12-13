@@ -25,6 +25,7 @@ The note on a blocked task's result is one of these.
 | `required task <task> failed` | A required task failed and the plan short-circuited before this one ran. |
 | `budget ceiling reached` | The plan's spend reached its budget and this task, or this lane of a fan-out, can spend. |
 | `wall-clock ceiling reached` | The plan's wall-clock limit passed. |
+| `dispatch ceiling reached` | The run started as many executions and frames as its dispatch ceiling allows. |
 | `dependency did not pass` | A dependency settled without passing and the task's join needs it to. |
 | `<the runner's reason>` | The runner could not stage the task's declared inputs. |
 
@@ -33,5 +34,18 @@ The note on a blocked task's result is one of these.
 | State | Token | Meaning |
 |---|---|---|
 | Completed | `finished` | Every task settled; the plan is valid when every required task passed. |
-| Halted | `error or budget` | A required task failed (`error`), or a budget or wall-clock ceiling was reached (`budget`); the rest drained as blocked. |
+| Halted | `error or budget` | A required task failed (`error`), or a budget, wall-clock, or dispatch ceiling was reached (`budget`); the rest drained as blocked. |
 | Truncated | `error` | A required task cannot run on this substrate; nothing was dispatched. |
+
+## One block
+
+Each execution of a block (a plain block, one item of a mapped block, or a loop after its last round) runs its body, then its catch list when the body failed of itself, then its ensure list. The block's row is written when the execution settles; neither handler changes it.
+
+| From | Event | To |
+|---|---|---|
+| Body | catch begun | Catch |
+| Body | ensure begun | Ensure |
+| Body | closed | Settled |
+| Catch | ensure begun | Ensure |
+| Catch | closed | Settled |
+| Ensure | closed | Settled |

@@ -51,7 +51,7 @@ const BUILDKIT_IMAGE: &str = "docker.io/moby/buildkit:v0.35.0-rootless";
 const TOOLS_IMAGE: &str = "gcr.io/go-containerregistry/crane:debug";
 pub const WORKSPACE: &str = "/workspace";
 pub const OUT: &str = "/buildit-out";
-pub const FACTS: &str = "/buildit-out/facts";
+pub const FACTS: &str = "/buildit-facts";
 /// Where in a build's facts its steps are stamped (`step::build_args`).
 pub const STEPS_LOG: &str = "steps.log";
 const TOOLS: &str = "/buildit-tools";
@@ -378,13 +378,13 @@ wget -qO- "$CACHE/$CTX" | tar -xzf - -C /workspace"#;
 
 const FETCH_RUN: &str = r#"set -o pipefail
 cp /busybox/busybox /buildit-tools/
-mkdir -p /buildit-out/facts
-if wget -qO /tmp/facts.tar "$CACHE/$PREFIX/facts.tar"; then tar -xf /tmp/facts.tar -C /buildit-out/facts; fi"#;
+mkdir -p /buildit-facts
+if wget -qO /tmp/facts.tar "$CACHE/$PREFIX/facts.tar"; then tar -xf /tmp/facts.tar -C /buildit-facts; fi"#;
 
 /// A layer build's trusted init: the build's facts inputs into its facts, and its cluster caches
 /// restored from the shared cache.
 const PREPARE: &str = r#"for f in ccache.conf cache.json; do
-  if [ -e "/buildit-inputs/$f" ]; then cp "/buildit-inputs/$f" /buildit-out/facts/; fi
+  if [ -e "/buildit-inputs/$f" ]; then cp "/buildit-inputs/$f" /buildit-facts/; fi
 done
 if [ -s /buildit-inputs/snapshots ]; then sh -c "$RESTORE" sh /buildit-inputs/snapshots "$CACHE"; fi"#;
 
@@ -444,7 +444,7 @@ up() {
 }
 finish() {
   if [ -n "$BEFORE" ]; then sh -c "$BEFORE" >> "/buildit-out/$errf" 2>&1; fi
-  if [ -d /buildit-out/facts ] && [ -n "$(ls -A /buildit-out/facts)" ]; then tar -cf /buildit-out/facts.tar -C /buildit-out/facts .; fi
+  if [ -d /buildit-facts ] && [ -n "$(ls -A /buildit-facts)" ]; then tar -cf /buildit-out/facts.tar -C /buildit-facts .; fi
   for f in "$@"; do up "$f"; done
   up "$errf"
   up "$exitf"
@@ -461,7 +461,7 @@ runner=$1; tag=$2; dest=$3; shift 3
 log=/tmp/build.log"#;
 
 /// buildah's storage, and pull access to the registry built images go to.
-const BUILDAH_SETUP: &str = r#"mkdir -p /tmp/containers-run /buildit-out/facts "$TMPDIR" $CACHE_DIRS
+const BUILDAH_SETUP: &str = r#"mkdir -p /tmp/containers-run /buildit-facts "$TMPDIR" $CACHE_DIRS
 printf '[storage]\ndriver = "%s"\ngraphroot = "%s/storage"\nrunroot = "/tmp/containers-run"\n' \
   "$STORAGE_DRIVER" "$STORAGE" > /tmp/storage.conf
 printf 'unqualified-search-registries = ["docker.io"]\n' > /tmp/registries.conf
@@ -478,7 +478,7 @@ fi"#;
 /// in /buildit-tools: its state on the storage volume, [`RUNC`] as its runtime, and pull and push
 /// access to the registry built images go to. A daemon that does not come up ends the build.
 const BUILDKIT_SETUP: &str = r#"bk=/tmp/buildkit
-mkdir -p "$bk" "$XDG_RUNTIME_DIR" /buildit-out/facts "$TMPDIR" $CACHE_DIRS
+mkdir -p "$bk" "$XDG_RUNTIME_DIR" /buildit-facts "$TMPDIR" $CACHE_DIRS
 export PATH="/buildit-tools:$PATH" DOCKER_CONFIG="$bk"
 printf '%s\n' "$RUNC" > "$bk/runc"; chmod +x "$bk/runc"
 printf '%s' "$RUN_MOUNTS" > "$bk/mounts.json"
@@ -563,7 +563,7 @@ done
 exit "$code""#;
 
 /// `step::RUNNER` with its log mirrored to stdout, and its exit record.
-const BUILD_RUN: &str = r#"for f in ccache.conf cache.json; do [ -e "/buildit-inputs/$f" ] && cp "/buildit-inputs/$f" /buildit-out/facts/; done
+const BUILD_RUN: &str = r#"for f in ccache.conf cache.json; do [ -e "/buildit-inputs/$f" ] && cp "/buildit-inputs/$f" /buildit-facts/; done
 : > "$log"
 sh -c "$runner" sh "$log" "$@" &
 r=$!
@@ -675,6 +675,7 @@ pub fn build_job(site: &Site, id: &Ident<'_>, b: &BuildJob<'_>) -> Job {
     let mut mounts = vec![
         mount("workspace", WORKSPACE, false),
         mount("out", OUT, false),
+        mount("facts", FACTS, false),
         mount("storage", STORAGE, false),
         mount("inputs", INPUTS, true),
     ];
@@ -693,6 +694,7 @@ pub fn build_job(site: &Site, id: &Ident<'_>, b: &BuildJob<'_>) -> Job {
     let mut volumes = vec![
         empty_dir("workspace"),
         limited_dir("out", OUT_LIMIT),
+        limited_dir("facts", FACTS_LIMIT),
         empty_dir("storage"),
         inputs_volume(
             id.name,
@@ -749,13 +751,18 @@ pub fn build_job(site: &Site, id: &Ident<'_>, b: &BuildJob<'_>) -> Job {
         volume_mounts: Some(mounts),
         ..Default::default()
     };
-    init.push(archive(
+    let mut build_archive = archive(
         site,
         id,
         "build.exit",
         "build.archive-err",
         &["facts.tar", "image"],
-    ));
+    );
+    build_archive
+        .volume_mounts
+        .get_or_insert_default()
+        .push(mount("facts", FACTS, false));
+    init.push(build_archive);
     volumes.extend(cluster_volume(site));
     job(site, id, Kind::Build, b.limit_secs, init, builder, volumes)
 }
@@ -1703,7 +1710,7 @@ mod tests {
                 read_only: true,
             },
             RunMount {
-                source: "/buildit-out/facts".to_string(),
+                source: "/buildit-facts".to_string(),
                 target: "/buildit".to_string(),
                 read_only: false,
             },
@@ -1812,10 +1819,7 @@ mod tests {
             Some("unix:///tmp/buildkit/buildkitd.sock")
         );
         assert_eq!(env("SNAPSHOTTER").as_deref(), Some("overlayfs"));
-        assert_eq!(
-            env("STEPS").as_deref(),
-            Some("/buildit-out/facts/steps.log")
-        );
+        assert_eq!(env("STEPS").as_deref(), Some("/buildit-facts/steps.log"));
         assert_eq!(env("XDG_RUNTIME_DIR").as_deref(), Some("/tmp/buildkit/run"));
         assert_eq!(env("CACHE_DIRS").as_deref(), Some("/c/deps"));
         assert_eq!(env("RUNC").as_deref(), Some(crate::jobs::RUNC));
@@ -1831,7 +1835,7 @@ mod tests {
             serde_json::json!([
                 { "destination": "/root/a \"b\"", "type": "bind", "source": "/c/deps",
                   "options": ["rbind", "ro"] },
-                { "destination": "/buildit", "type": "bind", "source": "/buildit-out/facts",
+                { "destination": "/buildit", "type": "bind", "source": "/buildit-facts",
                   "options": ["rbind", "rw"] },
             ])
         );
@@ -1858,6 +1862,7 @@ mod tests {
             [
                 ("/workspace", false),
                 ("/buildit-out", false),
+                ("/buildit-facts", false),
                 ("/home/build/.local/share/containers", false),
                 ("/buildit-inputs", true),
                 ("/buildit-tools", true),
@@ -1944,7 +1949,7 @@ mod tests {
                 read_only: true,
             },
             RunMount {
-                source: "/buildit-out/facts".to_string(),
+                source: "/buildit-facts".to_string(),
                 target: "/buildit".to_string(),
                 read_only: false,
             },
@@ -1969,7 +1974,7 @@ mod tests {
             serde_json::json!([
                 { "destination": "/root/it's \"here\"\\n", "type": "bind", "source": "/c/a&b",
                   "options": ["rbind", "ro"] },
-                { "destination": "/buildit", "type": "bind", "source": "/buildit-out/facts",
+                { "destination": "/buildit", "type": "bind", "source": "/buildit-facts",
                   "options": ["rbind", "rw"] },
                 original["mounts"][0],
                 { "destination": "/dev/pts", "type": "bind", "source": "/dev/pts",
@@ -2485,5 +2490,97 @@ mod tests {
             },
             "the deadline, while its pod still terminates"
         );
+    }
+
+    #[test]
+    fn no_container_nests_emptydir_volume_mounts() {
+        let labels = labels();
+        let site = site(None, cluster());
+        let id = ident("buildit-00000000000000a1", &labels);
+        let empty_env = BTreeMap::new();
+        let jobs = [
+            (
+                "build",
+                build_job(
+                    &site,
+                    &id,
+                    &BuildJob {
+                        context_digest: "sha256:ab",
+                        cache_dirs: &[],
+                        runner_args: &[],
+                        engine: Engine::Buildah {
+                            local_tag: "localhost/buildit/x:latest",
+                        },
+                        limit_secs: 600,
+                    },
+                ),
+            ),
+            (
+                "layer",
+                layer_job(
+                    &site,
+                    &id,
+                    &LayerJob {
+                        base: "r/base@sha256:aa",
+                        context_digest: "sha256:ab",
+                        path: "/workspace",
+                        script: "true",
+                        env: &empty_env,
+                        caches: &[],
+                        ccache: false,
+                        limit_secs: 600,
+                    },
+                ),
+            ),
+            (
+                "run",
+                run_job(
+                    &site,
+                    &id,
+                    &RunJob {
+                        image: "r/img@sha256:aa",
+                        cmd: &["true".to_string()],
+                        fetch_paths: &[],
+                        n: 1,
+                        limit_secs: 600,
+                    },
+                ),
+            ),
+        ];
+        for (kind, job) in jobs {
+            let pod = job.spec.unwrap().template.spec.unwrap();
+            let empty_dirs: std::collections::BTreeSet<String> = pod
+                .volumes
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|v| v.empty_dir.is_some())
+                .map(|v| v.name)
+                .collect();
+            for container in pod
+                .init_containers
+                .into_iter()
+                .flatten()
+                .chain(pod.containers)
+            {
+                let paths: Vec<String> = container
+                    .volume_mounts
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|m| empty_dirs.contains(&m.name))
+                    .map(|m| m.mount_path.trim_end_matches('/').to_string())
+                    .collect();
+                for (i, a) in paths.iter().enumerate() {
+                    for b in &paths[i + 1..] {
+                        assert!(
+                            a != b
+                                && !a.starts_with(&format!("{b}/"))
+                                && !b.starts_with(&format!("{a}/")),
+                            "{kind}/{} nests emptyDir mounts {a:?} and {b:?}",
+                            container.name
+                        );
+                    }
+                }
+            }
+        }
     }
 }

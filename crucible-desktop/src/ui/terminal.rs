@@ -28,11 +28,12 @@ pub(crate) fn terminal_fullscreen(pane: &Pane, app: &App, p: &Paint) -> El {
         .gap(10.0)
         .center_y()
         .window_drag()
+        .child(crate::ui::navigation::controls(app, p))
         .fill(p.c.layer_01)
         .child(icon(&oc::CONSOLE, 14.0).color(status_color))
         .child(
             text(pane.title.clone())
-                .font(p.sized(SECTION))
+                .font(p.display(SECTION))
                 .color(p.c.text_base),
         )
         .child(text(status_label).font(p.k.ty.ui).color(status_color));
@@ -128,7 +129,7 @@ pub(crate) fn terminal_pane(pane: &Pane, app: &App, p: &Paint) -> El {
     let mut bar = row()
         .key("terminal-bar")
         .w_full()
-        .h(34.0 * p.text)
+        .h(34.0 * p.k.text_scale())
         .px(10.0)
         .gap(8.0)
         .center_y()
@@ -267,7 +268,7 @@ fn srgb_u8(rgb: [u8; 3]) -> Color {
     }
 }
 
-fn color_to_srgb_u8(c: Color) -> [u8; 3] {
+pub(crate) fn color_to_srgb_u8(c: Color) -> [u8; 3] {
     let to_srgb = |v: f32| {
         let clamped = v.clamp(0.0, 1.0);
         let s = if clamped <= 0.003_130_8 {
@@ -446,15 +447,22 @@ fn viewport(
     screen
 }
 
-pub(crate) fn log_pager_view(lines: &[&str], font_family: Family, app: &App, p: &Paint) -> El {
+pub(crate) fn log_pager_view(
+    total: usize,
+    start: usize,
+    end: usize,
+    visible_lines: &[String],
+    font_family: Family,
+    app: &App,
+    p: &Paint,
+) -> El {
     let base_style = p.sized(TextStyle::new(12.0, 400.0).lh(CELL_H).family(font_family));
     let bold_style = p.sized(TextStyle::new(12.0, 650.0).lh(CELL_H).family(font_family));
     let bg_default = p.c.layer_01;
     let fg_default = p.c.text_base;
     let sel_bg = p.k.selection();
     let theme = vt_theme(p, bg_default);
-    let total = lines.len();
-    let (frame, start, end) = app.log_pager.render_lines(lines, theme);
+    let frame = app.log_pager.render_window(visible_lines, theme);
     let follow = app.log_pager.follow;
     let selection = app.log_pager.selection;
     let selected_copy = selection.and_then(|sel| {
@@ -539,7 +547,7 @@ pub(crate) fn log_pager_view(lines: &[&str], font_family: Family, app: &App, p: 
     let status = row()
         .key("log-pager-status")
         .w_full()
-        .h(26.0 * p.text)
+        .h(26.0 * p.k.text_scale())
         .px(10.0)
         .gap(10.0)
         .center_y()

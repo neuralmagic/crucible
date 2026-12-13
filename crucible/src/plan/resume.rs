@@ -1,7 +1,7 @@
 //! Resuming a playbook from its session log: what the interrupted run settled, what it spent, and
 //! how long it had been running (RFC-0002:C-PLAYBOOK-RESUME).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -9,7 +9,8 @@ use crucible_contract::session::SessionEvent;
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::variant::VariantName;
-use crate::plan::exec::{FanoutSummary, Prior, TaskResult, row_task};
+use crate::plan::exec::engine_settled::settles_in_engine;
+use crate::plan::exec::{FanoutSummary, Prior, TaskResult, blocks_of, row_task};
 use crate::plan::ir::{TaskName, ValidPlan};
 use crate::plan::machine::BlockedReason;
 
@@ -190,23 +191,37 @@ impl RunStart {
 pub fn fold(log: &str, plan: &ValidPlan, elapsed: Duration) -> Result<Prior, ResumeError> {
     let mut prior = Prior {
         elapsed,
+        blocks: blocks_of(plan),
         ..Prior::default()
     };
     let mut held: BTreeMap<String, f64> = BTreeMap::new();
+    let mut started: BTreeSet<String> = BTreeSet::new();
+    let mut rows_dispatched: Vec<TaskName> = Vec::new();
     for event in log.lines().filter_map(crucible_contract::session::decode) {
         prior.shut_down = false;
         match event {
             SessionEvent::PlanAdmitted { .. } => prior.admitted = true,
             SessionEvent::TaskStarted {
-                task, estimate_usd, ..
+                task,
+                attempt,
+                estimate_usd,
+                ..
             } => {
-                if estimate_usd.is_finite() && estimate_usd > 0.0 {
-                    *held.entry(task).or_default() += estimate_usd;
+                if attempt == 1 {
+                    prior.dispatches += 1;
                 }
+                if estimate_usd.is_finite() && estimate_usd > 0.0 {
+                    *held.entry(task.clone()).or_default() += estimate_usd;
+                }
+                started.insert(task);
             }
             SessionEvent::Recovery { .. } => {
                 prior.reserved_usd += held.values().sum::<f64>();
                 held.clear();
+            }
+            SessionEvent::FrameStarted { task, at } => {
+                prior.dispatches += 1;
+                prior.frames.entry(TaskName(task)).or_insert(at);
             }
             SessionEvent::TaskResult { ref task, .. } => {
                 if !prior.admitted {
@@ -219,6 +234,9 @@ pub fn fold(log: &str, plan: &ValidPlan, elapsed: Duration) -> Result<Prior, Res
                 let Some(row) = settled_row(plan, event)? else {
                     continue;
                 };
+                if row.reused_from.is_none() && row.result.attempts > 0 {
+                    rows_dispatched.push(row.name.clone());
+                }
                 if let Some(from) = row.reused_from {
                     prior.reused.insert(row.name.clone(), from);
                 }
@@ -248,7 +266,20 @@ pub fn fold(log: &str, plan: &ValidPlan, elapsed: Duration) -> Result<Prior, Res
         }
     }
     prior.reserved_usd += held.values().sum::<f64>();
+    prior.dispatches += rows_dispatched
+        .iter()
+        .filter(|name| dispatched_without_attempt(plan, name, &started))
+        .count() as u64;
     Ok(prior)
+}
+
+fn dispatched_without_attempt(
+    plan: &ValidPlan,
+    name: &TaskName,
+    started: &BTreeSet<String>,
+) -> bool {
+    !started.contains(name.as_str())
+        && row_task(plan, name).is_some_and(|t| t.over.is_none() && settles_in_engine(&t.task))
 }
 
 /// One settled row of a session log as the executor holds it.
@@ -289,7 +320,7 @@ pub fn settled_row(
         .as_ref()
         .and(output.clone())
         .and_then(|output| serde_json::from_value::<FanoutSummary>(output).ok());
-    let blocked = blocked.map(|b| BlockedReason::from_wire(b, &note));
+    let blocked = blocked.and_then(|b| BlockedReason::from_wire(b, &note));
     Ok(Some(SettledRow {
         name,
         result: TaskResult {
@@ -507,6 +538,33 @@ mod tests {
         assert_eq!(prior.results[&"discover".into()].status, TaskStatus::Pass);
         assert_eq!(prior.elapsed, Duration::from_secs(7));
         assert!(prior.admitted && !prior.shut_down && !prior.recorded_history);
+    }
+
+    #[test]
+    fn a_fold_counts_first_starts_and_reads_an_unknown_block_as_none() {
+        let started = |task: &str, attempt: u32| {
+            format!(
+                r#"{{"v":1,"kind":"task_started","task":"{task}","attempt":{attempt},"estimate_usd":0.0}}"#
+            )
+        };
+        let vetoed = r#"{"v":1,"kind":"task_result","task":"wrap","status":"blocked","attempts":0,"note":"vetoed","blocked":{"reason":"operator_veto"}}"#;
+        let prior = fold(
+            &log(&[
+                ADMITTED,
+                &started("discover", 1),
+                &started("discover", 2),
+                &row("discover", "pass", 0.0),
+                &started("audit[a]", 1),
+                vetoed,
+            ]),
+            &graph(1.0),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(prior.dispatches, 2);
+        let wrap = &prior.results[&"wrap".into()];
+        assert_eq!(wrap.status, TaskStatus::Blocked);
+        assert_eq!(wrap.blocked, None);
     }
 
     #[test]

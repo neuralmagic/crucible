@@ -4,8 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::plan::ir::block::{every_task, refuse_blocks};
+use crate::plan::ir::error::PlanError;
+use crate::plan::ir::scope::{lists_of, placed};
 use crate::plan::ir::{
-    EngineOp, Join, KEPT_INPUT, Plan, PlanBudget, PlanError, Stage, Task, TaskKind, TaskName,
+    EngineOp, Join, KEPT_INPUT, Plan, PlanBudget, Stage, Task, TaskKind, TaskName,
 };
 use crate::plan::param::ParamValue;
 
@@ -318,26 +321,56 @@ impl WorkflowCfg {
     /// under-disclosing reach is the worse error.
     pub fn runs_host_commands(&self) -> bool {
         self.is_unresolved()
-            || self
-                .tasks
-                .iter()
-                .any(|t| matches!(t.task, TaskKind::Command { .. } | TaskKind::Evaluate { .. }))
+            || every_task(&self.tasks).into_iter().any(|(_, t)| {
+                matches!(t.task, TaskKind::Command { .. } | TaskKind::Evaluate { .. })
+            })
     }
 
     /// Validate structure and type-specific invariants, without granting authority.
     pub fn validate(&self) -> Result<(), WorkflowError> {
+        self.validate_located().map_err(|boxed| boxed.1)
+    }
+
+    pub(crate) fn validate_located(&self) -> Result<(), Box<(Vec<TaskName>, WorkflowError)>> {
+        let single = |error: WorkflowError| {
+            let tasks = match &error {
+                WorkflowError::RouteInAutoresearch { task }
+                | WorkflowError::CallInAutoresearch { task }
+                | WorkflowError::CallInSession { task, .. }
+                | WorkflowError::CallInReviseLoop { task, .. }
+                | WorkflowError::ReviseOutsidePlaybook { task }
+                | WorkflowError::ReportOutsideEpilogue { task }
+                | WorkflowError::EngineTaskOptional { task }
+                | WorkflowError::EngineTaskIsolated { task }
+                | WorkflowError::EngineTaskJoin { task }
+                | WorkflowError::EngineSourceRequired { task, .. }
+                | WorkflowError::EngineSourceUnexpected { task, .. } => {
+                    vec![TaskName(task.clone())]
+                }
+                _ => Vec::new(),
+            };
+            Box::new((tasks, error))
+        };
         if let Some(file) = &self.file {
             if file.is_empty() {
-                return Err(WorkflowError::FileEmpty);
+                return Err(single(WorkflowError::FileEmpty));
             }
             if !self.tasks.is_empty() {
-                return Err(WorkflowError::FileAndTasks { file: file.clone() });
+                return Err(single(WorkflowError::FileAndTasks { file: file.clone() }));
             }
             if self.history_record.is_some() {
-                return Err(WorkflowError::FileAndHistoryRecord { file: file.clone() });
+                return Err(single(WorkflowError::FileAndHistoryRecord {
+                    file: file.clone(),
+                }));
             }
             // Nothing to check until it is compiled; the compiled graph validates then.
             return Ok(());
+        }
+
+        if self.workflow_type != WorkflowType::Playbook
+            && let Err(error) = refuse_blocks(&self.tasks)
+        {
+            return Err(single(WorkflowError::Plan(error)));
         }
 
         if self.workflow_type == WorkflowType::Autoresearch
@@ -346,52 +379,57 @@ impl WorkflowCfg {
                 .iter()
                 .find(|t| t.when.is_some() || matches!(t.task, TaskKind::Route { .. }))
         {
-            return Err(WorkflowError::RouteInAutoresearch {
+            return Err(single(WorkflowError::RouteInAutoresearch {
                 task: task.name.0.clone(),
-            });
+            }));
         }
 
         let is_call = |task: &Task| matches!(task.task, TaskKind::Call { .. });
         if self.workflow_type == WorkflowType::Autoresearch
             && let Some(task) = self.tasks.iter().find(|task| is_call(task))
         {
-            return Err(WorkflowError::CallInAutoresearch {
+            return Err(single(WorkflowError::CallInAutoresearch {
                 task: task.name.0.clone(),
-            });
+            }));
         }
-        if let Some(task) = self.tasks.iter().find(|task| is_call(task))
-            && let Some(session) = &task.session
+        if let Some((path, session)) = every_task(&self.tasks)
+            .into_iter()
+            .filter(|(_, task)| is_call(task))
+            .find_map(|(path, task)| Some((path, task.session.as_ref()?)))
         {
-            return Err(WorkflowError::CallInSession {
-                task: task.name.0.clone(),
+            return Err(single(WorkflowError::CallInSession {
+                task: path,
                 session: session.clone(),
-            });
+            }));
         }
-        for reviewer in &self.tasks {
-            let Some(revise) = &reviewer.revise else {
-                continue;
-            };
-            if let Some(task) = self.tasks.iter().find(|task| {
-                is_call(task) && (task.name == reviewer.name || revise.tasks.contains(&task.name))
-            }) {
-                return Err(WorkflowError::CallInReviseLoop {
-                    task: task.name.0.clone(),
-                    reviewer: reviewer.name.0.clone(),
-                });
+        for level in lists_of(&self.tasks) {
+            for reviewer in level.list {
+                let Some(revise) = &reviewer.revise else {
+                    continue;
+                };
+                if let Some(task) = level.list.iter().find(|task| {
+                    is_call(task)
+                        && (task.name == reviewer.name || revise.tasks.contains(&task.name))
+                }) {
+                    return Err(single(WorkflowError::CallInReviseLoop {
+                        task: level.path(&task.name),
+                        reviewer: level.path(&reviewer.name),
+                    }));
+                }
             }
         }
 
         if self.workflow_type != WorkflowType::Playbook
             && let Some(task) = self.tasks.iter().find(|task| task.revise.is_some())
         {
-            return Err(WorkflowError::ReviseOutsidePlaybook {
+            return Err(single(WorkflowError::ReviseOutsidePlaybook {
                 task: task.name.0.clone(),
-            });
+            }));
         }
-        self.validate_history()?;
+        self.validate_history().map_err(single)?;
         if self.is_legacy_splice() {
-            self.validate_stages()?;
-            return self.validate_legacy_splice();
+            self.validate_stages().map_err(single)?;
+            return self.validate_legacy_splice().map_err(single);
         }
 
         let plan = Plan {
@@ -401,9 +439,13 @@ impl WorkflowCfg {
             params: self.params.clone(),
             tasks: self.tasks.clone(),
         };
-        plan.validate()?;
-        self.validate_stages()?;
+        plan.validate_located()
+            .map_err(|boxed| Box::new((boxed.0, WorkflowError::Plan(boxed.1))))?;
+        self.validate_stages().map_err(single)?;
+        self.validate_post_plan().map_err(single)
+    }
 
+    fn validate_post_plan(&self) -> Result<(), WorkflowError> {
         let tasks: BTreeMap<&TaskName, &Task> =
             self.tasks.iter().map(|task| (&task.name, task)).collect();
         // A measurement source may feed only one decision.
@@ -509,14 +551,18 @@ impl WorkflowCfg {
                 }
             }
         }
+        if let Some(nested) = placed(&self.tasks).into_iter().find(|p| {
+            p.parent.is_some()
+                && matches!(p.task.task, TaskKind::Report { .. })
+                && p.task.stage != Stage::Epilogue
+        }) {
+            return Err(WorkflowError::ReportOutsideEpilogue { task: nested.path });
+        }
 
         if self.workflow_type == WorkflowType::Playbook {
-            for task in &self.tasks {
+            for (path, task) in every_task(&self.tasks) {
                 if let TaskKind::Engine { op, .. } = task.task {
-                    return Err(WorkflowError::PlaybookEngineTask {
-                        task: task.name.0.clone(),
-                        op,
-                    });
+                    return Err(WorkflowError::PlaybookEngineTask { task: path, op });
                 }
             }
         }
@@ -529,7 +575,8 @@ impl WorkflowCfg {
                     result: result.0.clone(),
                 });
             }
-            if crate::plan::ir::may_settle_not_taken(&self.tasks).contains(result) {
+            if crate::plan::ir::may_settle_not_taken(&self.tasks, BTreeSet::new()).contains(result)
+            {
                 return Err(WorkflowError::ConditionalResult {
                     result: result.0.clone(),
                 });
@@ -568,7 +615,7 @@ impl WorkflowCfg {
     }
 
     pub fn has_interactive_tasks(&self) -> bool {
-        self.tasks.iter().any(|t| {
+        every_task(&self.tasks).into_iter().any(|(_, t)| {
             matches!(
                 t.task,
                 TaskKind::Agent {
@@ -603,7 +650,7 @@ impl WorkflowCfg {
     pub fn admit(&self, caps: &WorkflowCaps) -> Result<(), WorkflowError> {
         self.validate()?;
         caps.require(self.workflow_type.capability())?;
-        for task in &self.tasks {
+        for (_, task) in every_task(&self.tasks) {
             if let TaskKind::Engine { op, .. } = task.task {
                 caps.require(op.capability())?;
             }
@@ -1489,6 +1536,72 @@ mod tests {
                 task: "after".into(),
                 dependency: "history".into()
             })
+        );
+    }
+
+    const BLOCKED: &str = "[[task]]\nname = \"search\"\nkind = \"block\"\n\
+         [[task.task]]\nname = \"talk\"\nkind = \"agent\"\nprompt = \"go\"\nkeep_open = true\n";
+
+    #[test]
+    fn only_a_playbook_runs_blocks() {
+        for kind in ["custom", "autoresearch"] {
+            assert!(
+                matches!(
+                    parse(&format!("type = \"{kind}\"\n{BLOCKED}")).validate(),
+                    Err(WorkflowError::Plan(PlanError::BlockOutsidePlaybook { ref task })) if task == "search"
+                ),
+                "{kind}"
+            );
+        }
+        parse(&format!("type = \"playbook\"\n{BLOCKED}"))
+            .admit(&WorkflowCaps::playbook_engine())
+            .unwrap();
+    }
+
+    #[test]
+    fn lane_rules_reach_tasks_inside_blocks() {
+        let playbook = parse(&format!("type = \"playbook\"\n{BLOCKED}"));
+        assert!(playbook.has_interactive_tasks());
+        assert!(!playbook.runs_host_commands());
+        let nested_command = parse(
+            "type = \"playbook\"\n[[task]]\nname = \"search\"\nkind = \"block\"\n\
+             [[task.task]]\nname = \"x\"\nkind = \"command\"\ncommand = \"true\"\n",
+        );
+        assert!(nested_command.runs_host_commands());
+        let engine = parse(
+            "type = \"playbook\"\n[[task]]\nname = \"search\"\nkind = \"block\"\n\
+             [[task.task]]\nname = \"score\"\nkind = \"engine\"\nop = \"measure\"\n",
+        );
+        assert!(matches!(
+            engine.validate(),
+            Err(WorkflowError::PlaybookEngineTask { ref task, op: EngineOp::Measure }) if task == "search/score"
+        ));
+    }
+
+    #[test]
+    fn a_report_outside_the_epilogue_is_refused_in_task_order() {
+        let flat = parse(
+            "type = \"custom\"\nresult = \"check\"\n\
+             [[task]]\nname = \"check\"\nkind = \"evaluate\"\ncommand = \"true\"\n\
+             [[task]]\nname = \"grade\"\nkind = \"engine\"\nop = \"grade\"\nsource = \"check\"\ndepends_on = [\"check\"]\nrequired = false\n\
+             [[task]]\nname = \"card\"\nkind = \"report\"\ntemplate = \"done\"\ndestination = { slack = {} }\n",
+        );
+        assert_eq!(
+            flat.validate().unwrap_err(),
+            WorkflowError::EngineTaskOptional {
+                task: "grade".into()
+            },
+            "the earlier task's error wins"
+        );
+        let nested = parse(
+            "type = \"playbook\"\n[[task]]\nname = \"search\"\nkind = \"block\"\n\
+             [[task.task]]\nname = \"card\"\nkind = \"report\"\ntemplate = \"done\"\ndestination = { slack = {} }\n",
+        );
+        assert_eq!(
+            nested.validate().unwrap_err(),
+            WorkflowError::ReportOutsideEpilogue {
+                task: "search/card".into()
+            }
         );
     }
 }

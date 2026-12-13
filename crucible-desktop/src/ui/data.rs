@@ -1,14 +1,15 @@
 //! The Data pane: what reaches the selected task from each dependency, what the pack says it
 //! emits, and what it emitted.
 
-use rune::{El, ScrollSpec, Tx, col, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize};
+use rune::{El, ScrollSpec, col, icon, row, text};
+use rune_kit::ControlSize;
 use rune_theme_opencode::icons as oc;
 use serde_json::Value;
 
 use crate::App;
 use crate::inspect::{self, Check, Flow, Inspect, Pick, Via};
 use crate::session::TaskView;
+use crate::ui::copy;
 use crate::ui::tasks::{label_ink, section, state_label, state_mark};
 use crate::ui::{Paint, Pane, tag};
 
@@ -41,6 +42,9 @@ pub(crate) fn data_view(pane: &Pane, app: &App, p: &Paint) -> El {
         .gap(12.0)
         .padding(14.0)
         .child(header(task, p));
+    if task.executions.len() > 1 && task.execution_path.is_none() {
+        return scroll(body.child(crate::ui::tasks::execution_table(task, p)));
+    }
     let flows = inspect::flows(pane.tasks, task);
     if !flows.is_empty() {
         let mut list = col().w_full().gap(8.0);
@@ -77,6 +81,10 @@ pub(crate) fn data_view(pane: &Pane, app: &App, p: &Paint) -> El {
             .child(row().child(copy_button("Copy JSON", value, "data-copy-output", p))),
         None => faint("No output yet", p),
     });
+    scroll(body)
+}
+
+fn scroll(body: El) -> El {
     col()
         .key("data-scroll")
         .w_full()
@@ -248,7 +256,7 @@ fn pick_chips(task: &TaskView, shown: Option<&Pick>, p: &Paint) -> El {
             .key(format!("pick-{label}"))
             .role("button")
             .label(format!("Show {label}"))
-            .h(22.0 * p.text)
+            .h(22.0 * p.k.text_scale())
             .px(9.0)
             .center_y()
             .radius(999.0)
@@ -294,10 +302,11 @@ pub(crate) fn json_box(tree: El, p: &Paint) -> El {
 
 fn copy_button(label: &str, value: &Value, key: &str, p: &Paint) -> El {
     let pretty = serde_json::to_string_pretty(value).unwrap_or_default();
-    Button::new(label)
-        .variant(ButtonVariant::Neutral)
+    copy(pretty, key, p)
+        .show_label(true)
+        .label(label)
+        .copied_label("Copied")
         .control_size(ControlSize::Small)
-        .on_press_tx(move |_: &mut App, tx: &mut Tx| tx.copy(pretty.clone()))
         .build(p.k)
         .key(key.to_string())
 }

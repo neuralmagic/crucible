@@ -144,6 +144,7 @@ pub enum DiagnosticKind {
     #[default]
     Compile,
     Dispatch,
+    Warning,
 }
 
 /// One complaint about a draft, anchored. `file`/`line`/`col` are parsed out of the engine's own
@@ -215,7 +216,7 @@ pub fn dispatch_diagnostics(
     cap: &crate::playbooks::dispatch::DispatchCapability,
     connected: &[String],
 ) -> Vec<Diagnostic> {
-    let (Some(graph), Some(agent)) = (graph, agent) else {
+    let (Some(graph), Some(agent)) = (graph.filter(|g| !g.sketched), agent) else {
         return Vec::new();
     };
     let dispatch = |message: String| Diagnostic {
@@ -331,7 +332,7 @@ impl DraftOrigin {
 }
 
 /// Every draft column the studio reads, joined to whatever its origin is now.
-const DRAFT_COLUMNS: &str = "d.id, d.description, d.origin_playbook, d.origin_rev, \
+const DRAFT_COLUMNS: &str = "d.id, d.tags, d.description, d.origin_playbook, d.origin_rev, \
                              d.origin_digest, d.origin_import, d.graduation_repo, \
                              d.graduation_path, d.graduation_pr_url, d.retired_at, d.owner, \
                              d.created_by, d.created_at, d.updated_at, \
@@ -349,6 +350,7 @@ const DRAFT_JOINS: &str = "FROM playbook_drafts d \
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftRow {
     pub id: String,
+    pub tags: Vec<String>,
     pub description: String,
     pub origin: Option<DraftOrigin>,
     pub graduation_repo: Option<String>,
@@ -367,6 +369,7 @@ impl DraftRow {
     fn from_row(row: &sqlx::postgres::PgRow) -> Result<Self> {
         Ok(DraftRow {
             id: row.try_get("id")?,
+            tags: row.try_get("tags")?,
             description: row.try_get("description")?,
             origin: DraftOrigin::from_row(row)?,
             graduation_repo: row.try_get("graduation_repo")?,
@@ -512,17 +515,25 @@ pub(crate) fn compile_tree(root: &Path) -> CompiledTree {
         crate::playbooks::preview::Unvalued::Placeholder,
         None,
     ) {
-        Ok(preview) => CompiledTree {
-            params_schema: preview.params_schema,
-            schema_digest: preview.schema_digest,
-            graph: preview.graph,
-            diagnostics: preview
+        Ok(preview) => {
+            let mut diagnostics: Vec<Diagnostic> = preview
                 .diagnostics
                 .iter()
                 .map(|d| parse_diagnostic(d, root))
-                .collect(),
-            agent: preview.agent,
-        },
+                .collect();
+            diagnostics.extend(preview.warnings.iter().map(|w| {
+                let mut diagnostic = parse_diagnostic(w, root);
+                diagnostic.kind = DiagnosticKind::Warning;
+                diagnostic
+            }));
+            CompiledTree {
+                params_schema: preview.params_schema,
+                schema_digest: preview.schema_digest,
+                graph: preview.graph,
+                diagnostics,
+                agent: preview.agent,
+            }
+        }
         // A tree that is not a pack at all is a diagnostic here, not a refusal: mid-edit, a draft's
         // manifest is allowed to be wrong.
         Err(e) => CompiledTree {
@@ -626,6 +637,7 @@ pub async fn create(
 ) -> Result<SavedVersion, DraftError> {
     ensure_available(pool, id, description).await?;
 
+    let mut tags = Vec::new();
     let (files, origin) = match seed {
         DraftSeed::Template {
             id: template,
@@ -636,6 +648,7 @@ pub async fn create(
                 .await
                 .map_err(DraftError::Internal)?
                 .ok_or_else(|| DraftError::NotFound(format!("no playbook {template:?}")))?;
+            tags = registered.tags.clone();
             if let Some(rev) = expected_rev
                 && rev != registered.rev
             {
@@ -700,6 +713,7 @@ pub async fn create(
                 .await
                 .map_err(DraftError::Internal)?
                 .ok_or_else(|| DraftError::NotFound(format!("no draft {source:?}")))?;
+            tags = draft.tags.clone();
             let head = files(pool, source, None)
                 .await?
                 .ok_or_else(|| DraftError::NotFound(format!("no draft {source:?}")))?;
@@ -726,8 +740,8 @@ pub async fn create(
     let now = crate::clock::now_rfc3339();
     let inserted = sqlx::query(
         r#"INSERT INTO playbook_drafts (id, description, origin_playbook, origin_import, origin_rev,
-                                        created_by, created_at, updated_at, owner, origin_digest)
-           VALUES ($1, $2, $3, $6, $7, $4, $5, $5, $8, $9) ON CONFLICT (id) DO NOTHING"#,
+                                        created_by, created_at, updated_at, owner, origin_digest, tags)
+           VALUES ($1, $2, $3, $6, $7, $4, $5, $5, $8, $9, $10) ON CONFLICT (id) DO NOTHING"#,
     )
     .bind(id)
     .bind(description.trim())
@@ -738,6 +752,7 @@ pub async fn create(
     .bind(&origin.rev)
     .bind(owner.to_string())
     .bind(&origin.digest)
+    .bind(&tags)
     .execute(pool)
     .await
     .context("creating a playbook draft")

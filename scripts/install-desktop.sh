@@ -66,6 +66,16 @@ Darwin)
     rm -rf "${apps:?}/$app"
     ditto -x -k "$tmp/$zip" "$apps"
     xattr -dr com.apple.quarantine "$apps/$app" 2>/dev/null || true
+    # The binaries link Homebrew libraries (OpenSSL) and do not launch without them.
+    formulae=$(LC_ALL=C grep -aoh '/opt/homebrew/opt/[^/]*/lib/' "$apps/$app/Contents/MacOS/"* |
+        sed 's|/opt/homebrew/opt/\([^/]*\)/lib/|\1|' | sort -u)
+    if [ -n "$formulae" ]; then
+        command -v brew >/dev/null ||
+            die "Crucible Playbooks $version needs Homebrew's $(echo "$formulae" | paste -sd ' ' -); install Homebrew (https://brew.sh) and rerun"
+        for formula in $formulae; do
+            brew list "$formula" >/dev/null 2>&1 || brew install "$formula"
+        done
+    fi
     echo "Installed Crucible Playbooks $version in $apps. Open it with: open '$apps/$app'"
     ;;
 Linux)

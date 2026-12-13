@@ -7,7 +7,7 @@ use crate::logline::LogView;
 use crate::model::Client;
 use crate::settings::{Settings, Theme};
 use crate::unfurl::LogMode;
-use crate::workspace::{Geometry, PaneKind};
+use crate::workspace::PaneKind;
 use crate::{
     App, Backend, LogSource, LoginEditor, Page, RunView, RunsTab, SETTINGS, StandIn, fleet,
     history, ignition, keymap, lsp, model, net, notify, profile, remote, report, settings, update,
@@ -45,15 +45,6 @@ pub(crate) fn init() -> App {
             .map(|dir| dir.display().to_string())
             .unwrap_or_default(),
     );
-    let (opened_tx, opened) = std::sync::mpsc::channel();
-    let open_wake: std::sync::Arc<std::sync::Mutex<Option<Waker>>> = Default::default();
-    let woken = open_wake.clone();
-    rune_mac::files::on_open(move |paths| {
-        let _ = opened_tx.send(paths);
-        if let Some(wake) = woken.lock().ok().and_then(|w| w.clone()) {
-            wake();
-        }
-    });
     let (name, chosen) = profile::pick(&settings);
     let target =
         profile::Target::new(&name, chosen, &settings.keys()).acting_as(settings.act_as(&name));
@@ -98,14 +89,12 @@ pub(crate) fn init() -> App {
         provider_scratch: rune_kit::ComboboxState::default(),
         layout: settings.layout.clone(),
         shown: Vec::new(),
-        pane_drag: None,
-        resizing: None,
         rail_drag: None,
-        geometry: Geometry::default(),
+        group_rects: Default::default(),
         ignition: ignition::Ignition::default(),
         afterglows: Default::default(),
         runs_unfolded: Default::default(),
-        logo_clicks: 0,
+        logo: crate::logo::Logo::default(),
         logo_screen: [0.0; 2],
         targets: HashMap::from([(name, (target, keeper))]),
         profile_form: None,
@@ -116,14 +105,26 @@ pub(crate) fn init() -> App {
         tray: None,
         fleet: Vec::new(),
         fleet_client: fleet::Client::spawn(net.handle()),
+        kueue_client: crate::kueue::watch::Client::spawn(net.handle()),
         net,
         fleet_seen: 0,
         fleet_sent: Vec::new(),
+        kueue: crate::kueue::watch::Seen::default(),
+        kueue_seen: 0,
+        kueue_sent: None,
+        kueue_picking: false,
+        kueue_search: TextEdit::new(""),
+        kueue_focus: None,
+        kueue_toggled: std::collections::HashSet::new(),
+        cluster_spotlight: crate::kueue::spotlight::Spotlight::default(),
         approvals_known: HashMap::new(),
+        copied: HashMap::new(),
         picks: None,
-        opened: Some(opened),
-        open_wake,
+        menu_bar: None,
+        window: None,
         history: history::History::default(),
+        #[cfg(target_arch = "wasm32")]
+        browser_navigation: None,
         waker: None,
         release: update::Check::default(),
         scratch: TextEdit::new(""),
@@ -152,6 +153,7 @@ pub(crate) fn init() -> App {
         pack_md_source: false,
         run_file: None,
         files_md_source: false,
+        artifacts: Default::default(),
         files_html_source: false,
         html_preview_error: None,
         report_shown: report::shown::Scoped::default(),
@@ -159,6 +161,7 @@ pub(crate) fn init() -> App {
         local_report: None,
         runs_shown: report::shown::Scoped::default(),
         runs_tab: RunsTab::default(),
+        runs_range_edit: None,
         view_plugin: std::env::var("CRUCIBLE_VIEW_PLUGIN")
             .ok()
             .and_then(|named| StandIn::read(&named)),
@@ -172,6 +175,7 @@ pub(crate) fn init() -> App {
 
 pub(crate) fn setup(app: &mut App, waker: Waker) {
     app.waker = Some(waker.clone());
+    app.artifacts.setup(waker.clone());
     let (clicked, clicks) = std::sync::mpsc::channel();
     #[cfg(target_os = "linux")]
     {
@@ -184,17 +188,30 @@ pub(crate) fn setup(app: &mut App, waker: Waker) {
     app.clicks = Some(clicks);
     let (picked, picks) = std::sync::mpsc::channel();
     let pick_waker = waker.clone();
-    rune_mac::status::on_pick(move |id| {
-        let _ = picked.send(id);
-        pick_waker();
-    });
-    app.picks = Some(picks);
-    if let Ok(mut wake) = app.open_wake.lock() {
-        *wake = Some(waker.clone());
+    if !rune::is_headless() {
+        let icon = rune::TrayIcon::from_png_resized(include_bytes!("../../assets/icon.png"), 36)
+            .map(|icon| icon.point_size(18.0, 18.0));
+        app.menu_bar = icon
+            .and_then(|icon| {
+                rune::Tray::new(
+                    rune::TraySpec::new(crate::APP_ID, "Crucible Playbooks", icon)
+                        .menu_on_primary_click(true),
+                    move |event| {
+                        if let rune::TrayEvent::Menu(id) = event {
+                            let _ = picked.send(id);
+                            pick_waker();
+                        }
+                    },
+                )
+            })
+            .inspect_err(|e| eprintln!("crucible-playbooks: no tray item: {e:?}"))
+            .ok();
     }
+    app.picks = Some(picks);
     app.local.set_waker(waker.clone());
     app.remote.set_waker(&waker);
     app.fleet_client.set_waker(waker.clone());
+    app.kueue_client.set_waker(waker.clone());
     app.lsp.set_waker(waker);
     app.check_release();
 }
@@ -203,6 +220,18 @@ pub(crate) fn setup(app: &mut App, waker: Waker) {
 /// loop once per finished snapshot.
 pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = app.ignition.tick(clock);
+    changed |= app.logo.tick(clock);
+    if app.logo.active() {
+        let keys = match app.backend {
+            crate::Backend::Controller => app
+                .visible_playbooks()
+                .iter()
+                .map(|book| book.id.clone())
+                .collect(),
+            crate::Backend::Local => app.visible_packs().map(|pack| pack.name.clone()).collect(),
+        };
+        changed |= app.logo.retain(&keys);
+    }
     if app.afterglows.tick(clock) {
         tx.animated();
         changed = true;
@@ -253,14 +282,6 @@ pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
-    while let Some(paths) = app
-        .opened
-        .as_ref()
-        .and_then(|opened| opened.try_recv().ok())
-    {
-        app.open_paths(paths);
-        changed = true;
-    }
     while let Some(id) = app.picks.as_ref().and_then(|picks| picks.try_recv().ok()) {
         app.picked(&id);
         changed = true;
@@ -270,6 +291,15 @@ pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         app.fleet = statuses;
         changed = true;
     }
+    if let Some((version, seen)) = app.kueue_client.take(app.kueue_seen) {
+        app.kueue_seen = version;
+        app.kueue = seen;
+        changed = true;
+    }
+    for state in app.copied.values_mut() {
+        changed |= state.poll(clock);
+    }
+    app.copied.retain(|_, state| state.is_copied());
     if let Some(wait) = app.tick_reports(clock) {
         tx.wake_after(std::time::Duration::try_from_secs_f64(wait).unwrap_or_default());
     }
@@ -278,9 +308,14 @@ pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     app.sync_report();
     app.sync_admin();
     app.sync_fleet();
+    app.sync_kueue();
     app.sync_tray();
     let place = app.place();
-    app.history.saw(place);
+    changed |= app.history.saw(place.clone());
+    #[cfg(target_arch = "wasm32")]
+    if let Some(browser) = &mut app.browser_navigation {
+        browser.write(&place, app.history.id(), false);
+    }
     changed |= app.refresh_working();
     changed |= app.refresh_agent();
     changed |= app.finish_sign_in();
@@ -289,6 +324,7 @@ pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed |= app.follow_forge_accounts();
     }
     changed |= app.finish_login_editor();
+    changed |= app.artifacts.poll();
     changed |= app.finish_release_check();
     if let Some((version, view)) = app.lsp.take(app.lsp_seen) {
         app.lsp_seen = version;
@@ -296,9 +332,13 @@ pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     app.sync_checks();
-    for due in [app.ignition.due(clock), app.afterglows.due(clock)]
-        .into_iter()
-        .flatten()
+    for due in [
+        app.ignition.due(clock),
+        app.afterglows.due(clock),
+        app.logo.due(),
+    ]
+    .into_iter()
+    .flatten()
     {
         tx.wake_at(due);
     }

@@ -39,6 +39,7 @@ export function kindGlyph(node: WorkflowGraphNode): string {
 export type StatusMark = 'pass' | 'fail' | 'blocked' | 'active' | 'idle';
 
 export function statusMark(runtime: TaskRuntime): StatusMark {
+  if (runtime.status === 'cleanup running' || runtime.status === 'diagnosing') return 'active';
   if (runtime.tone === 'pass') return 'pass';
   if (runtime.tone === 'fail') return 'fail';
   if (runtime.status === 'blocked') return 'blocked';
@@ -47,7 +48,11 @@ export function statusMark(runtime: TaskRuntime): StatusMark {
 
 /// One line of secondary text, or none. A mapped task says what it maps over, since that is what
 /// makes it many tasks; otherwise where it runs. What it emits is drawn as chips beside it.
-export function metaFor(node: WorkflowGraphNode): string | null {
+function placementFor(node: WorkflowGraphNode): string | null {
+  if (node.block) {
+    const loop = node.block.again ? `loop ${node.block.again} · ${node.block.rounds ?? 'run'} rounds${node.block.duration ? ` · ${node.block.duration}` : ''}` : 'block';
+    return node.given ? `${loop} · ×${node.given.repeat ?? node.given.items.length}` : loop;
+  }
   const fanout = node.fanout ?? null;
   if (fanout !== null) {
     const cap = typeof fanout.max_fanout === 'number' ? ` ≤${fanout.max_fanout}` : '';
@@ -56,6 +61,18 @@ export function metaFor(node: WorkflowGraphNode): string | null {
   if (typeof node.isolation === 'string') return `in ${node.isolation}`;
   if (said(node.session)) return `⟳ ${node.session}`;
   return null;
+}
+
+export function metaFor(node: WorkflowGraphNode): string | null {
+  const image = node.execution?.kind === 'container' ? `image ${node.execution.image}` : null;
+  const directory = node.execution?.working_dir ? `cwd ${node.execution.working_dir}` : null;
+  return [placementFor(node), image, directory].filter(said).join(' · ') || null;
+}
+
+function commandLine(command: WorkflowGraphNode['command']): string | null {
+  if (command == null) return null;
+  if (typeof command === 'string') return command.length === 0 ? null : command;
+  return [command.executable, ...command.args].map((arg) => JSON.stringify(arg)).join(' ');
 }
 
 /// What a task runs, in one line: an agent's knobs, the command line itself, or the questions a
@@ -68,7 +85,7 @@ export function runsLine(node: WorkflowGraphNode): string | null {
     const knobs = [node.model, node.effort].filter(said);
     return knobs.length === 0 ? 'pack defaults' : knobs.join(' · ');
   }
-  return said(node.command) ? node.command : null;
+  return commandLine(node.command);
 }
 
 export interface DetailRow {
@@ -105,6 +122,25 @@ export function detailRows(node: WorkflowGraphNode): DetailRow[] {
     { label: 'join', value: node.join },
     { label: 'isolation', value: said(node.isolation) ? node.isolation : 'shared workspace' },
   ];
+  if (node.execution) {
+    rows.push({ label: 'execution', value: node.execution.kind });
+    if (node.execution.kind === 'container') rows.push({ label: 'image', value: node.execution.image });
+    if (node.execution.working_dir) rows.push({ label: 'working directory', value: node.execution.working_dir });
+    for (const [label, amounts] of Object.entries(node.execution.resources ?? {})) {
+      if (amounts?.cpu_millis != null) rows.push({ label: `CPU ${label}`, value: `${amounts.cpu_millis} millicores` });
+      if (amounts?.memory_mib != null) rows.push({ label: `memory ${label}`, value: `${amounts.memory_mib} MiB` });
+    }
+  }
+  if (node.command && typeof node.command !== 'string') {
+    rows.push({ label: 'executable', value: node.command.executable }, { label: 'arguments', value: JSON.stringify(node.command.args) });
+  }
+  if (node.parent) rows.push({ label: 'block', value: node.parent });
+  if (node.section) rows.push({ label: 'section', value: node.section });
+  if (node.block?.result) rows.push({ label: 'result', value: node.block.result });
+  for (const [field, source] of Object.entries(node.block?.exports ?? {})) rows.push({ label: `exports ${field}`, value: source });
+  if (node.block?.again) rows.push({ label: 'repeat while', value: node.block.again });
+  if (node.block?.rounds) rows.push({ label: 'round limit', value: String(node.block.rounds) });
+  if (node.block?.duration) rows.push({ label: 'loop duration', value: node.block.duration });
   if (said(node.session)) rows.push({ label: 'session', value: node.session });
   if (said(node.harness)) rows.push({ label: 'harness', value: node.harness });
   if (said(node.model)) rows.push({ label: 'model', value: node.model });
@@ -136,7 +172,8 @@ export function detailRows(node: WorkflowGraphNode): DetailRow[] {
 /// The source a task runs, when the document carries one: an agent's prompt, else the command.
 export function sourceFor(node: WorkflowGraphNode): { label: string; body: string } | null {
   if (said(node.prompt)) return { label: 'prompt', body: node.prompt };
-  if (said(node.command)) return { label: 'runs', body: node.command };
+  const command = commandLine(node.command);
+  if (command !== null) return { label: 'runs', body: command };
   return null;
 }
 
@@ -215,6 +252,7 @@ export function runtimeRows(runtime: TaskRuntime): DetailRow[] {
     { label: 'attempts', value: String(runtime.attempts) },
     { label: 'cost', value: formatCost(runtime.costUsd) },
     { label: 'took', value: runtime.secs === null ? '—' : formatSecs(runtime.secs) },
+    ...(runtime.note === '' ? [] : [{ label: 'note', value: runtime.note }]),
   ];
 }
 

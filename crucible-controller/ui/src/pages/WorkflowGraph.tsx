@@ -77,6 +77,7 @@ import { TaskEvidence } from './TaskEvidence';
 
 export interface WorkflowGraphProps {
   graph: WorkflowGraphDoc;
+  viewportKey?: string;
   /// Per-task run state, keyed by task name. Absent for a compiled plan nothing has run yet.
   runtime?: ReadonlyMap<string, TaskRuntime>;
   /// The run this graph belongs to. Absent for a compiled plan, whose tasks have no evidence.
@@ -90,6 +91,7 @@ export interface WorkflowGraphProps {
   links?: ReadonlyMap<string, NodeLinks>;
   /// What each route node or route instance decided, keyed by its name.
   decisions?: ReadonlyMap<string, RouteDecision[]>;
+  onPickTask?: (name: string) => void;
   className?: string;
 }
 
@@ -267,6 +269,9 @@ function TaskCard({ id }: NodeProps) {
   const spread = view.fanoutState.get(node.name) ?? null;
   const links = view.links.get(node.name) ?? null;
   const ran = runtime === null ? null : runtimeLine(runtime);
+  const broken = node.broken === true;
+  const nodeErrors = node.errors ?? [];
+  const brokenTip = nodeErrors.length > 0 ? nodeErrors.join('\n') : broken ? 'does not compile' : undefined;
   const ports = PORTS[view.direction];
 
   return (
@@ -276,6 +281,8 @@ function TaskCard({ id }: NodeProps) {
         type="button"
         data-task={node.name}
         data-status={runtime?.status}
+        data-broken={broken ? 'true' : undefined}
+        title={brokenTip}
         aria-pressed={view.picked === node.name}
         onClick={() => view.onPick(node.name)}
         onFocus={(event) => {
@@ -295,6 +302,7 @@ function TaskCard({ id }: NodeProps) {
           advisory ? 'border border-dashed border-rule-hard' : 'border border-ink-3',
           route && !advisory && 'border-double border-[3px]',
           laid.isResult && 'border-2 border-ink',
+          broken && 'border-red',
           runtime !== null && MARK_BORDER[statusMark(runtime)],
           view.picked === node.name && 'outline-2 outline-offset-2 outline-blue'
         )}
@@ -333,7 +341,20 @@ function TaskCard({ id }: NodeProps) {
             </span>
           )}
           {runtime !== null && <StatusDot runtime={runtime} />}
+          {runtime === null && broken && (
+            <span
+              aria-hidden
+              title={brokenTip}
+              className="inline-block size-2 shrink-0 rounded-full bg-red"
+            />
+          )}
         </span>
+
+        {nodeErrors.length > 0 && (
+          <span title={brokenTip} className="block truncate font-mono text-label text-red">
+            {nodeErrors[0]}
+          </span>
+        )}
 
         {runs !== null && (
           <span title={runs} className="block truncate font-mono text-label text-ink-2">
@@ -464,6 +485,9 @@ function TaskPill({ laid }: { laid: LaidOutNode }) {
   const runtime = view.runtime.get(node.name) ?? null;
   const ran = runtime === null ? null : runtimeLine(runtime);
   const chip = pillChip(view.links.get(node.name) ?? null);
+  const broken = node.broken === true;
+  const nodeErrors = node.errors ?? [];
+  const brokenTip = nodeErrors.length > 0 ? nodeErrors.join('\n') : broken ? 'does not compile' : undefined;
   const ports = PORTS[view.direction];
 
   return (
@@ -473,6 +497,8 @@ function TaskPill({ laid }: { laid: LaidOutNode }) {
         type="button"
         data-task={node.name}
         data-status={runtime?.status}
+        data-broken={broken ? 'true' : undefined}
+        title={brokenTip}
         aria-pressed={view.picked === node.name}
         onClick={() => view.onPick(node.name)}
         onFocus={(event) => {
@@ -489,6 +515,7 @@ function TaskPill({ laid }: { laid: LaidOutNode }) {
           'flex h-full w-full items-center gap-1.5 overflow-hidden bg-raised px-2.5 text-left font-mono leading-none',
           advisory ? 'border border-dashed border-rule-hard' : 'border border-ink-3',
           laid.isResult && 'border-2 border-ink',
+          broken && 'border-red',
           runtime !== null && MARK_BORDER[statusMark(runtime)],
           view.picked === node.name && 'outline-2 outline-offset-2 outline-blue'
         )}
@@ -540,7 +567,9 @@ function TaskPill({ laid }: { laid: LaidOutNode }) {
 function OutputCard({ id, output }: { id: string; output: OutputNode }) {
   const view = useGraphView();
   const dim = view.lit !== null && !view.lit.has(id);
-  const label = output.undeclared ? `${output.kind}` : `${output.kind} \u00d7${output.count}`;
+  const count =
+    output.countParam === null ? `${output.count}` : `<${output.countParam}, max ${output.count}>`;
+  const label = output.undeclared ? `${output.kind}` : `${output.kind} \u00d7${count}`;
   const where = output.undeclared
     ? 'this revision stored no exposure'
     : (targetLabel(output.target) ?? 'no address');
@@ -692,6 +721,7 @@ function TaskPanel({ laid, runtime, spread, decisions, runId, onClose }: TaskPan
           <p className="m-0 font-mono text-micro tracking-label text-ink-3 uppercase">
             {badgeFor(node)}
             {laid.isResult ? ' · result' : ''}
+            {node.broken ? ' · broken' : ''}
             {runtime === null ? '' : ` · ${runtime.status}`}
           </p>
           <p className="m-0 font-mono text-data-lg break-words text-ink">{node.name}</p>
@@ -706,13 +736,25 @@ function TaskPanel({ laid, runtime, spread, decisions, runId, onClose }: TaskPan
       </header>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
-        <dl className="m-0 grid grid-cols-[104px_1fr] gap-x-3 gap-y-1">
+        {(node.errors?.length ?? 0) > 0 && (
+          <div className="mb-3 grid gap-1.5">
+            {(node.errors ?? []).map((message) => (
+              <pre
+                key={message}
+                className="m-0 overflow-x-auto border border-red bg-paper px-2 py-1.5 font-mono text-data whitespace-pre-wrap text-red"
+              >
+                {message}
+              </pre>
+            ))}
+          </div>
+        )}
+        <dl className="m-0 grid grid-cols-[104px_minmax(0,1fr)] gap-x-3 gap-y-1">
           {rows.map((row) => (
             <div key={row.label} className="contents">
               <dt className="font-mono text-micro tracking-label text-ink-3 uppercase">
                 {row.label}
               </dt>
-              <dd className="m-0 font-mono text-data break-words text-ink-2">{row.value}</dd>
+              <dd className="m-0 min-w-0 font-mono text-data break-words text-ink-2">{row.value}</dd>
             </div>
           ))}
         </dl>
@@ -743,12 +785,14 @@ const CANVAS_AND_PANEL = ['canvas', 'panel'];
 
 function GraphCanvas({
   graph,
+  viewportKey,
   runtime,
   runId,
   outputs,
   fanoutState,
   links,
   decisions,
+  onPickTask,
   className,
 }: WorkflowGraphProps) {
   const marker = useId().replace(/:/g, '');
@@ -789,10 +833,11 @@ function GraphCanvas({
   const [frameWidth, setFrameWidth] = useState(0);
   const fit = useCallback(() => {
     const element = canvasRef.current;
-    if (element === null) return;
+    if (element === null || element.clientWidth === 0 || element.clientHeight === 0) return false;
     void setViewport(
       fitViewport(layout, { width: element.clientWidth, height: element.clientHeight })
     );
+    return true;
   }, [layout, setViewport]);
 
   const nodes = useMemo<Node[]>(
@@ -825,22 +870,17 @@ function GraphCanvas({
     [layout]
   );
 
-  // A recompile is a different plan: nothing stays picked across it. Keyed on what the plan says
-  // rather than on the object the fetch handed us, so a refetch that changes nothing leaves the
-  // reader where they were.
-  const signature = useMemo(() => JSON.stringify(graph), [graph]);
-  const drawn = useRef<string | null>(null);
+  const fitKey = JSON.stringify([direction, full, runId, viewportKey, runtime === undefined ? graph : null]);
+  const fittedKey = useRef<string | null>(null);
   useEffect(() => {
-    if (drawn.current === signature) return;
-    drawn.current = signature;
-    setPicked(null);
-    setTraced(null);
-  }, [signature]);
+    const names = new Set(graph.nodes.map((node) => node.name));
+    setPicked((name) => name !== null && names.has(name) ? name : null);
+    setTraced((name) => name !== null && names.has(name) ? name : null);
+  }, [graph]);
 
-  // A new arrangement, whether from a recompile or from turning the graph, is refit.
   useEffect(() => {
-    fit();
-  }, [fit]);
+    if (fittedKey.current !== fitKey && fit()) fittedKey.current = fitKey;
+  }, [fitKey, fit]);
 
   const view = useMemo<GraphView>(() => {
     return {
@@ -857,7 +897,10 @@ function GraphCanvas({
       lit: traced === null ? null : (layout.ancestry.get(traced) ?? new Set([traced])),
       picked,
       onTrace: setTraced,
-      onPick: setPicked,
+      onPick: (name: string) => {
+        setPicked(name);
+        onPickTask?.(name);
+      },
     };
   }, [
     direction,
@@ -871,24 +914,18 @@ function GraphCanvas({
     hoveredEdge,
     traced,
     picked,
+    onPickTask,
   ]);
 
-  // The canvas changes size when a divider is dragged, the rail collapses, or the window resizes;
-  // the plan is refit to whatever it is now.
   useEffect(() => {
     const element = canvasRef.current;
     if (element === null) return;
-    let frame = 0;
     const observer = new ResizeObserver(() => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(fit);
+      if (fittedKey.current !== fitKey && fit()) fittedKey.current = fitKey;
     });
     observer.observe(element);
-    return () => {
-      cancelAnimationFrame(frame);
-      observer.disconnect();
-    };
-  }, [fit]);
+    return () => observer.disconnect();
+  }, [fitKey, fit]);
 
   // The frame is as tall as its graph needs at the width it is given.
   useEffect(() => {
@@ -923,7 +960,7 @@ function GraphCanvas({
   );
 
   const pickedNode = picked === null ? undefined : view.nodes.get(picked);
-  const height = frameHeight(layout, frameWidth, pickedNode !== undefined);
+  const height = frameHeight(layout, frameWidth, true);
   const panelIds = pickedNode === undefined ? CANVAS_ONLY : CANVAS_AND_PANEL;
 
   if (layout.nodes.length === 0) return null;

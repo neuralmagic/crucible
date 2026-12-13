@@ -26,6 +26,11 @@ fn failure(reason: &str) -> String {
 pub const MAX_SERVER_WAIT_SECS: u64 = 50;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(MAX_SERVER_WAIT_SECS + 30);
+const DEFAULT_CA_PATHS: &[&str] = &[
+    "/etc/crucible-kueue/ca/ca.crt",
+    "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt",
+];
+const ENV_CA_CERT: &str = "CRUCIBLE_KUEUE_CA_CERT";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -46,6 +51,8 @@ pub enum Error {
     },
     #[error("building the HTTP client: {0}")]
     Client(#[source] reqwest::Error),
+    #[error("loading CA bundle {}: {reason}", path.display())]
+    CaCert { path: PathBuf, reason: String },
     #[error("calling {tool}: {source}")]
     Http {
         tool: String,
@@ -117,6 +124,24 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
+}
+
+fn load_ca_bundle(path: &Path) -> Result<Vec<reqwest::Certificate>, Error> {
+    let pem = std::fs::read(path).map_err(|e| Error::CaCert {
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    })?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| Error::CaCert {
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    })?;
+    if certs.is_empty() {
+        return Err(Error::CaCert {
+            path: path.to_path_buf(),
+            reason: "no PEM certificates found".to_string(),
+        });
+    }
+    Ok(certs)
 }
 
 /// The `error` or `note` a `workload_results` reply explains itself with.
@@ -210,15 +235,38 @@ impl Client {
     }
 
     pub fn new(url: impl Into<String>, token: Token) -> Result<Self, Error> {
-        let http = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(Error::Client)?;
+        let mut builder = reqwest::Client::builder().timeout(REQUEST_TIMEOUT);
+        if let Ok(path) = std::env::var(ENV_CA_CERT)
+            && !path.trim().is_empty()
+        {
+            for cert in load_ca_bundle(Path::new(&path))? {
+                builder = builder.add_root_certificate(cert);
+            }
+        } else {
+            for path in DEFAULT_CA_PATHS {
+                if Path::new(path).is_file()
+                    && let Ok(certs) = load_ca_bundle(Path::new(path))
+                {
+                    for cert in certs {
+                        builder = builder.add_root_certificate(cert);
+                    }
+                }
+            }
+        }
+        let http = builder.build().map_err(Error::Client)?;
         Ok(Self {
             url: url.into(),
             token,
             http,
         })
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn token(&self) -> &Token {
+        &self.token
     }
 
     async fn bearer(&self) -> Result<String, Error> {
@@ -322,6 +370,7 @@ impl Client {
         name: &str,
         dest: &Path,
         namespace: Option<&str>,
+        environment: Option<&str>,
         pod: Option<&str>,
     ) -> Result<Vec<PathBuf>, Error> {
         let mut arguments = Map::new();
@@ -329,7 +378,11 @@ impl Client {
         arguments.insert("name".into(), json!(name));
         arguments.insert("all".into(), json!(true));
         arguments.insert("max_bytes".into(), json!(u64::MAX));
-        for (key, value) in [("namespace", namespace), ("pod", pod)] {
+        for (key, value) in [
+            ("namespace", namespace),
+            ("environment", environment),
+            ("pod", pod),
+        ] {
             if let Some(value) = value {
                 arguments.insert(key.into(), json!(value));
             }
@@ -363,6 +416,7 @@ impl Client {
         name: &str,
         until: &str,
         namespace: Option<&str>,
+        environment: Option<&str>,
         timeout: Duration,
     ) -> Result<Value, Error> {
         let started = Instant::now();
@@ -376,8 +430,10 @@ impl Client {
                 "timeout_seconds".into(),
                 json!(left.as_secs().clamp(1, MAX_SERVER_WAIT_SECS)),
             );
-            if let Some(namespace) = namespace {
-                arguments.insert("namespace".into(), json!(namespace));
+            for (key, value) in [("namespace", namespace), ("environment", environment)] {
+                if let Some(value) = value {
+                    arguments.insert(key.into(), json!(value));
+                }
             }
             let report = self.call("workload_status", arguments).await?;
             let ended = report

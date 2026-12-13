@@ -18,7 +18,8 @@ use serde_json::Value;
 
 use crate::calls::CallError;
 
-/// A compiled pack: its interface, the task whose output is its result, and its call tasks.
+/// A compiled pack: its interface, the task whose output is its result, and its call tasks by
+/// template path.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Compiled {
     pub interface: TargetInterface,
@@ -55,6 +56,38 @@ struct PlanTask {
     alias: Option<CallAlias>,
     #[serde(default)]
     over: Option<Value>,
+    #[serde(default)]
+    task: Vec<PlanTask>,
+    #[serde(default)]
+    catch: Vec<PlanTask>,
+    #[serde(default)]
+    ensure: Vec<PlanTask>,
+}
+
+pub(crate) fn call_template(task: &str) -> String {
+    crucible_contract::path::TaskPath::parse(task, |_| true)
+        .map_or_else(|_| task.to_string(), |path| path.template().to_string())
+}
+
+fn call_tasks(prefix: &str, list: &[PlanTask], calls: &mut BTreeMap<String, CallTask>) {
+    for t in list {
+        let path = format!("{prefix}{}", t.name);
+        if t.kind == "call"
+            && let Some(alias) = t.alias.clone()
+        {
+            calls.insert(
+                path.clone(),
+                CallTask {
+                    alias,
+                    mapped: t.over.as_ref().is_some_and(|o| !o.is_null()),
+                },
+            );
+        }
+        let inner = format!("{path}/");
+        for body in [&t.task, &t.catch, &t.ensure] {
+            call_tasks(&inner, body, calls);
+        }
+    }
 }
 
 pub(crate) fn compile(
@@ -133,20 +166,8 @@ fn compiled_of(params: Value, plan: Plan) -> Compiled {
             link: None,
         })
         .collect();
-    let calls = plan
-        .tasks
-        .iter()
-        .filter(|t| t.kind == "call")
-        .filter_map(|t| {
-            Some((
-                t.name.clone(),
-                CallTask {
-                    alias: t.alias.clone()?,
-                    mapped: t.over.as_ref().is_some_and(|o| !o.is_null()),
-                },
-            ))
-        })
-        .collect();
+    let mut calls = BTreeMap::new();
+    call_tasks("", &plan.tasks, &mut calls);
     Compiled {
         interface: TargetInterface {
             params,
@@ -376,6 +397,73 @@ mod tests {
             })
         );
         assert!(!compiled.calls.contains_key("prep"));
+    }
+
+    #[test]
+    fn a_call_task_inside_a_block_is_named_by_its_template_path() {
+        let call = |name: &str, over: serde_json::Value| {
+            serde_json::json!({"name": name, "kind": "call", "alias": "child",
+                               "target": "playbook", "over": over})
+        };
+        let plan: Plan = serde_json::from_value(serde_json::json!({
+            "task": [
+                {"name": "prep", "kind": "command", "run": "true"},
+                {"name": "trials", "kind": "block", "over": ["a", "b"],
+                 "task": [
+                     call("ask", serde_json::Value::Null),
+                     {"name": "inner", "kind": "block",
+                      "task": [call("each", serde_json::json!({"task": "ask", "field": "items"}))]},
+                 ],
+                 "catch": [call("triage", serde_json::Value::Null)],
+                 "ensure": [call("tidy", serde_json::Value::Null)]},
+            ]
+        }))
+        .expect("plan");
+        let compiled = compiled_of(serde_json::json!({}), plan);
+        let mapped: Vec<(&str, bool)> = compiled
+            .calls
+            .iter()
+            .map(|(name, call)| (name.as_str(), call.mapped))
+            .collect();
+        assert_eq!(
+            mapped,
+            [
+                ("trials/ask", false),
+                ("trials/inner/each", true),
+                ("trials/tidy", false),
+                ("trials/triage", false),
+            ],
+            "a call inside a mapped block runs once per frame, and is mapped only by its own over"
+        );
+        assert_eq!(compiled.interface.graph.nodes.len(), 2, "the root list");
+        for (dispatched, template) in [
+            ("ask", "ask"),
+            ("trials[a]/ask", "trials/ask"),
+            ("trials[b]/inner/each", "trials/inner/each"),
+            ("search[round-3]/fix[x/y]/ask", "search/fix/ask"),
+        ] {
+            assert_eq!(call_template(dispatched), template, "{dispatched}");
+        }
+    }
+
+    #[test]
+    fn a_real_runs_blocks_settle_its_verdict_on_its_root_rows() {
+        let fixture = include_str!("../../../crucible/tests/fixtures/blocks-session.jsonl");
+        assert_eq!(verdict(fixture), Verdict::Valid);
+        let failed: String = fixture
+            .lines()
+            .map(
+                |line| match line.contains(r#""task":"ship","status":"pass""#) {
+                    true => line.replace(r#""status":"pass""#, r#""status":"fail""#),
+                    false => line.to_string(),
+                },
+            )
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_eq!(
+            verdict(&failed),
+            Verdict::Invalid("required task ship settled fail".to_string())
+        );
     }
 
     fn session(lines: &[&str]) -> String {

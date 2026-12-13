@@ -20,6 +20,7 @@
 //! | `workflow-dispatch`| 20    | the single `[build.*.github].repo`, when unambiguous|
 //! | `gpu-capture`      | 100   | addresses nothing                                   |
 
+use crate::plan::param::ParamValue;
 use anyhow::Result;
 use crucible_contract::outputs::{
     BoundSource, DefaultTargets, OUTPUTS_WIRE_VERSION, OpenScope, OutputKind, ResolvedOutput,
@@ -37,10 +38,46 @@ pub type OutputsCfg = BTreeMap<OutputKind, OutputDecl>;
 #[serde(deny_unknown_fields)]
 pub struct OutputDecl {
     /// Writes of this kind allowed per run. Required: a declaration without one is a manifest error.
-    pub count: u32,
+    pub count: CountDecl,
     /// Required for a kind that addresses a target, rejected for one that does not.
     #[serde(default)]
     pub target: Option<TargetDecl>,
+}
+
+/// `count = N`, or `count = { max = N, param = "…" }`: the run's value of an int workflow
+/// parameter, at most `max`, which is the count before launch.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(
+    untagged,
+    expecting = "a whole number or { max = <whole number>, param = \"<int workflow parameter>\" }"
+)]
+pub enum CountDecl {
+    Fixed(u32),
+    Param(ParamCount),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParamCount {
+    pub max: u32,
+    pub param: String,
+}
+
+impl CountDecl {
+    pub fn param(&self) -> Option<&str> {
+        match self {
+            CountDecl::Fixed(_) => None,
+            CountDecl::Param(p) => Some(&p.param),
+        }
+    }
+
+    /// The most writes any run may make: the fixed count, or the declared `max`.
+    pub fn ceiling(&self) -> u32 {
+        match self {
+            CountDecl::Fixed(n) => *n,
+            CountDecl::Param(p) => p.max,
+        }
+    }
 }
 
 /// `target = { fixed = "…" }` or `target = { open = { scope = "…", param = "…" } }`.
@@ -80,6 +117,20 @@ pub enum OutputsError {
     EmptyFixedTarget { kind: OutputKind },
     #[error("[outputs.{kind}].target.open.param must not be empty")]
     EmptyParam { kind: OutputKind },
+    #[error(
+        "[outputs.{kind}].count binds parameter {param:?}, which the workflow does not declare"
+    )]
+    UnknownCountParam { kind: OutputKind, param: String },
+    #[error(
+        "[outputs.{kind}].count binds parameter {param:?}, whose value {value} is not a whole \
+         number from 0 to [outputs.{kind}].count.max = {max}"
+    )]
+    CountParamValueInvalid {
+        kind: OutputKind,
+        param: String,
+        value: String,
+        max: u32,
+    },
 }
 
 /// Cross-field checks the type system cannot express.
@@ -160,14 +211,14 @@ pub fn default_targets(
 }
 
 /// Fold the pack's declarations onto the engine default table, producing one resolved bound per
-/// vocabulary kind.
+/// vocabulary kind. A parameter-bound count resolves to its `max`, the most any launch can ask for.
 pub fn resolve(cfg: &OutputsCfg, defaults: &DefaultTargets) -> ResolvedOutputs {
     let outputs = OutputKind::ALL
         .iter()
         .map(|kind| match cfg.get(kind) {
             Some(decl) => ResolvedOutput {
                 kind: *kind,
-                count: decl.count,
+                count: decl.count.ceiling(),
                 target: decl.target.as_ref().and_then(declared_target),
                 source: BoundSource::Manifest,
             },
@@ -185,6 +236,58 @@ pub fn resolve(cfg: &OutputsCfg, defaults: &DefaultTargets) -> ResolvedOutputs {
         version: OUTPUTS_WIRE_VERSION,
         outputs,
     }
+}
+
+/// [`resolve`] for a run: each parameter-bound count becomes the run's bound value of its
+/// parameter, which must be a whole number from 0 to the declared `max`.
+pub fn resolve_run(
+    cfg: &OutputsCfg,
+    defaults: &DefaultTargets,
+    params: &BTreeMap<String, ParamValue>,
+) -> Result<ResolvedOutputs, OutputsError> {
+    let mut resolved = resolve(cfg, defaults);
+    for out in &mut resolved.outputs {
+        if let Some(CountDecl::Param(count)) = cfg.get(&out.kind).map(|decl| &decl.count) {
+            out.count = run_count(out.kind, count, params)?;
+        }
+    }
+    Ok(resolved)
+}
+
+/// Check every parameter-bound count against a compiled workflow's bound params.
+pub fn validate_count_params(
+    cfg: &OutputsCfg,
+    params: &BTreeMap<String, ParamValue>,
+) -> Result<(), OutputsError> {
+    for (kind, decl) in cfg {
+        if let CountDecl::Param(count) = &decl.count {
+            run_count(*kind, count, params)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_count(
+    kind: OutputKind,
+    count: &ParamCount,
+    params: &BTreeMap<String, ParamValue>,
+) -> Result<u32, OutputsError> {
+    let value = params
+        .get(&count.param)
+        .ok_or_else(|| OutputsError::UnknownCountParam {
+            kind,
+            param: count.param.clone(),
+        })?;
+    match value {
+        ParamValue::Int(n) => u32::try_from(*n).ok().filter(|n| *n <= count.max),
+        _ => None,
+    }
+    .ok_or_else(|| OutputsError::CountParamValueInvalid {
+        kind,
+        param: count.param.clone(),
+        value: value.json().to_string(),
+        max: count.max,
+    })
 }
 
 /// A validated declaration carries exactly one of the two forms.
@@ -384,5 +487,77 @@ mod tests {
         let msg = refusal("[outputs.image-push]\ncount = 1\ntarget = { fixed = \"**\" }\n");
         assert!(msg.contains("admits any target"), "{msg}");
         parse("[outputs.image-push]\ncount = 1\ntarget = { fixed = \"quay.io/org/*\" }\n");
+    }
+
+    fn draft_pr(count: &str) -> OutputsCfg {
+        toml::from_str(&format!(
+            "[draft-pr]\ncount = {count}\ntarget = {{ fixed = \"o/r\" }}\n"
+        ))
+        .expect("outputs parse")
+    }
+
+    const BATCH: &str = "{ max = 8, param = \"batch_size\" }";
+
+    fn run_count(cfg: &OutputsCfg, value: Option<ParamValue>) -> Result<u32, OutputsError> {
+        let params: BTreeMap<String, ParamValue> = value
+            .into_iter()
+            .map(|v| ("batch_size".to_string(), v))
+            .collect();
+        let resolved = resolve_run(cfg, &DefaultTargets::default(), &params)?;
+        Ok(resolved.get(OutputKind::DraftPr).expect("present").count)
+    }
+
+    #[test]
+    fn a_param_bound_count_is_its_max_before_launch_and_the_runs_value_in_a_run() {
+        let cfg = draft_pr(BATCH);
+        let before = resolve(&cfg, &DefaultTargets::default());
+        assert_eq!(before.get(OutputKind::DraftPr).expect("present").count, 8);
+        assert_eq!(
+            run_count(&cfg, Some(ParamValue::Int(3))).expect("resolves"),
+            3
+        );
+        assert_eq!(
+            run_count(&cfg, Some(ParamValue::Int(8))).expect("resolves"),
+            8
+        );
+    }
+
+    #[test]
+    fn a_fixed_count_ignores_the_runs_params() {
+        assert_eq!(
+            run_count(&draft_pr("5"), Some(ParamValue::Int(3))).expect("resolves"),
+            5
+        );
+    }
+
+    #[test]
+    fn a_run_value_that_is_missing_negative_over_the_max_or_not_an_int_is_refused() {
+        let cfg = draft_pr(BATCH);
+        let err = run_count(&cfg, None).expect_err("undeclared");
+        assert!(
+            matches!(err, OutputsError::UnknownCountParam { .. }),
+            "{err}"
+        );
+        for value in [
+            ParamValue::Int(-1),
+            ParamValue::Int(9),
+            ParamValue::String("3".into()),
+        ] {
+            let err = run_count(&cfg, Some(value)).expect_err("out of range");
+            assert!(
+                matches!(err, OutputsError::CountParamValueInvalid { max: 8, .. }),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_param_bound_count_needs_a_max_and_a_workflow_that_declares_the_param() {
+        let err = refusal("[outputs.gpu-capture]\ncount = { param = \"batch_size\" }\n");
+        assert!(err.contains("{ max = <whole number>, param"), "{err}");
+        let err = refusal("[outputs.gpu-capture]\ncount = \"8\"\n");
+        assert!(err.contains("a whole number or { max"), "{err}");
+        let err = refusal("[outputs.gpu-capture]\ncount = { max = 8, param = \"batch_size\" }\n");
+        assert!(err.contains("which the workflow does not declare"), "{err}");
     }
 }

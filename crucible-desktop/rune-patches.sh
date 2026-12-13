@@ -9,7 +9,7 @@
 set -eu
 cd "$(dirname "$0")"
 
-REV=0530f053bc67e446574c5f7392c5496313d65a15
+REV=f22ab04cad8ea08f2fd7641c376a8e48e7aa1989
 DIR=../vendor/rune
 
 stamp="$REV $(cat patches/rune/*.patch 2>/dev/null | { shasum -a 256 2>/dev/null || sha256sum; } | cut -c1-16)"

@@ -1,0 +1,131 @@
+diff --git a/crates/rune-mermaid/src/graph/flowchart.rs b/crates/rune-mermaid/src/graph/flowchart.rs
+index 1549b07da..8553d91f0 100644
+--- a/crates/rune-mermaid/src/graph/flowchart.rs
++++ b/crates/rune-mermaid/src/graph/flowchart.rs
+@@ -86,18 +86,34 @@ pub(crate) fn parse(header: SourceLine<'_>, body: &[SourceLine<'_>], max_items:
+     Ok(p.f)
+ }
+ 
+-/// Redirects edges targeting a `subgraph id` placeholder onto that subgraph's first/last member,
+-/// which ranks the edge, and marks that end to stop on the subgraph's border. An edge from inside
+-/// the subgraph to itself keeps the member.
++/// Redirects edges targeting a `subgraph id` placeholder onto a member of that subgraph, which
++/// ranks the edge, and marks that end to stop on the subgraph's border: an edge into the subgraph
++/// lands on its shallowest member, one out of it leaves its deepest, so what follows a subgraph
++/// ranks after all of it. Other subgraphs' placeholders are not members. An edge from inside the
++/// subgraph to itself keeps the member.
+ fn resolve_subgraph_endpoints(f: &mut Flowchart) {
++    let placeholders: Vec<(usize, usize)> = f
++        .subgraphs
++        .iter()
++        .enumerate()
++        .filter_map(|(sg_idx, sg)| {
++            let id = sg.id.as_ref()?;
++            Some((f.nodes.iter().position(|n| &n.id == id && !n.explicit_shape)?, sg_idx))
++        })
++        .collect();
++    if placeholders.is_empty() {
++        return;
++    }
++    let members: Vec<Vec<usize>> = placeholders
++        .iter()
++        .map(|&(_, sg)| (0..f.nodes.len()).filter(|&i| placeholders.iter().all(|&(p, _)| p != i) && in_cluster(i, sg, &f.nodes, &f.subgraphs)).collect())
++        .collect();
++    let depth = depths(f, &placeholders, &members);
+     let mut redirects: HashMap<usize, (usize, usize, usize)> = HashMap::new();
+-    for (sg_idx, sg) in f.subgraphs.iter().enumerate() {
+-        let Some(id) = &sg.id else { continue };
+-        let Some(node_idx) = f.nodes.iter().position(|n| &n.id == id && !n.explicit_shape) else { continue };
+-        let members: Vec<usize> = (0..f.nodes.len())
+-            .filter(|&i| i != node_idx && in_cluster(i, sg_idx, &f.nodes, &f.subgraphs))
+-            .collect();
+-        if let (Some(&first), Some(&last)) = (members.first(), members.last()) {
++    for (&(node_idx, sg_idx), members) in placeholders.iter().zip(&members) {
++        let first = members.iter().copied().min_by_key(|&v| depth[v]);
++        let last = members.iter().copied().max_by_key(|&v| depth[v]);
++        if let (Some(first), Some(last)) = (first, last) {
+             redirects.insert(node_idx, (first, last, sg_idx));
+         }
+     }
+@@ -135,6 +151,42 @@ fn resolve_subgraph_endpoints(f: &mut Flowchart) {
+     }
+ }
+ 
++/// Each node's longest path from a node nothing leads into, in ranks, with a subgraph's
++/// placeholder standing for its `members`: an edge into it reaches them all, one out of it leaves
++/// the deepest. A cycle stops growing after one pass per node.
++fn depths(f: &Flowchart, placeholders: &[(usize, usize)], members: &[Vec<usize>]) -> Vec<usize> {
++    let slot: HashMap<usize, usize> = placeholders.iter().enumerate().filter(|&(k, _)| !members[k].is_empty()).map(|(k, &(node, _))| (node, k)).collect();
++    let nested = |inner: usize, outer: usize| std::iter::successors(Some(inner), |&s| f.subgraphs[s].parent).take(f.subgraphs.len() + 1).any(|s| s == outer);
++    let mut depth = vec![0usize; f.nodes.len()];
++    for _ in 0..f.nodes.len() {
++        let mut grew = false;
++        for e in f.edges.iter().filter(|e| e.from != e.to) {
++            let (from, to) = (slot.get(&e.from).copied(), slot.get(&e.to).copied());
++            let inside = match (from, to) {
++                (Some(a), Some(b)) => nested(placeholders[a].1, placeholders[b].1) || nested(placeholders[b].1, placeholders[a].1),
++                (None, Some(b)) => in_cluster(e.from, placeholders[b].1, &f.nodes, &f.subgraphs),
++                (Some(a), None) => in_cluster(e.to, placeholders[a].1, &f.nodes, &f.subgraphs),
++                (None, None) => false,
++            };
++            if inside {
++                continue;
++            }
++            let left = from.map_or(depth[e.from], |k| members[k].iter().map(|&v| depth[v]).max().unwrap_or(0));
++            let reach = left + e.minlen.clamp(1, MAX_MINLEN);
++            for &v in to.map_or(std::slice::from_ref(&e.to), |k| members[k].as_slice()) {
++                if depth[v] < reach {
++                    depth[v] = reach;
++                    grew = true;
++                }
++            }
++        }
++        if !grew {
++            break;
++        }
++    }
++    depth
++}
++
+ fn in_cluster(node_idx: usize, target: usize, nodes: &[Node], subgraphs: &[Subgraph]) -> bool {
+     let mut cur = nodes[node_idx].cluster;
+     let mut steps = 0;
+diff --git a/crates/rune-mermaid/src/graph/flowchart_tests.rs b/crates/rune-mermaid/src/graph/flowchart_tests.rs
+index d7d9d58ef..670dc11f7 100644
+--- a/crates/rune-mermaid/src/graph/flowchart_tests.rs
++++ b/crates/rune-mermaid/src/graph/flowchart_tests.rs
+@@ -62,6 +62,34 @@ fn v11_at_shapes_subgraph_endpoints_and_link_styles() {
+     assert_eq!(f.edges[0].style.width, Some(2.0));
+ }
+ 
++#[test]
++fn subgraph_endpoints_skip_other_placeholders_and_take_the_shallowest_and_deepest_members() {
++    let f = flow(
++        "flowchart TD\n\
++         subgraph outer\n\
++           a\n\
++           subgraph inner\n\
++             b --> c\n\
++           end\n\
++           subgraph tail\n\
++             d\n\
++           end\n\
++           inner -.-> tail\n\
++         end\n\
++         a --> inner\n\
++         outer --> z",
++    );
++    assert_eq!(f.nodes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "d", "z"]);
++    assert_eq!(edges(&f), [("b", "c"), ("c", "d"), ("a", "b"), ("d", "z")]);
++    assert_eq!(f.edges.iter().map(|e| e.on_cluster.map(|c| c.is_some())).collect::<Vec<_>>(), [[false, false], [true, true], [false, true], [true, false]]);
++
++    let f = flow("flowchart TD\n  subgraph s\n    a --> b --> c\n    d\n  end\n  x --> s\n  s --> z");
++    assert_eq!(edges(&f), [("a", "b"), ("b", "c"), ("x", "a"), ("c", "z")]);
++
++    let f = flow("flowchart TD\n  subgraph s\n    a --> b\n    b --> s\n  end\n  s --> z");
++    assert_eq!(edges(&f), [("a", "b"), ("b", "a"), ("b", "z")]);
++}
++
+ #[test]
+ fn every_v11_shape_name_reads_and_draws() {
+     let names = [

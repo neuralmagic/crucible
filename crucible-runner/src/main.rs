@@ -71,6 +71,19 @@ struct RunArgs {
     /// Total wall-clock ceiling for the run (`90s`, `30m`, `2h`). A playbook must be given one.
     #[arg(long)]
     max_time: Option<String>,
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(crucible::duration::EnsureGrace),
+        default_value_t = crucible::duration::EnsureGrace::DEFAULT,
+        help = "How long tasks in a block's ensure list that cannot spend may still run once the wall-clock ceiling falls (`0s`, `90s`, `5m`)."
+    )]
+    ensure_grace: crucible::duration::EnsureGrace,
+    #[arg(
+        long,
+        default_value_t = crucible::plan::exec::DEFAULT_DISPATCH_CEILING,
+        help = "Most executions and block frames a playbook run, or a run of a plan with blocks, may start."
+    )]
+    max_dispatches: std::num::NonZeroU64,
     /// Substrate capabilities (repeatable). `any`-needs tasks always run.
     #[arg(long = "cap")]
     caps: Vec<String>,
@@ -115,6 +128,9 @@ struct Commands {
 
 impl Dispatch for Commands {
     fn run_in(&self, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
+        if let Err(error) = crucible::plan::ir::execution::require_local(task, "crucible-runner") {
+            return Attempt::failed(0.0, error.to_string());
+        }
         if let Some(ask) = task.task.model_ask() {
             return Attempt::failed(
                 0.0,
@@ -124,6 +140,39 @@ impl Dispatch for Commands {
                 }
                 .to_string(),
             );
+        }
+        if matches!(
+            task.execution,
+            Some(crucible_contract::execution::Execution::Container { .. })
+        ) {
+            use crucible_contract::agent_servers::{
+                ENV_AGENT_SERVERS, LocalServer, Transport, decode,
+            };
+            let servers = match decode(&std::env::var(ENV_AGENT_SERVERS).unwrap_or_default()) {
+                Ok(servers) => servers,
+                Err(error) => {
+                    return Attempt::failed(
+                        0.0,
+                        format!(
+                            "container task {} cannot resolve host service declarations: {error}",
+                            task.name
+                        ),
+                    );
+                }
+            };
+            if servers
+                .iter()
+                .any(|server| matches!(server.transport, Transport::Local(LocalServer::Buildit(_))))
+            {
+                return Attempt::failed(
+                    0.0,
+                    crucible::plan::ir::execution::ExecutionRefused::Service {
+                        task: task.name.0.clone(),
+                        service: "buildit socket",
+                    }
+                    .to_string(),
+                );
+            }
         }
         let buildit_socket = match task.task {
             TaskKind::Command { .. } | TaskKind::Evaluate { .. } => {
@@ -209,6 +258,8 @@ fn run(args: RunArgs) -> Result<()> {
                     .and_then(crucible::duration::parse_duration),
                 wall_clock_raw: args.max_time.clone(),
             },
+            ensure_grace: Some(args.ensure_grace.get()),
+            max_dispatches: Some(args.max_dispatches),
             resume: args.resume,
             variant: args.variant.clone(),
             rerun: args.rerun_of.map(|parent| Rerun {

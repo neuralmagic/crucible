@@ -319,6 +319,7 @@ impl Reporter for SessionReporter {
         self.emit(&SessionEvent::Shutdown {
             outcome: outcome.to_string(),
             reason: reason.to_string(),
+            dispatches: None,
         });
         self.sink.flush_file();
     }

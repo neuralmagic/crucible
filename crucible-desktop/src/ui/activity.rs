@@ -1,8 +1,9 @@
 //! The Activity page: the status transitions the controller recorded, newest first, by day.
 
 use crux::dto::Event;
-use jiff::tz::TimeZone;
 use rune::{El, col, row, text};
+use rune_kit::TextInput;
+use rune_theme_opencode::icons as oc;
 
 use crate::activity::{by_day, playbook_of};
 use crate::ui::desk::{card, frame, heading, landed, none, scrolled, stacked};
@@ -22,33 +23,64 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
     if events.is_empty() {
         return page.child(none("activity-none", "Nothing yet", p));
     }
-    let days = by_day(events, &TimeZone::system())
-        .into_iter()
-        .enumerate()
-        .fold(
-            col().key("activity-days").w_full().gap(16.0),
-            |column, (at, (day, rows))| {
-                let lines = rows
-                    .into_iter()
-                    .enumerate()
-                    .map(|(n, (event, time))| line(at, n, event, time, p))
-                    .collect();
-                column.child(card(
-                    &format!("activity-day-{at}"),
-                    col()
-                        .w_full()
-                        .gap(6.0)
-                        .child(heading(&day, p))
-                        .child(stacked(&format!("activity-rows-{at}"), lines, p)),
-                    p,
-                ))
-            },
-        );
+    let query = &app.remote.desk.activity_query.text;
+    let filtered: Vec<_> = events
+        .iter()
+        .filter(|event| crate::activity::matches(event, query))
+        .cloned()
+        .collect();
+    let page = page
+        .child(
+            TextInput::new(&app.remote.desk.activity_query)
+                .placeholder("Search playbooks, launch IDs, status, reasons, people…")
+                .leading_icon(&oc::MAGNIFYING_GLASS)
+                .clear_button()
+                .on_edit(|app: &mut App| &mut app.remote.desk.activity_query)
+                .build(p.k)
+                .key("activity-search")
+                .w_full(),
+        )
+        .child(none(
+            "activity-count",
+            &format!(
+                "{} matching events in the latest {}",
+                filtered.len(),
+                events.len()
+            ),
+            p,
+        ));
+    if filtered.is_empty() {
+        return page.child(none(
+            "activity-no-matches",
+            "No matches. Try another search or clear the search field.",
+            p,
+        ));
+    }
+    let days = by_day(&filtered).into_iter().enumerate().fold(
+        col().key("activity-days").w_full().gap(16.0),
+        |column, (at, (day, rows))| {
+            let lines = rows
+                .into_iter()
+                .enumerate()
+                .map(|(n, (event, time))| line(at, n, event, time, p))
+                .collect();
+            column.child(card(
+                &format!("activity-day-{at}"),
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(heading(&day, p))
+                    .child(stacked(&format!("activity-rows-{at}"), lines, p)),
+                p,
+            ))
+        },
+    );
     page.child(scrolled("activity-scroll", days, p))
 }
 
 fn line(day: usize, n: usize, event: &Event, time: String, p: &Paint) -> El {
-    let key = text(event.key.clone())
+    let key = text(playbook_of(&event.key).unwrap_or(&event.key).to_string())
+        .help(event.key.clone())
         .font(p.mono(12.0, 480.0))
         .color(p.c.text_base)
         .w(360.0)
@@ -87,7 +119,7 @@ fn line(day: usize, n: usize, event: &Event, time: String, p: &Paint) -> El {
             text(time)
                 .font(p.mono(12.0, 420.0))
                 .color(p.c.text_muted)
-                .w(44.0),
+                .w(72.0),
         )
         .child(key)
         .child(tag(&moved, p))

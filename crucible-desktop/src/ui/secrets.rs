@@ -1,6 +1,9 @@
 //! The Secrets page: the secrets the caller owns, and for the one picked its bindings, a rotate
 //! form and its audit trail. Values never reach the app except as typed into the rotate field.
 
+use crate::history::{Detail, Place};
+use crate::ui::navigation::ViewLink;
+
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, SidebarRow, Switch, TextArea, TextInput};
 
@@ -46,6 +49,7 @@ pub(crate) fn page(app: &App, p: &Paint) -> El {
                 .on_select(move |app: &mut App, _: &mut Tx| app.remote.desk.pick_secret(&id))
                 .build(p.k)
                 .key(format!("secret-{}", secret.id))
+                .view_link(Place::detail(Detail::Secret(secret.id.clone())))
         })
         .collect();
     let picked = match (&app.remote.desk.secret, &app.remote.admin.secret) {

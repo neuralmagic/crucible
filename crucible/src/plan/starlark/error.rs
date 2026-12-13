@@ -72,6 +72,86 @@ impl From<&FileSpan> for SourceAnchor {
     }
 }
 
+/// Something a compile noticed that does not stop the pack from compiling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Warning {
+    pub at: SourceAnchor,
+    pub kind: WarningKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WarningKind {
+    #[error("`{argument}` is deprecated; write `{replacement}`")]
+    DeprecatedArgument {
+        argument: &'static str,
+        replacement: &'static str,
+    },
+    #[error("`{argument} = {value:?}` is deprecated; write `{argument} = {replacement:?}`")]
+    DeprecatedValue {
+        argument: &'static str,
+        value: &'static str,
+        replacement: &'static str,
+    },
+    #[error(
+        "`stage = \"epilogue\"` is deprecated in a playbook; put the task in `ensure` on a block that holds the graph"
+    )]
+    EpilogueStage,
+    #[error("`{by}` already makes `{dependency}` a dependency")]
+    ImpliedDependency {
+        dependency: String,
+        by: &'static str,
+    },
+}
+
+impl WarningKind {
+    pub fn code(&self) -> &'static str {
+        match self {
+            WarningKind::DeprecatedArgument { .. } => "deprecated-argument",
+            WarningKind::DeprecatedValue { .. } | WarningKind::EpilogueStage => "deprecated-value",
+            WarningKind::ImpliedDependency { .. } => "implied-dependency",
+        }
+    }
+
+    pub fn is_deprecation(&self) -> bool {
+        match self {
+            WarningKind::DeprecatedArgument { .. }
+            | WarningKind::DeprecatedValue { .. }
+            | WarningKind::EpilogueStage => true,
+            WarningKind::ImpliedDependency { .. } => false,
+        }
+    }
+
+    pub(crate) fn argument(&self) -> &'static str {
+        match self {
+            WarningKind::DeprecatedArgument { argument, .. }
+            | WarningKind::DeprecatedValue { argument, .. } => argument,
+            WarningKind::EpilogueStage => "stage",
+            WarningKind::ImpliedDependency { .. } => "depends_on",
+        }
+    }
+}
+
+impl std::fmt::Display for Warning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}:{}:{}: {}",
+            self.at.file, self.at.span.begin_line, self.at.span.begin_column, self.kind
+        )
+    }
+}
+
+fn listed(errors: &[CompileError]) -> String {
+    errors
+        .iter()
+        .map(|error| match error {
+            CompileError::At { at, inner } => format!("{at}: {}", inner.message()),
+            other => other.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CompileError {
     /// An error located at its authoring site. The innermost site wins.
@@ -81,6 +161,8 @@ pub enum CompileError {
         #[source]
         inner: Box<CompileError>,
     },
+    #[error("{}", listed(.errors))]
+    Many { errors: Vec<CompileError> },
     #[error(transparent)]
     File(#[from] FileError),
     #[error("prompt files must be UTF-8")]
@@ -462,7 +544,7 @@ pub enum CompileError {
     ReservedDependencyName { task: String, dependency: String },
     #[error(
         "\"over\" must name a declared output field of a task this one depends on, as \
-         `over = producer.field`"
+         `over = producer.field`, or give its items as a list, each(...), or repeat(N)"
     )]
     OverNotOutputField,
     #[error(
@@ -534,11 +616,6 @@ pub enum CompileError {
     #[error("max_fanout = {got} is outside 1..={MAX_FANOUT_CEILING}")]
     FanoutOutOfRange { got: i32 },
     #[error(
-        "task {task:?} maps over {reference} without a width; write `over = each({reference}, \
-         max = N)`. A fan-out states how wide it may get before it runs, not after"
-    )]
-    OverWithoutFanout { task: String, reference: String },
-    #[error(
         "task {task:?} maps over a list and resumes session {session:?}. Instances of a \
          shared-workspace node run one at a time, and resuming one named session from each of \
          them interleaves a single transcript."
@@ -554,6 +631,16 @@ pub enum CompileError {
     TimeoutNotString,
     #[error(transparent)]
     InvalidTimeout(#[from] crate::duration::BadTimeout),
+    #[error(transparent)]
+    InvalidExecution(#[from] crate::plan::ir::execution::ImageError),
+    #[error("{argument}: {source}")]
+    StructuredExecution {
+        argument: &'static str,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("execution and image cannot be combined; put image inside execution")]
+    ExecutionWithImage,
     #[error("\"history\" must be an integer")]
     HistoryNotInteger,
     #[error(
@@ -581,6 +668,31 @@ pub enum CompileError {
     ReviseNamesNoTask,
     #[error("max_rounds without \"revise\"; there is no loop to bound")]
     RoundsWithoutRevise,
+    #[error("block argument {argument:?} must be a list of tasks")]
+    BlockListNotTasks { argument: &'static str },
+    #[error(
+        "loop \"again\" must be a field a body task emits, as `again = task.field` or \
+         `again = task.field.any_of(...)`"
+    )]
+    LoopAgainNotField,
+    #[error("loop rounds = {got} must be a positive integer")]
+    LoopRoundsOutOfRange { got: i32 },
+    #[error("loop duration = {raw:?} is not a positive duration (try \"90s\", \"30m\", \"8h\")")]
+    LoopDurationInvalid { raw: String },
+    #[error("repeat({got}) must repeat at least once")]
+    RepeatOutOfRange { got: i32 },
+    #[error("an \"over\" list holds item strings")]
+    OverListEntryNotString,
+    #[error(
+        "{reference}.otherwise() has no meaning here: this when compiles to a field predicate, \
+         which has no other answers; list the values it holds on with any_of(...)"
+    )]
+    OtherwiseOnFieldPredicate { reference: String },
+    #[error(
+        "{reference} cannot hold on \"uncertain\" here: this when compiles to a field predicate, \
+         which reads the field's own value"
+    )]
+    UncertainOnFieldPredicate { reference: String },
     #[error("emits entries must be strings")]
     EmitsEntryNotString,
     #[error("argument \"emits\" must be a list of field names, or a dict from field name to type")]

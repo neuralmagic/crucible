@@ -130,7 +130,7 @@ pub fn localize(
     let Ok(text) = std::fs::read_to_string(source) else {
         return Ok(localized);
     };
-    let Ok(declared) = crate::plan::starlark::read_params(&text, source) else {
+    let Ok(declared) = crate::plan::starlark::params::read_params(&text, source) else {
         return Ok(localized);
     };
     for spec in declared.specs() {

@@ -28,18 +28,50 @@ pub struct NoValidVerdict {
     exit: String,
 }
 
-/// Read TOML (`.toml`) or JSON (anything else: the `PLAN.json` sentinel shape),
-/// validate, and return the frozen plan.
 pub fn load(path: &Path) -> Result<ValidPlan> {
-    let src = std::fs::read_to_string(path)
-        .with_context(|| format!("reading plan {}", path.display()))?;
+    Ok(load_document(path)?.plan)
+}
+
+struct Loaded {
+    plan: ValidPlan,
+    workflow: Option<crate::plan::workflow::WorkflowCfg>,
+}
+
+fn load_document(path: &Path) -> Result<Loaded> {
+    let src = if path.extension().is_some_and(|e| e == "toml") {
+        std::fs::read_to_string(path).with_context(|| format!("reading plan {}", path.display()))?
+    } else {
+        crate::plan::authoring::read_source(path)?
+    };
+    if !path.extension().is_some_and(|e| e == "toml")
+        && serde_json::from_str::<serde_json::Value>(&src)
+            .is_ok_and(|value| value.get("type").is_some())
+    {
+        let authored = crate::plan::authoring::parse(&src, path)?;
+        return Ok(Loaded {
+            plan: authored.plan,
+            workflow: Some(authored.workflow),
+        });
+    }
     let plan = if path.extension().is_some_and(|e| e == "toml") {
         Plan::from_toml_str(&src)?
     } else {
         Plan::from_json_str(&src)?
     };
-    plan.validate()
-        .with_context(|| format!("validating plan {}", path.display()))
+    Ok(Loaded {
+        plan: plan
+            .validate()
+            .with_context(|| format!("validating plan {}", path.display()))?,
+        workflow: None,
+    })
+}
+
+fn executable(loaded: Loaded, path: &Path) -> Result<ValidPlan> {
+    if loaded.workflow.is_none() {
+        crate::plan::ir::block::refuse_blocks(&loaded.plan.plan().tasks)
+            .with_context(|| format!("validating plan {}", path.display()))?;
+    }
+    Ok(loaded.plan)
 }
 
 /// The `Shutdown.outcome` token a finished plan reports, in the vocabulary
@@ -67,10 +99,30 @@ pub struct Ceilings {
     pub wall_clock_raw: Option<String>,
 }
 
+impl Ceilings {
+    fn require_playbook(&self) -> Result<()> {
+        let missing = match (self.usd, self.wall_clock) {
+            (None, None) => Some("--max-cost and --max-time"),
+            (None, Some(_)) => Some("--max-cost"),
+            (Some(_), None) => Some("--max-time"),
+            (Some(_), Some(_)) => None,
+        };
+        if let Some(missing) = missing {
+            return Err(MissingCeiling {
+                missing: missing.to_owned(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
 /// What a launch supplies beyond the graph and its parameters.
 #[derive(Debug, Clone, Default)]
 pub struct Launch {
     pub ceilings: Ceilings,
+    pub ensure_grace: Option<std::time::Duration>,
+    pub max_dispatches: Option<std::num::NonZeroU64>,
     /// Continue the playbook run the manifest's state dir holds instead of starting one.
     pub resume: bool,
     /// The manifest variant the run reads.
@@ -207,6 +259,13 @@ struct NoGraph {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[error("workflow JSON {} requires a manifest declaring [workflow] type = \"playbook\"; {} does not", .file.display(), .manifest.display())]
+struct JsonNeedsPlaybook {
+    file: std::path::PathBuf,
+    manifest: std::path::PathBuf,
+}
+
+#[derive(Debug, thiserror::Error)]
 #[error("--param {got:?} is not name=value")]
 struct BadParam {
     got: String,
@@ -287,6 +346,8 @@ pub fn run<E: Engine>(
     use crate::plan::exec::{ExecCfg, PlanExit, execute};
     let Launch {
         ceilings,
+        ensure_grace,
+        max_dispatches,
         resume,
         variant,
         rerun,
@@ -304,7 +365,7 @@ pub fn run<E: Engine>(
     // A playbook run records an entry for its launch series: under the record task its workflow
     // names, or an empty one for a precompiled plan, which names none.
     let mut series_entry: Option<Option<TaskName>> = None;
-    let mut playbook = false;
+    let playbook;
     let mut prior: Option<Prior> = None;
     let mut resuming = false;
     // What reports each task's agent; None for a precompiled plan, which has no manifest.
@@ -315,6 +376,7 @@ pub fn run<E: Engine>(
                 manifest: m,
                 plan: path,
             } => {
+                let supplied = path.map(load_document).transpose()?;
                 let state = crate::plan::setup::state_dir(m);
                 let resumed = resume.then(|| RunStart::read(&state)).transpose()?;
                 let start = if resume || rerun.is_some() {
@@ -342,23 +404,31 @@ pub fn run<E: Engine>(
                     .into());
                 }
                 if playbook {
-                    series_entry = Some(None);
-                    let missing = match (ceilings.usd, ceilings.wall_clock) {
-                        (None, None) => Some("--max-cost and --max-time"),
-                        (None, Some(_)) => Some("--max-cost"),
-                        (Some(_), None) => Some("--max-time"),
-                        (Some(_), Some(_)) => None,
-                    };
-                    if let Some(missing) = missing {
-                        return Err(MissingCeiling {
-                            missing: missing.to_string(),
-                        }
-                        .into());
-                    }
+                    series_entry = Some(
+                        supplied
+                            .as_ref()
+                            .and_then(|loaded| loaded.workflow.as_ref())
+                            .and_then(|workflow| workflow.history_record.clone()),
+                    );
+                    ceilings.require_playbook()?;
                 }
-                let mut plan = match path {
-                    Some(p) => load(p)?,
-                    None => {
+                let mut plan = match (path, supplied) {
+                    (Some(p), Some(supplied)) => {
+                        if supplied.workflow.is_some() && !playbook {
+                            return Err(JsonNeedsPlaybook {
+                                file: p.to_path_buf(),
+                                manifest: m.to_path_buf(),
+                            }
+                            .into());
+                        }
+                        if let Some(workflow) = &supplied.workflow {
+                            loaded
+                                .admit_workflow(workflow.clone())
+                                .context("admitting workflow JSON against manifest declarations")?;
+                        }
+                        executable(supplied, p)?
+                    }
+                    _ => {
                         let workflow = loaded.workflow.as_ref().ok_or_else(|| NoGraph {
                             manifest: m.display().to_string(),
                         })?;
@@ -413,7 +483,12 @@ pub fn run<E: Engine>(
                 (plan, Box::new(prepared), Some(f))
             }
             Source::Plan { plan: p, runner } => {
-                let mut plan = load(p)?;
+                let supplied = load_document(p)?;
+                playbook = supplied.workflow.is_some();
+                if playbook {
+                    ceilings.require_playbook()?;
+                }
+                let mut plan = executable(supplied, p)?;
                 if let Some(usd) = ceilings.usd {
                     plan = plan.with_budget(usd)?;
                 }
@@ -594,6 +669,7 @@ pub fn run<E: Engine>(
         .as_ref()
         .map(|p| crate::plan::files::CapturedFiles::new(&p.state));
     let clock = crate::plan::admission::TaskClock::default();
+    let blocks = plan.plan().tasks.iter().any(|t| t.block().is_some());
     let mut took = BTreeMap::new();
     let out = execute(
         &plan,
@@ -608,6 +684,9 @@ pub fn run<E: Engine>(
             files: files.as_ref(),
             decisions: desk.as_deref(),
             calls: calls.as_ref(),
+            ensure_grace: ensure_grace.unwrap_or(crate::duration::EnsureGrace::DEFAULT.get()),
+            dispatch_ceiling: (playbook || blocks)
+                .then(|| max_dispatches.unwrap_or(crate::plan::exec::DEFAULT_DISPATCH_CEILING)),
             ..ExecCfg::default()
         },
         runner.as_mut(),
@@ -646,6 +725,7 @@ pub fn run<E: Engine>(
         PlanExit::ShortCircuit { task } => format!("short-circuited at {task}"),
         PlanExit::BudgetExceeded => "budget exceeded".to_string(),
         PlanExit::TimeExceeded => "wall-clock ceiling reached".to_string(),
+        PlanExit::DispatchesExceeded => "dispatch ceiling reached".to_string(),
         PlanExit::CompletedEarly { task, reason } => match reason {
             Some(reason) => format!("completed early by {task}: {reason}"),
             None => format!("completed early by {task}"),
@@ -672,6 +752,7 @@ pub fn run<E: Engine>(
             &SessionEvent::Shutdown {
                 outcome: shutdown_outcome(&out).to_string(),
                 reason: exit.clone(),
+                dispatches: blocks.then_some(out.dispatches),
             },
         );
     }

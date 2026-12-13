@@ -8,6 +8,9 @@ use crate::{App, Backend, LOCAL_PACKS, Selection, live, revisions};
 
 impl App {
     pub(crate) fn apply_local(&mut self, snapshot: Snapshot) {
+        for pack in &snapshot.packs {
+            self.logo.local_status(&pack.name, pack.verdict);
+        }
         self.packs = snapshot.packs;
         self.local_error = snapshot.error;
         self.local_report = snapshot.report;
@@ -15,6 +18,10 @@ impl App {
     }
 
     pub(crate) fn apply_live(&mut self, snapshot: live::Snapshot) {
+        self.logo.connection(matches!(
+            &*snapshot.view,
+            LiveView::Ready { stale: None, .. }
+        ));
         self.remote.live = snapshot.view;
         if let (Some(before), Some(after)) = (&self.remote.live_detail, &snapshot.detail) {
             let views = |detail: &live::LiveDetail| -> Vec<_> {
@@ -27,6 +34,15 @@ impl App {
         self.remote.draft_pack = snapshot.draft;
         self.remote.registered = snapshot.registered;
         self.remote.shareable = snapshot.shareable;
+        self.remote.catalog = snapshot.catalog;
+        if let Some(key) = self.remote.library.pending_open.take()
+            && self.page == crate::Page::Playbooks
+            && self.remote.library.selected.as_deref() == Some(&key)
+        {
+            self.open_playbook_overview(&key);
+        }
+        self.remote.history_loaded = snapshot.history_loaded;
+        self.answer_overview(snapshot.overview, snapshot.tags_saved);
         self.answer_rerun(snapshot.reran);
         self.answer_launcher(snapshot.prepared, snapshot.launched);
         self.answer_draft(snapshot.synced);
@@ -43,6 +59,14 @@ impl App {
 
     /// Keep the selection inside the active backend, and drop a pin on a launch the list lost.
     fn reconcile(&mut self) {
+        let history_pending = self.backend == Backend::Controller
+            && self.selected_playbook().is_some_and(|id| {
+                self.remote.history_sent.as_deref() == Some(id)
+                    && self.remote.history_loaded.as_deref() != Some(id)
+            });
+        if history_pending {
+            return;
+        }
         let valid = match (self.backend, &self.selection) {
             (Backend::Local, Some(Selection::Local(name))) => {
                 self.visible_packs().any(|pack| &pack.name == name)

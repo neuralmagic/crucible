@@ -93,6 +93,9 @@ pub struct Offer {
     /// The message a bool must be switched on to confirm, per value of a key field
     /// (`x-confirm-from`).
     pub confirm: Option<Confirm>,
+    /// A task's output supplies the choices, placeholder or confirmation, which a refresh launch
+    /// recomputes.
+    pub from_task: bool,
 }
 
 /// Where a confirming bool's messages come from.
@@ -270,6 +273,9 @@ fn offer(prop: &Value, props: &Map<String, Value>) -> Offer {
             })
         });
     Offer {
+        from_task: ["x-choices-from", "x-placeholder-from", "x-confirm-from"]
+            .iter()
+            .any(|key| prop.get(*key).is_some()),
         enabled_by,
         snapshot,
         confirm,
@@ -525,6 +531,14 @@ pub type Problems = Vec<(usize, String)>;
 
 /// The params object the answers make. An empty optional field is left out, so the schema's
 /// own default applies. A file field is left out too: [`uploads`] reads it.
+/// The launch value that runs only the tasks a form's offers come from.
+pub const CHOICES_REFRESH: &str = "choices.refresh";
+
+/// Whether a refresh launch would recompute any of the form's offers.
+pub fn refreshable(fields: &[Field]) -> bool {
+    fields.iter().any(|field| field.offer.from_task)
+}
+
 pub fn params(fields: &[Field], answers: &[Answer]) -> Result<Value, Problems> {
     let mut out = Map::new();
     let mut problems = Vec::new();
@@ -1169,6 +1183,17 @@ mod tests {
         assert_eq!(on("3.1"), Some(vec!["vllm".into(), "llm-d".into()]));
         assert_eq!(on(" 3.0 "), Some(vec!["vllm".into()]));
         assert_eq!(on("9.9"), Some(vec![]));
+    }
+
+    #[test]
+    fn a_form_is_refreshable_when_a_task_supplies_an_offer_even_before_it_has_run() {
+        use crate::form::refreshable;
+        assert!(refreshable(&fields(&release())));
+        let unread = json!({"properties": {"x": {"type": "string", "x-choices-from": {"task": "t", "field": "f"}}}});
+        assert!(refreshable(&fields(&unread)), "no snapshot yet");
+        let fixed =
+            json!({"properties": {"stage": {"type": "string", "x-choices": ["dev", "prod"]}}});
+        assert!(!refreshable(&fields(&fixed)));
     }
 
     #[test]

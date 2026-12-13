@@ -103,7 +103,7 @@ pub(crate) fn bars(all: &[Bar], p: &Paint) -> El {
         let mut track = row()
             .grow(1.0)
             .min_w(0.0)
-            .h(12.0 * p.text)
+            .h(12.0 * p.k.text_scale())
             .gap(1.5)
             .radius(4.0)
             .fill(p.c.layer_02)
@@ -131,7 +131,7 @@ pub(crate) fn bars(all: &[Bar], p: &Paint) -> El {
             row()
                 .key(format!("report-bar-{i}"))
                 .w_full()
-                .h(22.0 * p.text)
+                .h(22.0 * p.k.text_scale())
                 .gap(10.0)
                 .center_y()
                 .child(
@@ -491,7 +491,7 @@ pub(crate) fn heatmap(
             chart = chart.child(
                 row()
                     .w_full()
-                    .h(ROW * p.text)
+                    .h(ROW * p.k.text_scale())
                     .gap(8.0)
                     .center_y()
                     .child(row().w(ROW_LABEL).child(label(row_label)))

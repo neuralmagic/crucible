@@ -1,5 +1,5 @@
 diff --git a/crates/rune-mermaid/src/canvas/drawing.rs b/crates/rune-mermaid/src/canvas/drawing.rs
-index 1622398b..1e77a924 100644
+index 31b9922eb..f4b2118da 100644
 --- a/crates/rune-mermaid/src/canvas/drawing.rs
 +++ b/crates/rune-mermaid/src/canvas/drawing.rs
 @@ -1,9 +1,9 @@
@@ -9,12 +9,12 @@ index 1622398b..1e77a924 100644
 -use rune::{Color, TextHighlight};
 +use rune::{Color, El, TextHighlight};
  use super::{Scene, scenes};
--use crate::{DiagramStyle, Drawing, Hover};
-+use crate::{DiagramStyle, Drawing, Hover, Target};
+-use crate::{DiagramStyle, Drawing, Hover, MermaidError};
++use crate::{DiagramStyle, Drawing, Hover, MermaidError, Target};
  
  /// One prepared layout. Its title and labels can be indexed once, then drawn again with
  /// different text highlights without parsing the source or laying the diagram out again.
-@@ -34,7 +34,19 @@ impl DrawingModel {
+@@ -41,7 +41,13 @@ impl DrawingModel {
      /// Draw with UTF-8 byte ranges local to each label. Keys are the ones returned by
      /// [`Self::labels`]. A hover copy uses the same marks as the label underneath it.
      pub fn draw(&self, marks: impl Fn(&str) -> Vec<TextHighlight>) -> Drawing {
@@ -26,7 +26,12 @@ index 1622398b..1e77a924 100644
 +    /// [`crate::render_with`].
 +    pub fn draw_with(&self, marks: impl Fn(&str) -> Vec<TextHighlight>, decorate: &dyn Fn(&Target, El) -> El) -> Drawing {
 +        let (el, size) = self.scene.drawing(&self.style, Some(&marks), decorate);
-         Drawing { el, size, surface: self.style.surface, surface_border: self.style.surface_border }
+         Drawing::new(el, size, self.scene.clone(), self.style)
+     }
+ 
+@@ -55,4 +61,10 @@ impl DrawingModel {
+     pub fn to_svg_bare(&self) -> String {
+         super::svg::render(&self.scene, &self.style, false)
      }
 +
 +    /// `(element key, [x, y, w, h])` for each label [`Self::labels`] returns but the title, in
@@ -36,10 +41,10 @@ index 1622398b..1e77a924 100644
 +    }
  }
 diff --git a/crates/rune-mermaid/src/canvas/hover_tests.rs b/crates/rune-mermaid/src/canvas/hover_tests.rs
-index f5e96e96..1923e4d7 100644
+index b2ea1f0d6..21f1f4599 100644
 --- a/crates/rune-mermaid/src/canvas/hover_tests.rs
 +++ b/crates/rune-mermaid/src/canvas/hover_tests.rs
-@@ -252,3 +252,39 @@ fn a_decorated_node_or_edge_takes_a_press() {
+@@ -253,3 +253,39 @@ fn a_decorated_node_or_edge_takes_a_press() {
          assert_eq!(now, said, "{key} at {r:?}");
      }
  }
@@ -80,10 +85,10 @@ index f5e96e96..1923e4d7 100644
 +    assert_eq!(keys.len(), 2, "{keys:?}");
 +}
 diff --git a/crates/rune-mermaid/src/canvas/mod.rs b/crates/rune-mermaid/src/canvas/mod.rs
-index e89f9849..29b8bff5 100644
+index ca078c65d..52f13c3f6 100644
 --- a/crates/rune-mermaid/src/canvas/mod.rs
 +++ b/crates/rune-mermaid/src/canvas/mod.rs
-@@ -370,6 +370,17 @@ impl Scene {
+@@ -387,6 +387,17 @@ impl Scene {
          (out.child(self.diagram_el(false, marks, decorate)), size)
      }
  

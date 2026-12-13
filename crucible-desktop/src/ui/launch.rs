@@ -2,6 +2,7 @@
 
 use crux::dto::{LaunchRun, PlaybookLaunch};
 use rune::{El, ScrollSpec, col, row, text};
+use rune_kit::DescriptionList;
 use serde_json::Value;
 
 use crate::ui::{Paint, SECTION, Tone, flag};
@@ -20,16 +21,22 @@ pub(crate) fn launch_view(launch: Option<&PlaybookLaunch>, p: &Paint) -> El {
     };
     let record = &detail.launch;
 
-    let mut params = col().w_full().gap(4.0);
+    let mut params = col().w_full();
     match record
         .params
         .as_object()
         .filter(|object| !object.is_empty())
     {
         Some(object) => {
-            for (name, value) in object {
-                params = params.child(field(name, render(value), p));
-            }
+            params = params.child(
+                facts("launch-params", "Params", p)
+                    .items(
+                        object
+                            .iter()
+                            .map(|(name, value)| (name.clone(), render(value))),
+                    )
+                    .build(p.k),
+            );
         }
         None => {
             params = params.child(
@@ -49,54 +56,45 @@ pub(crate) fn launch_view(launch: Option<&PlaybookLaunch>, p: &Paint) -> El {
         (Some(provider), None) => provider.to_string(),
         (None, None) => "the playbook's default".to_string(),
     };
-    let mut how = col()
-        .w_full()
-        .gap(8.0)
-        .child(field("agent", agent, p))
-        .child(field("max cost", format!("${:.2}", record.max_cost), p))
-        .child(field(
+    let mut how = facts("launch-how", "How it ran", p)
+        .item_mono("agent", agent)
+        .item_mono("max cost", format!("${:.2}", record.max_cost))
+        .item_mono(
             "max time",
             if record.max_time.is_empty() {
                 "none".to_string()
             } else {
                 record.max_time.clone()
             },
-            p,
-        ))
-        .child(field(
+        )
+        .item_mono(
             "origin",
             if record.origin.is_empty() {
                 "launch".to_string()
             } else {
                 record.origin.clone()
             },
-            p,
-        ));
+        );
     if let Some(version) = record.draft_version {
-        how = how.child(field("draft", format!("version {version}"), p));
+        how = how.item_mono("draft", format!("version {version}"));
     }
     if let Some(schedule) = &record.schedule {
-        how = how.child(field("schedule", schedule.clone(), p));
+        how = how.item_mono("schedule", schedule.clone());
     }
     if record.advance_dedupe {
-        how = how.child(field("dedupe", "advanced on success".to_string(), p));
+        how = how.item_mono("dedupe", "advanced on success");
     }
     if !detail.source_exists {
-        how = how.child(field(
-            "source",
-            "deleted since; this launch keeps its snapshot".to_string(),
-            p,
-        ));
+        how = how.item_mono("source", "deleted since; this launch keeps its snapshot");
     }
+    let how = how.build(p.k);
 
-    let mut schema =
-        col()
-            .w_full()
-            .gap(4.0)
-            .child(field("launched", short_digest(&record.schema_digest), p));
+    let mut digests = facts("launch-schema", "Params schema", p)
+        .item_mono("launched", short_digest(&record.schema_digest));
     if let Some(current) = &record.current_schema_digest {
-        schema = schema.child(field("current", short_digest(current), p));
+        digests = digests.item_mono("current", short_digest(current));
     }
+    let mut schema = col().w_full().gap(4.0).child(digests.build(p.k));
     if record.schema_drifted {
         schema = schema.child(row().child(flag(
             "Params schema changed since",
@@ -107,20 +105,27 @@ pub(crate) fn launch_view(launch: Option<&PlaybookLaunch>, p: &Paint) -> El {
     }
 
     let dispatch = &detail.dispatch;
-    let mut engine = col()
-        .w_full()
-        .gap(8.0)
-        .child(field("dispatch", dispatch.state.clone(), p));
+    let mut dispatched =
+        facts("launch-engine", "Engine", p).item_mono("dispatch", dispatch.state.clone());
     if dispatch.failures > 0 {
-        engine = engine.child(field(
+        dispatched = dispatched.item_mono(
             "failed tries",
             match &dispatch.failed_at {
                 Some(at) => format!("{}, last at {at}", dispatch.failures),
                 None => dispatch.failures.to_string(),
             },
-            p,
-        ));
+        );
     }
+    if record.transport_losses > 0 {
+        dispatched = dispatched.item_mono(
+            "transport losses",
+            format!(
+                "{} task attempts lost to infrastructure",
+                record.transport_losses
+            ),
+        );
+    }
+    let mut engine = col().w_full().gap(8.0).child(dispatched.build(p.k));
     if let Some(failure) = &dispatch.failure {
         engine = engine.child(
             text(failure.clone())
@@ -130,16 +135,6 @@ pub(crate) fn launch_view(launch: Option<&PlaybookLaunch>, p: &Paint) -> El {
                 .selection_color(p.k.selection())
                 .wrap(),
         );
-    }
-    if record.transport_losses > 0 {
-        engine = engine.child(field(
-            "transport losses",
-            format!(
-                "{} task attempts lost to infrastructure",
-                record.transport_losses
-            ),
-            p,
-        ));
     }
 
     let mut runs = col().w_full().gap(6.0);
@@ -215,26 +210,11 @@ fn run_row(run: &LaunchRun, p: &Paint) -> El {
         )
 }
 
-fn field(label: &str, value: String, p: &Paint) -> El {
-    row()
-        .w_full()
-        .gap(10.0)
-        .child(
-            text(label.to_string())
-                .font(p.k.ty.ui)
-                .color(p.c.text_muted)
-                .w(130.0),
-        )
-        .child(
-            text(value)
-                .font(p.mono(12.0, 400.0))
-                .color(p.c.text_base)
-                .grow(1.0)
-                .min_w(0.0)
-                .selectable(true)
-                .selection_color(p.k.selection())
-                .wrap(),
-        )
+fn facts(key: &str, label: &str, p: &Paint) -> DescriptionList {
+    DescriptionList::new()
+        .key(key)
+        .label(label)
+        .label_width(p.k.text_size(130.0))
 }
 
 fn section_card(label: &str, body: El, p: &Paint) -> El {
@@ -243,7 +223,7 @@ fn section_card(label: &str, body: El, p: &Paint) -> El {
         .gap(8.0)
         .child(
             text(label.to_string())
-                .font(p.sized(SECTION))
+                .font(p.display(SECTION))
                 .color(p.c.text_base),
         )
         .child(

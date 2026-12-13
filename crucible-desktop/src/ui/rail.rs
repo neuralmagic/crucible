@@ -23,7 +23,7 @@ pub(crate) fn width(kind: PaneKind, app: &App) -> f32 {
 fn widest(kind: PaneKind, app: &App) -> f32 {
     app.workspace()
         .locate(kind)
-        .and_then(|at| app.geometry.groups.get(&at))
+        .and_then(|at| app.group_rects.get(&at))
         .map_or(f32::MAX, |rect| {
             (rect[2] - PANE_PADDING - HANDLE - CONTENT_MIN).max(Rails::MIN)
         })

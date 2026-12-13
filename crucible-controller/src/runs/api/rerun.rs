@@ -50,7 +50,7 @@ pub(crate) async fn preview_rerun(
     if !task_evidence::safe_segment(&run_id) {
         return Ok(bad_request("a run id is one path segment"));
     }
-    match crate::runs::rerun::preview(&state.db, &run_id, &q.tasks()).await {
+    match crate::runs::rerun::preview(&state.db, &run_id, &q.tasks(), None).await {
         Ok(preview) => Ok(Json(preview).into_response()),
         Err(refusal) => Err(refusal.into()),
     }
@@ -72,11 +72,13 @@ pub(crate) async fn admit_launch(
     playbook: &str,
     draft: bool,
     rerun: Option<&RerunBody>,
+    params: &serde_json::Value,
 ) -> ApiResult<Option<crate::launches::model::RerunOf>> {
     let Some(rerun) = rerun else {
         return Ok(None);
     };
-    crate::runs::rerun::admit(&state.db, playbook, draft, &rerun.of, &rerun.from).await?;
+    let params = crate::launches::store::stored_params(params);
+    crate::runs::rerun::admit(&state.db, playbook, draft, &rerun.of, &rerun.from, &params).await?;
     Ok(Some(crate::launches::model::RerunOf {
         run: rerun.of.clone(),
         from: rerun.from.clone(),

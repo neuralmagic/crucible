@@ -4,6 +4,7 @@
 // `unknown` fallback so a forward-compat kind (or a torn line) is surfaced, never dropped. There is
 // no `as` anywhere — the lint bans type assertions — so every field is pulled through a real guard.
 
+import type { components } from '../api/schema';
 import { isRecord } from '../json';
 
 /// The status snapshot the relay forwards on connect + every ~10s
@@ -31,7 +32,10 @@ export interface RowWire {
 /// One task of the plan a playbook run admitted, as the engine emits it.
 export interface LivePlanTask {
   name: string;
+  execution?: components['schemas']['Execution'];
+  command?: components['schemas']['CommandSpec'];
   kind: string;
+  stage: components['schemas']['PlanStageDto'];
   depends_on: string[];
   session: string;
   needs: string;
@@ -40,6 +44,15 @@ export interface LivePlanTask {
   max_fanout: number;
   when: string;
   keyed: string[];
+  exports?: Record<string, string>;
+  parent?: string;
+  section?: "task" | "catch" | "ensure";
+  result?: string;
+  loop_again?: string;
+  loop_rounds?: number;
+  loop_duration?: string;
+  over_items?: string[];
+  repeat?: number;
 }
 
 /// One task attempt's terminal result, as the engine emits it.
@@ -51,6 +64,18 @@ export interface LiveTaskResult {
   cost_usd: number | null;
   secs: number | null;
   output: unknown;
+}
+
+export type LoopStopReason = components['schemas']['LoopStopReasonDto'];
+
+export const LOOP_STOP_LABELS: Record<LoopStopReason, string> = {
+  condition: 'condition became false', rounds: 'round limit reached', duration: 'loop duration reached',
+  completed: 'body completed early', parent_completed: 'enclosing scope completed early', parent_failure: 'enclosing scope failed', failure: 'body failed', budget: 'run cost ceiling reached',
+  time: 'run time ceiling reached', dispatch: 'run dispatch ceiling reached',
+};
+
+function loopStopReason(value: unknown): LoopStopReason | null {
+  return value === 'parent_completed' || value === 'parent_failure' || value === 'condition' || value === 'rounds' || value === 'duration' || value === 'completed' || value === 'failure' || value === 'budget' || value === 'time' || value === 'dispatch' ? value : null;
 }
 
 /// One nested agent event (`crucible::event::AgentEvent`). Text/thinking deltas stream token-by-token
@@ -88,6 +113,7 @@ export type SessionLine =
   | { kind: 'segment'; fingerprint: string; baseline_score: number; regime: string }
   | { kind: 'identity'; digest: string }
   | { kind: 'plan_admitted'; plan_version: number; tasks: LivePlanTask[] }
+  | { kind: 'loop_stopped'; task: string; round: number; reason: LoopStopReason }
   | { kind: 'task_started'; task: string; attempt: number }
   | { kind: 'task_result'; result: LiveTaskResult }
   | { kind: 'finished' }
@@ -117,11 +143,58 @@ function strArray(v: unknown): string[] {
   return Array.isArray(v) ? v.filter((item): item is string => typeof item === 'string') : [];
 }
 
+function stringMap(value: unknown): Record<string, string> {
+  const fields: Record<string, string> = {};
+  if (isRecord(value)) for (const [key, field] of Object.entries(value)) if (typeof field === 'string') fields[key] = field;
+  return fields;
+}
+
+function parseAmounts(value: unknown): components['schemas']['ResourceAmounts'] | undefined {
+  if (!isRecord(value)) return undefined;
+  const { cpu_millis, memory_mib } = value;
+  if (cpu_millis !== undefined && (typeof cpu_millis !== 'number' || !Number.isSafeInteger(cpu_millis) || cpu_millis <= 0)) return undefined;
+  if (memory_mib !== undefined && (typeof memory_mib !== 'number' || !Number.isSafeInteger(memory_mib) || memory_mib <= 0)) return undefined;
+  return { cpu_millis, memory_mib };
+}
+
+function parseResources(value: unknown): components['schemas']['ResourceRequirements'] | undefined {
+  if (!isRecord(value)) return undefined;
+  const requests = value.requests === undefined ? undefined : parseAmounts(value.requests);
+  const limits = value.limits === undefined ? undefined : parseAmounts(value.limits);
+  if ((value.requests !== undefined && requests === undefined) || (value.limits !== undefined && limits === undefined)) return undefined;
+  if (!requests?.cpu_millis && !requests?.memory_mib && !limits?.cpu_millis && !limits?.memory_mib) return undefined;
+  if (requests?.cpu_millis != null && limits?.cpu_millis != null && requests.cpu_millis > limits.cpu_millis) return undefined;
+  if (requests?.memory_mib != null && limits?.memory_mib != null && requests.memory_mib > limits.memory_mib) return undefined;
+  return { requests, limits };
+}
+
+function parseExecution(value: unknown): LivePlanTask['execution'] {
+  if (!isRecord(value)) return undefined;
+  if (value.working_dir !== undefined && (typeof value.working_dir !== 'string' || value.working_dir.length === 0)) return undefined;
+  const working_dir = typeof value.working_dir === 'string' ? value.working_dir : undefined;
+  const resources = value.resources === undefined ? undefined : parseResources(value.resources);
+  if (value.resources !== undefined && resources === undefined) return undefined;
+  if (value.kind === 'process') return { kind: 'process', working_dir, resources };
+  if (value.kind !== 'container' || typeof value.image !== 'string' || value.image.length === 0) return undefined;
+  return { kind: 'container', image: value.image, working_dir, resources };
+}
+
+function parseCommand(value: unknown): LivePlanTask['command'] {
+  if (typeof value === 'string') return value;
+  if (!isRecord(value) || typeof value.executable !== 'string' || value.executable.length === 0) return undefined;
+  const args: unknown = value.args ?? [];
+  if (!Array.isArray(args) || !args.every((arg): arg is string => typeof arg === 'string')) return undefined;
+  return { executable: value.executable, args };
+}
+
 function parsePlanTask(v: unknown): LivePlanTask | null {
   if (!isRecord(v) || typeof v.name !== 'string') return null;
   return {
     name: v.name,
+    execution: parseExecution(v.execution),
+    command: parseCommand(v.command),
     kind: str(v, 'kind'),
+    stage: str(v, 'stage') === 'epilogue' ? 'epilogue' : 'iteration',
     depends_on: strArray(v.depends_on),
     session: str(v, 'session'),
     needs: str(v, 'needs'),
@@ -130,7 +203,24 @@ function parsePlanTask(v: unknown): LivePlanTask | null {
     max_fanout: numOr(v, 'max_fanout', 0),
     when: str(v, 'when'),
     keyed: strArray(v.keyed),
+    exports: stringMap(v.exports),
+    parent: str(v, "parent"),
+    section: v.section === "catch" || v.section === "ensure" ? v.section : "task",
+    result: str(v, "result"),
+    loop_again: str(v, "loop_again"),
+    loop_rounds: optNum(v, "loop_rounds"),
+    loop_duration: str(v, "loop_duration"),
+    over_items: strArray(v.over_items),
+    repeat: optNum(v, "repeat"),
   };
+}
+
+function parsePlanTasks(value: unknown): LivePlanTask[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((task: unknown) => {
+    const parsed = parsePlanTask(task);
+    return parsed === null ? [] : [parsed];
+  });
 }
 
 function parseTaskResult(v: unknown): LiveTaskResult | null {
@@ -246,13 +336,14 @@ export function parseSessionLine(data: string): SessionLine {
       return {
         kind: 'plan_admitted',
         plan_version: numOr(raw, 'plan_version', 0),
-        tasks: Array.isArray(raw.tasks)
-          ? raw.tasks.flatMap((task) => {
-              const parsed = parsePlanTask(task);
-              return parsed === null ? [] : [parsed];
-            })
-          : [],
+        tasks: [...parsePlanTasks(raw.tasks), ...parsePlanTasks(raw.nested)],
       };
+    case 'loop_stopped': {
+      const reason = loopStopReason(raw.reason);
+      return reason === null ? { kind: 'unknown', raw: data } : { kind: 'loop_stopped', task: str(raw, 'task'), round: numOr(raw, 'round', 0), reason };
+    }
+    case 'frame_started':
+      return { kind: 'task_started', task: str(raw, 'task'), attempt: 1 };
     case 'task_started':
       return { kind: 'task_started', task: str(raw, 'task'), attempt: numOr(raw, 'attempt', 0) };
     case 'task_result': {

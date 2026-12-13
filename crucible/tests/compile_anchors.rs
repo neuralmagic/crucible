@@ -65,3 +65,27 @@ fn an_unlocated_error_has_no_anchor() {
     assert!(error.anchor().is_none());
     assert!(error.message().contains("dictionary literal"));
 }
+
+#[test]
+fn an_error_inside_a_block_anchors_at_the_argument_of_the_task_that_made_it() {
+    let pack = tempfile::tempdir().expect("tempdir");
+    let source = "a = command(name = \"a\", run = \"true\")\n\
+                  x = command(name = \"x\", run = \"true\", depends_on = [a])\n\
+                  b = block(name = \"b\", tasks = [x])\n\
+                  workflow(type = \"playbook\", tasks = [a, b])\n";
+    let error = crucible::plan::starlark::compile_source_with(
+        source,
+        &pack.path().join("workflow.star"),
+        pack.path(),
+        &std::collections::BTreeMap::new(),
+    )
+    .expect_err("refused");
+    let anchor = error.anchor().expect("anchored at the nested task");
+    assert_eq!(
+        anchor.file,
+        pack.path().join("workflow.star").display().to_string()
+    );
+    assert_eq!((anchor.span.begin_line, anchor.span.begin_column), (2, 39));
+    assert_eq!((anchor.span.end_line, anchor.span.end_column), (2, 55));
+    assert!(error.message().contains("\"b/x\""), "{}", error.message());
+}

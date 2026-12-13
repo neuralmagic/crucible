@@ -33,7 +33,7 @@ pub(crate) fn palette(app: &App, p: &Paint, layer: &mut Vec<El>) {
         .build(p.k)
         .key("palette-query")
         .w_full();
-    let row_h = ROW * p.text;
+    let row_h = ROW * p.k.text_scale();
     let mut list = col()
         .key("palette-list")
         .w_full()
@@ -92,7 +92,7 @@ pub(crate) fn palette(app: &App, p: &Paint, layer: &mut Vec<El>) {
                     text(entry.kind.to_string())
                         .font(p.mono(10.5, 400.0))
                         .color(p.c.text_faint)
-                        .w(64.0 * p.text),
+                        .w(64.0 * p.k.text_scale()),
                 ),
         );
     }

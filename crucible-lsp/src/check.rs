@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use std::ops::Range as Bytes;
 use std::path::{Path, PathBuf};
 
-use crucible::plan::starlark::error::{CompileError, SourceAnchor};
+use crucible::plan::starlark::error::{CompileError, SourceAnchor, Warning};
 use crucible::plan::starlark::placeholder::placeholder;
-use crucible::plan::starlark::{compile_source_with, dialect, read_params, reject_deep_nesting};
+use crucible::plan::starlark::{check_source_with, dialect, read_params, reject_deep_nesting};
 use starlark_syntax::syntax::AstModule;
 use tower_lsp_server::ls_types::{
     Diagnostic, DiagnosticSeverity, DiagnosticTag, NumberOrString, Position, Range,
@@ -104,12 +104,48 @@ pub fn parse(source: &str, path: &Path) -> Result<AstModule, Finding> {
     })
 }
 
-/// Compile `entry`, with placeholders for required parameters, and file the errors by path.
 pub fn compile(entry: &Path, source: &str) -> BTreeMap<PathBuf, Vec<Finding>> {
     let pack_dir = entry.parent().unwrap_or(Path::new("."));
-    match compile_source_with(source, entry, pack_dir, &placeholders(source, entry)) {
+    let checked = check_source_with(source, entry, pack_dir, &placeholders(source, entry));
+    let mut out = match &checked.outcome {
         Ok(_) => BTreeMap::new(),
-        Err(error) => findings(&error, entry),
+        Err(error) => findings(error, entry),
+    };
+    for warning in &checked.warnings {
+        out.entry(PathBuf::from(&warning.at.file))
+            .or_default()
+            .push(warning_finding(warning));
+    }
+    out
+}
+
+fn warning_finding(warning: &Warning) -> Finding {
+    let deprecated = warning.kind.is_deprecation();
+    Finding {
+        at: chars(&warning.at),
+        severity: if deprecated {
+            DiagnosticSeverity::WARNING
+        } else {
+            DiagnosticSeverity::HINT
+        },
+        code: warning.kind.code().to_owned(),
+        origin: Origin::Compiler,
+        message: warning.kind.to_string(),
+        unnecessary: !deprecated,
+        deprecated,
+    }
+}
+
+fn chars(anchor: &SourceAnchor) -> At {
+    At::Chars {
+        begin: (
+            anchor.span.begin_line.saturating_sub(1) as usize,
+            anchor.span.begin_column.saturating_sub(1) as usize,
+        ),
+        end: (
+            anchor.span.end_line.saturating_sub(1) as usize,
+            anchor.span.end_column.saturating_sub(1) as usize,
+        ),
     }
 }
 
@@ -129,35 +165,27 @@ fn placeholders(source: &str, entry: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// One finding per anchor, by file. An unanchored error lands at the top of the entry.
 pub fn findings(error: &CompileError, entry: &Path) -> BTreeMap<PathBuf, Vec<Finding>> {
-    let anchors = error.anchors();
     let mut out: BTreeMap<PathBuf, Vec<Finding>> = BTreeMap::new();
-    if anchors.is_empty() {
-        out.entry(entry.to_path_buf())
-            .or_default()
-            .push(compile_finding(error, None));
-    }
-    for anchor in &anchors {
-        out.entry(PathBuf::from(&anchor.file))
-            .or_default()
-            .push(compile_finding(error, Some(anchor)));
+    for error in error.each() {
+        let anchors = error.anchors();
+        if anchors.is_empty() {
+            out.entry(entry.to_path_buf())
+                .or_default()
+                .push(compile_finding(error, None));
+        }
+        for anchor in &anchors {
+            out.entry(PathBuf::from(&anchor.file))
+                .or_default()
+                .push(compile_finding(error, Some(anchor)));
+        }
     }
     out
 }
 
 fn compile_finding(error: &CompileError, anchor: Option<&SourceAnchor>) -> Finding {
     let at = match (anchor, error) {
-        (Some(anchor), _) => At::Chars {
-            begin: (
-                anchor.span.begin_line.saturating_sub(1) as usize,
-                anchor.span.begin_column.saturating_sub(1) as usize,
-            ),
-            end: (
-                anchor.span.end_line.saturating_sub(1) as usize,
-                anchor.span.end_column.saturating_sub(1) as usize,
-            ),
-        },
+        (Some(anchor), _) => chars(anchor),
         (None, CompileError::SourceTooDeep { line, .. }) => At::Chars {
             begin: (line.saturating_sub(1), 0),
             end: (*line, 0),
@@ -234,6 +262,42 @@ mod tests {
                       workflow(type = \"playbook\", tasks = [a])\n";
         let root = pack(&[("workflow.star", source)]);
         assert_eq!(compile(&entry(&root), source), BTreeMap::new());
+    }
+
+    #[test]
+    fn every_error_of_one_compile_is_a_finding_in_its_own_file() {
+        let lib = "shared = command(name = \"shared\", run = \"true\", bogus = 1)\n";
+        let source = "load(\"lib.star\", \"shared\")\n\
+                      a = agent(name = \"a\", prompt = \"p\", effort = \"hgih\")\n\
+                      b = command(name = \"b\", run = \"true\", depends_on = [a, shared])\n\
+                      c = command(name = \"c\", run = \"true\", join = \"some\")\n\
+                      workflow(type = \"playbook\", tasks = [shared, a, b, c])\n";
+        let root = pack(&[("workflow.star", source), ("lib.star", lib)]);
+        let entry = entry(&root);
+        let found = compile(&entry, source);
+        let said = |path: &Path| -> Vec<(usize, &str)> {
+            found
+                .get(path)
+                .unwrap_or_else(|| panic!("no findings for {}", path.display()))
+                .iter()
+                .map(|f| match f.at {
+                    At::Chars { begin, .. } => (begin.0, f.message.as_str()),
+                    At::Bytes(_) => (usize::MAX, f.message.as_str()),
+                })
+                .collect()
+        };
+        let in_entry = said(&entry);
+        assert_eq!(in_entry.len(), 2, "b only follows a's error: {in_entry:#?}");
+        assert_eq!(in_entry[0].0, 1);
+        assert!(
+            in_entry[0].1.contains("unknown effort \"hgih\""),
+            "{in_entry:#?}"
+        );
+        assert_eq!(in_entry[1].0, 3);
+        assert!(in_entry[1].1.contains("\"some\""), "{in_entry:#?}");
+        let in_lib = said(&entry.with_file_name("lib.star"));
+        assert_eq!(in_lib.len(), 1, "{in_lib:#?}");
+        assert!(in_lib[0].1.contains("bogus"), "{in_lib:#?}");
     }
 
     #[test]

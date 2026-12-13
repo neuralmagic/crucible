@@ -228,6 +228,60 @@ fn task_tokens(
 /// One task against a specific workspace. `Command` tasks go to the shell runner; `Agent`
 /// tasks run through the real [`crate::agent::run_turn`] with the task's knob overrides.
 fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
+    if let Err(error) = crate::plan::ir::execution::require_local(task, "the harness runner") {
+        return Attempt::failed(0.0, error.to_string());
+    }
+    if matches!(
+        task.execution,
+        Some(crucible_contract::execution::Execution::Container { .. })
+    ) {
+        use crucible_contract::agent_servers::{LocalServer, Transport};
+        let servers = match crate::openshell::agent_servers::AgentServers::from_env() {
+            Ok(servers) => servers,
+            Err(error) => {
+                return Attempt::failed(
+                    0.0,
+                    format!(
+                        "container task {} cannot resolve host service declarations: {error}",
+                        task.name
+                    ),
+                );
+            }
+        };
+        let service = if !args.workflow_servers.is_empty() {
+            Some("workflow MCP servers")
+        } else if servers.iter().any(|granted| {
+            matches!(
+                granted.server.transport,
+                Transport::Local(LocalServer::Git(_))
+            )
+        }) {
+            Some("GitHub")
+        } else if args.buildit_socket.is_some()
+            && servers.iter().any(|granted| {
+                matches!(
+                    granted.server.transport,
+                    Transport::Local(LocalServer::Buildit(_))
+                )
+            })
+        {
+            Some("buildit socket")
+        } else if crucible::openshell::kueue_tunnel::ProxyConfig::from_env().is_some() {
+            Some("Kueue tunnel")
+        } else {
+            None
+        };
+        if let Some(service) = service {
+            return Attempt::failed(
+                0.0,
+                crate::plan::ir::execution::ExecutionRefused::Service {
+                    task: task.name.0.clone(),
+                    service,
+                }
+                .to_string(),
+            );
+        }
+    }
     let Job {
         attempt,
         inputs,
@@ -317,6 +371,9 @@ fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
         }
         TaskKind::Engine { .. } => {
             return Attempt::failed(0.0, "engine task reached a non-loop runner".to_string());
+        }
+        TaskKind::Block(_) => {
+            return Attempt::failed(0.0, "block task reached the runner".to_string());
         }
         TaskKind::Call { alias, .. } => {
             return Attempt::failed(
@@ -981,6 +1038,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,
@@ -1145,6 +1203,7 @@ mod tests {
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: Join::default(),
             stage: Stage::Iteration,
@@ -5085,6 +5144,7 @@ pathlib.Path('PLAN_TASK_RESULT.json').write_text(
             session: None,
             needs: "any".into(),
             required: true,
+            execution: None,
             isolation: None,
             join: crate::plan::ir::Join::default(),
             stage: crate::plan::ir::Stage::Iteration,

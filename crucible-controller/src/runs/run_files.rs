@@ -21,12 +21,15 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 pub struct RunFile {
     /// The declaring task's name, fan-out brackets stripped.
+    /// Inside a block, its template path.
     pub task: String,
     /// The fan-out instance key as the run named it, for a file captured by an instance of a mapped
     /// task; null for a plain task, whose captures are the task's own.
     pub instance: Option<String>,
     /// The path the task declared, relative to its capture directory.
     pub path: String,
+    #[schema(required = false)]
+    pub execution: String,
     pub size_bytes: u64,
     /// The opaque key that fetches this file's content; stable for the life of the run.
     pub key: String,
@@ -35,8 +38,15 @@ pub struct RunFile {
 /// Split a capture directory name into the task and, for a fan-out instance, its raw key. The
 /// engine names an instance `task[key]` and escapes the key where it forms the directory, so the
 /// directory decodes back to the name the session log carries.
+/// Inside a block, the task is its template path and the key its last component's.
 fn split_instance(dir: &str) -> (String, Option<String>) {
     let name = crucible::plan::ir::TaskName::from_dir_name(dir);
+    if let Ok(path) = crucible_contract::path::TaskPath::parse(name.as_str(), |_| true)
+        && path.parent().is_some()
+    {
+        let key = path.last().key.as_ref().map(ToString::to_string);
+        return (path.template().to_string(), key);
+    }
     match name.instance_of() {
         Some((task, key)) => (task.to_string(), Some(key.to_string())),
         None => (dir.to_string(), None),
@@ -92,6 +102,7 @@ fn entry(key: &str, size_bytes: u64) -> Option<RunFile> {
         task,
         instance,
         path: rest.to_string(),
+        execution: crucible::plan::ir::TaskName::from_dir_name(dir).0,
         size_bytes,
         key: key.to_string(),
     })
@@ -224,7 +235,7 @@ pub async fn captured_files(
     run_id: &str,
     task: &str,
 ) -> anyhow::Result<Vec<CapturedFile>> {
-    let Some(dir) = crate::runs::task_evidence::task_segment(task)
+    let Some(dir) = crate::runs::task_evidence::execution_segment(task)
         .filter(|_| crate::runs::task_evidence::safe_segment(run_id))
     else {
         return Ok(Vec::new());
@@ -321,6 +332,42 @@ mod tests {
         let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut enc, &tar).expect("gzip");
         enc.finish().expect("gzip")
+    }
+
+    #[test]
+    fn a_file_captured_inside_a_block_names_its_template_its_key_and_its_execution() {
+        let gz = bundle(&[
+            ("trials[small]%2Fscore/score.json", b"{}"),
+            ("search[round-2]%2Ffan[a%2Fb]/out.txt", b"x"),
+            ("trials[small]/out.json", b"{}"),
+            ("roundup/FINDINGS.json", b"{}"),
+        ]);
+        let files = list_bundle(&gz).expect("list");
+        let seen: Vec<(&str, Option<&str>, &str, &str)> = files
+            .iter()
+            .map(|f| {
+                (
+                    f.task.as_str(),
+                    f.instance.as_deref(),
+                    f.execution.as_str(),
+                    f.path.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("roundup", None, "roundup", "FINDINGS.json"),
+                (
+                    "search/fan",
+                    Some("a/b"),
+                    "search[round-2]/fan[a/b]",
+                    "out.txt"
+                ),
+                ("trials/score", None, "trials[small]/score", "score.json"),
+                ("trials", Some("small"), "trials[small]", "out.json"),
+            ]
+        );
     }
 
     #[test]

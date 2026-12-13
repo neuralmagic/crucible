@@ -8,14 +8,17 @@
 //! and the frozen artifact is exactly what will run.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use starlark_syntax::syntax::AstModule;
 use starlark_syntax::syntax::ast::{AstLiteral, Expr, Stmt};
+use starlark_syntax::syntax::{AstModule, Dialect};
 
 use crate::plan::diag;
 use crate::plan::param::ParamValue;
-use crate::plan::starlark::error::CompileError;
+use crate::plan::starlark::error::{
+    CompileError, MAX_NESTING_DEPTH, MAX_SOURCE_BYTES, SourceAnchor,
+};
 use crucible_contract::calls::{FileRef, MAX_FILE_PARAM_BYTES};
 use crucible_contract::emits::JsonSchema;
 
@@ -1160,4 +1163,156 @@ fn range(spec: &ParamSpec) -> String {
         (None, Some(max)) => format!("must be at most {max}"),
         (None, None) => "must be in range".to_string(),
     }
+}
+
+const COMPILE_STACK_BYTES: usize = 256 * 1024 * 1024;
+
+pub(crate) fn on_compile_stack<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .stack_size(COMPILE_STACK_BYTES)
+            .name("crucible-compile".to_string())
+            .spawn_scoped(scope, work)
+            .map_err(|error| CompileError::Eval(format!("spawning the compile thread: {error}")))?;
+        handle.join().map_err(|_| CompileError::EvalPanic {
+            detail: "the compile thread died".to_owned(),
+        })?
+    })
+}
+
+pub(crate) fn parse_error(error: starlark_syntax::Error) -> CompileError {
+    CompileError::Parse {
+        at: error.span().map(SourceAnchor::from),
+        message: error.to_string(),
+    }
+}
+
+pub fn dialect() -> Dialect {
+    Dialect {
+        enable_top_level_stmt: true,
+        enable_load_reexport: false,
+        ..Dialect::Standard
+    }
+}
+
+pub fn reject_deep_nesting(source: &str, filename: &Path) -> Result<()> {
+    let mut depth: usize = 0;
+    let mut operators: usize = 0;
+    let mut line: usize = 1;
+    let mut worst: usize = 0;
+    let mut worst_line: usize = 1;
+
+    let bytes: Vec<char> = source.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match c {
+            '\n' => {
+                line += 1;
+                if depth == 0 && !(i > 0 && bytes[i - 1] == '\\') {
+                    operators = 0;
+                }
+                i += 1;
+            }
+            '#' => {
+                while i < bytes.len() && bytes[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '"' | '\'' => {
+                let quote = c;
+                let triple = bytes.get(i + 1) == Some(&quote) && bytes.get(i + 2) == Some(&quote);
+                i += if triple { 3 } else { 1 };
+                while let Some(&ch) = bytes.get(i) {
+                    if ch == '\\' {
+                        if bytes.get(i + 1) == Some(&'\n') {
+                            line += 1;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if ch == '\n' {
+                        line += 1;
+                        if !triple {
+                            break;
+                        }
+                    }
+                    if ch == quote {
+                        if !triple {
+                            i += 1;
+                            break;
+                        }
+                        if bytes.get(i + 1) == Some(&quote) && bytes.get(i + 2) == Some(&quote) {
+                            i += 3;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                i += 1;
+            }
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            '+' | '-' | '*' | '/' | '%' | '<' | '>' | '=' | '!' | '|' | '&' | '^' | '~' | '.' => {
+                let comparison = c != '=' || bytes.get(i + 1) == Some(&'=');
+                let assignment_target =
+                    c == '=' && i > 0 && !matches!(bytes[i - 1], '=' | '<' | '>' | '!');
+                if comparison || !assignment_target {
+                    operators += 1;
+                }
+                i += 1;
+            }
+            _ if c.is_alphabetic() || c == '_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_alphanumeric() || bytes[i] == '_') {
+                    i += 1;
+                }
+                let word: String = bytes[start..i].iter().collect();
+                if matches!(
+                    word.as_str(),
+                    "not" | "and" | "or" | "if" | "else" | "in" | "lambda"
+                ) {
+                    operators += 1;
+                }
+            }
+            _ => i += 1,
+        }
+        let here = depth + operators;
+        if here > worst {
+            worst = here;
+            worst_line = line;
+        }
+        if here > MAX_NESTING_DEPTH {
+            return Err(CompileError::SourceTooDeep {
+                depth: here,
+                line: worst_line,
+                path: filename.display().to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[tracing::instrument(skip_all, fields(source = %filename.display()), err)]
+pub fn read_params(source: &str, filename: &Path) -> Result<Params> {
+    on_compile_stack(|| {
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err(CompileError::SourceTooLarge {
+                bytes: source.len(),
+            });
+        }
+        reject_deep_nesting(source, filename)?;
+        let ast = AstModule::parse(
+            &filename.display().to_string(),
+            source.to_owned(),
+            &dialect(),
+        )
+        .map_err(parse_error)?;
+        Params::read(&ast)
+    })
 }

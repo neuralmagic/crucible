@@ -1,24 +1,28 @@
 //! The selected pack or launch: its header, its figures and its panes.
 
+use crate::history::Place;
+use crate::ui::navigation::ViewLink;
+
 use crate::live::{LiveDetail, LiveDraft, LivePlaybook, LiveView};
 use crate::logline::activity;
 use crate::model::{PackView, Verdict};
 use crate::pack::PackFiles;
 use crate::session::TaskState;
 use crate::settings::LogFont;
+use crate::ui::copy;
 use crate::ui::settings::settings_pane;
 use crate::ui::sidebar::{draft_meta, verdict_color, verdict_icon};
 use crate::ui::{
     Flight, Paint, Pane, SECTION, TITLE, TITLE_BAND, admin, approvals, banner, blueprints,
-    decisions, dock, issues, keys, launcher, meter, providers, pulsing, report, runs, secrets,
+    decisions, dock, issues, keys, launcher, live_mark, meter, providers, report, runs, secrets,
     shares, tasks, teams, title_flight, triggers,
 };
 use crate::{App, Backend, MAX_TIME, Selection};
 use crucible_contract::session::TaskStatus;
-use rune::{Color, El, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, El, TextStyle, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Menu, MenuItem, Placement,
-    RollingText, Spinner,
+    RollingText,
 };
 use rune_theme_opencode::icons as oc;
 
@@ -36,8 +40,6 @@ fn local_pane(pack: &PackView, log_font: LogFont) -> Pane<'_> {
         verdict: pack.verdict,
         spent: pack.spent,
         cap: pack.budget_usd,
-        passed: pack.passed,
-        failed: pack.failed,
         tasks: &pack.tasks,
         time: pack
             .elapsed
@@ -101,8 +103,6 @@ fn live_pane<'a>(
         verdict: detail.map_or_else(|| launch.verdict(), |detail| detail.verdict),
         spent: detail.map_or_else(|| launch.cost.unwrap_or(0.0), |detail| detail.spent),
         cap: launch.cap,
-        passed: detail.map_or(0, |detail| detail.passed),
-        failed: detail.map_or(0, |detail| detail.failed),
         tasks: detail.map_or(&[], |detail| &detail.fold.tasks),
         time: format!("at {}", launch.created),
         time_note: Some(cap_note(&launch.max_time)),
@@ -159,8 +159,6 @@ fn draft_pane<'a>(
         verdict: Verdict::NotRun,
         spent: 0.0,
         cap: 0.0,
-        passed: 0,
-        failed: 0,
         tasks: &[],
         time: "\u{2014}".to_string(),
         time_note: None,
@@ -233,6 +231,7 @@ pub(crate) fn runs_note(runs: i64) -> String {
 
 pub(crate) fn detail(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
     match app.page {
+        crate::Page::Playbooks => return crate::ui::library::page(app, p),
         crate::Page::Settings => return settings_pane(app, p),
         crate::Page::Triggers => return triggers::page(app, p),
         crate::Page::Secrets => return secrets::page(app, p),
@@ -241,6 +240,7 @@ pub(crate) fn detail(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         crate::Page::Teams => return teams::page(app, p),
         crate::Page::Providers => return providers::page(app, p),
         crate::Page::Blueprints => return blueprints::page(app, p),
+        crate::Page::Clusters => return crate::ui::clusters::page(app, p),
         crate::Page::Activity => return crate::ui::activity::page(app, p),
         crate::Page::Issues => return issues::page(app, p),
         crate::Page::Admin => return admin::page(app, p),
@@ -293,10 +293,23 @@ pub(crate) fn detail(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
             .center()
             .gap(8.0)
             .padding(28.0)
+            .child(
+                row()
+                    .absolute(28.0, 0.0)
+                    .h(TITLE_BAND)
+                    .center_y()
+                    .gap(10.0)
+                    .child(crate::ui::navigation::controls(app, p))
+                    .child(
+                        text("Playbooks")
+                            .font(p.display(TITLE))
+                            .color(p.c.text_base),
+                    ),
+            )
             .child(icon(&oc::CHECKLIST, 28.0).color(p.c.icon_faint))
             .child(
                 text("No playbook selected")
-                    .font(p.sized(SECTION))
+                    .font(p.display(SECTION))
                     .color(p.c.text_base),
             )
             .child(
@@ -304,6 +317,18 @@ pub(crate) fn detail(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                     .font(p.k.ty.ui)
                     .color(p.c.text_muted),
             );
+    };
+
+    let scope_blocks = crucible_contract::path::Blocks::of(
+        pane.tasks
+            .iter()
+            .filter(|t| t.is_block())
+            .map(|t| t.name.as_str()),
+    );
+    let scoped = crate::session::scoped_tasks(pane.tasks, app.run.execution_scope.as_deref());
+    let pane = Pane {
+        tasks: &scoped,
+        ..pane
     };
 
     if app.terminal_expanded && app.terminal.is_some() {
@@ -320,6 +345,33 @@ pub(crate) fn detail(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         .pb(20.0)
         .gap(16.0)
         .child(header(&pane, app, p, layer));
+
+    if let Some(scope) = &app.run.execution_scope {
+        let mut paths = Vec::new();
+        let mut path = scope_blocks.parse(scope).ok();
+        while let Some(current) = path {
+            paths.push(current.to_string());
+            path = current.parent();
+        }
+        paths.reverse();
+        let mut crumbs = row().gap(4.0).center_y().child(
+            Button::new("All executions")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|app: &mut App| app.select_execution(None))
+                .build(p.k),
+        );
+        for path in paths {
+            crumbs = crumbs
+                .child(text("/").font(p.k.ty.small).color(p.c.text_muted))
+                .child(
+                    Button::new(path.clone())
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(move |app: &mut App| app.select_execution(Some(path.clone())))
+                        .build(p.k),
+                );
+        }
+        body = body.child(crumbs);
+    }
 
     if let Some(problem) = &pane.problem {
         body = body.child(banner(problem, p));
@@ -463,15 +515,12 @@ fn cancel_note(app: &App, p: &Paint) -> Option<El> {
     )
 }
 
-/// Copies the `crucible-playbooks://` link to the run on screen.
 fn link_button(app: &App, p: &Paint) -> Option<El> {
-    let url = app.link_here(None)?.url();
+    let url = app.share_url(None)?;
     Some(
-        IconButton::new(&oc::COPY)
-            .variant(IconButtonVariant::GhostMuted)
+        copy(url.clone(), "copy-link", p)
             .label("Copy link")
-            .help(url.clone())
-            .on_press_tx(move |_: &mut App, tx: &mut Tx| tx.copy(url.clone()))
+            .help(url)
             .build(p.k)
             .key("copy-link"),
     )
@@ -540,10 +589,11 @@ fn header(pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                 .gap(10.0)
                 .center_y()
                 .window_drag()
+                .child(crate::ui::navigation::controls(app, p))
                 .children(breadcrumb(app, p))
                 .child(
                     text(pane.title.clone())
-                        .font(p.sized(TITLE))
+                        .font(p.display(TITLE))
                         .color(p.c.text_base)
                         .selectable(true)
                         .selection_color(p.k.selection())
@@ -552,15 +602,7 @@ fn header(pane: &Pane, app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
                         .truncate()
                         .help(about),
                 )
-                .children(pane.streaming.then(|| {
-                    pulsing(
-                        p,
-                        el().size(7.0, 7.0).radius(3.5).fill(p.live),
-                        p.live,
-                        12.0,
-                    )
-                    .help("Streaming")
-                }))
+                .children(pane.streaming.then(|| live_mark(p, 9.0).help("Streaming")))
                 .child(el().grow(1.0))
                 .children(follow_button(app, p, layer))
                 .child(dock::tools(app, p, layer))
@@ -654,6 +696,7 @@ fn breadcrumb(app: &App, p: &Paint) -> Option<El> {
                     .on_press(move |app: &mut App| app.select(back.clone()))
                     .build(p.k)
                     .key("back-to-runs")
+                    .view_link(Place::selection(Selection::playbook(playbook)))
                     .matched(title_flight(playbook)),
             )
             .child(icon(&oc::CHEVRON_RIGHT, 14.0).color(p.c.icon_faint)),
@@ -736,12 +779,12 @@ fn status_stat(pane: &Pane, p: &Paint) -> El {
             .center_y()
             .child(stat_label("Status", p).grow(1.0).min_w(0.0))
             .children(match pane.verdict {
-                Verdict::Running => Some(Spinner::new().size(14.0).color(ink).build(p.k)),
+                Verdict::Running => Some(live_mark(p, 11.0)),
                 _ => glyph.map(|glyph| icon(glyph, 14.0).color(ink)),
             })
             .child(
                 text(pane.verdict.label())
-                    .font(p.sized(VALUE))
+                    .font(p.display(VALUE))
                     .color(if glyph.is_some() { ink } else { p.c.text_muted })
                     .truncate(),
             ),
@@ -774,7 +817,7 @@ pub(crate) fn stat(
                 .child(stat_label(label, p).grow(1.0).min_w(0.0))
                 .child(
                     RollingText::new(format!("stat-{key}-value"), value)
-                        .font(p.sized(VALUE))
+                        .font(p.display(VALUE))
                         .color(ink)
                         .build(p.k),
                 ),
@@ -803,15 +846,15 @@ fn tasks_stat(pane: &Pane, p: &Paint) -> El {
         .collect();
     let note = if counts[2] > 0 {
         format!("{} running", counts[2])
-    } else if pane.failed > 0 {
-        format!("{} failed", pane.failed)
+    } else if counts[1] > 0 {
+        format!("{} failed", counts[1])
     } else {
         String::new()
     };
     stat(
         "tasks",
         "Tasks",
-        &format!("{} / {}", pane.passed, pane.tasks.len()),
+        &format!("{} / {}", counts[0], pane.tasks.len()),
         p.c.text_base,
         Some(meter("tasks-track", &parts, p)),
         &note,

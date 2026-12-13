@@ -24,6 +24,7 @@ const PLAIN = { when: null, aligned: false, keyed: [] };
 const task = (name: string, depends_on: string[] = [], session = ''): PlanTask => ({
   name,
   kind: 'command',
+  stage: 'iteration',
   depends_on,
   session,
   needs: 'all',
@@ -208,15 +209,23 @@ describe('the graph document a run folds to', () => {
     });
   });
 
-  it('links an implicit epilogue report after the ordinary graph sinks', () => {
+  it('links each epilogue root after every iteration sink', () => {
     const g = view([
       task('scan'),
       task('card', ['scan']),
-      { ...task('publish-report'), kind: 'report' },
+      task('lint', ['scan']),
+      { ...task('publish-report'), kind: 'report', stage: 'epilogue' },
+      { ...task('racecheck'), kind: 'agent', stage: 'epilogue' },
+      { ...task('notes', ['publish-report']), kind: 'report', stage: 'epilogue' },
     ]);
     expect(g.edges).toEqual([
       { from: 'scan', to: 'card', join: 'all', required: true, ...PLAIN },
+      { from: 'scan', to: 'lint', join: 'all', required: true, ...PLAIN },
+      { from: 'publish-report', to: 'notes', join: 'all', required: true, ...PLAIN },
       { from: 'card', to: 'publish-report', join: 'all', required: true, ...PLAIN },
+      { from: 'lint', to: 'publish-report', join: 'all', required: true, ...PLAIN },
+      { from: 'card', to: 'racecheck', join: 'all', required: true, ...PLAIN },
+      { from: 'lint', to: 'racecheck', join: 'all', required: true, ...PLAIN },
     ]);
   });
 
@@ -270,6 +279,7 @@ describe('the declared outputs a graph terminates in', () => {
     expect(folded.outputs.get(pr)).toEqual({
       kind: 'draft-pr',
       count: 1,
+      countParam: null,
       target: address('owner/repo'),
       attachedTo: 'publish',
       undeclared: false,
@@ -294,6 +304,11 @@ describe('the declared outputs a graph terminates in', () => {
     ]);
     expect(folded.graph.nodes.some((n) => n.name.startsWith('image-push'))).toBe(false);
     expect(folded.engineDefaults.map((o) => [o.kind, o.count])).toEqual([['image-push', 100]]);
+  });
+
+  it('carries the param a count binds onto its node', () => {
+    const folded = fold(plan, [], [{ ...output('draft-pr', 8, address('o/r'), 'publish'), count_param: 'batch_size' }]);
+    expect([...folded.outputs.values()].map((o) => [o.count, o.countParam])).toEqual([[8, 'batch_size']]);
   });
 
   it('draws nothing and lists everything for a pack that declares no outputs', () => {
@@ -349,6 +364,7 @@ describe('the declared outputs a graph terminates in', () => {
     expect(marker).toEqual({
       kind: 'outputs undeclared',
       count: 0,
+      countParam: null,
       target: null,
       attachedTo: null,
       undeclared: true,
@@ -719,5 +735,80 @@ describe('instances a when left out', () => {
     const ran = [result(0, 'fix[a]', 'pass'), result(0, 'fix[b]', 'not_taken')];
     const state = fold(plan, ran, [], [{ task: 'fix', items: 5, not_taken: 4 }]).fanout.get('fix');
     expect(state).toMatchObject({ started: 5, passed: 1, notTaken: 4 });
+  });
+});
+
+
+describe('nested block execution', () => {
+  it('retains images on templates and their running and completed instances', () => {
+    const execution: NonNullable<PlanTask['execution']> = { kind: 'container', image: 'python:3.13-slim', working_dir: 'app', resources: { limits: { memory_mib: 4096 } } };
+    const command = { executable: 'tool', args: ['a b', ''] };
+    const view = runGraphView({
+      tasks: [{ ...mapped('build', 'discover.items', []), execution, command }, { ...task('trials'), kind: 'block' }],
+      nested: [{ ...task('trials/score'), execution, command, parent: 'trials', section: 'task' }],
+      results: [result(0, 'build[a]', 'pass'), result(0, 'trials[a]/score', 'pass')],
+      started: new Set(['trials[b]/score']),
+      outputs: [], fanout: [], decisions: [], running: true,
+    });
+    for (const name of ['build', 'build[a]', 'trials/score', 'trials[a]/score', 'trials[b]/score']) {
+      expect(view.graph.nodes.find((node) => node.name === name)?.execution, name).toEqual(execution);
+      expect(view.graph.nodes.find((node) => node.name === name)?.command, name).toEqual(command);
+    }
+  });
+  it('retains templates and every concrete execution including an active child', () => {
+    const view = runGraphView({
+      tasks: [{ ...task('trials'), kind: 'block' }],
+      nested: [{ ...task('trials/score'), parent: 'trials', section: 'task' }],
+      shapes: [{ task: 'trials', block: true, result: 'trials/score', loop: null, over_items: ['a/b', 'c'], repeat: null }],
+      results: [result(0, 'trials[a/b]/score', 'pass')],
+      started: new Set(['trials[c]', 'trials[c]/score']),
+      outputs: [], fanout: [], decisions: [], running: true,
+    });
+    const leaf = view.graph.nodes.find((node) => node.name === 'trials[a/b]/score');
+    expect(leaf?.kind).toBe('command');
+    expect(leaf?.parent).toBe('trials[a/b]');
+    expect(view.graph.nodes.find((node) => node.name === 'trials')?.given?.items).toEqual(['a/b', 'c']);
+    expect(view.runtime.get('trials[c]/score')?.status).toBe('running');
+    expect(view.runtime.get('trials/score')?.status).toBe('running');
+  });
+
+  it('distinguishes an unused catch and a recorded loop stop', () => {
+    const view = runGraphView({
+      tasks: [{ ...task('search'), kind: 'block' }],
+      nested: [{ ...task('search/diagnose'), parent: 'search', section: 'catch' }],
+      results: [result(0, 'search', 'pass')],
+      loopStops: new Map([['search', 'rounds']]),
+      outputs: [], fanout: [], decisions: [], running: false,
+    });
+    expect(view.runtime.get('search/diagnose')?.status).toBe('not needed');
+    expect(view.runtime.get('search')?.note).toContain('round limit reached');
+  });
+});
+
+
+describe('nested block lifecycle summaries', () => {
+  it('settles nested blocks and their unused catch while other work still runs', () => {
+    const view = runGraphView({
+      tasks: [{ ...task('trials'), kind: 'block' }],
+      nested: [
+        { ...task('trials/ship'), kind: 'block', parent: 'trials', section: 'task' },
+        { ...task('trials/ship/diagnose'), parent: 'trials/ship', section: 'catch' },
+      ],
+      results: [result(0, 'trials[a]/ship', 'pass')],
+      outputs: [], fanout: [], decisions: [], running: true,
+    });
+    expect(view.runtime.get('trials/ship')?.status).toBe('pass');
+    expect(view.runtime.get('trials/ship/diagnose')?.status).toBe('not needed');
+  });
+
+  it('retains round spend while a cleanup phase is active', () => {
+    const view = runGraphView({
+      tasks: [{ ...task('search'), kind: 'block' }],
+      nested: [{ ...task('search/cleanup'), parent: 'search', section: 'ensure' }],
+      results: [{ ...result(0, 'search[round-1]', 'pass'), cost_usd: 2, secs: 3 }],
+      started: new Set(['search/cleanup']),
+      outputs: [], fanout: [], decisions: [], running: true,
+    });
+    expect(view.runtime.get('search')).toMatchObject({ status: 'cleanup running', costUsd: 2, secs: 3 });
   });
 });

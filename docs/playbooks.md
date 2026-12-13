@@ -201,6 +201,60 @@ A pod that the control plane dispatches resumes automatically. If the engine sto
 container restarts and resumes, up to three times. A pod that you render by hand does the
 same if its profile sets `[cluster] state_pvc`.
 
+## Clean up when the run fails
+
+Put the graph in a block and the cleanup in its `ensure` list. An `ensure` task runs after the
+body, whether the body passed or failed, and reads how it settled under `outcome`:
+
+```python
+up = command(name = "up", run = "./up.sh")
+work = agent(name = "work", prompt = "Do the work.", depends_on = [up])
+down = command(name = "down", run = "./down.sh")
+
+workflow(type = "playbook", tasks = [
+    block(name = "main", tasks = [up, work], ensure = [down]),
+])
+```
+
+`down` cannot spend, so it still runs for a short grace after `--max-time` runs out.
+`stage = "epilogue"` still works, but the compiler warns on it in a playbook and names
+`ensure` as the replacement.
+
+### Export fields from a block
+
+A block can publish typed fields from several body tasks. Each field keeps its declared type;
+consumers depend on the block and cannot reach its private tasks.
+
+```python
+measure = command(name = "measure", run = "./measure.sh", emits = {"score": "number"})
+check = command(name = "check", run = "./check.sh", emits = {"ready": "boolean"})
+bundle = block(
+    name = "bundle",
+    tasks = [measure, check],
+    exports = {"score": measure.score, "ready": check.ready},
+)
+ship = command(name = "ship", run = "./ship.sh", when = bundle.ready)
+workflow(type = "playbook", tasks = [bundle, ship])
+```
+
+Choose `exports` or `result`. Export sources must be unmapped tasks directly in the body and
+must declare the referenced field's type. A missing field or a source that did not pass fails
+the block. To forward files, use `result`.
+
+`crucible plan explain --file PLAN.json` reads a saved execution plan and shows resolved
+dependency paths, inherited inputs, capability requirements, and enclosing loop bounds.
+
+Agents can also [author workflow JSON directly](workflow-json.md), validate it with
+`crucible plan validate --file workflow.json --json`, inspect it with `show` or `explain`,
+and import it into a manifest with `compile-workflow --file workflow.json --manifest crucible.toml`.
+
+The task view preserves execution paths such as `trials[small]/search[round-2]/score`.
+Select an execution to inspect its graph, task output, logs, and captured files together.
+The execution comparison lists status, elapsed time, spend, and output fields. Loop stop
+reasons distinguish the condition becoming false from round, duration, and run ceilings.
+A nested task's rerun action previews a rerun of its enclosing root block and affected
+downstream tasks.
+
 ## Rerun from a task
 
 If a late task fails, fix it and rerun from that task. You do not have to run the whole
@@ -221,7 +275,9 @@ that settled it. The spend of reused rows does not count against the new limits.
 
 You can edit the tasks that you rerun. If you edit a task that the rerun would reuse, the
 rerun fails and names the task. This prevents a stale result from being reused. Add the task
-to `--from` to run it again. This check compares only what the graph declares. It does not
+to `--from` to run it again. Parameter values count as part of every task's definition, so a
+rerun launched with different values reuses nothing: its results were computed with the
+parent's values. This check compares only what the graph declares. It does not
 compare the scripts in the pack. If you edit only `check.sh`, no task runs again because of
 that edit.
 

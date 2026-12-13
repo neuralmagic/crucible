@@ -18,6 +18,7 @@ export interface PlaybookPreviewGateProps {
   graph: WorkflowGraphDoc | null;
   /// The engine's diagnostics, rendered verbatim.
   diagnostics: readonly string[];
+  warnings?: readonly string[];
   /// What this pack's agent needs, against what this deployment can dispatch.
   dispatch: PackDispatchDto;
   /// The credentials the pack's manifest declares, and the deploy-profile names they collide with.
@@ -40,6 +41,7 @@ export function PlaybookPreviewGate({
   schema,
   graph,
   diagnostics,
+  warnings = [],
   dispatch,
   secrets,
   values,
@@ -132,7 +134,16 @@ export function PlaybookPreviewGate({
       </Section>
 
       <Section>
-        <SectionHeader title="Graph" />
+        <SectionHeader
+          title="Graph"
+          actions={
+            graph?.sketched ? (
+              <Mono size="data" tone="ink-3">
+                partial — does not compile
+              </Mono>
+            ) : undefined
+          }
+        />
         <SectionBody>
           {graph === null ? (
             <Empty
@@ -150,12 +161,21 @@ export function PlaybookPreviewGate({
           title="Diagnostics"
           actions={
             <Mono size="data" tone="ink-3">
-              {diagnostics.length === 0 ? 'clean' : `${diagnostics.length}`}
+              {diagnostics.length === 0 && warnings.length === 0
+                ? 'clean'
+                : [
+                    diagnostics.length > 0 ? `${diagnostics.length}` : null,
+                    warnings.length > 0
+                      ? `${warnings.length} warning${warnings.length === 1 ? '' : 's'}`
+                      : null,
+                  ]
+                    .filter((part): part is string => part !== null)
+                    .join(' · ')}
             </Mono>
           }
         />
         <SectionBody>
-          {diagnostics.length === 0 ? (
+          {diagnostics.length === 0 && warnings.length === 0 ? (
             <Note>The engine compiled this pack without complaint.</Note>
           ) : (
             <div className="grid gap-2">
@@ -165,6 +185,14 @@ export function PlaybookPreviewGate({
                   className="m-0 overflow-x-auto border border-red bg-surface px-3 py-2 font-mono text-data whitespace-pre-wrap text-red"
                 >
                   {diagnostic}
+                </pre>
+              ))}
+              {warnings.map((warning) => (
+                <pre
+                  key={warning}
+                  className="m-0 overflow-x-auto border border-amber bg-surface px-3 py-2 font-mono text-data whitespace-pre-wrap text-amber"
+                >
+                  {warning}
                 </pre>
               ))}
             </div>

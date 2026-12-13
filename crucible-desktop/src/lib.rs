@@ -8,13 +8,14 @@ mod afterglow;
 mod agent;
 mod apikeys;
 mod app;
+mod artifacts;
 #[cfg(test)]
 mod budget;
-mod camera;
 mod captured;
 mod commands;
 mod cron;
 mod diff;
+mod dock_tile;
 mod draft;
 mod editor;
 mod filter;
@@ -40,9 +41,12 @@ mod instance;
 mod issues;
 mod keymap;
 mod keys;
+mod kueue;
+mod library;
 mod link;
 mod live;
 mod logline;
+mod logo;
 mod lsp;
 mod model;
 mod net;
@@ -66,6 +70,7 @@ mod session;
 mod settings;
 #[cfg(not(target_arch = "wasm32"))]
 mod signin;
+mod stamp;
 mod studio;
 mod syntax;
 mod teams;
@@ -97,7 +102,7 @@ use crate::live::{LivePlaybook, Target};
 use crate::logline::LogView;
 use crate::model::{Client, PackView};
 use crate::settings::Settings;
-use crate::workspace::{Divider, Geometry, PaneDrag, PaneKind, Workspace};
+use crate::workspace::{GroupId, PaneKind, Workspace};
 
 const MAX_TIME: &str = "10m";
 /// The id the desktop matches the window to its `.desktop` entry and icon by.
@@ -266,6 +271,7 @@ pub struct Launcher {
 /// What the detail area shows: the selected run, or one of the controller's management pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
+    Playbooks,
     Runs,
     Triggers,
     Secrets,
@@ -274,6 +280,7 @@ pub enum Page {
     Teams,
     Providers,
     Blueprints,
+    Clusters,
     Activity,
     Issues,
     Admin,
@@ -284,6 +291,7 @@ pub enum Page {
 impl Page {
     pub fn id(self) -> &'static str {
         match self {
+            Page::Playbooks => "playbooks",
             Page::Runs => "runs",
             Page::Triggers => "triggers",
             Page::Secrets => "secrets",
@@ -292,6 +300,7 @@ impl Page {
             Page::Teams => "teams",
             Page::Providers => "providers",
             Page::Blueprints => "blueprints",
+            Page::Clusters => "clusters",
             Page::Activity => "activity",
             Page::Issues => "issues",
             Page::Admin => "admin",
@@ -302,6 +311,7 @@ impl Page {
 
     pub fn title(self) -> &'static str {
         match self {
+            Page::Playbooks => "Playbooks",
             Page::Runs => "Runs",
             Page::Triggers => "Triggers",
             Page::Secrets => "Secrets",
@@ -310,6 +320,7 @@ impl Page {
             Page::Teams => "Teams",
             Page::Providers => "Providers",
             Page::Blueprints => "Blueprints",
+            Page::Clusters => "Clusters",
             Page::Activity => "Activity",
             Page::Issues => "Issues",
             Page::Admin => "Admin",
@@ -413,6 +424,7 @@ enum Open {
 pub struct RunView {
     /// The task card shown open, and the task the Data pane shows.
     pub expanded: Option<String>,
+    pub execution_scope: Option<String>,
     pub inspect: inspect::Inspect,
     /// Fan-outs the graph draws without their instances.
     pub folded: HashSet<String>,
@@ -421,7 +433,7 @@ pub struct RunView {
     pub frame_info: Option<String>,
     pub call_node: Option<crate::live::calls::CallNode>,
     /// How far the graph is zoomed and moved.
-    pub camera: camera::Camera,
+    pub camera: rune_kit::ZoomPan,
     /// Whether the graph is drawn compact; `None` takes the setting.
     pub compact_graph: Option<bool>,
     /// Whether the Graph pane shows its find field.
@@ -450,6 +462,13 @@ pub struct RunView {
     pub draft_commit_msg: TextEdit,
     /// Where the last brief for an agent was written, or why it was not.
     pub handoff_note: Option<Result<PathBuf, String>>,
+}
+
+/// The custom timeline range being typed on the runs page, for the playbook it is typed on.
+pub struct RangeEdit {
+    pub playbook: String,
+    pub from: TextEdit,
+    pub to: TextEdit,
 }
 
 pub struct App {
@@ -507,6 +526,7 @@ pub struct App {
     /// The captured file the Files tab shows, by key; the first listed when none is picked.
     pub run_file: Option<String>,
     pub files_md_source: bool,
+    pub(crate) artifacts: artifacts::Viewer,
     /// The Report pane's report, controls, picked tabs and its table's sort, kept for the
     /// selection.
     pub report_shown: report::shown::Scoped<Selection>,
@@ -518,6 +538,7 @@ pub struct App {
     /// playbook.
     pub runs_shown: report::shown::Scoped<String>,
     pub runs_tab: RunsTab,
+    pub runs_range_edit: Option<RangeEdit>,
     /// The plugin file that stands in for a live pack's: what `CRUCIBLE_VIEW_PLUGIN` named at
     /// start.
     view_plugin: Option<StandIn>,
@@ -527,17 +548,14 @@ pub struct App {
     pub layout: Option<Workspace>,
     /// Panes picked from a tab bar while the layout follows the run, oldest first.
     pub shown: Vec<PaneKind>,
-    pub pane_drag: Option<PaneDrag>,
-    /// The divider being dragged and its neighbours' shares when the drag began.
-    pub resizing: Option<(Divider, (f32, f32))>,
     pub rail_drag: Option<workspace::RailDrag>,
-    pub geometry: Geometry,
+    pub group_rects: HashMap<GroupId, [f32; 4]>,
     /// The flare on the run a launch just started.
     pub ignition: ignition::Ignition,
     pub afterglows: afterglow::Afterglows,
     pub runs_unfolded: HashSet<String>,
     /// Clicks on the molten logo, which slosh it.
-    pub logo_clicks: u32,
+    pub(crate) logo: logo::Logo,
     /// The logo's top-left on screen, in points; a window move sloshes it.
     pub logo_screen: [f32; 2],
     /// Every profile started so far, with what it keeps running.
@@ -557,15 +575,25 @@ pub struct App {
     fleet_client: fleet::Client,
     fleet_seen: u64,
     fleet_sent: Vec<(String, profile::Profile)>,
+    pub kueue: kueue::watch::Seen,
+    kueue_client: kueue::watch::Client,
+    kueue_seen: u64,
+    kueue_sent: Option<Vec<String>>,
+    pub kueue_picking: bool,
+    pub kueue_search: TextEdit,
+    pub kueue_focus: Option<String>,
+    pub kueue_toggled: std::collections::HashSet<String>,
+    pub(crate) cluster_spotlight: kueue::spotlight::Spotlight,
     /// The approvals each profile was last seen waiting on, to say when they grow.
     approvals_known: HashMap<String, usize>,
-    /// Ids of the menu bar lines picked, to act on.
+    copied: HashMap<String, rune_kit::CopyButtonState>,
     picks: Option<std::sync::mpsc::Receiver<String>>,
-    /// Folders the system opened with the app, to launch, and the loop's waker once it runs.
-    opened: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
-    open_wake: std::sync::Arc<std::sync::Mutex<Option<Waker>>>,
+    menu_bar: Option<rune::Tray>,
+    window: Option<rune::WindowHandle>,
     /// The places the window showed, to go back and forward through.
     history: history::History,
+    #[cfg(target_arch = "wasm32")]
+    browser_navigation: Option<history::browser::Browser>,
     waker: Option<Waker>,
     release: update::Check,
     /// Where a text field's edits land once its form has closed.
@@ -635,17 +663,32 @@ pub fn run() {
         return;
     }
     rune::set_app_id(APP_ID);
-    rune_mac::files::listen();
     let settings = Settings::load();
     let fonts = settings::fonts(&settings);
+    let families = settings::families(&settings);
     let _ = SETTINGS.set(settings);
     let spec = AppSpec {
         fonts,
-        families: settings::families(),
+        families,
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(commands::on_key),
         scenes: &[
+            ("logo-launch", |app: &mut App| {
+                app.logo.react(logo::Reaction::Launch)
+            }),
+            ("logo-form-success", |app: &mut App| {
+                if let Ok(playbook) = std::env::var("CRUCIBLE_LIVE_SCENE") {
+                    app.logo.react(logo::Reaction::Launch);
+                    app.logo.form_launched(playbook);
+                }
+            }),
+            ("logo-success", |app: &mut App| {
+                app.logo.react(logo::Reaction::Success)
+            }),
+            ("logo-failure", |app: &mut App| {
+                app.logo.react(logo::Reaction::Failure)
+            }),
             // `CRUCIBLE_TAB` shows that pane (tasks, timeline, graph, pack, files, report, launch
             // or log), `CRUCIBLE_FILE` the captured file the Files pane shows, by key, and
             // `CRUCIBLE_PICK` opens that task's card.
@@ -665,6 +708,7 @@ pub fn run() {
                 app.backend = Backend::Controller;
                 let page = std::env::var("CRUCIBLE_PAGE").unwrap_or_default();
                 if let Some(page) = [
+                    Page::Playbooks,
                     Page::Triggers,
                     Page::Secrets,
                     Page::Decisions,
@@ -672,6 +716,7 @@ pub fn run() {
                     Page::Teams,
                     Page::Providers,
                     Page::Blueprints,
+                    Page::Clusters,
                     Page::Activity,
                     Page::Issues,
                     Page::Admin,
@@ -737,16 +782,27 @@ pub fn run() {
     #[cfg(feature = "hot")]
     rune::run(spec);
     #[cfg(target_arch = "wasm32")]
-    rune::App::new(spec).on_open_url(open_link).run();
+    history::browser::mount(rune::App::new(spec).on_open_url(open_link)).run();
     #[cfg(not(any(feature = "hot", target_arch = "wasm32")))]
-    html_preview::install(rune::App::new(spec))
+    {
+        let app = rune::App::new(spec);
+        let handle = app.handle();
+        html_preview::install(app, move |window| {
+            let window = window.clone();
+            handle.update(move |app, _| {
+                app.window = Some(window);
+                app.tray = None;
+            });
+        })
         .on_open_url(open_link)
+        .on_open_files(|app, paths, _| app.open_paths(paths.to_vec()))
         .chrome(rune::Chrome {
             traffic_lights: Some(ui::TRAFFIC_LIGHTS),
             ..rune::Chrome::DEFAULT
         })
         .compositor(gfx::Gfx::default())
         .run();
+    }
 }
 
 impl App {
@@ -867,7 +923,7 @@ mod tests {
                 assert_eq!(elsewhere, 1, "{page:?} is in one group");
             }
         }
-        for alone in [Page::Runs, Page::Triggers, Page::Blueprints] {
+        for alone in [Page::Runs, Page::Triggers, Page::Blueprints, Page::Clusters] {
             assert_eq!(alone.group(), None, "{alone:?}");
         }
         assert_eq!(Group::Settings.pages()[0], Page::Settings);
