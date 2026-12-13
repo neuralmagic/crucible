@@ -51,7 +51,10 @@ impl Reference {
                 .collect()
         };
         Reference {
-            functions: reference::functions(),
+            functions: reference::functions()
+                .into_iter()
+                .chain(reference::namespaced_functions())
+                .collect(),
             modules: reference::modules::modules(),
             builtins,
             functions_builtin,
@@ -75,7 +78,13 @@ impl Reference {
         callee: &str,
         offset: usize,
     ) -> Option<&Function> {
-        match index.and_then(|index| index.resolve(callee, offset)) {
+        let binding = index.and_then(|index| {
+            index.resolve(crucible::plan::starlark::namespaces::root(callee), offset)
+        });
+        if callee.contains('.') && binding.is_some() {
+            return None;
+        }
+        match binding {
             None => self.function(callee),
             Some(binding) => match &binding.kind {
                 crate::index::BindingKind::Load { module, original } => self

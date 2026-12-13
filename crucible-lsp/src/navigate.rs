@@ -33,11 +33,16 @@ pub struct Navigator<'a> {
 /// The pack file a path-valued string names, and what it must be.
 fn path_want(slot: &StringSlot) -> Option<Want> {
     match slot {
-        StringSlot::Positional { callee, index: 0 } => match callee.as_str() {
-            "prompt_file" | "schema_file" | "load" => Some(Want::File { extension: None }),
-            _ => None,
-        },
-        StringSlot::Kwarg { callee, name } => match (callee.as_str(), name.as_str()) {
+        StringSlot::Positional { callee, index: 0 } => {
+            match crucible::plan::starlark::namespaces::canonical(callee) {
+                "prompt_file" | "schema_file" | "load" => Some(Want::File { extension: None }),
+                _ => None,
+            }
+        }
+        StringSlot::Kwarg { callee, name } => match (
+            crucible::plan::starlark::namespaces::canonical(callee),
+            name.as_str(),
+        ) {
             ("report", "template") => Some(Want::File { extension: None }),
             ("skill", "skill") => Some(Want::Skill),
             _ => None,
@@ -64,6 +69,15 @@ impl Navigator<'_> {
         }
         let name = snapshot.text.slice(word.clone());
         if let Some(object) = snapshot.receiver(word.start) {
+            if snapshot.root_receiver(word.start).as_deref() == Some(object.as_str())
+                && let Some(function) = self.reference.resolve(
+                    snapshot.index.as_deref(),
+                    &format!("{object}.{name}"),
+                    offset,
+                )
+            {
+                return Some((docs::function_markdown(function), word));
+            }
             return self.hover_field(&object, name).map(|text| (text, word));
         }
         let index = snapshot.index.as_deref();
@@ -105,7 +119,7 @@ impl Navigator<'_> {
         let slot = self.snapshot.string_slot(literal);
         let raw = self.literal_text(literal);
         if let StringSlot::Positional { callee, index: 0 } = &slot
-            && callee == "param"
+            && crucible::plan::starlark::namespaces::canonical(callee) == "param"
         {
             let spec = self
                 .snapshot
@@ -141,7 +155,7 @@ impl Navigator<'_> {
     fn hover_field(&self, object: &str, field: &str) -> Option<String> {
         let index = self.snapshot.index.as_deref()?;
         let call = index.assigned_call(object)?;
-        let what = if call.callee == "route" {
+        let what = if call.canonical() == "route" {
             "question"
         } else {
             "field"
@@ -207,7 +221,7 @@ impl Navigator<'_> {
                 return Some(Target { path, bytes: 0..0 });
             }
             if let StringSlot::Positional { callee, index: 0 } = &slot
-                && callee == "param"
+                && crucible::plan::starlark::namespaces::canonical(callee) == "param"
             {
                 let decl = snapshot
                     .context
@@ -242,7 +256,7 @@ impl Navigator<'_> {
         let index = index?;
         if let Some(object) = snapshot.receiver(word.start) {
             let call = index.assigned_call(&object)?;
-            let argument = if call.callee == "route" {
+            let argument = if call.canonical() == "route" {
                 "questions"
             } else {
                 "emits"
@@ -329,7 +343,7 @@ pub fn symbols(index: &Index, text: &Text) -> Vec<DocumentSymbol> {
         };
     let mut found = Vec::new();
     for call in &index.calls {
-        let kind = match call.callee.as_str() {
+        let kind = match call.canonical() {
             callee if TASK_CONSTRUCTORS.contains(&callee) => SymbolKind::EVENT,
             "session" => SymbolKind::OBJECT,
             "workflow" | "default_autoresearch" => {
@@ -471,6 +485,30 @@ workflow(type = \"playbook\", tasks = [review, gate, make(param(\"repo\"))])\n";
             let target = self.navigator().definition(self.at(needle, n))?;
             let source = read(&target.path)?;
             Some((target.path, source[target.bytes].to_owned()))
+        }
+    }
+
+    #[test]
+    fn hover_only_resolves_namespace_members_on_bare_receivers() {
+        let case = case();
+        for (source, namespace) in [
+            ("pack.prompt", true),
+            ("obj.pack.prompt", false),
+            ("obj. pack.prompt", false),
+        ] {
+            let snapshot = Snapshot::new(
+                Some(case.entry.clone()),
+                Arc::new(Text::new(source.to_owned())),
+                None,
+                case.snapshot.context.clone(),
+            );
+            let navigator = Navigator {
+                reference: &case.reference,
+                snapshot: &snapshot,
+                read: &read,
+            };
+            let hover = navigator.hover(source.rfind("prompt").unwrap());
+            assert_eq!(hover.is_some(), namespace, "{source}: {hover:?}");
         }
     }
 

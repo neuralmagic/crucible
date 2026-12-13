@@ -17,6 +17,7 @@ use starlark_syntax::syntax::uniplate::Visit;
 use crate::plan::diag;
 use crate::plan::ir::error::PlanError;
 use crate::plan::starlark::error::CompileError;
+use crate::plan::starlark::namespaces;
 use crate::plan::starlark::state::{CompileState, dsl_functions};
 use crate::plan::workflow::{WorkflowError, WorkflowType};
 
@@ -101,9 +102,9 @@ fn walk<'a>(node: Visit<'a, AstNoPayload>, codemap: &CodeMap, idents: &mut Ident
         },
         Visit::Expr(expression) => {
             if let Expr::Call(function, arguments) = &expression.node
-                && let Expr::Identifier(name) = &function.node
+                && let Some(name) = namespaces::callee(&function.node)
             {
-                idents.callees.insert(name.node.ident.clone());
+                idents.callees.insert(name.clone());
                 let named: BTreeMap<String, FileSpan> = arguments
                     .args
                     .iter()
@@ -117,7 +118,7 @@ fn walk<'a>(node: Visit<'a, AstNoPayload>, codemap: &CodeMap, idents: &mut Ident
                 if !named.is_empty() {
                     idents.calls.push(CallArgs {
                         call: codemap.file_span(expression.span),
-                        function: name.node.ident.clone(),
+                        function: namespaces::canonical(&name).to_owned(),
                         named,
                     });
                 }

@@ -114,6 +114,10 @@ pub fn bytes(span: Span) -> Range<usize> {
 }
 
 impl Call {
+    pub fn canonical(&self) -> &str {
+        crucible::plan::starlark::namespaces::canonical(&self.callee)
+    }
+
     pub fn kwarg(&self, name: &str) -> Option<&Value> {
         self.args
             .iter()
@@ -157,11 +161,9 @@ impl Index {
         };
         walker.stmt(module.statement());
         index.params = params_block(module.statement());
-        if index
-            .calls
-            .iter()
-            .any(|call| call.callee == "workflow" || call.callee == "default_autoresearch")
-        {
+        if index.calls.iter().any(|call| {
+            call.canonical() == "workflow" || call.canonical() == "default_autoresearch"
+        }) {
             index.lane = Some(declared_lane(module));
         }
         index
@@ -200,7 +202,7 @@ impl Index {
     pub fn emitting_call(&self, name: &str) -> Option<&Call> {
         let mut call = self.assigned_call(name)?;
         for _ in 0..MAX_RESULT_HOPS {
-            if call.callee != "block" {
+            if call.canonical() != "block" {
                 return Some(call);
             }
             let Some(ValueKind::Ident(result)) = call.kwarg("result").map(|v| &v.kind) else {
@@ -250,7 +252,7 @@ impl Index {
         }
         let is_route = |name: &&str| {
             self.assigned_call(name)
-                .is_some_and(|assigned| assigned.callee == "route")
+                .is_some_and(|assigned| assigned.canonical() == "route")
         };
         implied.extend(
             call.kwarg("when")
@@ -258,14 +260,14 @@ impl Index {
                 .filter(is_route)
                 .map(|name| (name, "when")),
         );
-        if call.callee == "route" {
+        if call.canonical() == "route" {
             let answered_by = call
                 .kwarg("decider")
                 .and_then(|decider| match decider.kind {
                     ValueKind::Call(output) => self.calls.get(output),
                     _ => None,
                 })
-                .filter(|output| output.callee == "output")
+                .filter(|output| output.canonical() == "output")
                 .and_then(|output| output.positional(0).or_else(|| output.kwarg("task")))
                 .map(|task| (task, "decider"))
                 .or_else(|| call.kwarg("source").map(|task| (task, "source")));
@@ -317,7 +319,7 @@ impl Index {
     /// The constructor call whose literal `name` is `task`.
     pub fn task_named(&self, task: &str) -> Option<&Call> {
         self.calls.iter().find(|call| {
-            TASK_CONSTRUCTORS.contains(&call.callee.as_str()) && call.declared_name() == Some(task)
+            TASK_CONSTRUCTORS.contains(&call.canonical()) && call.declared_name() == Some(task)
         })
     }
 }
@@ -504,7 +506,8 @@ impl Walker<'_> {
                     }
                     _ => {
                         self.expr(function);
-                        None
+                        crucible::plan::starlark::namespaces::callee(&function.node)
+                            .map(|name| (name, bytes(function.span)))
                     }
                 };
                 let args: Vec<Arg> = arguments
@@ -523,7 +526,7 @@ impl Walker<'_> {
                     .collect();
                 match callee {
                     Some((callee, callee_span)) => {
-                        if callee == "param" {
+                        if crucible::plan::starlark::namespaces::canonical(&callee) == "param" {
                             let name = match args.as_slice() {
                                 [Arg { name: None, value }] => value.as_str().map(str::to_owned),
                                 _ => None,

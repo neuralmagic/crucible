@@ -338,6 +338,11 @@ pub(crate) enum PlanAction {
             help = "Skip compiling before and after to check IR equivalence (for library modules without a workflow() call)."
         )]
         skip_verify: bool,
+        #[arg(
+            long,
+            help = "Adopt compatible task, pack, scored, and bound namespaces without changing the pack edition."
+        )]
+        namespaces: bool,
     },
     /// Print a frozen pack's resolved output bounds and capability disclosure as JSON, computed
     /// without executing any pack content. The controller extracts this to show an approver what

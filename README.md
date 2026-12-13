@@ -494,6 +494,15 @@ crucible plan dsl-reference           # markdown
 crucible plan dsl-reference --format json
 ```
 
+Existing editions also accept `task.Command`, `task.Block`, `pack.prompt`, and the
+`scored` and `bound` namespaces. To adopt these aliases with canonical IR verification:
+
+```bash
+crucible plan migrate --file workflow.star --namespaces --write
+```
+
+The migration preserves local bindings and leaves the manifest edition unchanged.
+
 The reference does not contain two rules:
 
 - `type = "autoresearch"` must end in `decide()`, with valid propose, apply, and measurement

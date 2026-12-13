@@ -119,10 +119,33 @@ pub fn validate_workflow(file: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn migrate_workflow(file: &Path, write: bool, check: bool, skip_verify: bool) -> Result<()> {
+pub struct MigrationOptions {
+    pub write: bool,
+    pub check: bool,
+    pub skip_verify: bool,
+    pub namespaces: bool,
+}
+
+pub fn migrate_workflow(file: &Path, options: MigrationOptions) -> Result<()> {
+    let MigrationOptions {
+        write,
+        check,
+        skip_verify,
+        namespaces,
+    } = options;
     let source = std::fs::read_to_string(file)
         .with_context(|| format!("reading workflow {}", file.display()))?;
-    let migration = if skip_verify {
+    let migration = if namespaces {
+        if skip_verify {
+            crate::plan::starlark::migrate::migrate_namespaced(&source, file)?
+        } else {
+            crate::plan::starlark::migrate::migrate_namespaced_and_verify(
+                &source,
+                file,
+                crate::plan::starlark::parent_or_cwd(file),
+            )?
+        }
+    } else if skip_verify {
         crate::plan::starlark::migrate::migrate_source(&source, file)?
     } else {
         crate::plan::starlark::migrate::migrate_and_verify(

@@ -155,7 +155,13 @@ impl Lints<'_> {
     /// A call reaches the DSL constructor only when no local binding has taken the name.
     fn is_constructor(&self, call: &Call) -> bool {
         self.cx.reference.function(&call.callee).is_some()
-            && self.index.resolve(&call.callee, call.span.start).is_none()
+            && self
+                .index
+                .resolve(
+                    crucible::plan::starlark::namespaces::root(&call.callee),
+                    call.span.start,
+                )
+                .is_none()
     }
 
     /// Only names the lane installs count.
@@ -313,7 +319,7 @@ impl Lints<'_> {
             .index
             .calls
             .iter()
-            .filter(|call| call.callee == "workflow" && self.is_constructor(call))
+            .filter(|call| call.canonical() == "workflow" && self.is_constructor(call))
             .collect();
         if workflows.is_empty() {
             return BTreeSet::from(["required"]);
@@ -324,7 +330,7 @@ impl Lints<'_> {
                 continue;
             };
             match &defaults.kind {
-                ValueKind::Call(idx) if self.index.calls[*idx].callee == "task_defaults" => {
+                ValueKind::Call(idx) if self.index.calls[*idx].canonical() == "task_defaults" => {
                     let inner = &self.index.calls[*idx];
                     for knob in ALL {
                         if inner.kwarg(knob).is_some() {
@@ -344,7 +350,7 @@ impl Lints<'_> {
         let mut found = Vec::new();
         let defaulted = self.defaulted_knobs();
         for (functions, kwarg, default) in DEFAULTS {
-            if !functions.contains(&call.callee.as_str()) || defaulted.contains(kwarg) {
+            if !functions.contains(&call.canonical()) || defaulted.contains(kwarg) {
                 continue;
             }
             let Some(arg) = call
@@ -379,7 +385,7 @@ impl Lints<'_> {
     }
 
     fn pack_files(&mut self, call: &Call) {
-        let path = match call.callee.as_str() {
+        let path = match call.canonical() {
             "prompt_file" => call
                 .positional(0)
                 .map(|v| (v, Want::File { extension: None })),
@@ -500,7 +506,7 @@ pub fn literal_param_reads(index: &Index) -> Option<BTreeSet<String>> {
     if index
         .calls
         .iter()
-        .any(|call| matches!(call.callee.as_str(), "command" | "evaluate"))
+        .any(|call| matches!(call.canonical(), "command" | "evaluate"))
     {
         return None;
     }
@@ -573,6 +579,17 @@ mod tests {
             At::Bytes(range) => &source[range.clone()],
             At::Chars { .. } => "",
         }
+    }
+
+    #[test]
+    fn namespaced_constructors_keep_argument_lints_and_respect_local_bindings() {
+        let fixture = fixture();
+        let source = "x = task.Command(\"x\", rnu = \"true\")\n";
+        let found = lint(&fixture, source, None);
+        assert_eq!(coded(&found, "unknown-argument").len(), 1, "{found:?}");
+        let source = "def build(task):\n    return task.Command(custom = 1)\n";
+        let found = lint(&fixture, source, None);
+        assert!(coded(&found, "unknown-argument").is_empty(), "{found:?}");
     }
 
     #[test]

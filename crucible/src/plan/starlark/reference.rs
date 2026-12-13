@@ -12,32 +12,10 @@ use crate::plan::attempt::DeclaredStatus;
 use crate::plan::ir::KEPT_INPUT;
 use crate::plan::ir::{HISTORY_INPUT, ITEM_INPUT, OUTCOME_INPUT, PARAMS_INPUT, REVISION_INPUT};
 use crate::plan::ir::{MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING};
-use crate::plan::workflow::WorkflowType;
 use crucible_contract::decision::MAX_DYNAMIC_OPTIONS;
 use crucible_contract::history::MAX_HISTORY_DEPTH;
 
-/// Which lanes see a constructor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Lane {
-    /// Every workflow type, playbooks included.
-    Common,
-    /// The scored types (`autoresearch` and `custom`) only.
-    Scored,
-    /// The types that may branch on a typed decision (`playbook` and `custom`).
-    Routed,
-    Playbook,
-}
-
-impl Lane {
-    pub fn includes(self, workflow: WorkflowType) -> bool {
-        match self {
-            Lane::Common => true,
-            Lane::Scored => workflow != WorkflowType::Playbook,
-            Lane::Routed => workflow != WorkflowType::Autoresearch,
-            Lane::Playbook => workflow == WorkflowType::Playbook,
-        }
-    }
-}
+pub use crate::plan::starlark::namespaces::Lane;
 
 pub struct Kwarg {
     pub name: &'static str,
@@ -1182,6 +1160,19 @@ pub(crate) fn cell(text: &str) -> String {
     text.replace('|', "\\|")
 }
 
+pub fn namespaced_functions() -> Vec<Function> {
+    crate::plan::starlark::namespaces::ALIASES
+        .iter()
+        .filter_map(|alias| {
+            let mut function = functions()
+                .into_iter()
+                .find(|function| function.name == alias.function)?;
+            function.name = alias.name;
+            Some(function)
+        })
+        .collect()
+}
+
 /// The published reference page.
 pub fn markdown() -> String {
     let mut out = String::new();
@@ -1191,6 +1182,14 @@ pub fn markdown() -> String {
          `crucible/src/plan/starlark/reference.rs`, not this file. -->\n\n",
     );
     out.push_str(&dialect_sentence());
+    out.push_str("\n\n## Namespaced constructors\n\nThese aliases work in existing editions and preserve the flat constructor's arguments, lane, and compiled graph. `crucible plan migrate --file workflow.star --namespaces --write` adopts them after verifying canonical IR equality. Local bindings of either constructor or namespace are left unchanged. The manifest edition is unchanged.\n\n| Namespaced form | Flat form | Availability |\n| --- | --- | --- |\n");
+    for alias in crate::plan::starlark::namespaces::ALIASES {
+        out.push_str(&format!(
+            "| `{}` | `{}` | {:?} |\n",
+            alias.name, alias.function, alias.lane
+        ));
+    }
+
     out.push_str(
         "\n\n`prompt_file()`, `schema_file()`, and `load()` are the only file access, all confined \
          below the pack directory or a library it vendors (`@name//path`), and a loaded module cannot re-export what it loaded. The surface has no \
@@ -1288,6 +1287,9 @@ pub fn markdown() -> String {
 /// The same surface as data, for tooling that generates or validates a workflow source.
 pub fn json() -> serde_json::Value {
     serde_json::json!({
+        "aliases": crate::plan::starlark::namespaces::ALIASES.iter().map(|alias| serde_json::json!({
+            "name": alias.name, "namespace": alias.namespace, "member": alias.member, "function": alias.function,
+        })).collect::<Vec<_>>(),
         "functions": functions()
             .iter()
             .map(|function| serde_json::json!({

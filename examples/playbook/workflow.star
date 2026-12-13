@@ -1,24 +1,24 @@
 # A playbook: one pass, no score. No result task: the run's verdict is the graph's, not any
 # single task's.
 
-scribe = session(name = "scribe")
+scribe = task.Session(name = "scribe")
 
-draft = agent(
+draft = task.Agent(
     name = "draft",
-    prompt = prompt_file("prompts/draft.md"),
+    prompt = pack.prompt("prompts/draft.md"),
     session = scribe,
     emits = ["entries"],
 )
 
-shape = command(
+shape = task.Command(
     name = "shape",
     run = "./shape.sh",
     depends_on = [draft],
 )
 
-polish = agent(
+polish = task.Agent(
     name = "polish",
-    prompt = prompt_file("prompts/polish.md"),
+    prompt = pack.prompt("prompts/polish.md"),
     session = scribe,
     depends_on = [shape],
 )
@@ -31,9 +31,9 @@ AUDITS = [
 ]
 
 def auditor(topic, blocking):
-    return agent(
+    return task.Agent(
         name = "audit-" + topic,
-        prompt = prompt_file("prompts/audit.md") + "\nAUDIT: " + topic.upper() + "\n",
+        prompt = pack.prompt("prompts/audit.md") + "\nAUDIT: " + topic.upper() + "\n",
         depends_on = [polish],
         isolated = True,
         required = blocking,
@@ -44,7 +44,7 @@ auditors = []
 for topic, blocking in AUDITS:
     auditors.append(auditor(topic, blocking))
 
-roundup = command(
+roundup = task.Command(
     name = "roundup",
     run = "./roundup.sh",
     depends_on = auditors,
@@ -53,7 +53,7 @@ roundup = command(
 
 # Engine-owned: publishes only the bounded run snapshot. Required means a delivery failure is a
 # workflow failure; no agent can skip the call or choose its Slack payload.
-publish_report = report(
+publish_report = task.Report(
     name = "publish-report",
     destination = {"kind": "slack"},
     template = "reports/slack.md.j2",
