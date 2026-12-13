@@ -7,6 +7,9 @@ pub const URL: &str = "http://host.openshell.internal:8848/mcp";
 /// The port in [`URL`], which buildit listens on in the loop pod.
 pub const PORT: u16 = 8848;
 
+/// The controller's run identity when its engines share a network namespace.
+pub const ENV_LOCAL_RUN_ID: &str = "CRUCIBLE_LOCAL_RUN_ID";
+
 /// Where a loop pod mounts the shared cache's write token, when its builds may write.
 pub const CACHE_TOKEN_FILE: &str = "/etc/buildit-cache/token";
 

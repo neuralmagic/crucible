@@ -225,7 +225,7 @@ impl Engine for Runner {
         loaded.checkout(start)?;
         let dispatch = Commands {
             env: loaded.host_env()?,
-            buildit_socket: loaded.paths.buildit_socket(),
+            buildit_socket: loaded.buildit_socket(),
         };
         loaded.runner(dispatch)
     }

@@ -342,6 +342,7 @@ pub(crate) async fn start(
         .current_dir(&pack)
         .env_clear()
         .envs(env)
+        .env(crucible_contract::buildit::ENV_LOCAL_RUN_ID, run_id)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -29,6 +29,7 @@ struct BootTimeout {
 pub struct RunSocket {
     pub path: PathBuf,
     pub workdir: PathBuf,
+    pub local_run_id: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -64,10 +65,15 @@ impl Buildit<'_> {
             .split_once('=')
             .and_then(|(_, jwks)| url::Url::parse(jwks).ok())
             .ok_or_else(|| BadIssuer(self.site.run_issuer.clone()))?;
+        let bind = if self.local_run_id().is_some() {
+            "127.0.0.1:0".to_owned()
+        } else {
+            format!("0.0.0.0:{}", self.port)
+        };
         let mut args: Vec<String> = [
             "mcp",
             "--bind",
-            &format!("0.0.0.0:{}", self.port),
+            &bind,
             "--run-issuer",
             &self.site.run_issuer,
             "--resource",
@@ -155,7 +161,14 @@ impl Buildit<'_> {
         self.site.push_authfile.clone().or(loop_pod)
     }
 
+    fn local_run_id(&self) -> Option<&str> {
+        self.socket.and_then(|s| s.local_run_id.as_deref())
+    }
+
     fn listening(&self, probe: &str) -> bool {
+        if let Some(socket) = self.socket.filter(|s| s.local_run_id.is_some()) {
+            return accepts(&socket.path);
+        }
         crate::openshell::port_open(probe) && self.socket.is_none_or(|s| accepts(&s.path))
     }
 
@@ -166,22 +179,46 @@ impl Buildit<'_> {
         if self.listening(&probe) {
             return Ok(());
         }
-        let run_id = std::env::var(crucible_contract::ENV_POD_NAME)
-            .context("buildit needs the run pod's name to know its run")?;
+        let local_socket = self.socket.filter(|s| s.local_run_id.is_some());
+        let _startup = if let Some(socket) = local_socket {
+            let path = socket.path.with_extension("lock");
+            let lock = std::fs::File::options()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .with_context(|| format!("opening buildit startup lock {}", path.display()))?;
+            lock.lock()
+                .with_context(|| format!("locking {}", path.display()))?;
+            if accepts(&socket.path) {
+                return Ok(());
+            }
+            Some(lock)
+        } else {
+            None
+        };
+        let run_id = match self.local_run_id() {
+            Some(id) => id.to_owned(),
+            None => std::env::var(crucible_contract::ENV_POD_NAME)
+                .context("buildit needs the run pod's name to know its run")?,
+        };
         let push_authfile = self.push_authfile(std::env::var(ENV_PUSH_AUTHFILE).ok());
         if self.site.push_repo.is_some() && push_authfile.is_none() {
             tracing::warn!(
                 "buildit has a push repository but the loop pod has no push authfile; it pushes nothing"
             );
         }
-        let policy = std::env::temp_dir().join("buildit-policy.toml");
+        let policy = local_socket.map_or_else(
+            || std::env::temp_dir().join("buildit-policy.toml"),
+            |socket| socket.path.with_extension("policy.toml"),
+        );
         std::fs::write(&policy, POLICY).with_context(|| format!("writing {}", policy.display()))?;
         let run = RunSite {
             run_id: &run_id,
             push_authfile: push_authfile.as_deref(),
             arch: NodeArch::host(),
         };
-        Command::new("buildit")
+        let mut child = Command::new("buildit")
             .args(self.args(&run, &policy.to_string_lossy())?)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -195,7 +232,16 @@ impl Buildit<'_> {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        if local_socket.is_some() {
+            child
+                .kill()
+                .context("stopping buildit after its socket timed out")?;
+            child
+                .wait()
+                .context("reaping buildit after its socket timed out")?;
+        }
         let probe = match self.socket {
+            Some(socket) if socket.local_run_id.is_some() => socket.path.display().to_string(),
             Some(socket) => format!("{probe} and {}", socket.path.display()),
             None => probe,
         };
@@ -465,6 +511,45 @@ mod tests {
         );
         let args = buildit(&s).args(&run, "/p").unwrap();
         assert!(!args.iter().any(|a| a.starts_with("--socket")), "{args:?}");
+    }
+
+    #[test]
+    fn concurrent_local_builders_bind_independent_ports_and_wait_for_their_own_socket() {
+        use std::net::TcpListener;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let run = RunSite {
+            run_id: "child",
+            push_authfile: None,
+            arch: None,
+        };
+        let s = site(ISSUER, None);
+        let parent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let probe = parent.local_addr().unwrap().to_string();
+        let open = |id: &str| {
+            let socket = RunSocket {
+                path: dir.path().join(id),
+                workdir: dir.path().to_owned(),
+                local_run_id: Some(id.to_owned()),
+            };
+            let b = Buildit {
+                socket: Some(&socket),
+                ..buildit(&s)
+            };
+            let args = b.args(&run, "/p").unwrap();
+            let bind = &args[args.iter().position(|a| a == "--bind").unwrap() + 1];
+            assert_eq!(bind, "127.0.0.1:0");
+            assert!(args.windows(2).any(|w| w == ["--resource", URL]));
+            let listener = TcpListener::bind(bind).unwrap();
+            assert!(!b.listening(&probe));
+            let unix = UnixListener::bind(&socket.path).unwrap();
+            assert!(b.listening(&probe));
+            (listener, unix)
+        };
+        let (first, _first_socket) = open("parent");
+        let (second, _second_socket) = open("child");
+        assert_ne!(first.local_addr().unwrap(), second.local_addr().unwrap());
     }
 
     #[test]

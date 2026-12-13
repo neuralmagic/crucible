@@ -152,7 +152,7 @@ export default function CodeSurface({
       style={{ height }}
     >
       <Editor
-        path={path}
+        path={monaco.Uri.file(path).toString()}
         language={language}
         value={value}
         theme={theme}

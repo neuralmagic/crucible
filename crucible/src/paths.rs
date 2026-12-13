@@ -72,6 +72,7 @@ impl Paths {
     /// The run's buildit socket: in its state dir, building from its workspace.
     pub fn buildit_socket(&self) -> crate::openshell::buildit::RunSocket {
         crate::openshell::buildit::RunSocket {
+            local_run_id: None,
             path: self.state.join("buildit.sock"),
             workdir: self.workspace.clone(),
         }
