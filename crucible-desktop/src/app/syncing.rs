@@ -8,6 +8,9 @@ use crate::{App, Backend, LOCAL_PACKS, Selection, live, revisions};
 
 impl App {
     pub(crate) fn apply_local(&mut self, snapshot: Snapshot) {
+        for pack in &snapshot.packs {
+            self.logo.local_status(&pack.name, pack.verdict);
+        }
         self.packs = snapshot.packs;
         self.local_error = snapshot.error;
         self.local_report = snapshot.report;
@@ -15,6 +18,10 @@ impl App {
     }
 
     pub(crate) fn apply_live(&mut self, snapshot: live::Snapshot) {
+        self.logo.connection(matches!(
+            &*snapshot.view,
+            LiveView::Ready { stale: None, .. }
+        ));
         self.remote.live = snapshot.view;
         if let (Some(before), Some(after)) = (&self.remote.live_detail, &snapshot.detail) {
             let views = |detail: &live::LiveDetail| -> Vec<_> {

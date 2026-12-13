@@ -36,7 +36,7 @@ pub const GLOW: u32 = 4;
 pub const GRAIN: u32 = 5;
 pub const HALO: u32 = 8;
 
-/// The crucible mark as particle lava. `data`: clicks so far, 1 while a run is live, then the
+/// The crucible mark as particle lava. `data`: reaction revision, 1 while a run is live, then the
 /// slot's screen position in points.
 pub const MOLTEN: u32 = 6;
 /// A CRT tube over the slot's backdrop. `data[0]` is 1 while its beam and hum should move.
@@ -144,7 +144,9 @@ impl Compositor<App> for Gfx {
                 own.push((n as u32, kind));
                 if kind == MOLTEN {
                     lava = Some(molten::Ask {
-                        clicks: i.uv[0],
+                        signal: f.rt.state.logo.signal,
+                        reduced_motion: f.rt.reduced_motion,
+                        size: [f.rt.viewport.0, f.rt.viewport.1],
                         live: i.uv[1] > 0.5,
                         screen: [i.uv[2], i.uv[3]],
                     });

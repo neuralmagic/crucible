@@ -5,7 +5,11 @@
 //! after a click, and when the window moves: the lava lags the vessel, so a move to the right
 //! throws it left.
 
+use crate::logo::{Reaction, Signal};
+
 const G: usize = 96;
+const PARAM_STRIDE: u32 = 256;
+const PARAM_SLOTS: u32 = 184;
 const SCALE: usize = G / 16;
 const PARTICLES: u32 = 8192;
 const ART: [&str; 16] = [
@@ -111,13 +115,17 @@ pub struct Molten {
     gpu: Option<Gpu>,
     rest: f32,
     t: f32,
-    frame: u32,
+    frame: u16,
+    uniform_slot: u32,
+    reaction_at: f32,
+    reaction: Reaction,
     settled: bool,
     awake_until: f32,
-    clicks: f32,
+    signal: Signal,
     /// Window travel (points) since the last step, x then y.
     pending: [f32; 2],
     last_screen: Option<[f32; 2]>,
+    last_size: Option<[f32; 2]>,
     kick_every: f32,
     last_kick: f32,
     rng: Lcg,
@@ -131,11 +139,15 @@ impl Default for Molten {
             rest: PARTICLES as f32 / (melt as f32 * FILL),
             t: 0.0,
             frame: 0,
+            uniform_slot: 0,
+            reaction_at: -10.0,
+            reaction: Reaction::Touch,
             settled: false,
             awake_until: 0.0,
-            clicks: 0.0,
+            signal: Signal::default(),
             pending: [0.0; 2],
             last_screen: None,
+            last_size: None,
             kick_every: 7.0,
             last_kick: 0.0,
             rng: Lcg(0x5eed),
@@ -156,16 +168,17 @@ pub struct Tick {
 pub struct Ask {
     /// A run is live: slosh on its own.
     pub live: bool,
-    /// Clicks so far; a change kicks the lava.
-    pub clicks: f32,
+    pub(crate) signal: Signal,
+    pub reduced_motion: bool,
     /// The slot's top-left on screen, in points, to feel the window move.
     pub screen: [f32; 2],
+    pub size: [f32; 2],
 }
 
 impl Molten {
     /// Whether it needs frames: live work, or a recent click or move.
     pub fn moving(&self, ask: Ask, clock: f32) -> bool {
-        ask.live || clock < self.awake_until
+        !ask.reduced_motion && (ask.live || clock < self.awake_until)
     }
 
     fn build(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Gpu {
@@ -204,7 +217,7 @@ impl Molten {
                 mapped_at_creation: false,
             })
         };
-        let params = uniform("molten params", 64);
+        let params = uniform("molten params", u64::from(PARAM_STRIDE * PARAM_SLOTS));
         let enc = uniform("molten encoding", 16);
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -229,7 +242,15 @@ impl Molten {
         let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("molten compute"),
             entries: &[
-                entry(0, cs, buffer(wgpu::BufferBindingType::Uniform)),
+                entry(
+                    0,
+                    cs,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(64),
+                    },
+                ),
                 entry(1, cs, buffer(rw)),
                 entry(2, cs, buffer(rw)),
                 entry(3, cs, buffer(ro)),
@@ -267,7 +288,14 @@ impl Molten {
             label: Some("molten compute"),
             layout: &compute_layout,
             entries: &[
-                whole(&params, 0),
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &params,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(64),
+                    }),
+                },
                 whole(&parts, 1),
                 whole(&dens, 2),
                 whole(&mask_buf, 3),
@@ -300,6 +328,7 @@ impl Molten {
         queue: &wgpu::Queue,
         dt: f32,
         kick: [f32; 2],
+        energy: f32,
     ) {
         self.t += dt;
         let params = [
@@ -315,22 +344,24 @@ impl Molten {
             kick[1],
             1.0,
             PARTICLES as f32,
-            self.frame as f32,
+            f32::from(self.frame),
             FLECK,
-            0.0,
-            0.0,
+            self.reaction.shader(),
+            energy,
         ];
-        self.frame += 1;
+        self.frame = self.frame.wrapping_add(1);
         let Some(gpu) = &self.gpu else {
             return;
         };
-        queue.write_buffer(&gpu.params, 0, &f32s(&params));
+        let offset = self.uniform_slot * PARAM_STRIDE;
+        queue.write_buffer(&gpu.params, u64::from(offset), &f32s(&params));
+        self.uniform_slot += 1;
         let groups = |n: u32| n.div_ceil(64);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("molten step"),
             timestamp_writes: None,
         });
-        pass.set_bind_group(0, &gpu.compute, &[]);
+        pass.set_bind_group(0, &gpu.compute, &[offset]);
         pass.set_pipeline(&gpu.clear);
         pass.dispatch_workgroups(groups((G * G) as u32), 1, 1);
         pass.set_pipeline(&gpu.splat);
@@ -347,7 +378,11 @@ impl Molten {
             label: Some("molten shade"),
             timestamp_writes: None,
         });
-        pass.set_bind_group(0, &gpu.compute, &[]);
+        pass.set_bind_group(
+            0,
+            &gpu.compute,
+            &[self.uniform_slot.saturating_sub(1) * PARAM_STRIDE],
+        );
         pass.set_pipeline(&gpu.shade);
         pass.dispatch_workgroups((G / 8) as u32, (G / 8) as u32, 1);
     }
@@ -362,6 +397,7 @@ impl Molten {
         tick: Tick,
     ) {
         let Tick { clock, dt, linear } = tick;
+        self.uniform_slot = 0;
         if self.gpu.is_none() {
             self.gpu = Some(self.build(device, queue));
         }
@@ -372,20 +408,61 @@ impl Molten {
                 &f32s(&[f32::from(u8::from(linear)), 0.0, 0.0, 0.0]),
             );
         }
+        let changed = ask.signal != self.signal;
+        let kick = self.respond(ask, clock);
+        let energy = if ask.reduced_motion {
+            if self.signal.revision == 0 { 0.0 } else { 0.45 }
+        } else {
+            (1.0 - (clock - self.reaction_at) / 2.8).clamp(0.0, 1.0)
+        };
         if !self.settled {
             for _ in 0..180 {
-                self.step(encoder, queue, 1.0 / 120.0, [0.0; 2]);
+                self.step(encoder, queue, 1.0 / 120.0, [0.0; 2], energy);
             }
             self.settled = true;
             self.shade(encoder);
         }
+        if ask.reduced_motion {
+            if changed {
+                self.step(encoder, queue, 0.0, [0.0; 2], energy);
+                self.shade(encoder);
+            }
+            return;
+        }
+        if !self.moving(ask, clock) && kick == [0.0; 2] {
+            return;
+        }
+        let dt = dt.clamp(0.0, 0.04);
+        for step in 0..3 {
+            self.step(
+                encoder,
+                queue,
+                dt / 3.0,
+                if step == 0 { kick } else { [0.0; 2] },
+                energy,
+            );
+        }
+        self.shade(encoder);
+    }
 
-        let mut kick = [0.0f32; 2];
-        if ask.clicks != self.clicks {
-            let side = if self.rng.next() < 0.5 { -1.0 } else { 1.0 };
-            kick[0] += side * KICK;
-            self.clicks = ask.clicks;
-            self.awake_until = clock + AWAKE;
+    fn respond(&mut self, ask: Ask, clock: f32) -> [f32; 2] {
+        let mut kick = [0.0; 2];
+        if ask.signal != self.signal {
+            self.signal = ask.signal;
+            if ask.signal.reaction != Reaction::Hover || clock >= self.awake_until {
+                self.reaction = ask.signal.reaction;
+                self.reaction_at = clock;
+                let side = if self.rng.next() < 0.5 { -1.0 } else { 1.0 };
+                kick = match self.reaction {
+                    Reaction::Launch => [side * KICK * 0.5, -KICK * 1.1],
+                    Reaction::Success => [side * KICK * 0.3, -KICK * 0.4],
+                    Reaction::Failure => [side * KICK * 0.7, 0.0],
+                    Reaction::Reconnect | Reaction::Hover => [side * KICK * 0.2, -KICK * 0.2],
+                    Reaction::Overflow => [side * KICK * 1.5, -KICK * 2.0],
+                    Reaction::Touch => [side * KICK, -KICK * 0.4],
+                };
+                self.awake_until = clock + AWAKE;
+            }
         }
         if let Some(last) = self.last_screen {
             let moved = [ask.screen[0] - last[0], ask.screen[1] - last[1]];
@@ -396,30 +473,29 @@ impl Molten {
             }
         }
         self.last_screen = Some(ask.screen);
+        if let Some(last) = self.last_size {
+            let delta = [ask.size[0] - last[0], ask.size[1] - last[1]];
+            if delta[0].abs() + delta[1].abs() > 0.5 {
+                self.pending[0] += delta[0] * 0.25;
+                self.pending[1] += delta[1] * 0.25;
+                self.awake_until = clock + AWAKE;
+            }
+        }
+        self.last_size = Some(ask.size);
         // The vessel moved; the lava stays put, so it moves the other way inside it.
         for (k, p) in kick.iter_mut().zip(self.pending) {
             *k += (-p * INERTIA).clamp(-MAX_IMPULSE, MAX_IMPULSE);
         }
         self.pending = [0.0; 2];
-
-        if !self.moving(ask, clock) && kick == [0.0; 2] {
-            return;
+        if ask.reduced_motion {
+            self.awake_until = clock;
+            return [0.0; 2];
         }
         if ask.live && self.t - self.last_kick > self.kick_every {
             self.last_kick = self.t;
             kick[0] += if self.rng.next() < 0.5 { -KICK } else { KICK };
         }
-        let dt = dt.clamp(0.0, 0.04);
-        const SUB: usize = 3;
-        for s in 0..SUB {
-            self.step(
-                encoder,
-                queue,
-                dt / SUB as f32,
-                if s == 0 { kick } else { [0.0; 2] },
-            );
-        }
-        self.shade(encoder);
+        kick
     }
 
     /// Draws the shaded grid into the slot's device-pixel rect, inside the open UI pass.
@@ -490,5 +566,47 @@ mod tests {
         assert_eq!(at(G / 2, G / 2), 4);
         let melt = mask.iter().filter(|m| **m == 4).count();
         assert_eq!(melt, (8 * 4 + 6 + 4) * 36);
+    }
+    #[test]
+    fn moving_and_resizing_the_window_push_the_lava_and_then_settle() {
+        use crate::gfx::molten::{Ask, Molten};
+        let mut molten = Molten::default();
+        let mut ask = Ask {
+            screen: [10.0, 10.0],
+            size: [1000.0, 700.0],
+            ..Ask::default()
+        };
+        assert_eq!(molten.respond(ask, 0.0), [0.0; 2]);
+        ask.screen[0] += 20.0;
+        let kick = molten.respond(ask, 1.0);
+        assert!(kick[0] < 0.0);
+        ask.screen[0] -= 40.0;
+        assert!(molten.respond(ask, 1.1)[0] > 0.0);
+        ask.size[1] += 30.0;
+        assert!(molten.respond(ask, 1.2)[1] < 0.0);
+        assert!(molten.moving(ask, 1.2));
+        assert!(!molten.moving(ask, 6.0));
+    }
+
+    #[test]
+    fn reduced_motion_keeps_event_colors_without_impulses_or_repeated_frames() {
+        use crate::gfx::molten::{Ask, Molten};
+        use crate::logo::{Reaction, Signal};
+        let mut molten = Molten::default();
+        let mut ask = Ask {
+            reduced_motion: true,
+            live: true,
+            ..Ask::default()
+        };
+        molten.respond(ask, 0.0);
+        ask.signal = Signal {
+            revision: 1,
+            reaction: Reaction::Launch,
+        };
+        ask.screen = [300.0, 400.0];
+        ask.size = [1200.0, 800.0];
+        assert_eq!(molten.respond(ask, 1.0), [0.0; 2]);
+        assert_eq!(molten.reaction, Reaction::Launch);
+        assert!(!molten.moving(ask, 1.0));
     }
 }

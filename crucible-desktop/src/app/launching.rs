@@ -38,6 +38,7 @@ impl App {
         let seen = self.remote.notified;
         for done in finished.iter().filter(|done| done.seq > seen) {
             self.remote.notified = done.seq;
+            self.logo.finished(&done.key, &done.status);
             let looking = notify::app_focused()
                 && self
                     .selected_live()
@@ -285,13 +286,15 @@ impl App {
                 Ok(key) => {
                     self.remote.launcher = None;
                     self.backend = Backend::Controller;
-                    self.ignition.launched(launched.playbook.clone());
+                    self.logo.form_launched(launched.playbook.clone());
+                    self.logo.launched(key.clone());
                     self.select(Selection::Live {
                         playbook: launched.playbook,
                         launch: Some(key),
                     });
                 }
                 Err(error) => {
+                    self.logo.react(crate::logo::Reaction::Failure);
                     if let Some(launcher) = &mut self.remote.launcher {
                         launcher.stage = Stage::Ready;
                         launcher.refusal = Some(form::Refusal::from(error.as_str()).0);
@@ -389,6 +392,7 @@ impl App {
         if pack.verdict != Verdict::Running {
             let name = pack.name.clone();
             self.local.launch(&name, MAX_TIME);
+            self.logo.launch_local(name);
         }
     }
 }
