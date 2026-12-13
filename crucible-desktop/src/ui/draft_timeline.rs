@@ -40,7 +40,7 @@ pub(crate) fn view(app: &App, p: &Paint) -> El {
                                     }
                                     tx.scroll_into_view_in(
                                         "timeline-map",
-                                        format!("timeline-commit-{target}"),
+                                        format!("timeline-branch-{name}"),
                                     );
                                 })
                                 .build(p.k)
@@ -239,7 +239,7 @@ fn subway(graph: &Graph, stations: &[Station<'_>], selected: Option<&str>, p: &P
                         if app.remote.library.timeline.selected.as_deref() != Some(&target) {
                             app.pick_timeline_commit(&target);
                         }
-                        tx.scroll_into_view_in("timeline-map", format!("timeline-commit-{target}"));
+                        tx.scroll_into_view_in("timeline-map", format!("timeline-branch-{name}"));
                     })
                     .child(text(branch.name.clone()).font(p.k.ty.small).color(color)),
             );
