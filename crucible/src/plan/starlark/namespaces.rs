@@ -1,16 +1,29 @@
-use std::fmt::{self, Display};
-
-use allocative::Allocative;
-use starlark::environment::GlobalsBuilder;
-use starlark::eval::{Arguments, Evaluator};
-use starlark::starlark_simple_value;
-use starlark::values::tuple::UnpackTuple;
-use starlark::values::{NoSerialize, ProvidesStaticType, StarlarkValue, Value, starlark_value};
 use starlark_syntax::syntax::ast::Expr;
 
-use crate::plan::starlark::globals;
-use crate::plan::starlark::reference::Lane;
 use crate::plan::workflow::WorkflowType;
+
+/// Which lanes see a constructor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    /// Every workflow type, playbooks included.
+    Common,
+    /// The scored types (`autoresearch` and `custom`) only.
+    Scored,
+    /// The types that may branch on a typed decision (`playbook` and `custom`).
+    Routed,
+    Playbook,
+}
+
+impl Lane {
+    pub fn includes(self, workflow: WorkflowType) -> bool {
+        match self {
+            Lane::Common => true,
+            Lane::Scored => workflow != WorkflowType::Playbook,
+            Lane::Routed => workflow != WorkflowType::Autoresearch,
+            Lane::Playbook => workflow == WorkflowType::Playbook,
+        }
+    }
+}
 
 pub struct Alias {
     pub name: &'static str,
@@ -230,56 +243,6 @@ pub fn callee(expression: &Expr) -> Option<String> {
                 .then_some(name)
         }
         _ => None,
-    }
-}
-
-pub(crate) fn register(builder: &mut GlobalsBuilder, lane: WorkflowType) {
-    for namespace in ["task", "pack", "scored", "bound"] {
-        if !ALIASES
-            .iter()
-            .any(|alias| alias.namespace == namespace && alias.lane.includes(lane))
-        {
-            continue;
-        }
-        builder.namespace(namespace, |builder| {
-            for alias in ALIASES
-                .iter()
-                .filter(|alias| alias.namespace == namespace && alias.lane.includes(lane))
-            {
-                builder.set(alias.member, Constructor(alias.function));
-            }
-        });
-    }
-}
-
-#[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
-struct Constructor(&'static str);
-
-starlark_simple_value!(Constructor);
-
-impl Display for Constructor {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
-    }
-}
-
-#[starlark_value(type = "workflow_constructor")]
-impl<'v> StarlarkValue<'v> for Constructor {
-    fn invoke(
-        &self,
-        _me: Value<'v>,
-        args: &Arguments<'v, '_>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<Value<'v>> {
-        let positional = UnpackTuple {
-            items: args.positions(eval.heap())?.collect(),
-        };
-        let named = args
-            .names_map()?
-            .into_iter()
-            .map(|(name, value)| (name.as_str().to_owned(), value))
-            .collect();
-        globals::dispatch(self.0, positional, named, eval)
     }
 }
 

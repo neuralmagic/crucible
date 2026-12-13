@@ -12,32 +12,10 @@ use crate::plan::attempt::DeclaredStatus;
 use crate::plan::ir::KEPT_INPUT;
 use crate::plan::ir::{HISTORY_INPUT, ITEM_INPUT, OUTCOME_INPUT, PARAMS_INPUT, REVISION_INPUT};
 use crate::plan::ir::{MAX_REPAIR_CEILING, MAX_ROUNDS_CEILING};
-use crate::plan::workflow::WorkflowType;
 use crucible_contract::decision::MAX_DYNAMIC_OPTIONS;
 use crucible_contract::history::MAX_HISTORY_DEPTH;
 
-/// Which lanes see a constructor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Lane {
-    /// Every workflow type, playbooks included.
-    Common,
-    /// The scored types (`autoresearch` and `custom`) only.
-    Scored,
-    /// The types that may branch on a typed decision (`playbook` and `custom`).
-    Routed,
-    Playbook,
-}
-
-impl Lane {
-    pub fn includes(self, workflow: WorkflowType) -> bool {
-        match self {
-            Lane::Common => true,
-            Lane::Scored => workflow != WorkflowType::Playbook,
-            Lane::Routed => workflow != WorkflowType::Autoresearch,
-            Lane::Playbook => workflow == WorkflowType::Playbook,
-        }
-    }
-}
+pub use crate::plan::starlark::namespaces::Lane;
 
 pub struct Kwarg {
     pub name: &'static str,

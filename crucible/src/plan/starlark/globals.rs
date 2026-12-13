@@ -3,17 +3,22 @@
 //! Every constructor takes `*args, **kwargs` and marshals into the shared argument tables, so the
 //! argument diagnostics stay the compiler's own rather than starlark's parameter-signature ones.
 
+use allocative::Allocative;
 use std::collections::BTreeMap;
+use std::fmt::{self, Display};
 
 use starlark::collections::SmallMap;
 use starlark::environment::GlobalsBuilder;
-use starlark::eval::Evaluator;
+use starlark::eval::{Arguments, Evaluator};
 use starlark::starlark_module;
+use starlark::starlark_simple_value;
 use starlark::values::dict::DictRef;
 use starlark::values::float::StarlarkFloat;
 use starlark::values::list::{AllocList, ListRef};
 use starlark::values::tuple::{TupleRef, UnpackTuple};
-use starlark::values::{Heap, Value, ValueLike};
+use starlark::values::{
+    Heap, NoSerialize, ProvidesStaticType, StarlarkValue, Value, ValueLike, starlark_value,
+};
 use starlark_syntax::codemap::FileSpan;
 
 use crate::plan::ir::TaskName;
@@ -21,13 +26,13 @@ use crate::plan::starlark::call::{BudgetValue, EnumValue, ItemValue, ParamRefVal
 use crate::plan::starlark::ctor::{assemble, constructor, validated};
 use crate::plan::starlark::error::{CompileError, MAX_NESTING_DEPTH};
 use crate::plan::starlark::state::{self as dsl, StateMissing};
-use crate::plan::starlark::targets;
 use crate::plan::starlark::values::{
     AnswerRefValue, BoundValue, BrokenTask, CONVERTED, CallFileValue, DeciderValue, EachValue,
     ExternalText, LoopValue, OptionalValue, OthersValue, OutputRefValue, PoisonValue,
     QuestionValue, SchemaValue, SendBackValue, SessionValue, TaskDefaultsValue, TaskValue,
     WhenValue, WorkflowValue,
 };
+use crate::plan::starlark::{namespaces, targets};
 use crate::plan::workflow::{WorkflowCfg, WorkflowType};
 
 /// Constructors that historically took one positional argument. Everything else is named-only.
@@ -959,5 +964,55 @@ fn alloc_at<'v>(heap: Heap<'v>, value: dsl::Value, depth: usize) -> Value<'v> {
         dsl::Value::Budget(budget) => heap.alloc(BudgetValue(budget)),
         dsl::Value::Target(built) => heap.alloc(TargetValue(built)),
         dsl::Value::Poison => heap.alloc(PoisonValue),
+    }
+}
+
+pub(crate) fn register_namespaces(builder: &mut GlobalsBuilder, lane: WorkflowType) {
+    for namespace in ["task", "pack", "scored", "bound"] {
+        if !namespaces::ALIASES
+            .iter()
+            .any(|alias| alias.namespace == namespace && alias.lane.includes(lane))
+        {
+            continue;
+        }
+        builder.namespace(namespace, |builder| {
+            for alias in namespaces::ALIASES
+                .iter()
+                .filter(|alias| alias.namespace == namespace && alias.lane.includes(lane))
+            {
+                builder.set(alias.member, Constructor(alias.function));
+            }
+        });
+    }
+}
+
+#[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
+struct Constructor(&'static str);
+
+starlark_simple_value!(Constructor);
+
+impl Display for Constructor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+#[starlark_value(type = "workflow_constructor")]
+impl<'v> StarlarkValue<'v> for Constructor {
+    fn invoke(
+        &self,
+        _me: Value<'v>,
+        args: &Arguments<'v, '_>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        let positional = UnpackTuple {
+            items: args.positions(eval.heap())?.collect(),
+        };
+        let named = args
+            .names_map()?
+            .into_iter()
+            .map(|(name, value)| (name.as_str().to_owned(), value))
+            .collect();
+        dispatch(self.0, positional, named, eval)
     }
 }

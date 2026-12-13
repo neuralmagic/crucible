@@ -847,7 +847,7 @@ fn catching_panics<T>(evaluate: impl FnOnce() -> T) -> Result<T> {
 /// compiles and fails validation later.
 pub fn lane_globals(lane: WorkflowType) -> Globals {
     let mut builder = GlobalsBuilder::standard().with(globals::common);
-    namespaces::register(&mut builder, lane);
+    globals::register_namespaces(&mut builder, lane);
     match lane {
         WorkflowType::Playbook => builder
             .with(globals::routed)
