@@ -671,6 +671,12 @@ pub fn run() {
             ("logo-launch", |app: &mut App| {
                 app.logo.react(logo::Reaction::Launch)
             }),
+            ("logo-form-success", |app: &mut App| {
+                if let Ok(playbook) = std::env::var("CRUCIBLE_LIVE_SCENE") {
+                    app.logo.react(logo::Reaction::Launch);
+                    app.logo.form_launched(playbook);
+                }
+            }),
             ("logo-success", |app: &mut App| {
                 app.logo.react(logo::Reaction::Success)
             }),

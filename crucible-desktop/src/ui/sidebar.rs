@@ -832,7 +832,7 @@ fn lava_status(status: RowStatus, key: &str, app: &App, p: &Paint) -> RowStatus 
             .children(
                 app.logo
                     .fire(key)
-                    .map(|age| burning_icon(age, p.reduced_motion)),
+                    .map(|fire| burning_icon(&fire, p.reduced_motion)),
             ),
     )
 }
@@ -844,9 +844,9 @@ fn spill(flight: &crate::logo::Spill, origin: [f32; 2]) -> El {
         .h_full()
         .clip_soft(0.0)
         .a11y_hidden()
-        .children((0u16..12).filter_map(|i| {
+        .children((0u16..flight.kind.drops()).filter_map(|i| {
             let [x, y] = flight.drop(f32::from(i) * 0.035)?;
-            let side = if i == 0 { 9.0 } else { 5.0 };
+            let side = if i == 0 { 9.0 } else { 5.0 } * flight.kind.strength();
             Some(
                 el().key(format!("lava-drop-{i}"))
                     .absolute(x - origin[0] - side / 2.0, y - origin[1] - side / 2.0)
@@ -861,8 +861,10 @@ fn spill(flight: &crate::logo::Spill, origin: [f32; 2]) -> El {
         }))
 }
 
-fn burning_icon(age: f32, reduced: bool) -> El {
-    let fade = ((3.85 - age) / 1.1).clamp(0.0, 1.0);
+fn burning_icon(fire: &crate::logo::Fire, reduced: bool) -> El {
+    let age = fire.age;
+    let strength = fire.kind.strength();
+    let fade = ((fire.kind.duration() - fire.kind.flight() - age) / 1.1).clamp(0.0, 1.0);
     let heat = crate::ui::theme::hex("#FF791F");
     let mut fire = el()
         .key("lava-icon-fire")
@@ -896,7 +898,7 @@ fn burning_icon(age: f32, reduced: bool) -> El {
     );
     fire.children((0u16..7).map(|i| {
         let phase = age * 11.0 + f32::from(i) * 2.3;
-        let height = 10.0 + (phase.sin() + 1.0) * 4.0 + if i == 3 { 8.0 } else { 0.0 };
+        let height = (10.0 + (phase.sin() + 1.0) * 4.0 + if i == 3 { 8.0 } else { 0.0 }) * strength;
         let x = f32::from(i) * 3.0 - 4.0;
         el().key(format!("icon-flame-{i}"))
             .absolute(x, 9.0 - height)

@@ -286,7 +286,7 @@ impl App {
                 Ok(key) => {
                     self.remote.launcher = None;
                     self.backend = Backend::Controller;
-                    self.ignition.launched(launched.playbook.clone());
+                    self.logo.form_launched(launched.playbook.clone());
                     self.logo.launched(key.clone());
                     self.select(Selection::Live {
                         playbook: launched.playbook,

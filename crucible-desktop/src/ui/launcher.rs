@@ -178,6 +178,7 @@ pub(crate) fn sheet(app: &App, p: &Paint, layer: &mut Vec<El>) {
         })
         .scroll_edge_fade(8.0)
         .child(body);
+    let overlay_start = layer.len();
     Dialog::new("launcher", title)
         .open(true)
         .fit()
@@ -215,6 +216,16 @@ pub(crate) fn sheet(app: &App, p: &Paint, layer: &mut Vec<El>) {
                 .child(launch.build(p.k).key("launcher-send")),
         )
         .build(p.k, layer);
+    let motion = rune::SpringPair::new(rune::Spring::new(0.18, 0.0), rune::Spring::new(0.14, 0.0));
+    for (index, overlay) in layer[overlay_start..].iter_mut().enumerate() {
+        let fade = rune::Transition::opacity();
+        let transition = if index == 0 {
+            fade
+        } else {
+            fade.combined(rune::Transition::scale(0.98))
+        };
+        *overlay = std::mem::replace(overlay, el()).transition(transition.springs(motion));
+    }
 }
 
 fn problem(message: &str, p: &Paint) -> El {

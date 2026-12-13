@@ -215,7 +215,8 @@ pub(crate) fn setup(app: &mut App, waker: Waker) {
 /// loop once per finished snapshot.
 pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = app.ignition.tick(clock);
-    if app.logo.spilling() {
+    changed |= app.logo.tick(clock);
+    if app.logo.active() {
         let keys = match app.backend {
             crate::Backend::Controller => app
                 .visible_playbooks()
@@ -226,7 +227,6 @@ pub(crate) fn poll(app: &mut App, clock: f64, tx: &mut Tx) -> bool {
         };
         changed |= app.logo.retain(&keys);
     }
-    changed |= app.logo.tick(clock);
     if app.afterglows.tick(clock) {
         tx.animated();
         changed = true;
