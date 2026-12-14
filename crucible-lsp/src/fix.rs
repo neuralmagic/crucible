@@ -25,10 +25,6 @@ pub fn rewrites(
         .iter()
         .filter(|call| {
             reference.function(&call.callee).is_some()
-                && (edition != Some(crucible::manifest::edition::Edition::Three)
-                    || ["task", "route", "bound"]
-                        .iter()
-                        .all(|namespace| index.resolve(namespace, call.span.start).is_none()))
                 && index
                     .resolve(
                         crucible::plan::starlark::namespaces::root(&call.callee),
@@ -43,14 +39,19 @@ pub fn rewrites(
                 edition,
             };
             [
-                site.fanout(),
-                site.revise(),
-                site.bound(),
-                site.when(),
-                site.decider(),
+                (Some("task"), site.fanout()),
+                (Some("task"), site.revise()),
+                (Some("bound"), site.bound()),
+                (None, site.when()),
+                (Some("route"), site.decider()),
             ]
             .into_iter()
-            .flatten()
+            .filter(|(namespace, _)| {
+                edition != Some(crucible::manifest::edition::Edition::Three)
+                    || namespace
+                        .is_none_or(|namespace| index.resolve(namespace, call.span.start).is_none())
+            })
+            .filter_map(|(_, rewrite)| rewrite)
             .chain(site.implied(index))
         })
         .collect()
@@ -583,5 +584,23 @@ workflow(type = "playbook", tasks = [scan, author, gate, a, b, c, fan, review, a
         )
         .unwrap();
         assert_eq!(previous.canonical_json, modern.canonical_json);
+    }
+
+    #[test]
+    fn an_unrelated_namespace_binding_does_not_suppress_a_quick_fix() {
+        let source =
+            "bound = 0.5\ntask.Command(\"b\", run = \"true\", revise = a, max_rounds = 2)\n";
+        let module = parse(source, std::path::Path::new("workflow.star")).unwrap();
+        let fixes = rewrites(
+            &Index::build(&module),
+            source,
+            &Reference::new(),
+            Some(crucible::manifest::edition::Edition::Three),
+        );
+        assert!(
+            fixes
+                .iter()
+                .any(|fix| apply(source, fix).contains("task.SendBack"))
+        );
     }
 }

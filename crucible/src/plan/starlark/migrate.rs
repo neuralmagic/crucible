@@ -65,6 +65,8 @@ struct CallSite {
     callee: String,
     written: String,
     callee_span: Range<usize>,
+    span: Span,
+    shadowed: std::sync::Arc<BTreeSet<String>>,
     dynamic: bool,
     args: Vec<CallArg>,
 }
@@ -172,6 +174,8 @@ fn collect_expr(expr: &AstExpr, out: &mut Collected) {
                     callee: namespaces::canonical(&name).to_owned(),
                     written: name,
                     callee_span: byte_range(callee.span),
+                    span: callee.span,
+                    shadowed: Default::default(),
                     dynamic: args
                         .args
                         .iter()
@@ -745,17 +749,19 @@ fn next_edit(source: &str, filename: &Path) -> Result<Option<Edit>, MigrateError
     let facts = combinators::Facts::build(&module);
     let mut collected = Collected::default();
     collect_stmt(module.statement(), &mut collected);
+    let bindings = crate::plan::starlark::bindings::Bindings::build(&module);
+    for call in &mut collected.calls {
+        call.shadowed = bindings.at(call.span);
+    }
     for call in &collected.calls {
-        if !is_dsl_task(&call.callee)
-            || collected.shadowed.contains(namespaces::root(&call.written))
-        {
+        if !is_dsl_task(&call.callee) || call.shadowed.contains(namespaces::root(&call.written)) {
             continue;
         }
         let site = Site {
             call,
             source,
             routes: &collected.routes,
-            shadowed: &collected.shadowed,
+            shadowed: &call.shadowed,
             facts: &facts,
         };
         if let Some(edit) = site.next_edit() {
@@ -821,16 +827,20 @@ pub fn migrate_namespaced(source: &str, filename: &Path) -> Result<Migration, Mi
     let facts = combinators::Facts::build(&module);
     let mut collected = Collected::default();
     collect_stmt(module.statement(), &mut collected);
+    let bindings = crate::plan::starlark::bindings::Bindings::build(&module);
+    for call in &mut collected.calls {
+        call.shadowed = bindings.at(call.span);
+    }
     let mut edits = Vec::new();
     for call in &collected.calls {
-        if call.written != call.callee || collected.shadowed.contains(&call.callee) {
+        if call.written != call.callee || call.shadowed.contains(&call.callee) {
             continue;
         }
         let site = Site {
             call,
             source: &migration.source,
             routes: &collected.routes,
-            shadowed: &collected.shadowed,
+            shadowed: &call.shadowed,
             facts: &facts,
         };
         let workflow_type = if call.callee == "workflow" {
@@ -858,7 +868,7 @@ pub fn migrate_namespaced(source: &str, filename: &Path) -> Result<Migration, Mi
         }) else {
             continue;
         };
-        if collected.shadowed.contains(alias.namespace) {
+        if call.shadowed.contains(alias.namespace) {
             continue;
         }
         if workflow_type.is_some()
@@ -898,28 +908,31 @@ pub fn migrate_edition_three(source: &str, filename: &Path) -> Result<Migration,
     .map_err(parse_error)?;
     let mut collected = Collected::default();
     collect_stmt(module.statement(), &mut collected);
+    let bindings = crate::plan::starlark::bindings::Bindings::build(&module);
+    for call in &mut collected.calls {
+        call.shadowed = bindings.at(call.span);
+    }
+    let mut edits = Vec::new();
     for (flat, qualified) in [("optional", "task.Optional"), ("each", "task.Each")] {
-        if !collected.shadowed.contains(flat) && !collected.shadowed.contains("task") {
-            let edits: Vec<_> = collected
-                .calls
-                .iter()
-                .filter(|call| call.written == flat)
-                .map(|call| (call.callee_span.clone(), qualified.to_owned()))
-                .collect();
-            if !edits.is_empty() {
+        for call in &collected.calls {
+            if call.written == flat
+                && !call.shadowed.contains(flat)
+                && !call.shadowed.contains("task")
+            {
+                edits.push((call.callee_span.clone(), qualified.to_owned()));
                 migration
                     .changes
                     .push(format!("{flat}(...) → {qualified}(...)"));
             }
-            migration.source = apply_edit(
-                &migration.source,
-                &Edit {
-                    title: String::new(),
-                    edits,
-                },
-            );
         }
     }
+    migration.source = apply_edit(
+        &migration.source,
+        &Edit {
+            title: String::new(),
+            edits,
+        },
+    );
     Ok(migration)
 }
 
@@ -944,6 +957,7 @@ pub(crate) fn validate_migration_arguments(
         node: Visit<'a, AstNoPayload>,
         module: &AstModule,
         collected: &Collected,
+        bindings: &crate::plan::starlark::bindings::Bindings,
         error: &mut Option<CompileError>,
     ) {
         if error.is_some() {
@@ -965,12 +979,24 @@ pub(crate) fn validate_migration_arguments(
                 }
                 _ => namespaces::callee(&expression.node)
                     .filter(|name| {
-                        !collected.shadowed.contains(namespaces::root(name))
-                            && namespaces::ALIASES.iter().any(|alias| alias.name == name)
-                            && !collected
-                                .calls
-                                .iter()
-                                .any(|call| call.callee_span == byte_range(expression.span))
+                        !bindings
+                            .at(expression.span)
+                            .contains(namespaces::root(name))
+                            && (namespaces::ALIASES.iter().any(|alias| alias.name == name)
+                                || [
+                                    "task", "pack", "scored", "bound", "route", "report",
+                                    "workflow",
+                                ]
+                                .contains(&name.as_str()))
+                            && !collected.calls.iter().any(|call| {
+                                call.callee_span == byte_range(expression.span)
+                                    || (call.callee_span.start == byte_range(expression.span).start
+                                        && call.callee_span.end > byte_range(expression.span).end
+                                        && call.written.starts_with(&format!("{name}."))
+                                        && namespaces::ALIASES
+                                            .iter()
+                                            .any(|alias| alias.name == call.written))
+                            })
                     })
                     .map(|name| {
                         (
@@ -991,18 +1017,21 @@ pub(crate) fn validate_migration_arguments(
                 return;
             }
         }
-        node.visit_children(|child| visit(child, module, collected, error));
+        node.visit_children(|child| visit(child, module, collected, bindings, error));
     }
     let mut collected = Collected::default();
     collect_stmt(module.statement(), &mut collected);
+    let bindings = crate::plan::starlark::bindings::Bindings::build(module);
+    for call in &mut collected.calls {
+        call.shadowed = bindings.at(call.span);
+    }
     for call in &collected.calls {
-        if call.callee == "report" && !collected.shadowed.contains(namespaces::root(&call.written))
-        {
+        if call.callee == "report" && !call.shadowed.contains(namespaces::root(&call.written)) {
             for argument in &call.args {
                 if let Some((name, range)) = &argument.name
                     && name == "destination"
                     && !(matches!(&argument.value.node, Expr::Call(function, _) if namespaces::callee(&function.node).as_deref() == Some("report.Slack"))
-                        && !collected.shadowed.contains("report"))
+                        && !call.shadowed.contains("report"))
                 {
                     return Err(CompileError::At {
                         at: module.codemap().file_span(source_span(range)?),
@@ -1020,6 +1049,7 @@ pub(crate) fn validate_migration_arguments(
         Visit::Stmt(module.statement()),
         module,
         &collected,
+        &bindings,
         &mut error,
     );
     match error {
@@ -1035,8 +1065,12 @@ pub(crate) fn validate_edition_three(
     use crate::plan::starlark::error::CompileError;
     let mut collected = Collected::default();
     collect_stmt(module.statement(), &mut collected);
+    let bindings = crate::plan::starlark::bindings::Bindings::build(module);
+    for call in &mut collected.calls {
+        call.shadowed = bindings.at(call.span);
+    }
     for call in &collected.calls {
-        if collected.shadowed.contains(namespaces::root(&call.written)) {
+        if call.shadowed.contains(namespaces::root(&call.written)) {
             continue;
         }
         let error = if call.written == call.callee {
@@ -1097,12 +1131,17 @@ fn migrate_surface(mut migration: Migration, filename: &Path) -> Result<Migratio
     .map_err(parse_error)?;
     let mut collected = Collected::default();
     collect_stmt(module.statement(), &mut collected);
+    let bindings = crate::plan::starlark::bindings::Bindings::build(&module);
+    for call in &mut collected.calls {
+        call.shadowed = bindings.at(call.span);
+    }
     let mut edits = Vec::new();
-    if !collected.shadowed.contains("report") {
+    {
         for call in &collected.calls {
             if call.callee != "report"
+                || call.shadowed.contains("report")
                 || call.dynamic
-                || collected.shadowed.contains(namespaces::root(&call.written))
+                || call.shadowed.contains(namespaces::root(&call.written))
             {
                 continue;
             }
@@ -1135,13 +1174,10 @@ fn migrate_surface(mut migration: Migration, filename: &Path) -> Result<Migratio
     let mut imports = Vec::new();
     for helper in namespaces::CALL_HELPERS {
         let function = helper.target.function();
-        if collected.shadowed.contains(function) {
-            continue;
-        }
         let calls: Vec<_> = collected
             .calls
             .iter()
-            .filter(|call| call.written == function)
+            .filter(|call| call.written == function && !call.shadowed.contains(function))
             .collect();
         if calls.is_empty() {
             continue;
@@ -1213,12 +1249,16 @@ fn migrate_methods(mut migration: Migration, filename: &Path) -> Result<Migratio
     let facts = combinators::Facts::build(&module);
     let mut collected = Collected::default();
     collect_stmt(module.statement(), &mut collected);
+    let bindings = crate::plan::starlark::bindings::Bindings::build(&module);
+    for call in &mut collected.calls {
+        call.shadowed = bindings.at(call.span);
+    }
     let mut edits = Vec::new();
     for call in &collected.calls {
         let Some(method) = combinators::Method::named(&call.written) else {
             continue;
         };
-        if call.dynamic || collected.shadowed.contains(&call.written) {
+        if call.dynamic || call.shadowed.contains(&call.written) {
             continue;
         }
         let receiver =
@@ -1243,7 +1283,7 @@ fn migrate_methods(mut migration: Migration, filename: &Path) -> Result<Migratio
             call,
             source: &migration.source,
             routes: &collected.routes,
-            shadowed: &collected.shadowed,
+            shadowed: &call.shadowed,
             facts: &facts,
         };
         if site.text(receiver).contains(['#', '\n', '\r']) {
@@ -1496,5 +1536,87 @@ workflow(type = "playbook", tasks = [scan, fan])
         assert!(migrate_namespaced_and_verify(source, &file, dir.path()).is_ok());
         let source = format!("\"\"\"contract\"\"\"; {source}");
         assert!(migrate_namespaced_and_verify(&source, &file, dir.path()).is_ok());
+    }
+
+    #[test]
+    fn edition_three_fallback_edits_share_offsets_and_preserve_unicode() {
+        let source = "read = task.Command(\"read\", run = \"true\", emits = {\"ready\": \"boolean\"})\ngate = task.Route(\"gate\", decider = route.Output(read), questions = {\"ready\": route.Noul(ask = \"ready?\", drop = [\"no\", \"uncertain\"])})\na = command(\"a\", run = \"true\", when = gate.ready.any_of(\"yes\"), emits = [\"optional\"])\nb = command(\"b\", run = \"café 🙂\", depends_on = [optional(a)], over = each([\"é\", \"🙂\"], max = 2))\nworkflow(type = \"playbook\", tasks = [read, gate, a, b])\n";
+        let migrated = crate::plan::starlark::migrate::migrate_edition_three(
+            source,
+            Path::new("workflow.star"),
+        )
+        .unwrap();
+        assert!(migrated.source.contains("task.Optional(a)"));
+        assert!(
+            migrated
+                .source
+                .contains("task.Each([\"é\", \"🙂\"], max = 2)")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let compile = |source, edition| {
+            crate::plan::starlark::compile_source_in(
+                source,
+                &dir.path().join("workflow.star"),
+                crate::plan::starlark::CompileRoot {
+                    directory: dir.path(),
+                    edition,
+                },
+                &Default::default(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            compile(source, crate::manifest::edition::Edition::Two).canonical_json,
+            compile(&migrated.source, crate::manifest::edition::Edition::Three).canonical_json
+        );
+    }
+
+    #[test]
+    fn local_bindings_do_not_shadow_unrelated_module_constructors() {
+        for local in [
+            "def identity(task):\n    return task\n",
+            "xs = [task for task in []]\n",
+            "f = lambda task: task\n",
+            "def helper():\n    task = None\n    return task\n",
+        ] {
+            let source = format!(
+                "{local}a = command(\"a\", run = \"true\")\nworkflow(type = \"playbook\", tasks = [a])\n"
+            );
+            let migrated = crate::plan::starlark::migrate::migrate_edition_three(
+                &source,
+                Path::new("workflow.star"),
+            )
+            .unwrap();
+            assert!(
+                migrated.source.contains("a = task.Command("),
+                "{}",
+                migrated.source
+            );
+        }
+        let source = "def local(command):\n    return command(\"custom\")\ndef outer():\n    task = None\n    return lambda: task.Command(\"custom\")\na = command(\"a\", run = \"true\")\nworkflow.Playbook([a])\n";
+        let migrated = crate::plan::starlark::migrate::migrate_edition_three(
+            source,
+            Path::new("workflow.star"),
+        )
+        .unwrap();
+        assert!(migrated.source.contains("return command(\"custom\")"));
+        assert!(migrated.source.contains("a = task.Command("));
+    }
+
+    #[test]
+    fn local_names_cannot_hide_deprecated_syntax_in_another_function() {
+        let source = "def identity(task):\n    return task\ndef unused():\n    return task.Command(\"a\", run = \"true\", max_rounds = 2)\nworkflow.Playbook([])\n";
+        let module = starlark_syntax::syntax::AstModule::parse(
+            "workflow.star",
+            source.to_owned(),
+            &crate::plan::starlark::dialect(),
+        )
+        .unwrap();
+        let error = crate::plan::starlark::migrate::validate_edition_three(
+            &module,
+            crate::plan::workflow::WorkflowType::Playbook,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("workflow.star:4:"));
     }
 }

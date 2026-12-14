@@ -1,0 +1,283 @@
+diff --git a/crates/rune/src/frame/clock.rs b/crates/rune/src/frame/clock.rs
+index 6c1ff9008..5fa4ef278 100644
+--- a/crates/rune/src/frame/clock.rs
++++ b/crates/rune/src/frame/clock.rs
+@@ -174,7 +174,9 @@ impl FrameClock {
+     pub(crate) fn advance_core(&mut self, rt: &mut RuntimeCore, app: &mut dyn AppDriver, at: Instant, compositing: bool) -> (bool, f64) {
+         let (step, starts) = self.begin(at, rt.animating || compositing);
+         rt.frame.set_frame_target(at);
++        rt.set_compositor_frame(compositing);
+         let animating = rt.frame_split(app, step.catch_up, step.dt);
++        rt.set_compositor_frame(false);
+         starts.extend_from_slice(rt.scene.store().started());
+         (animating, step.total())
+     }
+diff --git a/crates/rune/src/runtime/frame.rs b/crates/rune/src/runtime/frame.rs
+index fe16e3a30..3bdf85966 100644
+--- a/crates/rune/src/runtime/frame.rs
++++ b/crates/rune/src/runtime/frame.rs
+@@ -717,3 +717,7 @@ impl RuntimeCore {
+ }
+ 
+ 
++
++#[cfg(test)]
++#[path = "frame/retained_paint_tests.rs"]
++mod retained_paint_tests;
+diff --git a/crates/rune/src/runtime/frame/idle_paint.rs b/crates/rune/src/runtime/frame/idle_paint.rs
+index 6693e3f0f..50c4fd0fc 100644
+--- a/crates/rune/src/runtime/frame/idle_paint.rs
++++ b/crates/rune/src/runtime/frame/idle_paint.rs
+@@ -1,11 +1,5 @@
+-//! Zero-allocation paint-pass skip for completely unchanged resting timer frames
+-//! (`Gate::QuietTimer` / [`crate::el::PassiveShapeMode::Hold`]).
+-//!
+-//! When an idle window wakes solely for a background poll timer (e.g. `tab_hibernate.poll`) that
+-//! neither mutates app state nor lands a commit, animation, scroll, focus, pointer, selection,
+-//! image, font, or caret-blink change, skipping `self.build()` avoids walking the entire node tree
+-//! and repainting unkeepable containers (`scroll`, `input`, `links`, ancestor chains) only for
+-//! `Presented::unchanged_core` to discard the identical instances.
++//! Paint-pass reuse for unchanged frames, including compositor-driven redraws.
++//! Passive shape revisions remain deferred only during `PassiveShapeMode::Hold`.
+ 
+ use std::hash::{Hash, Hasher};
+ 
+@@ -35,6 +29,10 @@ pub(in crate::runtime) struct IdlePaintStamp {
+ }
+ 
+ impl RuntimeCore {
++    pub(crate) fn set_compositor_frame(&mut self, active: bool) {
++        self.paint.fast.compositor_frame = active;
++    }
++
+     /// Whether the last completed paint pass left the runtime free of any time-varying or
+     /// externally-polled paint inputs, so a subsequent quiet frame with an identical
+     /// [`IdlePaintStamp`] is guaranteed to emit bit-identical instances and hit tables.
+@@ -241,16 +239,19 @@ impl RuntimeCore {
+         }
+     }
+ 
+-    /// Attempts to skip [`RuntimeCore::build`] during a quiet resting timer step
+-    /// ([`crate::el::PassiveShapeMode::Hold`]) when every input to the paint pass is identical
+-    /// to the last completed build.
++    /// Reuses the last paint when the frame and every paint input are unchanged.
+     pub(super) fn try_skip_idle_build(&mut self, motion_clean: bool) -> bool {
+-        if self.paint.passive_shape_mode != crate::el::PassiveShapeMode::Hold
++        let allowed = match self.paint.passive_shape_mode {
++            crate::el::PassiveShapeMode::Hold => true,
++            crate::el::PassiveShapeMode::Live => self.paint.fast.compositor_frame,
++            crate::el::PassiveShapeMode::Peek => false,
++        };
++        if !allowed
+             || !self.paint.fast.frame_quiet
+             || !motion_clean
+             || !self.frame.queue.is_empty()
+             || !self.scene.changed().is_empty()
+-            || self.has_dirty_active_shape()
++            || self.has_dirty_shape_for_mode()
+         {
+             return false;
+         }
+diff --git a/crates/rune/src/runtime/paint/content/shape_patch.rs b/crates/rune/src/runtime/paint/content/shape_patch.rs
+index 36f050c00..142e77f8a 100644
+--- a/crates/rune/src/runtime/paint/content/shape_patch.rs
++++ b/crates/rune/src/runtime/paint/content/shape_patch.rs
+@@ -93,6 +93,7 @@ pub(in crate::runtime) struct PaintFastState {
+     /// Set by `frame_step` right before `step_motion` when no commit, input, handler, scroll
+     /// request, live wake, or spellcheck mark ran on this frame.
+     pub(in crate::runtime) frame_quiet: bool,
++    pub(in crate::runtime) compositor_frame: bool,
+     /// Set when window-level animated image playback resumes (`true -> false`) so the host paints
+     /// once without rebuilding the view, re-anchoring clocks and re-arming image frame deadlines.
+     pub(in crate::runtime) image_resume_pending: bool,
+diff --git a/crates/rune/src/runtime/frame/retained_paint_tests.rs b/crates/rune/src/runtime/frame/retained_paint_tests.rs
+new file mode 100644
+index 000000000..69c1c1548
+--- /dev/null
++++ b/crates/rune/src/runtime/frame/retained_paint_tests.rs
+@@ -0,0 +1,178 @@
++use std::cell::Cell;
++use std::rc::Rc;
++
++use crate::frame::clock::FrameClock;
++use crate::render::Instance;
++use crate::time::Instant;
++use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, Tx, col, el};
++use std::time::Duration;
++
++struct State {
++    polls: Rc<Cell<u32>>,
++    revision: Rc<Cell<u64>>,
++    changed: bool,
++}
++
++fn view(state: &State, _: &mut Cx<State>) -> El {
++    let revision = Rc::clone(&state.revision);
++    col()
++        .w_full()
++        .h_full()
++        .child(
++            el().key("button")
++                .size(120.0, 30.0)
++                .fill(if state.changed {
++                    Color::WHITE
++                } else {
++                    Color::BLACK
++                })
++                .on_press(|state: &mut State| state.changed = !state.changed),
++        )
++        .child(el().key("effect").size(60.0, 40.0).effect(42))
++        .child(el().key("shape").size(100.0, 20.0).shape_with_rev(
++            Rc::clone(&revision),
++            move |_, _, shape| {
++                let width = if revision.get() == 0 { 10.0 } else { 50.0 };
++                shape.rect([0.0, 0.0, width, 10.0], Color::WHITE)
++            },
++        ))
++        .child(
++            col()
++                .key("scroll")
++                .size(120.0, 50.0)
++                .scroll(ScrollSpec::default())
++                .child(el().size(100.0, 250.0).fill(Color::WHITE)),
++        )
++}
++
++fn runtime() -> Runtime<State> {
++    let mut runtime = Runtime::new(
++        State {
++            polls: Rc::new(Cell::new(0)),
++            revision: Rc::new(Cell::new(0)),
++            changed: false,
++        },
++        view,
++        (200.0, 180.0),
++        Env::new(true, 1.0),
++    );
++    runtime.poll = Some(|state, _, tx: &mut Tx| {
++        state.polls.set(state.polls.get() + 1);
++        tx.wake_after(std::time::Duration::from_millis(5));
++        false
++    });
++    runtime.frame(0.0);
++    runtime
++}
++
++struct Frames {
++    clock: FrameClock,
++    at: Instant,
++}
++
++impl Frames {
++    fn new() -> Self {
++        let at = crate::time::now();
++        Self {
++            clock: FrameClock::new(at),
++            at,
++        }
++    }
++
++    fn advance(&mut self, runtime: &mut Runtime<State>, seconds: f64) {
++        self.at += Duration::from_secs_f64(seconds);
++        self.clock.advance(runtime, self.at, true);
++        self.clock.presented(runtime, self.at);
++        assert!(!runtime.core().paint.fast.compositor_frame);
++    }
++}
++
++fn instances(runtime: &Runtime<State>) -> Vec<u8> {
++    bytemuck::cast_slice::<Instance, u8>(&runtime.core().instances).to_vec()
++}
++
++#[test]
++fn compositor_frames_reuse_unchanged_ui_and_effect_slots_while_polling() {
++    let mut runtime = runtime();
++    let mut frames = Frames::new();
++    let before = instances(&runtime);
++    let paints = runtime.core().paint_count();
++    let clock = runtime.core().clock;
++    for _ in 0..12 {
++        frames.advance(&mut runtime, 0.01);
++        assert_eq!(instances(&runtime), before);
++        assert!(runtime.effect_slot(42).is_some());
++    }
++    assert_eq!(runtime.core().paint_count(), paints);
++    assert!(runtime.state.polls.get() >= 13);
++    assert!(runtime.core().clock > clock);
++}
++
++#[test]
++fn compositor_frames_repaint_passive_shape_revisions_without_a_view_commit() {
++    let mut runtime = runtime();
++    let mut frames = Frames::new();
++    frames.advance(&mut runtime, 0.01);
++    let before = instances(&runtime);
++    let paints = runtime.core().paint_count();
++    let commits = runtime.core().commit.commits;
++    runtime.state.revision.set(1);
++    frames.advance(&mut runtime, 0.01);
++    assert_ne!(instances(&runtime), before);
++    assert!(runtime.core().paint_count() > paints);
++    assert_eq!(runtime.core().commit.commits, commits);
++    let paints = runtime.core().paint_count();
++    frames.advance(&mut runtime, 0.01);
++    assert_eq!(runtime.core().paint_count(), paints);
++}
++
++#[test]
++fn compositor_cache_invalidations_match_full_paint_for_click_scroll_resize_and_updates() {
++    let mut cached = runtime();
++    let mut full = runtime();
++    let mut cached_frames = Frames::new();
++    let mut full_frames = Frames::new();
++    for step in 0..60 {
++        for runtime in [&mut cached, &mut full] {
++            match step {
++                5 => {
++                    runtime.pointer_down(20.0, 15.0);
++                    runtime.pointer_up(20.0, 15.0);
++                }
++                15 => runtime.wheel(20.0, 110.0, -40.0),
++                25 => runtime.set_viewport((240.0, 200.0), 1.0),
++                35 => runtime.update(|state, tx| {
++                    state.changed = !state.changed;
++                    tx.instant();
++                }),
++                45 => runtime.state.revision.set(1),
++                _ => {}
++            }
++        }
++        full.core_mut().paint.fast.idle_stamp = None;
++        cached_frames.advance(&mut cached, 0.016);
++        full_frames.advance(&mut full, 0.016);
++        assert_eq!(instances(&cached), instances(&full), "step {step}");
++        assert_eq!(cached.core().hit.hits, full.core().hit.hits, "step {step}");
++        assert_eq!(
++            cached.core().paint.drawn,
++            full.core().paint.drawn,
++            "step {step}"
++        );
++        if step == 6 {
++            assert!(cached.state.changed);
++        }
++    }
++    assert!(cached.core().paint.fast.idle_build_skips > 0);
++}
++
++#[test]
++fn compositor_reuse_does_not_change_ordinary_frame_painting() {
++    let mut runtime = runtime();
++    let mut frames = Frames::new();
++    let paints = runtime.core().paint_count();
++    frames.advance(&mut runtime, 0.01);
++    assert_eq!(runtime.core().paint_count(), paints);
++    runtime.frame(0.01);
++    assert_eq!(runtime.core().paint_count(), paints + 1);
++}
+diff --git a/changelog/unreleased/2026-12-13-retained-compositor-paint.md b/changelog/unreleased/2026-12-13-retained-compositor-paint.md
+new file mode 100644
+index 000000000..fd552178a
+--- /dev/null
++++ b/changelog/unreleased/2026-12-13-retained-compositor-paint.md
+@@ -0,0 +1 @@
++- Reuse unchanged UI paint output while an external compositor animates, preserving normal UI-frame painting and passive shape updates.
