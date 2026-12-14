@@ -169,6 +169,95 @@ async fn authorize(
     }
 }
 
+async fn child_cluster(
+    state: &ApiState,
+    parent: &Parent,
+    target: LaunchTarget<'_>,
+) -> Result<Option<String>, CallError> {
+    use crate::authz::action::{Action, ResourceType, Verb};
+    use crate::authz::decision::Subject;
+    use crate::authz::model::{Membership, Principal, Principals, TeamRole};
+    use crate::runs::dispatch_target::{TargetContext, personal_targets, resolve};
+
+    let pool = state.db.pool();
+    let inherited = crate::issues::store::dispatch_target(pool, &parent.launch)
+        .await?
+        .target;
+    let agent = target
+        .agent()
+        .cloned()
+        .unwrap_or_else(|| crate::playbooks::dispatch::PackAgent::new("local", None));
+    if inherited.is_none() && agent.pinned_target.is_none() {
+        return Ok(None);
+    }
+    let owner = Principal::stored(parent.owner.as_deref());
+    let (principals, subject) = match &owner {
+        Principal::User(login) => {
+            let groups: Vec<String> = parent
+                .groups
+                .as_ref()
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .context("reading the parent launch's recorded groups")?
+                .unwrap_or_default();
+            let principals =
+                crate::authz::resolve::dispatch_principals(pool, Some(login), &groups).await?;
+            let subject = Subject::of(&principals, principals.group_paths().next().is_some())
+                .context("resolving the child launch's dispatch subject")?;
+            (principals, subject)
+        }
+        Principal::Team(slug) => {
+            let role = TeamRole::Maintainer;
+            let membership = Membership {
+                role,
+                via: Default::default(),
+            };
+            (
+                Principals::default().with_teams(BTreeMap::from([(slug.clone(), membership)])),
+                Subject::team(slug, role, true),
+            )
+        }
+        _ => {
+            return Err(CallError::Refused(format!(
+                "{owner} cannot dispatch a child playbook"
+            )));
+        }
+    };
+    let policy = state.policy.current();
+    let rules = |resource: &crate::authz::decision::Resource| {
+        policy
+            .authorize(
+                &subject,
+                Action {
+                    resource: ResourceType::DispatchTarget,
+                    verb: Verb::Dispatch,
+                },
+                resource,
+                jiff::Timestamp::now().as_second(),
+            )
+            .allowed
+    };
+    let ctx = TargetContext {
+        connected: &state.clusters.names(),
+        default: &state.default_cluster,
+        policy: &state.cluster_policy,
+        personal: &personal_targets(pool, &principals).await?,
+        capability: state.dispatch,
+        rules: &rules,
+    };
+    let requested = inherited
+        .as_deref()
+        .filter(|name| !(state.dispatch.is_local() && *name == state.default_cluster));
+    resolve(&ctx, &principals, &agent, requested)
+        .map(Some)
+        .map_err(|e| {
+            CallError::Refused(format!(
+                "cannot dispatch child playbook {}: {e}",
+                target.id()
+            ))
+        })
+}
+
 fn launch_of(call: &CallRecord) -> Result<String, CallError> {
     call.detail
         .get("launch")
@@ -524,6 +613,7 @@ impl TargetBackend for PlaybookBackend {
             "{description} (called by {} {})",
             spec.parent.run, spec.task
         );
+        let cluster = child_cluster(state, spec.parent, target).await?;
         let launch = crate::launches::model::NewPlaybookLaunch {
             choice_snapshots: Some(&authorized.choice_snapshots),
             playbook: target.id(),
@@ -541,7 +631,10 @@ impl TargetBackend for PlaybookBackend {
             owner: spec.parent.owner.as_deref(),
             launcher_groups: spec.parent.groups.as_ref(),
             rerun: None,
-            dispatch: Default::default(),
+            dispatch: crate::launches::model::DispatchPin {
+                target: cluster.as_deref(),
+                ..Default::default()
+            },
         };
         let attached = crate::launches::store::Attached {
             call: Some(crate::calls::store::ChildLink {

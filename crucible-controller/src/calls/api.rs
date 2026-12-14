@@ -990,6 +990,48 @@ mod tests {
     const CALLS: &str = "/api/runs/caller-run/calls";
 
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+    async fn a_child_stays_on_the_selected_spoke_and_refuses_a_missing_one(pool: PgPool) {
+        let dir = tempfile::tempdir().expect("cluster directory");
+        let mut state = state(pool.clone());
+        state.clusters = std::sync::Arc::new(crate::runs::clusters::ClusterClients::new(Some(
+            dir.path().to_path_buf(),
+        )));
+        let parent = "playbook:caller:1";
+        let digest = calling_run(&state, parent, "caller-run").await;
+        let token = mint_token(&pool, "caller-run").await;
+        let app = run_routes(state);
+        crate::issues::store::set_dispatch_target(&pool, parent, Some("gpu-spoke"))
+            .await
+            .expect("select spoke");
+        let first = request(&digest, 1, json!({"topic": "attention"}));
+        let (_, refusal) = crate::testing::call(&app, post(CALLS, &token, &first)).await;
+        assert!(refusal.to_string().contains("gpu-spoke"), "{refusal}");
+        assert!(child_launches(&pool).await.is_empty());
+        let spoke = dir.path().join("gpu-spoke");
+        std::fs::create_dir(&spoke).expect("register spoke");
+        std::fs::write(
+            spoke.join("kubeconfig"),
+            "apiVersion: v1
+kind: Config
+current-context: spoke
+contexts: [{name: spoke, context: {cluster: spoke, namespace: workers}}]
+clusters: [{name: spoke, cluster: {server: https://spoke.invalid}}]
+users: []
+",
+        )
+        .expect("spoke config");
+        let second = request(&digest, 2, json!({"topic": "attention"}));
+        let (status, body) = crate::testing::call(&app, post(CALLS, &token, &second)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let children = child_launches(&pool).await;
+        assert_eq!(children.len(), 1, "{body}");
+        let routing = crate::issues::store::dispatch_target(&pool, &children[0].0)
+            .await
+            .expect("child placement");
+        assert_eq!(routing.target.as_deref(), Some("gpu-spoke"));
+    }
+
+    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
     async fn a_dispatch_is_idempotent_on_its_identity(pool: PgPool) {
         let state = state(pool.clone());
         let digest = calling_run(&state, "playbook:caller:1", "caller-run").await;
