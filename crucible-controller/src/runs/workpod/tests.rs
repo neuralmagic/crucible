@@ -7564,3 +7564,241 @@ async fn the_buildit_sweep_removes_active_jobs_whose_run_pod_is_not_running(
     );
     Ok(())
 }
+
+struct WorkloadApi {
+    objects: Arc<std::sync::Mutex<std::collections::BTreeMap<String, serde_json::Value>>>,
+    denied_namespace: Option<&'static str>,
+}
+
+impl WorkloadApi {
+    async fn dispatcher(&self, dir: &Path) -> Arc<KubePodDispatcher> {
+        use axum::response::IntoResponse;
+        let objects = self.objects.clone();
+        let denied = self.denied_namespace;
+        let app = axum::Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri| {
+            let objects = objects.clone();
+            async move {
+                let path = uri.path();
+                let mut objects = objects.lock().unwrap();
+                let namespace = path.split('/').skip_while(|p| *p != "namespaces").nth(1).unwrap_or("");
+                let status = |code: u16, reason: &str| (axum::http::StatusCode::from_u16(code).unwrap(), axum::Json(serde_json::json!({
+                    "apiVersion":"v1", "kind":"Status", "status":"Failure", "code":code, "reason":reason, "message":reason
+                }))).into_response();
+                if denied == Some(namespace) { return status(403, "Forbidden"); }
+                if method == axum::http::Method::GET && path.ends_with("/jobs") {
+                    let items: Vec<_> = objects.iter().filter(|(key, _)| key.starts_with(&format!("{namespace}/"))).map(|(_, value)| value.clone()).collect();
+                    return axum::Json(serde_json::json!({"apiVersion":"batch/v1", "kind":"JobList", "metadata":{}, "items":items})).into_response();
+                }
+                if method == axum::http::Method::DELETE && path.contains("/jobs/") {
+                    let name = path.rsplit('/').next().unwrap();
+                    if objects.remove(&format!("{namespace}/{name}")).is_some() {
+                        return axum::Json(serde_json::json!({"apiVersion":"v1", "kind":"Status", "status":"Success", "code":200})).into_response();
+                    }
+                }
+                status(404, "NotFound")
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let spoke = dir.join("wharf");
+        std::fs::create_dir_all(&spoke).unwrap();
+        let token = spoke.join("token");
+        std::fs::write(&token, "projected-test-token").unwrap();
+        std::fs::write(
+            spoke.join("kubeconfig"),
+            format!(
+                r#"
+apiVersion: v1
+kind: Config
+clusters:
+- name: wharf
+  cluster: {{server: "http://{address}"}}
+users:
+- name: controller
+  user: {{tokenFile: "{}"}}
+contexts:
+- name: wharf
+  context: {{cluster: wharf, user: controller, namespace: autoresearch}}
+current-context: wharf
+"#,
+                token.display()
+            ),
+        )
+        .unwrap();
+        Arc::new(KubePodDispatcher::new(Arc::new(
+            crate::runs::clusters::ClusterClients::new(Some(dir.to_path_buf())),
+        )))
+    }
+
+    fn new(denied_namespace: Option<&'static str>) -> Self {
+        let mut objects = std::collections::BTreeMap::new();
+        for namespace in ["team-a", "team-b"] {
+            for run in ["live", "ended", "missing"] {
+                for bound in [true, false] {
+                    let name = format!("{run}-{bound}");
+                    let mut labels = serde_json::json!({"crucible.dev/managed-by":"crucible-kueue", "crucible.dev/owner-kind":"run", "crucible.dev/run-id":format!("crucible-run-{run}")});
+                    if bound {
+                        labels["crucible.dev/cancel-with-run"] = serde_json::json!("true");
+                    }
+                    objects.insert(format!("{namespace}/{name}"), serde_json::json!({"apiVersion":"batch/v1", "kind":"Job", "metadata":{"name":name, "namespace":namespace, "uid":format!("{namespace}-{name}"), "resourceVersion":"1", "labels":labels}}));
+                }
+            }
+        }
+        Self {
+            objects: Arc::new(std::sync::Mutex::new(objects)),
+            denied_namespace,
+        }
+    }
+
+    fn assert_deleted(&self, runs: &[&str]) {
+        let objects = self.objects.lock().unwrap();
+        for namespace in ["team-a", "team-b"] {
+            for run in ["live", "ended", "missing"] {
+                assert!(objects.contains_key(&format!("{namespace}/{run}-false")));
+                let deleted = runs.contains(&run) && self.denied_namespace != Some(namespace);
+                assert_eq!(
+                    objects.contains_key(&format!("{namespace}/{run}-true")),
+                    !deleted,
+                    "{namespace}/{run}"
+                );
+            }
+        }
+    }
+}
+
+fn workload_cleanup_profile(dir: &Path) -> std::path::PathBuf {
+    let path = crate::testing::fixtures::write_deploy_profile(dir);
+    let body = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{body}\n[kueue]\nimage = \"registry.example/kueue:latest\"\nclusters = [\"wharf\", \"unserved\"]\nworkload_namespaces = [\"team-a\", \"team-b\"]\n")).unwrap();
+    path
+}
+
+async fn insert_workload_run(db: &Db, run: &str, state: WorkPodState) -> Result<()> {
+    crate::runs::work_pods::insert_work_pod(
+        db.pool(),
+        &NewWorkPod {
+            pod_name: format!("crucible-run-{run}"),
+            kind: WorkKind::Run.label_value().into(),
+            issue_key: Some("owner/repo#8".into()),
+            state,
+            cost_tag: WorkKind::Run.cost_tag().into(),
+            cluster: "wharf".into(),
+        },
+    )
+    .await
+}
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn cancelling_a_run_cleans_bound_kueue_workloads_across_namespaces(
+    pool: sqlx::PgPool,
+) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Db::new(pool);
+    seed_running_issue(&db, "owner/repo#8").await?;
+    insert_workload_run(&db, "ended", WorkPodState::Running).await?;
+    crate::runs::store::insert_run(
+        db.pool(),
+        &crate::NewRun {
+            run_id: "run-ended".into(),
+            scope: None,
+            issue: Some("owner/repo#8".into()),
+            identity_digest: None,
+            status: "running".into(),
+            pod: Some("crucible-run-ended".into()),
+            session_uri: None,
+            best_score: None,
+            cost_usd: None,
+        },
+    )
+    .await?;
+    let api = WorkloadApi::new(None);
+    let mut cfg = crate::testing::cfg_from_args(["ctl", "--pod-namespace", "autoresearch"]);
+    cfg.deploy_profile = Some(workload_cleanup_profile(tmp.path()));
+    cfg.runtime.dispatcher = api.dispatcher(tmp.path()).await;
+    assert_eq!(
+        crate::runs::cancel::cancel_runs(&db, &cfg, "owner/repo#8", Some("wren")).await?,
+        1
+    );
+    api.assert_deleted(&["ended"]);
+    Ok(())
+}
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn collecting_a_run_cleans_bound_kueue_workloads_across_namespaces(
+    pool: sqlx::PgPool,
+) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Db::new(pool);
+    insert_workload_run(&db, "ended", WorkPodState::Running).await?;
+    let api = WorkloadApi::new(None);
+    let dispatcher = api.dispatcher(tmp.path()).await;
+    let profile = crucible::deploy::DeployProfile::load(&workload_cleanup_profile(tmp.path()))?;
+    collect_run_pod(
+        &db,
+        dispatcher.as_ref(),
+        "autoresearch",
+        Some(&profile),
+        "crucible-run-ended",
+        RunDisposition::Finished,
+    )
+    .await?;
+    api.assert_deleted(&["ended"]);
+    Ok(())
+}
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn the_kueue_workload_sweep_preserves_live_runs_and_reaps_orphans(
+    pool: sqlx::PgPool,
+) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Db::new(pool);
+    insert_workload_run(&db, "live", WorkPodState::Running).await?;
+    insert_workload_run(&db, "ended", WorkPodState::Collected).await?;
+    let api = WorkloadApi::new(Some("team-a"));
+    let dispatcher = api.dispatcher(tmp.path()).await;
+    assert!(
+        dispatcher
+            .kueue_workload_run_keys("wharf", "team-a")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        dispatcher
+            .kueue_workload_run_keys("wharf", "team-b")
+            .await?
+            .len(),
+        3
+    );
+    let mut cfg = crate::testing::cfg_from_args(["ctl", "--pod-namespace", "autoresearch"]);
+    cfg.deploy_profile = Some(workload_cleanup_profile(tmp.path()));
+    crate::runs::workpod::run_resources::sweep_orphans(
+        &crate::runs::workpod::kueue_workloads::KueueWorkloads,
+        &db,
+        dispatcher.as_ref(),
+        &cfg,
+    )
+    .await;
+    api.assert_deleted(&["ended", "missing"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn kueue_workload_teardown_continues_after_a_namespace_refuses_access() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let api = WorkloadApi::new(Some("team-a"));
+    let dispatcher = api.dispatcher(tmp.path()).await;
+    let profile = crucible::deploy::DeployProfile::load(&workload_cleanup_profile(tmp.path()))?;
+    let error = crate::runs::workpod::run_resources::teardown(
+        &crate::runs::workpod::kueue_workloads::KueueWorkloads,
+        dispatcher.as_ref(),
+        "wharf",
+        &profile,
+        "crucible-run-ended",
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("team-a"));
+    api.assert_deleted(&["ended"]);
+    Ok(())
+}

@@ -14,6 +14,15 @@ pub enum CleanupError {
         namespace: String,
         source: kube::Error,
     },
+    #[error("reading {kind} {namespace}/{name} after a cleanup conflict: {source}")]
+    Read {
+        kind: &'static str,
+        namespace: String,
+        name: String,
+        source: kube::Error,
+    },
+    #[error("run workload cleanup failed: {details}", details = .failures.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    Multiple { failures: Vec<CleanupError> },
     #[error("refusing cleanup of {kind} {namespace}/{name}: missing {field} precondition")]
     Identity {
         kind: &'static str,
@@ -28,6 +37,12 @@ pub enum CleanupError {
         name: String,
         source: kube::Error,
     },
+}
+
+#[derive(Default)]
+pub struct RunDiscovery {
+    pub runs: BTreeSet<String>,
+    pub errors: Vec<CleanupError>,
 }
 
 pub struct RunWorkloads {
@@ -67,7 +82,10 @@ impl RunWorkloads {
         {
             return None;
         }
-        labels.get(&l.run_id).map(String::as_str)
+        labels
+            .get(&l.run_id)
+            .map(String::as_str)
+            .filter(|run| RunId::parse(run).is_ok())
     }
 
     async fn list(
@@ -91,21 +109,92 @@ impl RunWorkloads {
         }
     }
 
-    pub async fn run_keys(
-        &self,
-        client: kube::Client,
-        namespace: &str,
-    ) -> Result<BTreeSet<String>, CleanupError> {
-        let mut runs = BTreeSet::new();
+    pub async fn run_keys(&self, client: kube::Client, namespace: &str) -> RunDiscovery {
+        let mut discovery = RunDiscovery::default();
         for kind in WorkloadKind::ALL {
             let api = kube::Api::namespaced_with(client.clone(), namespace, &kind.api_resource());
-            for object in self.list(&api, namespace, kind, None).await? {
-                if let Some(run) = self.run(&object) {
-                    runs.insert(run.to_string());
+            match self.list(&api, namespace, kind, None).await {
+                Ok(objects) => {
+                    for object in objects {
+                        if let Some(run) = self.run(&object) {
+                            discovery.runs.insert(run.to_owned());
+                        }
+                    }
+                }
+                Err(error) => discovery.errors.push(error),
+            }
+        }
+        discovery
+    }
+
+    async fn delete_one(
+        &self,
+        api: &kube::Api<DynamicObject>,
+        namespace: &str,
+        kind: WorkloadKind,
+        run: &RunId,
+        mut object: DynamicObject,
+    ) -> Result<(), CleanupError> {
+        for attempt in 0..2 {
+            if self.run(&object) != Some(run.as_str()) {
+                return Ok(());
+            }
+            let name = object.metadata.name.as_deref().unwrap_or_default();
+            let required = |value: Option<String>, field| {
+                value
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| CleanupError::Identity {
+                        kind: kind.kind(),
+                        namespace: namespace.into(),
+                        name: name.into(),
+                        field,
+                    })
+            };
+            let uid = required(object.metadata.uid.clone(), "uid")?;
+            let resource_version =
+                required(object.metadata.resource_version.clone(), "resourceVersion")?;
+            let name = required(object.metadata.name.clone(), "name")?;
+            let params = DeleteParams {
+                preconditions: Some(Preconditions {
+                    uid: Some(uid.clone()),
+                    resource_version: Some(resource_version),
+                }),
+                ..DeleteParams::background()
+            };
+            match api.delete(&name, &params).await {
+                Ok(_) => {
+                    tracing::info!(kind = kind.kind(), namespace, name, run = %run, "deleted run-bound workload");
+                    return Ok(());
+                }
+                Err(kube::Error::Api(status)) if status.code == 404 => return Ok(()),
+                Err(kube::Error::Api(status)) if status.code == 409 && attempt == 0 => {
+                    let fresh = api
+                        .get_opt(&name)
+                        .await
+                        .map_err(|source| CleanupError::Read {
+                            kind: kind.kind(),
+                            namespace: namespace.into(),
+                            name,
+                            source,
+                        })?;
+                    match fresh {
+                        Some(fresh) if fresh.metadata.uid.as_deref() == Some(uid.as_str()) => {
+                            object = fresh
+                        }
+                        _ => return Ok(()),
+                    }
+                }
+                Err(source) => {
+                    return Err(CleanupError::Delete {
+                        kind: kind.kind(),
+                        namespace: namespace.into(),
+                        name,
+                        source,
+                    });
                 }
             }
         }
-        Ok(runs)
+        Ok(())
     }
 
     pub async fn delete_for_run(
@@ -114,51 +203,27 @@ impl RunWorkloads {
         namespace: &str,
         run: &RunId,
     ) -> Result<(), CleanupError> {
+        let mut failures = Vec::new();
         for kind in WorkloadKind::ALL {
             let api = kube::Api::namespaced_with(client.clone(), namespace, &kind.api_resource());
-            for object in self.list(&api, namespace, kind, Some(run)).await? {
-                if self.run(&object) != Some(run.as_str()) {
-                    continue;
-                }
-                let name = object.metadata.name.as_deref().unwrap_or_default();
-                let required = |value: Option<String>, field| {
-                    value
-                        .filter(|v| !v.is_empty())
-                        .ok_or_else(|| CleanupError::Identity {
-                            kind: kind.kind(),
-                            namespace: namespace.into(),
-                            name: name.into(),
-                            field,
-                        })
-                };
-                let uid = required(object.metadata.uid.clone(), "uid")?;
-                let resource_version =
-                    required(object.metadata.resource_version.clone(), "resourceVersion")?;
-                let name = required(object.metadata.name.clone(), "name")?;
-                let params = DeleteParams {
-                    preconditions: Some(Preconditions {
-                        uid: Some(uid),
-                        resource_version: Some(resource_version),
-                    }),
-                    ..DeleteParams::background()
-                };
-                match api.delete(&name, &params).await {
-                    Ok(_) => {
-                        tracing::info!(kind = kind.kind(), namespace, name, run = %run, "deleted run-bound workload");
-                    }
-                    Err(kube::Error::Api(status)) if status.code == 404 => {}
-                    Err(source) => {
-                        return Err(CleanupError::Delete {
-                            kind: kind.kind(),
-                            namespace: namespace.into(),
-                            name,
-                            source,
-                        });
+            match self.list(&api, namespace, kind, Some(run)).await {
+                Ok(objects) => {
+                    for object in objects {
+                        if let Err(error) =
+                            self.delete_one(&api, namespace, kind, run, object).await
+                        {
+                            failures.push(error);
+                        }
                     }
                 }
+                Err(error) => failures.push(error),
             }
         }
-        Ok(())
+        match failures.len() {
+            0 => Ok(()),
+            1 => Err(failures.remove(0)),
+            _ => Err(CleanupError::Multiple { failures }),
+        }
     }
 }
 
@@ -181,6 +246,10 @@ mod tests {
         objects: Vec<Value>,
         list_status: u16,
         delete_status: u16,
+        failed_kind: Option<&'static str>,
+        failed_name: Option<&'static str>,
+        conflict_once: bool,
+        fresh: Option<Value>,
         requests: Arc<Mutex<Vec<Request>>>,
     }
 
@@ -190,6 +259,10 @@ mod tests {
                 objects,
                 list_status: 200,
                 delete_status: 200,
+                failed_kind: None,
+                failed_name: None,
+                conflict_once: false,
+                fresh: None,
                 requests: Arc::default(),
             }
         }
@@ -199,9 +272,14 @@ mod tests {
             let requests = self.requests.clone();
             let list_status = self.list_status;
             let delete_status = self.delete_status;
+            let failed_kind = self.failed_kind;
+            let failed_name = self.failed_name;
+            let conflict_once = self.conflict_once;
+            let fresh = self.fresh.clone();
             let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
                 let objects = objects.clone();
                 let requests = requests.clone();
+                let fresh = fresh.clone();
                 async move {
                     let method = request.method().clone();
                     let uri = request.uri().clone();
@@ -210,35 +288,74 @@ mod tests {
                             .await
                             .unwrap();
                     let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let previous_deletes = requests
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|r| r.method == http::Method::DELETE && r.uri.path() == uri.path())
+                        .count();
                     requests.lock().unwrap().push(Request {
                         method: method.clone(),
                         uri: uri.clone(),
                         body,
                     });
-                    let supported =
-                        uri.path().ends_with("/jobs") || uri.path().ends_with("/jobsets");
+                    let kind = crate::manifest::WorkloadKind::ALL
+                        .into_iter()
+                        .find(|kind| {
+                            let plural = kind.api_resource().plural;
+                            uri.path().ends_with(&format!("/{plural}"))
+                                || uri.path().contains(&format!("/{plural}/"))
+                        })
+                        .unwrap();
+                    let collection = uri
+                        .path()
+                        .ends_with(&format!("/{}", kind.api_resource().plural));
                     let code = if method == http::Method::DELETE {
-                        delete_status
-                    } else if supported {
-                        list_status
+                        if failed_name.is_some_and(|name| uri.path().ends_with(&format!("/{name}")))
+                        {
+                            403
+                        } else if conflict_once && previous_deletes == 0 {
+                            409
+                        } else {
+                            delete_status
+                        }
+                    } else if collection {
+                        if failed_kind == Some(kind.kind()) {
+                            403
+                        } else {
+                            list_status
+                        }
                     } else {
-                        404
+                        200
                     };
                     let response = if method == http::Method::GET && code == 200 {
-                        let (api_version, kind) = if uri.path().ends_with("/jobsets") {
-                            ("jobset.x-k8s.io/v1alpha2", "JobSet")
+                        if collection {
+                            let objects: Vec<_> = objects
+                                .into_iter()
+                                .map(|mut object| {
+                                    object["apiVersion"] = json!(kind.api_version());
+                                    object["kind"] = json!(kind.kind());
+                                    object
+                                })
+                                .collect();
+                            json!({"apiVersion":kind.api_version(),"kind":format!("{}List", kind.kind()),"metadata":{},"items":objects})
                         } else {
-                            ("batch/v1", "Job")
-                        };
-                        let objects: Vec<_> = objects
-                            .into_iter()
-                            .map(|mut object| {
-                                object["apiVersion"] = json!(api_version);
-                                object["kind"] = json!(kind);
-                                object
-                            })
-                            .collect();
-                        json!({"apiVersion":api_version,"kind":format!("{kind}List"),"metadata":{},"items":objects})
+                            let mut object = fresh.unwrap_or_else(|| {
+                                objects
+                                    .into_iter()
+                                    .find(|object| {
+                                        uri.path().ends_with(&format!(
+                                            "/{}",
+                                            object["metadata"]["name"].as_str().unwrap()
+                                        ))
+                                    })
+                                    .unwrap()
+                            });
+                            object["apiVersion"] = json!(kind.api_version());
+                            object["kind"] = json!(kind.kind());
+                            object["metadata"]["resourceVersion"] = json!("8");
+                            object
+                        }
                     } else {
                         json!({"apiVersion":"v1","kind":"Status","status":if code == 200 {"Success"} else {"Failure"},"message":"fixture API response","reason":"fixture","code":code})
                     };
@@ -269,7 +386,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_deletes_only_opted_in_jobs_and_jobsets_of_the_named_run() {
+    async fn cleanup_deletes_only_opted_in_workloads_of_every_supported_kind() {
         let cluster = Cluster::new(vec![
             workload("owned", "run", "run-a", Some("true")),
             workload("independent", "run", "run-a", None),
@@ -286,15 +403,13 @@ mod tests {
             .iter()
             .filter(|r| r.method == http::Method::DELETE)
             .collect();
-        assert_eq!(deletes.len(), 2);
+        assert_eq!(deletes.len(), crate::manifest::WorkloadKind::ALL.len());
         assert_eq!(
             deletes[0].uri.path(),
             "/apis/batch/v1/namespaces/team-a/jobs/owned"
         );
-        assert_eq!(
-            deletes[1].uri.path(),
-            "/apis/jobset.x-k8s.io/v1alpha2/namespaces/team-a/jobsets/owned"
-        );
+        assert!(deletes.iter().any(|request| request.uri.path()
+            == "/apis/jobset.x-k8s.io/v1alpha2/namespaces/team-a/jobsets/owned"));
         for request in deletes {
             assert_eq!(
                 request.body["preconditions"],
@@ -325,8 +440,9 @@ mod tests {
         ]);
         let runs = RunWorkloads::default()
             .run_keys(cluster.client(), "team-a")
-            .await
-            .unwrap();
+            .await;
+        assert!(runs.errors.is_empty());
+        let runs = runs.runs;
         assert_eq!(runs, std::collections::BTreeSet::from(["run-a".into()]));
     }
 
@@ -340,7 +456,12 @@ mod tests {
                 .delete_for_run(cluster.client(), "team-a", &RunId::parse("run-a").unwrap())
                 .await
                 .unwrap_err();
-            assert!(matches!(error, CleanupError::Identity { .. }));
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("missing {field} precondition")),
+                "{error}"
+            );
             assert!(
                 !cluster
                     .requests
@@ -361,7 +482,7 @@ mod tests {
             RunWorkloads::default()
                 .delete_for_run(cluster.client(), "team-a", &run)
                 .await,
-            Err(CleanupError::List { .. })
+            Err(CleanupError::Multiple { .. })
         ));
         assert!(
             !cluster
@@ -377,13 +498,96 @@ mod tests {
             RunWorkloads::default()
                 .delete_for_run(cluster.client(), "team-a", &run)
                 .await,
-            Err(CleanupError::Delete { .. })
+            Err(CleanupError::Multiple { .. })
         ));
         cluster.delete_status = 404;
         RunWorkloads::default()
             .delete_for_run(cluster.client(), "team-a", &run)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cleanup_continues_after_list_and_delete_failures() {
+        let mut cluster = Cluster::new(vec![
+            workload("denied", "run", "run-a", Some("true")),
+            workload("allowed", "run", "run-a", Some("true")),
+        ]);
+        cluster.failed_kind = Some("Job");
+        cluster.failed_name = Some("denied");
+        let cleanup = RunWorkloads::default();
+        let discovery = cleanup.run_keys(cluster.client(), "team-a").await;
+        assert_eq!(discovery.errors.len(), 1);
+        assert_eq!(
+            discovery.runs,
+            std::collections::BTreeSet::from(["run-a".into()])
+        );
+        let error = cleanup
+            .delete_for_run(cluster.client(), "team-a", &RunId::parse("run-a").unwrap())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Job"));
+        let requests = cluster.requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method == http::Method::DELETE && r.uri.path().ends_with("/allowed"))
+                .count(),
+            7
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method == http::Method::DELETE && r.uri.path().ends_with("/denied"))
+                .count(),
+            7
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_conflict_refreshes_identity_and_rechecks_ownership() {
+        for change in ["status", "policy", "uid"] {
+            let mut cluster = Cluster::new(vec![workload("owned", "run", "run-a", Some("true"))]);
+            cluster.conflict_once = true;
+            let mut fresh = workload("owned", "run", "run-a", Some("true"));
+            if change == "policy" {
+                fresh["metadata"]["labels"]["crucible.dev/cancel-with-run"] = json!("false");
+            }
+            if change == "uid" {
+                fresh["metadata"]["uid"] = json!("replacement");
+            }
+            cluster.fresh = Some(fresh);
+            RunWorkloads::default()
+                .delete_for_run(cluster.client(), "team-a", &RunId::parse("run-a").unwrap())
+                .await
+                .unwrap();
+            let requests = cluster.requests.lock().unwrap();
+            let deletes: Vec<_> = requests
+                .iter()
+                .filter(|r| r.method == http::Method::DELETE)
+                .collect();
+            assert_eq!(deletes.len(), if change == "status" { 16 } else { 8 });
+            if change == "status" {
+                assert!(
+                    deletes
+                        .iter()
+                        .any(|r| r.body["preconditions"]["resourceVersion"] == "8")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_excludes_invalid_run_labels() {
+        let cluster = Cluster::new(vec![
+            workload("empty", "run", "", Some("true")),
+            workload("invalid", "run", "bad/run", Some("true")),
+        ]);
+        let discovery = RunWorkloads::default()
+            .run_keys(cluster.client(), "team-a")
+            .await;
+        assert!(discovery.runs.is_empty());
+        assert!(discovery.errors.is_empty());
     }
 
     #[test]
@@ -400,5 +604,96 @@ mod tests {
         object["metadata"]["labels"]["crucible.dev/managed-by"] = json!("another-server");
         let object = serde_json::from_value(object).unwrap();
         assert!(RunWorkloads::default().run(&object).is_none());
+    }
+    #[tokio::test]
+    #[ignore = "requires CRUCIBLE_KUEUE_LIFECYCLE_CONTEXT with namespace creation and the JobSet CRD"]
+    async fn real_cluster_cleanup_preserves_independent_jobs_and_jobsets() {
+        use crate::manifest::WorkloadKind;
+        use anyhow::Context;
+        use k8s_openapi::api::core::v1::Namespace;
+        use kube::api::{DeleteParams, DynamicObject, PostParams};
+
+        let context = std::env::var("CRUCIBLE_KUEUE_LIFECYCLE_CONTEXT").unwrap();
+        let config = kube::Config::from_kubeconfig(&kube::config::KubeConfigOptions {
+            context: Some(context),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let client = kube::Client::try_from(config).unwrap();
+        let namespaces: kube::Api<Namespace> = kube::Api::all(client.clone());
+        let namespace = namespaces
+            .create(
+                &PostParams::default(),
+                &serde_json::from_value(json!({
+                    "metadata": {"generateName": "crucible-lifecycle-test-"}
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+            .metadata
+            .name
+            .unwrap();
+        let checked: anyhow::Result<()> = async {
+            for kind in [WorkloadKind::Job, WorkloadKind::JobSet] {
+                let api: kube::Api<DynamicObject> = kube::Api::namespaced_with(
+                    client.clone(), &namespace, &kind.api_resource(),
+                );
+                for (name, owner, run, opt_in) in [
+                    ("owned", "run", "run-a", Some("true")),
+                    ("independent", "run", "run-a", None),
+                    ("disabled", "run", "run-a", Some("false")),
+                    ("other-run", "run", "run-b", Some("true")),
+                    ("personal", "person", "run-a", Some("true")),
+                ] {
+                    let mut object = workload(name, owner, run, opt_in);
+                    let metadata = object["metadata"].as_object_mut().context("reading fixture metadata")?;
+                    metadata.remove("uid");
+                    metadata.remove("resourceVersion");
+                    metadata.insert("namespace".into(), json!(namespace));
+                    let job = json!({"parallelism": 1, "completions": 1, "template": {"spec": {
+                        "restartPolicy": "Never", "containers": [{"name": "work", "image": "registry.k8s.io/pause:3.10"}]
+                    }}});
+                    object["apiVersion"] = json!(kind.api_resource().api_version);
+                    object["kind"] = json!(kind.kind());
+                    object["spec"] = match kind {
+                        WorkloadKind::Job => job,
+                        _ => json!({"replicatedJobs": [{"name": "worker", "replicas": 1, "template": {"spec": job}}]}),
+                    };
+                    object["spec"]["suspend"] = json!(true);
+                    api.create(&PostParams::default(), &serde_json::from_value(object).context("decoding workload fixture")?)
+                        .await.with_context(|| format!("creating {} {name}", kind.kind()))?;
+                }
+            }
+            let cleanup = RunWorkloads::default();
+            let discovery = cleanup.run_keys(client.clone(), &namespace).await;
+            assert!(discovery.errors.is_empty());
+            assert!(discovery.runs
+                == std::collections::BTreeSet::from(["run-a".into(), "run-b".into()]), "unexpected discovered runs");
+            cleanup.delete_for_run(client.clone(), &namespace, &RunId::parse("run-a").unwrap())
+                .await.context("cleaning run-a workloads")?;
+            for kind in [WorkloadKind::Job, WorkloadKind::JobSet] {
+                let api: kube::Api<DynamicObject> = kube::Api::namespaced_with(
+                    client.clone(), &namespace, &kind.api_resource(),
+                );
+                assert!(api.get_opt("owned").await.context("checking deleted workload")?.is_none(), "owned {} remains", kind.kind());
+                for name in ["independent", "disabled", "other-run", "personal"] {
+                    assert!(api.get_opt(name).await.context("checking retained workload")?.is_some(), "unrelated {} {name} was deleted", kind.kind());
+                }
+            }
+            let discovery = cleanup.run_keys(client.clone(), &namespace).await;
+            assert!(discovery.errors.is_empty());
+            assert!(discovery.runs
+                == std::collections::BTreeSet::from(["run-b".into()]), "unexpected remaining runs");
+            cleanup.delete_for_run(client.clone(), &namespace, &RunId::parse("run-a").unwrap())
+                .await.context("repeating completed cleanup")?;
+            Ok(())
+        }.await;
+        namespaces
+            .delete(&namespace, &DeleteParams::default())
+            .await
+            .unwrap();
+        checked.unwrap();
     }
 }

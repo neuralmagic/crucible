@@ -39,6 +39,16 @@ pub trait RunResource: Send + Sync + 'static {
     ) -> Result<()>;
 }
 
+#[derive(Debug, thiserror::Error)]
+enum TeardownError {
+    #[error("deleting {resource} for run {run} failed: {failures}")]
+    Targets {
+        resource: &'static str,
+        run: String,
+        failures: String,
+    },
+}
+
 pub async fn teardown(
     resource: &dyn RunResource,
     dispatcher: &dyn PodDispatcher,
@@ -47,11 +57,12 @@ pub async fn teardown(
     run_pod: &str,
 ) -> Result<()> {
     let run_key = resource.running_key(run_pod);
+    let mut failures = Vec::new();
     for (target_cluster, namespace) in resource.targets(profile) {
         if target_cluster != cluster {
             continue;
         }
-        resource
+        if let Err(error) = resource
             .delete_for_run(dispatcher, cluster, &namespace, &run_key)
             .await
             .with_context(|| {
@@ -59,9 +70,21 @@ pub async fn teardown(
                     "deleting {} of {run_pod} in {cluster}/{namespace}",
                     resource.name()
                 )
-            })?;
+            })
+        {
+            failures.push(format!("{error:#}"));
+        }
     }
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(TeardownError::Targets {
+            resource: resource.name(),
+            run: run_pod.into(),
+            failures: failures.join("; "),
+        }
+        .into())
+    }
 }
 
 /// A [`crate::daemon::queue::DiscoverySource`] that reaps orphaned [`RunResource`] instances

@@ -51,8 +51,8 @@ JobSet, and deletes completed workloads too: collect results before the run ends
 Independent workloads and workloads owned by people are untouched. Cleanup uses UID and
 resource-version preconditions and retries failures through the orphan sweep.
 
-Deploy the updated controller and render/apply the loop RBAC before relying on this policy.
-The `crucible-kueue-workloads-reaper` Role grants configured `sandbox_readers` list/delete
+Deploy the updated controller and render/apply the Kueue deployment (`crucible deploy apply --kueue`) RBAC before relying on this policy.
+The `crucible-kueue-workloads-reaper` Role grants configured `sandbox_readers` get/list/delete
 on supported kinds only in `[kueue] workload_namespaces`; Kubernetes RBAC cannot restrict
 these verbs by label. The cleanup library enforces manager, run owner, run ID, and opt-in
 labels. A standalone Kueue server stamps the policy but needs an external run-lifecycle

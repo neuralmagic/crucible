@@ -54,6 +54,15 @@ fn unreachable_kube() -> kube::Client {
 }
 
 async fn serve(jwks: &JwksServer, policy: ToolPolicy, grants: Option<Grants>) -> String {
+    serve_with_kube(jwks, policy, grants, unreachable_kube()).await
+}
+
+async fn serve_with_kube(
+    jwks: &JwksServer,
+    policy: ToolPolicy,
+    grants: Option<Grants>,
+    kube: kube::Client,
+) -> String {
     let mut config = testing::config(jwks.url.clone());
     config.issuers.push(TrustedIssuer {
         issuer: PEOPLE.into(),
@@ -65,7 +74,7 @@ async fn serve(jwks: &JwksServer, policy: ToolPolicy, grants: Option<Grants>) ->
             .with_timing(Duration::from_secs(300), Duration::from_secs(1))
     });
     let app = crucible_kueue::router(
-        unreachable_kube(),
+        kube,
         crucible_kueue::Options {
             oidc: Arc::new(server),
             policy,
@@ -679,4 +688,157 @@ async fn environment_k8s_proxy_enforces_auth_scopes_rbac_and_policy_guard() {
         .await
         .unwrap();
     assert_eq!(allowed.status(), reqwest::StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn run_lifetime_policy_requires_delete_access_for_plan_and_submit() {
+    let jwks = JwksServer::start(vec![testing::jwk("a")]).await;
+    let url = serve(
+        &jwks,
+        shipped_policy(),
+        Some(Grants {
+            verbs: &["get", "use", "create"],
+            namespaces: &["team-e2e"],
+        }),
+    )
+    .await;
+    let client = connect(&url, &run_token(|_| {})).await;
+    for tool in ["workload_plan", "workload_submit"] {
+        let mut args = json!({"namespace":"team-e2e", "queue":"gpu", "plan_hash":"unused",
+            "manifest":{"apiVersion":"batch/v1", "kind":"Job", "metadata":{"name":"train"}},
+            "cancel_with_run":true})
+        .as_object()
+        .unwrap()
+        .clone();
+        let text = refusal(&client, tool, args.clone()).await;
+        assert!(
+            text.contains("refused") && text.contains("delete"),
+            "{tool}: {text}"
+        );
+        args.insert("cancel_with_run".into(), json!(false));
+        let text = refusal(&client, tool, args).await;
+        assert!(!text.contains("refused by access check"), "{tool}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn changing_lifetime_policy_requires_replanning_and_cannot_replace_an_existing_workload() {
+    use axum::response::IntoResponse;
+    let stored = Arc::new(std::sync::Mutex::new(None::<Value>));
+    let objects = stored.clone();
+    let app = axum::Router::new().fallback(move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
+        let objects = objects.clone();
+        async move {
+            let mut stored = objects.lock().unwrap();
+            let path = uri.path();
+            if path.ends_with("/localqueues/gpu") {
+                return axum::Json(json!({"apiVersion":"kueue.x-k8s.io/v1beta1", "kind":"LocalQueue", "metadata":{"name":"gpu"}, "spec":{"clusterQueue":"gpu"}, "status":{}})).into_response();
+            }
+            if path.ends_with("/clusterqueues/gpu") {
+                return axum::Json(json!({"apiVersion":"kueue.x-k8s.io/v1beta1", "kind":"ClusterQueue", "metadata":{"name":"gpu"}, "spec":{}, "status":{}})).into_response();
+            }
+            if method == axum::http::Method::POST && path.ends_with("/jobs") {
+                if stored.is_some() {
+                    return (axum::http::StatusCode::CONFLICT, axum::Json(json!({"apiVersion":"v1", "kind":"Status", "status":"Failure", "reason":"AlreadyExists", "message":"job exists", "code":409}))).into_response();
+                }
+                let mut object: Value = serde_json::from_slice(&body).unwrap();
+                object["metadata"]["uid"] = json!("uid-work");
+                object["metadata"]["resourceVersion"] = json!("1");
+                if !uri.query().unwrap_or_default().contains("dryRun=All") { *stored = Some(object.clone()); }
+                return axum::Json(object).into_response();
+            }
+            if method == axum::http::Method::GET && path.ends_with("/jobs/work") && let Some(object) = stored.as_ref() {
+                return axum::Json(object.clone()).into_response();
+            }
+            (axum::http::StatusCode::NOT_FOUND, axum::Json(json!({"apiVersion":"v1", "kind":"Status", "status":"Failure", "reason":"NotFound", "message":"not found", "code":404}))).into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let kube = kube::Client::try_from(kube::Config::new(
+        format!("http://{address}").parse().unwrap(),
+    ))
+    .unwrap();
+    let jwks = JwksServer::start(vec![testing::jwk("a")]).await;
+    let url = serve_with_kube(
+        &jwks,
+        shipped_policy(),
+        Some(Grants {
+            verbs: &["get", "use", "create", "delete"],
+            namespaces: &["team-e2e"],
+        }),
+        kube,
+    )
+    .await;
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(url.as_str()).auth_header(run_token(|_| {})),
+    );
+    let client = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::from_build_env(),
+    )
+    .serve_with_lifecycle(
+        transport,
+        ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        },
+    )
+    .await
+    .unwrap();
+    let mut args = json!({"namespace":"team-e2e", "queue":"gpu", "cancel_with_run":false, "manifest":{
+        "apiVersion":"batch/v1", "kind":"Job", "metadata":{"name":"work"},
+        "spec":{"template":{"spec":{"restartPolicy":"Never", "containers":[{"name":"work", "image":"busybox:1.37"}]}}}
+    }}).as_object().unwrap().clone();
+    let plan = client
+        .call_tool(CallToolRequestParams::new("workload_plan").with_arguments(args.clone()))
+        .await
+        .unwrap();
+    assert_ne!(plan.is_error, Some(true), "{plan:?}");
+    let plan: Value = serde_json::from_str(
+        serde_json::to_value(plan).unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let independent_hash = plan["plan_hash"].clone();
+    args.insert("plan_hash".into(), independent_hash.clone());
+    args.insert("cancel_with_run".into(), json!(true));
+    let refusal_text = refusal(&client, "workload_submit", args.clone()).await;
+    assert!(refusal_text.contains("does not match"), "{refusal_text}");
+    assert!(stored.lock().unwrap().is_none());
+    let bound_plan = client
+        .call_tool(CallToolRequestParams::new("workload_plan").with_arguments(args.clone()))
+        .await
+        .unwrap();
+    assert_ne!(bound_plan.is_error, Some(true), "{bound_plan:?}");
+    let bound_plan: Value = serde_json::from_str(
+        serde_json::to_value(bound_plan).unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let bound_hash = bound_plan["plan_hash"].clone();
+    assert_ne!(independent_hash, bound_hash);
+    args.insert("cancel_with_run".into(), json!(false));
+    let submitted = client
+        .call_tool(CallToolRequestParams::new("workload_submit").with_arguments(args.clone()))
+        .await
+        .unwrap();
+    assert_ne!(submitted.is_error, Some(true), "{submitted:?}");
+    assert!(stored.lock().unwrap().is_some());
+    args.insert("cancel_with_run".into(), json!(true));
+    args.insert("plan_hash".into(), bound_hash);
+    for tool in ["workload_plan", "workload_submit"] {
+        let text = refusal(&client, tool, args.clone()).await;
+        assert!(
+            text.contains("already exists with different content"),
+            "{tool}: {text}"
+        );
+    }
+    assert!(
+        stored.lock().unwrap().as_ref().unwrap()["metadata"]["labels"]
+            .get("crucible.dev/cancel-with-run")
+            .is_none()
+    );
 }

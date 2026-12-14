@@ -695,6 +695,12 @@ pub fn normalize(
     ];
     check_reserved(meta, "/metadata", &object_labels, cfg)?;
     let labels = object_entry(meta, "labels", "metadata.labels")?;
+    if labels.contains_key(&l.cancel_with_run) {
+        return Err(forbidden(
+            format!("/metadata/labels/{}", l.cancel_with_run),
+            "a server-owned label; use the cancel_with_run argument",
+        ));
+    }
     set_label(labels, QUEUE_LABEL, queue.as_str())?;
     set_label(labels, &l.managed_by, l.manager.as_str())?;
     set_label(labels, &l.run_id, caller.run_id.as_str())?;
@@ -2205,6 +2211,22 @@ mod tests {
         let mut forged = job();
         forged["metadata"]["labels"] = json!({cfg.labels.cancel_with_run.clone(): "true"});
         assert!(normalize(forged, &caller, &queue(), &cfg).is_err());
+    }
+
+    #[test]
+    fn custom_label_allowlists_cannot_forge_run_lifetime_policy() {
+        let mut cfg = Config::default();
+        cfg.profile
+            .lists
+            .allowed_labels
+            .insert(cfg.labels.cancel_with_run.clone());
+        let mut object = job();
+        object["metadata"]["labels"] = json!({cfg.labels.cancel_with_run.clone(): "true"});
+        let error = normalize(object, &caller(), &queue(), &cfg).unwrap_err();
+        assert!(
+            error.to_string().contains("cancel_with_run argument"),
+            "{error}"
+        );
     }
 
     #[test]

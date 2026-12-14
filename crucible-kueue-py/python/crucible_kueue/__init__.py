@@ -458,7 +458,7 @@ class _Tools(Generic[R]):
             expose=expose,
             results=results,
             environment=environment,
-            cancel_with_run=cancel_with_run,
+            cancel_with_run=True if cancel_with_run else None,
         )
 
     def workload_submit(
@@ -481,7 +481,7 @@ class _Tools(Generic[R]):
             expose=expose,
             results=results,
             environment=environment,
-            cancel_with_run=cancel_with_run,
+            cancel_with_run=True if cancel_with_run else None,
         )
 
     def workload_status(
@@ -769,6 +769,7 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         grep: Optional[str] = None,
         max_bytes: int = _MAX_LOG_BYTES,
         results: Optional[str] = None,
+        cancel_with_run: bool = False,
     ) -> str:
         """Run a Job (or other batch workload) to its end and answer its log.
 
@@ -777,7 +778,9 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         status in ``body``. With ``results``, ``results()`` then fetches the
         files a Job left in that directory, whether it passed or failed.
         """
-        job = await self.submit(queue, manifest, namespace, results=results)
+        job = await self.submit(
+            queue, manifest, namespace, results=results, cancel_with_run=cancel_with_run
+        )
         kind, name = manifest["kind"], job["name"]
         await self.wait(kind, name, "finished", namespace=namespace, timeout=timeout)
         logs = await self.workload_logs(
@@ -812,6 +815,7 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         namespace: Optional[str] = None,
         timeout: float = 3600.0,
         log_file: Optional[os.PathLike[str] | str] = None,
+        cancel_with_run: bool = False,
     ) -> AsyncIterator[str]:
         """Serve a Job, Deployment, StatefulSet or LeaderWorkerSet and yield its URL.
 
@@ -822,7 +826,9 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         happened inside. With ``log_file``, captures the workload's logs to
         that path from submission until exit.
         """
-        served = await self.submit(queue, manifest, namespace, expose=[port])
+        served = await self.submit(
+            queue, manifest, namespace, expose=[port], cancel_with_run=cancel_with_run
+        )
         kind, name = manifest["kind"], served["name"]
         service = served["service"]
         host = service["host"]
@@ -1103,6 +1109,7 @@ class Client(_Tools[Json]):
         grep: Optional[str] = None,
         max_bytes: int = _MAX_LOG_BYTES,
         results: Optional[str] = None,
+        cancel_with_run: bool = False,
     ) -> str:
         """Run a Job (or other batch workload) to its end and answer its log.
 
@@ -1111,7 +1118,9 @@ class Client(_Tools[Json]):
         status in ``body``. With ``results``, ``results()`` then fetches the
         files a Job left in that directory, whether it passed or failed.
         """
-        job = self.submit(queue, manifest, namespace, results=results)
+        job = self.submit(
+            queue, manifest, namespace, results=results, cancel_with_run=cancel_with_run
+        )
         kind, name = manifest["kind"], job["name"]
         self.wait(kind, name, "finished", namespace=namespace, timeout=timeout)
         logs = self.workload_logs(
@@ -1146,6 +1155,7 @@ class Client(_Tools[Json]):
         namespace: Optional[str] = None,
         timeout: float = 3600.0,
         log_file: Optional[os.PathLike[str] | str] = None,
+        cancel_with_run: bool = False,
     ) -> Iterator[str]:
         """Serve a Job, Deployment, StatefulSet or LeaderWorkerSet and yield its URL.
 
@@ -1156,7 +1166,9 @@ class Client(_Tools[Json]):
         happened inside. With ``log_file``, captures the workload's logs to
         that path from submission until exit.
         """
-        served = self.submit(queue, manifest, namespace, expose=[port])
+        served = self.submit(
+            queue, manifest, namespace, expose=[port], cancel_with_run=cancel_with_run
+        )
         kind, name = manifest["kind"], served["name"]
         service = served["service"]
         host = service["host"]
