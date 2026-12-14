@@ -2,6 +2,10 @@
 
 `AsyncClient` (asyncio) and `Client` (blocking) read `CRUCIBLE_TASK_SERVERS` when `servers = ["kueue"]` is declared under `[workflow]`.
 
+`submit(..., cancel_with_run=True)` binds a workload to its controller run; both clients
+forward the same policy to plan and submit. It defaults to false. Collect results before
+the run ends, when opted-in workloads are deleted.
+
 ## Recipes
 
 ### Run a batch Job

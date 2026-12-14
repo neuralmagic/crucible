@@ -448,6 +448,7 @@ class _Tools(Generic[R]):
         expose: Optional[list[int]] = None,
         results: Optional[str] = None,
         environment: Optional[str] = None,
+        cancel_with_run: bool = False,
     ) -> R:
         return self.call(
             "workload_plan",
@@ -457,6 +458,7 @@ class _Tools(Generic[R]):
             expose=expose,
             results=results,
             environment=environment,
+            cancel_with_run=cancel_with_run,
         )
 
     def workload_submit(
@@ -468,6 +470,7 @@ class _Tools(Generic[R]):
         expose: Optional[list[int]] = None,
         results: Optional[str] = None,
         environment: Optional[str] = None,
+        cancel_with_run: bool = False,
     ) -> R:
         return self.call(
             "workload_submit",
@@ -478,6 +481,7 @@ class _Tools(Generic[R]):
             expose=expose,
             results=results,
             environment=environment,
+            cancel_with_run=cancel_with_run,
         )
 
     def workload_status(
@@ -681,6 +685,7 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         expose: Optional[list[int]] = None,
         results: Optional[str] = None,
         environment: Optional[str] = None,
+        cancel_with_run: bool = False,
     ) -> Json:
         """Plan ``manifest`` and submit it under the hash the plan answered.
 
@@ -689,13 +694,15 @@ class AsyncClient(_Tools[Awaitable[Json]]):
         ``ports``; the Service is deleted with the workload.
 
         ``results`` names a directory in a Job's containers whose files
-        ``results()`` fetches once the Job has finished.
+        ``results()`` fetches once the Job has finished. With ``cancel_with_run``,
+        the controller deletes the workload when its run ends; collect results first.
         """
         plan = await self.workload_plan(
-            queue, manifest, namespace, expose, results, environment
+            queue, manifest, namespace, expose, results, environment, cancel_with_run
         )
         return await self.workload_submit(
-            queue, manifest, plan["plan_hash"], namespace, expose, results, environment
+            queue, manifest, plan["plan_hash"], namespace, expose, results,
+            environment, cancel_with_run,
         )
 
     async def results(
@@ -1014,6 +1021,7 @@ class Client(_Tools[Json]):
         expose: Optional[list[int]] = None,
         results: Optional[str] = None,
         environment: Optional[str] = None,
+        cancel_with_run: bool = False,
     ) -> Json:
         """Plan ``manifest`` and submit it under the hash the plan answered.
 
@@ -1022,13 +1030,15 @@ class Client(_Tools[Json]):
         ``ports``; the Service is deleted with the workload.
 
         ``results`` names a directory in a Job's containers whose files
-        ``results()`` fetches once the Job has finished.
+        ``results()`` fetches once the Job has finished. With ``cancel_with_run``,
+        the controller deletes the workload when its run ends; collect results first.
         """
         plan = self.workload_plan(
-            queue, manifest, namespace, expose, results, environment
+            queue, manifest, namespace, expose, results, environment, cancel_with_run
         )
         return self.workload_submit(
-            queue, manifest, plan["plan_hash"], namespace, expose, results, environment
+            queue, manifest, plan["plan_hash"], namespace, expose, results,
+            environment, cancel_with_run,
         )
 
     def results(

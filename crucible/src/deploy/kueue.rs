@@ -712,7 +712,7 @@ fn caller_cluster_role(cfg: &KueueCfg) -> rbac::ClusterRole {
 }
 
 /// The (group, plural) of every kind crucible-kueue serves.
-const SERVED_KINDS: &[(&str, &str)] = &[
+pub(crate) const SERVED_KINDS: &[(&str, &str)] = &[
     ("batch", "jobs"),
     ("ray.io", "rayjobs"),
     ("leaderworkerset.x-k8s.io", "leaderworkersets"),

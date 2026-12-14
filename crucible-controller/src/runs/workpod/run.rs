@@ -1298,9 +1298,10 @@ pub(crate) async fn teardown_run_resources(
             "deleting the run's gateway failed; the gateway sweep removes it"
         );
     }
-    let resources: [&dyn crate::runs::workpod::run_resources::RunResource; 2] = [
+    let resources: [&dyn crate::runs::workpod::run_resources::RunResource; 3] = [
         &crate::runs::workpod::buildit::BuilditJobs,
         &crate::runs::workpod::environments::KueueEnvironments,
+        &crate::runs::workpod::kueue_workloads::KueueWorkloads,
     ];
     for resource in resources {
         if let Err(e) = crate::runs::workpod::run_resources::teardown(

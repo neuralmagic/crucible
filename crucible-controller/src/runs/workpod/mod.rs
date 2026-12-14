@@ -39,6 +39,7 @@ pub mod gateway;
 mod git_sidecar;
 mod jira_sidecar;
 pub(crate) mod kube_dispatcher;
+pub(crate) mod kueue_workloads;
 mod markers;
 pub mod registries;
 pub(crate) mod retry;
@@ -91,6 +92,7 @@ pub use dispatcher::{PodDispatcher, TerminalState, TurnPhase};
 pub(crate) use environments::EnvironmentSweep;
 pub(crate) use gateway::GatewaySweep;
 pub use kube_dispatcher::KubePodDispatcher;
+pub(crate) use kueue_workloads::KueueWorkloadSweep;
 pub use run::{
     LaunchSecrets, RunAdmission, RunDisposition, RunDocs, RunRenderOpts, collect_run_pod,
     render_run_docs, run_pod_name, stamp_run_pod,

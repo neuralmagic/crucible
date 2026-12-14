@@ -591,3 +591,25 @@ def test_environment_kubeconfig_writes_proxy_config_and_cleans_up(
         )
         assert parsed2["users"][0]["user"] == {"token": served.token}
     assert not Path(path2).exists()
+
+
+@pytest.mark.parametrize("cancel_with_run", [False, True])
+def test_submit_keeps_the_same_lifetime_policy_in_plan_and_submit(cancel_with_run: bool) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def respond(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        calls.append((tool, args))
+        return {"status": "ok", "plan_hash": "abc"}
+
+    with mcp_stub(respond) as url:
+        client = Client(url=url, token="t")
+        client.submit("gpu", {"metadata": {"name": "train"}}, cancel_with_run=cancel_with_run)
+        async def run_async() -> None:
+            client = AsyncClient(url=url, token="t")
+            await client.submit("gpu", {"metadata": {"name": "train"}}, cancel_with_run=cancel_with_run)
+        asyncio.run(run_async())
+    assert [tool for tool, _ in calls] == ["workload_plan", "workload_submit"] * 2
+    for tool, args in calls:
+        assert args["cancel_with_run"] == cancel_with_run
+        if tool == "workload_submit":
+            assert args["plan_hash"] == "abc"

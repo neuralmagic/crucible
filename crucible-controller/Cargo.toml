@@ -16,6 +16,7 @@ strum.workspace = true
 # selector, the Tier 1 envelope, and the AgentEvent NDJSON types the SSE relay reads — one
 # source of truth, no cross-crate "keep in sync" drift.
 crucible-ci = { path = "../crucible-ci" }
+crucible-kueue = { path = "../crucible-kueue" }
 crucible-contract = { path = "../crucible-contract", features = ["openapi"] }
 crucible-crypto = { path = "../crucible-crypto", features = ["jwt", "rcgen", "gcp"] }
 crucible = { path = "../crucible", default-features = false }
@@ -196,8 +197,6 @@ embedded-db = ["dep:postgresql_embedded"]
 tempfile = "3"
 # Decoding a compressed response in the API tests; already in the tree via tower-http.
 zstd = "0.14"
-# The kueue e2e suites: crucible-kueue served against this controller's agent token endpoint.
-crucible-kueue = { path = "../crucible-kueue" }
 crucible-mcp-auth = { path = "../crucible-mcp-auth", features = ["e2e"] }
 rmcp = { version = "3.6", features = ["client", "transport-streamable-http-client-reqwest"] }
 # `Builder::start_paused` for the virtual-clock tests.

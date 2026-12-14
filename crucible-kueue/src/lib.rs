@@ -13,6 +13,7 @@ pub mod environment;
 pub mod hardware;
 pub mod kinds;
 pub mod kueue;
+pub mod lifecycle;
 pub mod manifest;
 pub mod namespaces;
 pub mod profile;

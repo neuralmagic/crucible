@@ -207,6 +207,7 @@ pub struct Labels {
     /// The sandbox that presented a run's token when the workload was planned and submitted.
     pub actor: String,
     pub task_cancelled: String,
+    pub cancel_with_run: String,
 }
 
 impl Labels {
@@ -224,6 +225,7 @@ impl Labels {
             stopped_replicas: key("stopped-replicas"),
             actor: key("actor"),
             task_cancelled: key("task-cancelled"),
+            cancel_with_run: key("cancel-with-run"),
         }
     }
 

@@ -13,6 +13,10 @@ pub enum Unsupported {
     NetworkPolicies,
     #[error("this dispatcher rewrites no Secrets")]
     SecretValues,
+    #[error("this dispatcher cannot delete run-bound Kueue workloads")]
+    KueueWorkloadCleanup,
+    #[error("this dispatcher cannot list run-bound Kueue workloads")]
+    KueueWorkloadDiscovery,
 }
 
 /// The cluster boundary every work kind is dispatched over: create a pod, wait for it to go terminal,
@@ -129,6 +133,21 @@ pub trait PodDispatcher: Send + Sync {
         _label: &str,
     ) -> Result<BTreeSet<String>> {
         Ok(BTreeSet::new())
+    }
+    async fn delete_run_kueue_workloads(
+        &self,
+        _cluster: &str,
+        _namespace: &str,
+        _run: &str,
+    ) -> Result<()> {
+        Err(Unsupported::KueueWorkloadCleanup.into())
+    }
+    async fn kueue_workload_run_keys(
+        &self,
+        _cluster: &str,
+        _namespace: &str,
+    ) -> Result<BTreeSet<String>> {
+        Err(Unsupported::KueueWorkloadDiscovery.into())
     }
     async fn delete_kueue_environments(
         &self,

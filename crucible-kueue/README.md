@@ -37,6 +37,28 @@ KubeRay accepts a TTL; a JobSet's deadline goes on each replicated Job, a PyTorc
 `runPolicy`). Both defaults are flags. `workload_plan` and `workload_submit` report that TTL as
 `finished_retention_seconds`; past it the object, its pods, logs and task are gone.
 
+`cancel_with_run` is an optional boolean on both `workload_plan` and `workload_submit`,
+false by default. Set it to true in both calls to bind the workload's lifetime to its
+controller run. It is included in the plan hash and stamps
+`crucible.dev/cancel-with-run=true`; manifests cannot set this reserved label directly.
+Only run identities outside an environment may opt in; authorization also requires
+permission to delete the named workload. Environments already have their
+own run cleanup.
+
+The controller deletes opted-in workloads on run cancellation or completion and sweeps
+orphans after a missed teardown. This applies to every supported kind, including Job and
+JobSet, and deletes completed workloads too: collect results before the run ends.
+Independent workloads and workloads owned by people are untouched. Cleanup uses UID and
+resource-version preconditions and retries failures through the orphan sweep.
+
+Deploy the updated controller and render/apply the loop RBAC before relying on this policy.
+The `crucible-kueue-workloads-reaper` Role grants configured `sandbox_readers` list/delete
+on supported kinds only in `[kueue] workload_namespaces`; Kubernetes RBAC cannot restrict
+these verbs by label. The cleanup library enforces manager, run owner, run ID, and opt-in
+labels. A standalone Kueue server stamps the policy but needs an external run-lifecycle
+reaper. Controller deployments use the default `crucible.dev` domain and `crucible-kueue`
+manager.
+
 Planning or submitting a workload that already exists with the same plan hash answers as the
 first time did (`dry_run: "already submitted with this plan"`, `submitted: false`), so a retried
 caller can run plan then submit again. One of that name with other content is refused.

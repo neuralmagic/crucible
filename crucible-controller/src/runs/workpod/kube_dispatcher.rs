@@ -241,6 +241,41 @@ impl PodDispatcher for KubePodDispatcher {
             .collect())
     }
 
+    async fn delete_run_kueue_workloads(
+        &self,
+        cluster: &str,
+        namespace: &str,
+        run: &str,
+    ) -> Result<()> {
+        let run = crucible_kueue::caller::RunId::parse(run)
+            .context("validating the run identity for Kueue workload cleanup")?;
+        let client = self
+            .clusters
+            .client(cluster)
+            .await
+            .context("connecting to the cluster for Kueue workload cleanup")?;
+        crucible_kueue::lifecycle::RunWorkloads::default()
+            .delete_for_run(client, namespace, &run)
+            .await
+            .context("deleting run-bound Kueue workloads")
+    }
+
+    async fn kueue_workload_run_keys(
+        &self,
+        cluster: &str,
+        namespace: &str,
+    ) -> Result<BTreeSet<String>> {
+        let client = self
+            .clusters
+            .client(cluster)
+            .await
+            .context("connecting to the cluster for Kueue workload discovery")?;
+        crucible_kueue::lifecycle::RunWorkloads::default()
+            .run_keys(client, namespace)
+            .await
+            .context("listing run-bound Kueue workloads")
+    }
+
     async fn delete_kueue_environments(
         &self,
         cluster: &str,

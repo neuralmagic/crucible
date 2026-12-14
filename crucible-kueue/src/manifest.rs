@@ -161,6 +161,13 @@ pub enum ManifestError {
     #[error("manifest must be a JSON object")]
     NotObject,
     #[error(
+        "cancel_with_run=true requires a run identity outside an environment; {owner} caller in {namespace} must use cancel_with_run=false"
+    )]
+    CancelWithRun {
+        owner: &'static str,
+        namespace: String,
+    },
+    #[error(
         "expose takes a Job, Deployment, StatefulSet or LeaderWorkerSet; a {kind} makes its own Services"
     )]
     ExposeKind { kind: &'static str },
@@ -294,6 +301,27 @@ pub fn docker_config(secret: &Value) -> Option<&Value> {
 }
 
 impl Normalized {
+    pub fn cancel_with_run(
+        mut self,
+        enabled: bool,
+        caller: &Caller,
+        cfg: &Config,
+    ) -> Result<Self, ManifestError> {
+        if !enabled {
+            return Ok(self);
+        }
+        if caller.owner != crate::caller::OwnerKind::Run || caller.guest.is_some() {
+            return Err(ManifestError::CancelWithRun {
+                owner: caller.owner.as_str(),
+                namespace: caller.namespace.to_string(),
+            });
+        }
+        self.object["metadata"]["labels"][&cfg.labels.cancel_with_run] =
+            Value::String("true".into());
+        self.rehash();
+        Ok(self)
+    }
+
     pub fn total_requests(&self) -> BTreeMap<String, ParsedQuantity> {
         total_requests(&self.pod_sets)
     }
@@ -2151,6 +2179,72 @@ mod tests {
     use crate::config::PullSecret;
     use crate::manifest::*;
     use serde_json::json;
+
+    #[test]
+    fn run_lifetime_is_opt_in_and_bound_to_the_plan_hash() {
+        let cfg = Config::default();
+        let caller = caller();
+        let independent = normalize(job(), &caller, &queue(), &cfg).unwrap();
+        let default_hash = independent.plan_hash.clone();
+        let independent = independent.cancel_with_run(false, &caller, &cfg).unwrap();
+        assert_eq!(independent.plan_hash, default_hash);
+        assert!(
+            independent.object["metadata"]["labels"]
+                .get(&cfg.labels.cancel_with_run)
+                .is_none()
+        );
+        let bound = normalize(job(), &caller, &queue(), &cfg)
+            .unwrap()
+            .cancel_with_run(true, &caller, &cfg)
+            .unwrap();
+        assert_eq!(
+            bound.object["metadata"]["labels"][&cfg.labels.cancel_with_run],
+            "true"
+        );
+        assert_ne!(bound.plan_hash, default_hash);
+        let mut forged = job();
+        forged["metadata"]["labels"] = json!({cfg.labels.cancel_with_run.clone(): "true"});
+        assert!(normalize(forged, &caller, &queue(), &cfg).is_err());
+    }
+
+    #[test]
+    fn personal_workloads_cannot_claim_a_run_lifetime() {
+        let cfg = Config::default();
+        let mut caller = caller();
+        caller.owner = crate::caller::OwnerKind::Person;
+        let normalized = normalize(job(), &caller, &queue(), &cfg).unwrap();
+        assert!(matches!(
+            normalized.cancel_with_run(true, &caller, &cfg),
+            Err(ManifestError::CancelWithRun { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn environment_workloads_use_the_environment_lifetime() {
+        let cfg = Config::default();
+        let mut caller = caller();
+        let client =
+            kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
+                .unwrap();
+        caller.guest = Some(crate::caller::Guest {
+            environment: "env-a".into(),
+            client,
+            home: caller.namespace.clone(),
+            backing: caller.namespace.clone(),
+            queue: queue(),
+        });
+        let normalized = normalize(job(), &caller, &queue(), &cfg).unwrap();
+        assert!(matches!(
+            normalized.cancel_with_run(true, &caller, &cfg),
+            Err(ManifestError::CancelWithRun { .. })
+        ));
+        assert!(
+            normalize(job(), &caller, &queue(), &cfg)
+                .unwrap()
+                .cancel_with_run(false, &caller, &cfg)
+                .is_ok()
+        );
+    }
 
     fn caller() -> Caller {
         Caller::for_test()

@@ -569,6 +569,14 @@ pub struct QueueArgs {
     pub queue: String,
 }
 
+struct PlanInput<'a> {
+    queue: &'a str,
+    manifest: Value,
+    expose: &'a [u16],
+    results: Option<&'a str>,
+    cancel_with_run: bool,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct PlanArgs {
     /// Namespace to act in. A run's token is bound to its own; a person names one they may use.
@@ -607,6 +615,11 @@ pub struct PlanArgs {
     /// may total; larger artifacts belong in a registry.
     #[serde(default)]
     pub results: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Delete this workload when its owning controller run ends, including cancellation. Defaults to false. Requires a run identity outside an environment; use the same value in plan and submit."
+    )]
+    pub cancel_with_run: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -625,7 +638,9 @@ pub struct SubmitArgs {
     pub queue: String,
     /// The manifest exactly as passed to workload_plan.
     pub manifest: Map<String, Value>,
-    /// plan_hash returned by workload_plan for this queue, manifest, expose and results.
+    #[schemars(
+        description = "The hash returned by workload_plan with the same queue, manifest, expose, results and cancel_with_run."
+    )]
     pub plan_hash: String,
     /// The ports exactly as passed to workload_plan.
     #[serde(default)]
@@ -633,6 +648,11 @@ pub struct SubmitArgs {
     /// The results directory exactly as passed to workload_plan.
     #[serde(default)]
     pub results: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "Delete this workload when its owning controller run ends, including cancellation. Defaults to false. Requires a run identity outside an environment; use the same value in plan and submit."
+    )]
+    pub cancel_with_run: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1235,11 +1255,15 @@ impl KueueMcp {
     async fn plan(
         &self,
         caller: &Caller,
-        queue: &str,
-        manifest: Value,
-        expose: &[u16],
-        results: Option<&str>,
+        input: PlanInput<'_>,
     ) -> Result<(Normalized, ClusterQueue), ToolError> {
+        let PlanInput {
+            queue,
+            manifest,
+            expose,
+            results,
+            cancel_with_run,
+        } = input;
         let queue = match &caller.guest {
             None => queue,
             Some(g) if queue.is_empty() || queue == g.queue.as_str() => g.queue.as_str(),
@@ -1255,6 +1279,7 @@ impl KueueMcp {
         let queue = QueueName::parse(queue)?;
         let results = results.map(ResultsDir::parse).transpose()?;
         let normalized = manifest::normalize(manifest, caller, &queue, &self.config)?
+            .cancel_with_run(cancel_with_run, caller, &self.config)?
             .collecting(results.as_ref(), &self.config)?
             .exposing(expose)?
             .tunneling(caller, &self.config)?;
@@ -2472,10 +2497,13 @@ impl KueueMcp {
                 let (n, cq) = self
                     .plan(
                         &c,
-                        &args.queue,
-                        Value::Object(args.manifest),
-                        &args.expose,
-                        args.results.as_deref(),
+                        PlanInput {
+                            queue: &args.queue,
+                            manifest: Value::Object(args.manifest),
+                            expose: &args.expose,
+                            results: args.results.as_deref(),
+                            cancel_with_run: args.cancel_with_run,
+                        },
                     )
                     .await?;
                 let pull_sources = self.pull_sources(&n).await?;
@@ -2543,7 +2571,7 @@ impl KueueMcp {
     }
 
     #[tool(
-        description = "Create a planned workload. The manifest, queue, expose and results must be the ones passed to workload_plan and plan_hash must match. Resubmitting an identical plan is a no-op. service says where an exposed workload is reached once its pods are ready.",
+        description = "Create a planned workload. The manifest, queue, expose, results and cancel_with_run must be the ones passed to workload_plan and plan_hash must match. Resubmitting an identical plan is a no-op. service says where an exposed workload is reached once its pods are ready.",
         annotations(
             title = "Submit a workload",
             read_only_hint = false,
@@ -2569,10 +2597,13 @@ impl KueueMcp {
                 let (n, _) = self
                     .plan(
                         &c,
-                        &args.queue,
-                        Value::Object(args.manifest),
-                        &args.expose,
-                        args.results.as_deref(),
+                        PlanInput {
+                            queue: &args.queue,
+                            manifest: Value::Object(args.manifest),
+                            expose: &args.expose,
+                            results: args.results.as_deref(),
+                            cancel_with_run: args.cancel_with_run,
+                        },
                     )
                     .await?;
                 let pull_sources = self.pull_sources(&n).await?;

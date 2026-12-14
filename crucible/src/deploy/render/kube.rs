@@ -424,6 +424,11 @@ pub fn render(
         let yaml = serde_norway::to_string(&obj).context("serializing buildit RBAC")?;
         out.push_str(&format!("---\n{yaml}"));
     }
+    for obj in r.kueue_workloads_reaper_rbac() {
+        let yaml =
+            serde_norway::to_string(&obj).context("serializing kueue workloads reaper RBAC")?;
+        out.push_str(&format!("---\n{yaml}"));
+    }
     for obj in r.kueue_environments_reaper_rbac() {
         let yaml =
             serde_norway::to_string(&obj).context("serializing kueue environments reaper RBAC")?;
@@ -2198,6 +2203,35 @@ exit $rc
             ));
         }
         objects
+    }
+
+    fn kueue_workloads_reaper_rbac(&self) -> Vec<SandboxRbacObject> {
+        let Some(kueue) = &self.profile.kueue else {
+            return Vec::new();
+        };
+        if self.profile.cluster.sandbox_readers.is_empty() {
+            return Vec::new();
+        }
+        let rules: Vec<_> = crate::deploy::kueue::SERVED_KINDS
+            .iter()
+            .map(|(group, plural)| rbac::PolicyRule {
+                api_groups: Some(vec![(*group).into()]),
+                resources: Some(vec![(*plural).into()]),
+                verbs: vec!["list".into(), "delete".into()],
+                ..Default::default()
+            })
+            .collect();
+        kueue
+            .workload_namespaces
+            .iter()
+            .flat_map(|ns| {
+                self.reader_grant(
+                    "crucible-kueue-workloads-reaper",
+                    ns.as_str(),
+                    rules.clone(),
+                )
+            })
+            .collect()
     }
 
     fn kueue_environments_reaper_rbac(&self) -> Vec<SandboxRbacObject> {
@@ -5474,6 +5508,63 @@ mod tests {
 
     /// The NetworkPolicy under kubernetes allows ingress from sandbox pods (the openshell
     /// managed-by label) on the gateway port (17670), broker port (8849), OTLP collector port
+    #[test]
+    fn kueue_cleanup_rights_are_scoped_to_workload_namespaces_and_controller_readers() {
+        let manifest = k8s_manifest();
+        let kueue =
+            "[kueue]\nclusters = [\"pirate\"]\nworkload_namespaces = [\"team-a\", \"team-b\"]\n";
+        assert!(
+            !render_k8s_manifest(&manifest, &k8s_profile(kueue))
+                .contains("crucible-kueue-workloads-reaper")
+        );
+        let profile = k8s_profile(&format!(
+            "sandbox_readers = [\"crucible-control/crucible-controller\"]\n{kueue}"
+        ));
+        let yaml = render_k8s_manifest(&manifest, &profile);
+        let docs: Vec<serde_json::Value> = serde_norway::Deserializer::from_str(&yaml)
+            .map(|d| <serde_json::Value as serde::Deserialize>::deserialize(d).unwrap())
+            .collect();
+        let grants: Vec<_> = docs
+            .iter()
+            .filter(|d| d["metadata"]["name"] == "crucible-kueue-workloads-reaper")
+            .collect();
+        assert_eq!(grants.len(), 4);
+        for grant in grants {
+            assert!(
+                ["team-a", "team-b"].contains(&grant["metadata"]["namespace"].as_str().unwrap())
+            );
+            match grant["kind"].as_str().unwrap() {
+                "Role" => {
+                    let rules = grant["rules"].as_array().unwrap();
+                    assert_eq!(
+                        rules.len(),
+                        crucible_kueue::manifest::WorkloadKind::ALL.len()
+                    );
+                    for kind in crucible_kueue::manifest::WorkloadKind::ALL {
+                        let api = kind.api_resource();
+                        assert!(
+                            rules
+                                .iter()
+                                .any(|rule| rule["apiGroups"] == serde_json::json!([api.group])
+                                    && rule["resources"] == serde_json::json!([api.plural])
+                                    && rule["verbs"] == serde_json::json!(["list", "delete"]))
+                        );
+                    }
+                }
+                "RoleBinding" => {
+                    assert_eq!(grant["roleRef"]["kind"], "Role");
+                    assert_eq!(
+                        grant["subjects"],
+                        serde_json::json!([{
+                            "kind": "ServiceAccount", "name": "crucible-controller", "namespace": "crucible-control"
+                        }])
+                    );
+                }
+                other => panic!("unexpected cleanup grant {other}"),
+            }
+        }
+    }
+
     /// (17671), and each `[mcp]` server's port.
     #[test]
     fn kubernetes_netpol_allows_sandbox_ingress_on_the_engines_ports() {
