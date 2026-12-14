@@ -57,6 +57,9 @@ enum Command {
     /// Recurrences: what fires when, and whether each is enabled.
     Schedules(ops::launches::Schedules),
 
+    /// Schedule a registered playbook. Each firing spends against --max-cost.
+    ScheduleCreate(ops::launches::ScheduleCreate),
+
     /// Fire a schedule now instead of at its next window. Its run advances the cursor.
     ScheduleFire(ops::launches::ScheduleFire),
 
@@ -494,6 +497,7 @@ pub async fn run() -> Result<()> {
         Command::Runs(op) => op.run(&c).await?,
         Command::Run(op) => op.run(&c).await?,
         Command::Schedules(op) => op.run(&c).await?,
+        Command::ScheduleCreate(op) => op.run(&c).await?,
         Command::ScheduleFire(op) => op.run(&c).await?,
         Command::ScheduleTestFire(op) => op.run(&c).await?,
         Command::Watches(op) => op.run(&c).await?,

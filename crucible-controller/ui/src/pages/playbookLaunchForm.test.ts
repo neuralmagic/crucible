@@ -488,7 +488,7 @@ describe('launchBody', () => {
     });
   });
 
-  it('names no provider: a playbook run takes its agent from the pack manifest', () => {
+  it('leaves provider resolution to the controller when no provider is selected', () => {
     const body = launchBody(specsOf(FIXTURE), {}, {
       maxCost: 1,
       maxTime: '90s',
@@ -496,6 +496,21 @@ describe('launchBody', () => {
     });
     expect('provider' in body).toBe(false);
     expect('model' in body).toBe(false);
+  });
+
+  it('pins the selected provider and model on launches and option refreshes', () => {
+    const ceilings = {
+      maxCost: 1,
+      maxTime: '30m',
+      schemaDigest: 'sha256:beef',
+      agent: { provider: ' openai ', model: ' chosen-model ' },
+    };
+    expect(launchBody(specsOf(FIXTURE), {}, ceilings)).toMatchObject({
+      provider: 'openai', model: 'chosen-model',
+    });
+    expect(refreshBody(ceilings)).toMatchObject({
+      provider: 'openai', model: 'chosen-model',
+    });
   });
 
   it('sends a blank required param so the endpoint answers for it', () => {
@@ -610,6 +625,7 @@ describe('scheduleBody', () => {
         maxTime: '30m',
         schemaDigest: 'sha256:beef',
         dispatchTarget: 'wharf',
+        agent: { provider: 'openai', model: 'chosen-model' },
       },
       { playbook: 'survey', cronExpr: ' 0 6 * * MON-FRI ', tz: ' America/New_York ' }
     );
@@ -620,12 +636,14 @@ describe('scheduleBody', () => {
       max_time: '30m',
       schema_digest: 'sha256:beef',
       dispatch_target: 'wharf',
+      provider: 'openai',
+      model: 'chosen-model',
       cron_expr: '0 6 * * MON-FRI',
       tz: 'America/New_York',
     });
   });
 
-  it('names no provider either: a firing launches the same body a run-now does', () => {
+  it('leaves scheduled firings on configured defaults when no provider is selected', () => {
     const body = scheduleBody(
       specsOf(FIXTURE),
       { topic: 'attention' },
@@ -634,6 +652,21 @@ describe('scheduleBody', () => {
     );
     expect('provider' in body).toBe(false);
     expect('model' in body).toBe(false);
+  });
+
+  it('omits a blank model and clears both fields when the provider is cleared', () => {
+    const ceilings = { maxCost: 1, maxTime: '30m', schemaDigest: 'sha256:beef' };
+    const recurrence = { playbook: 'survey', cronExpr: '0 6 * * MON-FRI', tz: 'UTC' };
+    const providerOnly = scheduleBody([], {}, {
+      ...ceilings, agent: { provider: 'openai', model: ' ' },
+    }, recurrence);
+    expect(providerOnly.provider).toBe('openai');
+    expect('model' in providerOnly).toBe(false);
+    const inherited = scheduleBody([], {}, {
+      ...ceilings, agent: { provider: '', model: 'stale-model' },
+    }, recurrence);
+    expect('provider' in inherited).toBe(false);
+    expect('model' in inherited).toBe(false);
   });
 });
 
@@ -664,7 +697,10 @@ describe('runSnapshot', () => {
         max_cost: 12,
         max_time: '2h',
       })
-    ).toEqual({ values: { topic: 'attention', depth: 'deep' }, maxCost: 12, maxTime: '2h' });
+    ).toEqual({
+      values: { topic: 'attention', depth: 'deep' }, maxCost: 12, maxTime: '2h',
+      agent: { provider: '', model: '' },
+    });
   });
 
   it('drops anything that is not a string value, and survives an unusable snapshot', () => {
@@ -680,6 +716,8 @@ describe('runSnapshot', () => {
       params: { topic: 'attention', depth: 'deep' },
       max_cost: 12,
       max_time: '2h',
+      agent_provider: 'openai',
+      agent_model: 'chosen-model',
     });
     const values = initialValues(specsOf(FIXTURE), snapshot.values);
     expect(values).toEqual({ topic: 'attention', depth: 'deep', since: '2026-01-01', note: '' });
@@ -688,12 +726,15 @@ describe('runSnapshot', () => {
         maxCost: snapshot.maxCost,
         maxTime: snapshot.maxTime,
         schemaDigest: 'sha256:beef',
+        agent: snapshot.agent,
       })
     ).toEqual({
       params: { topic: 'kv cache', depth: 'deep', since: '2026-01-01' },
       max_cost: 12,
       max_time: '2h',
       schema_digest: 'sha256:beef',
+      provider: 'openai',
+      model: 'chosen-model',
     });
   });
 });

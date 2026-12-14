@@ -17,6 +17,7 @@ Commands:
   runs                  The runs leaderboard
   run                   One run with its candidates, as JSON
   schedules             Recurrences: what fires when, and whether each is enabled
+  schedule-create       Schedule a registered playbook. Each firing spends against --max-cost
   schedule-fire         Fire a schedule now instead of at its next window. Its run advances the
                         cursor
   schedule-test-fire    Launch a schedule once without moving it or its cursor. Costs money against
@@ -177,6 +178,7 @@ Commands:
   runs                  The runs leaderboard
   run                   One run with its candidates, as JSON
   schedules             Recurrences: what fires when, and whether each is enabled
+  schedule-create       Schedule a registered playbook. Each firing spends against --max-cost
   schedule-fire         Fire a schedule now instead of at its next window. Its run advances the
                         cursor
   schedule-test-fire    Launch a schedule once without moving it or its cursor. Costs money against
@@ -858,6 +860,107 @@ Options:
                                who minted it, or the controller's static token, which authenticates
                                as nobody [env: CONTROLLER_API_TOKEN]
   -h, --help                   Print help
+==== crux schedule-create --help ====
+Schedule a registered playbook. Each firing spends against --max-cost
+
+Usage: crux schedule-create [OPTIONS] --max-cost <MAX_COST> --max-time <MAX_TIME> --cron-expr <CRON_EXPR> <PLAYBOOK>
+
+Arguments:
+  <PLAYBOOK>
+          Registered playbook id
+
+Options:
+      --config <CONFIG>
+          Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux` (else
+          `~/.config/crux`), which may be absent; a path given here must exist. A flag or env var
+          wins over the file
+          
+          [env: CONTROLLER_CONFIG=]
+
+      --params <PARAMS>
+          The params object its schema accepts, as JSON
+          
+          [default: {}]
+
+      --max-cost <MAX_COST>
+          Dollar ceiling for each firing
+
+      --url <URL>
+          Controller base URL: the API route. Defaults to a controller on this machine,
+          `http://127.0.0.1:8870`
+          
+          [env: CONTROLLER_URL=]
+
+      --api-token <API_TOKEN>
+          The bearer: a minted `crk_` key, which authenticates as the person who minted it, or the
+          controller's static token, which authenticates as nobody
+          
+          [env: CONTROLLER_API_TOKEN]
+
+      --max-time <MAX_TIME>
+          Wall-clock ceiling for each firing, e.g. 30m, 2h
+
+      --cron-expr <CRON_EXPR>
+          Five-field cron expression, e.g. '0 6 * * MON-FRI'
+
+      --tz <TZ>
+          IANA time zone for the cron expression
+          
+          [default: UTC]
+
+      --dispatch-target <DISPATCH_TARGET>
+          Cluster to dispatch onto. Omit for the controller's default
+
+      --provider <PROVIDER>
+          Registered inference provider. Omit to resolve through configured defaults
+
+      --model <MODEL>
+          The model to ask that provider for. Needs --provider; omit for its default
+
+      --json
+          
+
+  -h, --help
+          Print help
+==== crux schedule-create -h ====
+Schedule a registered playbook. Each firing spends against --max-cost
+
+Usage: crux schedule-create [OPTIONS] --max-cost <MAX_COST> --max-time <MAX_TIME> --cron-expr <CRON_EXPR> <PLAYBOOK>
+
+Arguments:
+  <PLAYBOOK>  Registered playbook id
+
+Options:
+      --config <CONFIG>
+          Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux` (else
+          `~/.config/crux`), which may be absent; a path given here must exist. A flag or env var
+          wins over the file [env: CONTROLLER_CONFIG=]
+      --params <PARAMS>
+          The params object its schema accepts, as JSON [default: {}]
+      --max-cost <MAX_COST>
+          Dollar ceiling for each firing
+      --url <URL>
+          Controller base URL: the API route. Defaults to a controller on this machine,
+          `http://127.0.0.1:8870` [env: CONTROLLER_URL=]
+      --api-token <API_TOKEN>
+          The bearer: a minted `crk_` key, which authenticates as the person who minted it, or the
+          controller's static token, which authenticates as nobody [env: CONTROLLER_API_TOKEN]
+      --max-time <MAX_TIME>
+          Wall-clock ceiling for each firing, e.g. 30m, 2h
+      --cron-expr <CRON_EXPR>
+          Five-field cron expression, e.g. '0 6 * * MON-FRI'
+      --tz <TZ>
+          IANA time zone for the cron expression [default: UTC]
+      --dispatch-target <DISPATCH_TARGET>
+          Cluster to dispatch onto. Omit for the controller's default
+      --provider <PROVIDER>
+          Registered inference provider. Omit to resolve through configured defaults
+      --model <MODEL>
+          The model to ask that provider for. Needs --provider; omit for its default
+      --json
+          
+  -h, --help
+          Print help
 ==== crux schedule-fire --help ====
 Fire a schedule now instead of at its next window. Its run advances the cursor
 
@@ -4969,6 +5072,7 @@ Commands:
   runs                  The runs leaderboard
   run                   One run with its candidates, as JSON
   schedules             Recurrences: what fires when, and whether each is enabled
+  schedule-create       Schedule a registered playbook. Each firing spends against --max-cost
   schedule-fire         Fire a schedule now instead of at its next window. Its run advances the
                         cursor
   schedule-test-fire    Launch a schedule once without moving it or its cursor. Costs money against
@@ -5103,6 +5207,7 @@ Commands:
   runs                  The runs leaderboard
   run                   One run with its candidates, as JSON
   schedules             Recurrences: what fires when, and whether each is enabled
+  schedule-create       Schedule a registered playbook. Each firing spends against --max-cost
   schedule-fire         Fire a schedule now instead of at its next window. Its run advances the
                         cursor
   schedule-test-fire    Launch a schedule once without moving it or its cursor. Costs money against

@@ -1,5 +1,6 @@
 import type { components } from '../api/schema';
 import { isRecord } from '../json';
+import { agentPickFields, type AgentPick } from './agentPick';
 
 type LaunchPlaybookBody = components['schemas']['LaunchPlaybookBody'];
 type ScheduleBody = components['schemas']['ScheduleBody'];
@@ -493,6 +494,7 @@ export interface LaunchCeilings {
   schemaDigest: string;
   /// The cluster to dispatch onto. Blank omits the field, which selects the controller's default.
   dispatchTarget?: string;
+  agent?: AgentPick;
 }
 
 /// The declared params, trimmed. Blank optional params are omitted, not sent empty: a pack that
@@ -533,6 +535,7 @@ function bodyOf(params: Record<string, string>, ceilings: LaunchCeilings): Launc
     max_time: ceilings.maxTime.trim(),
     schema_digest: ceilings.schemaDigest,
     ...(target === '' ? {} : { dispatch_target: target }),
+    ...agentPickFields(ceilings.agent),
   };
 }
 
@@ -645,6 +648,7 @@ export function scheduleBody(
     max_time: launch.max_time,
     schema_digest: launch.schema_digest,
     ...(launch.dispatch_target === undefined ? {} : { dispatch_target: launch.dispatch_target }),
+    ...agentPickFields(ceilings.agent),
     cron_expr: recurrence.cronExpr.trim(),
     tz: recurrence.tz.trim(),
   };
@@ -675,6 +679,7 @@ export interface RunSnapshot {
   values: Record<string, string>;
   maxCost: number;
   maxTime: string;
+  agent: AgentPick;
 }
 
 /// Read a relaunch's prefill out of a launch row. `params` is opaque JSONB on the wire, so string
@@ -684,6 +689,8 @@ export function runSnapshot(run: {
   params: unknown;
   max_cost: number;
   max_time: string;
+  agent_provider?: string | null;
+  agent_model?: string | null;
 }): RunSnapshot {
   const values: Record<string, string> = {};
   if (isRecord(run.params)) {
@@ -691,5 +698,10 @@ export function runSnapshot(run: {
       if (typeof value === 'string') values[name] = value;
     }
   }
-  return { values, maxCost: run.max_cost, maxTime: run.max_time };
+  return {
+    values,
+    maxCost: run.max_cost,
+    maxTime: run.max_time,
+    agent: { provider: run.agent_provider ?? '', model: run.agent_model ?? '' },
+  };
 }

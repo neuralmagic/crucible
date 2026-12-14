@@ -31,6 +31,8 @@ import { PlaybookParamFields } from './PlaybookParamFields';
 import { relativeTime } from './journeyView';
 import { PackDispatchNotice } from './PackDispatchNotice';
 import { DispatchTargetField } from './DispatchTargetField';
+import { ProviderModelField } from './ProviderModelField';
+import { NO_AGENT_PICK, type AgentPick } from './agentPick';
 import {
   browserTimeZone,
   clampCeiling,
@@ -112,6 +114,7 @@ export function PlaybookLaunchPage() {
   const [maxTime, setMaxTime] = useState(DEFAULT_MAX_TIME);
   // Blank means "the controller's default", which is what the body omits the field for.
   const [dispatchTarget, setDispatchTarget] = useState('');
+  const [agent, setAgent] = useState<AgentPick>(NO_AGENT_PICK);
   const [dispatchChoiceRequired, setDispatchChoiceRequired] = useState(false);
   const [ceilingErrors, setCeilingErrors] = useState<ReadonlyMap<string, string>>(new Map());
   const [cronExpr, setCronExpr] = useState(DEFAULT_CRON);
@@ -133,6 +136,7 @@ export function PlaybookLaunchPage() {
     if (snapshot === null) return;
     setMaxCost(clampCeiling(snapshot.maxCost, costCap));
     setMaxTime(snapshot.maxTime);
+    setAgent(snapshot.agent);
   }, [parsed, snapshot, awaitingSnapshot, costCap]);
 
   useEffect(() => {
@@ -283,7 +287,7 @@ export function PlaybookLaunchPage() {
         body: launchBody(
           specs,
           values,
-          { maxCost, maxTime, schemaDigest: pack?.schema_digest ?? '', dispatchTarget }
+          { maxCost, maxTime, schemaDigest: pack?.schema_digest ?? '', dispatchTarget, agent }
         ),
       });
       void navigate(`/issues/${encodeURIComponent(ack.key)}`);
@@ -304,7 +308,7 @@ export function PlaybookLaunchPage() {
     try {
       const ack = await launch.mutateAsync({
         params: { path: { id } },
-        body: refreshBody({ maxCost, maxTime, schemaDigest: pack?.schema_digest ?? '', dispatchTarget }),
+        body: refreshBody({ maxCost, maxTime, schemaDigest: pack?.schema_digest ?? '', dispatchTarget, agent }),
       });
       void navigate(`/issues/${encodeURIComponent(ack.key)}`);
     } catch (err: unknown) {
@@ -330,7 +334,7 @@ export function PlaybookLaunchPage() {
         body: scheduleBody(
           specs,
           values,
-          { maxCost, maxTime, schemaDigest: pack?.schema_digest ?? '', dispatchTarget },
+          { maxCost, maxTime, schemaDigest: pack?.schema_digest ?? '', dispatchTarget, agent },
           recurrence
         ),
       });
@@ -451,6 +455,15 @@ export function PlaybookLaunchPage() {
                 setSubmitError(null);
               }}
               onChoiceRequired={setDispatchChoiceRequired}
+            />
+            <ProviderModelField
+              idPrefix="launch"
+              workloadClass="playbook"
+              value={agent}
+              onChange={(next) => {
+                setAgent(next);
+                setSubmitError(null);
+              }}
             />
             <TextField
               id="launch-max-time"
