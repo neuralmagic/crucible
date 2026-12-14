@@ -70,6 +70,10 @@ struct ServeArgs {
     /// The run's output bounds, as the loop writes them at setup.
     #[arg(long)]
     bounds_file: PathBuf,
+    /// The playbook this run is a launch of. A pull request labelled `crucible:<playbook>` and
+    /// `crucible:bot-editable` takes follow-up writes from it as if it had opened it.
+    #[arg(long)]
+    playbook: Option<allow::Playbook>,
     /// Where GitHub's hostnames are served over TLS to the run's tasks: the loopback address the
     /// pod maps them to.
     #[arg(long)]
@@ -144,7 +148,7 @@ async fn serve(args: ServeArgs) -> Result<()> {
         run_id: args.run_id.clone(),
     });
     let sandbox_layer = axum::middleware::from_fn_with_state(sandbox, authenticate);
-    let allow = Arc::new(allow::Allow::new(args.bounds_file));
+    let allow = Arc::new(allow::Allow::new(args.bounds_file, args.playbook));
     let relay = Arc::new(relay::Relay {
         gh: gh.clone(),
         allow: allow.clone(),

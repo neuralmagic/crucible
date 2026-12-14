@@ -201,6 +201,16 @@ impl GitHub {
         Ok(self.repo(repo).await?.node_id)
     }
 
+    /// Issue or pull request `number` on `repo`, as GitHub holds it now.
+    pub async fn issue(&self, repo: &str, number: u64) -> Result<Issue> {
+        let token = self.token().await?;
+        let url = self
+            .api
+            .join(&format!("repos/{repo}/issues/{number}"))
+            .context("building the issue URL")?;
+        self.call(self.http.get(url), &token).await
+    }
+
     async fn repo(&self, repo: &str) -> Result<RepoInfo> {
         let token = self.token().await?;
         let url = self
@@ -269,6 +279,29 @@ struct Pull {
     draft: bool,
     #[serde(default)]
     node_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Issue {
+    #[serde(default)]
+    pull_request: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    labels: Vec<Label>,
+}
+
+#[derive(Deserialize)]
+struct Label {
+    name: String,
+}
+
+impl Issue {
+    pub fn is_pull_request(&self) -> bool {
+        self.pull_request.is_some()
+    }
+
+    pub fn has_label(&self, name: &str) -> bool {
+        self.labels.iter().any(|l| l.name == name)
+    }
 }
 
 #[derive(Deserialize)]

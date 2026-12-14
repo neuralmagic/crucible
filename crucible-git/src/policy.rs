@@ -6,11 +6,16 @@
 //! | raw / codeload            | GET a bound or public repo's files                                |
 //! | api.github.com            | GET a bound or public repo; a few account-free GETs              |
 //! |                           | POST pulls on a bound repo (spends the draft-pr count); labels,   |
-//! |                           | reviewers and PATCH on pull requests the run opened               |
+//! |                           | reviewers, comments and PATCH on a bound repo's pull requests the |
+//! |                           | run follows up on                                                 |
 //! | api.github.com /graphql   | queries of a bound or public `repository`, `viewer`'s own login,  |
 //! |                           | `rateLimit`, and `node(s)` the run opened; `createPullRequest` on |
 //! |                           | a bound repo (spends the count); label, reviewer and update       |
 //! |                           | mutations on pull requests the run opened                         |
+//!
+//! A run follows up on the pull requests it opened, and, when it is a playbook launch, on those
+//! GitHub shows labelled both [`EDITABLE_LABEL`] and `crucible:<playbook>` at the time of the
+//! write. Removing either label withdraws the pull request from later runs.
 //!
 //! Anything else is refused: a path that is not canonical, any GraphQL top-level field not listed,
 //! and any selection beneath an allowed field that crosses to another owner's repositories.
@@ -52,6 +57,10 @@ pub struct State {
 /// Visibility lookups kept before the cache starts over, so a caller naming endless repositories
 /// cannot grow it without bound.
 const PUBLIC_CACHE_LIMIT: usize = 512;
+
+/// The label by which a pull request consents to follow-up writes from later runs of the playbook
+/// its provenance label names.
+pub const EDITABLE_LABEL: &str = "crucible:bot-editable";
 
 const ACCOUNT_FREE: [&str; 4] = ["/", "/meta", "/rate_limit", "/zen"];
 
@@ -249,12 +258,6 @@ async fn api(
         return readable(state, gh, allow, &repo).await;
     }
     let tail: Vec<&str> = tail.iter().map(String::as_str).collect();
-    let follow_up = |n: &str| match n.parse::<u64>() {
-        Ok(n) if allow.opened_number(&repo, n) => None,
-        _ => Some(deny(format!(
-            "{method} {bare} may only touch pull requests this run opened"
-        ))),
-    };
     match (method.clone(), tail.as_slice()) {
         (Method::POST, ["pulls"]) => match allow.open(&repo).await {
             Ok(()) => WRITE,
@@ -262,12 +265,53 @@ async fn api(
         },
         (Method::POST | Method::DELETE, ["issues", n, "labels"])
         | (Method::DELETE, ["issues", n, "labels", _])
+        | (Method::POST, ["issues", n, "comments"])
         | (Method::POST | Method::DELETE, ["pulls", n, "requested_reviewers"])
-        | (Method::PATCH, ["pulls", n]) => match follow_up(n) {
-            Some(refused) => refused,
-            None => writable(allow, &repo).await,
+        | (Method::PATCH, ["pulls", n]) => match follow_up(gh, allow, &repo, n).await {
+            Verdict::Deny(status, why) => Verdict::Deny(status, format!("{method} {bare}: {why}")),
+            allowed => allowed,
         },
         _ => deny(format!("crucible-git does not forward {method} {bare}")),
+    }
+}
+
+/// A write on pull request `n` of a bound `repo`: one this run opened, or one whose labels, read
+/// from GitHub now and never from the request, name this run's playbook and still consent.
+async fn follow_up(gh: &GitHub, allow: &Allow, repo: &str, n: &str) -> Verdict {
+    if let Verdict::Deny(status, why) = writable(allow, repo).await {
+        return Verdict::Deny(status, why);
+    }
+    let Ok(n) = n.parse::<u64>() else {
+        return deny(format!("{n} is not a pull request number"));
+    };
+    if allow.opened_number(repo, n) {
+        return WRITE;
+    }
+    let Some(playbook) = allow.playbook() else {
+        return deny(format!(
+            "{repo}#{n} was not opened by this run, and a run of no playbook may only touch pull \
+             requests it opened"
+        ));
+    };
+    let issue = match gh.issue(repo, n).await {
+        Ok(issue) => issue,
+        Err(e) => {
+            return Verdict::Deny(
+                StatusCode::BAD_GATEWAY,
+                format!("reading {repo}#{n}'s labels: {e:#}"),
+            );
+        }
+    };
+    if !issue.is_pull_request() {
+        return deny(format!("{repo}#{n} is an issue, not a pull request"));
+    }
+    let provenance = playbook.label();
+    match issue.has_label(EDITABLE_LABEL) && issue.has_label(&provenance) {
+        true => WRITE,
+        false => deny(format!(
+            "{repo}#{n} was not opened by this run and is not labelled both {EDITABLE_LABEL} and \
+             {provenance}"
+        )),
     }
 }
 
@@ -495,4 +539,228 @@ async fn node_id(state: &State, gh: &GitHub, repo: &str) -> anyhow::Result<Strin
         m.insert(repo.to_string(), id.clone());
     }
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::allow::{Allow, Playbook};
+    use crate::github::GitHub;
+    use crate::policy::{State, Verdict, decide, record_created};
+    use axum::extract::Path;
+    use axum::http::{Method, StatusCode};
+    use crucible_contract::git::Bounds;
+    use crucible_contract::outputs::{
+        BoundSource, OUTPUTS_WIRE_VERSION, OutputKind, ResolvedOutput, ResolvedOutputs,
+        ResolvedTarget,
+    };
+    use serde_json::{Value, json};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    const REPO: &str = "neuralmagic/vllm";
+
+    struct Run {
+        _dir: tempfile::TempDir,
+        state: State,
+        gh: GitHub,
+        allow: Allow,
+    }
+
+    impl Run {
+        async fn send(&self, method: Method, path: &str) -> Verdict {
+            decide(
+                &self.state,
+                &self.gh,
+                &self.allow,
+                "api.github.com",
+                &method,
+                path,
+                None,
+            )
+            .await
+        }
+
+        async fn opened(&self, number: u64) {
+            let path = format!("/repos/{REPO}/pulls");
+            let response = json!({ "number": number, "node_id": "PR_x" }).to_string();
+            record_created(
+                &self.allow,
+                "api.github.com",
+                &Method::POST,
+                &path,
+                response.as_bytes(),
+            )
+            .await;
+        }
+    }
+
+    fn pull(labels: &[&str]) -> Value {
+        json!({
+            "pull_request": { "url": "https://api.github.com/x" },
+            "labels": labels.iter().map(|l| json!({ "name": l })).collect::<Vec<_>>(),
+        })
+    }
+
+    fn issue(labels: &[&str]) -> Value {
+        json!({
+            "labels": labels.iter().map(|l| json!({ "name": l })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// A run bound to [`REPO`] as a launch of `playbook`, against a GitHub that answers
+    /// `GET /repos/{owner}/{name}/issues/{n}` with `issues` and 404 otherwise.
+    async fn run(playbook: Option<&str>, issues: &[(&str, u64, Value)]) -> Run {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token = dir.path().join("token");
+        std::fs::write(&token, "ghs_test").expect("token");
+        let bounds = dir.path().join("bounds.json");
+        let outputs = Bounds {
+            outputs: ResolvedOutputs {
+                version: OUTPUTS_WIRE_VERSION,
+                outputs: vec![ResolvedOutput {
+                    kind: OutputKind::DraftPr,
+                    count: 1,
+                    target: Some(ResolvedTarget::Fixed {
+                        fixed: REPO.to_string(),
+                    }),
+                    source: BoundSource::Manifest,
+                }],
+            },
+            params: Default::default(),
+        };
+        std::fs::write(&bounds, serde_json::to_vec(&outputs).expect("bounds")).expect("bounds");
+
+        let known: Arc<HashMap<String, Value>> = Arc::new(
+            issues
+                .iter()
+                .map(|(repo, n, v)| (format!("{repo}#{n}"), v.clone()))
+                .collect(),
+        );
+        let app = axum::Router::new().route(
+            "/repos/{owner}/{name}/issues/{n}",
+            axum::routing::get(move |Path((owner, name, n)): Path<(String, String, u64)>| {
+                let known = known.clone();
+                async move {
+                    match known.get(&format!("{owner}/{name}#{n}")) {
+                        Some(v) => (StatusCode::OK, axum::Json(v.clone())),
+                        None => (StatusCode::NOT_FOUND, axum::Json(json!({}))),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let api = url::Url::parse(&format!("http://{addr}/")).expect("url");
+        Run {
+            state: State::default(),
+            gh: GitHub::new(Some(token), api).expect("github"),
+            allow: Allow::new(
+                bounds,
+                playbook.map(|p| p.parse::<Playbook>().expect("playbook")),
+            ),
+            _dir: dir,
+        }
+    }
+
+    fn allowed(v: &Verdict) -> bool {
+        matches!(v, Verdict::Allow { scope } if *scope == crate::SCOPE_WRITE)
+    }
+
+    const BOTH: [&str; 2] = ["crucible:bot-editable", "crucible:kernel-sanitizer"];
+
+    #[tokio::test]
+    async fn a_labelled_pull_request_from_an_earlier_run_takes_edits_and_comments() {
+        let run = run(Some("kernel-sanitizer"), &[(REPO, 7, pull(&BOTH))]).await;
+        for (method, path) in [
+            (Method::PATCH, "/repos/neuralmagic/vllm/pulls/7"),
+            (Method::POST, "/repos/neuralmagic/vllm/issues/7/comments"),
+            (Method::POST, "/repos/neuralmagic/vllm/issues/7/labels"),
+            (
+                Method::DELETE,
+                "/repos/neuralmagic/vllm/issues/7/labels/crucible:bot-editable",
+            ),
+            (
+                Method::POST,
+                "/repos/neuralmagic/vllm/pulls/7/requested_reviewers",
+            ),
+        ] {
+            assert!(
+                allowed(&run.send(method.clone(), path).await),
+                "{method} {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_missing_a_label_or_naming_another_playbook_is_refused() {
+        let run = run(
+            Some("kernel-sanitizer"),
+            &[
+                (REPO, 1, pull(&["crucible:kernel-sanitizer"])),
+                (REPO, 2, pull(&["crucible:bot-editable"])),
+                (REPO, 3, pull(&["crucible:bot-editable", "crucible:triage"])),
+                (REPO, 4, pull(&[])),
+            ],
+        )
+        .await;
+        for n in 1..=4 {
+            for (method, path) in [
+                (Method::PATCH, format!("/repos/{REPO}/pulls/{n}")),
+                (Method::POST, format!("/repos/{REPO}/issues/{n}/comments")),
+            ] {
+                assert!(
+                    !allowed(&run.send(method.clone(), &path).await),
+                    "{method} {path}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_of_no_playbook_gets_nothing_from_labels() {
+        let run = run(None, &[(REPO, 7, pull(&BOTH))]).await;
+        assert!(!allowed(
+            &run.send(Method::PATCH, "/repos/neuralmagic/vllm/pulls/7")
+                .await
+        ));
+        assert!(!allowed(
+            &run.send(Method::POST, "/repos/neuralmagic/vllm/issues/7/comments")
+                .await
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_run_comments_on_its_own_pull_request_but_never_on_an_issue() {
+        let run = run(Some("kernel-sanitizer"), &[(REPO, 9, issue(&BOTH))]).await;
+        run.opened(5).await;
+        assert!(allowed(
+            &run.send(Method::POST, "/repos/neuralmagic/vllm/issues/5/comments")
+                .await
+        ));
+        assert!(!allowed(
+            &run.send(Method::POST, "/repos/neuralmagic/vllm/issues/9/comments")
+                .await
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_repository_outside_the_bound_is_refused_whatever_its_labels() {
+        let run = run(
+            Some("kernel-sanitizer"),
+            &[("vllm-project/vllm", 7, pull(&BOTH))],
+        )
+        .await;
+        for (method, path) in [
+            (Method::PATCH, "/repos/vllm-project/vllm/pulls/7"),
+            (Method::POST, "/repos/vllm-project/vllm/issues/7/comments"),
+        ] {
+            assert!(
+                !allowed(&run.send(method.clone(), path).await),
+                "{method} {path}"
+            );
+        }
+    }
 }
