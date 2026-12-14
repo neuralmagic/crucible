@@ -146,6 +146,20 @@ impl CoDraft {
              compiles, and the diagnostics come back with `file:line:col` anchors.\n\n",
         );
         out.push_str(
+            "## Source edition\n\n\
+             New skeletons use `edition = 3`: author with `task.Command`, `task.Agent`, \
+             `task.Block`, `task.SendBack`, `pack.param`, and `workflow.Playbook`. Use \
+             `report.Slack()` for report destinations and import `Budget` and `Item` from \
+             `@crucible//calls`. Use `.each(max = N)` and `.optional()` for combinators; \
+             `task.Each`, `task.Optional`, and `task.Repeat` handle literal lists, field \
+             collisions, and repeated work.\n\n\
+             Preserve an existing pack's edition unless an upgrade was requested. Edition 1 \
+             first needs Edition 2 host environment declarations. For Edition 2, preview \
+             `crucible plan migrate --file workflow.star --manifest crucible.toml --edition 3`; \
+             add `--write` to apply the verified migration. Pinned libraries retain their \
+             own source edition and the consuming pack retains execution authority.\n\n",
+        );
+        out.push_str(
             "## base_version discipline\n\n\
              `base_version` is the version you edited from. A human editing in the studio, or a \
              second agent, can save between your read and your write; when that happens the \

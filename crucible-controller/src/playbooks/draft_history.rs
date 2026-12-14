@@ -581,8 +581,8 @@ mod tests {
         );
         assert!(
             unified.contains(
-                "\n-hello = command(name = \"hello\", run = \"echo hello\")\n\
-                 +hello = command(name = \"hello\", run = \"echo hi\")\n"
+                "\n-hello = task.Command(name = \"hello\", run = \"echo hello\")\n\
+                 +hello = task.Command(name = \"hello\", run = \"echo hi\")\n"
             ),
             "{unified}"
         );
