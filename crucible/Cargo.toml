@@ -13,6 +13,10 @@ name = "crucible"
 path = "src/main.rs"
 required-features = ["publish"]
 
+[[test]]
+name = "edition_migration"
+required-features = ["publish"]
+
 [features]
 default = ["publish"]
 # S3 run publishing, and with it the AWS SDK. The library surface a controller links (renders,
