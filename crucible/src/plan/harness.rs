@@ -383,6 +383,12 @@ fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
         }
     };
 
+    let input_redactor = crucible_harness::redact::Redactor::with_rules(args.secret_rules.clone());
+    for (name, value) in &args.env {
+        if args.relayed_secrets.values().any(|env| env == name) {
+            input_redactor.add(value);
+        }
+    }
     // Per-task knob overrides on a cloned Args: the heterogeneity axis.
     let mut args = agent_knobs(args, *harness, model.as_ref(), *effort);
     // Name the task to the turn. A deterministic stand-in needs to know which task it is
@@ -427,13 +433,17 @@ fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
         });
         args.env.push((
             crate::plan::input_delivery::ENV.to_owned(),
-            staged.relative().to_string_lossy().into_owned(),
+            if args.agent_backend == crate::manifest::AgentBackend::Openshell {
+                staged.relative().to_string_lossy().into_owned()
+            } else {
+                staged.path().to_string_lossy().into_owned()
+            },
         ));
     }
     let prepared_prompt = match &named_inputs {
         Some(staged) => Ok(format!(
             "{prompt}\n\n## Task inputs\n\n{}\n\n## Result contract\n\nWrite your final result as a single JSON object to `{RESULT_FILE}` in the workspace root.",
-            staged.prompt()
+            staged.prompt(&input_redactor)
         )),
         None => agent_prompt(prompt, inputs, &paths.workspace),
     };

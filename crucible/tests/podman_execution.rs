@@ -123,6 +123,10 @@ elif args[0] == 'start':
         print(os.environ['PODMAN_SECRET'], file=sys.stderr)
         print('plain ' + os.environ['PODMAN_SECRET'])
         print(json.dumps({'pass':True, 'secret':os.environ['PODMAN_SECRET']}))
+    elif case == 'echo-input-dir':
+        records = [json.loads(line) for line in pathlib.Path(os.environ['PODMAN_TEST_LOG']).read_text().splitlines()]
+        directory = next(r['input_dir'] for r in records if r['args'][0] == 'create')
+        print(json.dumps({'pass':True, 'input_dir':directory}))
     else:
         print('{"pass":true,"score":7}')
 elif args[0] == 'rm' and case == 'cleanup-fails':
@@ -469,4 +473,18 @@ fn named_inputs_use_a_read_only_mount_and_omit_legacy_container_delivery() {
     }));
     assert!(!calls.iter().any(|c| c["args"][0] == "cp"));
     assert!(calls.iter().any(|c| c["args"][0] == "rm"));
+}
+
+#[test]
+fn named_input_directories_are_not_redacted_as_credentials() {
+    let mut t = task();
+    t["inputs"] = json!({});
+    let dir = fixture(t);
+    let (output, records) = fake_launch(dir.path(), "echo-input-dir");
+    success(&output);
+    let directory = &records.iter().find(|r| r["args"][0] == "create").unwrap()["input_dir"];
+    assert_eq!(
+        &result(&events(dir.path()))["output"]["input_dir"],
+        directory
+    );
 }

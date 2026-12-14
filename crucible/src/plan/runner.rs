@@ -306,7 +306,12 @@ impl ShellRunner {
                 if let Some(staged) = &named_inputs {
                     cmd.env(
                         "CRUCIBLE_PROMPT",
-                        format!("{prompt}\n\n{}", staged.prompt()),
+                        format!(
+                            "{prompt}\n\n{}",
+                            staged.prompt(&crucible_harness::redact::Redactor::with_rules(
+                                Default::default()
+                            ))
+                        ),
                     );
                 }
                 if let Some(h) = harness {

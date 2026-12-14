@@ -100,19 +100,19 @@ pub fn build_evidence(inputs: EvidenceInputs<'_>) -> Result<Evidence, String> {
     }
     let gated = peers
         .iter()
-        .filter_map(|t| {
-            let when = t
-                .when
-                .as_ref()
-                .and_then(|w| w.route())
-                .filter(|w| w.task == route.name)?;
-            Some(GatedTask {
-                name: t.name.0.clone(),
-                kind: t.task.label().to_owned(),
-                needs: t.needs.clone(),
-                question: when.question.clone(),
-                labels: when.is.clone(),
-            })
+        .flat_map(|t| {
+            t.when
+                .iter()
+                .flat_map(|w| w.leaves())
+                .filter_map(|w| w.route())
+                .filter(|w| w.task == route.name)
+                .map(|when| GatedTask {
+                    name: t.name.0.clone(),
+                    kind: t.task.label().to_owned(),
+                    needs: t.needs.clone(),
+                    question: when.question.clone(),
+                    labels: when.is.clone(),
+                })
         })
         .collect();
     let mut choices = BTreeMap::new();
@@ -677,5 +677,34 @@ mod tests {
         assert_eq!(media_type("a.svg"), "image/svg+xml");
         assert_eq!(media_type("data.csv"), "text/csv");
         assert_eq!(media_type("noext"), "application/octet-stream");
+    }
+
+    #[test]
+    fn human_evidence_includes_route_leaves_inside_compound_conditions() {
+        let route: Task = serde_json::from_value(
+            serde_json::json!({"name":"gate","kind":"command","command":"true"}),
+        )
+        .unwrap();
+        let consumer: Task = serde_json::from_value(serde_json::json!({"name":"deploy","kind":"command","command":"true","when":{"all":[{"task":"gate","question":"go","is":["approve"]},{"task":"checks","field":"ready"}]}})).unwrap();
+        let evidence = build_evidence(EvidenceInputs {
+            producer: &|_| None,
+            peers: &[&consumer],
+            route: &route,
+            questions: &questions(),
+            dependencies: &BTreeMap::new(),
+            captured: &|_, _| None,
+            run: RunEvidence {
+                spent_usd: 0.0,
+                elapsed_secs: 0,
+                max_cost_usd: 1.0,
+                max_time_secs: None,
+            },
+            review: None,
+            max_bytes: 65536,
+        })
+        .unwrap();
+        assert_eq!(evidence.gated.len(), 1);
+        assert_eq!(evidence.gated[0].name, "deploy");
+        assert_eq!(evidence.gated[0].question, id("go"));
     }
 }

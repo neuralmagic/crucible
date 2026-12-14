@@ -55,6 +55,8 @@ export function RunTaskGraph({
       over: task.over,
       max_fanout: task.max_fanout,
       when: task.when,
+      when_sources: task.when_sources,
+      inputs: task.inputs,
       keyed: task.keyed,
     }));
     const results = [...live.results.values()].map((result) => ({

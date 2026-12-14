@@ -265,6 +265,7 @@ fn environment(invocation: &Invocation<'_>) -> Result<Environment, Error> {
                 crate::plan::TASK_NAME_ENV,
                 crate::plan::INPUTS_ENV,
                 crate::plan::INPUTS_FILE_ENV,
+                crate::plan::input_delivery::ENV,
             ]
             .contains(&name)
         {

@@ -188,17 +188,18 @@ scan = task.Command("scan", run = "echo '{\"value\":42,\"debug\":\"DO_NOT_DELIVE
 review = task.Agent("review", inputs = {"answer": scan.value}, prompt = "Review the answer input.")
 workflow.Playbook(result = review)
 "#;
-        let agent = r#"python3 -c 'import os,json,pathlib; p=pathlib.Path(os.environ["CRUCIBLE_INPUTS_DIR"]); i=json.loads((p/"index.json").read_text()); assert [e["name"] for e in i["entries"]]==["answer"]; assert json.loads((p/i["entries"][0]["path"]).read_text())==42; assert "CRUCIBLE_INPUTS" not in os.environ; assert "DO_NOT_DELIVER" not in os.environ["CRUCIBLE_PROMPT"]; pathlib.Path("PLAN_TASK_RESULT.json").write_text("{}")'"#;
+        let agent = r#"python3 -c 'import os,json,pathlib; p=pathlib.Path(os.environ["CRUCIBLE_INPUTS_DIR"]); assert p.is_absolute(); pathlib.Path("sub").mkdir(); os.chdir("sub"); i=json.loads((p/"index.json").read_text()); assert [e["name"] for e in i["entries"]]==["answer"]; assert json.loads((p/i["entries"][0]["path"]).read_text())==42; assert "CRUCIBLE_INPUTS" not in os.environ; assert "DO_NOT_DELIVER" not in os.environ["CRUCIBLE_PROMPT"]; pathlib.Path("../PLAN_TASK_RESULT.json").write_text("{}")'"#;
         let events = run_with_agent(source, agent);
         assert_eq!(status(&events, "review"), "pass");
     }
     #[test]
     fn aligned_named_inputs_keep_the_matching_key_and_static_values() {
         let events = run(r#"
-items = task.Each(["a", "b"], max = 2)
-scan = task.Command("scan", over = items, run = "echo '{\"value\":42}'", emits = {"value": "integer"})
+seed = task.Command("seed", run = "echo '{\"items\":[\"a\",\"b\"]}'", emits = {"items":"list"})
+items = seed.items.each(max = 2)
+scan = task.Command("scan", over = items, run = """python3 -c 'import os,json; print(json.dumps({"value":json.loads(os.environ["CRUCIBLE_INPUTS"])["item"]}))'""", emits = {"value": "string"})
 static = task.Command("static", run = "echo '{\"value\":7}'", emits = {"value": "integer"})
-review = task.Command("review", over = items, inputs = {"own": scan.value, "shared": static.value}, run = """python3 -c 'import json,os,pathlib; p=pathlib.Path(os.environ["CRUCIBLE_INPUTS_DIR"]); i=json.loads((p/"index.json").read_text()); e=next(e for e in i["entries"] if e["name"]=="own"); assert e["key"] in ["a","b"]; assert json.loads((p/e["path"]).read_text())==42; s=next(e for e in i["entries"] if e["name"]=="shared"); assert s["key"] is None; assert json.loads((p/s["path"]).read_text())==7; print("{}")'""")
+review = task.Command("review", over = items, inputs = {"own": scan.value, "shared": static.value}, run = """python3 -c 'import json,os,pathlib; p=pathlib.Path(os.environ["CRUCIBLE_INPUTS_DIR"]); i=json.loads((p/"index.json").read_text()); own=[e for e in i["entries"] if e["name"]=="own"]; assert len(own)==1; e=own[0]; item=next(e for e in i["entries"] if e["name"]=="item"); expected=json.loads((p/item["path"]).read_text()); assert e["key"]==expected; assert json.loads((p/e["path"]).read_text())==expected; s=next(e for e in i["entries"] if e["name"]=="shared"); assert s["key"] is None; assert json.loads((p/s["path"]).read_text())==7; print("{}")'""")
 workflow.Playbook(result = review)
 "#);
         assert_eq!(status(&events, "review[a]"), "pass");
@@ -227,5 +228,49 @@ review = task.Command("review", image = "docker.io/library/alpine:3", inputs = {
 workflow.Playbook(result = review)
 "#);
         assert_eq!(status(&events, "review"), "pass");
+    }
+    #[test]
+    fn named_loop_inputs_keep_round_and_previous_outputs() {
+        let events = run(r#"
+step = task.Command("step", inputs = {}, emits = {"go":"boolean"}, run = """python3 -c 'import json,os,pathlib; p=pathlib.Path(os.environ["CRUCIBLE_INPUTS_DIR"]); i=json.loads((p/"index.json").read_text()); v={e["name"]:json.loads((p/e["path"]).read_text()) for e in i["entries"]}; r=v["round"]; assert r==1 or v["prev"]; print(json.dumps({"go":r<2}))'""")
+root = task.Block("root", tasks = [step], result = step, loop = task.Loop(again = step.go, rounds = 3))
+workflow.Playbook(result = root)
+"#);
+        assert_eq!(status(&events, "root"), "pass");
+        assert!(events.iter().any(|e| {
+            e["kind"] == "task_result"
+                && e["task"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("[round-2]/step"))
+                && e["status"] == "pass"
+        }));
+    }
+
+    #[test]
+    fn aligned_inputs_inside_mapped_blocks_keep_the_outer_instance_key() {
+        let events = run(r#"
+seed = task.Command("seed", run = "echo '{\"items\":[\"a\",\"b\"]}'", emits = {"items":"list"})
+scan = task.Command("scan", over = seed.items.each(max = 2), run = """python3 -c 'import json,os; print(json.dumps({"value":json.loads(os.environ["CRUCIBLE_INPUTS"])["item"]}))'""", emits = {"value":"string"})
+read = task.Command("read", inputs = {"own":scan.value}, run = """python3 -c 'import json,os,pathlib; p=pathlib.Path(os.environ["CRUCIBLE_INPUTS_DIR"]); i=json.loads((p/"index.json").read_text()); own=[e for e in i["entries"] if e["name"]=="own"]; assert len(own)==1; e=own[0]; assert e["key"] in ["a","b"]; assert json.loads((p/e["path"]).read_text())==e["key"]; print("{}")'""")
+root = task.Block("root", tasks = [read], depends_on = [scan], over = seed.items.each(max = 2))
+workflow.Playbook(result = root)
+"#);
+        assert_eq!(status(&events, "root[a]/read"), "pass");
+        assert_eq!(status(&events, "root[b]/read"), "pass");
+    }
+
+    #[test]
+    fn skipped_maps_are_not_empty_folds_and_passed_joins_ignore_failed_keyed_values() {
+        let events = run(r#"
+seed = task.Command("seed", run = "echo '{\"items\":[\"a\"],\"ready\":false}'", emits = {"items":"list", "ready":"boolean"})
+skipped = task.Command("skipped", over = seed.items.each(max = 1), when = seed.ready, run = "echo '{\"value\":1}'", emits = {"value":"integer"}, required = False)
+empty = task.Command("empty", over = task.Each([], max = 1), run = "echo '{\"value\":1}'", emits = {"value":"integer"})
+failed = task.Command("failed", run = "echo '{}'; exit 1", emits = {"notes":"object"}, required = False)
+read = task.Command("read", inputs = {"skip":skipped.value,"empty":empty.value}, join = "settled", run = """python3 -c 'import json,os,pathlib; p=pathlib.Path(os.environ["CRUCIBLE_INPUTS_DIR"]); i=json.loads((p/"index.json").read_text()); s=next(e for e in i["entries"] if e["name"]=="skip"); e=next(e for e in i["entries"] if e["name"]=="empty"); assert s["status"]=="not_taken" and not s["empty_fold"]; assert e["empty_fold"]; print("{}")'""")
+passed = task.Command("passed", depends_on = [read, failed], inputs = {"notes":failed.notes}, keyed = [failed.notes], join = "passed", over = seed.items.each(max = 1), run = "echo '{}'")
+workflow.Playbook(result = passed)
+"#);
+        assert_eq!(status(&events, "read"), "pass");
+        assert_eq!(status(&events, "passed[a]"), "pass");
     }
 }

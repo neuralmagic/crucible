@@ -380,7 +380,14 @@ impl Task {
                     })
                     .collect(),
             )),
-            TaskKind::Block(block) => block.result_task()?.effective_emits(),
+            TaskKind::Block(block) => {
+                let result = block.result_task()?;
+                if result.over.is_some() {
+                    None
+                } else {
+                    result.effective_emits()
+                }
+            }
             _ => Some(self.emits.clone()),
         }
     }
@@ -397,7 +404,14 @@ impl Task {
                     .find(|t| t.name == reference.task)?
                     .output_field(&reference.field.0)
             }
-            TaskKind::Block(block) => block.result_task()?.output_field(field),
+            TaskKind::Block(block) => {
+                let result = block.result_task()?;
+                if result.over.is_some() {
+                    Some(Declared::Omitted)
+                } else {
+                    result.output_field(field)
+                }
+            }
             _ => Some(self.emits.field(field)),
         }
     }

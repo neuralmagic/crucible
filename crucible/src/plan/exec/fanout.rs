@@ -369,6 +369,12 @@ fn instance_inputs(
         let Some(entry) = inputs.get_mut(&reference.task) else {
             continue;
         };
+        if !node.inputs.is_legacy()
+            && node.join != Join::Settled
+            && entry.get("status").and_then(Value::as_str) != Some("pass")
+        {
+            continue;
+        }
         let output = match if node.inputs.is_legacy() {
             node.join
         } else {

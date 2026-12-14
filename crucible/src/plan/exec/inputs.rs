@@ -229,7 +229,23 @@ fn dependency_inputs(
         .filter_map(|d| {
             let mapped =
                 visible.get(d).is_some_and(|t| t.over.is_some()) && visible.narrowed(d).is_none();
-            let entry = settled_node_entry(mapped, d, results, staged)?;
+            let mut entry = settled_node_entry(mapped, d, results, staged)?;
+            if !t.inputs.is_legacy() {
+                if let Some(key) = visible.narrowed(d) {
+                    entry.insert("key".to_owned(), Value::String(key.as_str().to_owned()));
+                }
+                if mapped {
+                    entry.insert(
+                        "empty_fold".to_owned(),
+                        Value::Bool(
+                            results
+                                .get(d)
+                                .and_then(|r| r.fanout.as_ref())
+                                .is_some_and(|f| f.instances == 0),
+                        ),
+                    );
+                }
+            }
             Some((d.clone(), Value::Object(entry)))
         })
         .collect()

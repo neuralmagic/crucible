@@ -356,7 +356,7 @@ impl Params {
                 detail: "params must be a dictionary literal".to_string(),
             });
         };
-        let shadows_param = statements(module)[..position].iter().any(|statement| {
+        let shadows_param = statements(module).iter().any(|statement| {
             matches!(&statement.node, Stmt::Load(load) if load.args.iter().any(|argument| argument.local.node.ident == "param"))
         });
         let mut specs = Vec::new();
@@ -1546,5 +1546,15 @@ workflow.Playbook(tasks = [a], result = a)
         .unwrap_err();
         assert!(error.message().contains("imported param binding"));
         assert!(error.to_string().contains("workflow.star:2:"));
+    }
+    #[test]
+    fn typed_headers_refuse_a_constructor_namespace_loaded_after_the_header() {
+        let error = read_params(
+            "params = {\"x\": param.Int(default = 1)}\nload(\"helper.star\", param = \"custom\")",
+            Path::new("workflow.star"),
+        )
+        .unwrap_err();
+        assert!(error.message().contains("imported param binding"));
+        assert!(error.to_string().contains("workflow.star:1:"));
     }
 }

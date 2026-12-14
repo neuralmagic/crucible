@@ -85,6 +85,10 @@ fn nested(placed: &[Placed<'_>], definitions: &BTreeMap<String, String>) -> Vec<
                     .filter_map(Predicate::task)
                     .filter(|_| when.task().is_none())
                     .map(path)
+                    .filter({
+                        let mut seen = BTreeSet::new();
+                        move |path| seen.insert(path.clone())
+                    })
                     .collect();
             }
             if let Some(revise) = &p.task.revise {
@@ -147,6 +151,10 @@ fn wire(t: &Task, path: &str, definition: String) -> PlanTaskWire {
             .flat_map(Predicate::leaves)
             .filter_map(Predicate::task)
             .map(ToString::to_string)
+            .filter({
+                let mut seen = BTreeSet::new();
+                move |path| seen.insert(path.clone())
+            })
             .collect(),
         keyed: t.keyed.iter().map(ToString::to_string).collect(),
         revise: t
@@ -413,5 +421,41 @@ mod tests {
                 .when,
             "seed.go in true"
         );
+    }
+
+    #[test]
+    fn compound_admission_sources_are_unique_at_root_and_inside_blocks() {
+        let tasks = json!([
+            with(
+                command("source", &[]),
+                json!({"emits":{"a":"boolean","b":"boolean"}})
+            ),
+            with(
+                command("consumer", &["source"]),
+                json!({"when":{"all":[{"task":"source","field":"a"},{"task":"source","field":"b"}]}})
+            )
+        ]);
+        for nested in [false, true] {
+            let tasks = if nested {
+                json!([block("root", &[], tasks.clone())])
+            } else {
+                tasks.clone()
+            };
+            let valid = plan(tasks).validate().unwrap();
+            let (tasks, children) = admitted(plan_admitted(&valid, None));
+            let list = if nested { children } else { tasks };
+            let consumer = list
+                .iter()
+                .find(|task| task.name.ends_with("consumer"))
+                .unwrap();
+            assert_eq!(
+                consumer.when_sources,
+                if nested {
+                    vec!["root/source"]
+                } else {
+                    vec!["source"]
+                }
+            );
+        }
     }
 }

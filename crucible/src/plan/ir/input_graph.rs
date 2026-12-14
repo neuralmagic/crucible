@@ -134,4 +134,17 @@ mod tests {
         assert_eq!(serde_json::to_string(&valid.wire_plan()).unwrap(), original);
         assert_eq!(crate::plan::resume::plan_digest(&valid), expected);
     }
+
+    #[test]
+    fn named_inputs_refuse_fields_hidden_inside_a_block_result_fold() {
+        let plan: Plan = serde_json::from_value(json!({"version":2,"budget":{"usd":1},"task":[
+            {"name":"block","kind":"block","result":"inner","task":[{"name":"inner","kind":"command","command":"true","over":["a"],"max_fanout":1,"emits":{"value":"integer"}}]},
+            {"name":"read","kind":"command","command":"true","inputs":{"x":{"task":"block","field":"value"}}}
+        ]})).unwrap();
+        assert!(plan.tasks[0].effective_emits().is_none());
+        let error = plan.validate().unwrap_err().to_string();
+        assert!(error.contains("typed output field"));
+        assert!(!error.contains("did you mean"));
+        assert!(error.contains("declared fields: []"));
+    }
 }
