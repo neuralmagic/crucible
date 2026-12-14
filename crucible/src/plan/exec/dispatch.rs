@@ -283,7 +283,8 @@ pub(crate) fn run_batch_with_retries<'a>(
                     done.insert(idx, (result, event));
                 }
                 Err(failure) => {
-                    let retryable = item.attempt < max_attempts && !failure.permanent;
+                    let retryable =
+                        item.attempt < max_attempts && !failure.permanent && !cfg.stop_requested();
                     if retryable && !(item.task.task.spends() && retry_budget_blocked) {
                         next.push((
                             idx,

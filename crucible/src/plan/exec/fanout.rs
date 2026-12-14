@@ -704,6 +704,10 @@ pub(crate) fn dispatch_node(
                 settled.push((key.clone(), result.clone()));
                 continue;
             }
+            if cfg.stop_requested() {
+                ledger.interrupted = true;
+                break;
+            }
             let spends = node.task.spends();
             if spends && ledger.spent >= ledger.budget {
                 ledger.halt(RunHalt::Budget)?;

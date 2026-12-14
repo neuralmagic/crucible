@@ -1,13 +1,45 @@
-//! Cancelling a launch's runs: each `running` run on a pod has its engine log kept, its pod and
-//! its gateway deleted on the cluster it ran on, and is marked `cancelled`. A local run's engine
-//! is interrupted, and its supervisor folds whatever session it wrote. Every open call the
-//! launch's runs dispatched is cancelled with them.
+//! Cancelling a launch's runs: each `running` run on a pod has its engine log kept, is stopped so
+//! its engine can settle and upload, and has its pod and gateway deleted on the cluster it ran on.
+//! A playbook run's settled session is folded into the ledger before the run is marked `cancelled`,
+//! so the cancelled run is a finished parent for a rerun. A local run's engine is interrupted, and
+//! its supervisor folds whatever session it wrote. Every open call the launch's runs dispatched is
+//! cancelled with them.
 
 use anyhow::Result;
+use std::time::Duration;
 
 use crate::client::Db;
 use crate::config::ControllerCfg;
 use crate::runs::workpod::WorkPodState;
+
+/// How long a stopped run pod may take to upload its settled session before the cancellation
+/// settles without one.
+const SETTLE_WAIT: Duration = Duration::from_secs(60);
+const SETTLE_POLL: Duration = Duration::from_millis(250);
+
+/// The run's terminal uploaded session once the engine has settled, or `None` when none arrives in
+/// time. The engine uploads the session after the files and git memory, so its presence means the
+/// evidence a rerun reads is in the store.
+async fn settled_session(db: &Db, run_id: &str) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + SETTLE_WAIT;
+    loop {
+        match crate::runs::blob_store::get_run_session(db.pool(), run_id).await {
+            Ok(Some(session))
+                if crate::runs::ingest::validate_terminal_session(&session).is_ok() =>
+            {
+                return Some(session);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(%run_id, error = format!("{e:#}"), "cancel: reading the run's uploaded session failed")
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(SETTLE_POLL).await;
+    }
+}
 
 /// Cancel `key`'s running pod runs for `actor`. Returns how many it cancelled; a run whose cluster
 /// did not answer the delete stays `running`, for a later cancel or the resync.
@@ -18,8 +50,8 @@ pub async fn cancel_runs(
     actor: Option<&str>,
 ) -> Result<usize> {
     let dispatcher = cfg.runtime.dispatcher.clone();
-    let runs: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT run_id, pod FROM runs WHERE issue = $1 AND status = 'running' ORDER BY seq",
+    let runs: Vec<(String, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT run_id, pod, scope FROM runs WHERE issue = $1 AND status = 'running' ORDER BY seq",
     )
     .bind(key)
     .fetch_all(db.pool())
@@ -35,8 +67,11 @@ pub async fn cancel_runs(
         }
     }
     let profile = crate::runs::completion::collection_profile(cfg).await;
+    let playbook = crate::launches::store::get_playbook_launch(db.pool(), key)
+        .await?
+        .is_some();
     let mut cancelled = 0;
-    for (run_id, pod) in runs {
+    for (run_id, pod, scope) in runs {
         let Some(pod) = pod else {
             if crate::runs::local_run::interrupt(cfg.scratch_root(), &run_id) {
                 tracing::info!(issue_key = %key, run_id = %run_id, "cancel: interrupted the local run");
@@ -68,6 +103,32 @@ pub async fn cancel_runs(
         .await;
         if !crate::runs::workpod::delete_for_sweep(dispatcher.as_ref(), &cluster, &ns, &pod).await {
             continue;
+        }
+        if playbook {
+            match settled_session(db, &run_id).await {
+                Some(session) => {
+                    match crate::runs::completion::ingest_run(
+                        db,
+                        key,
+                        scope,
+                        &run_id,
+                        Some(&pod),
+                        &session,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            tracing::info!(issue_key = %key, run_id = %run_id, "cancel: adopted the run's settled session")
+                        }
+                        Err(e) => {
+                            tracing::warn!(issue_key = %key, run_id = %run_id, error = format!("{e:#}"), "cancel: adopting the run's settled session failed")
+                        }
+                    }
+                }
+                None => {
+                    tracing::warn!(issue_key = %key, run_id = %run_id, "cancel: no settled session uploaded before the pod's termination grace ran out")
+                }
+            }
         }
         crate::runs::workpod::teardown_run_resources(
             dispatcher.as_ref(),

@@ -11,6 +11,25 @@ use crate::plan::machine::BlockedReason;
 use crucible_contract::session::TaskStatus;
 
 #[test]
+fn a_stop_signal_dispatches_nothing_and_ends_the_run_stopped() {
+    let plan = valid(vec![agent("explore", &[], "any", true)], 10.0);
+    let mut r = ScriptRunner::new();
+    let stop = || true;
+    let ran = run(
+        &plan,
+        ExecCfg {
+            stop: Some(&stop),
+            ..ExecCfg::default()
+        },
+        &mut r,
+    );
+    assert_eq!(ran.out.exit, PlanExit::Stopped);
+    assert_eq!(ran.out.exit.shutdown_token(), "stopped");
+    assert!(!ran.out.valid);
+    assert!(dispatched(&r).is_empty());
+}
+
+#[test]
 fn a_required_task_the_cost_ceiling_blocks_leaves_work_that_cannot_spend_running() {
     let plan = valid(
         vec![

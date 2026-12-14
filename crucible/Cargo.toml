@@ -60,7 +60,7 @@ starlark = "0.14.2"
 starlark_syntax = "0.14.2"
 # `Allocative` is a required bound on any value the starlark heap holds.
 allocative = "0.3.6"
-ctrlc = "3"
+ctrlc = { version = "3", features = ["termination"] }
 git2.workspace = true
 fs_extra = "1.3.0"
 nix = { version = "0.31.3", features = ["fs", "signal", "user"] }

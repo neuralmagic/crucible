@@ -64,6 +64,15 @@ pub fn execute(
     );
     let runner: &mut dyn TaskRunner = &mut with_calls;
     runner.prepare();
+    if cfg.stop_requested() {
+        return Ok(PlanOutcome {
+            valid: false,
+            exit: PlanExit::Stopped,
+            spent_usd: 0.0,
+            results: std::collections::BTreeMap::new(),
+            dispatches: 0,
+        });
+    }
     let paths = runnable_paths(plan, substrate);
     let clock = Clock {
         started: Instant::now(),
@@ -121,13 +130,16 @@ pub fn execute(
     schedule.run(runner, &mut ledger)?;
 
     ledger.plan.advance(PlanEvent::Settled)?;
-    let exit = ledger.exit();
+    let natural = ledger.exit();
+    let stopped = ledger.interrupted;
+    let exit = if stopped { PlanExit::Stopped } else { natural };
     let ceiling = ledger.halt.is_some();
     let completed = ledger.concluded(ROOT);
     let spent_usd = ledger.spent;
     let dispatches = ledger.dispatches;
     let results = ledger.into_results()?;
-    let valid = !ceiling
+    let valid = !stopped
+        && !ceiling
         && matches!(exit, PlanExit::Completed | PlanExit::CompletedEarly { .. })
         && required_tasks_held(plan, |name| match results.get(name) {
             Some(r) => Some(r.status),

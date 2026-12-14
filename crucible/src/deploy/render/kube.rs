@@ -1229,8 +1229,17 @@ mkdir -p "$D/state"
 n=$(( $(cat "$D/state/starts" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$D/state/starts"
 if [ "$n" -le {MAX_PLAYBOOK_STARTS} ]; then{rerun_setup}{echo_setup}
-  crucible plan run --manifest "$D/{manifest_file}" --max-cost {max_cost} --max-time {max_time}{driver_flag}{harness_flag}{model_flag}{variant_flag}{param_flags}{interactive_flag}{resume_flag}
-  rc=$?{echo_stop}
+  crucible plan run --manifest "$D/{manifest_file}" --max-cost {max_cost} --max-time {max_time}{driver_flag}{harness_flag}{model_flag}{variant_flag}{param_flags}{interactive_flag}{resume_flag} &
+  engine=$!
+  trap 'kill -TERM "$engine" 2>/dev/null' TERM INT
+  wait "$engine"
+  rc=$?
+  while kill -0 "$engine" 2>/dev/null; do
+    sleep 0.1
+    wait "$engine"
+    rc=$?
+  done
+  trap - TERM INT{echo_stop}
 else
   echo "[crucible] this run has started $n times; leaving it unfinished" >&2
   rc=0
@@ -1272,8 +1281,17 @@ exit $rc
         Ok(format!(
             r#"D={domain_dir}
 crucible --manifest="$D/{manifest_file}" --ui=stream --agent-backend=openshell \
-  --sandbox-image={sandbox_image} --control-port={CONTROL_PORT} --iterations={iterations} --max-cost={max_cost}{results_bucket_flag}{pr_repo_flag}{compute_driver_flag}{harness_flag}{model_flag}{resume_flag}
+  --sandbox-image={sandbox_image} --control-port={CONTROL_PORT} --iterations={iterations} --max-cost={max_cost}{results_bucket_flag}{pr_repo_flag}{compute_driver_flag}{harness_flag}{model_flag}{resume_flag} &
+engine=$!
+trap 'kill -TERM "$engine" 2>/dev/null' TERM INT
+wait "$engine"
 rc=$?
+while kill -0 "$engine" 2>/dev/null; do
+  sleep 0.1
+  wait "$engine"
+  rc=$?
+done
+trap - TERM INT
 if [ -z "${{CRUCIBLE_CONTROLLER_URL:-}}" ] || [ -e "$D/state/{session_undelivered}" ]; then
   echo "=================== {session_delimiter}$rc) ==================="
   cat "$D/state/session.jsonl" 2>/dev/null
@@ -6872,6 +6890,49 @@ mod tests {
         assert!(
             clean.calls().iter().all(|call| !call.contains("--resume")),
             "a pod that cannot resume never asks to"
+        );
+    }
+
+    #[test]
+    fn the_playbook_wrapper_forwards_a_termination_and_waits_for_the_engine() {
+        let starts = Starts::with_engine(
+            &render_playbook(&k8s_profile(""), playbook_launch()),
+            "#!/bin/sh\ntouch \"$FAKE_DIR/started\"\ntrap 'echo stopped > \"$FAKE_DIR/stopped\"; exit 0' TERM\nwhile :; do sleep 0.05; done\n",
+        );
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&starts.script)
+            .env("PATH", &starts.path)
+            .env("FAKE_RC", "0")
+            .env("FAKE_DIR", &starts.domain)
+            .env("CRUCIBLE_INGEST_URL", "https://ingest.example")
+            .spawn()
+            .expect("spawn the wrapper");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !starts.domain.join("started").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the engine never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).expect("pid fits"));
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).expect("signal the wrapper");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("wait") {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the wrapper did not exit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(status.success(), "{status:?}");
+        assert!(
+            starts.domain.join("stopped").exists(),
+            "the engine never saw the termination"
         );
     }
 

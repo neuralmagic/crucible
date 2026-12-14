@@ -8467,6 +8467,13 @@ async fn a_cancel_parks_the_launch_deletes_its_pod_and_marks_the_run_cancelled(
         std::time::Duration::from_secs(5 * 60),
     )
     .await?;
+    let settled = concat!(
+        "{\"v\":1,\"kind\":\"plan_admitted\",\"plan_version\":1,\"budget_usd\":1.0,\"tasks\":[]}\n",
+        "{\"v\":1,\"kind\":\"task_result\",\"task\":\"scan\",\"status\":\"pass\",\"attempts\":1,\"cost_usd\":0.5}\n",
+        "{\"v\":1,\"kind\":\"budget\",\"spent\":0.5,\"elapsed_secs\":10.0}\n",
+        "{\"v\":1,\"kind\":\"shutdown\",\"outcome\":\"stopped\",\"reason\":\"stop signal received\"}\n",
+    );
+    crate::runs::blob_store::put_run_session(db.pool(), "run-cancel-1", settled.as_bytes()).await?;
     let dispatcher = std::sync::Arc::new(ClusterRunPodDispatcher {
         logs: "gateway_boot: ok\nsetup: cloning vllm\n".to_string(),
         ..ClusterRunPodDispatcher::on("pirate", crate::runs::workpod::TurnPhase::TimedOut)
@@ -8509,6 +8516,41 @@ async fn a_cancel_parks_the_launch_deletes_its_pod_and_marks_the_run_cancelled(
             .as_deref(),
         Some("gateway_boot: ok\nsetup: cloning vllm\n"),
         "the pod's log is read before the pod is deleted"
+    );
+    let session_uri: Option<String> =
+        sqlx::query_scalar("SELECT session_uri FROM runs WHERE run_id = $1")
+            .bind("run-cancel-1")
+            .fetch_one(db.pool())
+            .await?;
+    assert!(
+        session_uri
+            .as_deref()
+            .is_some_and(|uri| uri.starts_with("db://run-session/")),
+        "the cancelled run's session is its evidence: {session_uri:?}"
+    );
+    let task: (String, String, Option<f64>) =
+        sqlx::query_as("SELECT task, status, cost_usd FROM run_task_results WHERE run_id = $1")
+            .bind("run-cancel-1")
+            .fetch_one(db.pool())
+            .await?;
+    assert_eq!(
+        task,
+        ("scan".to_string(), "pass".to_string(), Some(0.5)),
+        "the session's settled rows are adopted"
+    );
+    crate::runs::blob_store::put_run_bundle(
+        db.pool(),
+        "run-cancel-1",
+        crucible_contract::ArtifactKind::RunCommits,
+        Vec::new(),
+    )
+    .await?;
+    let preview = crate::runs::rerun::preview(&db, "run-cancel-1", &[], None)
+        .await
+        .expect("a cancelled run's settled session is a rerun parent");
+    assert!(
+        preview.reused.is_empty(),
+        "nothing settled before the in-flight task"
     );
     let row = work_pod(&db, pod).await?;
     assert_eq!(row.state, crate::runs::workpod::WorkPodState::Collected);
