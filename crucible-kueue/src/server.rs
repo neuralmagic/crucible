@@ -4431,7 +4431,7 @@ mod tests {
         let r1 = Caller {
             owner: crate::caller::OwnerKind::Run,
             run_id: crate::caller::RunId::parse("r1").unwrap(),
-            launch_id: crate::caller::RunId::parse("r1").unwrap(),
+            launch: None,
             namespace: Namespace::parse("team-a").unwrap(),
             launched_by: crate::caller::Launcher::parse("alice").unwrap(),
             kube_user: "alice".into(),
@@ -4474,7 +4474,7 @@ mod tests {
         let caller = Caller {
             owner: crate::caller::OwnerKind::Run,
             run_id: crate::caller::RunId::parse("r1").unwrap(),
-            launch_id: crate::caller::RunId::parse("r1").unwrap(),
+            launch: None,
             namespace: Namespace::parse("team-a").unwrap(),
             launched_by: crate::caller::Launcher::parse("alice").unwrap(),
             kube_user: "alice".into(),
@@ -4504,8 +4504,9 @@ mod tests {
         assert!(!controls(&caller, &kubectl, &managed, &caller.run_id));
         let mut sibling = caller.clone();
         sibling.run_id = crate::caller::RunId::parse("r2").unwrap();
+        sibling.launch = Some(crate::caller::RunId::parse("r1").unwrap());
         assert!(
-            controls(&sibling, &mine, &managed, &sibling.launch_id),
+            controls(&sibling, &mine, &managed, sibling.launch_id()),
             "a launch's runs share what the launch created"
         );
         let rbac = Config {

@@ -157,7 +157,7 @@ pub fn object_name(name: &EnvironmentName, caller: &Caller) -> Result<Environmen
     let (object, room) = match caller.owner {
         OwnerKind::Person => (name.to_string(), MAX_NAME),
         OwnerKind::Run => {
-            let digest = hex::encode(sha2::Sha256::digest(caller.launch_id.as_str().as_bytes()));
+            let digest = hex::encode(sha2::Sha256::digest(caller.launch_id().as_str().as_bytes()));
             (format!("{name}-{}", &digest[..8]), MAX_NAME - 9)
         }
     };
@@ -524,9 +524,10 @@ mod tests {
         assert_eq!(stored, object_name(&name("v0-21"), &run).unwrap());
         let mut sibling = Caller::for_test();
         sibling.run_id = crate::caller::RunId::parse("run-8").unwrap();
+        sibling.launch = Some(crate::caller::RunId::parse("run-7").unwrap());
         assert_eq!(stored, object_name(&name("v0-21"), &sibling).unwrap());
         let mut other_launch = Caller::for_test();
-        other_launch.launch_id = crate::caller::RunId::parse("run-9").unwrap();
+        other_launch.launch = Some(crate::caller::RunId::parse("run-9").unwrap());
         assert_ne!(stored, object_name(&name("v0-21"), &other_launch).unwrap());
         let mut person = Caller::for_test();
         person.owner = OwnerKind::Person;

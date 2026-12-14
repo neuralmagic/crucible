@@ -886,11 +886,13 @@ impl AgentIssuer {
             "jti": jti,
             "act": {"sub": actor},
             "run_id": grant.run.pod_name,
-            "launch_id": grant.run.launch_id,
             "kube_cluster": grant.run.cluster,
             "scope": scope,
         });
         if let Some(map) = claims.as_object_mut() {
+            if let Some(launch) = &grant.run.launch_id {
+                map.insert("launch_id".into(), json!(launch));
+            }
             if let Some(name) = &grant.run.sandbox_name {
                 map.insert("sandbox".into(), json!(name));
             }
@@ -1447,7 +1449,7 @@ mod tests {
         BoundRun {
             run_id: "playbook_kueue-e2e_01a1-1791474738".into(),
             pod_name: "crucible-run-brave-otter".into(),
-            launch_id: "crucible-run-brave-otter".into(),
+            launch_id: None,
             cluster: CLUSTER.into(),
             dispatched_by: dispatched_by.map(str::to_string),
             owner: owner.map(str::to_string),
@@ -1569,7 +1571,6 @@ mod tests {
                 "exp": at + MIN_TOKEN_TTL_SECS,
                 "act": {"sub": format!("{PREFIX}{POD}/sandbox/sbx-1")},
                 "run_id": "crucible-run-brave-otter",
-                "launch_id": "crucible-run-brave-otter",
                 "kube_cluster": "dev",
                 "sandbox": "ci-0123abcd",
                 "workdir": "/sandbox/repo",
@@ -1589,6 +1590,27 @@ mod tests {
             principal.presenter(),
             format!("{PREFIX}{POD}/sandbox/sbx-1")
         );
+    }
+
+    #[tokio::test]
+    async fn a_called_runs_token_names_its_launch_and_a_top_level_runs_omits_it() {
+        let spire = Spire::start().await;
+        let issuer = testing::issuer(&spire, &EcKey::generate());
+        let called = AgentGrant {
+            run: BoundRun {
+                launch_id: Some("crucible-run-root".into()),
+                ..run(Some("user:alice"), Some("team:ml"))
+            },
+            ..grant(&[])
+        };
+        let claims = verified(&issuer, &issuer.mint(&called, now()).unwrap().access_token).await;
+        assert_eq!(claims["launch_id"], "crucible-run-root");
+        let top = verified(
+            &issuer,
+            &issuer.mint(&grant(&[]), now()).unwrap().access_token,
+        )
+        .await;
+        assert!(!top.contains_key("launch_id"), "the run is its own launch");
     }
 
     #[tokio::test]

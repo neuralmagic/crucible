@@ -135,11 +135,11 @@ impl KueueMcp {
         name: &str,
     ) -> Result<LLMWorkloadEnvironment, ToolError> {
         let obj = self.environment_object(c, name).await?;
-        if !controls(c, &obj, &self.config, &c.launch_id) {
+        if !controls(c, &obj, &self.config, c.launch_id()) {
             return Err(ToolError::NotOwned {
                 kind: environment::KIND,
                 name: name.to_string(),
-                run: c.launch_id.to_string(),
+                run: c.launch_id().to_string(),
             });
         }
         Ok(obj)
@@ -179,7 +179,7 @@ impl KueueMcp {
             l.managed_by,
             l.manager,
             l.run_id,
-            c.launch_id,
+            c.launch_id(),
             l.owner_kind,
             c.owner.as_str()
         );
@@ -240,7 +240,7 @@ impl KueueMcp {
         let l = &self.config.labels;
         let labels = BTreeMap::from([
             (l.managed_by.clone(), l.manager.to_string()),
-            (l.run_id.clone(), c.launch_id.to_string()),
+            (l.run_id.clone(), c.launch_id().to_string()),
             (l.owner_kind.clone(), c.owner.as_str().to_string()),
             (l.launched_by.clone(), c.launched_by.as_str().to_string()),
         ]);
@@ -276,7 +276,7 @@ impl KueueMcp {
             environment = %name,
             namespace = %c.namespace,
             run = %c.run_id,
-            launch = %c.launch_id,
+            launch = %c.launch_id(),
             created,
             "environment created"
         );

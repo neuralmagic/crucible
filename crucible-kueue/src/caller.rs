@@ -159,8 +159,9 @@ impl OwnerKind {
 pub struct Identity {
     pub owner: OwnerKind,
     pub run_id: RunId,
-    /// The pod of the run at the top of the calling chain; a run's environments are scoped to it.
-    pub launch_id: RunId,
+    /// The pod of the run at the top of the calling chain, when the token names one; `None` means
+    /// this run is its own launch.
+    pub launch: Option<RunId>,
     pub namespace: Option<Namespace>,
     /// The namespaces the token confines the caller to (its `namespaces` claim); `None` when it
     /// names none, so only the served set and RBAC decide.
@@ -184,6 +185,11 @@ pub enum ActError {
 }
 
 impl Identity {
+    /// The pod environments are scoped to: the token's launch, or this run when it names none.
+    pub fn launch_id(&self) -> &RunId {
+        self.launch.as_ref().unwrap_or(&self.run_id)
+    }
+
     /// The caller acting in `requested`, or in its default namespace when none is named, when
     /// `namespaces` serves it and the token's `namespaces` claim (if any) names it. This is the
     /// only way to get a [`Caller`], so no tool acts in a namespace that skipped the check.
@@ -209,7 +215,7 @@ impl Identity {
         Ok(Caller {
             owner: self.owner,
             run_id: self.run_id.clone(),
-            launch_id: self.launch_id.clone(),
+            launch: self.launch.clone(),
             namespace,
             launched_by: self.launched_by.clone(),
             kube_user: self.kube_user.clone(),
@@ -236,8 +242,8 @@ impl Served {
 pub struct Caller {
     pub owner: OwnerKind,
     pub run_id: RunId,
-    /// The pod of the run at the top of the calling chain; environments are scoped to it.
-    pub launch_id: RunId,
+    /// The pod of the run at the top of the calling chain, when the token names one.
+    pub launch: Option<RunId>,
     pub namespace: Namespace,
     pub launched_by: Launcher,
     pub kube_user: String,
@@ -281,6 +287,11 @@ impl Guest {
 }
 
 impl Caller {
+    /// The pod environments are scoped to: the token's launch, or this run when it names none.
+    pub fn launch_id(&self) -> &RunId {
+        self.launch.as_ref().unwrap_or(&self.run_id)
+    }
+
     pub fn in_guest(self, guest: Guest, namespace: Namespace) -> Self {
         Self {
             namespace,
@@ -303,7 +314,7 @@ impl Caller {
         Self {
             owner: OwnerKind::Run,
             run_id: RunId::parse("run-7").unwrap(),
-            launch_id: RunId::parse("run-7").unwrap(),
+            launch: None,
             namespace: Namespace::parse("team-a").unwrap(),
             launched_by: Launcher::parse("alice").unwrap(),
             kube_user: "alice-k8s".into(),
@@ -339,7 +350,7 @@ mod tests {
         let mut identity = Identity {
             owner: OwnerKind::Run,
             run_id: RunId::parse("r").unwrap(),
-            launch_id: RunId::parse("r").unwrap(),
+            launch: Some(RunId::parse("launch-1").unwrap()),
             namespace: Some(ns("team-a")),
             namespaces: None,
             launched_by: Launcher::parse("alice").unwrap(),
@@ -354,8 +365,8 @@ mod tests {
         };
         assert_eq!(act(&identity, None).await.unwrap().namespace, ns("team-a"));
         assert_eq!(
-            act(&identity, None).await.unwrap().launch_id,
-            identity.launch_id
+            act(&identity, None).await.unwrap().launch_id(),
+            identity.launch_id()
         );
         assert_eq!(
             act(&identity, Some("team-b")).await.unwrap().namespace,
@@ -384,7 +395,7 @@ mod tests {
         let identity = Identity {
             owner: OwnerKind::Run,
             run_id: RunId::parse("r").unwrap(),
-            launch_id: RunId::parse("r").unwrap(),
+            launch: None,
             namespace: Some(ns("team-a")),
             namespaces: Some(vec![ns("team-a"), ns("elsewhere")]),
             launched_by: Launcher::parse("alice").unwrap(),

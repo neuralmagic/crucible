@@ -280,7 +280,7 @@ crucible-kueue \
 | `--user-prefix` (`USER_PREFIX`) | empty | Prepended to the user claim's value |
 | `--groups-claim` (`GROUPS_CLAIM`) | `kube_groups` | Claim listing groups, for `--kube-authz token` |
 | `--run-id-claim` (`RUN_ID_CLAIM`) | `run_id` | Claim naming a run in a run issuer's tokens; empty for none |
-| `--launch-id-claim` (`LAUNCH_ID_CLAIM`) | `launch_id` | Claim naming the run's launch; empty for the run itself |
+| `--launch-id-claim` (`LAUNCH_ID_CLAIM`) | `launch_id` | Claim naming the run's launch; empty to ignore it |
 | `--namespace-claim` (`NAMESPACE_CLAIM`) | `namespace` | Claim naming the default namespace |
 | `--queue-verb` (`QUEUE_VERB`) | `use` | LocalQueue verb submitting needs: `use` or `get` |
 | `--default-active-deadline` (`DEFAULT_ACTIVE_DEADLINE`) | `86400` | Seconds, or `none` |

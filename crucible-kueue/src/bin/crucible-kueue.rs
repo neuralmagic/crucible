@@ -150,7 +150,7 @@ struct Cli {
     /// Claim naming a run in a run issuer's tokens; empty for none.
     #[arg(long, env = "CRUCIBLE_KUEUE_RUN_ID_CLAIM", default_value = "run_id")]
     run_id_claim: String,
-    /// Claim naming the run's launch in a run issuer's tokens; empty for the run itself.
+    /// Claim naming the run's launch in a run issuer's tokens; empty to ignore it.
     #[arg(
         long,
         env = "CRUCIBLE_KUEUE_LAUNCH_ID_CLAIM",

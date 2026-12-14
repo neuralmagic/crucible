@@ -217,9 +217,9 @@ pub struct BoundRun {
     /// The run pod, which crucible-kueue labels the run's workloads with (a run id can exceed a
     /// label value's 63 characters).
     pub pod_name: String,
-    /// The pod of the run at the top of this run's calling chain; crucible-kueue scopes an
-    /// environment to it, so every run the launch called shares one.
-    pub launch_id: String,
+    /// The pod of the run at the top of this run's calling chain, when it is not this run;
+    /// crucible-kueue scopes an environment to it, so every run the launch called shares one.
+    pub launch_id: Option<String>,
     pub cluster: String,
     /// The principal the run was dispatched for (`user:<login>` for a person, `team:<slug>` when
     /// a team asked for the dispatch).
@@ -295,6 +295,7 @@ pub async fn resolve(pool: &PgPool, sandbox: &SandboxId) -> Result<BoundRun, Res
             run_id: run_id.clone(),
             source,
         })?;
+    let launch_id = (launch_id != pod_name).then_some(launch_id);
     Ok(BoundRun {
         run_id,
         pod_name,
@@ -342,6 +343,7 @@ pub async fn running(pool: &PgPool, run_id: &str) -> Result<BoundRun, ResolveErr
             run_id: run_id.to_string(),
             source,
         })?;
+    let launch_id = (launch_id != pod_name).then_some(launch_id);
     Ok(BoundRun {
         run_id: run_id.to_string(),
         pod_name,
@@ -595,10 +597,10 @@ mod tests {
                 (
                     run.run_id.as_str(),
                     run.pod_name.as_str(),
-                    run.launch_id.as_str(),
+                    run.launch_id.as_deref(),
                     run.cluster.as_str()
                 ),
-                ("run-a", "crucible-run-a", "crucible-run-a", CLUSTER)
+                ("run-a", "crucible-run-a", None, CLUSTER)
             );
             assert_eq!(run.sandbox_name, Some(format!("ci-{id}")));
             assert_eq!(run.workdir.as_deref(), Some("/sandbox/repo"));
@@ -653,6 +655,18 @@ mod tests {
         ] {
             assert_eq!(
                 crate::calls::store::launch_pod(&pool, run).await.unwrap(),
+                launch,
+                "{run}"
+            );
+        }
+        for (run, launch) in [
+            ("run-root", None),
+            ("run-child", Some("crucible-run-root")),
+            ("run-grand", Some("crucible-run-root")),
+            ("run-solo", None),
+        ] {
+            assert_eq!(
+                running(&pool, run).await.unwrap().launch_id.as_deref(),
                 launch,
                 "{run}"
             );
