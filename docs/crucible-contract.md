@@ -1105,7 +1105,7 @@ session log, escalation, git memory) is the engine's, for free. The litmus test
 The manifest/protocol above is the contract; these subcommands are mechanical consumers of it,
 noted here tersely so this doc stays the map of what's authoritative:
 
-- **`crucible init [--dir <path>]`**: scaffolds a minimal `crucible.toml` + a measure stub that
+- **`crucible init [--dir <path>]`**: scaffolds an Edition 3 `crucible.toml` + a measure stub that
   always reports the same score. Refuses to overwrite existing files.
 - **`crucible check --manifest <path>`**: validates a manifest with no agent turn (parses it,
   unknown keys are a parse error, resolves every referenced file, runs `measure_cmd` once to

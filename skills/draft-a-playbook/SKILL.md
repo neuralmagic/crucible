@@ -13,6 +13,27 @@ copy of it in a directory, with `crux`, and save the directory back.
 who the controller takes you for. Every command here is also an MCP tool named `crucible_*` on
 the controller's `/mcp`, except pull and push, which read and write your disk.
 
+## Source edition
+
+New controller drafts use `edition = 3`. Use `task.Command`, `task.Agent`,
+`task.Block`, `task.SendBack`, and `workflow.Playbook`; use `pack.param` for launch
+parameters. Use `report.Slack()` for report destinations and import `Budget` and
+`Item` from `@crucible//calls`. For mapping and optional dependencies, use
+`output.each(max = N)` and `task_value.optional()`. `task.Each`, `task.Optional`,
+and `task.Repeat` handle literal lists, field collisions, and repeated work.
+
+Read the edition before editing an existing pack or a template. Preserve it unless
+an upgrade is part of the request. Edition 1 must first adopt Edition 2 with explicit
+host environment declarations. For an Edition 2 pack, preview the verified migration:
+
+```sh
+crucible plan migrate --file workflow.star --manifest crucible.toml --edition 3
+```
+
+Use `--write` to apply it and `--check` to verify that no migration remains. The
+migration preserves canonical IR and pinned libraries. Each library retains its
+own source edition; it does not change the pack's execution permissions.
+
 ## The loop
 
 1. **Pull.** `crux draft-pull <draft> pack` writes the newest save into `./pack` and prints its

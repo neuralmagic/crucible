@@ -1,35 +1,35 @@
 # A search loop, a mapped two-task body, and a submit/wait pair with cleanup and diagnosis.
 
-setup = command(
+setup = task.Command(
     name = "setup",
     run = "./task.sh setup",
     emits = {"configs": "list"},
 )
 
-step = command(
+step = task.Command(
     name = "step",
     run = "./task.sh step",
     emits = {"n": "integer", "go": "boolean"},
 )
 
-search = block(
+search = task.Block(
     name = "search",
     depends_on = [setup],
     tasks = [step],
     result = step,
-    loop = loop(again = step.go, rounds = 5),
+    loop = task.Loop(again = step.go, rounds = 5),
 )
 
-build = command(name = "build", run = "./task.sh build")
+build = task.Command(name = "build", run = "./task.sh build")
 
-score = command(
+score = task.Command(
     name = "score",
     run = "./task.sh score",
     depends_on = [build],
     emits = {"config": "string", "score": "integer"},
 )
 
-trials = block(
+trials = task.Block(
     name = "trials",
     depends_on = [search],
     over = setup.configs.each(max = 4),
@@ -37,31 +37,31 @@ trials = block(
     result = score,
 )
 
-pick = command(
+pick = task.Command(
     name = "pick",
     run = "./task.sh pick",
     depends_on = [trials],
     emits = {"best": "string"},
 )
 
-submit = command(
+submit = task.Command(
     name = "submit",
     run = "./task.sh submit",
     emits = {"job": "string"},
 )
 
-wait = command(
+wait = task.Command(
     name = "wait",
     run = "./task.sh wait",
     depends_on = [submit],
     emits = {"state": ["done", "failed"]},
 )
 
-diagnose = command(name = "diagnose", run = "./task.sh diagnose")
+diagnose = task.Command(name = "diagnose", run = "./task.sh diagnose")
 
-cleanup = command(name = "cleanup", run = "./task.sh cleanup")
+cleanup = task.Command(name = "cleanup", run = "./task.sh cleanup")
 
-ship = block(
+ship = task.Block(
     name = "ship",
     depends_on = [pick],
     tasks = [submit, wait],
@@ -69,4 +69,4 @@ ship = block(
     ensure = [cleanup],
 )
 
-workflow(type = "playbook", tasks = [setup, search, trials, pick, ship])
+workflow.Playbook(tasks = [setup, search, trials, pick, ship])

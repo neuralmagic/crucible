@@ -574,6 +574,8 @@ pub(crate) fn fetch_pack(git: &PackGit, req: PackSource<'_>) -> Result<FetchedPa
 /// type and source file, and ignores everything else the manifest carries.
 #[derive(Debug, Deserialize)]
 struct ManifestWorkflow {
+    #[serde(default)]
+    edition: crucible::manifest::edition::Edition,
     workflow: Option<WorkflowTable>,
 }
 
@@ -607,7 +609,12 @@ pub(crate) fn workflow_source(
     pack: &Path,
     variant: Option<&VariantName>,
 ) -> Result<PathBuf, RegisterError> {
-    workflow_source_for(pack, PackWorkflowKind::Playbook, variant)
+    workflow_source_for(pack, PackWorkflowKind::Playbook, variant).map(|source| source.path)
+}
+
+pub(crate) struct WorkflowSource {
+    pub path: PathBuf,
+    pub edition: crucible::manifest::edition::Edition,
 }
 
 /// Resolve the workflow source while keeping the accepted family explicit at non-registry doors.
@@ -615,7 +622,7 @@ pub(crate) fn workflow_source_for(
     pack: &Path,
     kind: PackWorkflowKind,
     variant: Option<&VariantName>,
-) -> Result<PathBuf, RegisterError> {
+) -> Result<WorkflowSource, RegisterError> {
     let text = crate::playbooks::packs::manifest_text(pack, variant)
         .map_err(|e| RegisterError::Invalid(format!("reading the pack's crucible.toml: {e:#}")))?;
     let parsed: ManifestWorkflow = toml::from_str(&text)
@@ -646,7 +653,10 @@ pub(crate) fn workflow_source_for(
             "[workflow].file {file:?} is not in the pack"
         )));
     }
-    Ok(source)
+    Ok(WorkflowSource {
+        path: source,
+        edition: parsed.edition,
+    })
 }
 
 /// Extract the pack's params schema through the linked engine (`declared_params`, the library form
@@ -657,16 +667,20 @@ fn extract_params_schema(
     pack: &Path,
     variant: Option<&VariantName>,
 ) -> Result<(serde_json::Value, String), RegisterError> {
-    let source = workflow_source(pack, variant)?;
+    let workflow = workflow_source_for(pack, PackWorkflowKind::Playbook, variant)?;
+    let source = workflow.path;
     let text = std::fs::read_to_string(&source)
         .with_context(|| format!("reading {}", source.display()))
         .map_err(RegisterError::Internal)?;
     let compile_error = |e| RegisterError::Compile(crucible::errors::report(&e));
     let schema = declared_params(&text, &source).map_err(compile_error)?;
     if refreshable(&schema) {
-        crucible::plan::starlark::compile_refresh_file(
+        crucible::plan::starlark::compile_refresh_file_in(
             &source,
-            crucible::plan::starlark::parent_or_cwd(&source),
+            crucible::plan::starlark::CompileRoot {
+                directory: pack,
+                edition: workflow.edition,
+            },
         )
         .map_err(compile_error)?;
     }
@@ -681,12 +695,17 @@ pub(crate) fn compiled_plan(
     params: &std::collections::BTreeMap<String, String>,
     variant: Option<&VariantName>,
 ) -> Result<crucible::plan::ir::ValidPlan, String> {
-    let source = workflow_source(root, variant).map_err(|e| e.to_string())?;
-    let pack_dir = crucible::plan::starlark::parent_or_cwd(&source);
+    let workflow = workflow_source_for(root, PackWorkflowKind::Playbook, variant)
+        .map_err(|e| e.to_string())?;
+    let source = workflow.path;
+    let context = crucible::plan::starlark::CompileRoot {
+        directory: root,
+        edition: workflow.edition,
+    };
     let compiled = if is_refresh(params) {
-        crucible::plan::starlark::compile_refresh_file(&source, pack_dir)
+        crucible::plan::starlark::compile_refresh_file_in(&source, context)
     } else {
-        crucible::plan::starlark::compile_launch_file(&source, pack_dir, params)
+        crucible::plan::starlark::compile_launch_file_in(&source, context, params)
     }
     .map_err(|e| crucible::errors::report(&e))?;
     compiled
@@ -1796,6 +1815,86 @@ mod tests {
 
     /// Registration stores what the engine computes from the manifest, and a bump that widens it
     /// is reported before anyone accepts it.
+    #[test]
+    fn nested_workflows_use_the_pack_root_for_editions_and_local_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::testing::fixtures::write_playbook_pack(dir.path(), "");
+        let manifest = root.join("crucible.toml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(
+            &manifest,
+            format!(
+                "edition = 2\n{}",
+                text.replace("workflow.star", "flows/workflow.star")
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("flows")).unwrap();
+        std::fs::write(root.join("flows/crucible.toml"), "edition = 99\n").unwrap();
+        std::fs::write(
+            root.join("helper.star"),
+            "def make():\n    return command(\"one\", run = \"true\")\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("flows/workflow.star"),
+            "load(\"helper.star\", \"make\")\nworkflow.Playbook([make()])\n",
+        )
+        .unwrap();
+        compiled_plan(&root, &std::collections::BTreeMap::new(), None).unwrap();
+        let preview = crate::playbooks::preview::preview_pack(
+            &root,
+            &Default::default(),
+            crate::playbooks::preview::Unvalued::Refuse,
+            None,
+        )
+        .unwrap();
+        assert!(preview.diagnostics.is_empty(), "{:?}", preview.diagnostics);
+        assert!(preview.graph.is_some());
+        crate::calls::compile::compile(&root, None).unwrap();
+    }
+
+    #[test]
+    fn every_controller_compile_uses_the_selected_variant_edition() {
+        for (root_edition, variant_edition, accepted) in [(2, 3, false), (3, 2, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = r#"params = {"release": {"type": "string", "default": "", "choices_from": {"task": "options", "field": "releases"}}}
+options = command("options", run = "true", emits = {"releases": "list"})
+workflow.Playbook([options])
+"#;
+            let root = crate::testing::fixtures::write_playbook_pack(dir.path(), source);
+            let manifest = root.join("crucible.toml");
+            let text = std::fs::read_to_string(&manifest).unwrap();
+            std::fs::write(&manifest, format!("edition = {root_edition}\n{text}\n[variant.selected]\nedition = {variant_edition}\n")).unwrap();
+            let variant = "selected".parse().unwrap();
+            assert_eq!(
+                compiled_plan(&root, &Default::default(), Some(&variant)).is_ok(),
+                accepted
+            );
+            assert_eq!(
+                crate::calls::compile::compile(&root, Some(&variant)).is_ok(),
+                accepted
+            );
+            let preview = crate::playbooks::preview::preview_pack(
+                &root,
+                &Default::default(),
+                crate::playbooks::preview::Unvalued::Refuse,
+                Some(&variant),
+            )
+            .unwrap();
+            assert_eq!(
+                preview.diagnostics.is_empty(),
+                accepted,
+                "{:?}",
+                preview.diagnostics
+            );
+            assert_eq!(
+                extract_params_schema(&root, Some(&variant)).is_ok(),
+                accepted
+            );
+        }
+    }
+
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
     async fn a_bump_that_widens_the_exposure_is_reported_and_presented(pool: PgPool) {
         let dir = tempfile::tempdir().expect("tempdir");

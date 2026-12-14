@@ -219,7 +219,9 @@ impl HostEnv {
     ) -> Result<HostEnv, MissingEnv> {
         match edition {
             Edition::One => Ok(HostEnv::inherited()),
-            Edition::Two => Self::resolve_with(table, declared, |name| std::env::var_os(name)),
+            Edition::Two | Edition::Three => {
+                Self::resolve_with(table, declared, |name| std::env::var_os(name))
+            }
         }
     }
 

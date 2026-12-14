@@ -210,6 +210,28 @@ pub enum CompileError {
     },
     #[error("workflow source is {bytes} bytes; maximum is {MAX_SOURCE_BYTES}")]
     SourceTooLarge { bytes: usize },
+    #[error("{}:{line}:{column}: {message}", path.display())]
+    EditionManifest {
+        path: std::path::PathBuf,
+        line: u32,
+        column: u32,
+        message: String,
+    },
+    #[error("no source edition is resolved for {root:?}")]
+    EditionRootMissing { root: crate::plan::deps::Root },
+    #[error("{syntax} is unavailable in edition 3; use {replacement}")]
+    EditionSyntax { syntax: String, replacement: String },
+    #[error("cannot verify edition-3 migration of {function}; {replacement} before migrating")]
+    EditionMigrationDynamic {
+        function: String,
+        replacement: &'static str,
+    },
+    #[error("{function} argument {argument:?} is unavailable in edition 3; use {replacement}")]
+    EditionArgument {
+        function: String,
+        argument: String,
+        replacement: String,
+    },
     #[error(
         "the workflow evaluator panicked: {detail}. This is a defect in the evaluator, not in \
          the workflow, but the workflow is what reached it."
@@ -465,9 +487,9 @@ pub enum CompileError {
     #[error(".{method}() takes no positional arguments; use named options")]
     MethodPositional { method: String },
     #[error(
-        "{task}.optional names a declared output field; use optional({task:?}) to mark the dependency optional"
+        "{task}.optional names a declared output field; use {helper}({task:?}) to mark the dependency optional"
     )]
-    OptionalFieldCollision { task: String },
+    OptionalFieldCollision { task: String, helper: &'static str },
     #[error("output reference {reference:?} is not callable")]
     OutputNotCallable { reference: String },
     #[error("{function}() takes exactly one positional argument")]

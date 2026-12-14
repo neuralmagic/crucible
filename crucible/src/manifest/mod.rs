@@ -1293,10 +1293,14 @@ impl Manifest {
         let declared = workflow.workflow_type;
         let file = workflow.file.clone().unwrap_or_default();
         let source = manifest_dir.join(&file);
+        let root = crate::plan::starlark::CompileRoot {
+            directory: manifest_dir,
+            edition: self.edition,
+        };
         let compiled = if launch.refresh() {
-            crate::plan::starlark::compile_refresh_file(&source, manifest_dir)
+            crate::plan::starlark::compile_refresh_file_in(&source, root)
         } else {
-            crate::plan::starlark::compile_launch_file(&source, manifest_dir, &declared_params)
+            crate::plan::starlark::compile_launch_file_in(&source, root, &declared_params)
         }
         .with_context(|| format!("compiling [workflow].file = {file:?}"))?;
         if compiled.workflow.workflow_type != declared {
@@ -2005,7 +2009,7 @@ mod tests {
     /// older engine never runs a newer pack under the wrong rules.
     #[test]
     fn an_unknown_edition_is_refused_at_parse() {
-        let text = "edition = 3\n[repo]\npath = \".\"\n[agent]\nbackend = \"command\"\nagent_cmd = \
+        let text = "edition = 4\n[repo]\npath = \".\"\n[agent]\nbackend = \"command\"\nagent_cmd = \
                     \"x\"\ngoal = \"g\"\n";
         let error = format!(
             "{:#}",
@@ -2015,7 +2019,7 @@ mod tests {
         );
         assert!(
             error.contains(
-                "edition = 3 is not an edition this engine supports; it supports 1 and 2"
+                "edition = 4 is not an edition this engine supports; it supports 1 and 2 and 3"
             ),
             "{error}"
         );

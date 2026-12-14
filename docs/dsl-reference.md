@@ -4,12 +4,22 @@
 
 The dialect is Starlark with assignments, `if`, `for`, comprehensions, `def`, `lambda`, `load()`, at the top level or inside a `def`. Every one of them runs at compile time: the compiled plan is a static graph, so a loop in the source unrolls into tasks rather than becoming a cycle.
 
+## Editions
+
+Edition 3 requires the namespaced surface, value methods, typed report destinations, and imported call helpers. Flat constructors and deprecated keyword aliases are available only in editions 1 and 2. `task.Each(items, max = N)`, `task.Optional(value)`, and `task.Repeat(times = N)` preserve literal lists, field collisions, opaque receivers, and repeated fan-out. The tables below document all supported editions; deprecated argument rows apply only to editions 1 and 2.
+
+Use `crucible plan migrate --file workflow.star --manifest crucible.toml --edition 3 --write` to migrate an Edition 2 pack after canonical-IR verification. Without `--write`, it previews changes; `--check` fails when changes remain. Edition 1 must first adopt Edition 2 host-environment declarations. Pinned libraries retain their own source editions and are never rewritten.
+
+
 ## Namespaced constructors
 
-These names work in existing editions and preserve the compiled graph and lane restrictions. `route.Model`, `route.Human`, `route.Output`, and the question constructors take the same arguments as their flat forms. `workflow.Playbook`, `workflow.Autoresearch`, and `workflow.Custom` select the lane before evaluation, accept tasks positionally or by name plus the remaining workflow options, and reject an explicit `type` argument. Legacy `route(...)` and `workflow(...)` calls remain available. `crucible plan migrate --file workflow.star --namespaces --write` adopts them after verifying canonical IR equality. Local bindings of either constructor or namespace and dynamic workflow declarations are left unchanged. The manifest edition is unchanged.
+These names work in existing editions and preserve the compiled graph and lane restrictions. `route.Model`, `route.Human`, `route.Output`, and the question constructors take the same arguments as their flat forms. `workflow.Playbook`, `workflow.Autoresearch`, and `workflow.Custom` select the lane before evaluation, accept tasks positionally or by name plus the remaining workflow options, and reject an explicit `type` argument. Legacy `route(...)` and `workflow(...)` calls remain available in editions 1 and 2. `crucible plan migrate --file workflow.star --namespaces --write` adopts them after verifying canonical IR equality. Local bindings of either constructor or namespace and dynamic workflow declarations are left unchanged. The manifest edition is unchanged.
 
 | Namespaced form | Flat form | Availability |
 | --- | --- | --- |
+| `task.Each` | `each` | Common |
+| `task.Optional` | `optional` | Routed |
+| `task.Repeat` | `repeat` | Common |
 | `report.Slack` | `{"kind": "slack"}` | Common |
 | `task.Agent` | `agent` | Common |
 | `task.Skill` | `skill` | Common |
@@ -55,17 +65,17 @@ For what the engine does with the compiled graph, see [Work graphs](./work-graph
 
 ## Report destinations and call helpers
 
-Use `destination = report.Slack()` to select the operator-configured Slack sink. It takes no arguments and grants no endpoint, channel, credential, or payload authority. Legacy `report(...)` calls and `{"kind": "slack"}` destinations remain valid.
+Use `destination = report.Slack()` to select the operator-configured Slack sink. It takes no arguments and grants no endpoint, channel, credential, or payload authority. Legacy `report(...)` calls and `{"kind": "slack"}` destinations remain valid in editions 1 and 2.
 
-Load `Budget` and `Item` from `@crucible//calls`: `load("@crucible//calls", "Budget", "Item")`. Use `Budget(cost = 2, wall_clock = "30m")` for call budgets and `Item()` for a mapped call parameter. Both support import aliases and keep the flat helpers' validation and routed-lane restrictions. Flat `budget()` and `item()` remain available in existing editions.
+Load `Budget` and `Item` from `@crucible//calls`: `load("@crucible//calls", "Budget", "Item")`. Use `Budget(cost = 2, wall_clock = "30m")` for call budgets and `Item()` for a mapped call parameter. Both support import aliases and keep the flat helpers' validation and routed-lane restrictions. Flat `budget()` and `item()` remain available in editions 1 and 2.
 
 Namespace migration also adopts simple Slack destination dictionaries and imports these helpers under unbound names. It preserves comments, skips locally overridden helpers, and leaves commented or extended destination dictionaries unchanged. Every verified rewrite must preserve canonical IR.
 
 ## Value methods
 
-`producer.items.each(max = 4)` is equivalent to `each(producer.items, max = 4)`. The receiver must be a declared list output (including a route pick or block export); literal lists still use `each([...], max = 4)`. `branch.optional()` is equivalent to `optional(branch)` in playbook and custom lanes. Both methods take only named options, preserve all existing bounds and join checks, and produce the same IR as the flat helpers.
+`producer.items.each(max = 4)` is equivalent to `each(producer.items, max = 4)`. The receiver must be a declared list output (including a route pick or block export); literal lists use `task.Each([...], max = 4)` in edition 3. `branch.optional()` is equivalent to `optional(branch)` in playbook and custom lanes. Both methods take only named options, preserve all existing bounds and join checks, and produce the same IR as the flat helpers.
 
-Declared output fields, block result/export fields, and route question names take precedence over methods. If a task declares `optional`, use `optional(task)` to mark the dependency; `task.optional` remains its output. An output named `each` remains readable and supports `task.each.each(max = 4)`. The existing `files` reservation is unchanged.
+Declared output fields, block result/export fields, and route question names take precedence over methods. If a task declares `optional`, use `task.Optional(task)` in edition 3 or `optional(task)` in earlier editions to mark the dependency; `task.optional` remains its output. An output named `each` remains readable and supports `task.each.each(max = 4)`. The existing `files` reservation is unchanged.
 
 `crucible plan migrate --file workflow.star --namespaces --write` also adopts these methods when the receiver and collision safety can be proven. Ambiguous bindings, dynamic output declarations, argument spreads, literal lists, and string task names retain the flat form. The rewrite must preserve canonical IR.
 

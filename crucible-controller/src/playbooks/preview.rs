@@ -10,7 +10,7 @@
 use crate::playbooks::plan_graph::{WorkflowGraphDto, graph_from_compiled, graph_from_sketch};
 use crate::playbooks::registry::RegisterError;
 use anyhow::Context;
-use crucible::plan::starlark::{check_file_with, declared_params, parent_or_cwd};
+use crucible::plan::starlark::{CompileRoot, check_file_in, declared_params};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -136,7 +136,8 @@ pub(crate) fn preview_pack_for(
     unvalued: Unvalued,
     variant: Option<&crucible::manifest::variant::VariantName>,
 ) -> Result<PackPreview, RegisterError> {
-    let source = crate::playbooks::registry::workflow_source_for(pack_root, kind, variant)?;
+    let workflow = crate::playbooks::registry::workflow_source_for(pack_root, kind, variant)?;
+    let source = workflow.path;
     let mut preview = PackPreview {
         agent: crate::playbooks::dispatch::pack_agent(pack_root, variant).ok(),
         ..PackPreview::default()
@@ -171,7 +172,14 @@ pub(crate) fn preview_pack_for(
     }
 
     let params = effective(preview.params_schema.as_ref(), params, unvalued);
-    let checked = check_file_with(&source, parent_or_cwd(&source), &params);
+    let checked = check_file_in(
+        &source,
+        CompileRoot {
+            directory: pack_root,
+            edition: workflow.edition,
+        },
+        &params,
+    );
     preview
         .warnings
         .extend(checked.warnings.iter().map(ToString::to_string));

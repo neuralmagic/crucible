@@ -75,6 +75,7 @@ impl Navigator<'_> {
                     &format!("{receiver}.{name}"),
                     offset,
                     snapshot.context.lane,
+                    snapshot.context.edition,
                 )
             {
                 return Some((docs::function_markdown(function), word));
@@ -93,9 +94,13 @@ impl Navigator<'_> {
                 .iter()
                 .any(|slot| slot.key.as_ref().is_some_and(|key| key.span == word))
             && let Some(callee) = frame.callee.as_deref()
-            && let Some(function) =
-                self.reference
-                    .resolve(index, callee, offset, snapshot.context.lane)
+            && let Some(function) = self.reference.resolve(
+                index,
+                callee,
+                offset,
+                snapshot.context.lane,
+                snapshot.context.edition,
+            )
             && let Some(kwarg) = function.kwargs.iter().find(|k| k.name == name)
         {
             return Some((docs::kwarg_markdown(function, kwarg), word));
@@ -103,8 +108,13 @@ impl Navigator<'_> {
         if let Some(function) = binding
             .is_some()
             .then(|| {
-                self.reference
-                    .resolve(index, name, offset, snapshot.context.lane)
+                self.reference.resolve(
+                    index,
+                    name,
+                    offset,
+                    snapshot.context.lane,
+                    snapshot.context.edition,
+                )
             })
             .flatten()
         {
@@ -113,7 +123,10 @@ impl Navigator<'_> {
         if let (Some(binding), Some(index)) = (binding, index) {
             return Some((self.hover_binding(index, binding), word));
         }
-        if let Some(function) = self.reference.function(name) {
+        if let Some(function) = self
+            .reference
+            .function_in(name, self.snapshot.context.edition)
+        {
             return Some((docs::function_markdown(function), word));
         }
         self.reference
@@ -151,7 +164,9 @@ impl Navigator<'_> {
             ));
         }
         if let StringSlot::Kwarg { callee, name } = &slot {
-            let function = self.reference.function(callee)?;
+            let function = self
+                .reference
+                .function_in(callee, self.snapshot.context.edition)?;
             let kwarg = function.kwargs.iter().find(|k| k.name == name)?;
             return docs::enum_values(kwarg.ty).map(|_| docs::kwarg_markdown(function, kwarg));
         }
@@ -440,6 +455,7 @@ workflow(type = \"playbook\", tasks = [review, gate, make(param(\"repo\"))])\n";
         let context = PackContext {
             pack: Some(Pack { dir }),
             lane: index.lane,
+            edition: None,
             entry: Some(entry.clone()),
             params: read_params(SOURCE, &entry)
                 .expect("params")

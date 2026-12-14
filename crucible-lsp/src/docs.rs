@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crucible::plan::starlark::lane_globals;
+use crucible::manifest::edition::Edition;
 use crucible::plan::starlark::params::ParamSpec;
 use crucible::plan::starlark::reference::{self, Function, Kwarg, Lane};
+use crucible::plan::starlark::{edition_globals, lane_globals};
 use crucible::plan::workflow::WorkflowType;
 use starlark::docs::markdown::render_doc_item_no_link;
 use starlark::docs::{DocItem, DocMember};
@@ -16,6 +17,8 @@ use tower_lsp_server::ls_types::{
 
 pub struct Reference {
     pub functions: Vec<Function>,
+    modern_functions: Vec<Function>,
+    modern_globals: [HashSet<String>; 3],
     pub methods: Vec<Function>,
     pub modules: Vec<reference::modules::Module>,
     /// Starlark's standard globals and their rendered documentation.
@@ -51,7 +54,23 @@ impl Reference {
                 .map(|name| name.as_str().to_owned())
                 .collect()
         };
+        let mut modern_functions = reference::namespaced_functions();
+        for function in &mut modern_functions {
+            function.kwargs.retain(|kwarg| kwarg.replaced_by.is_none());
+        }
         Reference {
+            modern_functions,
+            modern_globals: [
+                WorkflowType::Autoresearch,
+                WorkflowType::Custom,
+                WorkflowType::Playbook,
+            ]
+            .map(|lane| {
+                edition_globals(lane, Edition::Three)
+                    .names()
+                    .map(|name| name.as_str().to_owned())
+                    .collect()
+            }),
             functions: reference::functions()
                 .into_iter()
                 .chain(reference::namespaced_functions())
@@ -70,6 +89,20 @@ impl Reference {
         self.functions.iter().find(|f| f.name == name)
     }
 
+    pub fn functions_for(&self, edition: Option<Edition>) -> &[Function] {
+        if edition == Some(Edition::Three) {
+            &self.modern_functions
+        } else {
+            &self.functions
+        }
+    }
+
+    pub fn function_in(&self, name: &str, edition: Option<Edition>) -> Option<&Function> {
+        self.functions_for(edition)
+            .iter()
+            .find(|function| function.name == name)
+    }
+
     pub fn module(&self, label: &str) -> Option<&reference::modules::Module> {
         self.modules.iter().find(|m| m.label == label)
     }
@@ -80,6 +113,7 @@ impl Reference {
         callee: &str,
         offset: usize,
         lane: Option<WorkflowType>,
+        edition: Option<Edition>,
     ) -> Option<&Function> {
         if let Some(method) =
             index.and_then(|index| index.methods.method(callee, lane.or(index.lane)))
@@ -98,7 +132,7 @@ impl Reference {
             return None;
         }
         match binding {
-            None => self.function(callee),
+            None => self.function_in(callee, edition),
             Some(binding) => match &binding.kind {
                 crate::index::BindingKind::Load { module, original } => self
                     .module(module)?
@@ -111,7 +145,14 @@ impl Reference {
     }
 
     /// Every name a source in `lane` can use without binding it.
-    pub fn globals(&self, lane: WorkflowType) -> &HashSet<String> {
+    pub fn globals(&self, lane: WorkflowType, edition: Option<Edition>) -> &HashSet<String> {
+        if edition == Some(Edition::Three) {
+            return &self.modern_globals[match lane {
+                WorkflowType::Autoresearch => 0,
+                WorkflowType::Custom => 1,
+                WorkflowType::Playbook => 2,
+            }];
+        }
         match lane {
             WorkflowType::Autoresearch => &self.autoresearch,
             WorkflowType::Custom => &self.custom,
@@ -344,12 +385,12 @@ mod tests {
     #[test]
     fn lane_globals_include_the_lane_constructors_and_the_builtins() {
         let reference = Reference::new();
-        let playbook = reference.globals(WorkflowType::Playbook);
+        let playbook = reference.globals(WorkflowType::Playbook, None);
         assert!(playbook.contains("route") && playbook.contains("len"));
         assert!(!playbook.contains("measure"));
         assert!(
             reference
-                .globals(WorkflowType::Autoresearch)
+                .globals(WorkflowType::Autoresearch, None)
                 .contains("measure")
         );
         assert!(reference.builtin("len").is_some_and(|doc| !doc.is_empty()));
@@ -369,7 +410,8 @@ mod tests {
                     Some(&index),
                     "plain.optional",
                     source.len(),
-                    Some(WorkflowType::Autoresearch)
+                    Some(WorkflowType::Autoresearch),
+                    None,
                 )
                 .is_none()
         );
@@ -379,9 +421,39 @@ mod tests {
                     Some(&index),
                     "plain.optional",
                     source.len(),
-                    Some(WorkflowType::Playbook)
+                    Some(WorkflowType::Playbook),
+                    None,
                 )
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn edition_three_signatures_and_hover_exclude_deprecated_arguments() {
+        use crucible::manifest::edition::Edition;
+        let reference = Reference::new();
+        assert!(
+            reference
+                .function_in("command", Some(Edition::Three))
+                .is_none()
+        );
+        let modern = reference
+            .function_in("task.Command", Some(Edition::Three))
+            .unwrap();
+        assert!(
+            !modern
+                .kwargs
+                .iter()
+                .any(|argument| argument.name == "max_rounds")
+        );
+        let legacy = reference
+            .function_in("task.Command", Some(Edition::Two))
+            .unwrap();
+        assert!(
+            legacy
+                .kwargs
+                .iter()
+                .any(|argument| argument.name == "max_rounds")
         );
     }
 }

@@ -8,6 +8,7 @@ date = "2026-11-28"
 refs = [
     "RFC-0001:C-DEPS",
     "RFC-0001:C-WORKFLOW",
+    "ADR-0083",
 ]
 
 [content]
@@ -19,6 +20,7 @@ decision = """
 [deps.<name>] in crucible.toml names a git URL, the rev to follow, and the pin: commit and tree digest. `crucible deps vendor` fetches each entry at its pinned commit (or resolves rev when unpinned, or with --update), refuses a tree that differs from the pin, writes it to deps/<name>/, and writes the pin back into crucible.toml. The vendored files are ordinary pack files.
 
 - **Namespace.** load("@name//path") reads deps/<name>/. A path written in a library resolves in that library. A pack-relative path into deps/<name>/ is refused, so a library file is always evaluated as part of its library. `crucible` is reserved because @crucible// names the engine's built-in modules.
+- **Source edition.** Each library root reads its own top-level edition from its pinned crucible.toml; no manifest or no key means edition 1. Pack-local modules use the pack edition. A library edition governs source syntax only; the consuming pack controls the workflow lane and runtime authority, as [[ADR-0083]] specifies.
 - **Integrity.** Compilation hashes each vendored directory and refuses one that differs from its pin, so a hand edit to a vendored file cannot pass as the pinned library.
 - **No fetching outside vendor.** The compiler, the controller and run pods never fetch; they see a pack tree that already holds every library."""
 consequences = """

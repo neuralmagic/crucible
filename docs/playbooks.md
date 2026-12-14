@@ -28,6 +28,8 @@ of the workspace. Without `[repo]`, the workspace starts empty and holds only th
 `inject` lists.
 
 ```toml
+edition = 3
+
 [workspace]
 inject = ["count.sh", "stand-in.sh"]
 
@@ -42,7 +44,8 @@ file = "workflow.star"
 ```
 
 `backend = "command"` runs `agent_cmd` instead of a model. The rest of the pack sees no
-difference, so you can test the pack in CI.
+difference, so you can test the pack in CI. Edition 3 uses namespaced constructors
+and requires host variables read by command tasks to be declared in `[workflow].env`.
 
 </li>
 <li>
@@ -50,26 +53,26 @@ difference, so you can test the pack in CI.
 **The graph.** `workflow.star` declares the tasks and the edges between them.
 
 ```python
-poem = agent(
+poem = task.Agent(
     name = "poem",
     prompt = "Write a haiku about molten metal to HAIKU.md. Report its line count as `lines`.",
     emits = ["lines"],
     emits_files = ["HAIKU.md"],
 )
 
-check = command(
+check = task.Command(
     name = "check",
     run = "./count.sh",
     depends_on = [poem],
-    revise = send_back(poem, rounds = 2),
+    revise = task.SendBack(poem, rounds = 2),
 )
 
-workflow(type = "playbook", tasks = [poem, check])
+workflow.Playbook(tasks = [poem, check])
 ```
 
 `emits` declares the output fields. A passing `poem` must return a `lines` field. If the
 field is missing, `poem` fails, so the error appears at its source and not in a later task.
-`emits_files` names the file that the engine stages for `check`. `revise = poem` makes
+`emits_files` names the file that the engine stages for `check`. `revise = task.SendBack(poem, rounds = 2)` makes
 `check` a reviewer. If `check` fails, `poem` runs again with the verdict. There are at most
 two rounds.
 
@@ -165,7 +168,7 @@ If a task makes something outside the run, declare the field that holds its URL 
 Declare a list of URLs as `links`:
 
 ```python
-deliver = skill(
+deliver = task.Skill(
     name = "deliver",
     skill = "open-pr",
     depends_on = [check],
@@ -207,12 +210,12 @@ Put the graph in a block and the cleanup in its `ensure` list. An `ensure` task 
 body, whether the body passed or failed, and reads how it settled under `outcome`:
 
 ```python
-up = command(name = "up", run = "./up.sh")
-work = agent(name = "work", prompt = "Do the work.", depends_on = [up])
-down = command(name = "down", run = "./down.sh")
+up = task.Command(name = "up", run = "./up.sh")
+work = task.Agent(name = "work", prompt = "Do the work.", depends_on = [up])
+down = task.Command(name = "down", run = "./down.sh")
 
-workflow(type = "playbook", tasks = [
-    block(name = "main", tasks = [up, work], ensure = [down]),
+workflow.Playbook(tasks = [
+    task.Block(name = "main", tasks = [up, work], ensure = [down]),
 ])
 ```
 
@@ -226,15 +229,15 @@ A block can publish typed fields from several body tasks. Each field keeps its d
 consumers depend on the block and cannot reach its private tasks.
 
 ```python
-measure = command(name = "measure", run = "./measure.sh", emits = {"score": "number"})
-check = command(name = "check", run = "./check.sh", emits = {"ready": "boolean"})
-bundle = block(
+measure = task.Command(name = "measure", run = "./measure.sh", emits = {"score": "number"})
+check = task.Command(name = "check", run = "./check.sh", emits = {"ready": "boolean"})
+bundle = task.Block(
     name = "bundle",
     tasks = [measure, check],
     exports = {"score": measure.score, "ready": check.ready},
 )
-ship = command(name = "ship", run = "./ship.sh", when = bundle.ready)
-workflow(type = "playbook", tasks = [bundle, ship])
+ship = task.Command(name = "ship", run = "./ship.sh", when = bundle.ready)
+workflow.Playbook(tasks = [bundle, ship])
 ```
 
 Choose `exports` or `result`. Export sources must be unmapped tasks directly in the body and
@@ -311,7 +314,7 @@ goal = "Write a haiku about molten metal."
 
 The harness is `claude`, `codex`, `opencode`, or `pi`. The `--harness` and
 `--model` options of `plan run` override the manifest for one run. A task can set its own
-values with `agent(..., harness = "codex", model = "...")`. A real run costs money.
+values with `task.Agent(..., harness = "codex", model = "...")`. A real run costs money.
 `--max-cost` limits that cost.
 
 With `openshell`, a task can run in its own sandbox. Declare the sandbox in the manifest
@@ -328,7 +331,7 @@ endpoints = ["proxy.golang.org:443:read-only"]
 ```
 
 ```python
-analyze = agent(name = "analyze", prompt = "...", sandbox = "go")
+analyze = task.Agent(name = "analyze", prompt = "...", sandbox = "go")
 ```
 
 The turn starts from that image. It adds those endpoints to the endpoints of
@@ -424,9 +427,9 @@ params = {
     "topic": {"type": "string", "default": "molten metal", "doc": "what the haiku is about"},
 }
 
-poem = agent(
+poem = task.Agent(
     name = "poem",
-    prompt = "Write a haiku about " + param("topic") + " to HAIKU.md. Report its line count as `lines`.",
+    prompt = "Write a haiku about " + pack.param("topic") + " to HAIKU.md. Report its line count as `lines`.",
     emits = ["lines"],
     emits_files = ["HAIKU.md"],
 )
@@ -533,7 +536,7 @@ type, and the file also holds the outputs of the task's dependencies. If the sou
 parameter values only through the prompt.
 
 ```python
-fetch = command(
+fetch = task.Command(
     name = "fetch",
     run = "python3 -c 'import json, os; p = json.load(open(os.environ[\"CRUCIBLE_INPUTS_FILE\"]))[\"params\"]; print(json.dumps({\"topic\": p[\"topic\"]}))'",
 )
@@ -550,13 +553,13 @@ task as its record task. An agent, skill, command, or evaluate task can request 
 earlier runs:
 
 ```python
-triage = agent(
+triage = task.Agent(
     name = "triage",
     prompt = "Find what is broken. Check the run history first: skip what earlier runs could not fix.",
     history = 5,
     emits = ["broken", "tried"],
 )
-workflow(type = "playbook", tasks = [triage], history_record = triage)
+workflow.Playbook(tasks = [triage], history_record = triage)
 ```
 
 Each run records only the status of the record task and the fields that it declares in

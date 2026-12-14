@@ -236,6 +236,8 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
                 check,
                 skip_verify,
                 namespaces,
+                edition,
+                manifest,
             } => crate::plan::cli::migrate_workflow(
                 file,
                 crate::plan::cli::MigrationOptions {
@@ -243,6 +245,8 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
                     check: *check,
                     skip_verify: *skip_verify,
                     namespaces: *namespaces,
+                    edition: *edition,
+                    manifest: manifest.clone(),
                 },
             ),
             crate::cli::PlanAction::Run(run_args) => {

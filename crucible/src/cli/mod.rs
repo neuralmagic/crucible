@@ -343,6 +343,14 @@ pub(crate) enum PlanAction {
             help = "Adopt compatible namespaces and value methods without changing the pack edition."
         )]
         namespaces: bool,
+        #[arg(long, value_enum, conflicts_with_all = ["skip_verify", "namespaces"], help = "Migrate pack sources and manifest to edition 3 after verifying canonical IR.")]
+        edition: Option<crate::plan::starlark::migrate_pack::Target>,
+        #[arg(
+            long,
+            requires = "edition",
+            help = "The pack manifest; defaults to crucible.toml beside --file."
+        )]
+        manifest: Option<PathBuf>,
     },
     /// Print a frozen pack's resolved output bounds and capability disclosure as JSON, computed
     /// without executing any pack content. The controller extracts this to show an approver what
@@ -979,5 +987,26 @@ mod tests {
         }
         assert!(proposed_tier("n").is_err());
         assert!(proposed_tier("t9").is_err());
+    }
+
+    #[test]
+    fn edition_migration_requires_verification_and_accepts_only_edition_three() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["crucible", "plan", "migrate", "--file", "workflow.star"];
+            args.extend_from_slice(extra);
+            <Cli as clap::Parser>::try_parse_from(args)
+        };
+        assert!(parse(&["--edition", "3", "--manifest", "pack.toml", "--write"]).is_ok());
+        assert!(parse(&["--edition", "3", "--check"]).is_ok());
+        for args in [
+            vec!["--edition", "2"],
+            vec!["--edition", "4"],
+            vec!["--edition", "3", "--skip-verify"],
+            vec!["--edition", "3", "--namespaces"],
+            vec!["--edition", "3", "--write", "--check"],
+            vec!["--manifest", "pack.toml"],
+        ] {
+            assert!(parse(&args).is_err(), "accepted {args:?}");
+        }
     }
 }

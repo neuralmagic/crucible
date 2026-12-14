@@ -5,7 +5,7 @@
 //! the tree shares one [`dsl::CompileState`], so prompt budgets, session ordering, and the
 //! constructed-task ledger span a workflow and its libraries alike.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use starlark::environment::{FrozenModule, Globals, Module};
@@ -14,6 +14,7 @@ use starlark_syntax::codemap::FileSpan;
 use starlark_syntax::syntax::AstModule;
 
 use crate::errors::FileError;
+use crate::manifest::edition::Edition;
 use crate::plan::deps::Root;
 use crate::plan::starlark::error::{
     CompileError, MAX_LOAD_MODULES, MAX_SOURCE_BYTES, MAX_TOTAL_SOURCE_BYTES,
@@ -86,15 +87,14 @@ impl FileLoader for PackLoader<'_> {
 pub(crate) fn resolve<'a>(
     root: &AstModule,
     state: &'a CompileState,
-    globals: &Globals,
     root_bytes: usize,
     lane: crate::plan::workflow::WorkflowType,
 ) -> Result<PackLoader<'a>> {
     let mut resolver = Resolver {
         state,
         lane,
-        globals,
         modules: HashMap::new(),
+        globals: BTreeMap::new(),
         by_path: HashMap::new(),
         active: Vec::new(),
         admitted: 0,
@@ -108,11 +108,11 @@ pub(crate) fn resolve<'a>(
     })
 }
 
-struct Resolver<'a, 'g> {
+struct Resolver<'a> {
     state: &'a CompileState,
     lane: crate::plan::workflow::WorkflowType,
-    globals: &'g Globals,
     modules: HashMap<LoadKey, FrozenModule>,
+    globals: BTreeMap<Edition, Globals>,
     /// Frozen modules by canonical path, so two spellings of one file are evaluated once.
     by_path: HashMap<PathBuf, FrozenModule>,
     /// Canonical paths of the modules currently being evaluated. Its length is the Rust
@@ -125,7 +125,7 @@ struct Resolver<'a, 'g> {
     total_bytes: usize,
 }
 
-impl Resolver<'_, '_> {
+impl Resolver<'_> {
     fn resolve_all(&mut self, module: &AstModule, from: &Root) -> Result<()> {
         for load in module.loads() {
             self.resolve_one(load.module_id, &load.span, from)?;
@@ -200,6 +200,18 @@ impl Resolver<'_, '_> {
         reject_deep_nesting(&source, &canonical).map_err(located)?;
         let ast = AstModule::parse(&canonical.display().to_string(), source, &dialect())
             .map_err(|error| located(parse_error(error)))?;
+        if !self.state.context_mut().editions.contains_key(&root) {
+            let directory = match &root {
+                Root::Dep(name) => self.state.context_mut().deps.get(name).cloned(),
+                Root::Pack => None,
+            }
+            .ok_or_else(|| located(CompileError::EditionRootMissing { root: root.clone() }))?;
+            let edition = crate::plan::starlark::editions::read(&directory).map_err(located)?;
+            self.state
+                .context_mut()
+                .editions
+                .insert(root.clone(), edition);
+        }
         self.active.push(canonical.clone());
         let frozen = self.evaluate(ast, root);
         self.active.pop();
@@ -212,14 +224,27 @@ impl Resolver<'_, '_> {
     /// Resolve the module's own loads, evaluate it, and freeze it.
     fn evaluate(&mut self, ast: AstModule, root: Root) -> Result<FrozenModule> {
         self.resolve_all(&ast, &root)?;
-        let idents = idents::scan(&ast, self.lane);
+        let edition = self
+            .state
+            .context_mut()
+            .editions
+            .get(&root)
+            .copied()
+            .ok_or_else(|| CompileError::EditionRootMissing { root: root.clone() })?;
+        if edition == Edition::Three {
+            crate::plan::starlark::migrate::validate_edition_three(&ast, self.lane)?;
+        }
+        let idents = idents::scan(&ast, self.lane, edition);
+        let globals = self
+            .globals
+            .entry(edition)
+            .or_insert_with(|| crate::plan::starlark::edition_globals(self.lane, edition));
         let loader = PackLoader {
             state: self.state,
             root,
             modules: self.modules.clone(),
         };
         let state = self.state;
-        let globals = self.globals;
         Module::with_temp_heap(|module| -> Result<FrozenModule> {
             {
                 let mut eval = Evaluator::new(&module);

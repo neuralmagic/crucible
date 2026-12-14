@@ -88,6 +88,9 @@ pub fn analyze(
     let context = PackContext {
         sandboxes: pack.as_ref().and_then(Pack::sandboxes),
         lane: entry_index.and_then(|i| i.lane),
+        edition: pack
+            .as_ref()
+            .and_then(|pack| pack.source_edition(&named, read)),
         param_decls: entry_index.map(|i| i.params.clone()).unwrap_or_default(),
         params: entry
             .as_ref()
@@ -108,6 +111,7 @@ pub fn analyze(
                 &LintContext {
                     reference,
                     lane: context.lane,
+                    edition: context.edition,
                     pack,
                     sandboxes: context.sandboxes.as_ref(),
                     param_reads: reads.as_ref(),
@@ -271,5 +275,66 @@ mod tests {
             Some(elsewhere.path().to_path_buf())
         );
         assert!(analysis.compile.is_some());
+    }
+
+    #[test]
+    fn a_vendored_helper_uses_its_edition_and_the_consumers_lane() {
+        use crucible::manifest::edition::Edition;
+        let entry = "workflow.Playbook([])\n";
+        let (_root, dir) = pack(&[("workflow.star", entry)]);
+        std::fs::write(dir.join("crucible.toml"), "edition = 3\n[workflow]\nfile = \"nested/main.star\"\n[deps.old]\ngit = \"https://example.invalid/old\"\n").unwrap();
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("nested/main.star"), entry).unwrap();
+        std::fs::create_dir_all(dir.join("deps/old/lib")).unwrap();
+        std::fs::write(dir.join("deps/old/crucible.toml"), "edition = 1\n").unwrap();
+        std::fs::write(dir.join("deps/old/lib/crucible.toml"), "edition = 99\n").unwrap();
+        let file = dir.join("deps/old/lib/helper.star");
+        let text = "def make():\n    return command(\"a\", run = \"true\", max_rounds = 2)\n";
+        let old = analyze(&Reference::new(), Some(&file), text, &disk);
+        assert_eq!(old.context.edition, Some(Edition::One));
+        assert_eq!(
+            old.context.lane,
+            Some(crucible::plan::workflow::WorkflowType::Playbook)
+        );
+        assert_eq!(old.context.entry, Some(dir.join("nested/main.star")));
+        assert!(
+            !old.local
+                .iter()
+                .any(|finding| finding.code == "edition-syntax")
+        );
+        let read = |path: &std::path::Path| {
+            if path == dir.join("deps/old/crucible.toml") {
+                Some("edition = 3\n".to_owned())
+            } else {
+                disk(path)
+            }
+        };
+        let modern = analyze(&Reference::new(), Some(&file), text, &read);
+        assert_eq!(modern.context.edition, Some(Edition::Three));
+        assert!(
+            modern
+                .local
+                .iter()
+                .any(|finding| finding.code == "edition-syntax"
+                    && finding.severity == DiagnosticSeverity::ERROR),
+            "{:?}",
+            modern.local
+        );
+        let modern = analyze(
+            &Reference::new(),
+            Some(&file),
+            &text.replace("command(", "task.Command("),
+            &read,
+        );
+        assert!(
+            modern
+                .local
+                .iter()
+                .any(|finding| finding.code == "deprecated-argument"
+                    && finding.severity == DiagnosticSeverity::ERROR
+                    && finding.message.contains("task.SendBack")),
+            "{:?}",
+            modern.local
+        );
     }
 }

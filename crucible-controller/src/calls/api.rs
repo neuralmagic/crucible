@@ -752,8 +752,8 @@ mod tests {
 
     const TARGET_WORKFLOW: &str = concat!(
         "params = {\"topic\": {\"type\": \"string\", \"required\": True}}\n",
-        "hello = command(name = \"hello\", run = \"echo hello\", emits = {\"greeting\": \"string\"})\n",
-        "workflow(type = \"playbook\", tasks = [hello], result = hello)\n",
+        "hello = task.Command(name = \"hello\", run = \"echo hello\", emits = {\"greeting\": \"string\"})\n",
+        "workflow.Playbook(tasks = [hello], result = hello)\n",
     );
 
     const CALLER_MANIFEST: &str =
@@ -774,8 +774,8 @@ mod tests {
     const FILER_WORKFLOW: &str = concat!(
         "params = {\"notes\": {\"type\": \"file\", \"required\": True, \"max_bytes\": 64, ",
         "\"media_type\": [\"text/markdown\"]}}\n",
-        "read = command(name = \"read\", run = \"true\")\n",
-        "workflow(type = \"playbook\", tasks = [read])\n",
+        "read = task.Command(name = \"read\", run = \"true\")\n",
+        "workflow.Playbook(tasks = [read])\n",
     );
 
     fn wren() -> crate::authz::model::Principal {
