@@ -40,139 +40,35 @@ Constraints on changing delivery:
 - Nothing chooses the plan IR version; `version: 1` is written at every site that builds a plan (crucible/src/plan/cli.rs:666-667, crucible/src/plan/template.rs:21, :101, crucible/src/runloop/graph.rs:196, :1072, crucible/src/scope/pipeline.rs:1054, and the validation copy at crucible/src/plan/workflow.rs:337-338), and anything else is refused (ir.rs:1034-1038).
 - Which paths drop an unknown task field differs. `Task` does not deny unknown fields (ir.rs:443-501), so `[[workflow.task]]` tables in a manifest and plan files read by `Plan::from_toml_str` or `Plan::from_json_str` (cli.rs:58-65) lose a field an older engine does not know. A Starlark source does not: each constructor checks its kwargs against an allowlist (crucible/src/plan/starlark.rs:600-643), so an older engine fails to compile an unknown kwarg. `WorkflowCfg` denies unknown fields (workflow.rs:245-246), so an unknown `[workflow]` key is refused on every path."""
 decision = """
-[[ADR-0083]] reserves edition 3 for the source-language cleanup. The declared-input delivery described here remains proposed and has no assigned edition; its IR-v2 requirement remains. References below to a later delivery edition refer to that unassigned edition, not edition 3.
+Edition 3 includes named inputs alongside its source-language cleanup ([[ADR-0083]]). Every supported edition lowers to the same runtime IR v2. Source editions select authoring syntax; each task's recorded input declaration selects its delivery behavior.
 
-Follow Tekton's split of params, results, workspaces, and artifacts: a task names the small values it reads, those travel as files by name, and bulk data travels as declared files. A pack opts in with an edition ([[ADR-0071]]); an unchanged pack compiles and runs as it does today.
+**Compatibility.** A task without inputs retains legacy delivery: whole direct-dependency outputs, existing reserved values, existing environment variables, and existing agent prompt behavior. An explicit inputs map selects named delivery; an empty map selects no upstream values. This permits incremental migration without guessing which fields a command or prompt reads. Edition 1/2 syntax remains accepted under its own source contract. The Edition 3 source migration preserves absent input declarations and canonical workflow bytes; it never rewrites task consumers automatically.
 
-**Declared inputs.** A task declares `inputs`, a map from an input name to `producer.field`. Each reference implies a direct dependency on its producer; the author need not repeat it in `depends_on`. Compilation combines dependencies from `inputs`, `when`, and explicit `depends_on`, deduplicates producer edges deterministically, and applies the existing cycle, scope, and join-policy checks to the resulting graph. Explicit `depends_on` remains available for ordering requirements that do not pass data. Validation refuses unknown or inaccessible producers and undeclared fields, and the input carries the field's declared type. JSON outputs keep the direct-dependency rule of [[RFC-0002:C-TASK-FILES]] after inference. A task receives no upstream value it did not declare; the reserved inputs it receives today (`params` for command and evaluate tasks only, `item`, `history`, `revision`, `kept`, `outcome`) arrive the same way under their own names.
+**Declared inputs.** Edition 3 agent, skill, command, and evaluate constructors accept inputs, a map from a checked consumer-local name to a typed producer.field reference. Each reference implies a direct dependency. Compilation combines inputs, conditions, and explicit ordering dependencies, deduplicates inferred producer edges, and applies existing cycle, block-visibility, optional-dependency, and join rules. Explicit depends_on remains useful for ordering without data. Block exports are accessible; block-private producers are not. The future edition is no longer required. Workflow JSON accepts the same map as input-name to {task, field} and performs the same normalization.
 
-For example, `task.Agent("review", inputs = {"issues": scan.findings}, prompt = "Review the issues input.")` depends on `scan` without an explicit `depends_on`. Several selected fields from `scan`, or an additional explicit dependency on `scan`, still produce one dependency edge. Inferred edges participate in result-based task-list inference and graph visualization. The future workflow-JSON authoring path uses the same dependency normalization; admitted IR v2 records the resolved edges so execution and resume use the compiled graph.
+For example, task.Agent("review", inputs = {"issues": scan.findings}, prompt = "Review the issues input.") depends on scan without repeating depends_on. Input references participate in result-based task inference and graph visualization. Names are 1 to 64 ASCII characters, begin with a letter or underscore, otherwise contain letters, digits, underscores or hyphens, and cannot shadow params, item, history, revision, kept or outcome. Each referenced field must have a declared type; failed producers do not promise their retained values satisfy that type.
 
-**Staging.** Before dispatch the engine writes each input as its own read-only file in a reserved directory beside the producer directories `materialize_inputs` lays down, one file per instance for a mapped producer's fold, with an index giving each input's producer, field, status, note, type, size, digest, and path. One environment variable names the directory, and it replaces `CRUCIBLE_INPUTS` and `CRUCIBLE_INPUTS_FILE` for every task in the pack, the `--agent-cmd` stand-in included. A producer that did not pass, which only a task joining "settled" sees, keeps [[RFC-0002:C-SETTLED-JOIN]]'s semantics: the engine stages the field from the retained failure output when that output carries it, and the index says the producer did not pass, whether a value was staged, and whether its file set was staged. A consumer cannot rely on the declared type of a failed producer's value, as [[RFC-0002:C-SETTLED-JOIN]] already says of declared fields.
+**IR and resume.** The validator accepts serialized v1 graphs only with legacy delivery and lowers them to runtime v2 without changing task behavior. New graphs with named inputs require serialized v2; a v1 graph carrying inputs is refused. Old engines reject v2 before execution. Legacy wire graphs and their original version remain available for digest calculation. A resumed v1 run compares the same v1 graph bytes, parameters and budget before executing its lowered v2 representation. Named-input declarations and edges participate in v2 digests. Admission reports the actual runtime IR version. There is one execution engine with explicit delivery modes, not automatic rewriting of historical digests.
 
-**Output cap.** Each declared emits field's serialized value is capped at the producer. A passing attempt over the cap settles as a measured failure at the producer and is not retried, and its note names the field, its size, the cap, and `emits_files`. The cap is part of the engine's run configuration, set by the operator and not written into the manifest or the plan, so it never changes a plan's bytes. It bounds declared fields only: undeclared fields and the result object as a whole stay unbounded and still reach the session log, run records, `history_record`, and the `outcome` input an epilogue task receives. An oversized declared field never reaches a consumer; an oversized undeclared field reaches no consumer as an input because nothing can declare it, but it still reaches those records.
+**Delivery.** Each named-input dispatch receives a fresh engine-owned directory under its task workspace, named .crucible-inputs-<unique suffix>, exposed by CRUCIBLE_INPUTS_DIR. It contains index.json and numeric JSON paths under values/. Producer names, input names and raw map keys never become paths. Files are read-only; Podman mounts the input directory read-only in addition to the existing workspace mount. Agent sandboxes receive the directory through the task workspace and receive its relative location. Named delivery withholds CRUCIBLE_INPUTS and CRUCIBLE_INPUTS_FILE. A staging failure refuses dispatch without a legacy fallback. The directory is removed when the attempt finishes.
 
-**Agent prompts.** The inputs section lists each input by name, type, size, and path. It inlines a value only when the value is small and the inlined total stays under a budget well below 128 KiB; the agent reads the rest from the files, which reach the sandbox with the workspace as staged files do today. History keeps its marked region.
+The version-1 index lists name, producer, field, key or null, producer status, value_present, declared_type, bytes, digest, relative path or null, files, and empty_fold. Mapped folds retain stable raw keys and represent empty folds explicitly. Aligned consumers receive their matching instance. Passing producers contribute selected fields; settled consumers may also receive retained fields from failed producers with failure status. Other unavailable values have metadata and no path. Reserved inputs retain their existing eligibility and appear as separate named entries; agents still do not receive params implicitly. Declared file artifacts keep their existing channel and scope.
 
-**Producer paths.** Every task name and every fan-out key maps to a single path component under `inputs/` and `state/files/`. This applies to every edition because it is an escape, not a delivery choice. Validation refuses a task name that is `.` or `..`, contains a path separator, or starts with the reserved directory's leading character; a valid name stages exactly where it does today. A fan-out key is runtime data, so the engine escapes it when it forms the instance directory instead of refusing it, and the index carries the raw key. The delivery edition adds no task-name rule of its own.
+**Bounds.** IR v2 fixes the delivery limits at 1 MiB per selected field, 16 MiB total staged JSON values including reserved values, and 1 MiB for the metadata index. These limits are versioned contract constants, not mutable operator settings, so resume cannot silently change them. Serialization stops at each bound before allocating beyond it. Producers referenced by named inputs have their declared fields checked against the field cap after a passing attempt; an oversized field produces a measured failure without retry. Oversized retained failure values are refused at consumer staging. Bounds do not cover unrelated run records or declared artifact files. Diagnostics identify the input or output field and bound and direct bulk data to emits_files.
 
-**Local agent argv.** The local claude and hermes paths send the prompt on stdin, as the sandbox path does; claude's print mode reads stdin when no prompt argument is given (claude.rs:56-59) and hermes accepts `-q -` (hermes.rs:116-121). The `--agent-cmd` stand-in gets its prompt in a file, with `CRUCIBLE_PROMPT` kept while it fits, as #210 did for inputs. This applies to every edition: it is a spawn fix that changes no plan bytes, and a pack below the delivery edition should not keep a spawn failure because it has not ported.
+**Prompts.** Agent prompts identify the index and may inline values at most 2 KiB each, within 8 KiB total inline JSON and a 16 KiB input section. Other values remain file-only. Inline values use the engine's external-input marking and normal redaction. Stand-in agents use the same directory contract as real harnesses. History and other reserved input values share the delivery bound rather than bypassing it as unbounded prose.
 
-**Editions and IR versions.**
-
-- Declared inputs require a future delivery edition, whose number is unassigned. Editions are cumulative ([[ADR-0071]]), so the delivery edition also has edition 2's declared host env. `edition` is the manifest's top-level key, not a `[workflow]` key, because edition 2 governs `[judge]` and `[world]` too; `WorkflowCfg` carries it from the manifest. The Starlark `workflow()` constructor does not take it: the compiler has to know the edition before it evaluates the source, to decide whether `inputs=` is a known kwarg, as [[RFC-0001:C-WORKFLOW]] already requires of the lane. `resolve_workflow_with` replaces the manifest's `WorkflowCfg` with the compiled one (manifest/mod.rs:1128-1130), so it carries `edition` across as it carries `resolved_from`.
-- The edition selects the IR version: editions 1, 2, and 3 compile to v1, the future delivery edition to v2. Every site that builds a plan from an author's `WorkflowCfg` (cli.rs:666-667, template.rs:21, graph.rs:196, pipeline.rs:1054, workflow.rs:337-338) takes the version from `WorkflowCfg.edition`. The engine-built graphs with no author tasks (template.rs:101, graph.rs:1072) stay v1. The delivery edition applies in every lane, the scored loop included, where `kept` is staged like any other reserved input.
-- v2-only fields are skipped when empty and v1 serialization does not change, so an unchanged source compiles to the same bytes on an engine that knows v2. Source rev, schema digest, exposure digest, and plan digest all stay put: no re-approval, and resume works across the upgrade.
-- An engine runs each version with that version's semantics. v1 is the behaviour after #210 plus the two fixes above. v2 is the above.
-- An engine that predates v2 refuses an delivery-edition manifest at parse, naming the editions it supports ([[ADR-0071]]), and a v2 plan file with `UnsupportedVersion`. The version is the gate rather than the presence of `inputs`, because `[[workflow.task]]` tables and plan files would lose `inputs` on an older engine instead of refusing it.
-- A run keeps the IR version it started with ([[RFC-0002:C-PLAYBOOK-RESUME]] folds results against the same graph). Resume recompiles the same source to the same version, and the digest check refuses anything else.
-
-**Delivery contract proposal for #658.** The runtime implementation remains separate from the source authoring additions. The following choices make the next contract change reviewable; this ADR remains proposed, and no new edition is enabled by these choices.
-
-- The future delivery edition selects IR v2 for the whole pack. An absent inputs map means no user-selected inputs. Each input maps a consumer-local name to a producer's declared field and implies a direct dependency on that producer; block exports are valid producers and block-private tasks remain inaccessible. Dependency inference never bypasses block visibility or changes the consumer's join policy. Names are 1 to 64 ASCII characters, start with a letter or underscore, and otherwise contain letters, digits, underscores, or hyphens. Engine-reserved names cannot be rebound. Field types come from the producer; there is no consumer-side coercion.
-- Each dispatch receives a fresh engine-owned .crucible-inputs directory, exposed through CRUCIBLE_INPUTS_DIR. The legacy CRUCIBLE_INPUTS and CRUCIBLE_INPUTS_FILE variables are absent for this edition. The directory contains index.json and value files under values/. Paths are engine-assigned numeric components, never producer names, field names, or raw map keys. Local delivery uses read-only files and container delivery mounts the directory read-only. A failed staging operation refuses dispatch, with no fallback to the legacy whole-object input.
-- index.json has version 1 and an entries list. Each entry carries name, producer, field, instance key or null, producer status, value_present, declared type, byte length, SHA-256 digest, relative value path or null, and whether declared files were staged. Each selected value is one compact UTF-8 JSON file. A mapped producer contributes one entry per instance in stable key order, including absent or failed instances; an empty fold is recorded explicitly. The index contains metadata only, and its error notes are bounded to 4 KiB per entry. Producers and map keys remain data in the index, never paths.
-- Default operator limits are 1 MiB per declared JSON field, 16 MiB of staged JSON values per consumer dispatch including reserved inputs, and 1 MiB for the index. Bounds are checked before allocating or staging beyond them. A producer exceeding its field cap settles as a measured failure with no retry and a diagnostic naming the field, bound, and emits_files alternative. A consumer exceeding its aggregate or index cap settles as a measured failure before dispatch. A failed producer's oversized field is never forwarded to a settled consumer. These limits do not claim to bound unrelated session records or artifact files.
-- Existing join and file-visibility rules still decide which values are eligible. A settled consumer receives selected retained fields from failed producers with their failure status, and must not assume their declared types were validated. A not-taken or unavailable value gets a metadata entry with value_present false and no path. A passing producer missing or mistyping a promised field remains a producer failure. File artifacts retain their existing delivery channel and bounds.
-- Reserved params, item, history, revision, kept, and outcome use separate named index entries. Only the reserved entries applicable to a task are present. Agents still do not receive params implicitly: launch values reach their prompts through pack.param's external-input marking. Command/evaluate consumers receive the typed params object. User-selected names cannot shadow these entries.
-- Agent prompts list input names, types, sizes, and paths. Values of at most 2 KiB may be inlined in stable name/key order while the total inline JSON remains within 8 KiB; all others remain file-only. The entire generated input section is capped at 16 KiB, with a reference to index.json for remaining entries. Inline content retains the existing external-input delimiters and redaction. Stand-in agents receive the same directory as real harnesses.
-- The run records the effective delivery limits at admission. Resume reuses those limits and refuses an operator ceiling that no longer permits them; it never silently raises them. Existing editions remain byte-identical and keep their delivery semantics. A new edition and IR-v2 decoder must refuse old engines before execution. Consumer migration requires explicit review and execution tests; the canonical-IR-preserving Edition 3 migration must never perform it.
-
-Implementation gates are RFC amendments for delivery and settled joins, strict IR-v2 admission, bounded producer and consumer staging, local/Podman/OpenShell harness parity, scoped graph input edges, and resume tests. End-to-end cases must cover inferred-only dependencies, deduplication across inputs/conditions/explicit edges, cycle and scope refusals, DSL/JSON graph equivalence, result-based task inference, selected-field exclusion, failed and missing values, mapped empty and partial folds, malicious names and symlinks, every cap boundary, secret redaction, and unchanged Edition 1/2/3 canonical bytes.
-
-**Specification.** This record chooses the design; it does not define the contract. Before it is accepted, these land as normative clauses: a new [[RFC-0002]] clause beside [[RFC-0002:C-TASK-FILES]] for the inputs directory, its environment variable, the file and index layout, key escaping, the cap's default and failure, and the inline budget; amendments to [[RFC-0002:C-SETTLED-JOIN]] and [[RFC-0002:C-PLAYBOOK-PARAMS]] scoping their delivery rules by edition and stating the settled-join staging above; an amendment to [[RFC-0001:C-WORKFLOW]] for `inputs` and the producer-name rule, with the chosen delivery edition added to the editions [[RFC-0001:C-COMMANDS]] defines; and an amendment to [[RFC-0001:C-WIRE]] if `plan_admitted` is to carry each task's inputs (it already carries `plan_version`). The proposed cap defaults and inline thresholds become normative only in those clauses.
-
-**Compatibility.** Every checked-in pack compiles byte-identical before and after the engine change, and that is tested. The engine keeps v1 while any pack or resumable run uses it; a warning below the delivery edition is a later decision, beside the edition-1 warning [[ADR-0071]] adds."""
+**Verification.** Release gates cover inferred-only dependencies, explicit/inferred overlap, cycles, block scope, typed fields, DSL/JSON equivalence, result inference, field exclusion, empty selections, reserved inputs, failed and absent values, mapped and aligned inputs, empty folds, malicious names and symlinks, byte-cap boundaries, local/Podman/agent parity, graph metadata, legacy delivery, and v1/v2 resume digests. The governing contracts are [[RFC-0001:C-WORKFLOW]], [[RFC-0001:C-WIRE]], [[RFC-0002:C-TASK-FILES]], [[RFC-0002:C-SETTLED-JOIN]], and [[RFC-0002:C-PLAYBOOK-RESUME]]."""
 consequences = """
-- A consumer's input is what it named, so a fan-out's width costs a consumer one directory, not one environment string or one prompt.
-- Agent prompts stop growing with upstream output. An agent that needs a large value reads a file, which costs a tool call where it used to cost prompt tokens on every turn.
-- A producer that returns a large blob in a declared JSON field fails under the delivery edition with a note pointing at `emits_files`. Below the delivery edition nothing changes.
-- The cap does not bound undeclared fields or whole result objects, so run records, `history_record`, and the `outcome` input stay as large as producers make them.
-- The delivery edition needs a declaration per value read, and every consumer in a pack is ported when the pack opts in. A consumer that forgets one finds the file absent at run time; validation cannot see what a command or prompt reads.
-- A settled consumer under the delivery edition receives the fields it declared from a failed producer's retained output, not the whole retained output. [[RFC-0002:C-SETTLED-JOIN]] is amended to say so.
-- The index gives a consumer size and digest before it reads, and gives a run record what each task was handed.
-- The engine carries two input paths until no pack or resumable run uses v1.
-- Editions 1 and 2 change in two places. A pack whose task name is `.`, `..`, contains a separator, or starts with the reserved character stops validating, and an in-flight run of such a pack cannot resume. An instance whose key contains a separator or starts with `.` stages and captures under an escaped directory, so a consumer that hard-coded the nested path breaks. Both were path escapes.
-- Local agent turns no longer fail to spawn on large prompts in any edition; the prompt's token cost below the delivery edition is unchanged.
-- A dispatch image older than the edition is refused at parse, not degraded. [[RFC-0004:C-CONTRACT-VERSION]] already keeps dispatch images in step with the linked engine; this adds no second check.
-- The direct-dependency rule for JSON outputs applies to the resolved graph. Selecting a visible ancestor's declared field adds a direct edge to that ancestor; inaccessible block-private producers still require a declared block export."""
+Edition 3 can adopt named inputs incrementally. Absent declarations preserve compatibility; explicit empty declarations receive no upstream values. Authors no longer repeat a producer in inputs and depends_on.
+
+Older source editions and serialized v1 plans run through the new IR with legacy delivery preserved. Original wire identity protects existing resumes, while named inputs and their semantics are bound into v2 plan identity.
+
+Two delivery modes remain explicit in one runtime. Removing compatibility delivery would require a later breaking contract change. Named delivery bounds selected values and agent prompt input, while declared files remain the bulk-data channel."""
 
 [[content.alternatives]]
-text = "Named, typed inputs staged as files with a producer-side cap on declared fields, gated by a pack edition that selects the IR version"
-status = "accepted"
-pros = [
-    "A consumer receives only what it declared, so input size tracks what it reads.",
-    "Large values stay out of the environment and out of prompts; inlining is bounded in total.",
-    "One manifest key tells an author or reviewer how every task in the pack is fed.",
-    "Unchanged packs compile byte-identical, so no re-approval and no broken resume.",
-]
-cons = [
-    "Two input paths in the engine until v1 is retired.",
-    "Opting in means declaring every input of every consumer at once.",
-    "The producer-path fix and the local stdin fix change behaviour below the delivery edition for packs that relied on the old paths.",
-]
-
-[[content.alternatives]]
-text = "Per-task opt-in: a task that declares inputs gets file delivery, one that does not keeps the whole object, and the plan is v2 when any task declares inputs"
+text = "Require a future edition and whole-pack named delivery"
 status = "rejected"
-pros = [
-    "A pack ports one consumer at a time.",
-    "Same gate as the edition: a plan with inputs is v2, which an older engine refuses.",
-    "The plan's version is the lowest that expresses it.",
-]
-cons = [
-    "Every undeclared consumer keeps the whole object in its environment and prompt, so the width problem stays the default for any task its author did not touch.",
-    "An absent declaration and an empty one mean different things: no inputs means the whole object, so a task that wants nothing cannot say so without a separate marker.",
-    "If the cap is gated by version, adding one declaration anywhere makes an unrelated producer fail on a field it has always returned; if it is not, edition-1 packs change behaviour on upgrade.",
-    "Which delivery a task gets is a per-task fact a reviewer has to read off every task.",
-]
-rejection_reason = "Its benefit is incremental porting, and the cost is that the whole-object path stays live for every task an author forgets. The edition makes declared delivery a property of the pack and gives the cap one meaning per pack."
-
-[[content.alternatives]]
-text = "Stop at #210: keep the whole-object file and the bounded env copy"
-status = "rejected"
-pros = ["Already shipped; no pack changes."]
-cons = [
-    "Every consumer still parses every upstream output.",
-    "Agent prompts still inline everything.",
-    "Emit fields stay unbounded.",
-]
-rejection_reason = "It fixes spawn for commands only. The argv and path-escape fixes do not need this decision; the size and prompt cost do."
-
-[[content.alternatives]]
-text = "Change input delivery for every pack in one engine release, with no edition"
-status = "rejected"
-pros = ["One input path."]
-cons = [
-    "Every pack's compiled plan changes on upgrade, so every in-flight run fails resume with PlanChanged.",
-    "Approved packs change behaviour without a source change or a re-approval, and no stored digest moves.",
-    "Every consumer reading CRUCIBLE_INPUTS breaks at once.",
-]
-rejection_reason = "Breaks running work and approved behaviour in exchange for not carrying v1."
-
-[[content.alternatives]]
-text = "Add inputs as a serde-default task field under IR version 1"
-status = "rejected"
-pros = ["No version bump."]
-cons = ["Starlark packs would fail to compile on an older engine, but `[[workflow.task]]` tables and plan files read by `Plan::from_toml_str` or `Plan::from_json_str` would lose `inputs` and run with v1 delivery while the author expects v2."]
-rejection_reason = "Silent downgrade on the TOML and plan-file paths; the version has to be the gate."
-
-[[content.alternatives]]
-text = "Pass large values by reference to an external artifact store (Tekton artifacts, Argo S3 artifacts)"
-status = "rejected"
-pros = ["No size limit on values."]
-cons = [
-    "A new storage dependency for data that already fits emits_files inside the run.",
-    "[[RFC-0002:C-TASK-FILES]] keeps in-run files from becoming a channel between runs; an external store would need the same rule enforced elsewhere.",
-]
-rejection_reason = "emits_files is already the bulk channel inside a run; the gap is naming and bounding, not storage."
-
-[[content.alternatives]]
-text = "Feed a command its inputs on stdin"
-status = "rejected"
-pros = ["No temp files."]
-cons = [
-    "Takes stdin from commands that read their own input.",
-    "Readable once, still the whole object, and does nothing for agent prompts.",
-]
-rejection_reason = "Moves the blob to another stream without making it smaller or named."
+pros = ["One delivery mode per pack."]
+cons = ["Requires porting every consumer at once and delays named inputs beyond Edition 3."]
+rejection_reason = "Explicit per-task declarations allow incremental adoption while older graphs lower to the same runtime IR with compatibility behavior."

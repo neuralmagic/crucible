@@ -71,6 +71,8 @@ mod tests {
 
     fn mapped(name: &str) -> Task {
         Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: name.into(),
             task: TaskKind::Command {
                 command: "true".into(),

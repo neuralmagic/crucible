@@ -211,3 +211,23 @@ depth 8. Declare every source in `depends_on`. A non-passing source contributes 
 and normal join policy still applies: `any` does not bypass an `all` join's failed
 dependency. A compound object contains exactly one of `all` or `any`; it cannot also
 carry leaf fields. Unknown fields inside operands receive JSON-pointer diagnostics.
+
+Named inputs use a map from consumer-local names to typed producer fields:
+
+```json
+{
+  "type": "playbook",
+  "result": "review",
+  "task": [
+    {"name": "scan", "kind": "command", "command": "./scan.sh", "emits": {"findings": "list"}},
+    {"name": "review", "kind": "agent", "prompt": "Review the issues input.",
+     "inputs": {"issues": {"task": "scan", "field": "findings"}}}
+  ]
+}
+```
+
+`inputs` implies dependencies. The compiler records the resolved edges in IR v2
+and applies normal cycle, scope, and join checks. Omission retains legacy delivery;
+an empty map selects no upstream values. Named consumers receive an index and
+selected JSON files through `CRUCIBLE_INPUTS_DIR`, with the same limits and reserved
+inputs as the Edition 3 DSL. Agent, command, and evaluate kinds support this mode.

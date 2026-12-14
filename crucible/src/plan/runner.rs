@@ -188,7 +188,20 @@ impl ShellRunner {
         cmd.env_remove(BUILDIT_SOCKET_ENV);
         cmd.env_remove(crucible_contract::task_servers::ENV_TASK_SERVERS);
         cmd.env(crate::plan::TASK_NAME_ENV, &task.name.0);
-        let mut env_inputs = inputs.clone();
+        let named_inputs = match crate::plan::input_delivery::stage(task, inputs, &self.workdir) {
+            Ok(staged) => staged,
+            Err(error) => {
+                return Attempt::failed(0.0, format!("preparing named inputs: {error:#}"));
+            }
+        };
+        cmd.env_remove(crate::plan::input_delivery::ENV);
+        cmd.env_remove(INPUTS_ENV);
+        cmd.env_remove(INPUTS_FILE_ENV);
+        let mut env_inputs = if named_inputs.is_some() {
+            BTreeMap::new()
+        } else {
+            inputs.clone()
+        };
         let history = match task.task {
             TaskKind::Agent { .. } => {
                 env_inputs.remove(&TaskName::reserved(crate::plan::ir::HISTORY_INPUT))
@@ -210,9 +223,13 @@ impl ShellRunner {
                 );
             }
         };
-        cmd.env(INPUTS_FILE_ENV, inputs_file.path());
-        if json.len() <= INPUTS_ENV_MAX {
-            cmd.env(INPUTS_ENV, &json);
+        if let Some(staged) = &named_inputs {
+            cmd.env(crate::plan::input_delivery::ENV, staged.path());
+        } else {
+            cmd.env(INPUTS_FILE_ENV, inputs_file.path());
+            if json.len() <= INPUTS_ENV_MAX {
+                cmd.env(INPUTS_ENV, &json);
+            }
         }
         match &task.task {
             TaskKind::Command { command } | TaskKind::Evaluate { command, .. } => {
@@ -285,6 +302,12 @@ impl ShellRunner {
                     Some(Err(e)) => {
                         return Attempt::failed(0.0, format!("history not serializable: {e}"));
                     }
+                }
+                if let Some(staged) = &named_inputs {
+                    cmd.env(
+                        "CRUCIBLE_PROMPT",
+                        format!("{prompt}\n\n{}", staged.prompt()),
+                    );
                 }
                 if let Some(h) = harness {
                     cmd.env("CRUCIBLE_HARNESS", h.as_str());
@@ -382,6 +405,7 @@ impl ShellRunner {
                     process: &cmd,
                     env: &self.env,
                     inputs_file: inputs_file.path(),
+                    named_inputs: named_inputs.as_ref().map(|s| s.path()),
                     deadline,
                 },
                 record,
@@ -622,6 +646,8 @@ mod tests {
 
     fn evaluate(name: &str, cmd: &str, threshold: Option<f64>) -> Task {
         Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: name.into(),
             task: TaskKind::Evaluate {
                 command: cmd.into(),
@@ -652,6 +678,8 @@ mod tests {
 
     fn command(name: &str, cmd: &str, deps: &[&str]) -> Task {
         Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: name.into(),
             task: TaskKind::Command {
                 command: cmd.into(),
@@ -1314,6 +1342,8 @@ mod tests {
     #[test]
     fn evaluate_enforces_threshold_and_normalizes_pass() {
         let evaluate = |name: &str, score: f64| Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: name.into(),
             task: TaskKind::Evaluate {
                 command: format!("echo '{{\"score\": {score}}}'").into(),
@@ -1353,6 +1383,8 @@ mod tests {
     #[test]
     fn explicit_pass_narrows_a_threshold_but_cannot_widen_it() {
         let evaluate = |name: &str, output: &str| Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: name.into(),
             task: TaskKind::Evaluate {
                 command: format!("echo '{output}'").into(),
@@ -1399,6 +1431,8 @@ mod tests {
     #[test]
     fn an_unthresholded_evaluation_is_decided_by_its_script() {
         let evaluate = |name: &str, output: &str| Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: name.into(),
             task: TaskKind::Evaluate {
                 command: format!("echo '{output}'").into(),
@@ -1434,6 +1468,8 @@ mod tests {
     #[test]
     fn malformed_evaluation_pass_fails_closed() {
         let task = Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: "malformed".into(),
             task: TaskKind::Evaluate {
                 command: r#"echo '{"pass": "false"}'"#.into(),
@@ -1476,6 +1512,8 @@ mod tests {
     #[test]
     fn an_agent_task_naming_a_sandbox_is_refused_by_the_command_runner() {
         let t = Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: "a".into(),
             task: TaskKind::Agent {
                 prompt: "do it".into(),
@@ -1528,6 +1566,8 @@ mod tests {
     #[test]
     fn agent_task_without_agent_cmd_is_refused() {
         let t = Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: "a".into(),
             task: TaskKind::Agent {
                 prompt: "go".into(),
@@ -1640,6 +1680,8 @@ mod tests {
     #[test]
     fn agent_stand_in_receives_prompt_and_knobs() {
         let t = Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: "a".into(),
             task: TaskKind::Agent {
                 prompt: "improve the cache".into(),
@@ -1688,6 +1730,8 @@ mod tests {
     #[test]
     fn agent_stand_in_gets_history_marked_in_its_prompt_and_not_in_its_inputs() {
         let t = Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: "a".into(),
             task: TaskKind::Agent {
                 prompt: "fix the build".into(),
@@ -1802,6 +1846,8 @@ mod tests {
         // The wide shape: two proposers (scripted agents), two real measures, one fold.
         // Scores are computed by the measure commands, not injected by the test.
         let agent = |name: &str| Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: name.into(),
             task: TaskKind::Agent {
                 prompt: format!("approach {name}"),
@@ -1843,6 +1889,8 @@ mod tests {
             )
         };
         let pick = Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: "pick".into(),
             task: TaskKind::TopK {
                 k: 1,

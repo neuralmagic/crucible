@@ -1061,7 +1061,7 @@ fn render_workflow_preview(manifest_path: &Path, pack: &Path) -> Result<(u32, u3
         Some(workflow) if workflow.workflow_type == crate::plan::workflow::WorkflowType::Custom => {
             workflow.validate()?;
             crate::plan::ir::Plan {
-                version: 1,
+                version: crate::plan::ir::input_graph::version(&workflow.tasks),
                 reason: None,
                 budget: crate::plan::ir::PlanBudget { usd: f64::MAX },
                 params: workflow.params.clone(),

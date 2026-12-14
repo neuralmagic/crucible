@@ -212,7 +212,7 @@ pub(crate) fn epilogue_template(workflow: &WorkflowCfg) -> Result<Option<ValidPl
         return Ok(None);
     }
     Plan {
-        version: 1,
+        version: crate::plan::ir::input_graph::version(&tasks),
         reason: None,
         budget: PlanBudget { usd: f64::MAX },
         params: workflow.params.clone(),
@@ -1029,6 +1029,8 @@ fn wide_template(cfg: &WideConfig, prep: &Prepared, direction: Direction) -> Res
     let mut tasks: Vec<Task> = Vec::new();
     for id in 0..cfg.n {
         tasks.push(Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: TaskName(format!("propose-{id}")),
             task: TaskKind::Agent {
                 prompt: render_wide_prompt(
@@ -1066,6 +1068,8 @@ fn wide_template(cfg: &WideConfig, prep: &Prepared, direction: Direction) -> Res
     }
     for id in 0..cfg.n {
         tasks.push(Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: TaskName(format!("measure-{id}")),
             task: TaskKind::Engine {
                 op: EngineOp::MeasureDiff,
@@ -1094,6 +1098,8 @@ fn wide_template(cfg: &WideConfig, prep: &Prepared, direction: Direction) -> Res
         });
     }
     tasks.push(Task {
+        inputs: Default::default(),
+        bounded_outputs: false,
         name: "pick".into(),
         task: TaskKind::TopK {
             k: cfg.k,

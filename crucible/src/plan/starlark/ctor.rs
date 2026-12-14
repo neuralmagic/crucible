@@ -234,6 +234,11 @@ pub(crate) fn constructor(
         });
     }
 
+    if named.contains_key("inputs")
+        && state.context_mut().edition_at(at)? != crate::manifest::edition::Edition::Three
+    {
+        return Err(CompileError::NamedInputsEdition);
+    }
     let task = match function {
         "agent" | "skill" => {
             let name = take_declared_name(&mut named, "name")?;
@@ -324,6 +329,8 @@ pub(crate) fn constructor(
             dsl_task(&mut named, state, name, kind, None)?
         }
         "report" => Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: take_declared_name(&mut named, "name")?,
             task: TaskKind::Report {
                 destination: take_report_destination(&mut named)?,
@@ -374,6 +381,8 @@ pub(crate) fn constructor(
                 return Err(CompileError::TopKWithoutDependencies);
             }
             Task {
+                inputs: Default::default(),
+                bounded_outputs: false,
                 name: take_declared_name(&mut named, "name")?,
                 task: TaskKind::TopK {
                     k: k as u32,
@@ -413,6 +422,8 @@ pub(crate) fn constructor(
             let (over, max_fanout) = take_fanout(&mut named)?;
             note_explicit_knobs(&named, state, &name);
             let mut task = Task {
+                inputs: Default::default(),
+                bounded_outputs: false,
                 task: TaskKind::Route { questions, decider },
                 depends_on,
                 optional,
@@ -742,6 +753,27 @@ fn dsl_task(
     session: Option<String>,
 ) -> Result<Task> {
     note_explicit_knobs(named, state, &name);
+    let inputs = match named.remove("inputs") {
+        None => crate::plan::ir::inputs::InputDelivery::Legacy,
+        Some(Value::Map(entries)) => {
+            let mut bindings = BTreeMap::new();
+            for (name, value) in entries {
+                let Value::Output(output) = value else {
+                    return Err(CompileError::NamedInputReference { name });
+                };
+                bindings.insert(
+                    crate::plan::ir::inputs::InputName::try_from(name)?,
+                    output.reference,
+                );
+            }
+            crate::plan::ir::inputs::InputDelivery::named(bindings)
+        }
+        Some(_) => {
+            return Err(CompileError::NamedInputReference {
+                name: "inputs".to_owned(),
+            });
+        }
+    };
     let when = take_when(named, state, &name)?;
     let repair = take_repair(named, &kind)?;
     let (depends_on, optional) = take_dependencies(named, state, &name)?;
@@ -767,6 +799,8 @@ fn dsl_task(
     let mut task = Task {
         name,
         task: kind,
+        inputs,
+        bounded_outputs: false,
         depends_on,
         optional,
         session,

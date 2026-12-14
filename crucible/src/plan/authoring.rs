@@ -87,7 +87,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Authored, Error> {
     let mut count = 0;
     let mut tasks = BTreeMap::new();
     source.tasks(value.get("task"), "/task", "", &mut count, &mut tasks)?;
-    let workflow: WorkflowCfg = serde_path_to_error::deserialize(
+    let mut workflow: WorkflowCfg = serde_path_to_error::deserialize(
         &mut serde_json::Deserializer::from_str(text),
     )
     .map_err(|error| {
@@ -102,6 +102,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Authored, Error> {
             .collect::<String>();
         source.error(&pointer, error.inner().to_string(), None)
     })?;
+    crate::plan::ir::input_graph::infer(&mut workflow.tasks);
     workflow.validate_located().map_err(|located| {
         let task = located.0.iter().find(|name| tasks.contains_key(&name.0));
         let pointer = task
@@ -357,6 +358,7 @@ impl<'a> Source<'a> {
                 "name",
                 "kind",
                 "depends_on",
+                "inputs",
                 "session",
                 "needs",
                 "required",
@@ -382,6 +384,15 @@ impl<'a> Source<'a> {
             self.fields(task, &pointer, &known)?;
             self.task_fields(task, &pointer)?;
             let name = task.get("name").and_then(Value::as_str).unwrap_or("");
+            if let Some(inputs) = task.get("inputs").and_then(Value::as_object) {
+                for (name, reference) in inputs {
+                    self.fields(
+                        reference,
+                        &format!("{pointer}/inputs/{}", escape(name)),
+                        &["task", "field"],
+                    )?;
+                }
+            }
             let path = if parent.is_empty() {
                 name.to_owned()
             } else {
@@ -1037,6 +1048,37 @@ workflow(type = "playbook", tasks = [b])"#,
         let bad = json!({"type":"playbook", "task":[{"name":"a", "kind":"command", "command":"echo '{}'", "when":{"all":[{"task":"b","fied":"go"},{"task":"c","field":"go"}]}}]}).to_string();
         let error = parse(&bad, Path::new("workflow.json")).err().unwrap();
         assert_eq!(error.diagnostic().pointer, "/task/0/when/all/0/fied");
+        assert_eq!(error.diagnostic().suggestion.as_deref(), Some("field"));
+    }
+    #[test]
+    fn named_json_infers_dependencies_and_matches_edition_three_dsl() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("crucible.toml"), "edition = 3\n").unwrap();
+        let compiled = crate::plan::starlark::compile_source(
+            r#"scan = task.Command("scan", run = "true", emits = {"value": "integer"})
+review = task.Command("review", run = "true", inputs = {"answer": scan.value})
+workflow.Playbook(result = review)"#,
+            &dir.path().join("workflow.star"),
+            dir.path(),
+        )
+        .unwrap();
+        let mut document: serde_json::Value =
+            serde_json::from_str(&compiled.canonical_json).unwrap();
+        document["task"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("depends_on");
+        let authored = parse(&document.to_string(), Path::new("workflow.json")).unwrap();
+        assert_eq!(
+            serde_json::to_value(&authored.workflow).unwrap(),
+            serde_json::to_value(&compiled.workflow).unwrap()
+        );
+        assert_eq!(authored.plan.plan().version, 2);
+        document["task"][1]["inputs"]["answer"] = json!({"task":"scan","fied":"value"});
+        let error = parse(&document.to_string(), Path::new("workflow.json"))
+            .err()
+            .unwrap();
+        assert_eq!(error.diagnostic().pointer, "/task/1/inputs/answer/fied");
         assert_eq!(error.diagnostic().suggestion.as_deref(), Some("field"));
     }
 }

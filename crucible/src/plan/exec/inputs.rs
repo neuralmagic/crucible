@@ -207,7 +207,7 @@ fn dependency_inputs(
     results: &Results,
     staged: &[Staged],
 ) -> BTreeMap<TaskName, Value> {
-    if t.join != Join::Settled {
+    if t.join != Join::Settled && t.inputs.is_legacy() {
         return t
             .depends_on
             .iter()

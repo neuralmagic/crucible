@@ -704,6 +704,8 @@ mod tests {
 
     fn emitting(name: &str, files: &[&str]) -> crate::plan::ir::Task {
         crate::plan::ir::Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: name.into(),
             task: TaskKind::Command {
                 command: "true".into(),

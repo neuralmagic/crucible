@@ -154,6 +154,12 @@ fn listed(errors: &[CompileError]) -> String {
 
 #[derive(Debug, thiserror::Error)]
 pub enum CompileError {
+    #[error("named inputs require edition = 3 in the defining source root")]
+    NamedInputsEdition,
+    #[error("input {name:?} must reference a declared producer output, such as scan.findings")]
+    NamedInputReference { name: String },
+    #[error(transparent)]
+    NamedInput(#[from] crate::plan::ir::inputs::InputError),
     /// An error located at its authoring site. The innermost site wins.
     #[error("{at}")]
     At {

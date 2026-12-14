@@ -412,7 +412,32 @@ fn run_in(args: &Args, paths: &Paths, task: &Task, job: Job<'_>) -> Attempt {
         );
     }
 
-    let full_prompt = match agent_prompt(prompt, inputs, &paths.workspace) {
+    let named_inputs = match crate::plan::input_delivery::stage(task, inputs, &paths.workspace) {
+        Ok(staged) => staged,
+        Err(error) => return Attempt::failed(0.0, format!("preparing named inputs: {error:#}")),
+    };
+    if let Some(staged) = &named_inputs {
+        args.env.retain(|(key, _)| {
+            ![
+                crate::plan::INPUTS_ENV,
+                crate::plan::INPUTS_FILE_ENV,
+                crate::plan::input_delivery::ENV,
+            ]
+            .contains(&key.as_str())
+        });
+        args.env.push((
+            crate::plan::input_delivery::ENV.to_owned(),
+            staged.relative().to_string_lossy().into_owned(),
+        ));
+    }
+    let prepared_prompt = match &named_inputs {
+        Some(staged) => Ok(format!(
+            "{prompt}\n\n## Task inputs\n\n{}\n\n## Result contract\n\nWrite your final result as a single JSON object to `{RESULT_FILE}` in the workspace root.",
+            staged.prompt()
+        )),
+        None => agent_prompt(prompt, inputs, &paths.workspace),
+    };
+    let full_prompt = match prepared_prompt {
         Ok(p) => p,
         Err(e) => return Attempt::failed(0.0, format!("preparing task prompt failed: {e:#}")),
     };
@@ -1024,6 +1049,8 @@ mod tests {
     #[test]
     fn an_agent_task_naming_an_undeclared_sandbox_is_a_measured_failure() {
         let t = crate::plan::ir::Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: "a".into(),
             task: TaskKind::Agent {
                 prompt: "go".into(),
@@ -1195,6 +1222,8 @@ mod tests {
 
     fn emitting(name: &str, files: &[&str]) -> crate::plan::ir::Task {
         crate::plan::ir::Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: name.into(),
             task: TaskKind::Command {
                 command: "true".into(),
@@ -5130,6 +5159,8 @@ pathlib.Path('PLAN_TASK_RESULT.json').write_text(
 
     fn spending_agent(name: &str) -> Task {
         Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: name.into(),
             task: TaskKind::Agent {
                 prompt: "assess".into(),

@@ -4,6 +4,10 @@ mod tests {
     use std::process::Command;
 
     fn run(source: &str) -> Vec<Value> {
+        run_with_agent(source, "true")
+    }
+
+    fn run_with_agent(source: &str, agent_command: &str) -> Vec<Value> {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("crucible.toml"), r#"edition = 3
 [repo]
@@ -17,7 +21,7 @@ agent_cmd = "true"
 [workflow]
 type = "playbook"
 file = "workflow.star"
-"#).unwrap();
+"#.replace("agent_cmd = \"true\"", &format!("agent_cmd = {}", serde_json::to_string(agent_command).unwrap()))).unwrap();
         std::fs::write(dir.path().join("workflow.star"), source).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_crucible"))
             .args([
@@ -138,5 +142,90 @@ workflow.Playbook(result = root)
         );
         assert_eq!(status(&events, "root/work[one]"), "pass");
         assert_eq!(status(&events, "root/work[two]"), "not_taken");
+    }
+    #[test]
+    fn named_inputs_infer_dependencies_and_exclude_unselected_fields() {
+        let events = run(r#"
+scan = task.Command("scan", run = "echo '{\"findings\":[\"one\"],\"debug\":\"private\"}'", emits = {"findings": "list", "debug": "string"})
+review = task.Command("review", inputs = {"issues": scan.findings}, run = """python3 -c 'import json,os,pathlib; p=pathlib.Path(os.environ["CRUCIBLE_INPUTS_DIR"]); i=json.loads((p/"index.json").read_text()); e=next(e for e in i["entries"] if e["name"]=="issues"); assert e["producer"]=="scan"; assert e["declared_type"]=="list"; assert json.loads((p/e["path"]).read_text())==["one"]; assert "CRUCIBLE_INPUTS" not in os.environ; assert "CRUCIBLE_INPUTS_FILE" not in os.environ; assert "private" not in "".join(f.read_text() for f in p.rglob("*.json")); print("{}")'""")
+workflow.Playbook(result = review)
+"#);
+        assert_eq!(status(&events, "review"), "pass");
+        let admitted = events
+            .iter()
+            .find(|e| e["kind"] == "plan_admitted")
+            .unwrap();
+        assert_eq!(admitted["plan_version"], 2);
+    }
+
+    #[test]
+    fn explicit_empty_inputs_keep_reserved_values_and_legacy_consumers_keep_whole_outputs() {
+        let events = run(r#"
+params = {"count": param.Int(default = 7)}
+scan = task.Command("scan", run = "echo '{\"secret\":9}'", emits = {"secret": "integer"})
+empty = task.Command("empty", depends_on = [scan], inputs = {}, run = """python3 -c 'import json,os,pathlib; p=pathlib.Path(os.environ["CRUCIBLE_INPUTS_DIR"]); i=json.loads((p/"index.json").read_text()); assert [e["name"] for e in i["entries"]]==["params"]; print("{}")'""")
+legacy = task.Command("legacy", depends_on = [scan, empty], run = """python3 -c 'import json,os; assert json.loads(os.environ["CRUCIBLE_INPUTS"])["scan"]["secret"]==9; assert "CRUCIBLE_INPUTS_DIR" not in os.environ; print("{}")'""")
+workflow.Playbook(result = legacy)
+"#);
+        assert_eq!(status(&events, "empty"), "pass");
+        assert_eq!(status(&events, "legacy"), "pass");
+    }
+
+    #[test]
+    fn named_inputs_preserve_mapped_keys_and_settled_failure_status() {
+        let events = run(r#"
+scan = task.Command("scan", over = task.Each(["a", "b"], max = 2), run = "echo '{\"value\":42}'", emits = {"value": "integer"})
+failed = task.Command("failed", run = "echo '{\"value\":\"unvalidated\"}'; exit 1", emits = {"value": "integer"}, required = False)
+review = task.Command("review", inputs = {"items": scan.value, "failed": failed.value}, join = "settled", run = """python3 -c 'import json,os,pathlib; p=pathlib.Path(os.environ["CRUCIBLE_INPUTS_DIR"]); i=json.loads((p/"index.json").read_text()); xs=[e for e in i["entries"] if e["name"]=="items"]; assert [e["key"] for e in xs]==["a","b"]; assert all(json.loads((p/e["path"]).read_text())==42 for e in xs); f=next(e for e in i["entries"] if e["name"]=="failed"); assert f["status"]=="fail"; assert json.loads((p/f["path"]).read_text())=="unvalidated"; print("{}")'""")
+workflow.Playbook(result = review)
+"#);
+        assert_eq!(status(&events, "review"), "pass");
+    }
+    #[test]
+    fn named_agent_inputs_use_bounded_prompts_and_the_same_file_contract() {
+        let source = r#"
+scan = task.Command("scan", run = "echo '{\"value\":42,\"debug\":\"DO_NOT_DELIVER\"}'", emits = {"value": "integer", "debug": "string"})
+review = task.Agent("review", inputs = {"answer": scan.value}, prompt = "Review the answer input.")
+workflow.Playbook(result = review)
+"#;
+        let agent = r#"python3 -c 'import os,json,pathlib; p=pathlib.Path(os.environ["CRUCIBLE_INPUTS_DIR"]); i=json.loads((p/"index.json").read_text()); assert [e["name"] for e in i["entries"]]==["answer"]; assert json.loads((p/i["entries"][0]["path"]).read_text())==42; assert "CRUCIBLE_INPUTS" not in os.environ; assert "DO_NOT_DELIVER" not in os.environ["CRUCIBLE_PROMPT"]; pathlib.Path("PLAN_TASK_RESULT.json").write_text("{}")'"#;
+        let events = run_with_agent(source, agent);
+        assert_eq!(status(&events, "review"), "pass");
+    }
+    #[test]
+    fn aligned_named_inputs_keep_the_matching_key_and_static_values() {
+        let events = run(r#"
+items = task.Each(["a", "b"], max = 2)
+scan = task.Command("scan", over = items, run = "echo '{\"value\":42}'", emits = {"value": "integer"})
+static = task.Command("static", run = "echo '{\"value\":7}'", emits = {"value": "integer"})
+review = task.Command("review", over = items, inputs = {"own": scan.value, "shared": static.value}, run = """python3 -c 'import json,os,pathlib; p=pathlib.Path(os.environ["CRUCIBLE_INPUTS_DIR"]); i=json.loads((p/"index.json").read_text()); e=next(e for e in i["entries"] if e["name"]=="own"); assert e["key"] in ["a","b"]; assert json.loads((p/e["path"]).read_text())==42; s=next(e for e in i["entries"] if e["name"]=="shared"); assert s["key"] is None; assert json.loads((p/s["path"]).read_text())==7; print("{}")'""")
+workflow.Playbook(result = review)
+"#);
+        assert_eq!(status(&events, "review[a]"), "pass");
+        assert_eq!(status(&events, "review[b]"), "pass");
+    }
+
+    #[test]
+    fn oversized_named_producer_fields_fail_without_forwarding_the_value() {
+        let events = run_with_agent(
+            r#"
+producer = task.Agent("producer", prompt = "Produce a large value.", emits = {"blob": "string"}, required = False)
+review = task.Command("review", inputs = {"blob": producer.blob}, join = "settled", run = """python3 -c 'import json,os,pathlib; p=pathlib.Path(os.environ["CRUCIBLE_INPUTS_DIR"]); i=json.loads((p/"index.json").read_text()); e=next(e for e in i["entries"] if e["name"]=="blob"); assert e["status"]=="fail"; assert not e["value_present"]; print("{}")'""")
+workflow.Playbook(result = review)
+"#,
+            r#"python3 -c 'import json,pathlib; pathlib.Path("PLAN_TASK_RESULT.json").write_text(json.dumps({"blob":"x"*1048577}))'"#,
+        );
+        assert_eq!(status(&events, "producer"), "fail");
+        assert_eq!(status(&events, "review"), "pass");
+    }
+    #[test]
+    #[ignore = "requires a running Podman service and alpine:3"]
+    fn podman_named_inputs_are_mounted_read_only_without_legacy_environment() {
+        let events = run(r#"
+scan = task.Command("scan", run = "echo '{\"value\":42}'", emits = {"value": "integer"})
+review = task.Command("review", image = "docker.io/library/alpine:3", inputs = {"answer": scan.value}, run = """test -z "${CRUCIBLE_INPUTS+x}" && test -z "${CRUCIBLE_INPUTS_FILE+x}" && test "$(cat "$CRUCIBLE_INPUTS_DIR/values/0.json")" = 42 && ! touch "$CRUCIBLE_INPUTS_DIR/probe" && echo '{}'""")
+workflow.Playbook(result = review)
+"#);
+        assert_eq!(status(&events, "review"), "pass");
     }
 }

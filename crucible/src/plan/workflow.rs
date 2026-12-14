@@ -433,7 +433,14 @@ impl WorkflowCfg {
         }
 
         let plan = Plan {
-            version: 1,
+            version: if crate::plan::ir::block::every_task(&self.tasks)
+                .iter()
+                .any(|(_, t)| !t.inputs.is_legacy())
+            {
+                2
+            } else {
+                1
+            },
             reason: None,
             budget: PlanBudget { usd: f64::MAX },
             params: self.params.clone(),
@@ -636,7 +643,14 @@ impl WorkflowCfg {
         let caps = WorkflowCaps::for_lane(self.workflow_type).with_persistent_sessions();
         self.admit(&caps).context("admitting one-pass playbook")?;
         crate::plan::ir::Plan {
-            version: 1,
+            version: if crate::plan::ir::block::every_task(&self.tasks)
+                .iter()
+                .any(|(_, t)| !t.inputs.is_legacy())
+            {
+                2
+            } else {
+                1
+            },
             reason: None,
             budget: crate::plan::ir::PlanBudget { usd: f64::MAX },
             params: self.params.clone(),

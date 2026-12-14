@@ -172,6 +172,7 @@ function needsOf(needs: string): Needs {
 }
 
 interface NodeSpec {
+  inputs?: WorkflowGraphNode['inputs'];
   name: string;
   execution?: WorkflowGraphNode['execution'];
   command?: WorkflowGraphNode['command'];
@@ -472,6 +473,7 @@ export function runGraphView(source: RunGraphSource): RunGraphView {
       fanout: fanoutOf(t),
       keyed: t.keyed,
       when: whenOf(t),
+      inputs: t.inputs ?? null,
       condition: whenOf(t) === null && t.when !== '' ? t.when : null,
       questions: questionsOf(t.name, source.decisions),
     }),

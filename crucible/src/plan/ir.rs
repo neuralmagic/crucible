@@ -26,6 +26,8 @@ mod check;
 mod check_route;
 pub mod error;
 pub mod execution;
+pub mod input_graph;
+pub mod inputs;
 pub mod limits;
 mod order;
 pub mod over;
@@ -39,11 +41,18 @@ mod types;
 #[derive(Debug)]
 pub struct ValidPlan {
     plan: Plan,
+    wire_version: u32,
     scopes: BTreeMap<ListId, Vec<usize>>,
     ancestors: BTreeMap<ListId, BTreeMap<TaskName, BTreeSet<TaskName>>>,
 }
 
 impl ValidPlan {
+    pub fn wire_plan(&self) -> Plan {
+        let mut plan = self.plan.clone();
+        plan.version = self.wire_version;
+        plan
+    }
+
     pub fn plan(&self) -> &Plan {
         &self.plan
     }
@@ -52,6 +61,7 @@ impl ValidPlan {
     /// a ceiling is the operator's, and this is where the second overrides the first.
     pub fn with_budget(mut self, usd: f64) -> Result<Self, PlanError> {
         self.plan.budget = PlanBudget { usd };
+        self.plan.version = self.wire_version;
         self.plan.validate()
     }
 
@@ -429,8 +439,8 @@ impl Plan {
         self.validate_located().map_err(|boxed| boxed.1)
     }
 
-    pub(crate) fn validate_located(self) -> Result<ValidPlan, Located> {
-        if self.version != 1 {
+    pub(crate) fn validate_located(mut self) -> Result<ValidPlan, Located> {
+        if ![1, 2].contains(&self.version) {
             return Err(Box::new((
                 Vec::new(),
                 PlanError::UnsupportedVersion {
@@ -449,9 +459,29 @@ impl Plan {
                 },
             )));
         }
+        let wire_version = self.version;
+        if wire_version == 1
+            && every_task(&self.tasks)
+                .iter()
+                .any(|(_, t)| !t.inputs.is_legacy())
+        {
+            return Err(one(
+                String::new(),
+                PlanError::Input {
+                    task: String::new(),
+                    error: inputs::InputError::Version {
+                        version: wire_version,
+                    },
+                },
+            ));
+        }
+        input_graph::infer(&mut self.tasks);
         let scopes = check_lists(&self.tasks)?;
+        input_graph::resolve(&mut self.tasks);
+        self.version = 2;
         let mut valid = ValidPlan {
             plan: self,
+            wire_version,
             scopes,
             ancestors: BTreeMap::new(),
         };
@@ -491,6 +521,8 @@ mod tests {
 
     fn agent(name: &str, deps: &[&str]) -> Task {
         Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: name.into(),
             task: TaskKind::Agent {
                 prompt: "p".into(),
@@ -1424,7 +1456,7 @@ mod tests {
 
     #[test]
     fn unsupported_plan_versions_are_rejected() {
-        for version in [0, 2, u32::MAX] {
+        for version in [0, 3, u32::MAX] {
             let mut p = plan(vec![agent("a", &[])]);
             p.version = version;
             assert_eq!(
@@ -1546,6 +1578,8 @@ mod tests {
     #[test]
     fn top_k_without_dependencies_rejected() {
         let t = Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: "pick".into(),
             task: TaskKind::TopK {
                 k: 1,
@@ -1700,6 +1734,8 @@ mod tests {
 
     fn top_k(name: &str, deps: &[&str]) -> Task {
         Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: name.into(),
             task: TaskKind::TopK {
                 k: 1,

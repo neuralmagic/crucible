@@ -932,6 +932,7 @@ pub(crate) fn known_kwargs(function: &str) -> &'static [&'static str] {
             "session",
             "emits",
             "depends_on",
+            "inputs",
             "needs",
             "required",
             "isolated",
@@ -961,6 +962,7 @@ pub(crate) fn known_kwargs(function: &str) -> &'static [&'static str] {
             "session",
             "emits",
             "depends_on",
+            "inputs",
             "needs",
             "required",
             "isolated",
@@ -986,6 +988,7 @@ pub(crate) fn known_kwargs(function: &str) -> &'static [&'static str] {
             "execution",
             "emits",
             "depends_on",
+            "inputs",
             "needs",
             "required",
             "isolated",
@@ -1012,6 +1015,7 @@ pub(crate) fn known_kwargs(function: &str) -> &'static [&'static str] {
             "direction",
             "emits",
             "depends_on",
+            "inputs",
             "needs",
             "required",
             "isolated",
@@ -1326,6 +1330,11 @@ pub(crate) fn imply_dependencies(task: &mut Task, state: &CompileState) {
             implied.extend(source.map(|source| (TaskName(source.task.clone()), "questions")));
         }
     }
+    implied.extend(
+        task.inputs
+            .bindings()
+            .map(|(_, r)| (r.task.clone(), "inputs")),
+    );
     let listed = task.depends_on.clone();
     for (dependency, by) in implied {
         if dependency == task.name {
@@ -1664,6 +1673,8 @@ pub(crate) fn engine(
     depends_on: Vec<TaskName>,
 ) -> Task {
     Task {
+        inputs: Default::default(),
+        bounded_outputs: false,
         name: TaskName(name.to_owned()),
         task: TaskKind::Engine {
             op,

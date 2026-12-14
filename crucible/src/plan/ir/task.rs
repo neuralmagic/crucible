@@ -286,6 +286,13 @@ pub struct Task {
     pub task: TaskKind,
     #[serde(default)]
     pub depends_on: Vec<TaskName>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::plan::ir::inputs::InputDelivery::is_legacy"
+    )]
+    pub inputs: crate::plan::ir::inputs::InputDelivery,
+    #[serde(skip)]
+    pub bounded_outputs: bool,
     /// Durable logical session; shared names must be dependency-ordered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,

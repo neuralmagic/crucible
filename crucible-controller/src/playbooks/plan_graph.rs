@@ -105,6 +105,8 @@ pub struct BlockDto {
 /// A node of the graph: a root task by name, a task inside a block by template path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GraphNodeDto {
+    #[serde(default)]
+    pub inputs: Option<std::collections::BTreeMap<String, String>>,
     pub name: String,
     #[serde(default)]
     pub parent: Option<String>,
@@ -248,6 +250,8 @@ struct CompiledLoop {
 
 #[derive(Debug, Deserialize)]
 struct CompiledTask {
+    #[serde(default)]
+    inputs: Option<std::collections::BTreeMap<String, CompiledRef>>,
     name: String,
     kind: TaskKind,
     #[serde(default)]
@@ -363,6 +367,44 @@ pub fn graph_from_compiled(compiled: &[u8]) -> Result<WorkflowGraphDto, String> 
         sketched: false,
     };
     reduce(plan.tasks, None, &mut graph);
+    let names: std::collections::BTreeSet<String> =
+        graph.nodes.iter().map(|node| node.name.clone()).collect();
+    let every = names.iter().map(String::as_str).collect();
+    for node in &mut graph.nodes {
+        for reference in node
+            .inputs
+            .iter_mut()
+            .flat_map(|inputs| inputs.values_mut())
+        {
+            let Some((source, field)) = reference.rsplit_once('.') else {
+                continue;
+            };
+            let Some(path) = crucible::plan::ir::scope::resolve_path(
+                &every,
+                node.parent.as_deref(),
+                &crucible::plan::ir::TaskName(source.to_owned()),
+            ) else {
+                continue;
+            };
+            *reference = format!("{path}.{field}");
+            if !graph
+                .edges
+                .iter()
+                .any(|edge| edge.from == path && edge.to == node.name)
+            {
+                graph.edges.push(GraphEdgeDto {
+                    from: path,
+                    to: node.name.clone(),
+                    join: node.join,
+                    required: node.required,
+                    when: None,
+                    condition: None,
+                    aligned: false,
+                    keyed: Vec::new(),
+                });
+            }
+        }
+    }
     Ok(graph)
 }
 
@@ -454,6 +496,12 @@ fn reduce(list: Vec<CompiledTask>, place: Option<(&str, Section)>, graph: &mut W
             duration: task.looping.as_ref().and_then(|l| l.duration.clone()),
         });
         graph.nodes.push(GraphNodeDto {
+            inputs: task.inputs.as_ref().map(|inputs| {
+                inputs
+                    .iter()
+                    .map(|(name, r)| (name.clone(), format!("{}.{}", r.task, r.field)))
+                    .collect()
+            }),
             name: name.clone(),
             parent: place.map(|(parent, _)| parent.to_string()),
             section: place.map(|(_, section)| section),
@@ -998,5 +1046,41 @@ mod tests {
             .collect();
         assert_eq!(edges.len(), 2);
         assert!(edges.iter().all(|edge| edge.condition == c.condition));
+    }
+    #[test]
+    fn graph_inputs_keep_aliases_scoped_sources_and_empty_selection() {
+        let graph = graph_from_compiled(br#"{"type":"playbook","task":[{"name":"root","kind":"block","task":[{"name":"scan","kind":"command"},{"name":"review","kind":"command","depends_on":["scan"],"inputs":{"issues":{"task":"scan","field":"findings"}}},{"name":"empty","kind":"command","inputs":{}}]}]}"#).unwrap();
+        assert_eq!(
+            node(&graph, "root/review").inputs.as_ref().unwrap()["issues"],
+            "root/scan.findings"
+        );
+        assert!(
+            node(&graph, "root/empty")
+                .inputs
+                .as_ref()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(node(&graph, "root/scan").inputs.is_none());
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|e| e.from == "root/scan" && e.to == "root/review")
+        );
+    }
+    #[test]
+    fn input_graph_edges_resolve_outer_scope_producers() {
+        let graph = graph_from_compiled(br#"{"type":"playbook","task":[{"name":"scan","kind":"command"},{"name":"root","kind":"block","depends_on":["scan"],"task":[{"name":"review","kind":"command","depends_on":["scan"],"inputs":{"issues":{"task":"scan","field":"findings"}}}]}]}"#).unwrap();
+        assert_eq!(
+            node(&graph, "root/review").inputs.as_ref().unwrap()["issues"],
+            "scan.findings"
+        );
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|e| e.from == "scan" && e.to == "root/review")
+        );
     }
 }

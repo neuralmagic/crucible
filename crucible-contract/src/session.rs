@@ -152,6 +152,8 @@ pub struct PlanTaskWire {
     pub when: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub when_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<std::collections::BTreeMap<String, String>>,
     /// `producer.field` references whose per-element object each instance receives narrowed to
     /// its own entry. Empty when the task narrows nothing.
     #[serde(default)]

@@ -459,6 +459,8 @@ dto! {
         pub when: String,
         #[serde(default)]
         pub when_sources: Vec<String>,
+        #[serde(default)]
+        pub inputs: Option<std::collections::BTreeMap<String, String>>,
         /// `producer.field` references each instance receives narrowed to its own entry.
         pub keyed: Vec<String>,
     }

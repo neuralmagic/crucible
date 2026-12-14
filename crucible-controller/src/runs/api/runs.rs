@@ -820,6 +820,7 @@ mod tests {
     /// A plan task as the admitted plan stores it, with only the fields the fan-out count reads.
     fn task(name: &str, over: &str) -> PlanTaskDto {
         PlanTaskDto {
+            inputs: Default::default(),
             name: name.to_string(),
             execution: None,
             command: Default::default(),

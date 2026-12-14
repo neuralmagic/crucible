@@ -2,7 +2,7 @@
 
 [govctl]
 id = "ADR-0083"
-title = "Edition 3 scopes DSL syntax to each source root without changing IR"
+title = "Edition 3 scopes source syntax and adds compatible named inputs"
 status = "proposed"
 date = "2026-12-13"
 refs = [
@@ -20,7 +20,7 @@ The compatible namespaces, value methods, typed report destination, and imported
 
 [[ADR-0058]] and [[ADR-0071]] assigned edition 3 to declared-input delivery and plan IR v2. That delivery remains a proposal. The DSL cleanup changes authoring syntax and does not require changing how tasks receive data or how a plan is serialized."""
 decision = """
-**Edition assignment.** Edition 3 is the source-language cleanup described below. It retains edition 2's declared host environment and plan IR v1. It changes no execution, input delivery, output disclosure, task metadata, or authorization semantics. This supersedes the edition-3 assignment in [[ADR-0058]] and [[ADR-0071]], without accepting or rejecting declared-input delivery: that proposal still requires IR v2 and a future edition whose number is unassigned.
+**Edition assignment.** Edition 3 combines the source-language cleanup with explicit named inputs under [[ADR-0058]]. It retains edition 2's host environment and authorization contract. All editions lower to runtime IR v2; tasks without inputs preserve legacy delivery, while explicit maps select bounded named delivery. Serialized v1 graphs retain their original digest identity for resume and cannot carry named inputs. Named-input graphs require serialized v2.
 
 **Source surface.** Edition 3 uses task.Agent, Skill, Command, Evaluate, Report, Route, Call, Watch, Session, Defaults, Others, SendBack, Block, Loop, Each, Optional, and Repeat; pack.prompt, schema, and param; scored.Propose, Apply, Measure, Grade, Decide, TopK, and Default; bound.AtLeast and AtMost; route.Model, Human, Output, Noul, Choice, Pick, and Score; and workflow.Playbook, Autoresearch, and Custom. Report destinations use report.Slack(). Budget and Item are imported from @crucible//calls, which retains its existing target constructors and import aliases. Namespace members retain their current lane restrictions and arguments. Pure Starlark builtins remain available.
 
@@ -32,7 +32,7 @@ Edition 3 removes the flat DSL constructors replaced above, including callable r
 
 **Execution ownership.** The pack controls the workflow lane, host environment, secrets, calls.lock, execution policy, and compiled workflow edition. A library's edition controls its source syntax only. An edition-1 helper called by an edition-3 pack cannot restore inherited host env or expose a constructor forbidden in the consuming lane. All roots share the existing source, evaluation, task, and embedded-content budgets.
 
-**Failure and integrity.** Library editions are read from the vendored tree after pin verification and before evaluating that library. Missing declarations default; malformed TOML, invalid or unsupported editions, unreadable files, links, and oversized manifests refuse compilation with the offending manifest location. A source-root manifest is bounded to 256 KiB and must be a regular file under the same confinement as loaded source. Edition metadata is compile-time context, absent from canonical workflow JSON and plan digests.
+**Failure and integrity.** Library editions are read from the vendored tree after pin verification and before evaluating that library. Missing declarations default; malformed TOML, invalid or unsupported editions, unreadable files, links, and oversized manifests refuse compilation with the offending manifest location. A source-root manifest is bounded to 256 KiB and must be a regular file under the same confinement as loaded source. Source-root edition metadata remains compile-time context, absent from canonical workflow JSON and plan digests. Input declarations and resolved dependencies are graph data and participate in v2 identity.
 
 **Rollout.** Ship edition-3 globals, constructor validation, diagnostics, per-root editor support, and plan migrate --edition 3 together: migrate only the pack's sources, never rewrite pinned libraries, verify canonical IR equality with the correct pre/post editions, and update the manifest only after every source and validation succeeds. Verify each declared variant and entry point using declared defaults and placeholders for required launch parameters. The command refuses edition 1: authors must first adopt edition 2 and declare the host environment explicitly. Dry-run and check modes write nothing; write mode preserves file permissions, refuses concurrent edits, stages all replacements, installs the manifest last, and rolls back installed files on an installation error. A remaining dynamic or ambiguous legacy use is a migration blocker with an actionable location; it must not produce a partial edition bump. Per-root LSP analysis and edition-aware suggestions must match compilation. Representative mixed-edition, deferred-helper, import-alias, lane, runtime-authority, and resume-byte compatibility tests are release gates."""
 consequences = """
@@ -40,7 +40,7 @@ An author can upgrade the pack's syntax without editing pinned libraries. Librar
 
 The compiler carries source-root editions separately from the runtime workflow edition. Editions 1 and 2 keep their legacy DSL surface. Edition 3 selects the namespaced surface and refuses removed arguments in the source module that calls the constructor.
 
-Declared inputs no longer conflict with the DSL migration's edition number. Their separate delivery contract and IR-v2 migration remain unfinished proposal work."""
+Named inputs are available in Edition 3. Syntax migration preserves absent input declarations and legacy behavior; authors opt individual consumers into named delivery explicitly."""
 
 [[content.alternatives]]
 text = "Compile every library under the consuming pack's edition"
@@ -50,8 +50,7 @@ cons = ["Every pinned library must upgrade when the pack does; imported helpers 
 rejection_reason = "A source contract belongs to the tree that owns the source."
 
 [[content.alternatives]]
-text = "Combine DSL cleanup with declared-input delivery and IR v2"
-status = "rejected"
+text = "Combine DSL cleanup with explicit named inputs and compatible IR v2 lowering"
+status = "accepted"
 pros = ["One opt-in for both changes."]
-cons = ["A syntax migration would require rewriting task input delivery and changing plan bytes."]
-rejection_reason = "The syntax cleanup has a canonical-IR-preserving migration; delivery is a separate contract change."
+cons = ["The runtime must preserve legacy delivery and original v1 resume identity."]

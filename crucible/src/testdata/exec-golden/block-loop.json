@@ -39,20 +39,20 @@
   "session_log": [
     "{\"v\":1,\"kind\":\"frame_started\",\"task\":\"search[round-1]\",\"at\":\"\"}",
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"search[round-1]/work\",\"attempt\":1,\"estimate_usd\":1.25}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"search[round-1]/work\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.25,\"output\":{\"tried\":1},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"search[round-1]/work\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.25,\"output\":{\"tried\":1},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"search[round-1]/decide\",\"attempt\":1,\"estimate_usd\":0.0}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"search[round-1]/decide\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"go\":true},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"search[round-1]\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"block\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.25,\"output\":{\"go\":true},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"search[round-1]/decide\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"go\":true},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"search[round-1]\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"block\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.25,\"output\":{\"go\":true},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
     "{\"v\":1,\"kind\":\"frame_started\",\"task\":\"search[round-2]\",\"at\":\"\"}",
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"search[round-2]/work\",\"attempt\":1,\"estimate_usd\":1.25}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"search[round-2]/work\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.5,\"output\":{\"tried\":2},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"search[round-2]/work\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.5,\"output\":{\"tried\":2},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"search[round-2]/decide\",\"attempt\":1,\"estimate_usd\":0.0}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"search[round-2]/decide\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"go\":false},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"search[round-2]\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"block\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.5,\"output\":{\"go\":false},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"search[round-2]/decide\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"go\":false},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"search[round-2]\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"block\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.5,\"output\":{\"go\":false},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
     "{\"v\":1,\"kind\":\"loop_stopped\",\"task\":\"search\",\"round\":2,\"reason\":\"condition\"}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"search\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"block\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.75,\"output\":{\"go\":false},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"search\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"block\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.75,\"output\":{\"go\":false},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"tip\",\"attempt\":1,\"estimate_usd\":0.0}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"tip\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}"
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"tip\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}"
   ],
   "spent_usd": 0.75,
   "valid": true

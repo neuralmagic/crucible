@@ -473,6 +473,8 @@ fn task(named: &mut BTreeMap<String, Value>, state: &CompileState, door: Door) -
         });
     }
     let mut task = Task {
+        inputs: Default::default(),
+        bounded_outputs: false,
         task: TaskKind::Call {
             alias,
             target: locked.kind,

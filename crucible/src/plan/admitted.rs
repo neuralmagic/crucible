@@ -39,7 +39,7 @@ pub fn plan_admitted(
 
 pub fn plan_sketched(tasks: &[Task]) -> crucible_contract::session::SessionEvent {
     crucible_contract::session::SessionEvent::PlanAdmitted {
-        plan_version: 1,
+        plan_version: 2,
         reason: String::new(),
         budget_usd: 0.0,
         tasks: tasks
@@ -69,6 +69,13 @@ fn nested(placed: &[Placed<'_>], definitions: &BTreeMap<String, String>) -> Vec<
             if let Some(Over::Ref(over)) = &p.task.over {
                 wire.over = reference(over);
             }
+            wire.inputs = (!p.task.inputs.is_legacy()).then(|| {
+                p.task
+                    .inputs
+                    .bindings()
+                    .map(|(name, r)| (name.as_str().to_owned(), reference(r)))
+                    .collect()
+            });
             wire.keyed = p.task.keyed.iter().map(reference).collect();
             if let Some(when) = &p.task.when {
                 wire.when = naming(when, &|task| TaskName(path(task))).to_string();
@@ -127,6 +134,12 @@ fn wire(t: &Task, path: &str, definition: String) -> PlanTaskWire {
             .unwrap_or_default(),
         max_fanout: t.max_fanout.unwrap_or_default(),
         when: t.when.as_ref().map(ToString::to_string).unwrap_or_default(),
+        inputs: (!t.inputs.is_legacy()).then(|| {
+            t.inputs
+                .bindings()
+                .map(|(name, reference)| (name.as_str().to_owned(), reference.to_string()))
+                .collect()
+        }),
         when_sources: t
             .when
             .iter()

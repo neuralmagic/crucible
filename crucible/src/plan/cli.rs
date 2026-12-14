@@ -1623,7 +1623,7 @@ mod tests {
                 tasks,
                 ..
             } => {
-                assert_eq!(plan_version, 1);
+                assert_eq!(plan_version, 2);
                 assert_eq!(tasks.len(), 2);
                 assert_eq!(tasks[0].kind, "agent");
                 assert_eq!(tasks[1].depends_on, vec!["propose".to_string()]);
