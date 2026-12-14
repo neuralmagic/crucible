@@ -6,17 +6,7 @@ name: Release
 # Matrix: linux x86_64 / glibc (the deploy target, the binaries link libgit2 + openssl, so a
 # static musl build is more trouble than it's worth) and macOS arm64 (the BYO-laptop on-ramp:
 # install one binary, `crucible init` on your repo).
-#
-# Tag a release (v*) to publish. workflow_dispatch: build-only smoke by default, or pass an
-# existing release tag as `tag` to build from it and backfill its assets (how a new matrix
-# target gets onto an already-cut release without re-tagging).
-#
-# workflow_call: the Nightly workflow builds commit `ref` and uploads to the release `tag`, with
-# `stamp` in the asset names and `version` in the bundles in place of the tag, and the app icon
-# `icon` from crucible-desktop/assets.
 on:
-  push:
-    tags: ['v*']
   workflow_call:
     inputs:
       tag:
@@ -41,7 +31,7 @@ on:
         required: false
         default: ''
       version:
-        description: 'Package version for build-only validation (for example, 0.10.0)'
+        description: 'Version for retained release artifacts (for example, v0.10.0)'
         required: false
         default: ''
 
@@ -144,9 +134,22 @@ jobs:
           fi
           ls -la dist/
 
-      # On a tag push or a `tag`-input dispatch: publish to that release. On a bare dispatch:
-      # smoke only (the build above is the test). `gh release create || true` is idempotent if
-      # the release already exists (always the case in backfill mode).
+      - name: Seal release artifacts
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.tag == '' && inputs.version != '' }}
+        env:
+          RELEASE_TAG: ${{ inputs.version }}
+          RELEASE_KIND: ${{ matrix.os == 'ubuntu-latest' && 'binaries-linux' || 'binaries-macos' }}
+        run: python3 scripts/release_artifacts.py seal --directory dist --kind "$RELEASE_KIND" --tag "$RELEASE_TAG"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.0
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.tag == '' && inputs.version != '' }}
+        with:
+          name: release-${{ matrix.os == 'ubuntu-latest' && 'binaries-linux' || 'binaries-macos' }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
       - name: Upload to release
         if: ${{ github.ref_type == 'tag' || inputs.tag != '' }}
         env:
@@ -204,6 +207,22 @@ jobs:
           ( cd dist && for f in *.rpm; do sha256sum "$f" > "$f.sha256"; done )
           ls -la dist/
 
+      - name: Seal release artifacts
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.tag == '' && inputs.version != '' }}
+        env:
+          RELEASE_TAG: ${{ inputs.version }}
+          RELEASE_KIND: ${{ matrix.runner == 'ubuntu-24.04-arm' && 'desktop-linux-aarch64' || 'desktop-linux-x86_64' }}
+        run: python3 scripts/release_artifacts.py seal --directory dist --kind "$RELEASE_KIND" --tag "$RELEASE_TAG"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.0
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.tag == '' && inputs.version != '' }}
+        with:
+          name: release-${{ matrix.runner == 'ubuntu-24.04-arm' && 'desktop-linux-aarch64' || 'desktop-linux-x86_64' }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
       - name: Upload to release
         if: ${{ github.ref_type == 'tag' || inputs.tag != '' }}
         env:
@@ -260,6 +279,22 @@ jobs:
           ditto -c -k --keepParent "crucible-desktop/target/release/Crucible Playbooks.app" "dist/${name}.zip"
           ( cd dist && shasum -a 256 "${name}.zip" > "${name}.zip.sha256" )
           ls -la dist/
+
+      - name: Seal release artifacts
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.tag == '' && inputs.version != '' }}
+        env:
+          RELEASE_TAG: ${{ inputs.version }}
+          RELEASE_KIND: desktop-macos
+        run: python3 scripts/release_artifacts.py seal --directory dist --kind "$RELEASE_KIND" --tag "$RELEASE_TAG"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.0
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.tag == '' && inputs.version != '' }}
+        with:
+          name: release-desktop-macos
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
 
       - name: Upload to release
         if: ${{ github.ref_type == 'tag' || inputs.tag != '' }}
