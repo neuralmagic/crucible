@@ -4,6 +4,7 @@
 //! environment, network, clock, and randomness APIs are unavailable.
 
 mod authored;
+mod bindings;
 mod block;
 mod call;
 pub mod combinators;
@@ -530,6 +531,33 @@ pub fn compile_source_in(
     supplied: &BTreeMap<String, String>,
 ) -> Result<CompiledWorkflow> {
     on_compile_stack(|| check_bound(source, filename, root, Binding::Supplied(supplied)).outcome)
+}
+
+pub fn check_file_in(
+    path: &Path,
+    root: CompileRoot<'_>,
+    supplied: &BTreeMap<String, String>,
+) -> Checked {
+    match std::fs::read_to_string(path).map_err(FileError::at("reading workflow source", path)) {
+        Ok(source) => on_compile_stack(|| {
+            Ok(check_bound(
+                &source,
+                path,
+                root,
+                Binding::Supplied(supplied),
+            ))
+        })
+        .unwrap_or_else(|error| Checked {
+            outcome: Err(error),
+            warnings: Vec::new(),
+            sketch: None,
+        }),
+        Err(error) => Checked {
+            outcome: Err(error.into()),
+            warnings: Vec::new(),
+            sketch: None,
+        },
+    }
 }
 
 pub fn check_file_with(

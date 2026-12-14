@@ -310,6 +310,7 @@ impl Idents {
             .calls
             .iter()
             .filter(|c| function.is_none_or(|f| c.function == f))
+            .filter(|c| c.call.file.filename() == call.file.filename())
             .filter(|c| c.named.contains_key(argument))
             .collect();
         let containing = candidates.iter().find(|c| {

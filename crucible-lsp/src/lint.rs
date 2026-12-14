@@ -217,10 +217,21 @@ impl Lints<'_> {
             }
             if self.cx.edition == Some(crucible::manifest::edition::Edition::Three)
                 && !call.callee.contains('.')
-                && let Some(replacement) = crucible::plan::starlark::namespaces::modern_name(
-                    &call.callee,
-                    self.cx.lane.unwrap_or(WorkflowType::Custom),
-                )
+                && let Some(replacement) = match self.cx.lane {
+                    Some(lane) => {
+                        crucible::plan::starlark::namespaces::modern_name(&call.callee, lane)
+                    }
+                    None => crucible::plan::starlark::namespaces::modern_name(
+                        &call.callee,
+                        WorkflowType::Playbook,
+                    )
+                    .or_else(|| {
+                        crucible::plan::starlark::namespaces::modern_name(
+                            &call.callee,
+                            WorkflowType::Custom,
+                        )
+                    }),
+                }
             {
                 self.push(
                     call.callee_span.clone(),
@@ -280,6 +291,18 @@ impl Lints<'_> {
             .iter()
             .filter_map(|arg| arg.name.as_ref())
             .filter(|(name, _)| !known.contains(&name.as_str()))
+            .filter(|(name, _)| {
+                !self
+                    .cx
+                    .reference
+                    .function(&call.callee)
+                    .is_some_and(|function| {
+                        function
+                            .kwargs
+                            .iter()
+                            .any(|arg| arg.name == name && arg.replaced_by.is_some())
+                    })
+            })
             .map(|(name, at)| {
                 let hint = suggest(name, known.iter().copied())
                     .map(|s| format!("; did you mean `{s}`?"))
@@ -1068,6 +1091,47 @@ mod tests {
                 .iter()
                 .any(|finding| finding.message.contains("cost")),
             "{found:?}"
+        );
+    }
+
+    #[test]
+    fn edition_three_diagnostics_are_unique_across_unattached_helper_lanes() {
+        let fixture = fixture();
+        let source = "task.Command(\"a\", run = \"true\", max_rounds = 2)\nblock(\"b\", tasks = [])\nloop(again = x.more, rounds = 2)\nmeasure(\"m\")\n";
+        let module = parse(source, &fixture.pack.dir.join("helper.star")).unwrap();
+        let index = Index::build(&module);
+        let findings = run(
+            &module,
+            &index,
+            &LintContext {
+                reference: &fixture.reference,
+                lane: None,
+                edition: Some(crucible::manifest::edition::Edition::Three),
+                pack: &fixture.pack,
+                sandboxes: None,
+                param_reads: None,
+            },
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|f| f.code == "deprecated-argument")
+                .count(),
+            1
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|f| f.code == "unknown-argument")
+                .count(),
+            0
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|f| f.code == "edition-syntax")
+                .count(),
+            3
         );
     }
 }

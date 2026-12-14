@@ -421,6 +421,12 @@ mod tests {
         let report = crate::errors::report(&error);
         assert!(report.contains("max_rounds"), "{report}");
         assert!(report.contains("deps/lib/helper.star:4:"), "{report}");
+        let caller = "load(\"@lib//helper.star\", \"make\")\na = command(\"root\", run = \"true\")\nb = command(\"root2\", run = \"true\", depends_on = [a], revise = a, max_rounds = 2)\nworkflow.Playbook([a,b] + make())\n";
+        let report = crate::errors::report(
+            &compile_source(caller, &root.join("workflow.star"), root).unwrap_err(),
+        );
+        assert!(report.contains("deps/lib/helper.star:4:"), "{report}");
+
         std::fs::write(
             root.join("deps/lib/helper.star"),
             helper.replace("revise = a, **kw", "revise = task.SendBack(a, rounds = 2)"),

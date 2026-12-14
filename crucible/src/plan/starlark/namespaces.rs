@@ -548,11 +548,8 @@ workflow(type = "playbook", tasks = [unit], defaults = task_defaults(isolated = 
             "task = None\n",
             "task, other = (None, None)\n",
             "load(\"lib.star\", \"task\")\n",
-            "def build(task):\n    pass\n",
             "for task in []:\n    pass\n",
-            "xs = [task for task in []]\n",
             "def command(**kw):\n    return kw\n",
-            "def build(command):\n    pass\n",
         ] {
             let source = format!(
                 "{binding}x = command(\"x\", run = \"true\")\nworkflow(type = \"playbook\", tasks = [x])\n"

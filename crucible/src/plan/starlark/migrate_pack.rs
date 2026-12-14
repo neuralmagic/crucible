@@ -99,19 +99,11 @@ impl Migration {
                 for (prior, backup) in installed.into_iter().rev() {
                     if let Err(rollback) = backup.persist(&prior) {
                         let reason = rollback.error.to_string();
-                        let recovery =
-                            rollback
-                                .file
-                                .keep()
-                                .map(|(_, path)| path)
-                                .with_context(|| {
-                                    format!("retaining migration recovery for {}", prior.display())
-                                })?;
-                        failures.push(format!(
-                            "{}: {reason}; recover from {}",
-                            prior.display(),
-                            recovery.display()
-                        ));
+                        let recovery = match rollback.file.keep() {
+                            Ok((_, path)) => format!("recover from {}", path.display()),
+                            Err(error) => format!("retaining recovery failed: {}", error.error),
+                        };
+                        failures.push(format!("{}: {reason}; {recovery}", prior.display()));
                     }
                 }
                 return Err(Error::Install {
@@ -218,7 +210,16 @@ pub fn prepare(manifest: &Path, file: &Path) -> Result<Migration> {
             }
             .into());
         }
-        let mut entrypoints = BTreeSet::from([entry.clone()]);
+        let mut entrypoints = BTreeSet::new();
+        if variant.is_none()
+            || parsed
+                .workflow
+                .as_ref()
+                .and_then(|workflow| workflow.file.as_ref())
+                .is_none()
+        {
+            entrypoints.insert(entry.clone());
+        }
         if let Some(workflow) = &parsed.workflow
             && let Some(name) = &workflow.file
         {
@@ -443,6 +444,8 @@ mod tests {
     fn ambiguous_and_unused_legacy_helpers_block_the_whole_migration() {
         for source in [
             "def unused():\n    return command\n",
+            "def unused():\n    f = report\n    return f(\"r\", destination = {\"kind\": \"slack\"})\n",
+            "def unused():\n    t = task\n    return t.Command(\"a\", run = \"true\", max_rounds = 2)\n",
             "def unused():\n    destination = {\"kind\": \"slack\"}\n    return task.Report(\"r\", destination = destination)\n",
             "def unused():\n    f = task.Command\n    return f(\"a\", max_rounds = 2)\n",
             "def unused():\n    kw = {\"max_rounds\": 2}\n    return task.Command(\"a\", **kw)\n",
@@ -558,5 +561,25 @@ mod tests {
         let linked = dir.path().join("linked.toml");
         std::os::unix::fs::symlink(&manifest, &linked).unwrap();
         assert!(prepare(&linked, &file).is_err());
+    }
+
+    #[test]
+    fn variants_verify_their_own_workflow_lanes() {
+        let dir = tempfile::tempdir().unwrap();
+        pack(dir.path());
+        let manifest = dir.path().join("crucible.toml");
+        let mut text = std::fs::read_to_string(&manifest).unwrap();
+        text.push_str("\n[repo]\npath = \".\"\n[variant.custom.judge]\nmeasure_cmd = \"true\"\ndirection = \"higher\"\nobjective = \"score\"\n[variant.custom.workflow]\ntype = \"custom\"\nfile = \"custom.star\"\n");
+        std::fs::write(&manifest, text).unwrap();
+        std::fs::write(dir.path().join("custom.star"),"p = propose(\"p\")\na = apply(\"a\", depends_on = [p])\nm = measure(\"m\", depends_on = [a])\nd = decide(\"d\", measurement = m)\nworkflow.Custom(tasks = [p,a,m,d])\n").unwrap();
+        prepare(&manifest, &dir.path().join("workflow.star"))
+            .unwrap()
+            .apply()
+            .unwrap();
+        assert!(
+            !prepare(&manifest, &dir.path().join("workflow.star"))
+                .unwrap()
+                .changed()
+        );
     }
 }

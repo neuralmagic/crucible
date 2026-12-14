@@ -38,7 +38,7 @@ impl Pack {
         let owner = candidates
             .iter()
             .copied()
-            .find(|dir| {
+            .rfind(|dir| {
                 std::fs::read_to_string(dir.join(MANIFEST))
                     .ok()
                     .and_then(|text| text.parse::<toml::Table>().ok())
@@ -298,5 +298,34 @@ mod tests {
         );
         assert_eq!(names("skills/", Want::Skill), ["triage"]);
         assert!(names("../", any).is_empty());
+    }
+
+    #[test]
+    fn vendored_dependency_tables_cannot_take_over_source_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("deps/lib/deps/sub")).unwrap();
+        std::fs::write(
+            root.join(MANIFEST),
+            "edition = 3\n[workflow]\nfile = \"workflow.star\"\n[deps.lib]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("deps/lib/crucible.toml"),
+            "edition = 1\n[deps.sub]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("deps/lib/deps/sub/crucible.toml"),
+            "edition = 2\n",
+        )
+        .unwrap();
+        let file = root.join("deps/lib/deps/sub/helper.star");
+        let pack = Pack::of(&file).unwrap();
+        assert_eq!(pack.dir, root);
+        assert_eq!(
+            pack.source_edition(&file, &|path| std::fs::read_to_string(path).ok()),
+            Some(crucible::manifest::edition::Edition::One)
+        );
     }
 }
