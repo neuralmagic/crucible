@@ -456,8 +456,9 @@ dto! {
         pub over: String,
         /// The most instances `over` may produce; 0 when the task is not mapped.
         pub max_fanout: u32,
-        /// `route.question in a|b` when the task runs only on those answers, empty otherwise.
         pub when: String,
+        #[serde(default)]
+        pub when_sources: Vec<String>,
         /// `producer.field` references each instance receives narrowed to its own entry.
         pub keyed: Vec<String>,
     }

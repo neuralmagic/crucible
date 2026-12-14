@@ -191,9 +191,44 @@ pub(crate) fn instance_gate(
     let status = |d: &TaskName| status_for_instance(d, key, results, per_element);
     let not_taken =
         |event, note: String| Some((TaskResult::undispatched(TaskStatus::NotTaken, note), event));
-    if let Some(when) = t.when.as_ref().filter(|w| per_element.contains(w.task())) {
-        let source = TaskName::instance(when.task(), key);
-        match status(when.task()) {
+    if let Some(
+        when @ (crate::plan::ir::predicate::Predicate::All(_)
+        | crate::plan::ir::predicate::Predicate::Any(_)),
+    ) = &t.when
+    {
+        let sources: Vec<_> = when
+            .leaves()
+            .into_iter()
+            .filter_map(|leaf| leaf.task())
+            .collect();
+        if sources.iter().any(|source| per_element.contains(*source))
+            && (t.join != Join::All
+                || sources.iter().all(|source| {
+                    matches!(status(source), TaskStatus::Pass | TaskStatus::NotTaken)
+                }))
+            && let Some(note) = when.unmet(&mut |source| {
+                let name = if per_element.contains(source) {
+                    TaskName::instance(source, key)
+                } else {
+                    source.clone()
+                };
+                results
+                    .get(&name)
+                    .filter(|r| r.status == TaskStatus::Pass)
+                    .and_then(|r| r.output.as_ref())
+            })
+        {
+            return not_taken(TaskEvent::ConditionUnmet, note);
+        }
+    }
+    if let Some(when) = t
+        .when
+        .as_ref()
+        .filter(|w| w.task().is_some_and(|source| per_element.contains(source)))
+        && let Some(task) = when.task()
+    {
+        let source = TaskName::instance(task, key);
+        match status(task) {
             TaskStatus::NotTaken => {
                 return not_taken(
                     TaskEvent::BranchNotTaken,
@@ -202,7 +237,7 @@ pub(crate) fn instance_gate(
             }
             TaskStatus::Pass => {
                 let output = results.get(&source).and_then(|r| r.output.as_ref());
-                if let Some(note) = when.unmet(output, source.as_str()) {
+                if let Some(note) = when.renamed(&|_| source.clone()).unmet(&mut |_| output) {
                     return not_taken(TaskEvent::ConditionUnmet, note);
                 }
             }

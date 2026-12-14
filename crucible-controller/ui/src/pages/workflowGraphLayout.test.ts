@@ -975,3 +975,8 @@ describe('plumbing labels', () => {
     expect(layout.edges[0]?.label).toBeNull();
   });
 });
+
+it('labels a compound dependency with its full operation', () => {
+  const condition = 'any(checks.ready, review.approved)';
+  expect(edgeWhen({ from: 'checks', to: 'ship', join: 'all', required: true, when: null, condition, aligned: false, keyed: [] })).toBe(condition);
+});

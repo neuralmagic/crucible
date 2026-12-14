@@ -1187,6 +1187,22 @@ pub fn namespaced_functions() -> Vec<Function> {
     crate::plan::starlark::namespaces::ALIASES
         .iter()
         .filter_map(|alias| {
+            if crate::plan::starlark::params::constructor_type(alias.name).is_some() {
+                return Some(Function {
+                    name: alias.name,
+                    lane: Lane::Common,
+                    purpose: "Declare a parameter in the leading params dictionary. All options must be literals; the declaration is read without executing source.",
+                    positional: (alias.name == "param.Enum").then_some("choices"),
+                    kwargs: crate::plan::starlark::params::FIELDS.iter().filter(|field| **field != "type").map(|field| Kwarg::new(field, "literal", "The corresponding parameter declaration constraint.")).collect(),
+                });
+            }
+            if alias.namespace == "condition" {
+                return Some(Function {
+                    name: alias.name, lane: Lane::Routed,
+                    purpose: "Combine 2 to 32 predicates. All requires every operand; Any requires one. Dependencies and join policy still apply. Use explicit selections instead of otherwise inside a compound.",
+                    positional: Some("conditions..."), kwargs: vec![],
+                });
+            }
             if alias.name == "report.Slack" {
                 return Some(Function {
                     name: "report.Slack",
@@ -1231,6 +1247,8 @@ pub fn markdown() -> String {
                 crate::plan::starlark::namespaces::workflow_name(lane)
             ),
             None if alias.name == "report.Slack" => "{\"kind\": \"slack\"}".to_owned(),
+            None if alias.namespace == "param" => "literal parameter declaration".to_owned(),
+            None if alias.namespace == "condition" => "—".to_owned(),
             None => alias.target.function().to_owned(),
         };
         out.push_str(&format!(
@@ -1247,6 +1265,7 @@ pub fn markdown() -> String {
          for the normative rules, see the [implementation contract](./crucible-contract.md).\n\n",
     );
 
+    out.push_str("## Parameters, conditions, and inferred playbooks\n\nA leading `params` dictionary accepts `param.String`, `param.Int`, `param.Number`, `param.Bool`, `param.StringList`, `param.Json`, `param.File`, and `param.Enum`. These declarations are read without evaluating source and require literal options. For example: `params = {\"attempts\": param.Int(default = 3, min = 1, max = 10), \"mode\": param.Enum([\"quick\", \"thorough\"], default = \"quick\")}`. Dictionary declarations remain supported with identical schemas and bindings. Read a bound value with `pack.param(\"attempts\")`.\n\n`condition.All(a.ready, b.ready)` requires every predicate; `condition.Any(a.ready, b.ready)` requires one. They accept 2 to 32 operands and may nest within 64 total nodes and depth 8. Every source becomes a dependency, and normal joins still apply: `Any` does not bypass a failed `all`-join dependency. Failed or absent sources contribute false. Use explicit answer selections inside compounds; `otherwise()` is refused there. Route label coverage still applies to every leaf, without asserting exhaustive coverage of every combination of independent questions.\n\n`workflow.Playbook(result = final)` infers `final` and its transitive dependencies in construction order. It retains complete blocks, including their cleanup. Disconnected constructed tasks remain errors. Use an explicit `tasks` list for independent reports or cleanup, `task.Others()`, or repeated names in separate scopes. Other workflow lanes still require their task lists.\n\n");
     out.push_str("## Report destinations and call helpers\n\nUse `destination = report.Slack()` to select the operator-configured Slack sink. It takes no arguments and grants no endpoint, channel, credential, or payload authority. Legacy `report(...)` calls and `{\"kind\": \"slack\"}` destinations remain valid in editions 1 and 2.\n\nLoad `Budget` and `Item` from `@crucible//calls`: `load(\"@crucible//calls\", \"Budget\", \"Item\")`. Use `Budget(cost = 2, wall_clock = \"30m\")` for call budgets and `Item()` for a mapped call parameter. Both support import aliases and keep the flat helpers' validation and routed-lane restrictions. Flat `budget()` and `item()` remain available in editions 1 and 2.\n\nNamespace migration also adopts simple Slack destination dictionaries and imports these helpers under unbound names. It preserves comments, skips locally overridden helpers, and leaves commented or extended destination dictionaries unchanged. Every verified rewrite must preserve canonical IR.\n\n");
 
     out.push_str("## Value methods\n\n`producer.items.each(max = 4)` is equivalent to `each(producer.items, max = 4)`. The receiver must be a declared list output (including a route pick or block export); literal lists use `task.Each([...], max = 4)` in edition 3. `branch.optional()` is equivalent to `optional(branch)` in playbook and custom lanes. Both methods take only named options, preserve all existing bounds and join checks, and produce the same IR as the flat helpers.\n\nDeclared output fields, block result/export fields, and route question names take precedence over methods. If a task declares `optional`, use `task.Optional(task)` in edition 3 or `optional(task)` in earlier editions to mark the dependency; `task.optional` remains its output. An output named `each` remains readable and supports `task.each.each(max = 4)`. The existing `files` reservation is unchanged.\n\n`crucible plan migrate --file workflow.star --namespaces --write` also adopts these methods when the receiver and collision safety can be proven. Ambiguous bindings, dynamic output declarations, argument spreads, literal lists, and string task names retain the flat form. The rewrite must preserve canonical IR.\n\n");

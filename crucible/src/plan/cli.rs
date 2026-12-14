@@ -381,7 +381,11 @@ fn render_mermaid_styled(
                 t.over.is_some() && over.get(&dependency).copied().flatten() == t.over.as_ref();
             let arrow = if aligned { "==>" } else { "-->" };
             let mut labels = Vec::new();
-            match t.when.as_ref().filter(|when| when.task() == d) {
+            match t
+                .when
+                .as_ref()
+                .filter(|when| when.leaves().iter().any(|leaf| leaf.task() == Some(d)))
+            {
                 Some(Predicate::Route(when)) => {
                     let answers: Vec<&str> = when
                         .any_option
@@ -396,6 +400,9 @@ fn render_mermaid_styled(
                     ));
                 }
                 Some(Predicate::Field(field)) => labels.push(mermaid_label(&field.to_string())),
+                Some(predicate @ (Predicate::All(_) | Predicate::Any(_))) => {
+                    labels.push(mermaid_label(&predicate.to_string()))
+                }
                 None => {}
             }
             for keyed in t.keyed.iter().filter(|keyed| &keyed.task == d) {

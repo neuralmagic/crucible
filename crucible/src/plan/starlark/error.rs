@@ -312,6 +312,30 @@ pub enum CompileError {
         got: String,
         suggestion: Option<String>,
     },
+    #[error("parameter {param:?} uses unknown constructor {constructor:?}{}", suggestion.as_ref().map(|s| format!("; did you mean {s:?}?")).unwrap_or_default())]
+    UnknownParamConstructor {
+        param: String,
+        constructor: String,
+        suggestion: Option<String>,
+    },
+    #[error(
+        "workflow.Playbook without tasks requires a result task; provide result = task or an explicit tasks list"
+    )]
+    InferredTasksNeedResult,
+    #[error(
+        "workflow.Playbook cannot infer tasks with task.Others(); provide an explicit tasks list"
+    )]
+    InferredTasksWithOthers,
+    #[error(
+        "workflow.Playbook cannot infer ownership of repeated task name {name:?}; provide an explicit tasks list"
+    )]
+    InferredTasksAmbiguousName { name: String },
+    #[error(transparent)]
+    CompoundShape(#[from] crate::plan::ir::predicate::PredicateError),
+    #[error(
+        "compound conditions require question selections or declared output predicates; otherwise() inside a compound is ambiguous, so name the accepted labels explicitly"
+    )]
+    CompoundOperand,
     #[error(
         "parameter {param:?} has unknown field {field:?}{}",
         suggestion.as_ref().map(|s| format!("; did you mean {s:?}?")).unwrap_or_default()

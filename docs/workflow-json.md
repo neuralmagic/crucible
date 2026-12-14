@@ -181,6 +181,8 @@ execution declarations.
 | Loop | `"loop":{"again":{"task":"step","field":"go"},"rounds":4}` |
 | Field condition | `"when":{"task":"probe","field":"ready"}` |
 | Value condition | `"when":{"task":"probe","field":"ready","is":[false]}` |
+| All conditions | `"when":{"all":[{"task":"a","field":"ready"},{"task":"b","field":"approved"}]}` |
+| Any condition | `"when":{"any":[{"task":"a","field":"ready"},{"task":"b","field":"approved"}]}` |
 | Join passing branches | `"join":"passed"` |
 
 Declare dependencies explicitly. References to fields do not add dependencies. Nested
@@ -203,3 +205,9 @@ Direct JSON authoring is not itself evidence of better playbooks. The
 correctness and repair burden against Starlark using the same model and requirements.
 Its results apply to the tested model, cases, and references; they do not establish
 general superiority of one representation.
+
+Compound conditions may nest, with 2–32 operands per operation, at most 64 nodes, and
+depth 8. Declare every source in `depends_on`. A non-passing source contributes false,
+and normal join policy still applies: `any` does not bypass an `all` join's failed
+dependency. A compound object contains exactly one of `all` or `any`; it cannot also
+carry leaf fields. Unknown fields inside operands receive JSON-pointer diagnostics.

@@ -811,6 +811,7 @@ pub(crate) enum Value {
     Schema(SchemaFile),
     Optional(TaskName),
     When(WhenSpec),
+    Compound(crate::plan::starlark::values::CompoundSpec),
     Each(Each),
     Loop(crate::plan::ir::block::Loop),
     SendBack(Revise),
@@ -916,7 +917,11 @@ pub(crate) fn dsl_functions(lane: WorkflowType) -> Vec<&'static str> {
 }
 
 pub(crate) fn known_kwargs(function: &str) -> &'static [&'static str] {
+    if crate::plan::starlark::params::constructor_type(function).is_some() {
+        return &crate::plan::starlark::params::FIELDS[1..];
+    }
     match function {
+        "condition.All" | "condition.Any" => &["conditions"],
         "agent" => &[
             "name",
             "prompt",
@@ -1306,7 +1311,12 @@ pub(crate) fn imply_dependencies(task: &mut Task, state: &CompileState) {
             .map(|r| (r.task.clone(), "over")),
     );
     implied.extend(task.keyed.iter().map(|r| (r.task.clone(), "keyed")));
-    implied.extend(task.when.iter().map(|when| (when.task().clone(), "when")));
+    implied.extend(
+        task.when
+            .iter()
+            .flat_map(|when| when.leaves())
+            .filter_map(|when| when.task().map(|task| (task.clone(), "when"))),
+    );
     if let TaskKind::Route { questions, decider } = &task.task {
         if let Decider::Output { task: source } = decider {
             implied.push((source.clone(), "decider"));

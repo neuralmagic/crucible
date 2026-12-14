@@ -17,6 +17,16 @@ These names work in existing editions and preserve the compiled graph and lane r
 
 | Namespaced form | Flat form | Availability |
 | --- | --- | --- |
+| `condition.All` | `—` | Routed |
+| `condition.Any` | `—` | Routed |
+| `param.String` | `literal parameter declaration` | Common |
+| `param.Int` | `literal parameter declaration` | Common |
+| `param.Number` | `literal parameter declaration` | Common |
+| `param.Bool` | `literal parameter declaration` | Common |
+| `param.StringList` | `literal parameter declaration` | Common |
+| `param.Json` | `literal parameter declaration` | Common |
+| `param.File` | `literal parameter declaration` | Common |
+| `param.Enum` | `literal parameter declaration` | Common |
 | `task.Each` | `each` | Common |
 | `task.Optional` | `optional` | Routed |
 | `task.Repeat` | `repeat` | Common |
@@ -62,6 +72,14 @@ These names work in existing editions and preserve the compiled graph and lane r
 `prompt_file()`, `schema_file()`, and `load()` are the only file access, all confined below the pack directory or a library it vendors (`@name//path`), and a loaded module cannot re-export what it loaded. The surface has no processes, network access, clock, or randomness.
 
 For what the engine does with the compiled graph, see [Work graphs](./work-graphs.md); for the normative rules, see the [implementation contract](./crucible-contract.md).
+
+## Parameters, conditions, and inferred playbooks
+
+A leading `params` dictionary accepts `param.String`, `param.Int`, `param.Number`, `param.Bool`, `param.StringList`, `param.Json`, `param.File`, and `param.Enum`. These declarations are read without evaluating source and require literal options. For example: `params = {"attempts": param.Int(default = 3, min = 1, max = 10), "mode": param.Enum(["quick", "thorough"], default = "quick")}`. Dictionary declarations remain supported with identical schemas and bindings. Read a bound value with `pack.param("attempts")`.
+
+`condition.All(a.ready, b.ready)` requires every predicate; `condition.Any(a.ready, b.ready)` requires one. They accept 2 to 32 operands and may nest within 64 total nodes and depth 8. Every source becomes a dependency, and normal joins still apply: `Any` does not bypass a failed `all`-join dependency. Failed or absent sources contribute false. Use explicit answer selections inside compounds; `otherwise()` is refused there. Route label coverage still applies to every leaf, without asserting exhaustive coverage of every combination of independent questions.
+
+`workflow.Playbook(result = final)` infers `final` and its transitive dependencies in construction order. It retains complete blocks, including their cleanup. Disconnected constructed tasks remain errors. Use an explicit `tasks` list for independent reports or cleanup, `task.Others()`, or repeated names in separate scopes. Other workflow lanes still require their task lists.
 
 ## Report destinations and call helpers
 

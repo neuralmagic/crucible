@@ -17,6 +17,12 @@ pub(crate) type Located = Box<(Vec<TaskName>, PlanError)>;
 /// autoresearch shape live in [`crate::plan::workflow::WorkflowCfg`].
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum PlanError {
+    #[error("task {task:?} has an invalid condition: {error}")]
+    InvalidPredicate {
+        task: String,
+        error: crate::plan::ir::predicate::PredicateError,
+    },
+
     #[error(
         "task {task:?} declares execution for kind {kind:?}; execution requires a command or evaluate task"
     )]

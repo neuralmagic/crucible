@@ -832,6 +832,7 @@ mod tests {
             over: over.to_string(),
             max_fanout: 0,
             when: String::new(),
+            when_sources: Vec::new(),
             keyed: Vec::new(),
         }
     }

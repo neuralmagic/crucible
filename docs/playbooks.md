@@ -643,3 +643,40 @@ the studio. When the diagnostics are clean, the agent gives you the studio link.
 <div class="cru-callout">
   <p><strong>Next:</strong> <a href="./playbook-patterns.html">Branching and review</a> describes routes, fan-out, sessions, and advisory tasks. <code>examples/playbook</code>, <code>examples/route</code>, <code>examples/revise-loop</code>, and <code>examples/triage</code> are complete packs that you can copy.</p>
 </div>
+
+## Typed parameters and combined conditions
+
+Parameter constructors provide the same validation and launch schema as dictionary
+declarations. Their options must be literals; the engine reads them without executing
+workflow source.
+
+```python
+params = {
+    "repo": param.String(required = True),
+    "attempts": param.Int(default = 3, min = 1, max = 10),
+    "mode": param.Enum(["quick", "thorough"], default = "quick"),
+}
+```
+
+Use `condition.All(...)` or `condition.Any(...)` to combine route selections or typed
+output predicates. Every source becomes a dependency. A failed source contributes false;
+the task's join policy still governs whether it can run. For example, `Any` with the default
+`all` join still blocks on a failed required dependency.
+
+```python
+checks = task.Command("checks", run = "./checks.sh", emits = {"ready": "boolean"})
+review = task.Command("review", run = "./review.sh", emits = {"approved": "boolean"})
+ship = task.Command("ship", run = "./ship.sh", when = condition.All(checks.ready, review.approved))
+finish = task.Command("finish", run = "echo '{}'", depends_on = [ship.optional()])
+workflow.Playbook(result = finish)
+```
+
+Omitting `tasks` includes the result and its transitive dependencies. Whole blocks retain
+their body, handlers, and cleanup. A disconnected constructed task is still an error: use
+an explicit list for independent reports or cleanup. Task-list inference also refuses
+`task.Others()` and repeated constructed names whose ownership is ambiguous.
+
+Compound conditions allow 2–32 operands, at most 64 expression nodes, and depth 8. Use
+explicit labels rather than `.otherwise()` inside a compound. Each route question still
+needs its unused labels declared in `drop`; the compiler does not promise that every
+combination of independent questions selects work.

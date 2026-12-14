@@ -493,3 +493,8 @@ it('marks catch and cleanup phases as active', () => {
     expect(statusMark({ tone: 'none', status, reported: true, latestIter: 0, attempts: 1, costUsd: 1, secs: 2, note: '' })).toBe('active');
   }
 });
+
+it('shows the full compound expression in task details', () => {
+  const condition = 'all(checks.ready, review.approved)';
+  expect(valueOf(task('ship', { condition }), 'when')).toBe(condition);
+});

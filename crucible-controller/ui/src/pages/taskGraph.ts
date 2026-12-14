@@ -182,6 +182,7 @@ interface NodeSpec {
   fanout?: WorkflowGraphNode['fanout'];
   keyed?: string[];
   when?: When | null;
+  condition?: string | null;
   questions?: string[];
   parent?: WorkflowGraphNode["parent"];
   section?: WorkflowGraphNode["section"];
@@ -205,6 +206,7 @@ export function fanoutOf(task: PlanTask): WorkflowGraphNode['fanout'] {
 
 /// A plan task's `when`, which the wire writes as `route.question in a|b`.
 export function whenOf(task: PlanTask): When | null {
+  if (task.when.startsWith('all(') || task.when.startsWith('any(')) return null;
   const [predicate, answers, ...rest] = task.when.split(' in ');
   if (predicate === undefined || answers === undefined || rest.length > 0) return null;
   const cut = predicate.lastIndexOf('.');
@@ -227,6 +229,7 @@ export function planEdge(dep: PlanTask, task: PlanTask): WorkflowGraphEdge {
     join: 'all',
     required: task.required,
     when: when !== null && when.route === dep.name ? when : null,
+    ...((task.when_sources ?? []).includes(dep.name) ? { condition: task.when } : {}),
     aligned: task.over !== '' && task.over === dep.over,
     keyed: task.keyed
       .filter((ref) => ref.startsWith(`${dep.name}.`))
@@ -409,7 +412,7 @@ function transitiveReduction(edges: WorkflowGraphEdge[]): WorkflowGraphEdge[] {
     children.set(edge.from, [...(children.get(edge.from) ?? []), { to: edge.to, edge: index }]);
   });
   return edges.filter((edge, skipped) => {
-    if ((edge.when ?? null) !== null || edge.keyed.length > 0) return true;
+    if ((edge.when ?? null) !== null || (edge.condition ?? null) !== null || edge.keyed.length > 0) return true;
     const pending = (children.get(edge.from) ?? [])
       .filter((child) => child.edge !== skipped)
       .map((child) => child.to);
@@ -469,6 +472,7 @@ export function runGraphView(source: RunGraphSource): RunGraphView {
       fanout: fanoutOf(t),
       keyed: t.keyed,
       when: whenOf(t),
+      condition: whenOf(t) === null && t.when !== '' ? t.when : null,
       questions: questionsOf(t.name, source.decisions),
     }),
   );

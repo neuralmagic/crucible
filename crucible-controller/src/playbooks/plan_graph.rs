@@ -170,6 +170,8 @@ pub struct GraphEdgeDto {
     pub required: bool,
     /// The consumer's `when`, on the edge from the route it names.
     pub when: Option<WhenDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
     /// Both ends map over the same `producer.field`: instance k reads the producer's instance k.
     #[serde(default)]
     #[schema(required = true)]
@@ -206,17 +208,7 @@ enum CompiledOver {
     Repeat { repeat: u32 },
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum CompiledWhen {
-    Route {
-        task: String,
-        question: String,
-        #[serde(default)]
-        is: Vec<String>,
-    },
-    Field(CompiledField),
-}
+type CompiledWhen = crucible::plan::ir::predicate::Predicate;
 
 #[derive(Debug, Deserialize)]
 struct CompiledField {
@@ -337,21 +329,24 @@ struct CompiledPlan {
 }
 
 fn route_dto(when: &CompiledWhen, prefix: &str) -> Option<WhenDto> {
-    match when {
-        CompiledWhen::Route { task, question, is } => Some(WhenDto {
-            route: format!("{prefix}{task}"),
-            question: question.clone(),
-            labels: is.clone(),
-        }),
-        CompiledWhen::Field(_) => None,
-    }
+    let route = when.route()?;
+    Some(WhenDto {
+        route: format!("{prefix}{}", route.task),
+        question: route.question.to_string(),
+        labels: route
+            .is
+            .iter()
+            .map(ToString::to_string)
+            .chain(route.any_option.then(|| "*".to_owned()))
+            .collect(),
+    })
 }
 
-fn when_task(when: &CompiledWhen) -> &str {
-    match when {
-        CompiledWhen::Route { task, .. } => task,
-        CompiledWhen::Field(field) => &field.task,
-    }
+fn condition_label(when: &CompiledWhen, prefix: &str) -> Option<String> {
+    when.route().is_none().then(|| {
+        when.renamed(&|task| crucible::plan::ir::TaskName(format!("{prefix}{task}")))
+            .to_string()
+    })
 }
 
 /// Reduce a compiled plan's canonical JSON to the graph document. `Err` carries a message fit
@@ -390,8 +385,17 @@ fn reduce(list: Vec<CompiledTask>, place: Option<(&str, Section)>, graph: &mut W
                 when: task
                     .when
                     .as_ref()
-                    .filter(|when| when_task(when) == dep)
+                    .filter(|when| when.task().is_some_and(|task| task.as_str() == dep))
                     .and_then(|when| route_dto(when, &prefix)),
+                condition: task
+                    .when
+                    .as_ref()
+                    .filter(|when| {
+                        when.leaves()
+                            .iter()
+                            .any(|leaf| leaf.task().is_some_and(|task| task.as_str() == dep))
+                    })
+                    .and_then(|when| condition_label(when, &prefix)),
                 aligned: task.over.is_some() && task.over.as_ref() == *dep_over,
                 keyed: task
                     .keyed
@@ -455,10 +459,10 @@ fn reduce(list: Vec<CompiledTask>, place: Option<(&str, Section)>, graph: &mut W
             section: place.map(|(_, section)| section),
             block,
             given,
-            condition: match &task.when {
-                Some(CompiledWhen::Field(field)) => Some(field.label(&prefix)),
-                _ => None,
-            },
+            condition: task
+                .when
+                .as_ref()
+                .and_then(|when| condition_label(when, &prefix)),
             kind: task.kind,
             required: task.required,
             needs: task.needs,
@@ -659,6 +663,7 @@ mod tests {
                     join: Join::All,
                     required: true,
                     when: None,
+                    condition: None,
                     aligned: false,
                     keyed: Vec::new(),
                 },
@@ -668,6 +673,7 @@ mod tests {
                     join: Join::All,
                     required: true,
                     when: None,
+                    condition: None,
                     aligned: false,
                     keyed: Vec::new(),
                 },
@@ -677,6 +683,7 @@ mod tests {
                     join: Join::Passed,
                     required: false,
                     when: None,
+                    condition: None,
                     aligned: false,
                     keyed: Vec::new(),
                 },
@@ -686,6 +693,7 @@ mod tests {
                     join: Join::Passed,
                     required: true,
                     when: None,
+                    condition: None,
                     aligned: false,
                     keyed: Vec::new(),
                 },
@@ -824,6 +832,7 @@ mod tests {
                 join: Join::Passed,
                 required: false,
                 when: None,
+                condition: None,
                 aligned: false,
                 keyed: Vec::new(),
             }]
@@ -968,5 +977,26 @@ mod tests {
             serde_json::to_value(execution).unwrap(),
             serde_json::json!({"kind":"container","image":"python:3.13-slim"})
         );
+    }
+    #[test]
+    fn compound_conditions_label_every_source_edge_and_nested_task() {
+        let graph = graph_from_compiled(br#"{"type":"playbook","task":[{"name":"root","kind":"block","task":[{"name":"a","kind":"command"},{"name":"b","kind":"command"},{"name":"c","kind":"command","depends_on":["a","b"],"when":{"any":[{"task":"a","field":"ready"},{"task":"b","field":"ready"}]}}]}]}"#).unwrap();
+        let c = graph
+            .nodes
+            .iter()
+            .find(|node| node.name == "root/c")
+            .unwrap();
+        assert_eq!(
+            c.condition.as_deref(),
+            Some("any(root/a.ready, root/b.ready)")
+        );
+        assert!(c.when.is_none());
+        let edges: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.to == "root/c")
+            .collect();
+        assert_eq!(edges.len(), 2);
+        assert!(edges.iter().all(|edge| edge.condition == c.condition));
     }
 }

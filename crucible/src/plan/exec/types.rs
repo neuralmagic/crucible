@@ -773,12 +773,39 @@ pub(crate) fn not_taken(
     per_element: &BTreeSet<TaskName>,
 ) -> Option<(TaskEvent, String)> {
     let status = |d: &TaskName| results.get(d).map(|r| r.status);
-    if let Some(when) = t
-        .when
-        .as_ref()
-        .filter(|when| !per_element.contains(when.task()))
+    if let Some(
+        when @ (crate::plan::ir::predicate::Predicate::All(_)
+        | crate::plan::ir::predicate::Predicate::Any(_)),
+    ) = &t.when
     {
-        let source = when.task();
+        let sources: Vec<_> = when
+            .leaves()
+            .into_iter()
+            .filter_map(|leaf| leaf.task())
+            .collect();
+        if sources.iter().all(|source| !per_element.contains(*source))
+            && (t.join != Join::All
+                || sources.iter().all(|source| {
+                    matches!(
+                        status(source),
+                        Some(TaskStatus::Pass | TaskStatus::NotTaken)
+                    )
+                }))
+            && let Some(note) = when.unmet(&mut |source| {
+                results
+                    .get(source)
+                    .filter(|r| r.status == TaskStatus::Pass)
+                    .and_then(|r| r.output.as_ref())
+            })
+        {
+            return Some((TaskEvent::ConditionUnmet, note));
+        }
+    }
+    if let Some(when) = t.when.as_ref().filter(|when| {
+        when.task()
+            .is_some_and(|source| !per_element.contains(source))
+    }) && let Some(source) = when.task()
+    {
         match status(source) {
             Some(TaskStatus::NotTaken) => {
                 return Some((
@@ -788,7 +815,7 @@ pub(crate) fn not_taken(
             }
             Some(TaskStatus::Pass) => {
                 let output = results.get(source).and_then(|r| r.output.as_ref());
-                if let Some(note) = when.unmet(output, source.as_str()) {
+                if let Some(note) = when.unmet(&mut |_| output) {
                     return Some((TaskEvent::ConditionUnmet, note));
                 }
             }

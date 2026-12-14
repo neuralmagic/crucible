@@ -154,6 +154,7 @@ export function detailRows(node: WorkflowGraphNode): DetailRow[] {
     });
   }
   if (node.questions.length > 0) rows.push({ label: 'questions', value: node.questions.join(' ') });
+  if (node.condition) rows.push({ label: 'when', value: node.condition });
   const when = node.when ?? null;
   if (when !== null) {
     rows.push({

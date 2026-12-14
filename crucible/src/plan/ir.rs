@@ -312,10 +312,12 @@ fn check_coverage(lists: &[ListAt<'_>]) -> Result<(), Located> {
         let Some(scope) = Scope::new(lists, at) else {
             continue;
         };
-        for t in level.list {
-            let Some(when) = t.when.as_ref().and_then(|w| w.route()) else {
-                continue;
-            };
+        for when in level.list.iter().flat_map(|task| {
+            task.when
+                .iter()
+                .flat_map(|when| when.leaves())
+                .filter_map(|leaf| leaf.route())
+        }) {
             let Some(route) = scope.lookup(&when.task) else {
                 continue;
             };

@@ -17,7 +17,7 @@ use crate::plan::starlark::state::{
     take_bool_default, take_labels, wrong_type,
 };
 use crate::plan::starlark::values::{
-    AnswerRef, DeclaredOutput, Selection, Subject, resolve_output,
+    AnswerRef, ConditionOperand, DeclaredOutput, Selection, Subject, resolve_output,
 };
 
 /// `when = gate.area.any_of(...)`, `when = gate.area.otherwise()`, or a bare `when = gate.area`,
@@ -47,6 +47,35 @@ pub(crate) fn take_when(
                     .collect()
             });
             field_when(output, values, otherwise, state, task).map(Some)
+        }
+        Some(Value::Compound(spec)) => {
+            if answers.is_some() || otherwise {
+                return Err(CompileError::CompoundOperand);
+            }
+            let parts = spec
+                .operands
+                .into_iter()
+                .map(|operand| {
+                    let value = match operand {
+                        ConditionOperand::When(when) => Value::When(when),
+                        ConditionOperand::Answer(answer) => Value::Answer(answer),
+                        ConditionOperand::Output(output) => Value::Output(output),
+                        ConditionOperand::Compound(spec) => Value::Compound(spec),
+                    };
+                    take_when(
+                        &mut BTreeMap::from([("when".to_owned(), value)]),
+                        state,
+                        task,
+                    )?
+                    .ok_or(CompileError::CompoundOperand)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let predicate = match spec.kind {
+                crate::plan::starlark::values::ConditionKind::All => Predicate::All(parts),
+                crate::plan::starlark::values::ConditionKind::Any => Predicate::Any(parts),
+            };
+            predicate.shape()?;
+            Ok(Some(predicate))
         }
         Some(Value::When(spec)) => {
             if answers.is_some() {
@@ -81,6 +110,35 @@ pub(crate) fn take_when(
         }
         Some(_) => Err(CompileError::WhenNotAnAnswer),
     }
+}
+
+pub(crate) fn check_compound(operands: &[ConditionOperand]) -> Result<(usize, usize)> {
+    use crate::plan::ir::predicate::PredicateError;
+    if !(2..=32).contains(&operands.len()) {
+        return Err(PredicateError::Arity {
+            count: operands.len(),
+        }
+        .into());
+    }
+    let mut nodes = 1;
+    let mut depth = 1;
+    for operand in operands {
+        let (count, levels) = match operand {
+            ConditionOperand::Compound(spec) => check_compound(&spec.operands)?,
+            ConditionOperand::When(spec) if matches!(spec.selection, Selection::Otherwise) => {
+                return Err(CompileError::CompoundOperand);
+            }
+            ConditionOperand::When(_)
+            | ConditionOperand::Answer(_)
+            | ConditionOperand::Output(_) => (1, 1),
+        };
+        nodes += count;
+        depth = depth.max(levels + 1);
+        if nodes > 64 || depth > 8 {
+            return Err(PredicateError::Bound { nodes, depth }.into());
+        }
+    }
+    Ok((nodes, depth))
 }
 
 fn labels_of(values: Vec<PredValue>, noul: bool) -> Result<Vec<Label>> {
@@ -273,6 +331,21 @@ fn place_one(
     root: Option<&BTreeMap<TaskName, Emits>>,
     state: &CompileState,
 ) -> Result<()> {
+    if let Some(Predicate::All(parts) | Predicate::Any(parts)) = &task.when {
+        let all = matches!(task.when, Some(Predicate::All(_)));
+        let mut placed = Vec::new();
+        for part in parts.clone() {
+            task.when = Some(part);
+            place_one(task, root, state)?;
+            placed.push(task.when.take().ok_or(CompileError::CompoundOperand)?);
+        }
+        task.when = Some(if all {
+            Predicate::All(placed)
+        } else {
+            Predicate::Any(placed)
+        });
+        return Ok(());
+    }
     let route = match &task.when {
         None => return Ok(()),
         Some(Predicate::Field(field)) => {
@@ -291,6 +364,7 @@ fn place_one(
             return Err(at_task(state, &task.name, error));
         }
         Some(Predicate::Route(when)) => when,
+        Some(Predicate::All(_) | Predicate::Any(_)) => return Err(CompileError::CompoundOperand),
     };
     let (producer, question, noul, pending) = {
         let context = state.context_mut();
@@ -341,4 +415,65 @@ fn place_one(
         is,
     }));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::plan::ir::predicate::Predicate;
+    use crate::plan::starlark::compile_source;
+
+    #[test]
+    fn compound_conditions_include_every_dependency_and_preserve_block_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("crucible.toml"), "edition = 3\n").unwrap();
+        let file = dir.path().join("workflow.star");
+        for (constructor, nested) in [("All", false), ("Any", false), ("All", true)] {
+            let body = format!(
+                r#"a = task.Command("a", run = "true", emits = {{"ready": "boolean"}})
+b = task.Command("b", run = "true", emits = {{"ready": "boolean"}})
+c = task.Command("c", run = "true", when = condition.{constructor}(a.ready, b.ready))
+"#
+            );
+            let source = if nested {
+                format!(
+                    "{body}root = task.Block(\"root\", tasks = [a, b, c])\nworkflow.Playbook(tasks = [root])"
+                )
+            } else {
+                format!("{body}workflow.Playbook(tasks = [a, b, c])")
+            };
+            let compiled = compile_source(&source, &file, dir.path()).unwrap();
+            let tasks = if nested {
+                &compiled.workflow.tasks[0].block().unwrap().task
+            } else {
+                &compiled.workflow.tasks
+            };
+            let consumer = tasks.iter().find(|task| task.name.as_str() == "c").unwrap();
+            assert_eq!(consumer.depends_on.len(), 2);
+            let predicate = consumer.when.as_ref().unwrap();
+            assert_eq!(predicate.leaves().len(), 2);
+            assert_eq!(matches!(predicate, Predicate::All(_)), constructor == "All");
+            for leaf in predicate.leaves() {
+                assert_eq!(matches!(leaf, Predicate::Field(_)), nested);
+            }
+        }
+    }
+
+    #[test]
+    fn compound_conditions_refuse_ambiguous_else_and_invalid_operands() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        for expression in [
+            "condition.All(a.ready)",
+            "condition.Any(a.ready, True)",
+            "condition.All(a.ready, a.ready.otherwise())",
+        ] {
+            let source = format!(
+                "a = task.Command(\"a\", run = \"true\", emits = {{\"ready\": \"boolean\"}})\nc = task.Command(\"c\", run = \"true\", when = {expression})\nworkflow.Playbook(tasks = [a, c])"
+            );
+            assert!(
+                compile_source(&source, &file, dir.path()).is_err(),
+                "{expression}"
+            );
+        }
+    }
 }

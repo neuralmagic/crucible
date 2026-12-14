@@ -71,7 +71,14 @@ fn nested(placed: &[Placed<'_>], definitions: &BTreeMap<String, String>) -> Vec<
             }
             wire.keyed = p.task.keyed.iter().map(reference).collect();
             if let Some(when) = &p.task.when {
-                wire.when = naming(when, TaskName(path(when.task()))).to_string();
+                wire.when = naming(when, &|task| TaskName(path(task))).to_string();
+                wire.when_sources = when
+                    .leaves()
+                    .into_iter()
+                    .filter_map(Predicate::task)
+                    .filter(|_| when.task().is_none())
+                    .map(path)
+                    .collect();
             }
             if let Some(revise) = &p.task.revise {
                 wire.revise = paths(&revise.tasks);
@@ -83,14 +90,16 @@ fn nested(placed: &[Placed<'_>], definitions: &BTreeMap<String, String>) -> Vec<
         .collect()
 }
 
-fn naming(when: &Predicate, task: TaskName) -> Predicate {
+fn naming(when: &Predicate, name: &impl Fn(&TaskName) -> TaskName) -> Predicate {
     match when {
+        Predicate::All(parts) => Predicate::All(parts.iter().map(|p| naming(p, name)).collect()),
+        Predicate::Any(parts) => Predicate::Any(parts.iter().map(|p| naming(p, name)).collect()),
         Predicate::Route(route) => Predicate::Route(When {
-            task,
+            task: name(&route.task),
             ..route.clone()
         }),
         Predicate::Field(field) => Predicate::Field(FieldPredicate {
-            task,
+            task: name(&field.task),
             ..field.clone()
         }),
     }
@@ -118,6 +127,14 @@ fn wire(t: &Task, path: &str, definition: String) -> PlanTaskWire {
             .unwrap_or_default(),
         max_fanout: t.max_fanout.unwrap_or_default(),
         when: t.when.as_ref().map(ToString::to_string).unwrap_or_default(),
+        when_sources: t
+            .when
+            .iter()
+            .filter(|when| when.task().is_none())
+            .flat_map(Predicate::leaves)
+            .filter_map(Predicate::task)
+            .map(ToString::to_string)
+            .collect(),
         keyed: t.keyed.iter().map(ToString::to_string).collect(),
         revise: t
             .revise

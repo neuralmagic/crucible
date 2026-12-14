@@ -16,7 +16,12 @@ type Result<T> = std::result::Result<T, CompileError>;
 pub(crate) fn add_field_routes(tasks: &mut Vec<Task>, state: &CompileState) -> Result<()> {
     let read: BTreeSet<TaskName> = tasks
         .iter()
-        .filter_map(|task| task.when.as_ref().and_then(Predicate::route))
+        .flat_map(|task| {
+            task.when
+                .iter()
+                .flat_map(Predicate::leaves)
+                .filter_map(Predicate::route)
+        })
         .map(|when| when.task.clone())
         .collect();
     let routes: Vec<(TaskName, TaskName, QuestionId, Question)> = state
@@ -40,7 +45,11 @@ pub(crate) fn add_field_routes(tasks: &mut Vec<Task>, state: &CompileState) -> R
         if tasks[at].over.is_some() {
             let reader = tasks
                 .iter()
-                .find(|task| task.when.as_ref().is_some_and(|when| when.task() == &name))
+                .find(|task| {
+                    task.when.as_ref().is_some_and(|when| {
+                        when.leaves().iter().any(|leaf| leaf.task() == Some(&name))
+                    })
+                })
                 .map_or_else(|| producer.clone(), |task| task.name.clone());
             return Err(at_task(
                 state,
@@ -124,10 +133,12 @@ pub(crate) fn expand_others(tasks: &mut [Task], state: &CompileState) -> Result<
 pub(crate) fn drop_unread_answers(tasks: &mut [Task], state: &CompileState) {
     let context = state.context_mut();
     let mut read: BTreeMap<TaskName, BTreeSet<Label>> = BTreeMap::new();
-    for when in tasks
-        .iter()
-        .filter_map(|task| task.when.as_ref().and_then(Predicate::route))
-    {
+    for when in tasks.iter().flat_map(|task| {
+        task.when
+            .iter()
+            .flat_map(Predicate::leaves)
+            .filter_map(Predicate::route)
+    }) {
         if context.field_routes.contains_key(&when.task) {
             read.entry(when.task.clone())
                 .or_default()
@@ -203,7 +214,7 @@ pub(crate) fn expand_otherwise(tasks: &mut [Task], state: &CompileState) -> Resu
         for (route, when) in placed
             .iter()
             .filter(|p| !pending(p))
-            .filter_map(|p| read_route(&every, p))
+            .flat_map(|p| read_routes(&every, p))
         {
             listed
                 .entry((route, when.question.clone()))
@@ -269,6 +280,22 @@ pub(crate) fn expand_otherwise(tasks: &mut [Task], state: &CompileState) -> Resu
         }
         Ok(())
     })
+}
+
+fn read_routes<'a>(every: &BTreeSet<&str>, reader: &Placed<'a>) -> Vec<(String, &'a When)> {
+    reader
+        .task
+        .when
+        .iter()
+        .flat_map(Predicate::leaves)
+        .filter_map(Predicate::route)
+        .filter_map(|when| {
+            Some((
+                resolve_path(every, reader.parent.as_deref(), &when.task)?,
+                when,
+            ))
+        })
+        .collect()
 }
 
 fn read_route<'a>(every: &BTreeSet<&str>, reader: &Placed<'a>) -> Option<(String, &'a When)> {

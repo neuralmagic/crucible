@@ -812,3 +812,15 @@ describe('nested block lifecycle summaries', () => {
     expect(view.runtime.get('search')).toMatchObject({ status: 'cleanup running', costUsd: 2, secs: 3 });
   });
 });
+
+describe('compound conditions', () => {
+  it('preserves the expression on each source edge without treating it as one route', () => {
+    const a = task('a');
+    const b = task('b');
+    const c = { ...task('c', ['a', 'b']), when: 'any(a.ready, b.ready)', when_sources: ['a', 'b'] };
+    expect(whenOf(c)).toBeNull();
+    expect(planEdge(a, c).condition).toBe(c.when);
+    expect(planEdge(b, c).condition).toBe(c.when);
+    expect(planEdge(task('other'), c).condition).toBeUndefined();
+  });
+});
