@@ -13,11 +13,23 @@ use std::time::Duration;
 /// this is compile-tested + covered by an `#[ignore]`d live test.
 pub struct KubePodDispatcher {
     clusters: std::sync::Arc<crate::runs::clusters::ClusterClients>,
+    incomplete_workload_discovery: std::sync::Mutex<BTreeSet<(String, String)>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum DiscoveryError {
+    #[error(
+        "tracking incomplete Kueue workload discovery for {cluster}/{namespace}: state lock poisoned"
+    )]
+    State { cluster: String, namespace: String },
 }
 
 impl KubePodDispatcher {
     pub fn new(clusters: std::sync::Arc<crate::runs::clusters::ClusterClients>) -> Self {
-        Self { clusters }
+        Self {
+            clusters,
+            incomplete_workload_discovery: Default::default(),
+        }
     }
 
     async fn api(&self, cluster: &str, namespace: &str) -> Result<kube::Api<Pod>> {
@@ -239,6 +251,69 @@ impl PodDispatcher for KubePodDispatcher {
             .filter(|job| job.metadata.deletion_timestamp.is_none() && !job_ended(job))
             .filter_map(|job| job.metadata.labels?.remove(label))
             .collect())
+    }
+
+    async fn delete_run_kueue_workloads(
+        &self,
+        cluster: &str,
+        namespace: &str,
+        run: &str,
+    ) -> Result<()> {
+        let run = crucible_kueue::caller::RunId::parse(run)
+            .context("validating the run identity for Kueue workload cleanup")?;
+        let client = self
+            .clusters
+            .client(cluster)
+            .await
+            .context("connecting to the cluster for Kueue workload cleanup")?;
+        crucible_kueue::lifecycle::RunWorkloads::default()
+            .delete_for_run(client, namespace, &run)
+            .await
+            .context("deleting run-bound Kueue workloads")
+    }
+
+    async fn kueue_workload_run_keys(
+        &self,
+        cluster: &str,
+        namespace: &str,
+    ) -> Result<BTreeSet<String>> {
+        let client = self
+            .clusters
+            .client(cluster)
+            .await
+            .context("connecting to the cluster for Kueue workload discovery")?;
+        let discovery = crucible_kueue::lifecycle::RunWorkloads::default()
+            .run_keys(client, namespace)
+            .await;
+        if discovery.errors.len() == crucible_kueue::manifest::WorkloadKind::ALL.len() {
+            return Err(crucible_kueue::lifecycle::CleanupError::Multiple {
+                failures: discovery.errors,
+            }
+            .into());
+        }
+        let target = (cluster.to_owned(), namespace.to_owned());
+        let mut incomplete =
+            self.incomplete_workload_discovery
+                .lock()
+                .map_err(|_| DiscoveryError::State {
+                    cluster: cluster.into(),
+                    namespace: namespace.into(),
+                })?;
+        if discovery.errors.is_empty() {
+            if incomplete.remove(&target) {
+                tracing::info!(cluster, namespace, "run-bound workload discovery recovered");
+            }
+        } else {
+            let error = crucible_kueue::lifecycle::CleanupError::Multiple {
+                failures: discovery.errors,
+            };
+            if incomplete.insert(target) {
+                tracing::warn!(%error, cluster, namespace, "run-bound workload discovery was incomplete");
+            } else {
+                tracing::debug!(%error, cluster, namespace, "run-bound workload discovery remains incomplete");
+            }
+        }
+        Ok(discovery.runs)
     }
 
     async fn delete_kueue_environments(

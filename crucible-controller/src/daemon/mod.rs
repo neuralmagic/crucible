@@ -267,6 +267,10 @@ pub(crate) async fn agent_sources(
         )));
     }
     if has_kueue {
+        sources.push(Arc::new(crate::runs::workpod::KueueWorkloadSweep::new(
+            db.clone(),
+            cfg.clone(),
+        )));
         sources.push(Arc::new(crate::runs::workpod::EnvironmentSweep::new(
             db.clone(),
             cfg.clone(),

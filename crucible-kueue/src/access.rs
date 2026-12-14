@@ -10,7 +10,7 @@
 //! | workload_status, tasks/get            | kueue.read   | `get` the workload                     |
 //! | workload_list                         | kueue.read   | `list` kueue workloads                 |
 //! | workload_logs, workload_results       | kueue.read   | `get` pods/log                         |
-//! | workload_plan, workload_submit        | kueue.submit | `use` (or `get`) the localqueue, `create` the kind, `get` each Secret and PVC it names, `create` services when it exposes ports |
+//! | workload_plan, workload_submit        | kueue.submit | `use` (or `get`) the localqueue, `create` the kind, `delete` the named workload when `cancel_with_run`, `get` each Secret and PVC it names, `create` services when it exposes ports |
 //! | workload_scale                        | kueue.submit | `update` the workload's scale          |
 //! | workload_stop, workload_resume        | kueue.submit | `update` the workload; `patch` kueue workloads unless it scales |
 //! | tasks/cancel                          | kueue.submit | `update` the workload; `patch` kueue workloads unless it scales |
@@ -454,6 +454,20 @@ fn tool_checks(
                     "",
                 ),
             ];
+            if args.get("cancel_with_run").and_then(Value::as_bool) == Some(true) {
+                checks.push(
+                    c.workload(
+                        "workload-cancel-with-run",
+                        "cancel_with_run requires permission to delete this workload",
+                        kind,
+                        "delete",
+                        args.get("manifest")
+                            .and_then(|manifest| manifest.pointer("/metadata/name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    ),
+                );
+            }
             if args
                 .get("expose")
                 .and_then(Value::as_array)
@@ -793,6 +807,39 @@ mod tests {
             shown(checks)[2..],
             ["pvc-get /persistentvolumeclaims/ get ns=team-b name=weights"]
         );
+    }
+
+    #[test]
+    fn opting_into_run_cleanup_requires_permission_to_delete_the_named_workload() {
+        for tool in ["workload_plan", "workload_submit"] {
+            for kind in ["Job", "JobSet"] {
+                let mut args = json!({"namespace": "team-b", "queue": "gpu", "manifest": {"kind": kind, "metadata": {"name": "train"}}});
+                assert_eq!(
+                    tool_checks_for(&person(), tool, args.clone())
+                        .unwrap()
+                        .len(),
+                    2
+                );
+                args["cancel_with_run"] = json!(false);
+                assert_eq!(
+                    tool_checks_for(&person(), tool, args.clone())
+                        .unwrap()
+                        .len(),
+                    2
+                );
+                args["cancel_with_run"] = json!(true);
+                let checks = shown(tool_checks_for(&person(), tool, args).unwrap());
+                let resource = if kind == "Job" {
+                    "batch/jobs/"
+                } else {
+                    "jobset.x-k8s.io/jobsets/"
+                };
+                assert_eq!(
+                    checks[2],
+                    format!("workload-cancel-with-run {resource} delete ns=team-b name=train")
+                );
+            }
+        }
     }
 
     #[test]

@@ -140,6 +140,48 @@ pub fn render(profile: &DeployProfile, opts: &RenderOpts, target: &KueueTarget) 
     for namespace in &cfg.shared_namespaces {
         push("caller RoleBinding", yaml(&caller_binding(cfg, namespace)))?;
     }
+    if !profile.cluster.sandbox_readers.is_empty() {
+        for namespace in &cfg.workload_namespaces {
+            let name = "crucible-kueue-workloads-reaper";
+            let role = rbac::Role {
+                metadata: meta(name, Some(namespace.as_str())),
+                rules: Some(
+                    SERVED_KINDS
+                        .iter()
+                        .map(|(group, plural)| rbac::PolicyRule {
+                            api_groups: Some(vec![(*group).into()]),
+                            resources: Some(vec![(*plural).into()]),
+                            verbs: vec!["get".into(), "list".into(), "delete".into()],
+                            ..Default::default()
+                        })
+                        .collect(),
+                ),
+            };
+            let binding = rbac::RoleBinding {
+                metadata: meta(name, Some(namespace.as_str())),
+                role_ref: rbac::RoleRef {
+                    api_group: "rbac.authorization.k8s.io".into(),
+                    kind: "Role".into(),
+                    name: name.into(),
+                },
+                subjects: Some(
+                    profile
+                        .cluster
+                        .sandbox_readers
+                        .iter()
+                        .map(|sa| rbac::Subject {
+                            kind: "ServiceAccount".into(),
+                            name: sa.name.to_string(),
+                            namespace: Some(sa.namespace.to_string()),
+                            ..Default::default()
+                        })
+                        .collect(),
+                ),
+            };
+            push("workload reaper Role", yaml(&role))?;
+            push("workload reaper RoleBinding", yaml(&binding))?;
+        }
+    }
     if cfg.run_pull_secrets {
         let writers = &profile.cluster.sandbox_readers;
         if writers.is_empty() {
@@ -811,6 +853,65 @@ mod tests {
         docs.iter()
             .find(|d| d["kind"] == kind && d["metadata"]["name"] == name)
             .unwrap_or_else(|| panic!("no {kind} {name}"))
+    }
+
+    #[test]
+    fn workload_cleanup_grants_follow_namespaces_on_the_served_cluster() {
+        let name = "crucible-kueue-workloads-reaper";
+        assert!(!docs(PROFILE).iter().any(|d| d["metadata"]["name"] == name));
+        let configured = PROFILE
+            .replace(
+                "[image]",
+                "sandbox_readers = [\"crucible/controller\"]\n[image]",
+            )
+            .replace(
+                "workload_namespace = \"crucible-kueue-e2e\"",
+                "workload_namespaces = [\"team-a\", \"team-b\"]",
+            );
+        let rendered = docs(&configured);
+        for namespace in ["team-a", "team-b"] {
+            let namespace_index = rendered
+                .iter()
+                .position(|d| d["kind"] == "Namespace" && d["metadata"]["name"] == namespace)
+                .unwrap();
+            for kind in ["Role", "RoleBinding"] {
+                let index = rendered
+                    .iter()
+                    .position(|d| {
+                        d["kind"] == kind
+                            && d["metadata"]["name"] == name
+                            && d["metadata"]["namespace"] == namespace
+                    })
+                    .unwrap();
+                assert!(namespace_index < index);
+                let grant = &rendered[index];
+                if kind == "Role" {
+                    let rules = grant["rules"].as_array().unwrap();
+                    assert_eq!(
+                        rules.len(),
+                        crucible_kueue::manifest::WorkloadKind::ALL.len()
+                    );
+                    for kind in crucible_kueue::manifest::WorkloadKind::ALL {
+                        let resource = kind.api_resource();
+                        let (group, plural) = (resource.group, resource.plural);
+                        assert!(rules.contains(&serde_json::json!({"apiGroups": [group], "resources": [plural], "verbs": ["get", "list", "delete"]})));
+                    }
+                } else {
+                    assert_eq!(
+                        grant["subjects"],
+                        serde_json::json!([{"kind":"ServiceAccount", "name":"controller", "namespace":"crucible"}])
+                    );
+                }
+            }
+        }
+        assert!(
+            render(
+                &profile(&configured),
+                &RenderOpts::default(),
+                &target(Some("elsewhere"))
+            )
+            .is_err()
+        );
     }
 
     #[test]

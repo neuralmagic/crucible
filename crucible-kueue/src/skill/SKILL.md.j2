@@ -57,7 +57,7 @@ description: {{ description }}
 Every tool reply carries `status` (`ok`, `refused`, `not_found`, `error`) and `retryable`; retry only when `retryable` is `true`.
 
 1. **Discover:** `whoami` → `queues_list` → `hardware_describe` / `queue_describe`.
-2. **Plan & submit:** `workload_plan` → `workload_submit` with the returned `plan_hash`.
+2. **Plan & submit:** `workload_plan` → `workload_submit` with the returned `plan_hash`. For a controller run, set `cancel_with_run: true` in both calls to delete the workload when the run ends, including cancellation. It defaults to false. Fetch results before the run ends; this also deletes completed workloads. Do not use it with a person identity or inside an environment.
 3. **Expose services (`expose`):** pass `expose: [port, ...]` to `workload_plan` and `workload_submit` (for `Job`, `Deployment`, `StatefulSet`, or `LeaderWorkerSet`) to create a ClusterIP `Service` owned by the workload. The reply includes `service.host` (`<service>.<namespace>.svc.{{ cluster_domain }}`) and `service.ports`, reachable from loop-pod tasks and other workloads, and deleted automatically with the workload.
 4. **Wait:** `workload_status(until="admitted"|"running"|"ready"|"finished")` (waits up to 50s per call; batch workloads also support MCP `tasks/get`).
 5. **Logs{% if results_max_bytes is not none %} & results{% endif %}:** `workload_logs` (`follow_seconds`, `since_time`, `timestamps=true`, or single-pod `offset` paging){% if results_max_bytes is not none %}; `workload_results` for Job output files{% endif %}.
