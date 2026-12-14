@@ -620,6 +620,27 @@ pub(crate) async fn chain(pool: &PgPool, run: &str) -> Result<Vec<Chained>> {
         .collect())
 }
 
+/// The pod of the run at the top of `run`'s calling chain, which is `run`'s own pod when it was
+/// not called.
+pub(crate) async fn launch_pod(pool: &PgPool, run: &str) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE chain (run_id, parent, depth) AS ( \
+           SELECT r.run_id, l.parent_run, 0 \
+           FROM runs r LEFT JOIN playbook_launches l ON l.key = r.issue WHERE r.run_id = $1 \
+           UNION ALL \
+           SELECT p.run_id, pl.parent_run, c.depth + 1 \
+           FROM chain c JOIN runs p ON p.run_id = c.parent \
+           LEFT JOIN playbook_launches pl ON pl.key = p.issue \
+           WHERE c.depth < $2::int \
+         ) SELECT COALESCE(r.pod, r.run_id) FROM chain c JOIN runs r ON r.run_id = c.run_id \
+           ORDER BY c.depth DESC LIMIT 1",
+    )
+    .bind(run)
+    .bind(i64::from(crucible_contract::calls::MAX_CALL_DEPTH))
+    .fetch_one(pool)
+    .await
+}
+
 pub(crate) async fn reserved_run(pool: &PgPool, key: &str) -> Result<Option<String>> {
     sqlx::query_scalar(
         "SELECT l.reserved_run FROM playbook_launches l WHERE l.key = $1 \

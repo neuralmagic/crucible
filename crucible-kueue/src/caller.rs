@@ -159,6 +159,8 @@ impl OwnerKind {
 pub struct Identity {
     pub owner: OwnerKind,
     pub run_id: RunId,
+    /// The pod of the run at the top of the calling chain; a run's environments are scoped to it.
+    pub launch_id: RunId,
     pub namespace: Option<Namespace>,
     /// The namespaces the token confines the caller to (its `namespaces` claim); `None` when it
     /// names none, so only the served set and RBAC decide.
@@ -207,6 +209,7 @@ impl Identity {
         Ok(Caller {
             owner: self.owner,
             run_id: self.run_id.clone(),
+            launch_id: self.launch_id.clone(),
             namespace,
             launched_by: self.launched_by.clone(),
             kube_user: self.kube_user.clone(),
@@ -233,6 +236,8 @@ impl Served {
 pub struct Caller {
     pub owner: OwnerKind,
     pub run_id: RunId,
+    /// The pod of the run at the top of the calling chain; environments are scoped to it.
+    pub launch_id: RunId,
     pub namespace: Namespace,
     pub launched_by: Launcher,
     pub kube_user: String,
@@ -298,6 +303,7 @@ impl Caller {
         Self {
             owner: OwnerKind::Run,
             run_id: RunId::parse("run-7").unwrap(),
+            launch_id: RunId::parse("run-7").unwrap(),
             namespace: Namespace::parse("team-a").unwrap(),
             launched_by: Launcher::parse("alice").unwrap(),
             kube_user: "alice-k8s".into(),
@@ -333,6 +339,7 @@ mod tests {
         let mut identity = Identity {
             owner: OwnerKind::Run,
             run_id: RunId::parse("r").unwrap(),
+            launch_id: RunId::parse("r").unwrap(),
             namespace: Some(ns("team-a")),
             namespaces: None,
             launched_by: Launcher::parse("alice").unwrap(),
@@ -346,6 +353,10 @@ mod tests {
             async move { i.act_in(r, served).await }
         };
         assert_eq!(act(&identity, None).await.unwrap().namespace, ns("team-a"));
+        assert_eq!(
+            act(&identity, None).await.unwrap().launch_id,
+            identity.launch_id
+        );
         assert_eq!(
             act(&identity, Some("team-b")).await.unwrap().namespace,
             ns("team-b")
@@ -373,6 +384,7 @@ mod tests {
         let identity = Identity {
             owner: OwnerKind::Run,
             run_id: RunId::parse("r").unwrap(),
+            launch_id: RunId::parse("r").unwrap(),
             namespace: Some(ns("team-a")),
             namespaces: Some(vec![ns("team-a"), ns("elsewhere")]),
             launched_by: Launcher::parse("alice").unwrap(),

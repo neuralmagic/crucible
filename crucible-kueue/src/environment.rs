@@ -74,7 +74,7 @@ pub enum EnvError {
     #[error("environment name {name} is too long; use at most {max} characters")]
     NameTooLong { name: String, max: usize },
     #[error(
-        "this run already has {limit} environments, the most one run may hold; delete one first"
+        "this launch already has {limit} environments, the most one launch may hold; delete one first"
     )]
     TooMany { limit: usize },
 }
@@ -157,7 +157,7 @@ pub fn object_name(name: &EnvironmentName, caller: &Caller) -> Result<Environmen
     let (object, room) = match caller.owner {
         OwnerKind::Person => (name.to_string(), MAX_NAME),
         OwnerKind::Run => {
-            let digest = hex::encode(sha2::Sha256::digest(caller.run_id.as_str().as_bytes()));
+            let digest = hex::encode(sha2::Sha256::digest(caller.launch_id.as_str().as_bytes()));
             (format!("{name}-{}", &digest[..8]), MAX_NAME - 9)
         }
     };
@@ -515,16 +515,19 @@ mod tests {
     }
 
     #[test]
-    fn a_runs_environment_is_stored_under_its_name_and_a_digest_of_the_run() {
+    fn a_launch_shares_one_environment_name_across_the_runs_it_called() {
         let name = |n: &str| EnvironmentName::parse(n).unwrap();
         let run = Caller::for_test();
         let stored = object_name(&name("v0-21"), &run).unwrap();
         assert!(stored.as_str().starts_with("v0-21-"), "{stored}");
         assert_eq!(stored.as_str().len(), "v0-21-".len() + 8);
         assert_eq!(stored, object_name(&name("v0-21"), &run).unwrap());
-        let mut other = Caller::for_test();
-        other.run_id = crate::caller::RunId::parse("run-8").unwrap();
-        assert_ne!(stored, object_name(&name("v0-21"), &other).unwrap());
+        let mut sibling = Caller::for_test();
+        sibling.run_id = crate::caller::RunId::parse("run-8").unwrap();
+        assert_eq!(stored, object_name(&name("v0-21"), &sibling).unwrap());
+        let mut other_launch = Caller::for_test();
+        other_launch.launch_id = crate::caller::RunId::parse("run-9").unwrap();
+        assert_ne!(stored, object_name(&name("v0-21"), &other_launch).unwrap());
         let mut person = Caller::for_test();
         person.owner = OwnerKind::Person;
         assert_eq!(

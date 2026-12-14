@@ -3,7 +3,7 @@
 //! server created for the same run, unless the server runs with [`Ownership::Rbac`].
 
 use crate::access::StatusPart;
-use crate::caller::{ActError, Caller, Identity, NameError, Namespace, QueueName, Refusal};
+use crate::caller::{ActError, Caller, Identity, NameError, Namespace, QueueName, Refusal, RunId};
 use crate::collector::ResultsDir;
 use crate::config::{Config, Labels, Ownership, QUEUE_LABEL};
 use crate::hardware;
@@ -492,18 +492,18 @@ fn stamp(object: &mut DynamicObject, labels: &Labels, plan_hash: &str, actor: Op
 
 /// Whether `caller` created `obj`: this server's managed label, and the caller's run label and
 /// kind of owner.
-fn created_by(caller: &Caller, obj: &impl ResourceExt, labels: &Labels) -> bool {
+fn created_by(caller: &Caller, obj: &impl ResourceExt, labels: &Labels, owner: &RunId) -> bool {
     let label = |key: &str| obj.labels().get(key).map(String::as_str);
     label(&labels.managed_by) == Some(labels.manager.as_str())
-        && label(&labels.run_id) == Some(caller.run_id.as_str())
+        && label(&labels.run_id) == Some(owner.as_str())
         && label(&labels.owner_kind) == Some(caller.owner.as_str())
 }
 
 /// Whether `caller` may stop, resume, scale or delete `obj`. Under [`Ownership::Rbac`] the access
 /// checks the guard ran already decided.
-fn controls(caller: &Caller, obj: &impl ResourceExt, cfg: &Config) -> bool {
+fn controls(caller: &Caller, obj: &impl ResourceExt, cfg: &Config, owner: &RunId) -> bool {
     match cfg.ownership {
-        Ownership::Managed => created_by(caller, obj, &cfg.labels),
+        Ownership::Managed => created_by(caller, obj, &cfg.labels, owner),
         Ownership::Rbac => true,
     }
 }
@@ -1108,7 +1108,7 @@ impl KueueMcp {
         name: &str,
     ) -> Result<DynamicObject, ToolError> {
         let obj = self.get_object(caller, kind, name).await?;
-        if !controls(caller, &obj, &self.config) {
+        if !controls(caller, &obj, &self.config, &caller.run_id) {
             return Err(ToolError::NotOwned {
                 kind: kind.kind(),
                 name: name.to_string(),
@@ -4431,6 +4431,7 @@ mod tests {
         let r1 = Caller {
             owner: crate::caller::OwnerKind::Run,
             run_id: crate::caller::RunId::parse("r1").unwrap(),
+            launch_id: crate::caller::RunId::parse("r1").unwrap(),
             namespace: Namespace::parse("team-a").unwrap(),
             launched_by: crate::caller::Launcher::parse("alice").unwrap(),
             kube_user: "alice".into(),
@@ -4461,9 +4462,9 @@ mod tests {
                 "crucible.dev/managed-by": "crucible-kueue", "crucible.dev/run-id": "r1",
                 "crucible.dev/owner-kind": "run"}}}))
         .unwrap();
-        assert!(created_by(&r1, &theirs, &l));
+        assert!(created_by(&r1, &theirs, &l, &r1.run_id));
         assert!(
-            !created_by(&r1, &theirs, &other),
+            !created_by(&r1, &theirs, &other, &r1.run_id),
             "another manager's object is not this server's"
         );
     }
@@ -4473,6 +4474,7 @@ mod tests {
         let caller = Caller {
             owner: crate::caller::OwnerKind::Run,
             run_id: crate::caller::RunId::parse("r1").unwrap(),
+            launch_id: crate::caller::RunId::parse("r1").unwrap(),
             namespace: Namespace::parse("team-a").unwrap(),
             launched_by: crate::caller::Launcher::parse("alice").unwrap(),
             kube_user: "alice".into(),
@@ -4493,25 +4495,31 @@ mod tests {
             "crucible.dev/run-id": "r1", "crucible.dev/owner-kind": "person"}));
         let kubectl = with(json!({}));
         let managed = Config::default();
-        assert!(controls(&caller, &mine, &managed));
-        assert!(!controls(&caller, &other_run, &managed));
+        assert!(controls(&caller, &mine, &managed, &caller.run_id));
+        assert!(!controls(&caller, &other_run, &managed, &caller.run_id));
         assert!(
-            !controls(&caller, &person_named_r1, &managed),
+            !controls(&caller, &person_named_r1, &managed, &caller.run_id),
             "a person whose subject reads r1 owns nothing of run r1"
         );
-        assert!(!controls(&caller, &kubectl, &managed));
+        assert!(!controls(&caller, &kubectl, &managed, &caller.run_id));
+        let mut sibling = caller.clone();
+        sibling.run_id = crate::caller::RunId::parse("r2").unwrap();
+        assert!(
+            controls(&sibling, &mine, &managed, &sibling.launch_id),
+            "a launch's runs share what the launch created"
+        );
         let rbac = Config {
             ownership: Ownership::Rbac,
             ..Config::default()
         };
-        assert!(controls(&caller, &kubectl, &rbac));
-        assert!(controls(&caller, &other_run, &rbac));
+        assert!(controls(&caller, &kubectl, &rbac, &caller.run_id));
+        assert!(controls(&caller, &other_run, &rbac, &caller.run_id));
         let elsewhere = Config {
             labels: Labels::new("kueue-mcp.example.com"),
             ..Config::default()
         };
         assert!(
-            !controls(&caller, &mine, &elsewhere),
+            !controls(&caller, &mine, &elsewhere, &caller.run_id),
             "labels follow the domain"
         );
     }

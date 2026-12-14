@@ -191,7 +191,7 @@ trust boundaries are the namespaces:
 | Principal | Proves itself with | Shown in tokens as |
 | --- | --- | --- |
 | Person | An upstream SSO login to the controller. The browser session holds it. | `sub` (the login) and `kube_user` |
-| Run | The pod token of its loop pod, at the bind endpoint only | `run_id` (the loop pod name) |
+| Run | The pod token of its loop pod, at the bind endpoint only | `run_id` (the loop pod name) and `launch_id` (the pod of the run that launched it) |
 | Sandbox supervisor | A JWT-SVID from the SPIRE of its cluster | `act.sub` (the SPIFFE ID), `sandbox`, `workdir` |
 
 A run acts as its scope. The subject is `runs.dispatched_by` with `user:` stripped — the person
@@ -217,6 +217,7 @@ with the same key and the same `iss`.
 | `azp` | absent | the client ID | The OAuth client, for example `claude-code` |
 | `scope` | yes | yes | Space-separated scopes |
 | `run_id` | loop pod name | absent | The run. It is the pod name because a run id can be longer than a label value |
+| `launch_id` | the top-level run's loop pod name | absent | The launch: every run it called. Equal to `run_id` when the run is the launch; a server falls back to `run_id` when the claim is absent. `crucible-kueue` scopes an environment to it |
 | `sandbox` | when known | absent | The sandbox name from its `Sandbox` resource |
 | `workdir` | when bound | absent | The workspace path inside the sandbox |
 | `kube_user` | always | always | The Kubernetes identity on the cluster of the audience: `crucible:run:<pod>` for a run, the person's username otherwise |
@@ -312,6 +313,7 @@ Then each server applies its own rules:
 | Caller kind | Runs and people. People only with an access reviewer (`--kube-authz`, which describes people's group source; a run's groups always come from its token) | Runs only |
 | `kube_user` | Required for both kinds. A run's must start with `crucible:`, a person's must not | Not read |
 | `run_id` | Required for runs. A people token with `run_id` is refused | Must equal `--run-id` |
+| `launch_id` | Optional for runs; defaults to `run_id`. A people token with `launch_id` is refused | Not read |
 | `sandbox` | Not read | Required, a label value |
 | `workdir` | Not read | Optional absolute normal path |
 | Per-call scope | `kueue.read` or `kueue.submit` per tool (`crucible-kueue/src/access.rs:52`) | `buildit.read` or `buildit.build` per tool (`buildit/src/mcp.rs:1443`) |
@@ -1607,6 +1609,10 @@ Serving kinds are never tasks. `workload_status` reports their `readiness` inste
 | `managed` (default) | Only objects with `<domain>/managed-by=crucible-kueue`, the caller's `<domain>/run-id` and the caller's kind in `<domain>/owner-kind`, so a person whose subject reads like a run id owns nothing of that run |
 | `rbac` | Any object of a served kind that the access checks allow |
 
+Environments are the exception: their `<domain>/run-id` label holds the launch's pod, so every run
+the launch called resolves the same environment name and may apply into or delete it. Workloads
+inside the guest keep the calling run's id.
+
 `workload_list` takes `filter`: `mine` (default, this run), `managed` (all objects of this
 server), or `all` (every Kueue-queued workload of a served kind). Stop and resume deactivate the
 Kueue Workload for Job, RayJob, LeaderWorkerSet, JobSet and PyTorchJob. For a Deployment or
@@ -1633,6 +1639,7 @@ with a stock OIDC provider:
 | `--user-prefix` | empty | The prefix of the user, as `--oidc-username-prefix` on the API server |
 | `--groups-claim` | `kube_groups` | The groups claim, with `--kube-authz token` |
 | `--run-id-claim` | `run_id` | The run claim of run tokens; empty for none, which is refused with `--run-issuer` |
+| `--launch-id-claim` | `launch_id` | The launch claim of run tokens; empty for the run itself |
 | `--namespace-claim` | `namespace` | The default namespace claim |
 | `--namespaces-claim` | `namespaces` | The claim listing the namespaces a token is confined to; a token without it is confined only by the served namespaces and RBAC |
 | `--queue-verb` | `use` | `use`, or `get` where roles do not grant Kueue's custom verb |

@@ -132,9 +132,10 @@ the image with `--build-arg FEATURES=environments`, and render `crucible deploy 
   picks the pool and the ClusterQueue is the run's own bounded one, so an environment's pods
   count against the same run, workflow and team caps as its other workloads. Lifetimes run from
   15 minutes to 12 hours (default 4); the operator deletes it at expiry.
-- A run's environment is stored as `<name>-<8 hex digits of its run id's digest>`, and every tool
-  takes the plain `name`. One run may hold several under different names, up to
-  `--max-environments-per-run` (default 4). A person's is stored under the name given.
+- A run's environment is stored as `<name>-<8 hex digits of its launch's digest>`, so every run
+  the launch called shares it, and every tool takes the plain `name`. One launch may hold several
+  under different names, up to `--max-environments-per-run` (default 4). A person's is stored
+  under the name given.
 - The sandbox's SPIFFE ID is recorded on the object in the actor annotation, as on workloads.
 - `environment_status` answers the operator's conditions and expiry, and `ready` once the guest
   answers and the backing namespace holds the operator's LocalQueue `default`. Otherwise
@@ -148,7 +149,7 @@ the image with `--build-arg FEATURES=environments`, and render `crucible deploy 
   guest admin kubeconfig leaving `crucible-kueue`. In Python (`crucible_kueue`),
   `with client.environment_kubeconfig(name):` writes a temporary `KUBECONFIG` pointing at this
   proxy for the duration of the block.
-- `environment_delete` deletes one this run created.
+- `environment_delete` deletes one this launch created.
 - `workload_plan`, `workload_submit`, `workload_status`, `workload_logs`, `workload_results`,
   `workload_scale`, `workload_stop`, `workload_resume` and `workload_delete` take `environment`: the object is in the
   guest's `default` namespace and the queue is the environment's. Queue positions and Kueue
@@ -279,6 +280,7 @@ crucible-kueue \
 | `--user-prefix` (`USER_PREFIX`) | empty | Prepended to the user claim's value |
 | `--groups-claim` (`GROUPS_CLAIM`) | `kube_groups` | Claim listing groups, for `--kube-authz token` |
 | `--run-id-claim` (`RUN_ID_CLAIM`) | `run_id` | Claim naming a run in a run issuer's tokens; empty for none |
+| `--launch-id-claim` (`LAUNCH_ID_CLAIM`) | `launch_id` | Claim naming the run's launch; empty for the run itself |
 | `--namespace-claim` (`NAMESPACE_CLAIM`) | `namespace` | Claim naming the default namespace |
 | `--queue-verb` (`QUEUE_VERB`) | `use` | LocalQueue verb submitting needs: `use` or `get` |
 | `--default-active-deadline` (`DEFAULT_ACTIVE_DEADLINE`) | `86400` | Seconds, or `none` |

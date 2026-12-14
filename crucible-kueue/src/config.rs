@@ -21,6 +21,7 @@ pub const QUEUE_LABEL: &str = "kueue.x-k8s.io/queue-name";
 pub const DEFAULT_MANAGER: &str = "crucible-kueue";
 /// Claims the server reads after [`ClaimMap::canonicalize`] has mapped the token's own.
 pub const RUN_ID_CLAIM: &str = "run_id";
+pub const LAUNCH_ID_CLAIM: &str = "launch_id";
 pub const NAMESPACE_CLAIM: &str = "namespace";
 pub const NAMESPACES_CLAIM: &str = "namespaces";
 /// A run token's own pull secrets, each `name=registry`: Secrets its issuer placed in
@@ -324,8 +325,8 @@ impl Hardware {
     }
 }
 
-/// Which token claims name the caller's Kubernetes user, groups, run, default namespace and the
-/// namespaces it is confined to.
+/// Which token claims name the caller's Kubernetes user, groups, run, launch, default namespace
+/// and the namespaces it is confined to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimMap {
     pub user: String,
@@ -334,6 +335,8 @@ pub struct ClaimMap {
     pub groups: String,
     /// `None`: no token names a run; every caller owns its workloads under its subject.
     pub run_id: Option<String>,
+    /// `None`: a run's launch is the run itself.
+    pub launch_id: Option<String>,
     pub namespace: String,
     pub namespaces: String,
 }
@@ -345,6 +348,7 @@ impl Default for ClaimMap {
             user_prefix: String::new(),
             groups: GROUPS_CLAIM.to_string(),
             run_id: Some(RUN_ID_CLAIM.to_string()),
+            launch_id: Some(LAUNCH_ID_CLAIM.to_string()),
             namespace: NAMESPACE_CLAIM.to_string(),
             namespaces: NAMESPACES_CLAIM.to_string(),
         }
@@ -353,8 +357,8 @@ impl Default for ClaimMap {
 
 impl ClaimMap {
     /// Rewrites the principal so the claims the guard, the access reviewer and the tools read
-    /// (`kube_user`, `kube_groups`, `run_id`, `namespace`, `namespaces`) hold what the configured
-    /// claims say.
+    /// (`kube_user`, `kube_groups`, `run_id`, `launch_id`, `namespace`, `namespaces`) hold what
+    /// the configured claims say.
     /// A token cannot set a canonical claim itself unless it is the configured one.
     pub fn canonicalize(&self, principal: &mut Principal) {
         let claims = &mut principal.claims;
@@ -365,6 +369,7 @@ impl ClaimMap {
             .map(|u| format!("{}{u}", self.user_prefix));
         let groups = claims.get(&self.groups).cloned();
         let run = self.run_id.as_ref().and_then(|c| claims.get(c).cloned());
+        let launch = self.launch_id.as_ref().and_then(|c| claims.get(c).cloned());
         let namespace = claims.get(&self.namespace).cloned();
         let namespaces = claims.get(&self.namespaces).cloned();
         let mut set = |key: &str, value: Option<Value>| match value {
@@ -378,6 +383,7 @@ impl ClaimMap {
         set(USER_CLAIM, user.map(Value::String));
         set(GROUPS_CLAIM, groups);
         set(RUN_ID_CLAIM, run);
+        set(LAUNCH_ID_CLAIM, launch);
         set(NAMESPACE_CLAIM, namespace.clone());
         set(NAMESPACES_CLAIM, namespaces);
         principal.namespace = namespace.and_then(|v| v.as_str().map(str::to_string));
@@ -447,7 +453,7 @@ mod tests {
     #[test]
     fn default_claims_leave_a_crucible_token_as_it_was() {
         let claims = json!({"sub": "alice", "kube_user": "alice", "kube_groups": ["ml"],
-            "run_id": "r1", "namespace": "team-a", "scope": "kueue.read"});
+            "run_id": "r1", "launch_id": "r1", "namespace": "team-a", "scope": "kueue.read"});
         let mut p = principal(claims.clone());
         ClaimMap::default().canonicalize(&mut p);
         assert_eq!(Value::Object(p.claims.clone()), claims);
@@ -461,13 +467,14 @@ mod tests {
             user_prefix: "oidc:".into(),
             groups: "groups".into(),
             run_id: None,
+            launch_id: None,
             namespace: "default_namespace".into(),
             namespaces: "allowed_namespaces".into(),
         };
         let mut p = principal(json!({
             "sub": "f3a1", "preferred_username": "alice", "groups": ["ml-team"],
             "kube_user": "admin", "kube_groups": ["cluster-admins"], "run_id": "forged",
-            "namespace": "kube-system", "default_namespace": "team-a",
+            "launch_id": "forged", "namespace": "kube-system", "default_namespace": "team-a",
         }));
         map.canonicalize(&mut p);
         assert_eq!(p.claims["kube_user"], "oidc:alice");
@@ -475,6 +482,10 @@ mod tests {
         assert!(
             !p.claims.contains_key("run_id"),
             "no run claim is configured"
+        );
+        assert!(
+            !p.claims.contains_key("launch_id"),
+            "no launch claim is configured"
         );
         assert_eq!(p.claims["namespace"], "team-a");
         assert_eq!(p.namespace.as_deref(), Some("team-a"));

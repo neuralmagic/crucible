@@ -217,6 +217,9 @@ pub struct BoundRun {
     /// The run pod, which crucible-kueue labels the run's workloads with (a run id can exceed a
     /// label value's 63 characters).
     pub pod_name: String,
+    /// The pod of the run at the top of this run's calling chain; crucible-kueue scopes an
+    /// environment to it, so every run the launch called shares one.
+    pub launch_id: String,
     pub cluster: String,
     /// The principal the run was dispatched for (`user:<login>` for a person, `team:<slug>` when
     /// a team asked for the dispatch).
@@ -247,6 +250,12 @@ pub enum ResolveError {
     Ended { run_id: String, state: WorkPodState },
     #[error("run {0} has no pod")]
     NoPod(String),
+    #[error("reading the launch of run {run_id}")]
+    Launch {
+        run_id: String,
+        #[source]
+        source: sqlx::Error,
+    },
     #[error("reading the sandbox binding")]
     Db(#[from] sqlx::Error),
 }
@@ -280,9 +289,16 @@ pub async fn resolve(pool: &PgPool, sandbox: &SandboxId) -> Result<BoundRun, Res
     if state != WorkPodState::Running {
         return Err(ResolveError::Ended { run_id, state });
     }
+    let launch_id = crate::calls::store::launch_pod(pool, &run_id)
+        .await
+        .map_err(|source| ResolveError::Launch {
+            run_id: run_id.clone(),
+            source,
+        })?;
     Ok(BoundRun {
         run_id,
         pod_name,
+        launch_id,
         cluster,
         dispatched_by,
         owner,
@@ -320,9 +336,16 @@ pub async fn running(pool: &PgPool, run_id: &str) -> Result<BoundRun, ResolveErr
             state,
         });
     }
+    let launch_id = crate::calls::store::launch_pod(pool, run_id)
+        .await
+        .map_err(|source| ResolveError::Launch {
+            run_id: run_id.to_string(),
+            source,
+        })?;
     Ok(BoundRun {
         run_id: run_id.to_string(),
         pod_name,
+        launch_id,
         cluster,
         dispatched_by,
         owner,
@@ -572,12 +595,67 @@ mod tests {
                 (
                     run.run_id.as_str(),
                     run.pod_name.as_str(),
+                    run.launch_id.as_str(),
                     run.cluster.as_str()
                 ),
-                ("run-a", "crucible-run-a", CLUSTER)
+                ("run-a", "crucible-run-a", "crucible-run-a", CLUSTER)
             );
             assert_eq!(run.sandbox_name, Some(format!("ci-{id}")));
             assert_eq!(run.workdir.as_deref(), Some("/sandbox/repo"));
+        }
+    }
+
+    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+    async fn a_called_runs_launch_is_the_pod_at_the_top_of_its_calling_chain(pool: PgPool) {
+        for (pod, run) in [
+            ("crucible-run-root", "run-root"),
+            ("crucible-run-child", "run-child"),
+            ("crucible-run-grand", "run-grand"),
+            ("crucible-run-solo", "run-solo"),
+        ] {
+            running_run(&pool, pod, run, Some("user:alice")).await;
+        }
+        crate::testing::pin_playbook(
+            &pool,
+            crucible_contract::pack_tree::PackTree::from_pairs(&[("crucible.toml", b"")]).unwrap(),
+            &serde_json::json!({"version": 1, "outputs": [], "capabilities": []}),
+        )
+        .await;
+        for (key, run, parent, depth) in [
+            ("playbook:survey:root", "run-root", None, 0),
+            ("playbook:survey:child", "run-child", Some("run-root"), 1),
+            ("playbook:survey:grand", "run-grand", Some("run-child"), 2),
+        ] {
+            crate::testing::launch_playbook(&pool, key).await;
+            sqlx::query("UPDATE runs SET issue = $1 WHERE run_id = $2")
+                .bind(key)
+                .bind(run)
+                .execute(&pool)
+                .await
+                .unwrap();
+            if let Some(parent) = parent {
+                sqlx::query(
+                    "UPDATE playbook_launches SET parent_run = $1, call_depth = $3 WHERE key = $2",
+                )
+                .bind(parent)
+                .bind(key)
+                .bind(depth)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        }
+        for (run, launch) in [
+            ("run-root", "crucible-run-root"),
+            ("run-child", "crucible-run-root"),
+            ("run-grand", "crucible-run-root"),
+            ("run-solo", "crucible-run-solo"),
+        ] {
+            assert_eq!(
+                crate::calls::store::launch_pod(&pool, run).await.unwrap(),
+                launch,
+                "{run}"
+            );
         }
     }
 

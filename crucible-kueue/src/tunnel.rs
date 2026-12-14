@@ -452,6 +452,7 @@ mod tests {
         Caller {
             owner: OwnerKind::Run,
             run_id: RunId::parse("run-42").unwrap(),
+            launch_id: RunId::parse("run-42").unwrap(),
             launched_by: Launcher::parse("alice").unwrap(),
             kube_user: "crucible:run:crucible-loop-42".into(),
             namespace: Namespace::parse("team-a").unwrap(),

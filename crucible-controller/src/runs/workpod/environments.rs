@@ -1,10 +1,11 @@
 //! Teardown and orphan sweep for `crucible-kueue` `LLMWorkloadEnvironment`s across namespaces.
 //!
 //! Run pods create `LLMWorkloadEnvironment` objects in `[kueue] workload_namespaces`, which cannot
-//! carry a cross-namespace `ownerReference` to the run pod. Each run environment carries
+//! carry a cross-namespace `ownerReference` to the run pod. Each launch environment carries
 //! `crucible.dev/managed-by=crucible-kueue`, `crucible.dev/owner-kind=run`, and
-//! `crucible.dev/run-id=<pod>`. Run cancel and collection delete environments for that run
-//! immediately, and [`EnvironmentSweep`] reaps any left behind by a killed pod or missed teardown.
+//! `crucible.dev/run-id=<the launch's pod>`. Run cancel and collection delete environments for a
+//! run only when that run is the launch, and [`EnvironmentSweep`] reaps any left behind by a
+//! killed pod or missed teardown.
 
 use crate::runs::workpod::PodDispatcher;
 use crate::runs::workpod::run_resources::{self, RunResource, RunResourceSweep};
