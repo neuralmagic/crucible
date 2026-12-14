@@ -176,6 +176,11 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref || inputs.tag || github.ref }}
 
+      - name: Verify Fedora checkout
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git rev-parse --verify HEAD
+
       - name: Fedora packages
         run: sh crucible-desktop/linux/deps.sh
 
