@@ -57,7 +57,7 @@ enum Command {
     /// Recurrences: what fires when, and whether each is enabled.
     Schedules(ops::launches::Schedules),
 
-    /// Schedule a registered playbook. Each firing spends against --max-cost.
+    #[command(about = "Schedule a registered playbook. Each firing spends against --max-cost")]
     ScheduleCreate(ops::launches::ScheduleCreate),
 
     /// Fire a schedule now instead of at its next window. Its run advances the cursor.

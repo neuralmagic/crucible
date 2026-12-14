@@ -20,31 +20,37 @@ pub struct Schedules {
 
 #[derive(Debug, Clone, PartialEq, clap::Args)]
 pub struct ScheduleCreate {
-    /// Registered playbook id.
+    #[arg(help = "Registered playbook id")]
     pub playbook: String,
-    /// The params object its schema accepts, as JSON.
-    #[arg(long, default_value = "{}", value_parser = parse_json)]
+    #[arg(long, default_value = "{}", value_parser = parse_json, help = "The params object its schema accepts, as JSON")]
     pub params: Value,
-    /// Dollar ceiling for each firing.
-    #[arg(long)]
+    #[arg(long, help = "Dollar ceiling for each firing")]
     pub max_cost: f64,
-    /// Wall-clock ceiling for each firing, e.g. 30m, 2h.
-    #[arg(long)]
+    #[arg(long, help = "Wall-clock ceiling for each firing, e.g. 30m, 2h")]
     pub max_time: String,
-    /// Five-field cron expression, e.g. '0 6 * * MON-FRI'.
-    #[arg(long)]
+    #[arg(long, help = "Five-field cron expression, e.g. '0 6 * * MON-FRI'")]
     pub cron_expr: String,
-    /// IANA time zone for the cron expression.
-    #[arg(long, default_value = "UTC")]
+    #[arg(
+        long,
+        default_value = "UTC",
+        help = "IANA time zone for the cron expression"
+    )]
     pub tz: String,
-    /// Cluster to dispatch onto. Omit for the controller's default.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Cluster to dispatch onto. Omit for the controller's default"
+    )]
     pub dispatch_target: Option<String>,
-    /// Registered inference provider. Omit to resolve through configured defaults.
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Registered inference provider. Omit to resolve through configured defaults"
+    )]
     pub provider: Option<String>,
-    /// The model to ask that provider for. Needs --provider; omit for its default.
-    #[arg(long, requires = "provider")]
+    #[arg(
+        long,
+        requires = "provider",
+        help = "The model to ask that provider for. Needs --provider; omit for its default"
+    )]
     pub model: Option<String>,
     #[arg(long)]
     pub json: bool,
