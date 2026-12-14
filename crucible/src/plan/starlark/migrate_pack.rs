@@ -444,6 +444,8 @@ mod tests {
     fn ambiguous_and_unused_legacy_helpers_block_the_whole_migration() {
         for source in [
             "def unused():\n    return command\n",
+            "def unused():\n    p = param\n    return p(\"x\")\n",
+            "def unused():\n    c = condition\n    return c.All()\n",
             "def unused():\n    f = report\n    return f(\"r\", destination = {\"kind\": \"slack\"})\n",
             "def unused():\n    t = task\n    return t.Command(\"a\", run = \"true\", max_rounds = 2)\n",
             "def unused():\n    destination = {\"kind\": \"slack\"}\n    return task.Report(\"r\", destination = destination)\n",
@@ -581,5 +583,23 @@ mod tests {
                 .unwrap()
                 .changed()
         );
+    }
+
+    #[test]
+    fn typed_parameters_and_compound_conditions_survive_edition_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        pack(dir.path());
+        let manifest = dir.path().join("crucible.toml");
+        let file = dir.path().join("workflow.star");
+        let source = r#"params = {"attempts": param.Int(default = 3)}
+a = task.Command("a", run = "true", emits = {"ready": "boolean"})
+b = task.Command("b", run = "true", emits = {"ready": "boolean"})
+c = task.Command("c", run = "true", when = condition.All(a.ready, b.ready))
+workflow.Playbook([a, b, c])
+"#;
+        std::fs::write(&file, source).unwrap();
+        prepare(&manifest, &file).unwrap().apply().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+        assert!(!prepare(&manifest, &file).unwrap().changed());
     }
 }
