@@ -40,6 +40,10 @@ on:
         description: 'Existing release tag to build from and upload assets to (empty = smoke only)'
         required: false
         default: ''
+      version:
+        description: 'Package version for build-only validation (for example, 0.10.0)'
+        required: false
+        default: ''
 
 concurrency:
   group: release-${{ github.ref }}
@@ -99,7 +103,7 @@ jobs:
           sh crucible-desktop/js-engine.sh
           rustup target add wasm32-unknown-unknown
           cd crucible-desktop
-          RUSTFLAGS= CARGO="$(command -v cargo)" bash ../vendor/rune/scripts/web-build.sh crucible-playbooks --no-html --out ../crucible-controller/next-dist
+          RUSTFLAGS='' CARGO="$(command -v cargo)" bash ../vendor/rune/scripts/web-build.sh crucible-playbooks --no-html --out ../crucible-controller/next-dist
           cp THIRD-PARTY-NOTICES ../crucible-controller/next-dist/
 
       - name: Build release binaries
@@ -125,7 +129,7 @@ jobs:
         id: pkg
         run: |
           set -euo pipefail
-          tag="${{ inputs.stamp || inputs.tag || github.ref_name }}"
+          tag="${{ inputs.stamp || inputs.tag || inputs.version || github.ref_name }}"
           triple="$(rustc -vV | sed -n 's/^host: //p')"
           name="crucible-${tag}-${triple}"
           mkdir -p dist staging
@@ -250,7 +254,7 @@ jobs:
       - name: Package
         run: |
           set -euo pipefail
-          tag="${{ inputs.stamp || inputs.tag || github.ref_name }}"
+          tag="${{ inputs.stamp || inputs.tag || inputs.version || github.ref_name }}"
           name="Crucible-Playbooks-${tag}-aarch64-apple-darwin"
           mkdir -p dist
           ditto -c -k --keepParent "crucible-desktop/target/release/Crucible Playbooks.app" "dist/${name}.zip"
