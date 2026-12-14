@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::Path;
 
-use starlark_syntax::codemap::{Span, Spanned};
+use starlark_syntax::codemap::Span;
 use starlark_syntax::syntax::AstModule;
 use starlark_syntax::syntax::ast::{
     ArgumentP, AssignTarget, AstArgument, AstAssignTarget, AstExpr, AstLiteral, AstStmt, Expr,
@@ -74,7 +74,6 @@ struct CallSite {
 #[derive(Default)]
 struct Collected {
     shadowed: BTreeSet<String>,
-    routes: BTreeSet<String>,
     calls: Vec<CallSite>,
 }
 
@@ -120,16 +119,6 @@ fn collect_stmt(stmt: &AstStmt, out: &mut Collected) {
         }
         Stmt::Assign(assign) => {
             collect_target(&assign.lhs, out);
-            if let AssignTarget::Identifier(ident) = &assign.lhs.node {
-                let name = ident.node.ident.clone();
-                out.shadowed.insert(name.clone());
-                if let Expr::Call(callee, _) = &assign.rhs.node
-                    && let Some(func) = namespaces::callee(&callee.node)
-                    && namespaces::canonical(&func) == "route"
-                {
-                    out.routes.insert(name);
-                }
-            }
             collect_expr(&assign.rhs, out);
         }
         Stmt::AssignModify(target, _, rhs) => {
@@ -317,22 +306,9 @@ fn str_lit(expr: &AstExpr) -> Option<&str> {
     }
 }
 
-fn dot_receiver(expr: &AstExpr) -> Option<&str> {
-    match &expr.node {
-        Expr::Dot(obj, _) => match &obj.node {
-            Expr::Identifier(id) => Some(id.node.ident.as_str()),
-            _ => dot_receiver(obj),
-        },
-        _ => None,
-    }
-}
-
 struct Site<'a> {
     call: &'a CallSite,
     source: &'a str,
-    routes: &'a BTreeSet<String>,
-    shadowed: &'a BTreeSet<String>,
-    facts: &'a combinators::Facts,
 }
 
 impl<'a> Site<'a> {
@@ -443,7 +419,6 @@ impl<'a> Site<'a> {
             .or_else(|| self.bound())
             .or_else(|| self.when())
             .or_else(|| self.decider())
-            .or_else(|| self.implied_dep())
     }
 
     fn fanout(&self) -> Option<Edit> {
@@ -584,135 +559,6 @@ impl<'a> Site<'a> {
             _ => None,
         }
     }
-
-    fn implied_names(&self) -> Vec<(String, &'static str)> {
-        let mut implied = Vec::new();
-        if let Some((_, over)) = self.arg("over") {
-            let target = match &over.value.node {
-                Expr::Call(callee, _)
-                    if combinators::path(&callee.node).is_some_and(|path| {
-                        self.facts.method(&path, None) == Some(combinators::Method::Each)
-                    }) =>
-                {
-                    match &callee.node {
-                        Expr::Dot(receiver, _) => Some(receiver.as_ref()),
-                        _ => None,
-                    }
-                }
-                Expr::Call(callee, args) if matches!(&callee.node, Expr::Identifier(id) if id.node.ident == "each") => {
-                    args.args.iter().find_map(|a| match &a.node {
-                        ArgumentP::Positional(v) => Some(v),
-                        ArgumentP::Named(k, v) if k.node == "list" => Some(v),
-                        _ => None,
-                    })
-                }
-                _ => Some(&over.value),
-            };
-            if let Some(name) = target.and_then(dot_receiver) {
-                implied.push((name.to_owned(), "over"));
-            }
-        }
-        if let Some((_, keyed)) = self.arg("keyed")
-            && let Expr::List(items) = &keyed.value.node
-        {
-            for item in items {
-                if let Some(name) = dot_receiver(item) {
-                    implied.push((name.to_owned(), "keyed"));
-                }
-            }
-        }
-        if let Some((_, when)) = self.arg("when") {
-            let subject = match &when.value.node {
-                Expr::Call(callee, _) => callee.as_ref(),
-                _ => &when.value,
-            };
-            if let Some(name) = dot_receiver(subject)
-                && self.routes.contains(name)
-            {
-                implied.push((name.to_owned(), "when"));
-            }
-        }
-        if let Some((_, decider)) = self.arg("decider")
-            && let Expr::Call(callee, args) = &decider.value.node
-            && let Some(name) = namespaces::callee(&callee.node)
-            && namespaces::canonical(&name) == "output"
-            && !self.shadowed.contains(namespaces::root(&name))
-        {
-            let task_expr = args.args.iter().find_map(|a| match &a.node {
-                ArgumentP::Positional(v) => Some(v),
-                ArgumentP::Named(k, v) if k.node == "task" => Some(v),
-                _ => None,
-            });
-            if let Some(Spanned {
-                node: Expr::Identifier(id),
-                ..
-            }) = task_expr
-            {
-                implied.push((id.node.ident.clone(), "decider"));
-            }
-        }
-        if let Some((_, questions)) = self.arg("questions")
-            && let Expr::Dict(entries) = &questions.value.node
-        {
-            for (_, q) in entries {
-                if let Expr::Call(callee, args) = &q.node
-                    && let Some(name) = namespaces::callee(&callee.node)
-                    && !self.shadowed.contains(namespaces::root(&name))
-                {
-                    let key = match namespaces::canonical(&name) {
-                        "choice" => "options",
-                        "pick" => "source",
-                        _ => continue,
-                    };
-                    for a in &args.args {
-                        if let ArgumentP::Named(k, v) = &a.node
-                            && k.node == key
-                            && let Some(name) = dot_receiver(v)
-                        {
-                            implied.push((name.to_owned(), "questions"));
-                        }
-                    }
-                }
-            }
-        }
-        implied
-    }
-
-    fn implied_dep(&self) -> Option<Edit> {
-        let (dep_idx, deps) = self.arg("depends_on")?;
-        let Expr::List(entries) = &deps.value.node else {
-            return None;
-        };
-        let implied = self.implied_names();
-        for (pos, entry) in entries.iter().enumerate() {
-            let Expr::Identifier(ident) = &entry.node else {
-                continue;
-            };
-            let name = ident.node.ident.as_str();
-            let Some((_, by)) = implied.iter().find(|(n, _)| n == name) else {
-                continue;
-            };
-            let span = byte_range(entry.span);
-            let edits = if entries.len() == 1 {
-                self.removal(vec![dep_idx])
-            } else if pos + 1 < entries.len() {
-                vec![(
-                    span.start..byte_range(entries[pos + 1].span).start,
-                    String::new(),
-                )]
-            } else {
-                vec![(
-                    byte_range(entries[pos - 1].span).end..span.end,
-                    String::new(),
-                )]
-            };
-            return Some(Edit {
-                title: format!("remove `{name}` from `depends_on` (`{by}` already implies it)"),
-                edits,
-            });
-        }
-        None
-    }
 }
 
 fn next_token(source: &str, start: usize) -> Option<(usize, char)> {
@@ -746,7 +592,6 @@ fn next_edit(source: &str, filename: &Path) -> Result<Option<Edit>, MigrateError
         &dialect(),
     )
     .map_err(parse_error)?;
-    let facts = combinators::Facts::build(&module);
     let mut collected = Collected::default();
     collect_stmt(module.statement(), &mut collected);
     let bindings = crate::plan::starlark::bindings::Bindings::build(&module);
@@ -757,13 +602,7 @@ fn next_edit(source: &str, filename: &Path) -> Result<Option<Edit>, MigrateError
         if !is_dsl_task(&call.callee) || call.shadowed.contains(namespaces::root(&call.written)) {
             continue;
         }
-        let site = Site {
-            call,
-            source,
-            routes: &collected.routes,
-            shadowed: &call.shadowed,
-            facts: &facts,
-        };
+        let site = Site { call, source };
         if let Some(edit) = site.next_edit() {
             return Ok(Some(edit));
         }
@@ -824,7 +663,6 @@ pub fn migrate_namespaced(source: &str, filename: &Path) -> Result<Migration, Mi
         &dialect(),
     )
     .map_err(parse_error)?;
-    let facts = combinators::Facts::build(&module);
     let mut collected = Collected::default();
     collect_stmt(module.statement(), &mut collected);
     let bindings = crate::plan::starlark::bindings::Bindings::build(&module);
@@ -839,9 +677,6 @@ pub fn migrate_namespaced(source: &str, filename: &Path) -> Result<Migration, Mi
         let site = Site {
             call,
             source: &migration.source,
-            routes: &collected.routes,
-            shadowed: &call.shadowed,
-            facts: &facts,
         };
         let workflow_type = if call.callee == "workflow" {
             if call.dynamic {
@@ -1279,9 +1114,6 @@ fn migrate_methods(mut migration: Migration, filename: &Path) -> Result<Migratio
         let site = Site {
             call,
             source: &migration.source,
-            routes: &collected.routes,
-            shadowed: &call.shadowed,
-            facts: &facts,
         };
         if site.text(receiver).contains(['#', '\n', '\r']) {
             continue;
@@ -1387,17 +1219,18 @@ gate = route(
         "go": noul(ask = "go?", drop = ["no", "uncertain"]),
     },
 )
-a = command(name = "a", run = "true", when = gate.area.any_of("x", "y"))
+a = command(name = "a", run = "true", depends_on = [gate], when = gate.area.any_of("x", "y"))
 b = command(
     name = "b",
     run = "true",
+    depends_on = [gate],
     when = gate.area.otherwise(),
 )
-c = command(name = "c", run = "true", when = gate.go.any_of("yes"))
-fan = command(name = "fan", run = "true", over = each(scan.items, max = 4))
+c = command(name = "c", run = "true", depends_on = [gate], when = gate.go.any_of("yes"))
+fan = command(name = "fan", run = "true", depends_on = [scan], over = each(scan.items, max = 4))
 review = evaluate(name = "review", run = "true", depends_on = [author], threshold = at_least(1), revise = send_back(author, rounds = 3))
 ask = route(name = "ask", decider = human(review = "review.md", timeout = "1h"), depends_on = [scan], questions = {"ok": noul(ask = "ok?")})
-src = route(name = "src", decider = output(scan), questions = {"q": noul(ask = "q?")})
+src = route(name = "src", decider = output(scan), depends_on = [scan], questions = {"q": noul(ask = "q?")})
 workflow(type = "playbook", tasks = [scan, author, gate, a, b, c, fan, review, ask, src])
 "#;
 
@@ -1451,6 +1284,42 @@ workflow(type = "playbook", tasks = [scan, author, gate, a, b, c, fan, review, a
     }
 
     #[test]
+    fn inferred_dependencies_keep_their_explicit_order_during_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        let prefix = r#"producer = command("producer", run = "true", emits = {"items": "list", "ok": "boolean"})
+peer = command("peer", run = "true")
+other = command("other", run = "true", emits = {"items": "object"})
+gate = route("gate", decider = output(producer), questions = {"ok": noul(ask = "continue?", drop = ["no", "uncertain"])})
+"#;
+        for consumer in [
+            r#"command("consumer", run = "true", depends_on = [producer, peer], over = each(producer.items, max = 2))"#,
+            r#"command("consumer", run = "true", depends_on = [peer, producer, other], over = each(producer.items, max = 2), keyed = [other.items])"#,
+            r#"command("consumer", run = "true", depends_on = [other, producer, peer], over = each(producer.items, max = 2), keyed = [other.items])"#,
+            r#"command("consumer", run = "true", depends_on = [gate, peer], when = gate.ok)"#,
+            r#"command("consumer", run = "true", depends_on = [peer, gate, other], when = gate.ok)"#,
+            r#"route("consumer", depends_on = [producer, peer], decider = output(producer), questions = {"ok": noul(ask = "continue?")})"#,
+            r#"route("consumer", depends_on = [producer, peer], decider = model(min_confidence = 0.8, files = []), questions = {"selected": choice(ask = "which?", options = producer.items)})"#,
+        ] {
+            let source = format!(
+                "{prefix}consumer = {consumer}\nworkflow(type = \"playbook\", tasks = [producer, peer, other, gate, consumer])\n"
+            );
+            for namespaced in [false, true] {
+                let migrate = if namespaced {
+                    migrate_namespaced_and_verify
+                } else {
+                    migrate_and_verify
+                };
+                let result = migrate(&source, &file, dir.path()).unwrap();
+                assert_eq!(
+                    migrate(&result.source, &file, dir.path()).unwrap().source,
+                    result.source
+                );
+            }
+        }
+    }
+
+    #[test]
     fn migrates_deprecated_arguments_and_verifies_identical_ir() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("review.md"), "launch?\n").unwrap();
@@ -1477,7 +1346,7 @@ workflow(type = "playbook", tasks = [scan, fan])
 "#;
         let result = migrate_and_verify(source, &file, dir.path()).unwrap();
         assert!(result.source.contains("over = each(scan.items, max = 8)"));
-        assert!(!result.source.contains("depends_on"));
+        assert!(result.source.contains("depends_on = [scan]"));
     }
 
     #[test]

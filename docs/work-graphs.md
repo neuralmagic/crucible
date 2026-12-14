@@ -582,3 +582,18 @@ has a single-reviewer shape and a two-reviewer panel shape. The panel runs isola
 concurrently and joins them on a policy gate. The correctness reviewer blocks, and the
 copy-edit reviewer is advisory. It runs at no cost against a stand-in manifest, or against real
 models with the live manifest.
+
+## Migrating to Edition 3
+
+Preview a pack migration with `crucible plan migrate --edition 3 --file workflow.star`.
+Use `--write` to apply the verified changes, or `--check` to detect pending changes without
+writing. Migration preserves explicit dependency order and checks canonical workflow IR
+for each entry point and declared variant before changing files. Pinned libraries retain
+their own source editions.
+
+Edition 1 packs can migrate directly. The command warns that workflow commands and
+evaluate tasks, judge commands, and world hooks will stop inheriting undeclared host
+environment variables. Scripts that depend on inherited credentials, proxy settings, or
+tool configuration may need entries in `[workflow].env`, `[judge].env`, or `[world].env`.
+`NAME` requires a variable at run time; `NAME?` forwards it when present. The warning does
+not block migration, and Edition 3's runtime environment restrictions still apply.

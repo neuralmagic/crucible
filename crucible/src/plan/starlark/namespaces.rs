@@ -892,7 +892,7 @@ workflow(type = "playbook", tasks = [source, model_gate, human_gate])
     }
 
     #[test]
-    fn namespaced_route_helpers_remove_only_implied_dependencies() {
+    fn namespaced_route_helpers_preserve_explicit_dependencies() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("workflow.star");
         for (decider, question, downstream) in [
@@ -922,9 +922,8 @@ workflow(type = "playbook", tasks = [source, model_gate, human_gate])
             );
             let migrated =
                 migrate::migrate_namespaced_and_verify(&source, &file, dir.path()).unwrap();
-            assert!(migrated.changed(), "{source}");
             assert!(
-                !migrated.source.contains("depends_on"),
+                migrated.source.contains("depends_on = [read]"),
                 "{}",
                 migrated.source
             );

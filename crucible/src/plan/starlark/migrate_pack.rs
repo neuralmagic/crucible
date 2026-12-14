@@ -18,8 +18,6 @@ pub enum Target {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("{} uses edition 1; first move to edition 2 and declare the host environment before migrating syntax to edition 3", .path.display())]
-    HostEnvironment { path: PathBuf },
     #[error("{} is a pinned library entry; migrate that library in its own source repository", .file.display())]
     LibraryEntry { file: PathBuf },
     #[error("{} declares dependencies different from crucible.toml; align the pack's dependency declarations before migrating", .path.display())]
@@ -41,6 +39,25 @@ pub enum Error {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Warning {
+    HostEnvironment {
+        variant: Option<variant::VariantName>,
+    },
+}
+
+impl std::fmt::Display for Warning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Self::HostEnvironment {
+            variant: Some(variant),
+        } = self
+        {
+            write!(f, "variant {variant}: ")?;
+        }
+        f.write_str("edition 1 to 3 stops inheriting undeclared host environment variables for workflow commands and evaluate tasks, judge commands, and world hooks; scripts relying on inherited credentials, proxy settings, or tool configuration may break; declare needed variables in [workflow].env, [judge].env, or [world].env (NAME required, NAME? optional); the base environment and engine-provided task variables remain available")
+    }
+}
+
 struct Change {
     path: PathBuf,
     before: Vec<u8>,
@@ -51,9 +68,14 @@ pub struct Migration {
     root: PathBuf,
     digest: TreeDigest,
     changes: Vec<Change>,
+    warnings: Vec<Warning>,
 }
 
 impl Migration {
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
+    }
+
     pub fn files(&self) -> impl Iterator<Item = &Path> {
         self.changes.iter().map(|change| change.path.as_path())
     }
@@ -195,6 +217,7 @@ pub fn prepare(manifest: &Path, file: &Path) -> Result<Migration> {
     let dependencies =
         crate::plan::deps::read_specs(&root).context("reading migration dependency authority")?;
     let mut entries = Vec::new();
+    let mut warnings = Vec::new();
     for variant in &variants {
         let parsed = Manifest::load_variant(&manifest, variant.as_ref())
             .context("validating manifest before migration")?;
@@ -205,10 +228,9 @@ pub fn prepare(manifest: &Path, file: &Path) -> Result<Migration> {
             .into());
         }
         if parsed.edition == Edition::One {
-            return Err(Error::HostEnvironment {
-                path: manifest.clone(),
-            }
-            .into());
+            warnings.push(Warning::HostEnvironment {
+                variant: variant.clone(),
+            });
         }
         let mut entrypoints = BTreeSet::new();
         if variant.is_none()
@@ -393,6 +415,7 @@ pub fn prepare(manifest: &Path, file: &Path) -> Result<Migration> {
         root,
         digest: tree.digest(),
         changes,
+        warnings,
     })
 }
 
@@ -468,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn migrations_refuse_environment_changes_and_concurrent_edits() {
+    fn migrations_refuse_concurrent_edits() {
         let dir = tempfile::tempdir().unwrap();
         pack(dir.path());
         let manifest = dir.path().join("crucible.toml");
@@ -479,19 +502,64 @@ mod tests {
             migration.apply().unwrap_err().downcast_ref::<Error>(),
             Some(Error::Changed { .. })
         ));
-        pack(dir.path());
-        let text = std::fs::read_to_string(&manifest)
-            .unwrap()
-            .replace("edition = 2", "edition = 1");
-        std::fs::write(&manifest, &text).unwrap();
-        assert!(matches!(
-            prepare(&manifest, &file)
-                .err()
+    }
+
+    #[test]
+    fn edition_one_migrates_with_an_environment_warning_without_an_adoption_step() {
+        for edition in ["", "edition = 1\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            pack(dir.path());
+            let manifest = dir.path().join("crucible.toml");
+            let file = dir.path().join("workflow.star");
+            let text = std::fs::read_to_string(&manifest)
                 .unwrap()
-                .downcast_ref::<Error>(),
-            Some(Error::HostEnvironment { .. })
-        ));
-        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), text);
+                .replace("edition = 2 # preserve me\n", edition);
+            std::fs::write(&manifest, &text).unwrap();
+            let migration = prepare(&manifest, &file).unwrap();
+            assert_eq!(
+                migration.warnings(),
+                &[crate::plan::starlark::migrate_pack::Warning::HostEnvironment { variant: None }]
+            );
+            let warning = migration.warnings()[0].to_string();
+            assert!(warning.contains("undeclared host environment"));
+            assert!(warning.contains("[workflow].env"));
+            assert_eq!(std::fs::read_to_string(&manifest).unwrap(), text);
+            migration.apply().unwrap();
+            assert_eq!(
+                crate::manifest::Manifest::load(&manifest).unwrap().edition,
+                crate::manifest::edition::Edition::Three
+            );
+            let second = prepare(&manifest, &file).unwrap();
+            assert!(!second.changed());
+            assert!(second.warnings().is_empty());
+        }
+    }
+
+    #[test]
+    fn edition_one_variants_warn_without_blocking_the_pack_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        pack(dir.path());
+        let manifest = dir.path().join("crucible.toml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(
+            &manifest,
+            format!("{text}\n[variant.legacy]\nedition = 1\n"),
+        )
+        .unwrap();
+        let migration = prepare(&manifest, &dir.path().join("workflow.star")).unwrap();
+        assert_eq!(migration.warnings().len(), 1);
+        assert!(
+            migration.warnings()[0]
+                .to_string()
+                .starts_with("variant legacy:")
+        );
+        migration.apply().unwrap();
+        assert!(
+            prepare(&manifest, &dir.path().join("workflow.star"))
+                .unwrap()
+                .warnings()
+                .is_empty()
+        );
     }
 
     #[test]

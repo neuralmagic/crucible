@@ -142,6 +142,21 @@ pub fn migrate_workflow(file: &Path, options: MigrationOptions) -> Result<()> {
         let manifest = manifest
             .unwrap_or_else(|| crate::plan::starlark::parent_or_cwd(file).join("crucible.toml"));
         let migration = crate::plan::starlark::migrate_pack::prepare(&manifest, file)?;
+        if !migration.warnings().is_empty() {
+            tracing::subscriber::with_default(
+                tracing_subscriber::fmt()
+                    .with_writer(std::io::stderr)
+                    .without_time()
+                    .with_ansi(false)
+                    .with_target(false)
+                    .finish(),
+                || {
+                    for warning in migration.warnings() {
+                        tracing::warn!(manifest = %manifest.display(), reason = %warning, "edition migration warning");
+                    }
+                },
+            );
+        }
         let count = migration.files().count();
         if check && migration.changed() {
             return Err(PendingMigrations {
