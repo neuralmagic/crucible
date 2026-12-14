@@ -150,6 +150,13 @@ struct Cli {
     /// Claim naming a run in a run issuer's tokens; empty for none.
     #[arg(long, env = "CRUCIBLE_KUEUE_RUN_ID_CLAIM", default_value = "run_id")]
     run_id_claim: String,
+    /// Claim naming the run's launch in a run issuer's tokens; empty for the run itself.
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_LAUNCH_ID_CLAIM",
+        default_value = "launch_id"
+    )]
+    launch_id_claim: String,
     /// Claim naming the caller's default namespace.
     #[arg(
         long,
@@ -272,7 +279,7 @@ struct Cli {
         long,
         env = "CRUCIBLE_KUEUE_MAX_ENVIRONMENTS_PER_RUN",
         default_value_t = config::DEFAULT_MAX_ENVIRONMENTS_PER_RUN,
-        help = "The most environments one run may hold at a time"
+        help = "The most environments one launch may hold at a time"
     )]
     max_environments_per_run: usize,
     #[arg(
@@ -362,6 +369,10 @@ impl Cli {
             true => fallback,
             false => given.to_vec(),
         };
+        let run_claim = (!self.run_id_claim.is_empty()).then(|| self.run_id_claim.clone());
+        let launch_claim = run_claim
+            .as_ref()
+            .and_then(|_| (!self.launch_id_claim.is_empty()).then(|| self.launch_id_claim.clone()));
         Ok(Config {
             labels: Labels::new(&self.label_domain).managed_as(self.manager.clone()),
             ownership: self.ownership,
@@ -370,7 +381,8 @@ impl Cli {
                 user: self.user_claim.clone(),
                 user_prefix: self.user_prefix.clone(),
                 groups: self.groups_claim.clone(),
-                run_id: (!self.run_id_claim.is_empty()).then(|| self.run_id_claim.clone()),
+                run_id: run_claim,
+                launch_id: launch_claim,
                 namespace: self.namespace_claim.clone(),
                 namespaces: self.namespaces_claim.clone(),
             },
@@ -844,6 +856,7 @@ mod tests {
         assert_eq!(c.claims.user_prefix, "oidc:");
         assert_eq!(c.claims.groups, "groups");
         assert_eq!(c.claims.run_id, None);
+        assert_eq!(c.claims.launch_id, None);
         assert_eq!(c.queue_verb, QueueVerb::Get);
         assert_eq!(
             c.lifetimes,

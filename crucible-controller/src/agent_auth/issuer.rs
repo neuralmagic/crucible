@@ -886,6 +886,7 @@ impl AgentIssuer {
             "jti": jti,
             "act": {"sub": actor},
             "run_id": grant.run.pod_name,
+            "launch_id": grant.run.launch_id,
             "kube_cluster": grant.run.cluster,
             "scope": scope,
         });
@@ -1446,6 +1447,7 @@ mod tests {
         BoundRun {
             run_id: "playbook_kueue-e2e_01a1-1791474738".into(),
             pod_name: "crucible-run-brave-otter".into(),
+            launch_id: "crucible-run-brave-otter".into(),
             cluster: CLUSTER.into(),
             dispatched_by: dispatched_by.map(str::to_string),
             owner: owner.map(str::to_string),
@@ -1567,6 +1569,7 @@ mod tests {
                 "exp": at + MIN_TOKEN_TTL_SECS,
                 "act": {"sub": format!("{PREFIX}{POD}/sandbox/sbx-1")},
                 "run_id": "crucible-run-brave-otter",
+                "launch_id": "crucible-run-brave-otter",
                 "kube_cluster": "dev",
                 "sandbox": "ci-0123abcd",
                 "workdir": "/sandbox/repo",

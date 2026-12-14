@@ -10,7 +10,8 @@
 
 use crate::caller::{Identity, NameError, Namespace};
 use crate::config::{
-    self, ClaimMap, NAMESPACE_CLAIM, NAMESPACES_CLAIM, PULL_SECRETS_CLAIM, PullSecret, RUN_ID_CLAIM,
+    self, ClaimMap, LAUNCH_ID_CLAIM, NAMESPACE_CLAIM, NAMESPACES_CLAIM, PULL_SECRETS_CLAIM,
+    PullSecret, RUN_ID_CLAIM,
 };
 use crate::namespaces::Namespaces;
 use axum::extract::{Request, State};
@@ -57,6 +58,10 @@ pub enum ClaimError {
     People,
     #[error("a run's token must not come from a people issuer")]
     RunFromPeopleIssuer,
+    #[error("a people token must not name a launch")]
+    LaunchFromPeopleIssuer,
+    #[error("token claim launch_id must be a string")]
+    LaunchId,
     #[error("the token names no Kubernetes user (kube_user) to act as")]
     NoKubeUser,
     #[error("token claim namespaces must be a list of namespace names")]
@@ -69,8 +74,9 @@ impl Identity {
     /// The identity an access token carries, after [`ClaimMap::canonicalize`]; its issuer decides
     /// which kind. Both kinds need `kube_user`. A run's is its `run_id` and its presenter
     /// (`act.sub`) is recorded as the actor; a person's needs `people` and owns its workloads
-    /// under its own subject. A subject or run id that is not a label value is sanitized with a
-    /// hash. `role` and `queues` claims are ignored.
+    /// under its own subject. A run's `launch_id` is the pod at the top of its calling chain, or
+    /// its `run_id` when the token names none; environments are scoped to it. A subject or run id
+    /// that is not a label value is sanitized with a hash. `role` and `queues` claims are ignored.
     pub fn from_principal(principal: &Principal, people: bool) -> Result<Self, ClaimError> {
         let claim = |key: &'static str| {
             principal
@@ -82,6 +88,9 @@ impl Identity {
         let is_person = principal.callers == Callers::People;
         if is_person && principal.claims.contains_key(RUN_ID_CLAIM) {
             return Err(ClaimError::RunFromPeopleIssuer);
+        }
+        if is_person && principal.claims.contains_key(LAUNCH_ID_CLAIM) {
+            return Err(ClaimError::LaunchFromPeopleIssuer);
         }
         if is_person && !people {
             return Err(ClaimError::People);
@@ -119,12 +128,20 @@ impl Identity {
             Some(_) if is_person => Vec::new(),
             Some(_) => return Err(ClaimError::PullSecrets),
         };
-        let (run_id, actor) = match is_person {
-            true => (config::run_id_of(&principal.subject)?, None),
-            false => (
-                config::run_id_of(claim(RUN_ID_CLAIM)?)?,
-                principal.actor_chain.first().cloned(),
-            ),
+        let (run_id, launch_id, actor) = match is_person {
+            true => {
+                let run = config::run_id_of(&principal.subject)?;
+                (run.clone(), run, None)
+            }
+            false => {
+                let run = config::run_id_of(claim(RUN_ID_CLAIM)?)?;
+                let launch = match principal.claims.get(LAUNCH_ID_CLAIM) {
+                    None | Some(Value::Null) => run.clone(),
+                    Some(Value::String(value)) => config::run_id_of(value)?,
+                    Some(_) => return Err(ClaimError::LaunchId),
+                };
+                (run, launch, principal.actor_chain.first().cloned())
+            }
         };
         Ok(Self {
             owner: match is_person {
@@ -132,6 +149,7 @@ impl Identity {
                 false => crate::caller::OwnerKind::Run,
             },
             run_id,
+            launch_id,
             namespace,
             namespaces,
             launched_by: config::launcher_of(&principal.subject)?,
@@ -240,6 +258,25 @@ mod tests {
         assert!(matches!(
             Identity::from_principal(&person(run_shaped), true),
             Err(ClaimError::RunFromPeopleIssuer)
+        ));
+    }
+
+    #[test]
+    fn a_run_token_names_its_launch_and_falls_back_to_its_run() {
+        let mut launched = realm_claims();
+        launched["launch_id"] = json!("crucible-run-launch");
+        let identity = Identity::from_principal(&principal(launched), false).unwrap();
+        assert_eq!(identity.run_id.as_str(), "auth-spike");
+        assert_eq!(identity.launch_id.as_str(), "crucible-run-launch");
+
+        let identity = Identity::from_principal(&principal(realm_claims()), false).unwrap();
+        assert_eq!(identity.launch_id, identity.run_id);
+
+        let mut people = person_claims();
+        people["launch_id"] = json!("auth-spike");
+        assert!(matches!(
+            Identity::from_principal(&person(people), true),
+            Err(ClaimError::LaunchFromPeopleIssuer)
         ));
     }
 
@@ -417,6 +454,7 @@ mod tests {
                 user_prefix: "oidc:".into(),
                 groups: "groups".into(),
                 run_id: None,
+                launch_id: None,
                 namespace: "namespace".into(),
                 namespaces: "namespaces".into(),
             },
@@ -478,6 +516,7 @@ mod tests {
             user_prefix: String::new(),
             groups: "groups".into(),
             run_id: None,
+            launch_id: None,
             namespace: "namespace".into(),
             namespaces: "namespaces".into(),
         };

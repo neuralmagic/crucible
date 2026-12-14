@@ -413,7 +413,9 @@ async fn issue(
     let run = bindings::resolve(&state.pool, &sandbox.id)
         .await
         .map_err(|e| match e {
-            bindings::ResolveError::Db(_) => OAuthError::Server(format!("{e:#}")),
+            bindings::ResolveError::Db(_) | bindings::ResolveError::Launch { .. } => {
+                OAuthError::Server(format!("{e:#}"))
+            }
             e => OAuthError::InvalidGrant(e.to_string()),
         })?;
     if run.cluster != sandbox.cluster {
@@ -512,7 +514,9 @@ async fn issue_task(
     let run = bindings::running(&state.pool, &run_id)
         .await
         .map_err(|e| match e {
-            bindings::ResolveError::Db(_) => OAuthError::Server(format!("{e:#}")),
+            bindings::ResolveError::Db(_) | bindings::ResolveError::Launch { .. } => {
+                OAuthError::Server(format!("{e:#}"))
+            }
             e => OAuthError::InvalidGrant(e.to_string()),
         })?;
     let svid = match (
