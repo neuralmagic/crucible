@@ -1,31 +1,94 @@
 //! The collector container the server adds to a Job whose plan names a results directory, and the
-//! process that runs in it: it waits for the Job's own containers to exit, then writes the
-//! directory's files to its log in the [`crate::results`] format.
+//! process that runs in it: it waits for the Job's own containers to exit, then uploads the
+//! directory's files to the server as its pod, in the [`crate::results`] format.
 
 use crate::config::Config;
 use crate::manifest::{self, ManifestError, Normalized, WorkloadKind};
+use crate::results::Directory;
+use crate::results::store::Store;
 use serde_json::{Map, Value, json};
-use std::io::Write;
+use sha2::{Digest, Sha256};
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 use tokio::signal::unix::{SignalKind, signal};
 
 /// The name of the volume and the container the server adds.
 pub const NAME: &str = "crucible-results";
 
+/// The volume holding the collector's token for the server.
+pub const TOKEN_VOLUME: &str = "crucible-results-token";
+
 /// Where the collector container mounts the directory.
 const MOUNT: &str = "/crucible-results";
 
-pub const DEFAULT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const TOKEN_MOUNT: &str = "/var/run/secrets/crucible-results";
+
+const TOKEN_FILE: &str = "token";
+
+/// The PEM bundle the collector trusts the server's certificate with.
+pub const CA_ENV: &str = "CRUCIBLE_RESULTS_CA";
+
+pub const DEFAULT_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+pub const DEFAULT_UPLOAD_SECONDS: u32 = 600;
+
+/// How long the kubelet gives the collector beyond its upload window before it kills it.
+const GRACE_MARGIN_SECONDS: u32 = 30;
+
+const TOKEN_SECONDS: u32 = 3600;
 
 const POD_SPEC: &str = "/spec/template/spec";
 
-/// The collector this server adds to pods.
+/// The collector this server adds to pods, and where its uploads land.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Collector {
     /// An image holding this server's binary.
     pub image: String,
-    /// The most bytes of files one pod's archive holds.
+    /// The most bytes of files the server takes from one pod.
     pub max_bytes: u64,
+    /// This server's base URL as workload pods reach it.
+    pub url: url::Url,
+    /// The PEM bundle collectors verify the server's certificate with, for an `https` URL.
+    pub ca: Option<String>,
+    /// How long a collector may spend uploading after the Job's containers exit.
+    pub upload_seconds: u32,
+    pub store: Store,
+}
+
+impl Collector {
+    /// Where collectors upload, which is also the audience of their tokens.
+    pub fn upload_url(&self) -> String {
+        format!(
+            "{}{}",
+            self.url.as_str().trim_end_matches('/'),
+            crate::results::upload::PATH
+        )
+    }
+}
+
+#[cfg(test)]
+impl Collector {
+    pub(crate) fn for_test(image: &str, max_bytes: u64) -> Self {
+        Self {
+            image: image.to_string(),
+            max_bytes,
+            url: url::Url::parse("https://crucible-kueue.crucible-system.svc.cluster.local:8850")
+                .unwrap_or_else(|e| panic!("{e}")),
+            ca: None,
+            upload_seconds: DEFAULT_UPLOAD_SECONDS,
+            store: Store::new("/nonexistent/results"),
+        }
+    }
+}
+
+/// What the collector's reserved names refuse, for a volume or container a manifest names.
+pub fn reserved(name: &str) -> Option<&'static str> {
+    match name {
+        NAME => Some("the name crucible-results, which the results collector takes,"),
+        TOKEN_VOLUME => Some("the name crucible-results-token, which the results collector takes,"),
+        _ => None,
+    }
 }
 
 /// A directory in a workload's containers whose files are collected.
@@ -62,16 +125,12 @@ fn taken(path: String, what: &'static str) -> ManifestError {
 }
 
 fn named(list: &[Value], path: &str) -> Result<(), ManifestError> {
-    match list
-        .iter()
-        .position(|v| v.get("name").and_then(Value::as_str) == Some(NAME))
-    {
-        Some(i) => Err(taken(
-            format!("{path}/{i}/name"),
-            "the name crucible-results, which the results collector takes,",
-        )),
-        None => Ok(()),
+    for (i, v) in list.iter().enumerate() {
+        if let Some(what) = v.get("name").and_then(Value::as_str).and_then(reserved) {
+            return Err(taken(format!("{path}/{i}/name"), what));
+        }
     }
+    Ok(())
 }
 
 fn list<'a>(
@@ -98,7 +157,7 @@ fn container(collector: &Collector, run_as: Map<String, Value>) -> Value {
     if let Some(security) = security.as_object_mut() {
         security.extend(run_as);
     }
-    json!({
+    let mut container = json!({
         "name": NAME,
         "image": collector.image,
         "restartPolicy": "Always",
@@ -107,15 +166,37 @@ fn container(collector: &Collector, run_as: Map<String, Value>) -> Value {
             "collect",
             "--dir",
             MOUNT,
-            "--max-bytes",
-            collector.max_bytes.to_string(),
+            "--url",
+            collector.upload_url(),
+            "--token",
+            format!("{TOKEN_MOUNT}/{TOKEN_FILE}"),
+            "--seconds",
+            collector.upload_seconds.to_string(),
         ],
-        "volumeMounts": [{"name": NAME, "mountPath": MOUNT, "readOnly": true}],
+        "volumeMounts": [
+            {"name": NAME, "mountPath": MOUNT, "readOnly": true},
+            {"name": TOKEN_VOLUME, "mountPath": TOKEN_MOUNT, "readOnly": true},
+        ],
         "resources": {
             "requests": {"cpu": "10m", "memory": "32Mi"},
-            "limits": {"cpu": "500m", "memory": "64Mi"},
+            "limits": {"cpu": "1", "memory": "128Mi"},
         },
         "securityContext": security,
+    });
+    if let Some(ca) = &collector.ca {
+        container["env"] = json!([{"name": CA_ENV, "value": ca}]);
+    }
+    container
+}
+
+fn token_volume(collector: &Collector) -> Value {
+    json!({
+        "name": TOKEN_VOLUME,
+        "projected": {"sources": [{"serviceAccountToken": {
+            "audience": collector.upload_url(),
+            "expirationSeconds": TOKEN_SECONDS,
+            "path": TOKEN_FILE,
+        }}]},
     })
 }
 
@@ -148,10 +229,22 @@ impl Normalized {
                 path: POD_SPEC.to_string(),
             })?;
         named(list(spec, "volumes")?, &format!("{POD_SPEC}/volumes"))?;
-        named(
-            list(spec, "initContainers")?,
-            &format!("{POD_SPEC}/initContainers"),
-        )?;
+        for key in ["initContainers", "containers"] {
+            let containers = list(spec, key)?;
+            named(containers, &format!("{POD_SPEC}/{key}"))?;
+            for (i, c) in containers.iter().enumerate() {
+                let mounts = c.get("volumeMounts").and_then(Value::as_array);
+                if let Some(j) = mounts.and_then(|m| {
+                    m.iter()
+                        .position(|m| m.get("name").and_then(Value::as_str) == Some(TOKEN_VOLUME))
+                }) {
+                    return Err(taken(
+                        format!("{POD_SPEC}/{key}/{i}/volumeMounts/{j}/name"),
+                        "a mount of crucible-results-token, the results collector's token,",
+                    ));
+                }
+            }
+        }
         let containers = list(spec, "containers")?;
         named(containers, &format!("{POD_SPEC}/containers"))?;
         let mut run_as = Map::new();
@@ -189,12 +282,26 @@ impl Normalized {
             }
             mounts.push(json!({"name": NAME, "mountPath": dir.as_str()}));
         }
-        list(spec, "volumes")?.push(json!({"name": NAME, "emptyDir": {}}));
+        let volumes = list(spec, "volumes")?;
+        volumes.push(json!({"name": NAME, "emptyDir": {}}));
+        volumes.push(token_volume(collector));
         list(spec, "initContainers")?.push(container(collector, run_as));
         self.server_changes.push(format!(
-            "{POD_SPEC}: added the {NAME} volume at {} and the {NAME} container, which writes the files there to its log when the Job's containers exit",
+            "{POD_SPEC}: added the {NAME} volume at {}, the {NAME} container, which uploads the files there to this server when the Job's containers exit, and the {TOKEN_VOLUME} volume holding its token",
             dir.as_str()
         ));
+        let grace = collector
+            .upload_seconds
+            .saturating_add(GRACE_MARGIN_SECONDS);
+        let set = spec
+            .get("terminationGracePeriodSeconds")
+            .and_then(Value::as_u64);
+        if set.is_none_or(|s| s < u64::from(grace)) {
+            spec.insert("terminationGracePeriodSeconds".into(), json!(grace));
+            self.server_changes.push(format!(
+                "{POD_SPEC}/terminationGracePeriodSeconds: set to {grace}, the collector's upload window and a margin"
+            ));
+        }
         self.server_changes
             .extend(manifest::add_pull_secrets(spec, POD_SPEC, cfg)?);
         self.pod_sets = manifest::pod_sets_of(self.kind, &self.object)?;
@@ -225,18 +332,209 @@ pub fn collects(pod: &k8s_openapi::api::core::v1::Pod) -> bool {
         .is_some_and(|l| l.iter().any(|c| c.name == NAME))
 }
 
+/// Where and how long the collector uploads.
+#[derive(Debug, Clone)]
+pub struct Upload {
+    pub url: String,
+    /// The file the kubelet keeps the pod's token for the server in.
+    pub token: PathBuf,
+    /// PEM certificates to trust the server's with.
+    pub ca: Option<String>,
+    pub window: Duration,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum UploadError {
+    #[error("reading the token {}: {source}", path.display())]
+    Token {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("building the HTTP client: {0}")]
+    Client(#[source] reqwest::Error),
+    #[error("archiving the files: {0}")]
+    Archive(#[source] io::Error),
+    #[error("sending the files: {0}")]
+    Send(#[source] reqwest::Error),
+    #[error("the server answered HTTP {status}: {error}")]
+    Answered { status: u16, error: String },
+    #[error("the server stored an archive with digest {stored}, not the {sent} sent")]
+    Digest { stored: String, sent: String },
+    #[error("the archiver stopped: {0}")]
+    Join(String),
+}
+
+impl UploadError {
+    /// Whether the same upload may succeed if tried again.
+    fn transient(&self) -> bool {
+        match self {
+            Self::Token { .. } | Self::Send(_) | Self::Digest { .. } | Self::Join(_) => true,
+            Self::Answered { status, .. } => *status >= 500 && *status != 507,
+            Self::Client(_) | Self::Archive(_) => false,
+        }
+    }
+}
+
+const CHUNK: usize = 256 * 1024;
+
+/// The archive's bytes in chunks for the request body, and their digest and length.
+struct Chunks {
+    tx: tokio::sync::mpsc::Sender<io::Result<Vec<u8>>>,
+    pending: Vec<u8>,
+    hash: Sha256,
+    bytes: u64,
+}
+
+impl Chunks {
+    fn send(&mut self, chunk: Vec<u8>) -> io::Result<()> {
+        self.tx
+            .blocking_send(Ok(chunk))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the request ended"))
+    }
+}
+
+impl Write for Chunks {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.hash.update(buf);
+        self.bytes += u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        self.pending.extend_from_slice(buf);
+        if self.pending.len() >= CHUNK {
+            let chunk = std::mem::replace(&mut self.pending, Vec::with_capacity(CHUNK));
+            self.send(chunk)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.pending.is_empty() {
+            let chunk = std::mem::take(&mut self.pending);
+            self.send(chunk)?;
+        }
+        Ok(())
+    }
+}
+
+/// What the server stored.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct Receipt {
+    pub files: usize,
+    pub bytes: u64,
+    pub sha256: String,
+    pub archive_bytes: u64,
+}
+
+/// Sends the files under `dir` to the server once.
+pub async fn send(
+    client: &reqwest::Client,
+    dir: &Path,
+    upload: &Upload,
+) -> Result<Receipt, UploadError> {
+    let token = tokio::fs::read_to_string(&upload.token)
+        .await
+        .map_err(|source| UploadError::Token {
+            path: upload.token.clone(),
+            source,
+        })?;
+    let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(8);
+    let dir = dir.to_path_buf();
+    let archiver = tokio::task::spawn_blocking(move || {
+        let walked = Directory::walk(&dir);
+        let mut line = serde_json::to_vec(&walked.manifest)?;
+        line.push(b'\n');
+        let mut chunks = Chunks {
+            tx,
+            pending: Vec::with_capacity(CHUNK),
+            hash: Sha256::new(),
+            bytes: 0,
+        };
+        chunks.send(line)?;
+        let archived = walked.archive(&mut chunks).and_then(|()| chunks.flush());
+        if let Err(e) = archived {
+            let _ = chunks
+                .tx
+                .blocking_send(Err(io::Error::new(e.kind(), e.to_string())));
+            return Err(e);
+        }
+        Ok(hex::encode(chunks.hash.finalize()))
+    });
+    let body = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let sent = client
+        .post(&upload.url)
+        .bearer_auth(token.trim())
+        .header("content-type", "application/octet-stream")
+        .body(reqwest::Body::wrap_stream(body))
+        .send()
+        .await;
+    let digest = match archiver
+        .await
+        .map_err(|e| UploadError::Join(e.to_string()))?
+    {
+        Ok(digest) => Some(digest),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => None,
+        Err(e) => return Err(UploadError::Archive(e)),
+    };
+    let response = sent.map_err(UploadError::Send)?;
+    let status = response.status();
+    let text = response.text().await.map_err(UploadError::Send)?;
+    let answered = |error: String| UploadError::Answered {
+        status: status.as_u16(),
+        error,
+    };
+    if !status.is_success() {
+        let error = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or(text);
+        return Err(answered(error));
+    }
+    let receipt: Receipt = serde_json::from_str(&text)
+        .map_err(|e| answered(format!("an answer that is no receipt: {e}")))?;
+    match digest {
+        Some(sent) if sent == receipt.sha256 => Ok(receipt),
+        sent => Err(UploadError::Digest {
+            stored: receipt.sha256,
+            sent: sent.unwrap_or_default(),
+        }),
+    }
+}
+
 /// Waits for SIGTERM, which the kubelet sends once the pod's own containers have exited, then
-/// writes the files under `dir` to stdout.
-pub async fn collect(dir: PathBuf, max_bytes: u64) -> std::io::Result<()> {
-    let mut term = signal(SignalKind::terminate())?;
+/// uploads the files under `dir`, trying again within the upload window while the failure is
+/// one that may pass.
+pub async fn collect(dir: PathBuf, upload: Upload) -> Result<Receipt, UploadError> {
+    let mut term = signal(SignalKind::terminate()).map_err(UploadError::Archive)?;
     term.recv().await;
-    tokio::task::spawn_blocking(move || {
-        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-        let written = crate::results::write(&dir, max_bytes, &mut out);
-        out.flush()?;
-        written
-    })
-    .await?
+    let deadline = Instant::now() + upload.window;
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_keepalive(Duration::from_secs(30));
+    if let Some(pem) = &upload.ca {
+        for cert in
+            reqwest::Certificate::from_pem_bundle(pem.as_bytes()).map_err(UploadError::Client)?
+        {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    let client = builder.build().map_err(UploadError::Client)?;
+    let mut pause = Duration::from_secs(1);
+    loop {
+        let error = match send(&client, &dir, &upload).await {
+            Ok(receipt) => {
+                tracing::info!(files = receipt.files, bytes = receipt.bytes, sha256 = %receipt.sha256, "results uploaded");
+                return Ok(receipt);
+            }
+            Err(error) => error,
+        };
+        if !error.transient() || Instant::now() + pause >= deadline {
+            return Err(error);
+        }
+        tracing::warn!(%error, retry_in = ?pause, "results upload failed; trying again");
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_secs(30));
+    }
 }
 
 #[cfg(test)]
@@ -248,10 +546,10 @@ mod tests {
 
     fn collecting_cfg() -> Config {
         Config {
-            results: Some(Collector {
-                image: "quay.io/crucible/crucible-kueue:1".into(),
-                max_bytes: 4096,
-            }),
+            results: Some(Collector::for_test(
+                "quay.io/crucible/crucible-kueue:1",
+                4096,
+            )),
             ..Config::default()
         }
     }
@@ -286,25 +584,37 @@ mod tests {
     fn a_job_gets_the_volume_in_its_containers_and_the_collector_as_a_sidecar() {
         let n = planned(bench(), "/work/out/", &collecting_cfg()).unwrap();
         let spec = n.object.pointer(POD_SPEC).unwrap();
+        let upload = "https://crucible-kueue.crucible-system.svc.cluster.local:8850/results/upload";
         assert_eq!(
             spec["volumes"],
-            json!([{"name": "crucible-results", "emptyDir": {}}])
+            json!([
+                {"name": "crucible-results", "emptyDir": {}},
+                {"name": "crucible-results-token", "projected": {"sources": [{"serviceAccountToken": {
+                    "audience": upload, "expirationSeconds": 3600, "path": "token"}}]}},
+            ])
         );
         assert_eq!(
             spec["containers"][0]["volumeMounts"],
             json!([{"name": "crucible-results", "mountPath": "/work/out"}])
         );
+        assert_eq!(spec["terminationGracePeriodSeconds"], 630);
         assert_eq!(
             spec["initContainers"],
             json!([{
                 "name": "crucible-results",
                 "image": "quay.io/crucible/crucible-kueue:1",
                 "restartPolicy": "Always",
-                "command": ["crucible-kueue", "collect", "--dir", "/crucible-results", "--max-bytes", "4096"],
-                "volumeMounts": [{"name": "crucible-results", "mountPath": "/crucible-results", "readOnly": true}],
+                "command": [
+                    "crucible-kueue", "collect", "--dir", "/crucible-results", "--url", upload,
+                    "--token", "/var/run/secrets/crucible-results/token", "--seconds", "600",
+                ],
+                "volumeMounts": [
+                    {"name": "crucible-results", "mountPath": "/crucible-results", "readOnly": true},
+                    {"name": "crucible-results-token", "mountPath": "/var/run/secrets/crucible-results", "readOnly": true},
+                ],
                 "resources": {
                     "requests": {"cpu": "10m", "memory": "32Mi"},
-                    "limits": {"cpu": "500m", "memory": "64Mi"},
+                    "limits": {"cpu": "1", "memory": "128Mi"},
                 },
                 "securityContext": {
                     "allowPrivilegeEscalation": false,
@@ -318,8 +628,47 @@ mod tests {
         assert_eq!(
             n.server_changes,
             [
-                "/spec/template/spec: added the crucible-results volume at /work/out and the crucible-results container, which writes the files there to its log when the Job's containers exit"
+                "/spec/template/spec: added the crucible-results volume at /work/out, the crucible-results container, which uploads the files there to this server when the Job's containers exit, and the crucible-results-token volume holding its token",
+                "/spec/template/spec/terminationGracePeriodSeconds: set to 630, the collector's upload window and a margin",
             ]
+        );
+    }
+
+    #[test]
+    fn a_longer_grace_period_is_kept_and_the_ca_reaches_the_collector() {
+        let mut m = bench();
+        m["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] = json!(3600);
+        let mut cfg = collecting_cfg();
+        if let Some(c) = cfg.results.as_mut() {
+            c.ca = Some("-----BEGIN CERTIFICATE-----".into());
+        }
+        let n = planned(m, "/out", &cfg).unwrap();
+        let spec = n.object.pointer(POD_SPEC).unwrap();
+        assert_eq!(spec["terminationGracePeriodSeconds"], 3600);
+        assert_eq!(n.server_changes.len(), 1, "{:?}", n.server_changes);
+        assert_eq!(
+            spec["initContainers"][0]["env"],
+            json!([{"name": "CRUCIBLE_RESULTS_CA", "value": "-----BEGIN CERTIFICATE-----"}])
+        );
+    }
+
+    #[test]
+    fn a_container_may_not_mount_the_collectors_token() {
+        let mut m = bench();
+        m["spec"]["template"]["spec"]["containers"][0]["volumeMounts"] =
+            json!([{"name": "crucible-results-token", "mountPath": "/steal"}]);
+        let cfg = collecting_cfg();
+        let queue = QueueName::parse("gpu").unwrap();
+        let n = normalize(m, &Caller::for_test(), &queue, &cfg);
+        let refused = match n {
+            Ok(n) => n
+                .collecting(Some(&ResultsDir::parse("/out").unwrap()), &cfg)
+                .unwrap_err(),
+            Err(e) => e,
+        };
+        assert!(
+            refused.to_string().contains("crucible-results-token"),
+            "{refused}"
         );
     }
 
@@ -405,7 +754,10 @@ mod tests {
                 .collect()
         };
         assert_eq!(names("initContainers"), ["setup", "crucible-results"]);
-        assert_eq!(names("volumes"), ["scratch", "crucible-results"]);
+        assert_eq!(
+            names("volumes"),
+            ["scratch", "crucible-results", "crucible-results-token"]
+        );
         assert_eq!(
             spec["containers"][0]["volumeMounts"],
             json!([
@@ -431,9 +783,9 @@ mod tests {
             n.object.pointer(&format!("{POD_SPEC}/imagePullSecrets")),
             Some(&json!([{"name": "quay-pull"}]))
         );
-        assert_eq!(n.server_changes.len(), 2);
+        assert_eq!(n.server_changes.len(), 3);
         assert!(
-            n.server_changes[1].contains("added quay-pull"),
+            n.server_changes[2].contains("added quay-pull"),
             "{:?}",
             n.server_changes
         );

@@ -1799,11 +1799,12 @@ fn check_pod_spec(
 fn check_volume(vol: &Value, path: &str, cfg: &Config) -> Result<(), ManifestError> {
     let lists = &cfg.profile.lists;
     let vol = object_at(vol, path)?;
-    if vol.get("name").and_then(Value::as_str) == Some(crate::collector::NAME) {
-        return Err(forbidden(
-            format!("{path}/name"),
-            "the name crucible-results, which the results collector takes,",
-        ));
+    if let Some(what) = vol
+        .get("name")
+        .and_then(Value::as_str)
+        .and_then(crate::collector::reserved)
+    {
+        return Err(forbidden(format!("{path}/name"), what));
     }
     let mut source_count = 0usize;
     for k in vol.keys().filter(|k| k.as_str() != "name") {
@@ -1897,11 +1898,12 @@ fn check_env_source(
 fn check_container(c: &Value, path: &str, cfg: &Config) -> Result<(), ManifestError> {
     let lists = &cfg.profile.lists;
     let c = object_at(c, path)?;
-    if c.get("name").and_then(Value::as_str) == Some(crate::collector::NAME) {
-        return Err(forbidden(
-            format!("{path}/name"),
-            "the name crucible-results, which the results collector takes,",
-        ));
+    if let Some(what) = c
+        .get("name")
+        .and_then(Value::as_str)
+        .and_then(crate::collector::reserved)
+    {
+        return Err(forbidden(format!("{path}/name"), what));
     }
     only_fields(c, &lists.container, path)?;
     if let Some(env) = c.get("env") {
@@ -4214,5 +4216,10 @@ mod tests {
         vol["spec"]["template"]["spec"]["volumes"] =
             json!([{"name": "crucible-results", "emptyDir": {}}]);
         refused_with(vol, "crucible-results");
+
+        let mut token = job();
+        token["spec"]["template"]["spec"]["volumes"] =
+            json!([{"name": "crucible-results-token", "emptyDir": {}}]);
+        refused_with(token, "crucible-results-token");
     }
 }

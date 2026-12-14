@@ -119,22 +119,37 @@ each page reads and skips the bytes before `offset`.
 `workload_plan` and `workload_submit` take `results`, an absolute directory path in a Job's
 containers. The server mounts an `emptyDir` there in each of them and adds a `crucible-results`
 sidecar (an init container that restarts always, Kubernetes 1.29 and later) running this
-server's image as `crucible-kueue collect`. When the Job's containers exit, passed or failed,
-the kubelet stops the sidecar, which then writes the directory's files to its own log as a
-gzipped tar in base64 with a digest, and exits. Both additions are in the plan's
-`server_changes`, its requests (10m CPU, 32Mi) and its hash. The sidecar runs as the first
-container's `runAsUser` and `runAsGroup` when the manifest sets them. Any other kind is refused.
+server's image as `crucible-kueue collect`, with a projected service account token whose audience
+is the server's upload URL. When the Job's containers exit, passed or failed, the kubelet stops
+the sidecar, which then streams the directory to `<--results-url>/results/upload`: one JSON line
+listing every file, then a gzipped tar of them. It retries within `--results-upload-seconds`
+(default 600), and the pod's `terminationGracePeriodSeconds` is raised to cover that window. The
+additions are in the plan's `server_changes`, its requests (10m CPU, 32Mi) and its hash. The
+sidecar runs as the first container's `runAsUser` and `runAsGroup` when the manifest sets them.
+Any other kind, and any workload in an environment, is refused.
 
-`workload_results` reads that log with the `pods/log` access `workload_logs` uses. It answers
-`state` (`collected`, `pending` until the Job's containers exit, `withheld`, or `failed`) and,
-once collected, `files` (path and bytes) and `unread` (what the sidecar could not read, and
-why), from the Job's newest pod or the one `pod` names. `paths` or `all` add `contents` within
-`max_bytes` (16 KiB by default): UTF-8 files as `text`, others as `base64`; files past the
-budget are in `omitted`. A directory over `--results-max-bytes` or 4096 files is `withheld`:
-listed, not collected. The files are in the pod's log and are deleted with the pod, so read
-them before `finished_retention_seconds` passes, and before `workload_stop` or
-`workload_delete`. A Job that exceeds its `activeDeadlineSeconds` loses its pods and their
-files. `whoami` answers `results_max_bytes`, or null on a server that collects none.
+The server takes an upload only from the pod its token was issued to: a TokenReview against the
+server's audience names the pod, which must be live, carry the collector and belong to a Job
+planned with results in a served namespace. It refuses files totalling more than
+`--results-max-bytes` (default 8 GiB) with HTTP 413, checks the tar against the listing (every
+file, in order, at its size, with no path leaving the directory and nothing after the gzip
+trailer), and stores it on its own volume (`--results-store`) under namespace, Job, Job uid and
+pod. A file the sidecar's user cannot read, or a directory nested more than 64 deep, is listed in
+`unread` with the reason. The store keeps a Job's files until the Job is deleted, by
+`workload_delete` or its `ttlSecondsAfterFinished`; a sweep every five minutes removes those of
+Jobs that are gone or were recreated.
+
+`workload_results` answers `state` (`collected`, `pending` until the Job's containers exit,
+`refused` over the limit, or `failed`) from the Job's newest pod or the one `pod` names, and
+`files` (4096 a page from `files_offset`; `file_count` and `next_files_offset` say what is
+left), `unread`, `total_bytes`, and once collected `sha256`, `archive_bytes` and `download`. It
+needs the `pods/log` access `workload_logs` uses. `paths` or `all` add `contents` within
+`max_bytes` (16 KiB by default, at most 16 MiB): UTF-8 files as `text`, others as `base64`; files
+past the budget are in `omitted`. `GET /results/<namespace>/<job>/<pod>` (the reply's `download`,
+relative to the MCP URL) streams the whole archive with its digest in `x-crucible-sha256`, under
+the same token and access check; the client library's `results()` downloads it to disk, checks
+the digest, then unpacks every file. `whoami` answers `results_max_bytes`, or null on a server
+that collects none.
 
 ## Environments
 

@@ -276,6 +276,17 @@ pub struct KueueCfg {
     pub tunnel_port: Option<u16>,
     #[serde(default)]
     pub tls: bool,
+    /// The size in GiB of the volume that keeps the files Jobs upload from their results
+    /// directories until the Jobs are deleted. Default 100.
+    #[serde(default = "default_results_gib")]
+    pub results_gib: u32,
+    /// The StorageClass of that volume; the cluster's default when unset.
+    #[serde(default)]
+    pub results_storage_class: Option<String>,
+}
+
+fn default_results_gib() -> u32 {
+    100
 }
 
 impl KueueCfg {
@@ -341,6 +352,8 @@ impl KueueCfg {
     pub const TLS_CA_MOUNT_DIR: &str = "/etc/crucible-kueue/ca";
     pub const TLS_CA_CERT_PATH: &str = "/etc/crucible-kueue/ca/ca.crt";
     pub const ENV_CA_CERT: &str = "CRUCIBLE_KUEUE_CA_CERT";
+    pub const RESULTS_CLAIM: &str = "crucible-kueue-results";
+    pub const RESULTS_MOUNT_DIR: &str = "/var/lib/crucible-kueue/results";
 
     /// Whether a server runs on dispatch cluster `cluster`.
     pub fn serves(&self, cluster: &str) -> bool {
@@ -367,8 +380,13 @@ impl KueueCfg {
 
     /// The MCP endpoint URL handed to the loop pod.
     pub fn url(&self) -> String {
+        format!("{}/mcp", self.base_url())
+    }
+
+    /// The Service's base URL, where workload pods upload their results.
+    pub fn base_url(&self) -> String {
         let scheme = if self.tls { "https" } else { "http" };
-        format!("{scheme}://{}:{}/mcp", self.service_host(), Self::PORT)
+        format!("{scheme}://{}:{}", self.service_host(), Self::PORT)
     }
 
     /// Where people's MCP clients reach the server on `cluster`: its `people_urls` entry, else

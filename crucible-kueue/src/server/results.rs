@@ -1,21 +1,40 @@
-//! `workload_results`: the files a Job's containers left in its results directory, read from the
-//! log of the collector container the server added to its pods.
+//! `workload_results` and `GET /results/{namespace}/{job}/{pod}`: the files a Job's pods uploaded
+//! from its results directory, read from the server's results store. The tool lists them and
+//! returns small contents; the route streams one pod's whole archive.
 
 use crate::caller::Caller;
 use crate::collector;
 use crate::kueue::KubeError;
 use crate::manifest::{ManifestError, WorkloadKind};
 use crate::report;
-use crate::results::{Reader, State, log_cap};
-use crate::server::{DEFAULT_LOG_BUDGET, KueueMcp, ToolError};
+use crate::results::store::{JobKey, Outcome, PodName, Store, Stored};
+use crate::results::{Entry, select};
+use crate::server::{Access, DEFAULT_LOG_BUDGET, KueueMcp, ToolError};
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path, Request, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use futures_util::{AsyncBufReadExt, StreamExt};
+use crucible_mcp_auth::access::{AccessCheck, AccessReview, allows};
+use crucible_mcp_auth::principal::Principal;
 use k8s_openapi::api::core::v1::{ContainerStateTerminated, Pod};
-use kube::api::{Api, LogParams};
+use kube::api::DynamicObject;
 use rmcp::schemars;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::Arc;
+use tokio::io::AsyncReadExt;
+
+/// The most bytes of file contents one `workload_results` call returns.
+pub const MAX_CONTENT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The most files one `workload_results` call lists.
+const FILES_PAGE: usize = 4096;
+
+/// The digest header of a downloaded archive: the hex SHA-256 of the gzipped tar.
+pub const SHA256_HEADER: &str = "x-crucible-sha256";
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ResultsArgs {
@@ -41,11 +60,15 @@ pub struct ResultsArgs {
     /// Return the contents of every file.
     #[serde(default)]
     pub all: bool,
-    /// Total bytes of file contents to return (default 16384; at most whoami's
-    /// results_max_bytes). Files past it are named in `omitted`.
+    /// Total bytes of file contents to return (default 16384, at most 16 MiB). Files past it
+    /// are named in `omitted`; the client library's results() downloads every file whole.
     #[serde(default)]
     #[schemars(range(min = 1))]
     pub max_bytes: Option<u64>,
+    /// The first file of the list to return; a list longer than 4096 files says
+    /// `next_files_offset`.
+    #[serde(default)]
+    pub files_offset: Option<usize>,
 }
 
 /// How the collector container of `pod` ended, if it has.
@@ -79,266 +102,382 @@ fn content(path: &str, data: &[u8]) -> Value {
     }
 }
 
-/// The contents of the `wanted` files (every file when `None`) within `budget` bytes, the ones
-/// past it, and the wanted paths the archive does not hold.
-fn select(
-    files: &[(String, Vec<u8>)],
-    wanted: Option<&[String]>,
-    budget: u64,
-) -> (Vec<Value>, Vec<Value>, Vec<String>) {
-    let mut left = budget;
-    let mut contents = Vec::new();
-    let mut omitted = Vec::new();
-    for (path, data) in files {
-        if wanted.is_some_and(|w| !w.contains(path)) {
-            continue;
-        }
-        let bytes = data.len() as u64;
-        match bytes <= left {
-            true => {
-                left -= bytes;
-                contents.push(content(path, data));
-            }
-            false => omitted.push(json!({"path": path, "bytes": bytes})),
-        }
-    }
-    let missing = wanted
-        .unwrap_or_default()
-        .iter()
-        .filter(|w| !files.iter().any(|(path, _)| path == *w))
-        .cloned()
-        .collect();
-    (contents, omitted, missing)
+/// The page of `files` from `offset`, and the offset of the next page when there is one.
+fn page(files: &[Entry], offset: usize) -> (&[Entry], Option<usize>) {
+    let start = offset.min(files.len());
+    let end = start.saturating_add(FILES_PAGE).min(files.len());
+    (&files[start..end], (end < files.len()).then_some(end))
+}
+
+/// Where a pod's archive downloads from, relative to the MCP endpoint's URL.
+fn download_path(key: &JobKey, pod: &PodName) -> String {
+    format!("results/{}/{}/{}", key.namespace(), key.job(), pod.as_str())
+}
+
+fn store_error(what: String) -> impl FnOnce(std::io::Error) -> ToolError {
+    move |source| ToolError::ResultsStore { what, source }
+}
+
+/// A Job planned with results, and its place in the store.
+struct Collected {
+    key: JobKey,
+    store: Store,
 }
 
 impl KueueMcp {
-    pub(crate) async fn results(&self, c: &Caller, args: ResultsArgs) -> Result<Value, ToolError> {
+    async fn collected_job(
+        &self,
+        c: &Caller,
+        kind: WorkloadKind,
+        name: &str,
+    ) -> Result<(Collected, DynamicObject), ToolError> {
         let Some(collector) = &self.config.results else {
             return Err(ManifestError::NoCollector.into());
         };
-        let ns = c.namespace.as_str();
-        let obj = self.get_object(c, args.kind, &args.name).await?;
+        let obj = self.get_object(c, kind, name).await?;
         let object = serde_json::to_value(&obj).map_err(|source| KubeError::Decode {
-            what: format!("{} {}", args.kind.kind(), args.name),
+            what: format!("{} {name}", kind.kind()),
             source,
         })?;
-        if args.kind != WorkloadKind::Job || !planned_with_results(&object) {
+        if kind != WorkloadKind::Job || !planned_with_results(&object) || c.guest.is_some() {
             return Err(ToolError::NoResults {
-                kind: args.kind.kind(),
-                name: args.name,
+                kind: kind.kind(),
+                name: name.to_string(),
             });
         }
+        let uid = obj.metadata.uid.clone().unwrap_or_default();
+        let key =
+            JobKey::new(c.namespace.as_str(), name, &uid).map_err(|e| ToolError::ResultsStore {
+                what: format!("naming the results of Job {name}"),
+                source: std::io::Error::other(e.to_string()),
+            })?;
+        Ok((
+            Collected {
+                key,
+                store: collector.store.clone(),
+            },
+            obj,
+        ))
+    }
+
+    pub(crate) async fn results(&self, c: &Caller, args: ResultsArgs) -> Result<Value, ToolError> {
+        let ns = c.namespace.as_str();
+        let (job, obj) = self.collected_job(c, args.kind, &args.name).await?;
         let mut pods = self.pods_of(c, args.kind, &obj).await?;
         pods.retain(collector::collects);
         pods.sort_by(|a, b| {
             (&b.metadata.creation_timestamp, report::pod_name(a))
                 .cmp(&(&a.metadata.creation_timestamp, report::pod_name(b)))
         });
-        let pod = match &args.pod {
-            None => pods.first(),
-            Some(want) => Some(
-                pods.iter()
-                    .find(|p| report::pod_name(p) == want)
-                    .ok_or_else(|| ToolError::NotFound {
-                        kind: "Pod",
-                        name: want.clone(),
-                        namespace: ns.to_string(),
-                    })?,
-            ),
-        };
-        let Some(pod) = pod else {
-            return Ok(json!({
-                "state": "pending",
-                "note": "the Job has no pod: it has not started, or its pods were deleted and their files with them",
-            }));
-        };
-        let name = report::pod_name(pod);
-        let others: Vec<&str> = pods
+        let stored_pods = job.store.pods(&job.key).await.map_err(store_error(format!(
+            "listing the results of Job {}",
+            args.name
+        )))?;
+        let mut names: Vec<String> = pods
             .iter()
-            .map(report::pod_name)
-            .filter(|other| *other != name)
+            .map(|p| report::pod_name(p).to_string())
             .collect();
-        let mut body = json!({
-            "pod": name,
-            "phase": report::pod_state(pod),
-            "other_pods": others,
-        });
-        let Some(exit) = ended(pod) else {
-            body["state"] = json!("pending");
-            body["note"] = json!("the files are collected when the Job's containers exit");
+        for stored in &stored_pods {
+            if !names.iter().any(|n| n == stored.as_str()) {
+                names.push(stored.as_str().to_string());
+            }
+        }
+        let name = match &args.pod {
+            Some(want) if names.contains(want) => want.clone(),
+            Some(want) => {
+                return Err(ToolError::NotFound {
+                    kind: "Pod",
+                    name: want.clone(),
+                    namespace: ns.to_string(),
+                });
+            }
+            None => match names.first() {
+                Some(first) => first.clone(),
+                None => {
+                    return Ok(json!({
+                        "state": "pending",
+                        "note": "the Job has no pod yet, and none of its pods uploaded files",
+                    }));
+                }
+            },
+        };
+        let live = pods.iter().find(|p| report::pod_name(p) == name);
+        let others: Vec<&String> = names.iter().filter(|n| **n != name).collect();
+        let mut body = json!({"pod": name, "other_pods": others});
+        if let Some(pod) = live {
+            body["phase"] = json!(report::pod_state(pod));
+        }
+        let pod_name = PodName::parse(&name).map_err(|e| ToolError::ResultsStore {
+            what: format!("naming the results of pod {name}"),
+            source: std::io::Error::other(e.to_string()),
+        })?;
+        let stored = job
+            .store
+            .read(&job.key, &pod_name)
+            .await
+            .map_err(store_error(format!("reading the results of pod {name}")))?;
+        let Some(stored) = stored else {
+            let exit = live.and_then(ended).map(|t| t.exit_code);
+            match exit {
+                None => {
+                    body["state"] = json!("pending");
+                    body["note"] = json!("the files are uploaded when the Job's containers exit");
+                }
+                Some(code) => {
+                    body["state"] = json!("failed");
+                    body["error"] = json!(format!(
+                        "the collector exited {code} and the server holds no files from it; workload_logs with container crucible-results says why"
+                    ));
+                }
+            }
             return Ok(body);
         };
+        self.describe(&job, &pod_name, stored, &args, body).await
+    }
 
+    async fn describe(
+        &self,
+        job: &Collected,
+        pod: &PodName,
+        stored: Stored,
+        args: &ResultsArgs,
+        mut body: Value,
+    ) -> Result<Value, ToolError> {
+        let manifest = &stored.manifest;
+        let (files, next) = page(&manifest.files, args.files_offset.unwrap_or(0));
+        body["files"] = json!(files);
+        body["file_count"] = json!(manifest.files.len());
+        if let Some(next) = next {
+            body["next_files_offset"] = json!(next);
+        }
+        body["unread"] = json!(manifest.unread);
+        body["total_bytes"] = json!(manifest.bytes());
+        body["stored_at"] = json!(stored.stored_at);
+        let (sha256, archive_bytes) = match &stored.outcome {
+            Outcome::Refused { reason } => {
+                body["state"] = json!("refused");
+                body["note"] = json!(reason);
+                return Ok(body);
+            }
+            Outcome::Failed { error } => {
+                body["state"] = json!("failed");
+                body["error"] = json!(error);
+                return Ok(body);
+            }
+            Outcome::Collected {
+                sha256,
+                archive_bytes,
+            } => (sha256, archive_bytes),
+        };
+        body["state"] = json!("collected");
+        body["sha256"] = json!(sha256);
+        body["archive_bytes"] = json!(archive_bytes);
+        body["download"] = json!(download_path(&job.key, pod));
         let wanted = match (args.all, args.paths.is_empty()) {
-            (true, _) => Some(None),
-            (false, false) => Some(Some(args.paths.as_slice())),
-            (false, true) => None,
+            (true, _) => None,
+            (false, false) => Some(args.paths.clone()),
+            (false, true) => return Ok(body),
         };
-        let read_all = wanted.is_some() || exit.exit_code != 0;
-        let lp = LogParams {
-            container: Some(collector::NAME.to_string()),
-            limit_bytes: i64::try_from(log_cap(collector.max_bytes)).ok(),
-            ..LogParams::default()
-        };
-        let api: Api<Pod> = Api::namespaced(self.objects(c), ns);
-        let timeout = std::time::Duration::from_secs(crate::server::MAX_WAIT_SECONDS);
-        let mut reader = Reader::new(collector.max_bytes);
-        let mut damage = None;
-        let streamed = tokio::time::timeout(timeout, async {
-            let stream = api.log_stream(name, &lp).await.map_err(|source| {
-                KubeError::api("read the results of", name.to_string(), source)
-            })?;
-            let mut lines = stream.lines();
-            while let Some(line) = lines.next().await {
-                let read = match line {
-                    Ok(line) => reader.line(&line).map_err(|e| e.to_string()),
-                    Err(e) => Err(format!("reading the collector's log: {e}")),
-                };
-                if let Err(e) = read {
-                    damage = Some(e);
-                    break;
-                }
-                if reader.ended() || (!read_all && reader.listed()) {
-                    break;
-                }
-            }
-            Ok::<(), ToolError>(())
+        let budget = args
+            .max_bytes
+            .unwrap_or(DEFAULT_LOG_BUDGET as u64)
+            .min(MAX_CONTENT_BYTES);
+        let path = job.store.archive(&job.key, pod);
+        let chosen = wanted.clone();
+        let selected = tokio::task::spawn_blocking(move || {
+            let file = std::fs::File::open(&path)?;
+            select(file, chosen.as_deref(), budget).map_err(std::io::Error::other)
         })
-        .await;
-        match streamed {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(_) => damage = Some("timed out reading the collector's log".to_string()),
-        }
-
-        body["files"] = json!(reader.files);
-        body["unread"] = json!(reader.unread);
-        body["total_bytes"] = json!(
-            reader
-                .files
-                .iter()
-                .map(|f| f.bytes)
-                .fold(0u64, u64::saturating_add)
-        );
-        let failed = |body: &mut Value, error: String| {
-            body["state"] = json!("failed");
-            body["error"] = json!(error);
-        };
-        let state = reader.state.clone();
-        match (state, damage) {
-            (_, Some(error)) => failed(&mut body, error),
-            (State::Withheld(reason), _) => {
-                body["state"] = json!("withheld");
-                body["note"] = json!(format!(
-                    "{reason}; push what is larger to a registry and pass on its location"
-                ));
-            }
-            (State::Failed(error), _) => {
-                failed(&mut body, format!("the collector stopped: {error}"))
-            }
-            (State::Listing, _) => failed(
-                &mut body,
-                format!(
-                    "the collector exited {} before it listed the directory",
-                    exit.exit_code
-                ),
-            ),
-            (State::Archive, _) if read_all => failed(
-                &mut body,
-                format!(
-                    "the collector exited {} before it finished the archive",
-                    exit.exit_code
-                ),
-            ),
-            (State::Archive | State::Complete, _) => {
-                body["state"] = json!("collected");
-                if let Some(wanted) = wanted {
-                    let unpacked = tokio::task::spawn_blocking(move || reader.unpack())
-                        .await
-                        .map_err(|e| {
-                            ToolError::Kube(KubeError::Decode {
-                                what: format!("the results of {name}"),
-                                source: serde_json::Error::io(std::io::Error::other(e.to_string())),
-                            })
-                        })?;
-                    match unpacked {
-                        Err(e) => failed(&mut body, e.to_string()),
-                        Ok(files) => {
-                            let budget = args
-                                .max_bytes
-                                .unwrap_or(DEFAULT_LOG_BUDGET as u64)
-                                .min(collector.max_bytes);
-                            let (contents, omitted, missing) = select(&files, wanted, budget);
-                            body["budget_bytes"] = json!(budget);
-                            body["truncated"] = json!(!omitted.is_empty());
-                            body["contents"] = json!(contents);
-                            body["omitted"] = json!(omitted);
-                            body["missing"] = json!(missing);
-                        }
-                    }
-                }
-            }
-        }
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))
+        .and_then(|r| r)
+        .map_err(store_error(format!(
+            "reading the archive of pod {}",
+            pod.as_str()
+        )))?;
+        let missing: Vec<&String> = wanted
+            .iter()
+            .flatten()
+            .filter(|w| !manifest.files.iter().any(|f| &f.path == *w))
+            .collect();
+        body["budget_bytes"] = json!(budget);
+        body["truncated"] = json!(!selected.omitted.is_empty());
+        body["contents"] = selected
+            .contents
+            .iter()
+            .map(|(path, data)| content(path, data))
+            .collect();
+        body["omitted"] = json!(selected.omitted);
+        body["missing"] = json!(missing);
         Ok(body)
     }
+}
+
+/// What the download route needs.
+#[derive(Clone)]
+pub struct Downloads {
+    pub mcp: Arc<KueueMcp>,
+    pub reviewer: Option<Arc<dyn AccessReview>>,
+}
+
+pub fn download_router(state: Downloads) -> Router {
+    Router::new()
+        .route(
+            "/results/{namespace}/{job}/{pod}",
+            axum::routing::get(download),
+        )
+        .with_state(state)
+}
+
+fn refused(status: StatusCode, error: impl Into<String>) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        json!({"error": error.into()}).to_string(),
+    )
+        .into_response()
+}
+
+fn tool_refusal(err: ToolError) -> Response {
+    let status = match err.status() {
+        "not_found" => StatusCode::NOT_FOUND,
+        "refused" => StatusCode::FORBIDDEN,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    refused(status, err.to_string())
+}
+
+const SCOPE_READ: &str = "kueue.read";
+
+async fn download(
+    State(state): State<Downloads>,
+    Path((namespace, job, pod)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let (parts, _) = req.into_parts();
+    let Some(principal) = parts.extensions.get::<Principal>() else {
+        return refused(StatusCode::UNAUTHORIZED, "missing authenticated caller");
+    };
+    if !principal.scopes.contains(SCOPE_READ) {
+        return refused(
+            StatusCode::FORBIDDEN,
+            format!("missing required scope {SCOPE_READ}"),
+        );
+    }
+    if let Some(reviewer) = &state.reviewer {
+        let check = AccessCheck {
+            tool: "workload_results".to_string(),
+            rule: "pod-logs".to_string(),
+            message: "you may not read pod logs in this namespace".to_string(),
+            group: String::new(),
+            resource: "pods".to_string(),
+            subresource: "log".to_string(),
+            verb: "get".to_string(),
+            or_verbs: Vec::new(),
+            namespace: namespace.clone(),
+            name: String::new(),
+        };
+        match allows(reviewer.as_ref(), principal, &check).await {
+            Ok(true) => {}
+            Ok(false) => return refused(StatusCode::FORBIDDEN, check.message),
+            Err(error) => {
+                tracing::warn!(%error, "results download access review failed");
+                return refused(StatusCode::FORBIDDEN, "access check could not be completed");
+            }
+        }
+    }
+    let c = match state
+        .mcp
+        .resolve(&parts, Some(&namespace), None, Access::Read)
+        .await
+    {
+        Ok(c) => c,
+        Err(err) => return tool_refusal(err),
+    };
+    let (collected, _) = match state.mcp.collected_job(&c, WorkloadKind::Job, &job).await {
+        Ok(found) => found,
+        Err(err) => return tool_refusal(err),
+    };
+    let Ok(pod) = PodName::parse(&pod) else {
+        return refused(StatusCode::NOT_FOUND, format!("{pod:?} names no pod"));
+    };
+    let stored = match collected.store.read(&collected.key, &pod).await {
+        Ok(Some(stored)) => stored,
+        Ok(None) => {
+            return refused(
+                StatusCode::NOT_FOUND,
+                format!("pod {} of Job {job} uploaded no files", pod.as_str()),
+            );
+        }
+        Err(error) => return refused(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let (sha256, archive_bytes) = match &stored.outcome {
+        Outcome::Collected {
+            sha256,
+            archive_bytes,
+        } => (sha256.clone(), *archive_bytes),
+        Outcome::Refused { reason } => return refused(StatusCode::CONFLICT, reason.clone()),
+        Outcome::Failed { error } => return refused(StatusCode::CONFLICT, error.clone()),
+    };
+    let file = match tokio::fs::File::open(collected.store.archive(&collected.key, &pod)).await {
+        Ok(file) => file,
+        Err(error) => return refused(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let chunks = futures_util::stream::unfold(Some(file), |file| async move {
+        let mut file = file?;
+        let mut buf = vec![0u8; 256 * 1024];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<_, std::io::Error>(buf), Some(file)))
+            }
+            Err(e) => Some((Err(e), None)),
+        }
+    });
+    tracing::info!(namespace = %namespace, job = %job, pod = pod.as_str(), archive_bytes, "results downloaded");
+    (
+        [
+            (header::CONTENT_TYPE, "application/gzip".to_string()),
+            (header::CONTENT_LENGTH, archive_bytes.to_string()),
+            (header::HeaderName::from_static(SHA256_HEADER), sha256),
+        ],
+        Body::from_stream(chunks),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
 mod tests {
     use crate::server::results::*;
 
-    fn files() -> Vec<(String, Vec<u8>)> {
-        vec![
-            ("a.json".to_string(), br#"{"p50":1}"#.to_vec()),
-            ("b.bin".to_string(), vec![0xff, 0xfe, 0x00]),
-            ("c.txt".to_string(), b"hello".to_vec()),
-        ]
-    }
-
     #[test]
     fn text_comes_back_as_text_and_anything_else_as_base64() {
-        let (contents, omitted, missing) = select(&files(), None, 1024);
         assert_eq!(
-            contents,
-            [
-                json!({"path": "a.json", "bytes": 9, "text": "{\"p50\":1}"}),
-                json!({"path": "b.bin", "bytes": 3, "base64": "//4A"}),
-                json!({"path": "c.txt", "bytes": 5, "text": "hello"}),
-            ]
+            content("a.json", br#"{"p50":1}"#),
+            json!({"path": "a.json", "bytes": 9, "text": "{\"p50\":1}"})
         );
-        assert!(omitted.is_empty() && missing.is_empty());
+        assert_eq!(
+            content("b.bin", &[0xff, 0xfe, 0x00]),
+            json!({"path": "b.bin", "bytes": 3, "base64": "//4A"})
+        );
     }
 
     #[test]
-    fn a_file_past_the_budget_is_named_and_not_returned() {
-        let (contents, omitted, _) = select(&files(), None, 9);
-        assert_eq!(contents.len(), 1);
-        assert_eq!(contents[0]["path"], "a.json");
-        assert_eq!(
-            omitted,
-            [
-                json!({"path": "b.bin", "bytes": 3}),
-                json!({"path": "c.txt", "bytes": 5})
-            ]
-        );
-        let (contents, omitted, _) = select(&files(), None, 13);
-        assert_eq!(
-            contents.iter().map(|c| &c["path"]).collect::<Vec<_>>(),
-            ["a.json", "b.bin"]
-        );
-        assert_eq!(omitted, [json!({"path": "c.txt", "bytes": 5})]);
-    }
-
-    #[test]
-    fn only_the_named_paths_are_returned_and_unknown_ones_are_missing() {
-        let wanted = ["c.txt".to_string(), "nope".to_string()];
-        let (contents, omitted, missing) = select(&files(), Some(&wanted), 1024);
-        assert_eq!(
-            contents,
-            [json!({"path": "c.txt", "bytes": 5, "text": "hello"})]
-        );
-        assert!(omitted.is_empty());
-        assert_eq!(missing, ["nope"]);
+    fn a_long_list_comes_in_pages() {
+        let files: Vec<Entry> = (0..FILES_PAGE + 3)
+            .map(|i| Entry {
+                path: format!("f{i}"),
+                bytes: 1,
+            })
+            .collect();
+        let (first, next) = page(&files, 0);
+        assert_eq!(first.len(), FILES_PAGE);
+        assert_eq!(next, Some(FILES_PAGE));
+        let (rest, next) = page(&files, FILES_PAGE);
+        assert_eq!(rest.len(), 3);
+        assert_eq!(next, None);
+        assert!(page(&files, usize::MAX).0.is_empty());
     }
 
     #[test]

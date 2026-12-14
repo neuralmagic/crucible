@@ -20,7 +20,7 @@ description: {{ description }}
 - **Default batch lifetimes:**{% if active_deadline_seconds is not none %} `activeDeadlineSeconds={{ active_deadline_seconds }}`{% endif %}{% if ttl_seconds_after_finished is not none %} `ttlSecondsAfterFinished={{ ttl_seconds_after_finished }}`{% endif %} (manifest overrides allowed; read outcome, logs, and results before TTL expiry)
 {%- endif %}
 {%- if results_max_bytes is not none %}
-- **Results collection:** enabled (up to {{ results_max_bytes }} bytes per pod; pass `results` directory on `workload_plan`/`workload_submit`, then fetch via `workload_results` after completion)
+- **Results collection:** enabled (up to {{ results_max_bytes }} bytes per pod; pass `results` directory on `workload_plan`/`workload_submit`, then list via `workload_results` and download every file with the client's `results()` after completion; kept until the Job is deleted)
 {%- else %}
 - **Results collection:** disabled (output comes from logs only)
 {%- endif %}

@@ -35,6 +35,7 @@ k8s-openapi.workspace = true
 kube = { workspace = true, features = ["client", "openssl-tls"] }
 kube_quantity = "0.9"
 openssl = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream"] }
 rmcp = { workspace = true, features = ["server", "macros", "transport-streamable-http-server"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -52,7 +53,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 [dev-dependencies]
 crucible-kueue-client = { path = "../crucible-kueue-client" }
 tempfile = "3"
-reqwest = { version = "0.13", default-features = false, features = ["json", "form", "native-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "native-tls", "stream"] }
 crucible-mcp-auth = { path = "../crucible-mcp-auth", features = ["e2e"] }
 tower = { version = "0.5", features = ["util"] }
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }

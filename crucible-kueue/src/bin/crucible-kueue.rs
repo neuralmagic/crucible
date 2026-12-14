@@ -7,6 +7,7 @@ use crucible_kueue::config::{
     self, ClaimMap, Config, Hardware, Labels, Lifetimes, Ownership, PullSecret, QueueVerb,
 };
 use crucible_kueue::profile::Profile;
+use crucible_kueue::results::store::Store;
 use crucible_kueue::tunnel::{self, ExposeMode, TunnelBackend, TunnelConfig};
 use crucible_mcp_auth::policy::ToolPolicy;
 use crucible_mcp_auth::server::{JwksTls, TrustedIssuer};
@@ -242,17 +243,40 @@ struct Cli {
     )]
     accelerator_driver_labels: Vec<String>,
     /// An image holding this binary. The server runs it as `collect` beside a Job planned with
-    /// `results`, and workload_results reads the files it writes. Unset, `results` is refused.
-    #[arg(long, env = "CRUCIBLE_KUEUE_RESULTS_IMAGE")]
+    /// `results`; it uploads the files to `--results-url`. Unset, `results` is refused.
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_RESULTS_IMAGE",
+        requires_all = ["results_url", "results_store"]
+    )]
     results_image: Option<String>,
-    /// The most bytes of files collected from one pod; past it the files are listed and not
-    /// collected.
+    /// This server's base URL as workload pods reach it, e.g. its Service URL. Collectors upload
+    /// to `<url>/results/upload` with a token bound to that address.
+    #[arg(long, env = "CRUCIBLE_KUEUE_RESULTS_URL")]
+    results_url: Option<url::Url>,
+    /// PEM bundle collectors verify this server's certificate with, for an `https` results URL.
+    #[arg(long, env = "CRUCIBLE_KUEUE_RESULTS_CA")]
+    results_ca: Option<PathBuf>,
+    /// The directory, on a persistent volume, where uploaded results are kept until their Job is
+    /// deleted.
+    #[arg(long, env = "CRUCIBLE_KUEUE_RESULTS_STORE")]
+    results_store: Option<PathBuf>,
+    /// The most bytes of files the server takes from one pod; an upload over it is refused and
+    /// workload_results says so.
     #[arg(
         long,
         env = "CRUCIBLE_KUEUE_RESULTS_MAX_BYTES",
         default_value_t = collector::DEFAULT_MAX_BYTES
     )]
     results_max_bytes: u64,
+    /// Seconds a collector may spend uploading after its Job's containers exit; a pod's
+    /// terminationGracePeriodSeconds is raised to cover it.
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_RESULTS_UPLOAD_SECONDS",
+        default_value_t = collector::DEFAULT_UPLOAD_SECONDS
+    )]
+    results_upload_seconds: u32,
     #[arg(
         long,
         env = "CRUCIBLE_KUEUE_CONCURRENCY_POLICY",
@@ -305,14 +329,20 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
-    /// Run in a workload's pod: wait for SIGTERM, then write the files under a directory to
-    /// stdout for workload_results to read.
+    /// Run in a workload's pod: wait for SIGTERM, then upload the files under a directory to the
+    /// server.
     Collect {
         #[arg(long)]
         dir: PathBuf,
-        /// Write the files' names and sizes alone when they total more than this.
+        /// The server's upload endpoint.
         #[arg(long)]
-        max_bytes: u64,
+        url: String,
+        /// The file holding the pod's token for the server.
+        #[arg(long)]
+        token: PathBuf,
+        /// Seconds to keep trying after SIGTERM.
+        #[arg(long)]
+        seconds: u32,
     },
     #[command(
         about = "Run in an exposed workload's pod: terminate SPIRE mTLS from the owning run and forward to local exposed ports"
@@ -393,10 +423,24 @@ impl Cli {
             run_pull_secret_namespace: self.run_pull_secrets_namespace.clone(),
             storage_classes: self.storage_classes.iter().cloned().collect(),
             cluster_domain: self.cluster_domain.clone(),
-            results: self.results_image.clone().map(|image| Collector {
-                image,
-                max_bytes: self.results_max_bytes,
-            }),
+            results: match (&self.results_image, &self.results_url, &self.results_store) {
+                (Some(image), Some(url), Some(store)) => Some(Collector {
+                    image: image.clone(),
+                    max_bytes: self.results_max_bytes,
+                    url: url.clone(),
+                    ca: self
+                        .results_ca
+                        .as_ref()
+                        .map(|path| {
+                            std::fs::read_to_string(path)
+                                .with_context(|| format!("reading {}", path.display()))
+                        })
+                        .transpose()?,
+                    upload_seconds: self.results_upload_seconds,
+                    store: Store::new(store.clone()),
+                }),
+                _ => None,
+            },
             expose_mode: self.expose_mode,
             tunnel: self
                 .expose_mode
@@ -435,10 +479,33 @@ enum KubeAuthz {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    if let Some(Command::Collect { dir, max_bytes }) = &cli.command {
-        return collector::collect(dir.clone(), *max_bytes)
+    if let Some(Command::Collect {
+        dir,
+        url,
+        token,
+        seconds,
+    }) = &cli.command
+    {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "info".into()),
+            )
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .init();
+        let upload = collector::Upload {
+            url: url.clone(),
+            token: token.clone(),
+            ca: std::env::var(collector::CA_ENV)
+                .ok()
+                .filter(|pem| !pem.trim().is_empty()),
+            window: std::time::Duration::from_secs(u64::from(*seconds)),
+        };
+        collector::collect(dir.clone(), upload)
             .await
-            .context("collecting results");
+            .context("uploading results")?;
+        return Ok(());
     }
     if let Some(Command::TunnelServer {
         bind,
@@ -508,6 +575,14 @@ async fn main() -> anyhow::Result<()> {
             config.results = None;
             config.tunnel = None;
         }
+    }
+    if let Some(collector) = &config.results {
+        collector.store.check().await.with_context(|| {
+            format!(
+                "writing to the results store {}",
+                collector.store.root().display()
+            )
+        })?;
     }
     let kinds = crucible_kueue::kinds::installed(&client)
         .await
@@ -718,19 +793,48 @@ mod tests {
     }
 
     #[test]
+    fn results_need_the_url_pods_upload_to_and_a_store() {
+        let with = |extra: &[&str]| {
+            let mut argv = vec![
+                "crucible-kueue",
+                "--run-issuer",
+                "http://c:8080=http://c:8080/.well-known/jwks.json",
+                "--cluster",
+                "hub",
+                "--resource",
+                RESOURCE,
+                "--results-image",
+                "quay.io/example/crucible-kueue:1",
+            ];
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(argv)
+        };
+        assert!(with(&[]).is_err());
+        assert!(with(&["--results-url", "http://k:8850"]).is_err());
+        assert!(with(&["--results-url", "http://k:8850", "--results-store", "/s"]).is_ok());
+    }
+
+    #[test]
     fn collect_is_a_subcommand_that_needs_no_server_flags() {
         let cli = Cli::try_parse_from([
             "crucible-kueue",
             "collect",
             "--dir",
             "/crucible-results",
-            "--max-bytes",
-            "4096",
+            "--url",
+            "https://k:8850/results/upload",
+            "--token",
+            "/var/run/secrets/crucible-results/token",
+            "--seconds",
+            "600",
         ])
         .unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::Collect { dir, max_bytes: 4096 }) if dir.as_os_str() == "/crucible-results"
+            Some(Command::Collect { dir, url, token, seconds: 600 })
+                if dir.as_os_str() == "/crucible-results"
+                    && url == "https://k:8850/results/upload"
+                    && token.as_os_str() == "/var/run/secrets/crucible-results/token"
         ));
         assert!(Cli::try_parse_from(["crucible-kueue", "collect"]).is_err());
     }
@@ -822,8 +926,14 @@ mod tests {
             "gpu-local",
             "--results-image",
             "quay.io/example/crucible-kueue:1",
+            "--results-url",
+            "https://crucible-kueue.crucible-system.svc.cluster.local:8850",
+            "--results-store",
+            "/var/lib/crucible-kueue/results",
             "--results-max-bytes",
             "1048576",
+            "--results-upload-seconds",
+            "120",
         ])
         .unwrap();
         let c = cli.config().unwrap();
@@ -832,6 +942,12 @@ mod tests {
             Some(Collector {
                 image: "quay.io/example/crucible-kueue:1".into(),
                 max_bytes: 1_048_576,
+                url: "https://crucible-kueue.crucible-system.svc.cluster.local:8850"
+                    .parse()
+                    .unwrap(),
+                ca: None,
+                upload_seconds: 120,
+                store: Store::new("/var/lib/crucible-kueue/results"),
             })
         );
         assert_eq!(c.labels.run_id, "kueue-mcp.example.com/run-id");

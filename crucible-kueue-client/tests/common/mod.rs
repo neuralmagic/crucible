@@ -1,6 +1,8 @@
 //! A crucible-kueue served on loopback with a kube client whose API server never answers, and a
 //! signer for task tokens it accepts.
 
+#![allow(dead_code)]
+
 use crucible_mcp_auth::access::{AccessCheck, AccessReview, ReviewFuture};
 use crucible_mcp_auth::policy::ToolPolicy;
 use crucible_mcp_auth::principal::Principal;
@@ -22,14 +24,33 @@ impl AccessReview for TeamE2e {
 
 /// Serve crucible-kueue on the current runtime and return its MCP URL.
 pub async fn serve() -> String {
+    crucible_kueue::install_tls_provider();
+    let kube =
+        kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap())).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_on(listener, kube, config()).await
+}
+
+/// The configuration [`serve`] serves: namespaces team-e2e and team-b.
+pub fn config() -> crucible_kueue::config::Config {
+    crucible_kueue::config::Config {
+        namespaces: vec!["team-e2e".into(), "team-b".into()],
+        ..crucible_kueue::config::Config::default()
+    }
+}
+
+/// Serve crucible-kueue with `kube` and `config` on `listener` and return its MCP URL.
+pub async fn serve_on(
+    listener: tokio::net::TcpListener,
+    kube: kube::Client,
+    config: crucible_kueue::config::Config,
+) -> String {
     let jwks = JwksServer::start(vec![testing::jwk("a")]).await;
     let server = ResourceServer::with_jwks(testing::config(jwks.url.clone()), |t| {
         crucible_mcp_auth::jwks::Jwks::new(reqwest::Client::new(), t.jwks_uri.clone())
             .with_timing(Duration::from_secs(300), Duration::from_secs(1))
     });
     crucible_kueue::install_tls_provider();
-    let kube =
-        kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap())).unwrap();
     let app = crucible_kueue::router(
         kube,
         crucible_kueue::Options {
@@ -42,14 +63,10 @@ pub async fn serve() -> String {
             kueue: crucible_kueue::kueue::KueueVersion::default(),
             allowed_hosts: Vec::new(),
             kinds: crucible_kueue::manifest::WorkloadKind::ALL.to_vec(),
-            config: crucible_kueue::config::Config {
-                namespaces: vec!["team-e2e".into(), "team-b".into()],
-                ..crucible_kueue::config::Config::default()
-            },
+            config,
             hooks: Vec::new(),
         },
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let _jwks = jwks;

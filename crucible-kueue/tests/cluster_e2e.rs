@@ -17,8 +17,11 @@
 //! LocalQueue and the workload verbs the tests exercise in the namespace, and the context's identity
 //! needs `create` on subjectaccessreviews. The pull secret test also has it create, read and
 //! delete Secrets in the namespace, which stands in for the server's source namespace.
-//! The results test also needs CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE=<an image of this checkout's
-//! crucible-kueue the cluster can pull>, which it runs as the collector.
+//! The results tests also need CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE=<an image of this checkout's
+//! crucible-kueue the cluster can pull>, which they run as the collector, and the collector must
+//! reach the test's server: CRUCIBLE_KUEUE_E2E_RESULTS_BIND=<local address to serve on> and
+//! CRUCIBLE_KUEUE_E2E_RESULTS_URL=<the URL the cluster's pods reach that address at>, with the
+//! context's identity able to create tokenreviews.
 //! The environment test needs the LLMWorkloadEnvironment operator with its Kueue integration on,
 //! and the e2e user able to create, update and delete llmworkloadenvironments in the namespace.
 //! The server reaches a guest at its in-cluster Service, so from outside the cluster set
@@ -168,6 +171,15 @@ async fn serve_with(
     config: crucible_kueue::config::Config,
     callers: crucible_mcp_auth::principal::Callers,
 ) -> String {
+    serve_bound(env, config, callers, "127.0.0.1:0").await
+}
+
+async fn serve_bound(
+    env: &Env,
+    config: crucible_kueue::config::Config,
+    callers: crucible_mcp_auth::principal::Callers,
+    bind: &str,
+) -> String {
     let jwks = JwksServer::start(vec![testing::jwk("a")]).await;
     let mut rs = testing::config(jwks.url.clone());
     rs.issuers[0].callers = callers;
@@ -203,7 +215,7 @@ async fn serve_with(
             hooks: Vec::new(),
         },
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await });
     format!("http://{addr}{}", crucible_kueue::MCP_PATH)
@@ -2021,18 +2033,31 @@ async fn a_person_token_claiming_a_crucible_identity_is_refused() {
     );
 }
 
-/// The server on loopback collecting at most `max_bytes` from a pod with the image
-/// `CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE` names.
+/// The server collecting at most `max_bytes` from a pod with the image
+/// `CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE` names, on the address pods reach it at.
 async fn serve_collecting(env: &Env, max_bytes: u64) -> String {
-    let image = std::env::var("CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE")
-        .expect("CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE must be set for the results e2e");
+    let var = |name: &str| {
+        std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set for the results e2e"))
+    };
+    let image = var("CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE");
+    let url = var("CRUCIBLE_KUEUE_E2E_RESULTS_URL").parse().unwrap();
+    let bind = var("CRUCIBLE_KUEUE_E2E_RESULTS_BIND");
     let mut config = env.config();
-    config.results = Some(crucible_kueue::collector::Collector { image, max_bytes });
+    config.results = Some(crucible_kueue::collector::Collector {
+        image,
+        max_bytes,
+        url,
+        ca: None,
+        upload_seconds: crucible_kueue::collector::DEFAULT_UPLOAD_SECONDS,
+        store: crucible_kueue::results::store::Store::new(
+            std::env::temp_dir().join(unique("e2e-results-store")),
+        ),
+    });
     let callers = match env.mode {
         Mode::Crucible => crucible_mcp_auth::principal::Callers::Runs,
         Mode::Tenant => crucible_mcp_auth::principal::Callers::People,
     };
-    serve_with(env, config, callers).await
+    serve_bound(env, config, callers, &bind).await
 }
 
 /// Plan and submit `manifest` collecting `results`, and return the plan.
@@ -2173,7 +2198,7 @@ async fn a_jobs_result_files_come_back_whether_it_passed_or_failed() {
     )
     .await;
     assert_eq!(all["truncated"], false, "{}", all["state"]);
-    assert_eq!(all["budget_bytes"], 1024 * 1024);
+    assert_eq!(all["budget_bytes"], 16 * 1024 * 1024);
     let trace = &all["contents"][1];
     assert_eq!(trace["path"], "runs/trace.bin");
     let bytes = base64::engine::general_purpose::STANDARD
@@ -2284,7 +2309,7 @@ async fn a_jobs_result_files_come_back_whether_it_passed_or_failed() {
 
 #[tokio::test]
 #[ignore = "needs a cluster with Kueue; see the module docs"]
-async fn files_over_the_servers_limit_are_listed_and_withheld() {
+async fn files_over_the_servers_limit_are_listed_and_refused() {
     let env = env();
     let run = unique("e2e-results-big");
     let url = serve_collecting(&env, 4096).await;
@@ -2308,7 +2333,7 @@ async fn files_over_the_servers_limit_are_listed_and_withheld() {
     )
     .await;
     assert_eq!(results["status"], "ok", "{results:#}");
-    assert_eq!(results["state"], "withheld", "{results:#}");
+    assert_eq!(results["state"], "refused", "{results:#}");
     assert_eq!(
         listed(&results),
         [("big.bin", 5000), ("small.txt", 6)],
@@ -2318,7 +2343,7 @@ async fn files_over_the_servers_limit_are_listed_and_withheld() {
         results["note"]
             .as_str()
             .unwrap()
-            .starts_with("its files total 5006 bytes, over the 4096 this server collects"),
+            .starts_with("the files total 5006 bytes, over the 4096 bytes this server takes"),
         "{results:#}"
     );
     assert!(results.get("contents").is_none(), "{results:#}");
@@ -2333,7 +2358,7 @@ async fn files_over_the_servers_limit_are_listed_and_withheld() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&refused, crucible_kueue_client::Error::NoResults { state, .. } if state == "withheld"),
+        matches!(&refused, crucible_kueue_client::Error::NoResults { state, .. } if state == "refused"),
         "{refused}"
     );
     assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
