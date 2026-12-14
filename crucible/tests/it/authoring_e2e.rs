@@ -159,6 +159,19 @@ workflow.Playbook(result = review)
     }
 
     #[test]
+    fn named_route_answers_preserve_decisions_and_mapped_keys() {
+        let events = run(r#"
+seed = task.Command("seed", run = "echo '{\"ready\":true,\"items\":[\"a\",\"b\"]}'", emits = {"ready":"boolean", "items":"list"})
+gate = task.Route("gate", decider = route.Output(seed), questions = {"ready": route.Noul(ask = "Ready?")})
+classify = task.Command("classify", over = seed.items.each(max = 2), run = "echo '{\"ready\":true}'", emits = {"ready":"boolean"})
+mapped = task.Route("mapped", decider = route.Output(classify), over = seed.items.each(max = 2), questions = {"ready": route.Noul(ask = "Ready?")})
+read = task.Command("read", inputs = {"answer":gate.ready, "answers":mapped.ready}, run = """python3 -c 'import json,os,pathlib; p=pathlib.Path(os.environ["CRUCIBLE_INPUTS_DIR"]); entries=json.loads((p/"index.json").read_text())["entries"]; single=[e for e in entries if e["name"]=="answer"]; mapped=[e for e in entries if e["name"]=="answers"]; assert len(single)==1 and single[0]["key"] is None; assert [e["key"] for e in mapped]==["a","b"]; assert all(e["declared_type"]=="object" and e["status"]=="pass" for e in single+mapped); values=[json.loads((p/e["path"]).read_text()) for e in single+mapped]; assert all(v["label"]=="yes" and v["confidence"]==1 and v["probabilities"]=={"yes":1} for v in values); assert "CRUCIBLE_INPUTS_FILE" not in os.environ; print("{}")'""")
+workflow.Playbook(result = read)
+"#);
+        assert_eq!(status(&events, "read"), "pass");
+    }
+
+    #[test]
     fn explicit_empty_inputs_keep_reserved_values_and_legacy_consumers_keep_whole_outputs() {
         let events = run(r#"
 params = {"count": param.Int(default = 7)}

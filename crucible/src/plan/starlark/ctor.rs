@@ -640,12 +640,17 @@ fn dsl_task(
         Some(Value::Map(entries)) => {
             let mut bindings = BTreeMap::new();
             for (name, value) in entries {
-                let Value::Output(output) = value else {
-                    return Err(CompileError::NamedInputReference { name });
+                let reference = match value {
+                    Value::Output(output) => output.reference,
+                    Value::Answer(answer) => crate::plan::ir::OutputRef {
+                        task: answer.task,
+                        field: OutputField(answer.question.to_string()),
+                    },
+                    _ => return Err(CompileError::NamedInputReference { name }),
                 };
                 bindings.insert(
                     crate::plan::ir::inputs::InputName::try_from(name)?,
-                    output.reference,
+                    reference,
                 );
             }
             crate::plan::ir::inputs::InputDelivery::named(bindings)

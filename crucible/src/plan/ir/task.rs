@@ -334,6 +334,19 @@ impl Task {
 
     pub fn effective_emits(&self) -> Option<Emits> {
         match &self.task {
+            TaskKind::Route { questions, .. } => Some(Emits::Typed(
+                questions
+                    .iter()
+                    .map(|(id, question)| {
+                        let ty = if question.pick_source().is_some() {
+                            FieldType::List
+                        } else {
+                            FieldType::Object
+                        };
+                        (OutputField(id.to_string()), ty)
+                    })
+                    .collect(),
+            )),
             TaskKind::Block(block) if !block.exports.is_empty() => Some(Emits::Typed(
                 block
                     .exports
@@ -358,6 +371,18 @@ impl Task {
 
     pub fn output_field(&self, field: &str) -> Option<Declared<'_>> {
         match &self.task {
+            TaskKind::Route { questions, .. } => Some(
+                questions
+                    .iter()
+                    .find(|(id, _)| id.as_str() == field)
+                    .map_or(Declared::Omitted, |(_, question)| {
+                        Declared::Typed(if question.pick_source().is_some() {
+                            &FieldType::List
+                        } else {
+                            &FieldType::Object
+                        })
+                    }),
+            ),
             TaskKind::Block(block) if !block.exports.is_empty() => {
                 let Some(reference) = block.exports.get(&OutputField(field.to_owned())) else {
                     return Some(Declared::Omitted);

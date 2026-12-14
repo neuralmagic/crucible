@@ -56,8 +56,8 @@ fn task_knobs() -> Vec<Kwarg> {
     vec![
         Kwarg::new(
             "inputs",
-            "dict[string, output]",
-            "Edition 3 named inputs. References imply dependencies; an empty map selects no upstream values. Omit to preserve legacy whole-output delivery. Agent, skill, command, and evaluate tasks receive selected values through CRUCIBLE_INPUTS_DIR.",
+            "dict[string, output or answer]",
+            "Edition 3 named inputs. References imply dependencies; an empty map selects no upstream values. Route questions select the recorded answer object; picks select the chosen list. Omit to preserve legacy whole-output delivery. Agent, skill, command, and evaluate tasks receive selected values through CRUCIBLE_INPUTS_DIR.",
         ),
         Kwarg::new(
             "depends_on",
