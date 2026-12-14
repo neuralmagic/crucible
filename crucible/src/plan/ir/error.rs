@@ -17,13 +17,24 @@ pub(crate) type Located = Box<(Vec<TaskName>, PlanError)>;
 /// autoresearch shape live in [`crate::plan::workflow::WorkflowCfg`].
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum PlanError {
+    #[error("task {task:?}: {error}")]
+    Input {
+        task: String,
+        error: crate::plan::ir::inputs::InputError,
+    },
+    #[error("task {task:?} has an invalid condition: {error}")]
+    InvalidPredicate {
+        task: String,
+        error: crate::plan::ir::predicate::PredicateError,
+    },
+
     #[error(
         "task {task:?} declares execution for kind {kind:?}; execution requires a command or evaluate task"
     )]
     ExecutionKind { task: String, kind: &'static str },
     #[error("{}", .errors.iter().map(|(_, error)| error.to_string()).collect::<Vec<_>>().join("\n"))]
     Many { errors: Vec<(TaskName, PlanError)> },
-    #[error("unsupported plan version {version}; this build supports only version 1")]
+    #[error("unsupported plan version {version}; this build supports versions 1 and 2")]
     UnsupportedVersion { version: u32 },
     #[error("plan declares no tasks")]
     NoTasks,

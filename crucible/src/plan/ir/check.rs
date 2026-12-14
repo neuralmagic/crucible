@@ -322,6 +322,47 @@ pub(crate) fn check_task(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
             }
         }
     }
+    if !t.inputs.is_legacy() {
+        if !matches!(
+            t.task,
+            TaskKind::Agent { .. } | TaskKind::Command { .. } | TaskKind::Evaluate { .. }
+        ) {
+            return Err(PlanError::Input {
+                task: task(),
+                error: crate::plan::ir::inputs::InputError::Kind {
+                    kind: t.task.label(),
+                },
+            });
+        }
+        for (name, reference) in t.inputs.bindings() {
+            if !matches!(
+                scope
+                    .find(&reference.task)
+                    .and_then(|producer| producer.output_field(&reference.field.0)),
+                Some(Declared::Typed(_))
+            ) {
+                let declared = scope
+                    .find(&reference.task)
+                    .and_then(Task::effective_emits)
+                    .map(|emits| emits.names())
+                    .unwrap_or_default();
+                let suggestion = crate::plan::diag::suggest(
+                    &reference.field.0,
+                    declared.iter().map(String::as_str),
+                )
+                .map(str::to_owned);
+                return Err(PlanError::Input {
+                    task: task(),
+                    error: crate::plan::ir::inputs::InputError::Field {
+                        declared,
+                        suggestion,
+                        name: name.as_str().to_owned(),
+                        reference: Box::new(reference.clone()),
+                    },
+                });
+            }
+        }
+    }
     check_route(t, scope)?;
     check_when(t, scope)?;
     if !t.emits.is_empty() {

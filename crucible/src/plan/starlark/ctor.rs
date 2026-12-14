@@ -117,11 +117,19 @@ pub(crate) fn constructor(
             Some(Value::Defaults(defaults)) => defaults,
             Some(_) => return Err(wrong_type("defaults", "task_defaults(...)")),
         };
-        let tasks = match take_value(&mut named, "tasks")? {
-            Value::List(tasks) => assemble(task_list("workflow", tasks)?, defaults, state)?,
-            _ => return Err(CompileError::TasksNotList),
-        };
         let result = take_optional_task_name(&mut named, "result")?;
+        let tasks = match named.remove("tasks") {
+            Some(Value::List(tasks)) => assemble(task_list("workflow", tasks)?, defaults, state)?,
+            None if workflow_type == WorkflowType::Playbook => {
+                infer_tasks(result.as_ref(), defaults, state)?
+            }
+            None => {
+                return Err(CompileError::MissingArgument {
+                    argument: "tasks".to_owned(),
+                });
+            }
+            Some(_) => return Err(CompileError::TasksNotList),
+        };
         let history_record = take_optional_task_name(&mut named, "history_record")?;
         no_unknown_kwargs(function, &named)?;
         let workflow = WorkflowCfg {
@@ -226,6 +234,11 @@ pub(crate) fn constructor(
         });
     }
 
+    if named.contains_key("inputs")
+        && state.context_mut().edition_at(at)? != crate::manifest::edition::Edition::Three
+    {
+        return Err(CompileError::NamedInputsEdition);
+    }
     let task = match function {
         "agent" | "skill" => {
             let name = take_declared_name(&mut named, "name")?;
@@ -316,6 +329,8 @@ pub(crate) fn constructor(
             dsl_task(&mut named, state, name, kind, None)?
         }
         "report" => Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: take_declared_name(&mut named, "name")?,
             task: TaskKind::Report {
                 destination: take_report_destination(&mut named)?,
@@ -366,6 +381,8 @@ pub(crate) fn constructor(
                 return Err(CompileError::TopKWithoutDependencies);
             }
             Task {
+                inputs: Default::default(),
+                bounded_outputs: false,
                 name: take_declared_name(&mut named, "name")?,
                 task: TaskKind::TopK {
                     k: k as u32,
@@ -405,6 +422,8 @@ pub(crate) fn constructor(
             let (over, max_fanout) = take_fanout(&mut named)?;
             note_explicit_knobs(&named, state, &name);
             let mut task = Task {
+                inputs: Default::default(),
+                bounded_outputs: false,
                 task: TaskKind::Route { questions, decider },
                 depends_on,
                 optional,
@@ -517,13 +536,103 @@ pub(crate) fn constructor(
     Ok(Value::Task(Box::new(task)))
 }
 
+fn infer_tasks(
+    result: Option<&TaskName>,
+    defaults: TaskDefaults,
+    state: &CompileState,
+) -> Result<Vec<Task>> {
+    let result = result.ok_or(CompileError::InferredTasksNeedResult)?;
+    let constructed = {
+        let context = state.context_mut();
+        if !context.others.is_empty() {
+            return Err(CompileError::InferredTasksWithOthers);
+        }
+        context.sketch.clone()
+    };
+    let mut names = std::collections::BTreeSet::new();
+    for task in &constructed {
+        if !names.insert(&task.name) {
+            return Err(CompileError::InferredTasksAmbiguousName {
+                name: task.name.to_string(),
+            });
+        }
+    }
+    let nested: std::collections::BTreeSet<_> = constructed
+        .iter()
+        .filter_map(Task::block)
+        .flat_map(|block| block.lists())
+        .flat_map(|(_, tasks)| crate::plan::ir::block::every_task(tasks))
+        .map(|(_, task)| task.name.clone())
+        .collect();
+    let roots = constructed
+        .into_iter()
+        .filter(|task| !nested.contains(&task.name))
+        .collect();
+    let tasks = assemble(roots, defaults, state)?;
+    let mut wanted = std::collections::BTreeSet::from([result.clone()]);
+    loop {
+        let before = wanted.len();
+        for task in &tasks {
+            if wanted.contains(&task.name) {
+                wanted.extend(task.depends_on.iter().cloned());
+            }
+        }
+        if wanted.len() == before {
+            break;
+        }
+    }
+    Ok(tasks
+        .into_iter()
+        .filter(|task| wanted.contains(&task.name))
+        .collect())
+}
+
 fn value_constructor(
     function: &str,
     named: &mut BTreeMap<String, Value>,
     state: &CompileState,
     at: &FileSpan,
 ) -> Result<Option<Value>> {
+    if let Some(ty) = crate::plan::starlark::params::constructor_type(function) {
+        if let Some(unknown) = named.keys().find(|key| {
+            !crate::plan::starlark::state::known_kwargs(function).contains(&key.as_str())
+        }) {
+            return Err(CompileError::UnknownArgument {
+                function: function.to_owned(),
+                argument: unknown.clone(),
+                suggestion: None,
+            });
+        }
+        let mut fields = std::mem::take(named);
+        fields.insert("type".to_owned(), Value::String(ty.as_str().to_owned()));
+        return Ok(Some(Value::Map(fields)));
+    }
     let value = match function {
+        "condition.All" | "condition.Any" => {
+            let Value::List(operands) = take_value(named, "conditions")? else {
+                return Err(wrong_type("conditions", "predicate operands"));
+            };
+            use crate::plan::starlark::values::ConditionOperand;
+            let operands = operands
+                .into_iter()
+                .map(|value| match value {
+                    Value::When(when) => Ok(ConditionOperand::When(when)),
+                    Value::Answer(answer) => Ok(ConditionOperand::Answer(answer)),
+                    Value::Output(output) => Ok(ConditionOperand::Output(output)),
+                    Value::Compound(spec) => Ok(ConditionOperand::Compound(spec)),
+                    _ => Err(CompileError::CompoundOperand),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            crate::plan::starlark::when::check_compound(&operands)?;
+            Value::Compound(crate::plan::starlark::values::CompoundSpec {
+                kind: if function == "condition.All" {
+                    crate::plan::starlark::values::ConditionKind::All
+                } else {
+                    crate::plan::starlark::values::ConditionKind::Any
+                },
+                operands,
+            })
+        }
         "each" => fanout::each_value(named)?,
         "repeat" => fanout::repeat_value(named)?,
         "loop" => block::loop_value(named)?,
@@ -644,6 +753,27 @@ fn dsl_task(
     session: Option<String>,
 ) -> Result<Task> {
     note_explicit_knobs(named, state, &name);
+    let inputs = match named.remove("inputs") {
+        None => crate::plan::ir::inputs::InputDelivery::Legacy,
+        Some(Value::Map(entries)) => {
+            let mut bindings = BTreeMap::new();
+            for (name, value) in entries {
+                let Value::Output(output) = value else {
+                    return Err(CompileError::NamedInputReference { name });
+                };
+                bindings.insert(
+                    crate::plan::ir::inputs::InputName::try_from(name)?,
+                    output.reference,
+                );
+            }
+            crate::plan::ir::inputs::InputDelivery::named(bindings)
+        }
+        Some(_) => {
+            return Err(CompileError::NamedInputReference {
+                name: "inputs".to_owned(),
+            });
+        }
+    };
     let when = take_when(named, state, &name)?;
     let repair = take_repair(named, &kind)?;
     let (depends_on, optional) = take_dependencies(named, state, &name)?;
@@ -669,6 +799,8 @@ fn dsl_task(
     let mut task = Task {
         name,
         task: kind,
+        inputs,
+        bounded_outputs: false,
         depends_on,
         optional,
         session,
@@ -813,4 +945,64 @@ fn apply_defaults(tasks: &mut [Task], defaults: TaskDefaults, state: &CompileSta
         }
         Ok(())
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::plan::starlark::compile_source;
+
+    #[test]
+    fn inferred_playbooks_preserve_explicit_graphs_and_block_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        for (body, tasks, result) in [
+            (
+                "a = task.Command(\"a\", run = \"true\")\nb = task.Command(\"b\", run = \"true\", depends_on = [a])",
+                "a, b",
+                "b",
+            ),
+            (
+                "a = task.Command(\"a\", run = \"true\")\ncleanup = task.Command(\"cleanup\", run = \"true\")\nb = task.Block(\"b\", tasks = [a], result = a, ensure = [cleanup])",
+                "b",
+                "b",
+            ),
+            (
+                "a = task.Command(\"a\", run = \"true\", emits = {\"ready\": \"boolean\"})\nb = task.Command(\"b\", run = \"true\", when = a.ready)\nc = task.Command(\"c\", run = \"true\", depends_on = [b], join = \"settled\")",
+                "a, b, c",
+                "c",
+            ),
+        ] {
+            let inferred = format!("{body}\nworkflow.Playbook(result = {result})\n");
+            let explicit =
+                format!("{body}\nworkflow.Playbook(tasks = [{tasks}], result = {result})\n");
+            assert_eq!(
+                compile_source(&inferred, &file, dir.path())
+                    .unwrap()
+                    .canonical_json,
+                compile_source(&explicit, &file, dir.path())
+                    .unwrap()
+                    .canonical_json
+            );
+        }
+    }
+
+    #[test]
+    fn inferred_playbooks_refuse_omitted_work_and_ambiguous_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("workflow.star");
+        for (source, message) in [
+            ("workflow.Playbook()", "requires a result"),
+            (
+                "a = task.Command(\"a\", run = \"true\")\nb = task.Command(\"b\", run = \"true\")\nworkflow.Playbook(result = b)",
+                "constructed",
+            ),
+            (
+                "a = task.Command(\"a\", run = \"true\", depends_on = [task.Others()])\nworkflow.Playbook(result = a)",
+                "explicit tasks list",
+            ),
+        ] {
+            let error = compile_source(source, &file, dir.path()).unwrap_err();
+            assert!(error.message().contains(message), "{}", error.message());
+        }
+    }
 }

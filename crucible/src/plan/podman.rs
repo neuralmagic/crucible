@@ -89,6 +89,7 @@ pub(crate) struct Invocation<'a> {
     pub process: &'a Command,
     pub env: &'a HostEnv,
     pub inputs_file: &'a Path,
+    pub named_inputs: Option<&'a Path>,
     pub deadline: Option<Deadline>,
 }
 
@@ -226,7 +227,20 @@ struct Environment {
 
 fn environment(invocation: &Invocation<'_>) -> Result<Environment, Error> {
     let mut values = invocation.env.container_values(invocation.process);
-    values.insert(crate::plan::INPUTS_FILE_ENV.into(), INPUTS_PATH.into());
+    if let Some(directory) = invocation.named_inputs {
+        values.remove(std::ffi::OsStr::new(crate::plan::INPUTS_FILE_ENV));
+        values.remove(std::ffi::OsStr::new(crate::plan::INPUTS_ENV));
+        let name = directory.file_name().ok_or_else(|| Error::Io {
+            operation: "resolve named inputs",
+            source: std::io::Error::other("missing input directory name"),
+        })?;
+        values.insert(
+            crate::plan::input_delivery::ENV.into(),
+            Path::new("/workspace").join(name).into_os_string(),
+        );
+    } else {
+        values.insert(crate::plan::INPUTS_FILE_ENV.into(), INPUTS_PATH.into());
+    }
     let mut file = tempfile::Builder::new()
         .prefix("crucible-podman-env-")
         .tempfile()
@@ -251,6 +265,7 @@ fn environment(invocation: &Invocation<'_>) -> Result<Environment, Error> {
                 crate::plan::TASK_NAME_ENV,
                 crate::plan::INPUTS_ENV,
                 crate::plan::INPUTS_FILE_ENV,
+                crate::plan::input_delivery::ENV,
             ]
             .contains(&name)
         {
@@ -341,6 +356,21 @@ fn execute(
         "--mount",
         &format!("type=bind,src={source},target=/workspace,relabel=shared"),
     ]);
+    if let Some(directory) = invocation.named_inputs {
+        let name = directory
+            .file_name()
+            .ok_or_else(|| Error::Io {
+                operation: "mount named inputs",
+                source: std::io::Error::other("missing input directory name"),
+            })?
+            .to_string_lossy();
+        create.args([
+            "--mount",
+            &format!(
+                "type=bind,src={source}/{name},target=/workspace/{name},readonly,relabel=shared"
+            ),
+        ]);
+    }
     create
         .arg("--workdir")
         .arg(Path::new("/workspace").join(relative));
@@ -374,11 +404,13 @@ fn execute(
     container.cleanup = true;
     control(&mut create, "create", invocation.deadline)?;
     drop(env.file);
-    let mut copy = crate::podman::command();
-    copy.arg("cp")
-        .arg(invocation.inputs_file)
-        .arg(format!("{}:{INPUTS_PATH}", container.name));
-    control(&mut copy, "copy inputs", invocation.deadline)?;
+    if invocation.named_inputs.is_none() {
+        let mut copy = crate::podman::command();
+        copy.arg("cp")
+            .arg(invocation.inputs_file)
+            .arg(format!("{}:{INPUTS_PATH}", container.name));
+        control(&mut copy, "copy inputs", invocation.deadline)?;
+    }
     let mut start = crate::podman::command();
     start.args(["start", "--attach", "--sig-proxy=true", &container.name]);
     check_deadline(invocation.deadline, "start")?;

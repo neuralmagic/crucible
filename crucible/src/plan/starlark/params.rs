@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use starlark_syntax::syntax::ast::{AstLiteral, Expr, Stmt};
+use starlark_syntax::syntax::ast::{ArgumentP, AstLiteral, Expr, Stmt};
+use starlark_syntax::syntax::module::AstModuleFields;
 use starlark_syntax::syntax::{AstModule, Dialect};
 
 use crate::plan::diag;
@@ -355,15 +356,44 @@ impl Params {
                 detail: "params must be a dictionary literal".to_string(),
             });
         };
+        let shadows_param = statements(module).iter().any(|statement| {
+            matches!(&statement.node, Stmt::Load(load) if load.args.iter().any(|argument| argument.local.node.ident == "param"))
+        });
         let mut specs = Vec::new();
         for (key, value) in entries {
+            if shadows_param && matches!(value.node, Expr::Call(..)) {
+                return Err(CompileError::At {
+                    at: module.codemap().file_span(value.span),
+                    inner: Box::new(CompileError::ParamsNotLiteral { detail: "typed parameter constructors cannot use an imported param binding; rename that import or use a literal declaration".to_owned() }),
+                });
+            }
             let name = literal_string(&key.node).ok_or(CompileError::ParamsNotLiteral {
                 detail: "every parameter name must be a string literal".to_string(),
             })?;
             if crate::plan::param::is_address(&name) {
                 return Err(CompileError::ParamNameHasDot { param: name });
             }
-            specs.push(spec(&name, &value.node)?);
+            specs.push(
+                spec(&name, &value.node)
+                    .and_then(|spec| {
+                        if matches!(value.node, Expr::Call(..))
+                            && let Some(default) = &spec.default
+                        {
+                            check(&spec, default)?;
+                        }
+                        Ok(spec)
+                    })
+                    .map_err(|inner| {
+                        if matches!(value.node, Expr::Call(..)) {
+                            CompileError::At {
+                                at: module.codemap().file_span(value.span),
+                                inner: Box::new(inner),
+                            }
+                        } else {
+                            inner
+                        }
+                    })?,
+            );
         }
         for spec in &specs {
             for from in spec.sources() {
@@ -579,39 +609,148 @@ impl Params {
     }
 }
 
-fn spec(name: &str, expression: &Expr) -> Result<ParamSpec> {
-    let Expr::Dict(fields) = expression else {
-        return Err(CompileError::ParamsNotLiteral {
-            detail: format!("parameter {name:?} must be a dictionary literal"),
-        });
-    };
-    let mut declared: BTreeMap<String, &Expr> = BTreeMap::new();
-    for (key, value) in fields {
-        let field = literal_string(&key.node).ok_or(CompileError::ParamsNotLiteral {
-            detail: format!("every field of parameter {name:?} must be named by a string"),
-        })?;
-        if !FIELDS.contains(&field.as_str()) {
-            return Err(CompileError::UnknownParamField {
-                param: name.to_owned(),
-                field: field.clone(),
-                suggestion: diag::suggest(&field, FIELDS.iter().copied()).map(str::to_owned),
+pub(crate) const CONSTRUCTORS: &[(&str, ParamType)] = &[
+    ("param.String", ParamType::String),
+    ("param.Int", ParamType::Int),
+    ("param.Number", ParamType::Number),
+    ("param.Bool", ParamType::Bool),
+    ("param.StringList", ParamType::StringList),
+    ("param.Json", ParamType::Json),
+    ("param.File", ParamType::File),
+    ("param.Enum", ParamType::String),
+];
+
+pub(crate) fn constructor_type(name: &str) -> Option<ParamType> {
+    CONSTRUCTORS
+        .iter()
+        .find_map(|(constructor, ty)| (*constructor == name).then_some(*ty))
+}
+
+fn declaration<'a>(
+    name: &str,
+    expression: &'a Expr,
+) -> Result<(BTreeMap<String, &'a Expr>, Option<ParamType>)> {
+    let mut declared = BTreeMap::new();
+    let ty = match expression {
+        Expr::Dict(fields) => {
+            for (key, value) in fields {
+                let key =
+                    literal_string(&key.node).ok_or_else(|| CompileError::ParamsNotLiteral {
+                        detail: format!(
+                            "every field of parameter {name:?} must be named by a string"
+                        ),
+                    })?;
+                insert_field(&mut declared, name, key, &value.node)?;
+            }
+            None
+        }
+        Expr::Call(callee, arguments) => {
+            let constructor = match &callee.node {
+                Expr::Dot(root, member) if matches!(&root.node, Expr::Identifier(root) if root.node.ident == "param") =>
+                {
+                    format!("param.{}", member.node)
+                }
+                _ => {
+                    return Err(CompileError::ParamsNotLiteral {
+                        detail: format!(
+                            "parameter {name:?} must use a literal dictionary or param.String, Int, Number, Bool, StringList, Json, File, or Enum"
+                        ),
+                    });
+                }
+            };
+            let ty = constructor_type(&constructor).ok_or_else(|| {
+                CompileError::UnknownParamConstructor {
+                    param: name.to_owned(),
+                    suggestion: diag::suggest(
+                        &constructor,
+                        CONSTRUCTORS.iter().map(|(name, _)| *name),
+                    )
+                    .map(str::to_owned),
+                    constructor: constructor.clone(),
+                }
+            })?;
+            for (index, argument) in arguments.args.iter().enumerate() {
+                let (key, value) = match &argument.node {
+                    ArgumentP::Named(key, value) if key.node != "type" => {
+                        (key.node.clone(), &value.node)
+                    }
+                    ArgumentP::Positional(value) if constructor == "param.Enum" && index == 0 => {
+                        ("choices".to_owned(), &value.node)
+                    }
+                    _ => {
+                        return Err(CompileError::ParamsNotLiteral {
+                            detail: format!(
+                                "parameter {name:?}: {constructor} takes literal named options; only param.Enum accepts a leading choices list, and type cannot be overridden"
+                            ),
+                        });
+                    }
+                };
+                insert_field(&mut declared, name, key, value)?;
+            }
+            if constructor == "param.Enum"
+                && declared
+                    .get("choices")
+                    .map(|e| literal_strings(e, name))
+                    .transpose()?
+                    .is_none_or(|choices| choices.is_empty())
+            {
+                return Err(CompileError::ParamsNotLiteral {
+                    detail: format!(
+                        "parameter {name:?}: param.Enum requires a nonempty literal choices list"
+                    ),
+                });
+            }
+            Some(ty)
+        }
+        _ => {
+            return Err(CompileError::ParamsNotLiteral {
+                detail: format!(
+                    "parameter {name:?} must be a dictionary literal or a typed param constructor"
+                ),
             });
         }
-        declared.insert(field, &value.node);
-    }
+    };
+    Ok((declared, ty))
+}
 
-    let ty_name =
-        field(&declared, name, "type", "a string literal", literal_string)?.ok_or_else(|| {
-            CompileError::ParamNeedsType {
+fn insert_field<'a>(
+    declared: &mut BTreeMap<String, &'a Expr>,
+    name: &str,
+    field: String,
+    value: &'a Expr,
+) -> Result<()> {
+    if !FIELDS.contains(&field.as_str()) {
+        return Err(CompileError::UnknownParamField {
+            param: name.to_owned(),
+            suggestion: diag::suggest(&field, FIELDS.iter().copied()).map(str::to_owned),
+            field,
+        });
+    }
+    if declared.insert(field.clone(), value).is_some() {
+        return Err(CompileError::ParamsNotLiteral {
+            detail: format!("parameter {name:?} repeats field {field:?}"),
+        });
+    }
+    Ok(())
+}
+
+fn spec(name: &str, expression: &Expr) -> Result<ParamSpec> {
+    let (declared, constructor_type) = declaration(name, expression)?;
+    let ty = match constructor_type {
+        Some(ty) => ty,
+        None => {
+            let ty_name = field(&declared, name, "type", "a string literal", literal_string)?
+                .ok_or_else(|| CompileError::ParamNeedsType {
+                    param: name.to_owned(),
+                })?;
+            ParamType::parse(&ty_name).ok_or_else(|| CompileError::UnknownParamType {
                 param: name.to_owned(),
-            }
-        })?;
-    let ty = ParamType::parse(&ty_name).ok_or_else(|| CompileError::UnknownParamType {
-        param: name.to_owned(),
-        got: ty_name.clone(),
-        suggestion: diag::suggest(&ty_name, ParamType::ALL.map(ParamType::as_str))
-            .map(str::to_owned),
-    })?;
+                suggestion: diag::suggest(&ty_name, ParamType::ALL.map(ParamType::as_str))
+                    .map(str::to_owned),
+                got: ty_name,
+            })?
+        }
+    };
 
     let required =
         field(&declared, name, "required", "True or False", literal_bool)?.unwrap_or(false);
@@ -1315,4 +1454,107 @@ pub fn read_params(source: &str, filename: &Path) -> Result<Params> {
         .map_err(parse_error)?;
         Params::read(&ast)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::plan::starlark::compile_source;
+    use crate::plan::starlark::params::read_params;
+    use std::path::Path;
+
+    #[test]
+    fn typed_declarations_preserve_schema_bindings_and_compiled_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("crucible.toml"), "edition = 3\n").unwrap();
+        let typed = r#"params = {
+    "repo": param.String(default = "project", pattern = "^[a-z]+$"),
+    "attempts": param.Int(default = 3, min = 1, max = 10),
+    "mode": param.Enum(["quick", "thorough"], default = "quick"),
+    "enabled": param.Bool(default = True),
+    "ratio": param.Number(default = 0.5, min = 0, max = 1),
+    "tags": param.StringList(default = ["a"], choices = ["a", "b"]),
+}
+a = task.Agent("a", prompt = "Review " + pack.param("repo"))
+workflow.Playbook(tasks = [a], result = a)
+"#;
+        let legacy = r#"params = {
+    "repo": {"type": "string", "default": "project", "pattern": "^[a-z]+$"},
+    "attempts": {"type": "int", "default": 3, "min": 1, "max": 10},
+    "mode": {"type": "string", "choices": ["quick", "thorough"], "default": "quick"},
+    "enabled": {"type": "bool", "default": True},
+    "ratio": {"type": "number", "default": 0.5, "min": 0, "max": 1},
+    "tags": {"type": "list<string>", "default": ["a"], "choices": ["a", "b"]},
+}
+a = task.Agent("a", prompt = "Review " + pack.param("repo"))
+workflow.Playbook(tasks = [a], result = a)
+"#;
+        let file = dir.path().join("workflow.star");
+        assert_eq!(
+            read_params(typed, &file).unwrap(),
+            read_params(legacy, &file).unwrap()
+        );
+        assert_eq!(
+            compile_source(typed, &file, dir.path())
+                .unwrap()
+                .canonical_json,
+            compile_source(legacy, &file, dir.path())
+                .unwrap()
+                .canonical_json
+        );
+    }
+
+    #[test]
+    fn typed_headers_are_introspected_without_running_source() {
+        let params = read_params("params = {\"file\": param.File(required = True, max_bytes = 1024), \"data\": param.Json(required = True)}\nfail(\"must not run\")", Path::new("workflow.star")).unwrap();
+        assert_eq!(params.specs().len(), 2);
+    }
+
+    #[test]
+    fn typed_headers_refuse_dynamic_or_ambiguous_options_with_locations() {
+        for (declaration, message) in [
+            ("param.Strng(default = \"a\")", "did you mean"),
+            ("param.Int(default = count)", "default"),
+            ("param.Int(default = 11, max = 10)", "10"),
+            (
+                "param.Int(type = \"string\", default = 1)",
+                "cannot be overridden",
+            ),
+            ("param.Enum([], default = \"a\")", "nonempty"),
+            (
+                "param.Enum([\"a\"], choices = [\"b\"], default = \"a\")",
+                "repeats",
+            ),
+            ("param.String(defalt = \"a\")", "did you mean"),
+            ("param.Int(**options)", "literal named options"),
+        ] {
+            let source = format!("params = {{\n  \"x\": {declaration},\n}}\n");
+            let error = read_params(&source, Path::new("workflow.star")).unwrap_err();
+            assert!(
+                error.message().contains(message),
+                "{error}: {}",
+                error.message()
+            );
+            assert!(error.to_string().contains("workflow.star:2:"), "{error}");
+        }
+    }
+    #[test]
+    fn typed_headers_refuse_a_shadowed_constructor_namespace() {
+        let error = read_params(
+            "load(\"helper.star\", param = \"custom\")\nparams = {\"x\": param.Int(default = 1)}",
+            Path::new("workflow.star"),
+        )
+        .unwrap_err();
+        assert!(error.message().contains("imported param binding"));
+        assert!(error.to_string().contains("workflow.star:2:"));
+    }
+    #[test]
+    fn typed_headers_refuse_a_constructor_namespace_loaded_after_the_header() {
+        let error = read_params(
+            "params = {\"x\": param.Int(default = 1)}\nload(\"helper.star\", param = \"custom\")",
+            Path::new("workflow.star"),
+        )
+        .unwrap_err();
+        assert!(error.message().contains("imported param binding"));
+        assert!(error.to_string().contains("workflow.star:1:"));
+    }
 }

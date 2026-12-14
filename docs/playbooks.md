@@ -643,3 +643,94 @@ the studio. When the diagnostics are clean, the agent gives you the studio link.
 <div class="cru-callout">
   <p><strong>Next:</strong> <a href="./playbook-patterns.html">Branching and review</a> describes routes, fan-out, sessions, and advisory tasks. <code>examples/playbook</code>, <code>examples/route</code>, <code>examples/revise-loop</code>, and <code>examples/triage</code> are complete packs that you can copy.</p>
 </div>
+
+## Typed parameters and combined conditions
+
+Parameter constructors provide the same validation and launch schema as dictionary
+declarations. Their options must be literals; the engine reads them without executing
+workflow source.
+
+```python
+params = {
+    "repo": param.String(required = True),
+    "attempts": param.Int(default = 3, min = 1, max = 10),
+    "mode": param.Enum(["quick", "thorough"], default = "quick"),
+}
+```
+
+Use `condition.All(...)` or `condition.Any(...)` to combine route selections or typed
+output predicates. Every source becomes a dependency. A failed source contributes false;
+the task's join policy still governs whether it can run. For example, `Any` with the default
+`all` join still blocks on a failed required dependency.
+
+```python
+checks = task.Command("checks", run = "./checks.sh", emits = {"ready": "boolean"})
+review = task.Command("review", run = "./review.sh", emits = {"approved": "boolean"})
+ship = task.Command("ship", run = "./ship.sh", when = condition.All(checks.ready, review.approved))
+finish = task.Command("finish", run = "echo '{}'", depends_on = [ship.optional()])
+workflow.Playbook(result = finish)
+```
+
+Omitting `tasks` includes the result and its transitive dependencies. Whole blocks retain
+their body, handlers, and cleanup. A disconnected constructed task is still an error: use
+an explicit list for independent reports or cleanup. Task-list inference also refuses
+`task.Others()` and repeated constructed names whose ownership is ambiguous.
+
+Compound conditions allow 2–32 operands, at most 64 expression nodes, and depth 8. Use
+explicit labels rather than `.otherwise()` inside a compound. Each route question still
+needs its unused labels declared in `drop`; the compiler does not promise that every
+combination of independent questions selects work.
+
+## Named inputs in Edition 3
+
+Declare the fields a task reads under names local to that consumer. Each reference
+adds a dependency, so there is no need to repeat it in `depends_on`:
+
+```python
+scan = task.Command("scan", run = "./scan.sh", emits = {"findings": "list"})
+review = task.Agent(
+    "review",
+    inputs = {"issues": scan.findings},
+    prompt = "Read the issues input and review the findings.",
+)
+workflow.Playbook(result = review)
+```
+
+Agent, skill, command, and evaluate tasks support named inputs. Fields must have
+declared types; references to block exports work, while private block tasks remain
+inaccessible. Explicit `depends_on` still adds ordering without selecting data.
+
+Omitting `inputs` preserves legacy whole-output delivery. `inputs = {}` selects no
+upstream values. This lets you port consumers individually and keeps existing packs
+and Edition 3 syntax migrations working. Reserved inputs such as command parameters
+and fan-out items retain their existing eligibility.
+
+For named delivery, `CRUCIBLE_INPUTS_DIR` points to a fresh directory containing
+`index.json` and read-only JSON value files. The index identifies names, source fields,
+instance keys, status, declared types, sizes, digests, and relative value paths.
+Legacy `CRUCIBLE_INPUTS` and `CRUCIBLE_INPUTS_FILE` are absent. A command can read one
+selected value with:
+
+```python
+import json
+import os
+from pathlib import Path
+
+root = Path(os.environ["CRUCIBLE_INPUTS_DIR"])
+index = json.loads((root / "index.json").read_text())
+entry = next(e for e in index["entries"] if e["name"] == "issues")
+issues = json.loads((root / entry["path"]).read_text()) if entry["value_present"] else None
+```
+
+Mapped sources have an entry per key; aligned consumers get their corresponding
+instance. Settled joins retain failure status and may carry unvalidated failure
+values. Check `status` and `value_present` before treating a value as a successful,
+typed result. Empty folds are identified by `empty_fold`.
+
+Selected fields are limited to 1 MiB each, total staged JSON to 16 MiB, and the index
+to 1 MiB. Larger data belongs in `emits_files`. Agents receive the index location and
+bounded inline values; the full selected values remain available through files.
+
+All supported source editions execute through runtime IR v2. Older serialized v1
+plans retain compatibility delivery and their original digest for resume. Plans
+with named inputs require serialized v2; older engines refuse them.

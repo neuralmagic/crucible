@@ -13,6 +13,7 @@ pub mod diag;
 pub mod exec;
 pub mod files;
 pub mod history;
+pub mod input_delivery;
 pub mod ir;
 pub mod machine;
 pub mod options;

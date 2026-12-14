@@ -98,3 +98,14 @@ describe('parseStatus', () => {
     expect(parseStatus('[]')).toBeNull();
   });
 });
+
+it('preserves input selection and compound sources in live admission events', () => {
+  const event = parseSessionLine(JSON.stringify({kind: 'plan_admitted', tasks: [
+    {name: 'legacy'}, {name: 'empty', inputs: {}}, {name: 'read', inputs: {value: 'scan.value'}, when_sources: ['scan', 'gate']}
+  ]}));
+  if (event.kind !== 'plan_admitted') throw new Error('expected admitted plan');
+  expect(event.tasks[0].inputs).toBeUndefined();
+  expect(event.tasks[1].inputs).toEqual({});
+  expect(event.tasks[2].inputs).toEqual({value: 'scan.value'});
+  expect(event.tasks[2].when_sources).toEqual(['scan', 'gate']);
+});

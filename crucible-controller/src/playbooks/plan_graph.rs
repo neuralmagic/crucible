@@ -105,6 +105,8 @@ pub struct BlockDto {
 /// A node of the graph: a root task by name, a task inside a block by template path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GraphNodeDto {
+    #[serde(default)]
+    pub inputs: Option<std::collections::BTreeMap<String, String>>,
     pub name: String,
     #[serde(default)]
     pub parent: Option<String>,
@@ -170,6 +172,8 @@ pub struct GraphEdgeDto {
     pub required: bool,
     /// The consumer's `when`, on the edge from the route it names.
     pub when: Option<WhenDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
     /// Both ends map over the same `producer.field`: instance k reads the producer's instance k.
     #[serde(default)]
     #[schema(required = true)]
@@ -206,17 +210,7 @@ enum CompiledOver {
     Repeat { repeat: u32 },
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum CompiledWhen {
-    Route {
-        task: String,
-        question: String,
-        #[serde(default)]
-        is: Vec<String>,
-    },
-    Field(CompiledField),
-}
+type CompiledWhen = crucible::plan::ir::predicate::Predicate;
 
 #[derive(Debug, Deserialize)]
 struct CompiledField {
@@ -256,6 +250,8 @@ struct CompiledLoop {
 
 #[derive(Debug, Deserialize)]
 struct CompiledTask {
+    #[serde(default)]
+    inputs: Option<std::collections::BTreeMap<String, CompiledRef>>,
     name: String,
     kind: TaskKind,
     #[serde(default)]
@@ -336,22 +332,25 @@ struct CompiledPlan {
     tasks: Vec<CompiledTask>,
 }
 
-fn route_dto(when: &CompiledWhen, prefix: &str) -> Option<WhenDto> {
-    match when {
-        CompiledWhen::Route { task, question, is } => Some(WhenDto {
-            route: format!("{prefix}{task}"),
-            question: question.clone(),
-            labels: is.clone(),
-        }),
-        CompiledWhen::Field(_) => None,
-    }
+fn route_dto(when: &CompiledWhen, path: &impl Fn(&str) -> String) -> Option<WhenDto> {
+    let route = when.route()?;
+    Some(WhenDto {
+        route: path(route.task.as_str()),
+        question: route.question.to_string(),
+        labels: route
+            .is
+            .iter()
+            .map(ToString::to_string)
+            .chain(route.any_option.then(|| "*".to_owned()))
+            .collect(),
+    })
 }
 
-fn when_task(when: &CompiledWhen) -> &str {
-    match when {
-        CompiledWhen::Route { task, .. } => task,
-        CompiledWhen::Field(field) => &field.task,
-    }
+fn condition_label(when: &CompiledWhen, path: &impl Fn(&str) -> String) -> Option<String> {
+    when.route().is_none().then(|| {
+        when.renamed(&|task| crucible::plan::ir::TaskName(path(task.as_str())))
+            .to_string()
+    })
 }
 
 /// Reduce a compiled plan's canonical JSON to the graph document. `Err` carries a message fit
@@ -367,32 +366,102 @@ pub fn graph_from_compiled(compiled: &[u8]) -> Result<WorkflowGraphDto, String> 
         edges: Vec::new(),
         sketched: false,
     };
-    reduce(plan.tasks, None, &mut graph);
+    let mut mappings = std::collections::BTreeMap::new();
+    collect_mappings(&plan.tasks, "", &mut mappings);
+    reduce(plan.tasks, None, &mappings, &mut graph);
     Ok(graph)
 }
 
-fn reduce(list: Vec<CompiledTask>, place: Option<(&str, Section)>, graph: &mut WorkflowGraphDto) {
+fn collect_mappings(
+    tasks: &[CompiledTask],
+    prefix: &str,
+    mappings: &mut std::collections::BTreeMap<String, Option<CompiledOver>>,
+) {
+    for task in tasks {
+        let name = format!("{prefix}{}", task.name);
+        mappings.insert(name.clone(), task.over.clone());
+        for body in [&task.task, &task.catch, &task.ensure] {
+            collect_mappings(body, &format!("{name}/"), mappings);
+        }
+    }
+}
+
+fn reduce(
+    mut list: Vec<CompiledTask>,
+    place: Option<(&str, Section)>,
+    mappings: &std::collections::BTreeMap<String, Option<CompiledOver>>,
+    graph: &mut WorkflowGraphDto,
+) {
     let prefix = place.map_or_else(String::new, |(parent, _)| format!("{parent}/"));
-    let over: std::collections::HashMap<&str, Option<&CompiledOver>> = list
-        .iter()
-        .map(|t| (t.name.as_str(), t.over.as_ref()))
-        .collect();
+    let every = mappings.keys().map(String::as_str).collect();
+    let path = |name: &str| {
+        crucible::plan::ir::scope::resolve_path(
+            &every,
+            place.map(|(parent, _)| parent),
+            &crucible::plan::ir::TaskName(name.to_owned()),
+        )
+        .unwrap_or_else(|| format!("{prefix}{name}"))
+    };
+    for task in &mut list {
+        for reference in task.inputs.iter().flat_map(|inputs| inputs.values()) {
+            if !task.depends_on.contains(&reference.task) {
+                task.depends_on.push(reference.task.clone());
+            }
+        }
+    }
+    let local: std::collections::BTreeSet<&str> =
+        list.iter().map(|task| task.name.as_str()).collect();
     for task in &list {
         for dep in &task.depends_on {
-            let Some(dep_over) = over.get(dep.as_str()) else {
+            if !local.contains(dep.as_str())
+                && !task
+                    .inputs
+                    .iter()
+                    .flat_map(|inputs| inputs.values())
+                    .any(|reference| reference.task == *dep)
+                && !task
+                    .when
+                    .iter()
+                    .flat_map(|when| when.leaves())
+                    .any(|leaf| leaf.task().is_some_and(|source| source.as_str() == dep))
+            {
+                continue;
+            }
+            let dep_path = path(dep);
+            let Some(dep_over) = mappings.get(&dep_path) else {
                 continue;
             };
             graph.edges.push(GraphEdgeDto {
-                from: format!("{prefix}{dep}"),
+                from: path(dep),
                 to: format!("{prefix}{}", task.name),
                 join: task.join,
                 required: task.required,
                 when: task
                     .when
                     .as_ref()
-                    .filter(|when| when_task(when) == dep)
-                    .and_then(|when| route_dto(when, &prefix)),
-                aligned: task.over.is_some() && task.over.as_ref() == *dep_over,
+                    .filter(|when| when.task().is_some_and(|task| task.as_str() == dep))
+                    .and_then(|when| route_dto(when, &path)),
+                condition: task
+                    .when
+                    .as_ref()
+                    .filter(|when| {
+                        when.leaves()
+                            .iter()
+                            .any(|leaf| leaf.task().is_some_and(|task| task.as_str() == dep))
+                    })
+                    .and_then(|when| condition_label(when, &path)),
+                aligned: match (&task.over, dep_over) {
+                    (Some(CompiledOver::Ref(own)), Some(CompiledOver::Ref(source))) => {
+                        own.field == source.field
+                            && crucible::plan::ir::scope::resolve_path(
+                                &every,
+                                dep_path.rsplit_once('/').map(|(parent, _)| parent),
+                                &crucible::plan::ir::TaskName(source.task.clone()),
+                            )
+                            .is_some_and(|source| source == path(&own.task))
+                    }
+                    _ => false,
+                },
                 keyed: task
                     .keyed
                     .iter()
@@ -409,7 +478,7 @@ fn reduce(list: Vec<CompiledTask>, place: Option<(&str, Section)>, graph: &mut W
         let (fanout, given) = match task.over {
             Some(CompiledOver::Ref(over)) => (
                 Some(FanOutDto {
-                    over_task: format!("{prefix}{}", over.task),
+                    over_task: path(&over.task),
                     over_field: over.field,
                     max_fanout: task.max_fanout,
                 }),
@@ -450,15 +519,21 @@ fn reduce(list: Vec<CompiledTask>, place: Option<(&str, Section)>, graph: &mut W
             duration: task.looping.as_ref().and_then(|l| l.duration.clone()),
         });
         graph.nodes.push(GraphNodeDto {
+            inputs: task.inputs.as_ref().map(|inputs| {
+                inputs
+                    .iter()
+                    .map(|(name, r)| (name.clone(), format!("{}.{}", path(&r.task), r.field)))
+                    .collect()
+            }),
             name: name.clone(),
             parent: place.map(|(parent, _)| parent.to_string()),
             section: place.map(|(_, section)| section),
             block,
             given,
-            condition: match &task.when {
-                Some(CompiledWhen::Field(field)) => Some(field.label(&prefix)),
-                _ => None,
-            },
+            condition: task
+                .when
+                .as_ref()
+                .and_then(|when| condition_label(when, &path)),
             kind: task.kind,
             required: task.required,
             needs: task.needs,
@@ -471,9 +546,9 @@ fn reduce(list: Vec<CompiledTask>, place: Option<(&str, Section)>, graph: &mut W
             keyed: task
                 .keyed
                 .iter()
-                .map(|keyed| format!("{prefix}{}.{}", keyed.task, keyed.field))
+                .map(|keyed| format!("{}.{}", path(&keyed.task), keyed.field))
                 .collect(),
-            when: task.when.as_ref().and_then(|when| route_dto(when, &prefix)),
+            when: task.when.as_ref().and_then(|when| route_dto(when, &path)),
             questions: task.questions.into_keys().collect(),
             session: task.session,
             harness: task.harness,
@@ -493,7 +568,7 @@ fn reduce(list: Vec<CompiledTask>, place: Option<(&str, Section)>, graph: &mut W
             (Section::Catch, task.catch),
             (Section::Ensure, task.ensure),
         ] {
-            reduce(body, Some((&name, section)), graph);
+            reduce(body, Some((&name, section)), mappings, graph);
         }
     }
 }
@@ -659,6 +734,7 @@ mod tests {
                     join: Join::All,
                     required: true,
                     when: None,
+                    condition: None,
                     aligned: false,
                     keyed: Vec::new(),
                 },
@@ -668,6 +744,7 @@ mod tests {
                     join: Join::All,
                     required: true,
                     when: None,
+                    condition: None,
                     aligned: false,
                     keyed: Vec::new(),
                 },
@@ -677,6 +754,7 @@ mod tests {
                     join: Join::Passed,
                     required: false,
                     when: None,
+                    condition: None,
                     aligned: false,
                     keyed: Vec::new(),
                 },
@@ -686,6 +764,7 @@ mod tests {
                     join: Join::Passed,
                     required: true,
                     when: None,
+                    condition: None,
                     aligned: false,
                     keyed: Vec::new(),
                 },
@@ -824,6 +903,7 @@ mod tests {
                 join: Join::Passed,
                 required: false,
                 when: None,
+                condition: None,
                 aligned: false,
                 keyed: Vec::new(),
             }]
@@ -967,6 +1047,89 @@ mod tests {
         assert_eq!(
             serde_json::to_value(execution).unwrap(),
             serde_json::json!({"kind":"container","image":"python:3.13-slim"})
+        );
+    }
+    #[test]
+    fn compound_conditions_label_every_source_edge_and_nested_task() {
+        let graph = graph_from_compiled(br#"{"type":"playbook","task":[{"name":"root","kind":"block","task":[{"name":"a","kind":"command"},{"name":"b","kind":"command"},{"name":"c","kind":"command","depends_on":["a","b"],"when":{"any":[{"task":"a","field":"ready"},{"task":"b","field":"ready"}]}}]}]}"#).unwrap();
+        let c = graph
+            .nodes
+            .iter()
+            .find(|node| node.name == "root/c")
+            .unwrap();
+        assert_eq!(
+            c.condition.as_deref(),
+            Some("any(root/a.ready, root/b.ready)")
+        );
+        assert!(c.when.is_none());
+        let edges: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.to == "root/c")
+            .collect();
+        assert_eq!(edges.len(), 2);
+        assert!(edges.iter().all(|edge| edge.condition == c.condition));
+    }
+    #[test]
+    fn graph_inputs_keep_aliases_scoped_sources_and_empty_selection() {
+        let graph = graph_from_compiled(br#"{"type":"playbook","task":[{"name":"root","kind":"block","task":[{"name":"scan","kind":"command"},{"name":"review","kind":"command","depends_on":["scan"],"inputs":{"issues":{"task":"scan","field":"findings"}}},{"name":"empty","kind":"command","inputs":{}}]}]}"#).unwrap();
+        assert_eq!(
+            node(&graph, "root/review").inputs.as_ref().unwrap()["issues"],
+            "root/scan.findings"
+        );
+        assert!(
+            node(&graph, "root/empty")
+                .inputs
+                .as_ref()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(node(&graph, "root/scan").inputs.is_none());
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|e| e.from == "root/scan" && e.to == "root/review")
+        );
+    }
+    #[test]
+    fn input_graph_edges_resolve_outer_scope_producers() {
+        let graph = graph_from_compiled(br#"{"type":"playbook","task":[{"name":"scan","kind":"command"},{"name":"root","kind":"block","depends_on":["scan"],"task":[{"name":"review","kind":"command","depends_on":["scan"],"inputs":{"issues":{"task":"scan","field":"findings"}}}]}]}"#).unwrap();
+        assert_eq!(
+            node(&graph, "root/review").inputs.as_ref().unwrap()["issues"],
+            "scan.findings"
+        );
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|e| e.from == "scan" && e.to == "root/review")
+        );
+    }
+
+    #[test]
+    fn inferred_edges_keep_alignment_keyed_fields_and_outer_conditions() {
+        let graph = graph_from_compiled(br#"{"type":"playbook","task":[{"name":"seed","kind":"command"},{"name":"root","kind":"block","depends_on":["seed"],"task":[{"name":"scan","kind":"command","over":{"task":"seed","field":"items"}},{"name":"read","kind":"command","over":{"task":"seed","field":"items"},"inputs":{"own":{"task":"scan","field":"value"},"ready":{"task":"seed","field":"ready"}},"keyed":[{"task":"scan","field":"notes"}],"when":{"all":[{"task":"seed","field":"ready"},{"task":"scan","field":"ok"}]}}]}]}"#).unwrap();
+        assert_eq!(
+            node(&graph, "root/read").condition.as_deref(),
+            Some("all(seed.ready, root/scan.ok)")
+        );
+        let edge = graph
+            .edges
+            .iter()
+            .find(|edge| edge.from == "root/scan" && edge.to == "root/read")
+            .unwrap();
+        assert!(edge.aligned);
+        assert_eq!(
+            node(&graph, "root/read").fanout.as_ref().unwrap().over_task,
+            "seed"
+        );
+        assert_eq!(edge.keyed, ["notes"]);
+        assert_eq!(edge.condition, node(&graph, "root/read").condition);
+        assert!(
+            graph.edges.iter().any(|edge| edge.from == "seed"
+                && edge.to == "root/read"
+                && edge.condition.is_some())
         );
     }
 }

@@ -87,7 +87,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Authored, Error> {
     let mut count = 0;
     let mut tasks = BTreeMap::new();
     source.tasks(value.get("task"), "/task", "", &mut count, &mut tasks)?;
-    let workflow: WorkflowCfg = serde_path_to_error::deserialize(
+    let mut workflow: WorkflowCfg = serde_path_to_error::deserialize(
         &mut serde_json::Deserializer::from_str(text),
     )
     .map_err(|error| {
@@ -102,6 +102,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Authored, Error> {
             .collect::<String>();
         source.error(&pointer, error.inner().to_string(), None)
     })?;
+    crate::plan::ir::input_graph::infer(&mut workflow.tasks);
     workflow.validate_located().map_err(|located| {
         let task = located.0.iter().find(|name| tasks.contains_key(&name.0));
         let pointer = task
@@ -357,6 +358,7 @@ impl<'a> Source<'a> {
                 "name",
                 "kind",
                 "depends_on",
+                "inputs",
                 "session",
                 "needs",
                 "required",
@@ -382,6 +384,15 @@ impl<'a> Source<'a> {
             self.fields(task, &pointer, &known)?;
             self.task_fields(task, &pointer)?;
             let name = task.get("name").and_then(Value::as_str).unwrap_or("");
+            if let Some(inputs) = task.get("inputs").and_then(Value::as_object) {
+                for (name, reference) in inputs {
+                    self.fields(
+                        reference,
+                        &format!("{pointer}/inputs/{}", escape(name)),
+                        &["task", "field"],
+                    )?;
+                }
+            }
             let path = if parent.is_empty() {
                 name.to_owned()
             } else {
@@ -469,6 +480,30 @@ impl<'a> Source<'a> {
         Ok(())
     }
 
+    fn condition(&self, value: &Value, pointer: &str) -> Result<(), Error> {
+        self.fields(
+            value,
+            pointer,
+            &[
+                "task",
+                "question",
+                "field",
+                "is",
+                "any_option",
+                "all",
+                "any",
+            ],
+        )?;
+        for kind in ["all", "any"] {
+            if let Some(parts) = value.get(kind).and_then(Value::as_array) {
+                for (index, part) in parts.iter().enumerate() {
+                    self.condition(part, &format!("{pointer}/{kind}/{index}"))?;
+                }
+            }
+        }
+        self.typed_field::<crate::plan::ir::predicate::Predicate>(value, pointer)
+    }
+
     fn task_fields(&self, task: &Value, pointer: &str) -> Result<(), Error> {
         if let Some(decider) = task.get("decider") {
             let known: &[&str] = match decider.get("kind").and_then(Value::as_str) {
@@ -523,15 +558,14 @@ impl<'a> Source<'a> {
                 &["kind", "image", "working_dir", "resources"][..],
             ),
             ("loop", &["again", "rounds", "duration"][..]),
-            (
-                "when",
-                &["task", "question", "field", "is", "any_option"][..],
-            ),
             ("revise", &["task", "tasks", "max_rounds"][..]),
         ] {
             if let Some(value) = task.get(field).filter(|value| !value.is_null()) {
                 self.fields(value, &format!("{pointer}/{field}"), known)?;
             }
+        }
+        if let Some(condition) = task.get("when").filter(|value| !value.is_null()) {
+            self.condition(condition, &format!("{pointer}/when"))?;
         }
         if let Some(command) = task.get("command") {
             self.typed_field::<crucible_contract::command::CommandSpec>(
@@ -998,5 +1032,53 @@ workflow(type = "playbook", tasks = [b])"#,
             .unwrap();
             assert_eq!(error.diagnostic().pointer, pointer, "{error}");
         }
+    }
+    #[test]
+    fn compound_json_round_trips_the_dsl_and_locates_operand_typos() {
+        let dir = tempfile::tempdir().unwrap();
+        let compiled = crate::plan::starlark::compile_source(
+            "a = task.Command(\"a\", run = \"echo '{}'\", emits = {\"ready\": \"boolean\"})\nb = task.Command(\"b\", run = \"echo '{}'\", emits = {\"ready\": \"boolean\"})\nc = task.Command(\"c\", run = \"echo '{}'\", when = condition.Any(a.ready, b.ready))\nworkflow.Playbook(tasks = [a, b, c])",
+            &dir.path().join("workflow.star"), dir.path(),
+        ).unwrap();
+        let authored = parse(&compiled.canonical_json, Path::new("workflow.json")).unwrap();
+        assert_eq!(
+            serde_json::to_value(&authored.workflow).unwrap(),
+            serde_json::to_value(&compiled.workflow).unwrap()
+        );
+        let bad = json!({"type":"playbook", "task":[{"name":"a", "kind":"command", "command":"echo '{}'", "when":{"all":[{"task":"b","fied":"go"},{"task":"c","field":"go"}]}}]}).to_string();
+        let error = parse(&bad, Path::new("workflow.json")).err().unwrap();
+        assert_eq!(error.diagnostic().pointer, "/task/0/when/all/0/fied");
+        assert_eq!(error.diagnostic().suggestion.as_deref(), Some("field"));
+    }
+    #[test]
+    fn named_json_infers_dependencies_and_matches_edition_three_dsl() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("crucible.toml"), "edition = 3\n").unwrap();
+        let compiled = crate::plan::starlark::compile_source(
+            r#"scan = task.Command("scan", run = "true", emits = {"value": "integer"})
+review = task.Command("review", run = "true", inputs = {"answer": scan.value})
+workflow.Playbook(result = review)"#,
+            &dir.path().join("workflow.star"),
+            dir.path(),
+        )
+        .unwrap();
+        let mut document: serde_json::Value =
+            serde_json::from_str(&compiled.canonical_json).unwrap();
+        document["task"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("depends_on");
+        let authored = parse(&document.to_string(), Path::new("workflow.json")).unwrap();
+        assert_eq!(
+            serde_json::to_value(&authored.workflow).unwrap(),
+            serde_json::to_value(&compiled.workflow).unwrap()
+        );
+        assert_eq!(authored.plan.plan().version, 2);
+        document["task"][1]["inputs"]["answer"] = json!({"task":"scan","fied":"value"});
+        let error = parse(&document.to_string(), Path::new("workflow.json"))
+            .err()
+            .unwrap();
+        assert_eq!(error.diagnostic().pointer, "/task/1/inputs/answer/fied");
+        assert_eq!(error.diagnostic().suggestion.as_deref(), Some("field"));
     }
 }

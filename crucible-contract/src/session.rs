@@ -148,9 +148,12 @@ pub struct PlanTaskWire {
     /// worst-case width before any spend.
     #[serde(default)]
     pub max_fanout: u32,
-    /// `route.question in a|b` when the task runs only on those answers, empty otherwise.
     #[serde(default)]
     pub when: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub when_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<std::collections::BTreeMap<String, String>>,
     /// `producer.field` references whose per-element object each instance receives narrowed to
     /// its own entry. Empty when the task narrows nothing.
     #[serde(default)]

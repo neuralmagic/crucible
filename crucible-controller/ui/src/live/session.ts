@@ -43,6 +43,8 @@ export interface LivePlanTask {
   over: string;
   max_fanout: number;
   when: string;
+  when_sources?: string[];
+  inputs?: Record<string, string>;
   keyed: string[];
   exports?: Record<string, string>;
   parent?: string;
@@ -202,6 +204,8 @@ function parsePlanTask(v: unknown): LivePlanTask | null {
     over: str(v, 'over'),
     max_fanout: numOr(v, 'max_fanout', 0),
     when: str(v, 'when'),
+    when_sources: strArray(v.when_sources),
+    inputs: isRecord(v.inputs) ? stringMap(v.inputs) : undefined,
     keyed: strArray(v.keyed),
     exports: stringMap(v.exports),
     parent: str(v, "parent"),

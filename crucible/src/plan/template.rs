@@ -18,7 +18,7 @@ pub fn iteration_template(
             .admit(caps)
             .context("admitting authored workflow into the autoresearch loop")?;
         return Plan {
-            version: 1,
+            version: crate::plan::ir::input_graph::version(&workflow.tasks),
             reason: None,
             budget: PlanBudget { usd: f64::MAX },
             params: workflow.params.clone(),
@@ -31,6 +31,8 @@ pub fn iteration_template(
     let engine =
         |name: &str, op: EngineOp, source: Option<TaskName>, deps: Vec<TaskName>| -> Task {
             Task {
+                inputs: Default::default(),
+                bounded_outputs: false,
                 name: name.into(),
                 task: TaskKind::Engine {
                     op,

@@ -493,3 +493,20 @@ it('marks catch and cleanup phases as active', () => {
     expect(statusMark({ tone: 'none', status, reported: true, latestIter: 0, attempts: 1, costUsd: 1, secs: 2, note: '' })).toBe('active');
   }
 });
+
+it('shows the full compound expression in task details', () => {
+  const condition = 'all(checks.ready, review.approved)';
+  expect(valueOf(task('ship', { condition }), 'when')).toBe(condition);
+});
+
+
+describe('named input details', () => {
+  it('shows consumer aliases and their source fields', () => {
+    expect(detailRows(task('review', { inputs: { issues: 'scan.findings' } }))).toContainEqual({ label: 'input issues', value: 'scan.findings' });
+  });
+
+  it('distinguishes an empty selection from legacy delivery', () => {
+    expect(detailRows(task('empty', { inputs: {} }))).toContainEqual({ label: 'inputs', value: 'No upstream values' });
+    expect(detailRows(task('legacy'))).not.toContainEqual({ label: 'inputs', value: 'No upstream values' });
+  });
+});

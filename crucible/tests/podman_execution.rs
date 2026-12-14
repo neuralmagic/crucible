@@ -104,6 +104,8 @@ if args[0] == 'create':
     record['forbidden'] = 'PODMAN_FORBIDDEN' in values
     record['host_path'] = 'PATH' in values
     record['input_file'] = values.get('CRUCIBLE_INPUTS_FILE')
+    record['input_dir'] = values.get('CRUCIBLE_INPUTS_DIR')
+    record['legacy_inputs'] = 'CRUCIBLE_INPUTS' in values
     record['env_file'] = str(path)
 if args[0] == 'cp':
     record['inputs'] = json.loads(pathlib.Path(args[1]).read_text())
@@ -121,6 +123,10 @@ elif args[0] == 'start':
         print(os.environ['PODMAN_SECRET'], file=sys.stderr)
         print('plain ' + os.environ['PODMAN_SECRET'])
         print(json.dumps({'pass':True, 'secret':os.environ['PODMAN_SECRET']}))
+    elif case == 'echo-input-dir':
+        records = [json.loads(line) for line in pathlib.Path(os.environ['PODMAN_TEST_LOG']).read_text().splitlines()]
+        directory = next(r['input_dir'] for r in records if r['args'][0] == 'create')
+        print(json.dumps({'pass':True, 'input_dir':directory}))
     else:
         print('{"pass":true,"score":7}')
 elif args[0] == 'rm' and case == 'cleanup-fails':
@@ -446,5 +452,39 @@ fn configured_host_tunnels_are_refused_before_podman_or_transport_retries() {
             .filter(|event| event["kind"] == "task_result")
             .count(),
         1
+    );
+}
+
+#[test]
+fn named_inputs_use_a_read_only_mount_and_omit_legacy_container_delivery() {
+    let mut named = task();
+    named["inputs"] = json!({});
+    let dir = fixture(named);
+    let (output, calls) = fake_launch(dir.path(), "");
+    success(&output);
+    let create = calls.iter().find(|c| c["args"][0] == "create").unwrap();
+    let input_dir = create["input_dir"].as_str().unwrap();
+    assert!(input_dir.starts_with("/workspace/.crucible-inputs-"));
+    assert!(create["input_file"].is_null());
+    assert_eq!(create["legacy_inputs"], false);
+    assert!(create["args"].as_array().unwrap().iter().any(|arg| {
+        arg.as_str()
+            .is_some_and(|arg| arg.contains(input_dir) && arg.contains("readonly"))
+    }));
+    assert!(!calls.iter().any(|c| c["args"][0] == "cp"));
+    assert!(calls.iter().any(|c| c["args"][0] == "rm"));
+}
+
+#[test]
+fn named_input_directories_are_not_redacted_as_credentials() {
+    let mut t = task();
+    t["inputs"] = json!({});
+    let dir = fixture(t);
+    let (output, records) = fake_launch(dir.path(), "echo-input-dir");
+    success(&output);
+    let directory = &records.iter().find(|r| r["args"][0] == "create").unwrap()["input_dir"];
+    assert_eq!(
+        &result(&events(dir.path()))["output"]["input_dir"],
+        directory
     );
 }

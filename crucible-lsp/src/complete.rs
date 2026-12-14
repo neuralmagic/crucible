@@ -766,6 +766,31 @@ mod tests {
     }
 
     #[test]
+    fn typed_parameters_and_compounds_offer_their_names_and_options() {
+        let case = case();
+        for member in [
+            "String",
+            "Int",
+            "Number",
+            "Bool",
+            "StringList",
+            "Json",
+            "File",
+            "Enum",
+        ] {
+            assert!(
+                case.labels("params = {\"x\": param.|}", "")
+                    .contains(&member.to_owned())
+            );
+        }
+        let options = case.labels("params = {\"x\": param.Int(|)}", "");
+        assert!(options.contains(&"default".to_owned()));
+        assert!(options.contains(&"min".to_owned()));
+        assert!(!options.contains(&"type".to_owned()));
+        assert_eq!(case.labels("condition.|", ""), ["All", "Any"]);
+    }
+
+    #[test]
     fn workflow_and_route_members_offer_their_own_arguments() {
         let case = case();
         assert_eq!(

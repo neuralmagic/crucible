@@ -28,7 +28,7 @@ use crate::plan::starlark::ctor::{assemble, constructor, validated};
 use crate::plan::starlark::error::{CompileError, MAX_NESTING_DEPTH};
 use crate::plan::starlark::state::{self as dsl, StateMissing};
 use crate::plan::starlark::values::{
-    AnswerRefValue, BoundValue, BrokenTask, CONVERTED, CallFileValue, DeciderValue,
+    AnswerRefValue, BoundValue, BrokenTask, CONVERTED, CallFileValue, CompoundValue, DeciderValue,
     DestinationValue, EachValue, ExternalText, LoopValue, MethodContext, MethodSubject,
     OptionalValue, OthersValue, OutputRefValue, PoisonValue, QuestionValue, SchemaValue,
     SendBackValue, SessionValue, TaskDefaultsValue, TaskValue, WhenValue, WorkflowValue,
@@ -48,6 +48,7 @@ const POSITIONAL: &[&str] = &[
 
 /// Constructors whose one positional argument binds to a named one.
 const LEADING: &[(&str, &str)] = &[
+    ("param.Enum", "choices"),
     ("each", "list"),
     ("repeat", "times"),
     ("loop", "again"),
@@ -996,6 +997,9 @@ fn convert_at(value: Value<'_>, depth: usize) -> dsl::Result<dsl::Value> {
     if let Some(optional) = OptionalValue::from_value(value) {
         return Ok(dsl::Value::Optional(optional.0.clone()));
     }
+    if let Some(compound) = CompoundValue::from_value(value) {
+        return Ok(dsl::Value::Compound(compound.0.clone()));
+    }
     if let Some(when) = WhenValue::from_value(value) {
         return Ok(dsl::Value::When(when.0.clone()));
     }
@@ -1112,6 +1116,7 @@ fn alloc_at<'v>(
         dsl::Value::Workflow(workflow) => heap.alloc(WorkflowValue(workflow)),
         dsl::Value::Schema(schema) => heap.alloc(SchemaValue(schema)),
         dsl::Value::Optional(name) => heap.alloc(OptionalValue(name)),
+        dsl::Value::Compound(compound) => heap.alloc(CompoundValue(compound)),
         dsl::Value::When(when) => heap.alloc(WhenValue(when)),
         dsl::Value::Each(each) => heap.alloc(EachValue(each)),
         dsl::Value::Loop(looping) => heap.alloc(LoopValue(looping)),
@@ -1135,7 +1140,7 @@ pub(crate) fn register_namespaces(
     lane: WorkflowType,
     edition: crate::manifest::edition::Edition,
 ) {
-    for namespace in ["task", "pack", "scored", "bound"] {
+    for namespace in ["task", "pack", "scored", "bound", "condition"] {
         if !namespaces::ALIASES
             .iter()
             .any(|alias| alias.namespace == namespace && alias.lane.includes(lane))
@@ -1151,6 +1156,7 @@ pub(crate) fn register_namespaces(
             }
         });
     }
+    builder.set("param", NamespaceValue(NamespaceKind::Param, edition));
     builder.set("workflow", NamespaceValue(NamespaceKind::Workflow, edition));
     builder.set("report", NamespaceValue(NamespaceKind::Report, edition));
     if lane != WorkflowType::Autoresearch {
@@ -1160,6 +1166,7 @@ pub(crate) fn register_namespaces(
 
 #[derive(Clone, Copy, Debug)]
 enum NamespaceKind {
+    Param,
     Report,
     Route,
     Workflow,
@@ -1168,6 +1175,7 @@ enum NamespaceKind {
 impl NamespaceKind {
     fn name(self) -> &'static str {
         match self {
+            Self::Param => "param",
             Self::Report => "report",
             Self::Route => "route",
             Self::Workflow => "workflow",
@@ -1264,6 +1272,34 @@ impl<'v> StarlarkValue<'v> for Constructor {
             .into_iter()
             .map(|(name, value)| (name.as_str().to_owned(), value))
             .collect();
+        if self.0.namespace == "condition" {
+            let (state, at) = compile_site(eval)?;
+            if let Some(argument) = named.keys().next() {
+                return Err(state.throw(located(
+                    &at,
+                    CompileError::UnknownArgument {
+                        function: self.0.name.to_owned(),
+                        argument: argument.clone(),
+                        suggestion: None,
+                    },
+                )));
+            }
+            if !(2..=32).contains(&positional.items.len()) {
+                return Err(state.throw(located(
+                    &at,
+                    CompileError::CompoundShape(
+                        crate::plan::ir::predicate::PredicateError::Arity {
+                            count: positional.items.len(),
+                        },
+                    ),
+                )));
+            }
+            named.insert(
+                "conditions".to_owned(),
+                eval.heap()
+                    .alloc(AllocList(std::mem::take(&mut positional.items))),
+            );
+        }
         if let namespaces::Target::Workflow(lane) = self.0.target {
             let failure = if named.contains_key("type") {
                 Some(CompileError::FixedWorkflowType {

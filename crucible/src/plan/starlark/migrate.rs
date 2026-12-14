@@ -982,12 +982,9 @@ pub(crate) fn validate_migration_arguments(
                         !bindings
                             .at(expression.span)
                             .contains(namespaces::root(name))
-                            && (namespaces::ALIASES.iter().any(|alias| alias.name == name)
-                                || [
-                                    "task", "pack", "scored", "bound", "route", "report",
-                                    "workflow",
-                                ]
-                                .contains(&name.as_str()))
+                            && namespaces::ALIASES
+                                .iter()
+                                .any(|alias| alias.name == name || alias.namespace == name)
                             && !collected.calls.iter().any(|call| {
                                 call.callee_span == byte_range(expression.span)
                                     || (call.callee_span.start == byte_range(expression.span).start

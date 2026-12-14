@@ -44,6 +44,22 @@ fn enforce_emits(task: &Task, outcome: AttemptOutcome) -> AttemptOutcome {
         AttemptOutcome::Pass(value) => value,
         other => return other,
     };
+    if task.bounded_outputs {
+        for field in task.emits.names() {
+            if let Some(value) = value.get(&field)
+                && let Err(error) = crate::plan::input_delivery::encode(
+                    &field,
+                    value,
+                    crate::plan::input_delivery::FIELD_BYTES,
+                )
+            {
+                return AttemptOutcome::Fail {
+                    note: error.to_string(),
+                    output: None,
+                };
+            }
+        }
+    }
     match emits_violation(&task.emits, &value) {
         None => AttemptOutcome::Pass(value),
         Some(note) => AttemptOutcome::Fail {

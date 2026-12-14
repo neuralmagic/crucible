@@ -191,9 +191,44 @@ pub(crate) fn instance_gate(
     let status = |d: &TaskName| status_for_instance(d, key, results, per_element);
     let not_taken =
         |event, note: String| Some((TaskResult::undispatched(TaskStatus::NotTaken, note), event));
-    if let Some(when) = t.when.as_ref().filter(|w| per_element.contains(w.task())) {
-        let source = TaskName::instance(when.task(), key);
-        match status(when.task()) {
+    if let Some(
+        when @ (crate::plan::ir::predicate::Predicate::All(_)
+        | crate::plan::ir::predicate::Predicate::Any(_)),
+    ) = &t.when
+    {
+        let sources: Vec<_> = when
+            .leaves()
+            .into_iter()
+            .filter_map(|leaf| leaf.task())
+            .collect();
+        if sources.iter().any(|source| per_element.contains(*source))
+            && (t.join != Join::All
+                || sources.iter().all(|source| {
+                    matches!(status(source), TaskStatus::Pass | TaskStatus::NotTaken)
+                }))
+            && let Some(note) = when.unmet(&mut |source| {
+                let name = if per_element.contains(source) {
+                    TaskName::instance(source, key)
+                } else {
+                    source.clone()
+                };
+                results
+                    .get(&name)
+                    .filter(|r| r.status == TaskStatus::Pass)
+                    .and_then(|r| r.output.as_ref())
+            })
+        {
+            return not_taken(TaskEvent::ConditionUnmet, note);
+        }
+    }
+    if let Some(when) = t
+        .when
+        .as_ref()
+        .filter(|w| w.task().is_some_and(|source| per_element.contains(source)))
+        && let Some(task) = when.task()
+    {
+        let source = TaskName::instance(task, key);
+        match status(task) {
             TaskStatus::NotTaken => {
                 return not_taken(
                     TaskEvent::BranchNotTaken,
@@ -202,7 +237,7 @@ pub(crate) fn instance_gate(
             }
             TaskStatus::Pass => {
                 let output = results.get(&source).and_then(|r| r.output.as_ref());
-                if let Some(note) = when.unmet(output, source.as_str()) {
+                if let Some(note) = when.renamed(&|_| source.clone()).unmet(&mut |_| output) {
                     return not_taken(TaskEvent::ConditionUnmet, note);
                 }
             }
@@ -308,10 +343,18 @@ fn instance_inputs(
         let instance = TaskName::instance(d, key);
         inputs.remove(d);
         let r = instance_result(d, key, results, per_element);
-        match node.join {
+        match if node.inputs.is_legacy() {
+            node.join
+        } else {
+            Join::Settled
+        } {
             Join::Settled => {
                 let files = staged.iter().any(|p| p.name == instance);
-                inputs.insert(d.clone(), Value::Object(settled_entry(&r, files)));
+                let mut entry = settled_entry(&r, files);
+                if !node.inputs.is_legacy() {
+                    entry.insert("key".to_owned(), Value::String(key.as_str().to_owned()));
+                }
+                inputs.insert(d.clone(), Value::Object(entry));
             }
             Join::All | Join::Passed => {
                 if matches!(r.status, TaskStatus::Pass | TaskStatus::Skipped)
@@ -326,7 +369,17 @@ fn instance_inputs(
         let Some(entry) = inputs.get_mut(&reference.task) else {
             continue;
         };
-        let output = match node.join {
+        if !node.inputs.is_legacy()
+            && node.join != Join::Settled
+            && entry.get("status").and_then(Value::as_str) != Some("pass")
+        {
+            continue;
+        }
+        let output = match if node.inputs.is_legacy() {
+            node.join
+        } else {
+            Join::Settled
+        } {
             Join::Settled => entry.get_mut("output"),
             Join::All | Join::Passed => Some(entry),
         };

@@ -3113,6 +3113,22 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
         std::fs::write(pack.join("r.schema.json"), r#"{"type": "object"}"#).unwrap();
         let cases: &[(&str, &str)] = &[
             (
+                "agent",
+                "c = task.Agent(\"c\", prompt = \"p\", inputs = {}{extra})\nworkflow.Playbook(tasks = [c])\n",
+            ),
+            (
+                "skill",
+                "c = task.Skill(\"c\", skill = \"skills/demo\", inputs = {}{extra})\nworkflow.Playbook(tasks = [c])\n",
+            ),
+            (
+                "command",
+                "c = task.Command(\"c\", run = \"true\", inputs = {}{extra})\nworkflow.Playbook(tasks = [c])\n",
+            ),
+            (
+                "evaluate",
+                "c = task.Evaluate(\"c\", run = \"true\", inputs = {}{extra})\nworkflow.Playbook(tasks = [c])\n",
+            ),
+            (
                 "route",
                 "u = command(name = \"u\", run = \"true\")\ng = route(name = \"g\", human = True, review = \"review.md\", timeout = \"1h\", depends_on = [u], questions = {\"q\": noul(ask = \"q?\", drop = [\"no\", \"uncertain\"])}{extra})\nworkflow(type = \"playbook\", tasks = [u, g])\n",
             ),
@@ -3305,6 +3321,15 @@ workflow(type = \"playbook\", tasks = [classify, gate, fix, rest, now, later])\n
             }
         }
         for (function, template) in cases {
+            std::fs::write(
+                pack.join("crucible.toml"),
+                if template.contains("inputs = ") {
+                    "edition = 3\n"
+                } else {
+                    "edition = 1\n"
+                },
+            )
+            .unwrap();
             let ok = template.replace("{extra}", "");
             compile_source(&ok, &pack.join("workflow.star"), &pack)
                 .unwrap_or_else(|e| panic!("{function} full-kwarg call must compile: {e}"));

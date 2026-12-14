@@ -340,6 +340,7 @@ function bendPrefix(names: Iterable<string>): string {
 
 /// The route answers an edge's consumer runs on, as its label reads them.
 export function edgeWhen(edge: WorkflowGraphEdge): string | null {
+  if (edge.condition) return edge.condition;
   const when = edge.when ?? null;
   return when === null ? null : `${when.question}: ${when.labels.join('|')}`;
 }

@@ -463,6 +463,7 @@ mod tests {
                     join: crate::playbooks::plan_graph::Join::All,
                     required: true,
                     when: None,
+                    condition: None,
                     aligned: false,
                     keyed: Vec::new(),
                 },
@@ -472,6 +473,7 @@ mod tests {
                     join: crate::playbooks::plan_graph::Join::All,
                     required: true,
                     when: None,
+                    condition: None,
                     aligned: false,
                     keyed: Vec::new(),
                 }

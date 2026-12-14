@@ -74,8 +74,9 @@ mod plan {
     #[cfg(feature = "autoresearch")]
     pub use crucible::plan::worktree;
     pub use crucible::plan::{
-        STAGED_INPUTS, TASK_NAME_ENV, admission, attempt, exec, history, ir, machine, route, run,
-        runner, setup, starlark, task_runner, term_img, workflow, workspace_runner,
+        INPUTS_ENV, INPUTS_FILE_ENV, STAGED_INPUTS, TASK_NAME_ENV, admission, attempt, exec,
+        history, input_delivery, ir, machine, route, run, runner, setup, starlark, task_runner,
+        term_img, workflow, workspace_runner,
     };
     #[cfg(any(test, feature = "autoresearch"))]
     pub use crucible::plan::{files, template};

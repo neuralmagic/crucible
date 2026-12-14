@@ -44,18 +44,18 @@
   ],
   "session_log": [
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"a\",\"attempt\":1,\"estimate_usd\":0.125}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"a\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.4,\"output\":{},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"a\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.4,\"output\":{},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"b\",\"attempt\":1,\"estimate_usd\":0.125}",
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"c\",\"attempt\":1,\"estimate_usd\":0.125}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"b\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.4,\"output\":{},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"c\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.4,\"output\":{},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"b\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.4,\"output\":{},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"c\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.4,\"output\":{},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"d\",\"attempt\":1,\"estimate_usd\":0.0}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"d\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"e\",\"status\":\"blocked\",\"plan_version\":1,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":0,\"cost_usd\":0.0,\"note\":\"budget ceiling reached\",\"blocked\":{\"reason\":\"budget_ceiling\"},\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"d\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"e\",\"status\":\"blocked\",\"plan_version\":2,\"task_kind\":\"agent\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":0,\"cost_usd\":0.0,\"note\":\"budget ceiling reached\",\"blocked\":{\"reason\":\"budget_ceiling\"},\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"f\",\"attempt\":1,\"estimate_usd\":0.0}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"f\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"f\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"report\",\"attempt\":1,\"estimate_usd\":0.0}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"report\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}"
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"report\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}"
   ],
   "spent_usd": 1.2000000000000002,
   "valid": false

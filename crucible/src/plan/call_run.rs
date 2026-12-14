@@ -834,6 +834,8 @@ mod tests {
 
     fn call(bindings: BTreeMap<String, Binding>, file_params: &[&str], join: Join) -> Task {
         Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: "ship".into(),
             task: TaskKind::Call {
                 alias: CallAlias::parse("release").unwrap(),

@@ -374,6 +374,8 @@ pub(crate) mod tests {
 
     fn task(name: &str, deps: &[&str], needs: &str, required: bool) -> Task {
         Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: name.into(),
             task: TaskKind::Command {
                 command: "true".into(),
@@ -1233,6 +1235,8 @@ pub(crate) mod tests {
             task("m-c", &[], "any", true),
         ];
         tasks.push(Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: "pick".into(),
             task: TaskKind::TopK {
                 k: 2,
@@ -1299,6 +1303,8 @@ pub(crate) mod tests {
     fn top_k_fails_on_scoreless_input() {
         let mut tasks = vec![task("m", &[], "any", false)];
         tasks.push(Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: "pick".into(),
             task: TaskKind::TopK {
                 k: 1,
@@ -1512,6 +1518,8 @@ pub(crate) mod tests {
             task("m-bad", &[], "any", false),
         ];
         let pick = Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: "pick".into(),
             task: TaskKind::TopK {
                 k: 1,

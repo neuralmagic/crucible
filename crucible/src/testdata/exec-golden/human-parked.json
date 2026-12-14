@@ -29,13 +29,13 @@
   ],
   "session_log": [
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"plan\",\"attempt\":1,\"estimate_usd\":0.0}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"plan\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.25,\"output\":{\"gpus\":8},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"plan\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.25,\"output\":{\"gpus\":8},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"side\",\"attempt\":1,\"estimate_usd\":0.0}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"side\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"gate\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"route\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"decision\":{\"decided_at\":\"2026-10-06T17:00:00Z\",\"decided_by\":\"user:wren\",\"evidence_digest\":\"sha256:ab\",\"labels\":{\"go\":[\"approve\"]}},\"go\":{\"confidence\":1.0,\"label\":\"approve\",\"probabilities\":{\"approve\":1.0}}},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"side\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"gate\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"route\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"decision\":{\"decided_at\":\"2026-10-06T17:00:00Z\",\"decided_by\":\"user:wren\",\"evidence_digest\":\"sha256:ab\",\"labels\":{\"go\":[\"approve\"]}},\"go\":{\"confidence\":1.0,\"label\":\"approve\",\"probabilities\":{\"approve\":1.0}}},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"launch\",\"attempt\":1,\"estimate_usd\":0.0}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"launch\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"skip\",\"status\":\"not_taken\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":0,\"cost_usd\":0.0,\"note\":\"gate.go resolved to approve\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}"
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"launch\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"skip\",\"status\":\"not_taken\",\"plan_version\":2,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":0,\"cost_usd\":0.0,\"note\":\"gate.go resolved to approve\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}"
   ],
   "spent_usd": 0.25,
   "valid": true

@@ -544,6 +544,8 @@ mod tests {
 
     fn task(name: &str, kind: TaskKind) -> Task {
         Task {
+            inputs: Default::default(),
+            bounded_outputs: false,
             name: name.into(),
             task: kind,
             depends_on: Vec::new(),

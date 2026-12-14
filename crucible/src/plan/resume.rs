@@ -39,7 +39,7 @@ pub struct RunStart {
 /// it, so a relaunch with different ones digests differently.
 pub fn plan_digest(plan: &ValidPlan) -> String {
     crucible_contract::artifact::content_digest(
-        serde_json::to_string(plan.plan())
+        serde_json::to_string(&plan.wire_plan())
             .unwrap_or_default()
             .as_bytes(),
     )

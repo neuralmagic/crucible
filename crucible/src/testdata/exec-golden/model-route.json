@@ -37,15 +37,15 @@
   ],
   "session_log": [
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"classify\",\"attempt\":1,\"estimate_usd\":0.0}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"classify\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.1,\"output\":{\"area\":\"scheduler\"},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"gate\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"route\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"area\":{\"confidence\":1.0,\"label\":\"scheduler\",\"probabilities\":{\"scheduler\":1.0}}},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"classify\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.1,\"output\":{\"area\":\"scheduler\"},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"gate\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"route\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"area\":{\"confidence\":1.0,\"label\":\"scheduler\",\"probabilities\":{\"scheduler\":1.0}}},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"fix\",\"attempt\":1,\"estimate_usd\":0.0}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"fix\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"fix\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"verify\",\"attempt\":1,\"estimate_usd\":0.0}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"verify\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"punt\",\"status\":\"not_taken\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":0,\"cost_usd\":0.0,\"note\":\"gate.area resolved to scheduler\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"verify\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"punt\",\"status\":\"not_taken\",\"plan_version\":2,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":0,\"cost_usd\":0.0,\"note\":\"gate.area resolved to scheduler\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}",
     "{\"v\":1,\"kind\":\"task_started\",\"task\":\"wrap\",\"attempt\":1,\"estimate_usd\":0.0}",
-    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"wrap\",\"status\":\"pass\",\"plan_version\":1,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}"
+    "{\"v\":1,\"kind\":\"task_result\",\"task\":\"wrap\",\"status\":\"pass\",\"plan_version\":2,\"task_kind\":\"command\",\"iter\":0,\"digest\":\"\",\"job\":\"\",\"attempts\":1,\"cost_usd\":0.0,\"output\":{\"score\":1.0},\"note\":\"\",\"secs\":0.0,\"trace_id\":\"\",\"span_id\":\"\"}"
   ],
   "spent_usd": 0.1,
   "valid": true

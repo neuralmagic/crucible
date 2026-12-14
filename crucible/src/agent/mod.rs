@@ -155,6 +155,14 @@ fn command_backend(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if args
+        .env
+        .iter()
+        .any(|(name, _)| name == crucible::plan::input_delivery::ENV)
+    {
+        c.env_remove(crucible::plan::INPUTS_ENV)
+            .env_remove(crucible::plan::INPUTS_FILE_ENV);
+    }
     if let Some(session) = session {
         c.env("CRUCIBLE_AGENT_SESSION", &session.logical_name)
             .env("CRUCIBLE_AGENT_SESSION_ID", &session.provider_id)
@@ -216,6 +224,14 @@ fn local_command(
     // Harness-injected env (the OTLP collector's OTEL_* matrix) wins over the manifest env.
     for (k, v) in extra_env {
         cmd.env(k, v);
+    }
+    if args
+        .env
+        .iter()
+        .any(|(name, _)| name == crucible::plan::input_delivery::ENV)
+    {
+        cmd.env_remove(crucible::plan::INPUTS_ENV)
+            .env_remove(crucible::plan::INPUTS_FILE_ENV);
     }
     Ok(cmd)
 }

@@ -406,6 +406,43 @@ impl Display for Subject {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ConditionKind {
+    All,
+    Any,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ConditionOperand {
+    When(WhenSpec),
+    Answer(AnswerRef),
+    Output(DeclaredOutput),
+    Compound(CompoundSpec),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CompoundSpec {
+    pub(crate) kind: ConditionKind,
+    pub(crate) operands: Vec<ConditionOperand>,
+}
+
+#[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
+pub(crate) struct CompoundValue(#[allocative(skip)] pub(crate) CompoundSpec);
+
+starlark_simple_value!(CompoundValue);
+
+impl Display for CompoundValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.0.kind {
+            ConditionKind::All => "condition.All(...)",
+            ConditionKind::Any => "condition.Any(...)",
+        })
+    }
+}
+
+#[starlark_value(type = "compound_condition")]
+impl<'v> StarlarkValue<'v> for CompoundValue {}
+
 /// `subject.any_of(...)` or `subject.otherwise()`.
 #[derive(Clone, Debug)]
 pub(crate) struct WhenSpec {

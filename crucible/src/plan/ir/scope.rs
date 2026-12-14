@@ -360,10 +360,16 @@ pub(crate) fn check_placement(t: &Task, scope: &Scope<'_, '_>) -> Result<(), Pla
             .iter()
             .find(reserved)
             .or_else(|| scope.ancestors(t).into_iter().find(reserved));
+        let other = other.map(|name| name.0.as_str()).or_else(|| {
+            t.inputs
+                .bindings()
+                .map(|(name, _)| name.as_str())
+                .find(|name| LOOP_INPUTS.contains(name))
+        });
         if let Some(other) = other {
             return Err(PlanError::LoopInputCollision {
                 task: task(),
-                other: other.0.clone(),
+                other: other.to_owned(),
             });
         }
     }
@@ -776,5 +782,26 @@ pub(crate) mod tests {
                 dependency: "fix".into()
             }
         );
+    }
+
+    #[test]
+    fn named_inputs_cannot_shadow_values_in_the_enclosing_loop() {
+        for alias in ["prev", "round"] {
+            let tasks = json!([looping(json!([
+                with(
+                    command("producer", &[]),
+                    json!({"emits":{"value":"integer"}})
+                ),
+                with(
+                    decide(&[]),
+                    json!({"inputs":{alias:{"task":"producer","field":"value"}}})
+                )
+            ]))]);
+            let mut p = plan(tasks);
+            p.version = 2;
+            assert!(
+                matches!(p.validate(), Err(PlanError::LoopInputCollision { other, .. }) if other == alias)
+            );
+        }
     }
 }

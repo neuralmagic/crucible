@@ -243,20 +243,40 @@ pub(crate) fn check_route(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErr
 }
 
 pub(crate) fn check_when(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanError> {
+    let Some(predicate) = &t.when else {
+        return Ok(());
+    };
+    predicate
+        .shape()
+        .map_err(|error| PlanError::InvalidPredicate {
+            task: scope.path(t),
+            error,
+        })?;
+    for leaf in predicate.leaves() {
+        check_predicate(t, leaf, scope)?;
+    }
+    Ok(())
+}
+
+fn check_predicate(
+    t: &Task,
+    predicate: &Predicate,
+    scope: &Scope<'_, '_>,
+) -> Result<(), PlanError> {
     let path = scope.path(t);
     let task = || path.clone();
-    let Some(predicate) = &t.when else {
+    let Some(source) = predicate.task() else {
         return Ok(());
     };
     let target_found = t
         .depends_on
-        .contains(predicate.task())
-        .then(|| scope.lookup(predicate.task()))
+        .contains(source)
+        .then(|| scope.lookup(source))
         .flatten();
     let Some(target_found) = target_found else {
         return Err(PlanError::WhenNotADependency {
             task: task(),
-            route: predicate.task().0.clone(),
+            route: source.0.clone(),
         });
     };
     let when = match predicate {
@@ -276,6 +296,7 @@ pub(crate) fn check_when(t: &Task, scope: &Scope<'_, '_>) -> Result<(), PlanErro
             return check_field_predicate(&task(), field, target_found.task, &target_found.path);
         }
         Predicate::Route(when) => when,
+        Predicate::All(_) | Predicate::Any(_) => return Ok(()),
     };
     {
         let route = || when.task.0.clone();

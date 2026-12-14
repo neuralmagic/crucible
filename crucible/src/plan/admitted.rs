@@ -39,7 +39,7 @@ pub fn plan_admitted(
 
 pub fn plan_sketched(tasks: &[Task]) -> crucible_contract::session::SessionEvent {
     crucible_contract::session::SessionEvent::PlanAdmitted {
-        plan_version: 1,
+        plan_version: 2,
         reason: String::new(),
         budget_usd: 0.0,
         tasks: tasks
@@ -69,9 +69,27 @@ fn nested(placed: &[Placed<'_>], definitions: &BTreeMap<String, String>) -> Vec<
             if let Some(Over::Ref(over)) = &p.task.over {
                 wire.over = reference(over);
             }
+            wire.inputs = (!p.task.inputs.is_legacy()).then(|| {
+                p.task
+                    .inputs
+                    .bindings()
+                    .map(|(name, r)| (name.as_str().to_owned(), reference(r)))
+                    .collect()
+            });
             wire.keyed = p.task.keyed.iter().map(reference).collect();
             if let Some(when) = &p.task.when {
-                wire.when = naming(when, TaskName(path(when.task()))).to_string();
+                wire.when = naming(when, &|task| TaskName(path(task))).to_string();
+                wire.when_sources = when
+                    .leaves()
+                    .into_iter()
+                    .filter_map(Predicate::task)
+                    .filter(|_| when.task().is_none())
+                    .map(path)
+                    .filter({
+                        let mut seen = BTreeSet::new();
+                        move |path| seen.insert(path.clone())
+                    })
+                    .collect();
             }
             if let Some(revise) = &p.task.revise {
                 wire.revise = paths(&revise.tasks);
@@ -83,14 +101,16 @@ fn nested(placed: &[Placed<'_>], definitions: &BTreeMap<String, String>) -> Vec<
         .collect()
 }
 
-fn naming(when: &Predicate, task: TaskName) -> Predicate {
+fn naming(when: &Predicate, name: &impl Fn(&TaskName) -> TaskName) -> Predicate {
     match when {
+        Predicate::All(parts) => Predicate::All(parts.iter().map(|p| naming(p, name)).collect()),
+        Predicate::Any(parts) => Predicate::Any(parts.iter().map(|p| naming(p, name)).collect()),
         Predicate::Route(route) => Predicate::Route(When {
-            task,
+            task: name(&route.task),
             ..route.clone()
         }),
         Predicate::Field(field) => Predicate::Field(FieldPredicate {
-            task,
+            task: name(&field.task),
             ..field.clone()
         }),
     }
@@ -118,6 +138,24 @@ fn wire(t: &Task, path: &str, definition: String) -> PlanTaskWire {
             .unwrap_or_default(),
         max_fanout: t.max_fanout.unwrap_or_default(),
         when: t.when.as_ref().map(ToString::to_string).unwrap_or_default(),
+        inputs: (!t.inputs.is_legacy()).then(|| {
+            t.inputs
+                .bindings()
+                .map(|(name, reference)| (name.as_str().to_owned(), reference.to_string()))
+                .collect()
+        }),
+        when_sources: t
+            .when
+            .iter()
+            .filter(|when| when.task().is_none())
+            .flat_map(Predicate::leaves)
+            .filter_map(Predicate::task)
+            .map(ToString::to_string)
+            .filter({
+                let mut seen = BTreeSet::new();
+                move |path| seen.insert(path.clone())
+            })
+            .collect(),
         keyed: t.keyed.iter().map(ToString::to_string).collect(),
         revise: t
             .revise
@@ -383,5 +421,41 @@ mod tests {
                 .when,
             "seed.go in true"
         );
+    }
+
+    #[test]
+    fn compound_admission_sources_are_unique_at_root_and_inside_blocks() {
+        let tasks = json!([
+            with(
+                command("source", &[]),
+                json!({"emits":{"a":"boolean","b":"boolean"}})
+            ),
+            with(
+                command("consumer", &["source"]),
+                json!({"when":{"all":[{"task":"source","field":"a"},{"task":"source","field":"b"}]}})
+            )
+        ]);
+        for nested in [false, true] {
+            let tasks = if nested {
+                json!([block("root", &[], tasks.clone())])
+            } else {
+                tasks.clone()
+            };
+            let valid = plan(tasks).validate().unwrap();
+            let (tasks, children) = admitted(plan_admitted(&valid, None));
+            let list = if nested { children } else { tasks };
+            let consumer = list
+                .iter()
+                .find(|task| task.name.ends_with("consumer"))
+                .unwrap();
+            assert_eq!(
+                consumer.when_sources,
+                if nested {
+                    vec!["root/source"]
+                } else {
+                    vec!["source"]
+                }
+            );
+        }
     }
 }

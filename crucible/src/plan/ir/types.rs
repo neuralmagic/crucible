@@ -357,6 +357,7 @@ impl<'de> Deserialize<'de> for Emits {
 
 /// One declared output field of one task: what a mapped task fans out over.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutputRef {
     pub task: TaskName,
     pub field: OutputField,

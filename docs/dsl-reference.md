@@ -17,6 +17,16 @@ These names work in existing editions and preserve the compiled graph and lane r
 
 | Namespaced form | Flat form | Availability |
 | --- | --- | --- |
+| `condition.All` | `—` | Routed |
+| `condition.Any` | `—` | Routed |
+| `param.String` | `literal parameter declaration` | Common |
+| `param.Int` | `literal parameter declaration` | Common |
+| `param.Number` | `literal parameter declaration` | Common |
+| `param.Bool` | `literal parameter declaration` | Common |
+| `param.StringList` | `literal parameter declaration` | Common |
+| `param.Json` | `literal parameter declaration` | Common |
+| `param.File` | `literal parameter declaration` | Common |
+| `param.Enum` | `literal parameter declaration` | Common |
 | `task.Each` | `each` | Common |
 | `task.Optional` | `optional` | Routed |
 | `task.Repeat` | `repeat` | Common |
@@ -62,6 +72,14 @@ These names work in existing editions and preserve the compiled graph and lane r
 `prompt_file()`, `schema_file()`, and `load()` are the only file access, all confined below the pack directory or a library it vendors (`@name//path`), and a loaded module cannot re-export what it loaded. The surface has no processes, network access, clock, or randomness.
 
 For what the engine does with the compiled graph, see [Work graphs](./work-graphs.md); for the normative rules, see the [implementation contract](./crucible-contract.md).
+
+## Parameters, conditions, and inferred playbooks
+
+A leading `params` dictionary accepts `param.String`, `param.Int`, `param.Number`, `param.Bool`, `param.StringList`, `param.Json`, `param.File`, and `param.Enum`. These declarations are read without evaluating source and require literal options. For example: `params = {"attempts": param.Int(default = 3, min = 1, max = 10), "mode": param.Enum(["quick", "thorough"], default = "quick")}`. Dictionary declarations remain supported with identical schemas and bindings. Read a bound value with `pack.param("attempts")`.
+
+`condition.All(a.ready, b.ready)` requires every predicate; `condition.Any(a.ready, b.ready)` requires one. They accept 2 to 32 operands and may nest within 64 total nodes and depth 8. Every source becomes a dependency, and normal joins still apply: `Any` does not bypass a failed `all`-join dependency. Failed or absent sources contribute false. Use explicit answer selections inside compounds; `otherwise()` is refused there. Route label coverage still applies to every leaf, without asserting exhaustive coverage of every combination of independent questions.
+
+`workflow.Playbook(result = final)` infers `final` and its transitive dependencies in construction order. It retains complete blocks, including their cleanup. Disconnected constructed tasks remain errors. Use an explicit `tasks` list for independent reports or cleanup, `task.Others()`, or repeated names in separate scopes. Other workflow lanes still require their task lists.
 
 ## Report destinations and call helpers
 
@@ -111,7 +129,8 @@ Takes one positional argument, `name`.
 | `sandbox` | `str` | An `[agent.sandbox.<name>]`: its image, and only the secrets, relay files, broker reach, and egress it lists. Unset runs in the `[agent]` sandbox. |
 | `session` | `session \| str` | Join a durable conversation. A task in a session cannot be isolated. |
 | `repair` | `int` | Repair turns, up to 3. When a passing turn's output misses a declared field or file, or breaks its type or schema, the same session is resumed with the masked validation notes and asked to fix it in place, then checked again. Repairs share the attempt's timeout and cost. Default 0; refused on `command` and `evaluate`. |
-| `depends_on` | `list[task \| optional(task) \| others()]` | Dependencies. Readiness decides execution order; declaration order does not. A task named by `over`, `keyed`, or `when` is a dependency without being listed. |
+| `inputs` | `dict[string, output]` | Edition 3 named inputs. References imply dependencies; an empty map selects no upstream values. Omit to preserve legacy whole-output delivery. Agent, skill, command, and evaluate tasks receive selected values through CRUCIBLE_INPUTS_DIR. |
+| `depends_on` | `list[task \| optional(task) \| others()]` | Dependencies. Readiness decides execution order; declaration order does not. A task named by `inputs`, `over`, `keyed`, or `when` is a dependency without being listed. |
 | `needs` | `str` | The substrate capability the task needs, such as `"decision"`. The default `"any"` runs everywhere. A required task whose capability is unavailable truncates the plan before dispatch; an advisory one is skipped with its dependents. |
 | `join` | `"all" \| "passed" \| "settled"` | Which dependencies must have passed: `all` every one, `passed` at least one and only those are forwarded, `finished` none — it dispatches once every dependency is terminal, whatever it settled as, unless the run has already halted, and forwards each one as {status, note, output, files}. `settled` is the older spelling. |
 | `required` | `bool` | False makes the task advisory: it blocks dependents but cannot invalidate the run. |
@@ -147,7 +166,8 @@ Takes one positional argument, `name`.
 | `sandbox` | `str` | An `[agent.sandbox.<name>]`: its image, and only the secrets, relay files, broker reach, and egress it lists. Unset runs in the `[agent]` sandbox. |
 | `session` | `session \| str` | Join a durable conversation. A task in a session cannot be isolated. |
 | `repair` | `int` | Repair turns, up to 3. When a passing turn's output misses a declared field or file, or breaks its type or schema, the same session is resumed with the masked validation notes and asked to fix it in place, then checked again. Repairs share the attempt's timeout and cost. Default 0; refused on `command` and `evaluate`. |
-| `depends_on` | `list[task \| optional(task) \| others()]` | Dependencies. Readiness decides execution order; declaration order does not. A task named by `over`, `keyed`, or `when` is a dependency without being listed. |
+| `inputs` | `dict[string, output]` | Edition 3 named inputs. References imply dependencies; an empty map selects no upstream values. Omit to preserve legacy whole-output delivery. Agent, skill, command, and evaluate tasks receive selected values through CRUCIBLE_INPUTS_DIR. |
+| `depends_on` | `list[task \| optional(task) \| others()]` | Dependencies. Readiness decides execution order; declaration order does not. A task named by `inputs`, `over`, `keyed`, or `when` is a dependency without being listed. |
 | `needs` | `str` | The substrate capability the task needs, such as `"decision"`. The default `"any"` runs everywhere. A required task whose capability is unavailable truncates the plan before dispatch; an advisory one is skipped with its dependents. |
 | `join` | `"all" \| "passed" \| "settled"` | Which dependencies must have passed: `all` every one, `passed` at least one and only those are forwarded, `finished` none — it dispatches once every dependency is terminal, whatever it settled as, unless the run has already halted, and forwards each one as {status, note, output, files}. `settled` is the older spelling. |
 | `required` | `bool` | False makes the task advisory: it blocks dependents but cannot invalidate the run. |
@@ -178,7 +198,8 @@ Takes one positional argument, `name`.
 | `run` | `str \| dict` | A shell string run through `sh -c`, or `{"executable": "tool", "args": [...]}` executed without shell expansion. |
 | `execution` | `dict` | Execution requirements: `kind` (`process` or `container`), workspace-relative `working_dir`, and optional `resources` with `requests`/`limits` in `cpu_millis`/`memory_mib`. Container execution also requires `image`. Cannot be combined with the image argument. |
 | `image` | `str` | Container image required to execute this command. Runners without container support refuse it. |
-| `depends_on` | `list[task \| optional(task) \| others()]` | Dependencies. Readiness decides execution order; declaration order does not. A task named by `over`, `keyed`, or `when` is a dependency without being listed. |
+| `inputs` | `dict[string, output]` | Edition 3 named inputs. References imply dependencies; an empty map selects no upstream values. Omit to preserve legacy whole-output delivery. Agent, skill, command, and evaluate tasks receive selected values through CRUCIBLE_INPUTS_DIR. |
+| `depends_on` | `list[task \| optional(task) \| others()]` | Dependencies. Readiness decides execution order; declaration order does not. A task named by `inputs`, `over`, `keyed`, or `when` is a dependency without being listed. |
 | `needs` | `str` | The substrate capability the task needs, such as `"decision"`. The default `"any"` runs everywhere. A required task whose capability is unavailable truncates the plan before dispatch; an advisory one is skipped with its dependents. |
 | `join` | `"all" \| "passed" \| "settled"` | Which dependencies must have passed: `all` every one, `passed` at least one and only those are forwarded, `finished` none — it dispatches once every dependency is terminal, whatever it settled as, unless the run has already halted, and forwards each one as {status, note, output, files}. `settled` is the older spelling. |
 | `required` | `bool` | False makes the task advisory: it blocks dependents but cannot invalidate the run. |
@@ -211,7 +232,8 @@ Takes one positional argument, `name`.
 | `image` | `str` | Container image required to execute this command. Runners without container support refuse it. |
 | `threshold` | `at_least(n) \| at_most(n)` | Grade the emitted score against this bound. `pass = false` fails a score within it; `pass` cannot pass a score outside it. |
 | `direction` | `"lower" \| "higher"` | Deprecated. Write `threshold = at_least(n) or at_most(n)`. |
-| `depends_on` | `list[task \| optional(task) \| others()]` | Dependencies. Readiness decides execution order; declaration order does not. A task named by `over`, `keyed`, or `when` is a dependency without being listed. |
+| `inputs` | `dict[string, output]` | Edition 3 named inputs. References imply dependencies; an empty map selects no upstream values. Omit to preserve legacy whole-output delivery. Agent, skill, command, and evaluate tasks receive selected values through CRUCIBLE_INPUTS_DIR. |
+| `depends_on` | `list[task \| optional(task) \| others()]` | Dependencies. Readiness decides execution order; declaration order does not. A task named by `inputs`, `over`, `keyed`, or `when` is a dependency without being listed. |
 | `needs` | `str` | The substrate capability the task needs, such as `"decision"`. The default `"any"` runs everywhere. A required task whose capability is unavailable truncates the plan before dispatch; an advisory one is skipped with its dependents. |
 | `join` | `"all" \| "passed" \| "settled"` | Which dependencies must have passed: `all` every one, `passed` at least one and only those are forwarded, `finished` none — it dispatches once every dependency is terminal, whatever it settled as, unless the run has already halted, and forwards each one as {status, note, output, files}. `settled` is the older spelling. |
 | `required` | `bool` | False makes the task advisory: it blocks dependents but cannot invalidate the run. |
