@@ -1,8 +1,21 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page, type Route } from '@playwright/test';
 import { PLAYBOOK_RUN, stubApi } from './api';
+import type { components } from '../src/api/schema';
 
 const LAUNCH = '/playbooks/survey/launch';
+
+async function withProvider(page: Page): Promise<void> {
+  const provider: components['schemas']['ProviderDto'] = {
+    id: 'openai', display_name: 'Test provider', kind: 'openai',
+    default_model: 'default-model', models: ['default-model', 'chosen-model'],
+    roles: ['agent'], owner: 'user:wren', harness: 'codex',
+  };
+  await page.route('**/api/config/providers', (route: Route) => route.fulfill({
+    status: 200, contentType: 'application/json',
+    body: JSON.stringify({ providers: [provider], defaults: [] }),
+  }));
+}
 
 async function ready(page: Page, path: string): Promise<void> {
   const crashes: string[] = [];
@@ -28,6 +41,45 @@ async function refuseWith(page: Page, field: string, message: string): Promise<v
 }
 
 test.describe('playbook launch form', () => {
+  for (const mode of ['now', 'schedule'] as const) {
+    test(`sends the selected provider and custom model when launching ${mode}`, async ({ page }) => {
+      await stubApi(page);
+      await withProvider(page);
+      let sent: unknown = null;
+      const endpoint = mode === 'now' ? '**/api/playbooks/survey/launch' : '**/api/schedules';
+      await page.route(endpoint, (route: Route) => {
+        sent = route.request().postDataJSON();
+        return route.fulfill({
+          status: 422, contentType: 'application/json',
+          body: JSON.stringify({ error: 'model rejected by the provider' }),
+        });
+      });
+      await ready(page, LAUNCH);
+      await page.locator('#launch-param-topic').fill('attention');
+      await page.locator('#launch-provider').click();
+      await page.getByRole('option', { name: /Test provider/ }).click();
+      await page.locator('#launch-model').selectOption('chosen-model');
+      await page.locator('#launch-model').selectOption({ label: 'Other…' });
+      await page.locator('#launch-model-other').fill('custom-model');
+      if (mode === 'schedule') {
+        await page.getByRole('button', { name: 'On a schedule' }).click();
+        await page.locator('#launch-tz').fill('UTC');
+        await page.getByRole('button', { name: 'Preview firings' }).click();
+      }
+      const submit = page.getByRole('button', { name: mode === 'now' ? 'Launch' : 'Schedule', exact: true });
+      await submit.click();
+      await expect.poll(() => sent).toMatchObject({
+        provider: 'openai', model: 'custom-model', params: { topic: 'attention' },
+      });
+      await expect(page.getByRole('alert')).toHaveText('model rejected by the provider');
+      await page.locator('#launch-provider').click();
+      await page.getByRole('option', { name: 'Configured default' }).click();
+      await submit.click();
+      await expect.poll(() => sent).not.toHaveProperty('provider');
+      expect(sent).not.toHaveProperty('model');
+    });
+  }
+
   test('renders the pack schema with defaults and doc strings', async ({ page }) => {
     await stubApi(page);
     await ready(page, LAUNCH);
@@ -99,11 +151,20 @@ test.describe('playbook launch form', () => {
 
   test('a relaunch prefills the form from the run snapshot, still editable', async ({ page }) => {
     await stubApi(page);
+    await withProvider(page);
+    await page.route('**/api/playbook-runs/*', (route: Route) => route.fulfill({
+      status: 200, contentType: 'application/json',
+      body: JSON.stringify({
+        launch: { ...PLAYBOOK_RUN, agent_provider: 'openai', agent_model: 'chosen-model' },
+      }),
+    }));
     await ready(page, `${LAUNCH}?relaunch=playbook%3Asurvey%3A0199`);
 
     await expect(page.locator('#launch-param-topic')).toHaveValue('attention kernels');
     await expect(page.locator('#launch-param-depth')).toHaveValue('deep');
     await expect(page.locator('#launch-max-time')).toHaveValue('2h');
+    await expect(page.locator('#launch-provider')).toContainText('Test provider');
+    await expect(page.locator('#launch-model')).toHaveValue('chosen-model');
     await expect(page.getByText('Prefilled from playbook:survey:0199')).toBeVisible();
 
     await page.locator('#launch-param-topic').fill('paged attention');

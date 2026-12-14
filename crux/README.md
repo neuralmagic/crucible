@@ -63,6 +63,21 @@ the whole value of the response.
 `crux --help` is the full list. Each subcommand is also an MCP tool (`crucible_*`) on the hosted
 surface. The ones worth knowing before the rest:
 
+### `schedule-create` — schedule a registered playbook
+
+```sh
+crux schedule-create PLAYBOOK_ID \
+  --cron-expr '0 6 * * MON-FRI' --tz America/New_York \
+  --max-cost 5 --max-time 30m \
+  --provider PROVIDER_ID --model MODEL_ID \
+  --params '{}'
+```
+
+Each firing uses the selected provider and model. `--model` requires `--provider`;
+omitting the model uses that provider's default. Omit both to resolve through the
+controller's configured defaults. `--tz` defaults to UTC. Use `crux providers` to
+find provider IDs and `crux playbook-schema PLAYBOOK_ID` to inspect the parameters.
+
 ### `whoami`
 
 ```

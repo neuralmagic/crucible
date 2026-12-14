@@ -2,7 +2,8 @@
 
 use crate::client::{Client, encode};
 use crate::dto;
-use crate::ops::{Operation, pretty, read_body};
+use crate::ops::playbooks::parse_json;
+use crate::ops::{Operation, pretty, put_trimmed, read_body};
 use crate::render;
 use anyhow::{Result, bail};
 use rmcp::schemars;
@@ -15,6 +16,75 @@ pub struct Schedules {
     #[arg(long)]
     #[serde(default)]
     pub json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, clap::Args)]
+pub struct ScheduleCreate {
+    #[arg(help = "Registered playbook id")]
+    pub playbook: String,
+    #[arg(long, default_value = "{}", value_parser = parse_json, help = "The params object its schema accepts, as JSON")]
+    pub params: Value,
+    #[arg(long, help = "Dollar ceiling for each firing")]
+    pub max_cost: f64,
+    #[arg(long, help = "Wall-clock ceiling for each firing, e.g. 30m, 2h")]
+    pub max_time: String,
+    #[arg(long, help = "Five-field cron expression, e.g. '0 6 * * MON-FRI'")]
+    pub cron_expr: String,
+    #[arg(
+        long,
+        default_value = "UTC",
+        help = "IANA time zone for the cron expression"
+    )]
+    pub tz: String,
+    #[arg(
+        long,
+        help = "Cluster to dispatch onto. Omit for the controller's default"
+    )]
+    pub dispatch_target: Option<String>,
+    #[arg(
+        long,
+        help = "Registered inference provider. Omit to resolve through configured defaults"
+    )]
+    pub provider: Option<String>,
+    #[arg(
+        long,
+        requires = "provider",
+        help = "The model to ask that provider for. Needs --provider; omit for its default"
+    )]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl Operation for ScheduleCreate {
+    type Output = dto::Schedule;
+
+    async fn call(&self, c: &Client) -> Result<Value> {
+        let mut body = serde_json::json!({
+            "playbook": self.playbook,
+            "params": self.params,
+            "max_cost": self.max_cost,
+            "max_time": self.max_time,
+            "cron_expr": self.cron_expr,
+            "tz": self.tz,
+        });
+        put_trimmed(
+            &mut body,
+            "dispatch_target",
+            self.dispatch_target.as_deref(),
+        );
+        put_trimmed(&mut body, "provider", self.provider.as_deref());
+        put_trimmed(&mut body, "model", self.model.as_deref());
+        c.post("/api/schedules", Some(&body)).await
+    }
+
+    fn render(&self, _c: &Client, schedule: Self::Output) -> Result<String> {
+        Ok(render::schedules(&[schedule]))
+    }
+
+    fn json(&self) -> bool {
+        self.json
+    }
 }
 
 impl Operation for Schedules {
@@ -464,7 +534,8 @@ impl Operation for WebhookPreview {
 #[cfg(test)]
 mod tests {
     use crate::dto::TestCursor;
-    use crate::ops::launches::ScheduleTestFire;
+    use crate::ops::Operation;
+    use crate::ops::launches::{ScheduleCreate, ScheduleTestFire};
     use clap::Parser;
 
     #[derive(Parser)]
@@ -500,5 +571,101 @@ mod tests {
             json: false,
         };
         assert!(both.test_cursor().is_err());
+    }
+
+    #[derive(Debug, Parser)]
+    struct CreateArgv {
+        #[command(flatten)]
+        op: ScheduleCreate,
+    }
+
+    #[test]
+    fn a_scheduled_model_requires_a_provider() {
+        let error = CreateArgv::try_parse_from([
+            "crux",
+            "survey",
+            "--cron-expr",
+            "0 6 * * MON-FRI",
+            "--max-cost",
+            "5",
+            "--max-time",
+            "30m",
+            "--model",
+            "chosen-model",
+        ])
+        .expect_err("a model needs a provider");
+        assert!(error.to_string().contains("--provider"));
+    }
+
+    #[tokio::test]
+    async fn creating_a_schedule_posts_the_recurrence_and_selected_model() {
+        use crate::client::Client;
+        use crate::config::{Auth, Config};
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+
+        let app = Router::new().route(
+            "/api/schedules",
+            post(|Json(body): Json<Value>| async { Json(body) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+        let client = Client::connect(&Config {
+            url,
+            auth: Auth::None,
+        })
+        .expect("connect");
+        let base = [
+            "crux",
+            "survey",
+            "--cron-expr",
+            "0 6 * * MON-FRI",
+            "--max-cost",
+            "5",
+            "--max-time",
+            "30m",
+        ];
+        let inherited = CreateArgv::try_parse_from(base).expect("argv").op;
+        assert_eq!(
+            inherited.call(&client).await.expect("create"),
+            json!({
+                "playbook": "survey", "params": {}, "max_cost": 5.0, "max_time": "30m",
+                "cron_expr": "0 6 * * MON-FRI", "tz": "UTC",
+            })
+        );
+        let selected = CreateArgv::try_parse_from(base.into_iter().chain([
+            "--provider",
+            "openai",
+            "--model",
+            "chosen-model",
+            "--tz",
+            "America/New_York",
+            "--dispatch-target",
+            "wharf",
+            "--params",
+            r#"{"topic":"attention"}"#,
+        ]))
+        .expect("argv")
+        .op;
+        assert_eq!(
+            selected.call(&client).await.expect("create"),
+            json!({
+                "playbook": "survey", "params": {"topic": "attention"},
+                "max_cost": 5.0, "max_time": "30m", "cron_expr": "0 6 * * MON-FRI",
+                "tz": "America/New_York", "dispatch_target": "wharf",
+                "provider": "openai", "model": "chosen-model",
+            })
+        );
+        let provider_only = ScheduleCreate {
+            model: None,
+            ..selected
+        };
+        let body = provider_only.call(&client).await.expect("create");
+        assert_eq!(body["provider"], "openai");
+        assert!(body.get("model").is_none());
+        server.abort();
     }
 }
