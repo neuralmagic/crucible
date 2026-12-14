@@ -613,7 +613,14 @@ fn invoke_method<'v>(
                     declared.field("optional"),
                     crate::plan::ir::Declared::Typed(_) | crate::plan::ir::Declared::Untyped
                 ) {
+                let edition = state.context_mut().edition_at(&at);
+                let edition = edition.map_err(|error| state.throw(error))?;
                 CompileError::OptionalFieldCollision {
+                    helper: if edition == crate::manifest::edition::Edition::Three {
+                        "task.Optional"
+                    } else {
+                        "optional"
+                    },
                     task: reference.task.0.clone(),
                 }
             } else {
@@ -742,6 +749,58 @@ fn call<'v>(
     state: &dsl::CompileState,
     at: &FileSpan,
 ) -> dsl::Result<dsl::Value> {
+    let edition = state
+        .context_mut()
+        .edition_at(at)
+        .map_err(|error| located(at, error))?;
+    if edition == crate::manifest::edition::Edition::Three {
+        for name in kwargs.keys() {
+            if let Some((_, replacement)) = dsl::replacement(function, name) {
+                return Err(located(
+                    at,
+                    CompileError::EditionArgument {
+                        function: function.to_owned(),
+                        argument: name.to_owned(),
+                        replacement: namespaces::modern_replacement(replacement),
+                    },
+                ));
+            }
+        }
+        if let Some(name) = kwargs
+            .keys()
+            .find(|name| !dsl::known_kwargs(function).contains(&name.as_str()))
+        {
+            return Err(located(
+                at,
+                CompileError::UnknownArgument {
+                    function: function.to_owned(),
+                    argument: name.to_owned(),
+                    suggestion: diag::suggest(
+                        name,
+                        dsl::known_kwargs(function)
+                            .iter()
+                            .copied()
+                            .filter(|argument| dsl::replacement(function, argument).is_none()),
+                    )
+                    .map(str::to_owned),
+                },
+            ));
+        }
+        if function == "report"
+            && kwargs
+                .get("destination")
+                .is_some_and(|value| DictRef::from_value(*value).is_some())
+        {
+            return Err(located(
+                at,
+                CompileError::EditionArgument {
+                    function: function.to_owned(),
+                    argument: "destination".to_owned(),
+                    replacement: "destination = report.Slack()".to_owned(),
+                },
+            ));
+        }
+    }
     if POSITIONAL.contains(&function) && kwargs.is_empty() {
         let one_positional = || {
             located(
@@ -1071,7 +1130,11 @@ fn alloc_at<'v>(
     }
 }
 
-pub(crate) fn register_namespaces(builder: &mut GlobalsBuilder, lane: WorkflowType) {
+pub(crate) fn register_namespaces(
+    builder: &mut GlobalsBuilder,
+    lane: WorkflowType,
+    edition: crate::manifest::edition::Edition,
+) {
     for namespace in ["task", "pack", "scored", "bound"] {
         if !namespaces::ALIASES
             .iter()
@@ -1088,10 +1151,10 @@ pub(crate) fn register_namespaces(builder: &mut GlobalsBuilder, lane: WorkflowTy
             }
         });
     }
-    builder.set("workflow", NamespaceValue(NamespaceKind::Workflow));
-    builder.set("report", NamespaceValue(NamespaceKind::Report));
+    builder.set("workflow", NamespaceValue(NamespaceKind::Workflow, edition));
+    builder.set("report", NamespaceValue(NamespaceKind::Report, edition));
     if lane != WorkflowType::Autoresearch {
-        builder.set("route", NamespaceValue(NamespaceKind::Route));
+        builder.set("route", NamespaceValue(NamespaceKind::Route, edition));
     }
 }
 
@@ -1113,7 +1176,10 @@ impl NamespaceKind {
 }
 
 #[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
-struct NamespaceValue(#[allocative(skip)] NamespaceKind);
+struct NamespaceValue(
+    #[allocative(skip)] NamespaceKind,
+    #[allocative(skip)] crate::manifest::edition::Edition,
+);
 
 starlark_simple_value!(NamespaceValue);
 
@@ -1146,6 +1212,19 @@ impl<'v> StarlarkValue<'v> for NamespaceValue {
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
+        if self.1 == crate::manifest::edition::Edition::Three {
+            let (state, at) = compile_site(eval)?;
+            let lane = state.context_mut().lane;
+            return Err(state.throw(located(
+                &at,
+                CompileError::EditionSyntax {
+                    syntax: format!("{}(...)", self.0.name()),
+                    replacement: namespaces::modern_name(self.0.name(), lane)
+                        .unwrap_or(self.0.name())
+                        .to_owned(),
+                },
+            )));
+        }
         let positional = UnpackTuple {
             items: args.positions(eval.heap())?.collect(),
         };

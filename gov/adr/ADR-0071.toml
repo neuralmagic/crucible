@@ -10,6 +10,7 @@ refs = [
     "RFC-0001:C-CAPABILITY-DISCLOSURE",
     "RFC-0004:C-CONTRACT-VERSION",
     "ADR-0058",
+    "ADR-0083",
 ]
 
 [content]
@@ -32,7 +33,7 @@ Gate the narrowing on a pack edition, declared at the manifest's top level.
 - **Edition 2 is declared host env.** Host commands get the base, the engine's own variables for them, and what their table declares, as [[RFC-0001:C-COMMANDS]] states it. The disclosure names each declared variable by table.
 - **Edition 1 inherits.** Host commands keep the engine's environment, plus the variables the engine sets for them. An env list in an edition-1 manifest fails the parse naming the table and edition 2, because it would read as a narrowing that never happens. `crucible check` and every run start warn that the pack inherits and should move to edition 2, and the disclosure states, per table whose commands run, that they inherit the engine's whole environment.
 - **Where the edition lives.** The manifest owns it. A workflow's compiled form carries it from the manifest, as it carries the source it was compiled from, so a site that builds a plan from the workflow alone can read it.
-- **Amends [[ADR-0058]].** Its declared inputs become edition 3, its key moves from [workflow] to the top level, and editions 1 and 2 compile to plan IR v1, edition 3 to v2.
+- **Amends [[ADR-0058]].** Its key moves from [workflow] to the top level. [[ADR-0083]] supersedes the assignment of declared inputs to edition 3: edition 3 is the source-language cleanup and retains plan IR v1; declared-input delivery remains proposed for an unassigned future edition with IR v2.
 
 The edition is the manifest's rather than the workflow's because the change it gates reaches [judge] and [world]. It is cumulative rather than a set of feature flags because each edition is one combination the engine is tested in."""
 consequences = """

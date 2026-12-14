@@ -17,13 +17,13 @@ params = {
     },
 }
 
-read = command(
+read = task.Command(
     name = "read",
     run = "python3 read.py",
     emits = {"label": "string", "tags": "list", "threshold": "number", "lines": "integer"},
 )
 
-digest = command(
+digest = task.Command(
     name = "digest",
     run = "python3 digest.py",
     depends_on = [read],
@@ -37,4 +37,4 @@ digest = command(
     emits_files = ["DIGEST.md"],
 )
 
-workflow(type = "playbook", tasks = [read, digest], result = digest)
+workflow.Playbook(tasks = [read, digest], result = digest)

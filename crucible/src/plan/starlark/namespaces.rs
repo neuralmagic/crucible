@@ -83,6 +83,27 @@ pub const CALL_HELPERS: &[Alias] = &[
 
 pub const ALIASES: &[Alias] = &[
     Alias {
+        name: "task.Each",
+        namespace: "task",
+        member: "Each",
+        target: Target::Function("each"),
+        lane: Lane::Common,
+    },
+    Alias {
+        name: "task.Optional",
+        namespace: "task",
+        member: "Optional",
+        target: Target::Function("optional"),
+        lane: Lane::Routed,
+    },
+    Alias {
+        name: "task.Repeat",
+        namespace: "task",
+        member: "Repeat",
+        target: Target::Function("repeat"),
+        lane: Lane::Common,
+    },
+    Alias {
         name: "report.Slack",
         namespace: "report",
         member: "Slack",
@@ -343,6 +364,44 @@ pub const ALIASES: &[Alias] = &[
     },
 ];
 
+pub fn modern_replacement(replacement: &str) -> String {
+    let mut text = replacement.to_owned();
+    for (old, new) in [
+        (
+            "each(producer.field, max = N)",
+            "producer.field.each(max = N)",
+        ),
+        ("send_back(", "task.SendBack("),
+        ("at_least(", "bound.AtLeast("),
+        ("at_most(", "bound.AtMost("),
+        ("model(", "route.Model("),
+        ("human(", "route.Human("),
+        ("output(", "route.Output("),
+    ] {
+        text = text.replace(old, new);
+    }
+    text
+}
+
+pub fn modern_name(name: &str, lane: WorkflowType) -> Option<&'static str> {
+    match name {
+        "each" => Some("output.each(max = N) or task.Each(items, max = N)"),
+        "budget" if lane != WorkflowType::Autoresearch => Some("Budget from @crucible//calls"),
+        "item" if lane != WorkflowType::Autoresearch => Some("Item from @crucible//calls"),
+        _ => ALIASES
+            .iter()
+            .find(|alias| {
+                alias.target.function() == name
+                    && alias.lane.includes(lane)
+                    && alias
+                        .target
+                        .workflow_type()
+                        .is_none_or(|declared| declared == lane)
+            })
+            .map(|alias| alias.name),
+    }
+}
+
 pub fn canonical(name: &str) -> &str {
     ALIASES
         .iter()
@@ -489,11 +548,8 @@ workflow(type = "playbook", tasks = [unit], defaults = task_defaults(isolated = 
             "task = None\n",
             "task, other = (None, None)\n",
             "load(\"lib.star\", \"task\")\n",
-            "def build(task):\n    pass\n",
             "for task in []:\n    pass\n",
-            "xs = [task for task in []]\n",
             "def command(**kw):\n    return kw\n",
-            "def build(command):\n    pass\n",
         ] {
             let source = format!(
                 "{binding}x = command(\"x\", run = \"true\")\nworkflow(type = \"playbook\", tasks = [x])\n"

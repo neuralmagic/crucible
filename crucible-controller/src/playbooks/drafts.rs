@@ -33,16 +33,16 @@ pub(crate) const MAX_DRAFT_SAVE_BYTES: usize = 16 * 1024 * 1024;
 
 /// The manifest a draft starts from when no template seeds it.
 pub(crate) const SKELETON_MANIFEST: &str =
-    "[agent]\n\n[workflow]\ntype = \"playbook\"\nfile = \"workflow.star\"\n";
+    "edition = 3\n\n[agent]\n\n[workflow]\ntype = \"playbook\"\nfile = \"workflow.star\"\n";
 
 /// The workflow a draft starts from: the smallest graph that compiles, so the studio opens on a
 /// green preview rather than on a diagnostic.
 pub(crate) const SKELETON_WORKFLOW: &str = concat!(
     "params = {}\n",
     "\n",
-    "hello = command(name = \"hello\", run = \"echo hello\")\n",
+    "hello = task.Command(name = \"hello\", run = \"echo hello\")\n",
     "\n",
-    "workflow(type = \"playbook\", tasks = [hello], result = hello)\n",
+    "workflow.Playbook(tasks = [hello], result = hello)\n",
 );
 
 /// Why a draft operation was refused. The API maps [`NotFound`](DraftError::NotFound) to 404,
@@ -1864,8 +1864,8 @@ mod tests {
             "workflow.star".to_string(),
             concat!(
                 "params = {}\n",
-                "write = agent(name = \"write\", prompt = \"go\")\n",
-                "workflow(type = \"playbook\", tasks = [write], result = write)\n",
+                "write = task.Agent(name = \"write\", prompt = \"go\")\n",
+                "workflow.Playbook(tasks = [write], result = write)\n",
             )
             .to_string(),
         );
@@ -2523,10 +2523,13 @@ mod tests {
     async fn a_draft_carries_the_origin_it_was_seeded_from(pool: PgPool) {
         let dir = tempfile::tempdir().expect("tempdir");
         let registered = BTreeMap::from([
-            ("crucible.toml".to_string(), SKELETON_MANIFEST.to_string()),
+            (
+                "crucible.toml".to_string(),
+                SKELETON_MANIFEST.replace("edition = 3", "edition = 2"),
+            ),
             (
                 "workflow.star".to_string(),
-                "params = {}\n# registered\n".to_string(),
+                format!("{SKELETON_WORKFLOW}# registered\n"),
             ),
         ]);
         let tar_gz = packed(dir.path(), &registered);
@@ -2542,10 +2545,13 @@ mod tests {
         .expect("seed registry");
 
         let imported = BTreeMap::from([
-            ("crucible.toml".to_string(), SKELETON_MANIFEST.to_string()),
+            (
+                "crucible.toml".to_string(),
+                SKELETON_MANIFEST.replace("edition = 3\n\n", ""),
+            ),
             (
                 "workflow.star".to_string(),
-                "params = {}\n# imported\n".to_string(),
+                format!("{SKELETON_WORKFLOW}# imported\n"),
             ),
         ]);
         let import_tar = packed(&dir.path().join("import"), &imported);
@@ -2599,6 +2605,11 @@ mod tests {
         )
         .await
         .expect("skeleton");
+
+        for (id, original) in [("from-template", &registered), ("from-import", &imported)] {
+            let saved = files(&pool, id, None).await.expect("files").expect("draft");
+            assert_eq!(&saved.files, original);
+        }
 
         let templated = get(&pool, "from-template")
             .await
@@ -2692,10 +2703,7 @@ mod tests {
             .await
             .expect("origin files")
             .expect("an origin");
-        assert_eq!(
-            from_frozen.files.get("workflow.star").map(String::as_str),
-            Some("params = {}\n# imported\n")
-        );
+        assert_eq!(from_frozen.files, imported);
     }
 
     /// Each version reads back as the tree its save stored, under the digest its row records.
@@ -2800,9 +2808,9 @@ mod tests {
             "params = {\n",
             "    \"depth\": {\"type\": \"string\", \"default\": \"deep\"},\n",
             "}\n",
-            "a = command(name = \"a\", run = \"true\")\n",
-            "b = agent(name = \"b\", prompt = \"go\", model = \"opus\", depends_on = [a])\n",
-            "workflow(type = \"playbook\", tasks = [a, b], result = b)\n",
+            "a = task.Command(name = \"a\", run = \"true\")\n",
+            "b = task.Agent(name = \"b\", prompt = \"go\", model = \"opus\", depends_on = [a])\n",
+            "workflow.Playbook(tasks = [a, b], result = b)\n",
         );
         let mut files = skeleton();
         files.insert("workflow.star".to_string(), source.to_string());
@@ -2833,9 +2841,9 @@ mod tests {
             "    \"repo_url\": {\"type\": \"string\", \"required\": True,\n",
             "                  \"pattern\": \"^https://github\\\\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$\"},\n",
             "}\n",
-            "a = command(name = \"a\", run = \"true\")\n",
-            "b = agent(name = \"b\", prompt = param(\"repo_url\"), model = \"opus\", depends_on = [a])\n",
-            "workflow(type = \"playbook\", tasks = [a, b], result = b)\n",
+            "a = task.Command(name = \"a\", run = \"true\")\n",
+            "b = task.Agent(name = \"b\", prompt = pack.param(\"repo_url\"), model = \"opus\", depends_on = [a])\n",
+            "workflow.Playbook(tasks = [a, b], result = b)\n",
         );
         let mut files = skeleton();
         files.insert("workflow.star".to_string(), source.to_string());
@@ -2879,6 +2887,18 @@ mod tests {
             Some("workflow.star")
         );
         assert!(refused.diagnostics[0].line.is_some());
+        let mut legacy = skeleton();
+        legacy.insert("workflow.star".into(), "params = {}\nhello = command(name = \"hello\", run = \"true\")\nworkflow(type = \"playbook\", tasks = [hello])\n".into());
+        let refused = save_version(&pool, "studio", legacy, None, None)
+            .await
+            .expect("save");
+        assert!(refused.graph.is_none());
+        assert!(
+            refused
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("task.Command"))
+        );
     }
 
     /// The origin pin is the tree. A registry repoint that keeps the rev but changes the tree

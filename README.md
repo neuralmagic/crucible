@@ -11,7 +11,7 @@ task can be an agent turn, a command, an evaluation, or a decision that the engi
 Crucible compiles the graph into a static plan and executes it in one Git workspace under a
 cost budget.
 
-The task set is fixed at compile time, but execution can branch and repeat. A `route()` task
+The task set is fixed at compile time, but execution can branch and repeat. A `task.Route()` task
 answers typed questions about the output of its dependencies, and downstream tasks run or
 skip on those answers. A reviewer task can send its proposer back with a verdict for a
 bounded number of rounds. The engine makes both decisions at run time.
@@ -118,9 +118,9 @@ Crucible's executor has properties that neither system provides:
 
 ## Calling your existing CI
 
-Crucible executes its own graph, and it calls into the systems you already have. A `call()`
+Crucible executes its own graph, and it calls into the systems you already have. A `task.Call()`
 task starts another playbook, a GitHub Actions workflow, or a GitLab pipeline as a run of its
-own, waits for it, and hands its typed result and files to the tasks after it. A `watch()` task
+own, waits for it, and hands its typed result and files to the tasks after it. A `task.Watch()` task
 waits for the Tekton PipelineRuns that a commit started, such as the Konflux builds an agent's
 pull request triggers. An agent can open the change, CI can build and test it, and the next
 task can read what CI produced.
@@ -138,8 +138,8 @@ Targets come from the `@crucible//calls` module:
 ```python
 load("@crucible//calls", "artifact_outputs", "github_workflow")
 
-prep = command(name = "prep", run = "python3 prep.py", emits = {"label": "string"})
-ci = call(
+prep = task.Command(name = "prep", run = "python3 prep.py", emits = {"label": "string"})
+ci = task.Call(
     name = "ci",
     target = github_workflow(
         repo = "acme/app",
@@ -154,18 +154,18 @@ ci = call(
     params = {"message": prep.label},
     depends_on = [prep],
 )
-summary = command(name = "summary", run = "python3 summary.py", depends_on = [ci])
-workflow(type = "playbook", tasks = [prep, ci, summary], result = summary)
+summary = task.Command(name = "summary", run = "python3 summary.py", depends_on = [ci])
+workflow.Playbook(tasks = [prep, ci, summary], result = summary)
 ```
 
 `summary` reads `ci`'s fields from its inputs and `notes.md` under `inputs/ci/`.
 
 | Target | Task | Starts or follows | Takes | Returns |
 | --- | --- | --- | --- | --- |
-| `playbook()` | `call()` | another playbook, pinned to a revision or a draft head | its params, including `json` and `file` | its result and files |
-| `github_workflow()` | `call()` | a `workflow_dispatch` run | the workflow's inputs | `result.json` and files from a named artifact |
-| `gitlab_pipeline()` | `call()` | a pipeline on a configured GitLab host | its `spec:inputs`, typed | `result.json` and files from a named job's artifacts |
-| `tekton()` | `watch()` | the Pipelines-as-Code PipelineRuns a commit started | the commit | each run's declared results |
+| `playbook()` | `task.Call()` | another playbook, pinned to a revision or a draft head | its params, including `json` and `file` | its result and files |
+| `github_workflow()` | `task.Call()` | a `workflow_dispatch` run | the workflow's inputs | `result.json` and files from a named artifact |
+| `gitlab_pipeline()` | `task.Call()` | a pipeline on a configured GitLab host | its `spec:inputs`, typed | `result.json` and files from a named job's artifacts |
+| `tekton()` | `task.Watch()` | the Pipelines-as-Code PipelineRuns a commit started | the commit | each run's declared results |
 
 <p align="center">
   <img src="docs/img/calls-gitlab.png" alt="A GitLab pipeline drawn in GitLab orange inside its caller's graph: build, a two-job test stage and report, titled crucible-call-demo #4, between the prep and report tasks." width="800">
@@ -371,6 +371,8 @@ semantics.
 ### Minimal manifest
 
 ```toml
+edition = 3
+
 [repo]
 path = "."
 
@@ -396,8 +398,9 @@ Defaults when a section or key is absent:
 ### Workflow DSL
 
 A domain defines its graph in a `workflow.star` file next to `crucible.toml`. The file uses
-a declarative subset of Starlark to create agent, command, evaluation, and engine tasks. The
-dependency edges are acyclic. Execution can still repeat a task or skip a branch: `revise`
+a declarative subset of Starlark to create agent, command, evaluation, and engine tasks.
+New packs and controller drafts use `edition = 3`; the examples below use its namespaced
+syntax. The dependency edges are acyclic. Execution can still repeat a task or skip a branch: `revise`
 sends a task back for another round, and `when` decides at run time if a branch runs.
 
 `workflow.star` is the source format. Crucible compiles it into the generated `[workflow]`
@@ -408,47 +411,46 @@ This example adds two isolated evaluation tasks and combines their results befor
 or discard decision:
 
 ```python
-candidate = propose(name = "propose", session = "solver")
-applied = apply(name = "apply", depends_on = [candidate])
+candidate = scored.Propose(name = "propose", session = "solver")
+applied = scored.Apply(name = "apply", depends_on = [candidate])
 
-shape = evaluate(
+shape = task.Evaluate(
     name = "shape",
     run = "test -s value.txt && echo '{\"pass\": true, \"score\": 1}'",
     depends_on = [applied],
     isolated = True,
 )
-score = evaluate(
+score = task.Evaluate(
     name = "score",
     run = "./measure.sh",
     depends_on = [applied],
     isolated = True,
 )
-measurement = grade(
+measurement = scored.Grade(
     name = "grade",
     evidence = [shape, score],
     score = score,
 )
-decision = decide(name = "decide", measurement = measurement)
+decision = scored.Decide(name = "decide", measurement = measurement)
 
-workflow(
-    type = "autoresearch",
+workflow.Autoresearch(
     tasks = [candidate, applied, shape, score, measurement, decision],
     result = decision,
 )
 ```
 
-A playbook does not need a judge. This example branches on a `route()`, and a task that results as failed can
+A playbook does not need a judge. This example branches on a `task.Route()`, and a task that results as failed can
 send a dependency back:
 
 ```python
-read = command(name = "read", run = "./read.sh", emits = ["ticket"])
+read = task.Command(name = "read", run = "./read.sh", emits = ["ticket"])
 
-gate = route(
+gate = task.Route(
     name = "gate",
     depends_on = [read],
-    decider = model(min_confidence = 0.8),
+    decider = route.Model(min_confidence = 0.8),
     questions = {
-        "bucket": choice(
+        "bucket": route.Choice(
             ask = "Which queue owns this ticket?",
             options = {
                 "outage": "the product is down or unusable",
@@ -459,15 +461,15 @@ gate = route(
     },
 )
 
-oncall = command(name = "oncall", run = "./act.sh oncall", depends_on = [gate],
+oncall = task.Command(name = "oncall", run = "./act.sh oncall", depends_on = [gate],
                  when = gate.bucket.any_of("outage"))
-backlog = command(name = "backlog", run = "./act.sh backlog", depends_on = [gate],
+backlog = task.Command(name = "backlog", run = "./act.sh backlog", depends_on = [gate],
                   when = gate.bucket.otherwise())
 
-filed = command(name = "filed", run = "./act.sh filed",
+filed = task.Command(name = "filed", run = "./act.sh filed",
                 depends_on = [oncall, backlog], join = "passed")
 
-workflow(type = "playbook", tasks = [read, gate, oncall, backlog, filed], result = filed)
+workflow.Playbook(tasks = [read, gate, oncall, backlog, filed], result = filed)
 ```
 
 A branch that no answer selects resolves as  `not_taken`. For this reason, `filed` joins 
@@ -478,11 +480,11 @@ The revise pair is the other supported run-time cycle. `review` runs `author` ag
 under `revision` until `review` stops failing or the rounds are spent:
 
 ```python
-author = agent(name = "author", prompt = "Write PROBE.md.", emits_files = ["PROBE.md"])
-review = command(name = "review", run = "./check.sh", depends_on = [author],
-                 revise = send_back(author, rounds = 3))
+author = task.Agent(name = "author", prompt = "Write PROBE.md.", emits_files = ["PROBE.md"])
+review = task.Command(name = "review", run = "./check.sh", depends_on = [author],
+                 revise = task.SendBack(author, rounds = 3))
 
-workflow(type = "playbook", tasks = [author, review])
+workflow.Playbook(tasks = [author, review])
 ```
 
 [docs/dsl-reference.md](docs/dsl-reference.md) lists every constructor, its lane, and its
@@ -507,7 +509,7 @@ workflow.Playbook([read], result = read)
 
 Use `producer.items.each(max = 4)` for bounded mapping and `branch.optional()` for
 optional dependencies in routed lanes. Declared fields win collisions: if a task emits
-`optional`, use `optional(task)`; an output named `each` supports `task.each.each(max = 4)`.
+`optional`, use `task.Optional(value)`; an output named `each` supports `producer.each.each(max = 4)`.
 Block results, exports, and route questions follow the same rule.
 
 Report tasks accept `destination = report.Slack()`, selecting the operator-configured
@@ -515,7 +517,7 @@ Slack sink without taking credentials or delivery options. Import call-specific 
 `load("@crucible//calls", "Budget", "Item")`: `Budget(cost = 2, wall_clock = "30m")`
 bounds a child call, and `Item()` binds its mapped item.
 
-Legacy helpers and report destination dictionaries remain supported. To adopt namespaced constructors, value methods, typed destinations, and imported helpers
+Editions 1 and 2 retain legacy helpers and report destination dictionaries. To adopt namespaced constructors, value methods, typed destinations, and imported helpers
 with canonical IR verification:
 
 ```bash
@@ -524,6 +526,32 @@ crucible plan migrate --file workflow.star --namespaces --write
 
 The migration preserves local bindings, leaves dynamic workflow declarations alone, and
 keeps the manifest edition unchanged.
+
+Vendored Starlark libraries select their source edition with a top-level `edition`
+in their own root's `crucible.toml`. A missing manifest or key means Edition 1;
+local helper modules use the consuming pack's edition. Nested manifests do not
+change either rule. Library editions do not change the pack's workflow lane,
+host environment, secrets, or runtime authority. Invalid library editions fail
+compilation after the vendored pin is checked. Editions 1 and 2 currently share
+the same DSL surface. [Edition 3](docs/adr/ADR-0083.md) requires namespaced
+constructors, typed report destinations, and imported `Budget`/`Item` helpers.
+Use `task.Optional(value)` for an output-field collision, `task.Each(items, max = N)`
+for bounded literal-list fan-out, and `task.Repeat(times = N)` for repeated fan-out.
+
+To upgrade an Edition 2 pack, including its local helpers:
+
+```bash
+crucible plan migrate --file workflow.star --manifest crucible.toml --edition 3
+crucible plan migrate --file workflow.star --manifest crucible.toml --edition 3 --write
+```
+
+The first command previews verified changes. `--check` exits nonzero if changes
+remain. Verification compiles all declared entry points and variants with defaults
+and required-parameter placeholders, and requires identical canonical IR. Pinned
+libraries stay unchanged. Ambiguous argument spreads or remaining legacy syntax
+block the migration before it writes. The manifest is installed last; failed
+installation rolls back earlier replacements. Edition 1 packs must first adopt
+Edition 2 and explicitly declare their host environment.
 
 The reference does not contain two rules:
 

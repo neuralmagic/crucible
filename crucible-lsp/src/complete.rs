@@ -63,6 +63,7 @@ impl Completer<'_> {
                             &format!("{receiver}.{name}"),
                             offset,
                             self.snapshot.context.lane,
+                            self.snapshot.context.edition,
                         )
                         .is_some()
                     {
@@ -123,6 +124,7 @@ impl Completer<'_> {
             callee,
             offset,
             self.snapshot.context.lane,
+            self.snapshot.context.edition,
         )
     }
 
@@ -154,7 +156,9 @@ impl Completer<'_> {
                         .is_none_or(|lane| alias.lane.includes(lane))
             })
             .filter_map(|alias| {
-                let function = self.reference.function(alias.name)?;
+                let function = self
+                    .reference
+                    .function_in(alias.name, self.snapshot.context.edition)?;
                 let mut item = self.item(alias.member, CompletionItemKind::FUNCTION, word);
                 item.detail = Some(docs::signature_label(function).0);
                 item.documentation = Some(docs::function_documentation(function));
@@ -253,7 +257,7 @@ impl Completer<'_> {
             }
         }
         let lane = self.snapshot.context.lane;
-        for function in &self.reference.functions {
+        for function in self.reference.functions_for(self.snapshot.context.edition) {
             if lane.is_some_and(|lane| !function.lane.includes(lane))
                 || shadowed.contains(crucible::plan::starlark::namespaces::root(function.name))
                 || !seen.insert(function.name.to_owned())
@@ -1134,5 +1138,34 @@ mod tests {
         );
         let slack = items.iter().find(|item| item.label == "Slack").unwrap();
         assert_eq!(slack.kind, Some(CompletionItemKind::FIELD));
+    }
+
+    #[test]
+    fn edition_three_completion_omits_flat_constructors_and_deprecated_arguments() {
+        let case = case();
+        let context = || PackContext {
+            edition: Some(crucible::manifest::edition::Edition::Three),
+            lane: Some(WorkflowType::Playbook),
+            ..case.context()
+        };
+        let names = labels(&case.complete("|", "", context(), false));
+        assert!(
+            !names
+                .iter()
+                .any(|name| ["command", "budget", "item", "optional"].contains(&name.as_str())),
+            "{names:?}"
+        );
+        let members = labels(&case.complete("task.|", "", context(), false));
+        assert!(members.contains(&"Command".to_owned()));
+        assert!(members.contains(&"Optional".to_owned()));
+        assert!(members.contains(&"Repeat".to_owned()));
+        let arguments = labels(&case.complete("task.Command(|)", "", context(), false));
+        assert!(arguments.iter().any(|name| name.starts_with("revise")));
+        assert!(
+            !arguments
+                .iter()
+                .any(|name| name.starts_with("max_rounds") || name.starts_with("max_fanout")),
+            "{arguments:?}"
+        );
     }
 }

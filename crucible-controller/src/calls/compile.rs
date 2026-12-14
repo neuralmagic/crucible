@@ -94,12 +94,13 @@ pub(crate) fn compile(
     root: &Path,
     variant: Option<&crucible::manifest::variant::VariantName>,
 ) -> Result<Compiled, String> {
-    let source = crate::playbooks::registry::workflow_source_for(
+    let workflow = crate::playbooks::registry::workflow_source_for(
         root,
         crate::playbooks::registry::PackWorkflowKind::Playbook,
         variant,
     )
     .map_err(|e| e.to_string())?;
+    let source = workflow.path;
     let text = std::fs::read_to_string(&source)
         .map_err(|e| format!("reading {}: {e}", source.display()))?;
     let schema = crucible::plan::starlark::declared_params(&text, &source)
@@ -109,9 +110,13 @@ pub(crate) fn compile(
         &BTreeMap::new(),
         crate::playbooks::preview::Unvalued::Placeholder,
     );
-    let compiled = crucible::plan::starlark::compile_file_with(
+    let compiled = crucible::plan::starlark::compile_source_in(
+        &text,
         &source,
-        crucible::plan::starlark::parent_or_cwd(&source),
+        crucible::plan::starlark::CompileRoot {
+            directory: root,
+            edition: workflow.edition,
+        },
         &values,
     )
     .map_err(|e| crucible::errors::report(&e))?;

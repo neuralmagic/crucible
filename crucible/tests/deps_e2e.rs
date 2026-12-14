@@ -475,3 +475,48 @@ fn a_library_wraps_a_call_whose_target_the_pack_declares() {
     );
     assert!(error.contains("deps/gates/calls.star:7:"), "{error}");
 }
+
+#[test]
+fn an_edition_one_library_cannot_restore_host_env_for_a_modern_pack() {
+    for edition in [2, 3] {
+        let world = World::new();
+        std::fs::write(world.library().join("crucible.toml"), "edition = 1\n").unwrap();
+        std::fs::write(
+        world.library().join("steps.star"),
+        "def mark():\n    return command(\"check-env\", run = \"test -z \\\"$CRUCIBLE_LIBRARY_EDITION_PROBE\\\" && printf '{}\\n'\")\n",
+    ).unwrap();
+        world.commit("declare library edition");
+        std::fs::write(
+            world.pack().join("crucible.toml"),
+            format!("edition = {edition}\n{RUN_MANIFEST}{}", world.manifest()),
+        )
+        .unwrap();
+        world.workflow(
+            "load(\"@gates//steps.star\", \"mark\")\nt = mark()\nworkflow.Playbook([t])\n",
+        );
+        world.ok(&VENDOR);
+        let run = Command::new(env!("CARGO_BIN_EXE_crucible"))
+            .args([
+                "plan",
+                "run",
+                "--manifest",
+                "crucible.toml",
+                "--max-cost",
+                "1",
+                "--max-time",
+                "5m",
+            ])
+            .current_dir(world.pack())
+            .env("FORGE_STORAGE_ROOT", world.pack().join("storage"))
+            .env("CRUCIBLE_RUN_NAME", "crucible-run-library-edition")
+            .env("CRUCIBLE_LIBRARY_EDITION_PROBE", "must-not-reach-the-task")
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}
