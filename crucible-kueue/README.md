@@ -126,7 +126,7 @@ listing every file, then a gzipped tar of them. It retries within `--results-upl
 (default 600), and the pod's `terminationGracePeriodSeconds` is raised to cover that window. The
 additions are in the plan's `server_changes`, its requests (10m CPU, 32Mi) and its hash. The
 sidecar runs as the first container's `runAsUser` and `runAsGroup` when the manifest sets them.
-Any other kind, and any workload in an environment, is refused.
+Any other kind is refused.
 
 The server takes an upload only from the pod its token was issued to: a TokenReview against the
 server's audience names the pod, which must be live, carry the collector and belong to a Job
@@ -139,14 +139,23 @@ pod. A file the sidecar's user cannot read, or a directory nested more than 64 d
 `workload_delete` or its `ttlSecondsAfterFinished`; a sweep every five minutes removes those of
 Jobs that are gone or were recreated.
 
+A Job in an environment collects the same way. Its sidecar uploads to
+`<--results-url>/results/upload/<namespace>/<environment>`, with a token the guest's API server
+issues for that URL; the guest's DNS knows none of the host's Services, so the plan also gives it
+the address the server's host resolves to (`--address`), and the token lasts the environment's
+longest life. The server reviews the token with the guest's API server and reads the pod and Job
+from the guest, so a token from the host or from another environment is refused. The files are
+kept until the Job is deleted, or its environment is deleted or expires.
+
 `workload_results` answers `state` (`collected`, `pending` until the Job's containers exit,
 `refused` over the limit, or `failed`) from the Job's newest pod or the one `pod` names, and
 `files` (4096 a page from `files_offset`; `file_count` and `next_files_offset` say what is
 left), `unread`, `total_bytes`, and once collected `sha256`, `archive_bytes` and `download`. It
 needs the `pods/log` access `workload_logs` uses. `paths` or `all` add `contents` within
 `max_bytes` (16 KiB by default, at most 16 MiB): UTF-8 files as `text`, others as `base64`; files
-past the budget are in `omitted`. `GET /results/<namespace>/<job>/<pod>` (the reply's `download`,
-relative to the MCP URL) streams the whole archive with its digest in `x-crucible-sha256`, under
+past the budget are in `omitted`. `GET /results/<namespace>/<job>/<pod>`, or
+`/results/<namespace>/environments/<environment>/<job>/<pod>` (the reply's `download`, relative to
+the MCP URL), streams the whole archive with its digest in `x-crucible-sha256`, under
 the same token and access check; the client library's `results()` downloads it to disk, checks
 the digest, then unpacks every file. `whoami` answers `results_max_bytes`, or null on a server
 that collects none.

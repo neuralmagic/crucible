@@ -2,12 +2,12 @@
 //! from its results directory, read from the server's results store. The tool lists them and
 //! returns small contents; the route streams one pod's whole archive.
 
-use crate::caller::Caller;
-use crate::collector;
+use crate::caller::{Caller, Guest};
+use crate::collector::{self, Collector, Target};
 use crate::kueue::KubeError;
 use crate::manifest::{ManifestError, WorkloadKind};
 use crate::report;
-use crate::results::store::{JobKey, Outcome, PodName, Store, Stored};
+use crate::results::store::{BadName, EnvironmentKey, JobKey, Outcome, PodName, Store, Stored};
 use crate::results::{Entry, select};
 use crate::server::{Access, DEFAULT_LOG_BUDGET, KueueMcp, ToolError};
 use axum::Router;
@@ -109,13 +109,35 @@ fn page(files: &[Entry], offset: usize) -> (&[Entry], Option<usize>) {
     (&files[start..end], (end < files.len()).then_some(end))
 }
 
-/// Where a pod's archive downloads from, relative to the MCP endpoint's URL.
-fn download_path(key: &JobKey, pod: &PodName) -> String {
-    format!("results/{}/{}/{}", key.namespace(), key.job(), pod.as_str())
+/// Where a pod's archive downloads from, relative to the MCP endpoint's URL; `environment` is
+/// the name the caller knows the Job's environment by.
+fn download_path(key: &JobKey, pod: &PodName, environment: Option<&str>) -> String {
+    match (key.environment(), environment) {
+        (Some(env), Some(name)) => format!(
+            "results/{}/environments/{name}/{}/{}",
+            env.home(),
+            key.job(),
+            pod.as_str()
+        ),
+        _ => format!("results/{}/{}/{}", key.namespace(), key.job(), pod.as_str()),
+    }
 }
 
 fn store_error(what: String) -> impl FnOnce(std::io::Error) -> ToolError {
     move |source| ToolError::ResultsStore { what, source }
+}
+
+/// The place in the store of Job `job`, with uid `uid`, where `c` acts.
+pub(crate) fn results_key(c: &Caller, job: &str, uid: &str) -> Result<JobKey, BadName> {
+    match &c.guest {
+        None => JobKey::new(c.namespace.as_str(), job, uid),
+        Some(guest) => JobKey::in_environment(
+            EnvironmentKey::new(guest.home.as_str(), &guest.environment, &guest.uid)?,
+            c.namespace.as_str(),
+            job,
+            uid,
+        ),
+    }
 }
 
 /// A Job planned with results, and its place in the store.
@@ -125,6 +147,25 @@ struct Collected {
 }
 
 impl KueueMcp {
+    /// Where the collectors of a Job planned in `guest` upload.
+    pub(crate) async fn guest_target(
+        &self,
+        collector: &Collector,
+        guest: &Guest,
+    ) -> Result<Target, ToolError> {
+        #[cfg(feature = "environments")]
+        let lasts = crate::environment::MAX_DURATION;
+        #[cfg(not(feature = "environments"))]
+        let lasts = std::time::Duration::ZERO;
+        collector
+            .guest_target(guest.home.as_str(), &guest.environment, lasts)
+            .await
+            .map_err(|source| ToolError::ResultsAddress {
+                host: collector.url.host_str().unwrap_or_default().to_string(),
+                source,
+            })
+    }
+
     async fn collected_job(
         &self,
         c: &Caller,
@@ -139,18 +180,17 @@ impl KueueMcp {
             what: format!("{} {name}", kind.kind()),
             source,
         })?;
-        if kind != WorkloadKind::Job || !planned_with_results(&object) || c.guest.is_some() {
+        if kind != WorkloadKind::Job || !planned_with_results(&object) {
             return Err(ToolError::NoResults {
                 kind: kind.kind(),
                 name: name.to_string(),
             });
         }
         let uid = obj.metadata.uid.clone().unwrap_or_default();
-        let key =
-            JobKey::new(c.namespace.as_str(), name, &uid).map_err(|e| ToolError::ResultsStore {
-                what: format!("naming the results of Job {name}"),
-                source: std::io::Error::other(e.to_string()),
-            })?;
+        let key = results_key(c, name, &uid).map_err(|e| ToolError::ResultsStore {
+            what: format!("naming the results of Job {name}"),
+            source: std::io::Error::other(e.to_string()),
+        })?;
         Ok((
             Collected {
                 key,
@@ -272,7 +312,7 @@ impl KueueMcp {
         body["state"] = json!("collected");
         body["sha256"] = json!(sha256);
         body["archive_bytes"] = json!(archive_bytes);
-        body["download"] = json!(download_path(&job.key, pod));
+        body["download"] = json!(download_path(&job.key, pod, args.environment.as_deref()));
         let wanted = match (args.all, args.paths.is_empty()) {
             (true, _) => None,
             (false, false) => Some(args.paths.clone()),
@@ -326,6 +366,10 @@ pub fn download_router(state: Downloads) -> Router {
             "/results/{namespace}/{job}/{pod}",
             axum::routing::get(download),
         )
+        .route(
+            "/results/{namespace}/environments/{environment}/{job}/{pod}",
+            axum::routing::get(download_in_environment),
+        )
         .with_state(state)
 }
 
@@ -353,6 +397,26 @@ async fn download(
     State(state): State<Downloads>,
     Path((namespace, job, pod)): Path<(String, String, String)>,
     req: Request,
+) -> Response {
+    serve(state, req, namespace, None, job, pod).await
+}
+
+async fn download_in_environment(
+    State(state): State<Downloads>,
+    Path((namespace, environment, job, pod)): Path<(String, String, String, String)>,
+    req: Request,
+) -> Response {
+    serve(state, req, namespace, Some(environment), job, pod).await
+}
+
+/// Streams the archive pod `pod` of Job `job` uploaded, in `namespace` or in its `environment`.
+async fn serve(
+    state: Downloads,
+    req: Request,
+    namespace: String,
+    environment: Option<String>,
+    job: String,
+    pod: String,
 ) -> Response {
     let (parts, _) = req.into_parts();
     let Some(principal) = parts.extensions.get::<Principal>() else {
@@ -388,7 +452,12 @@ async fn download(
     }
     let c = match state
         .mcp
-        .resolve(&parts, Some(&namespace), None, Access::Read)
+        .resolve(
+            &parts,
+            Some(&namespace),
+            environment.as_deref(),
+            Access::Read,
+        )
         .await
     {
         Ok(c) => c,
@@ -435,7 +504,7 @@ async fn download(
             Err(e) => Some((Err(e), None)),
         }
     });
-    tracing::info!(namespace = %namespace, job = %job, pod = pod.as_str(), archive_bytes, "results downloaded");
+    tracing::info!(namespace = %namespace, environment = environment.as_deref().unwrap_or(""), job = %job, pod = pod.as_str(), archive_bytes, "results downloaded");
     (
         [
             (header::CONTENT_TYPE, "application/gzip".to_string()),

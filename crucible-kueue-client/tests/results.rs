@@ -5,26 +5,15 @@
 
 mod common;
 
-use common::{config, serve_on, task_token};
+use common::{config, noise, same_files, serve_on, status, task_token};
 use crucible_kueue::collector::{Collector, Upload, UploadError, send};
 use crucible_kueue::results::store::Store;
 use crucible_kueue_client::{Client, Error, Token};
 use serde_json::{Map, Value, json};
-use sha2::Digest;
-use std::io::Write;
-use std::path::Path;
 use std::time::Duration;
 
 const POD_TOKEN: &str = "pod-token";
 const POD: &str = "bench-x7k2p";
-
-fn status(code: u16, body: Value) -> http::Response<kube::client::Body> {
-    http::Response::builder()
-        .status(code)
-        .header("content-type", "application/json")
-        .body(kube::client::Body::from(serde_json::to_vec(&body).unwrap()))
-        .unwrap()
-}
 
 /// An API server holding Job bench, planned with results, and its one pod, which holds
 /// [`POD_TOKEN`] bound to `audience`.
@@ -123,6 +112,7 @@ async fn serve_collecting(max_bytes: u64) -> Served {
         client: Client::new(&url, Token::Static(task_token())).unwrap(),
         upload: Upload {
             url: audience,
+            address: None,
             token: token.path().join("token"),
             ca: None,
             window: Duration::from_secs(60),
@@ -134,42 +124,6 @@ async fn serve_collecting(max_bytes: u64) -> Served {
 
 fn args(value: Value) -> Map<String, Value> {
     value.as_object().cloned().unwrap()
-}
-
-/// Writes `len` bytes that do not compress to `path`, a megabyte at a time.
-fn noise(path: &Path, len: usize) {
-    let mut file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    let mut left = len;
-    while left > 0 {
-        let mut block = Vec::with_capacity(1 << 20);
-        while block.len() < (1 << 20) {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            block.extend_from_slice(&state.to_le_bytes());
-        }
-        block.truncate(left.min(1 << 20));
-        left -= block.len();
-        file.write_all(&block).unwrap();
-    }
-    file.flush().unwrap();
-}
-
-fn digest(path: &Path) -> Vec<u8> {
-    let mut hash = sha2::Sha256::new();
-    std::io::copy(&mut std::fs::File::open(path).unwrap(), &mut hash).unwrap();
-    hash.finalize().to_vec()
-}
-
-fn same_files(a: &Path, b: &Path, paths: &[std::path::PathBuf]) {
-    for path in paths {
-        assert!(
-            digest(&a.join(path)) == digest(&b.join(path)),
-            "{} differs",
-            path.display()
-        );
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -65,6 +65,55 @@ impl Collector {
             crate::results::upload::PATH
         )
     }
+
+    /// Where the collectors of a Job in this cluster upload.
+    pub fn host_target(&self) -> Target {
+        Target {
+            url: self.upload_url(),
+            address: None,
+            token_seconds: TOKEN_SECONDS,
+        }
+    }
+
+    /// Where the collectors of a Job in environment `environment` of namespace `home` upload.
+    /// The guest's DNS knows none of this cluster's Services, so the address this server's host
+    /// resolves to here goes with the URL. The guest's API server issues the token once, when
+    /// the pod is synced to this cluster, so it lasts `lasts` and the upload window.
+    pub async fn guest_target(
+        &self,
+        home: &str,
+        environment: &str,
+        lasts: Duration,
+    ) -> io::Result<Target> {
+        let address = match self.url.host() {
+            Some(url::Host::Domain(host)) => {
+                let port = self.url.port_or_known_default().unwrap_or(443);
+                let mut found = tokio::net::lookup_host((host, port)).await?;
+                Some(found.next().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, format!("{host} has no address"))
+                })?)
+            }
+            _ => None,
+        };
+        let seconds = u32::try_from(lasts.as_secs()).unwrap_or(u32::MAX);
+        Ok(Target {
+            url: crate::results::upload::environment_url(&self.upload_url(), home, environment),
+            address,
+            token_seconds: seconds
+                .saturating_add(self.upload_seconds)
+                .saturating_add(GRACE_MARGIN_SECONDS),
+        })
+    }
+}
+
+/// Where one Job's collectors upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// The upload URL, and the audience of the collectors' tokens.
+    pub url: String,
+    /// The address to connect to for the URL's host, where the pods cannot resolve it.
+    pub address: Option<std::net::SocketAddr>,
+    pub token_seconds: u32,
 }
 
 #[cfg(test)]
@@ -146,7 +195,7 @@ fn list<'a>(
         })
 }
 
-fn container(collector: &Collector, run_as: Map<String, Value>) -> Value {
+fn container(collector: &Collector, target: &Target, run_as: Map<String, Value>) -> Value {
     let mut security = json!({
         "allowPrivilegeEscalation": false,
         "capabilities": {"drop": ["ALL"]},
@@ -167,7 +216,7 @@ fn container(collector: &Collector, run_as: Map<String, Value>) -> Value {
             "--dir",
             MOUNT,
             "--url",
-            collector.upload_url(),
+            target.url,
             "--token",
             format!("{TOKEN_MOUNT}/{TOKEN_FILE}"),
             "--seconds",
@@ -183,18 +232,21 @@ fn container(collector: &Collector, run_as: Map<String, Value>) -> Value {
         },
         "securityContext": security,
     });
+    if let (Some(address), Some(command)) = (target.address, container["command"].as_array_mut()) {
+        command.extend([json!("--address"), json!(address.to_string())]);
+    }
     if let Some(ca) = &collector.ca {
         container["env"] = json!([{"name": CA_ENV, "value": ca}]);
     }
     container
 }
 
-fn token_volume(collector: &Collector) -> Value {
+fn token_volume(target: &Target) -> Value {
     json!({
         "name": TOKEN_VOLUME,
         "projected": {"sources": [{"serviceAccountToken": {
-            "audience": collector.upload_url(),
-            "expirationSeconds": TOKEN_SECONDS,
+            "audience": target.url,
+            "expirationSeconds": target.token_seconds,
             "path": TOKEN_FILE,
         }}]},
     })
@@ -202,11 +254,12 @@ fn token_volume(collector: &Collector) -> Value {
 
 impl Normalized {
     /// Collect the files the Job's containers leave in `dir`: a volume mounted there in each of
-    /// them, and a container that writes its files to its own log once they have exited. Both
-    /// are part of the object, so they change its hash.
+    /// them, and a container that uploads them to `target` (this cluster's, when `None`) once
+    /// they have exited. Both are part of the object, so they change its hash.
     pub fn collecting(
         mut self,
         dir: Option<&ResultsDir>,
+        target: Option<&Target>,
         cfg: &Config,
     ) -> Result<Self, ManifestError> {
         let Some(dir) = dir else {
@@ -220,6 +273,7 @@ impl Normalized {
         let Some(collector) = &cfg.results else {
             return Err(ManifestError::NoCollector);
         };
+        let target = target.cloned().unwrap_or_else(|| collector.host_target());
         let spec = self
             .object
             .pointer_mut(POD_SPEC)
@@ -284,8 +338,8 @@ impl Normalized {
         }
         let volumes = list(spec, "volumes")?;
         volumes.push(json!({"name": NAME, "emptyDir": {}}));
-        volumes.push(token_volume(collector));
-        list(spec, "initContainers")?.push(container(collector, run_as));
+        volumes.push(token_volume(&target));
+        list(spec, "initContainers")?.push(container(collector, &target, run_as));
         self.server_changes.push(format!(
             "{POD_SPEC}: added the {NAME} volume at {}, the {NAME} container, which uploads the files there to this server when the Job's containers exit, and the {TOKEN_VOLUME} volume holding its token",
             dir.as_str()
@@ -336,6 +390,8 @@ pub fn collects(pod: &k8s_openapi::api::core::v1::Pod) -> bool {
 #[derive(Debug, Clone)]
 pub struct Upload {
     pub url: String,
+    /// The address to connect to for the URL's host, in place of resolving it.
+    pub address: Option<std::net::SocketAddr>,
     /// The file the kubelet keeps the pod's token for the server in.
     pub token: PathBuf,
     /// PEM certificates to trust the server's with.
@@ -508,17 +564,7 @@ pub async fn collect(dir: PathBuf, upload: Upload) -> Result<Receipt, UploadErro
     let mut term = signal(SignalKind::terminate()).map_err(UploadError::Archive)?;
     term.recv().await;
     let deadline = Instant::now() + upload.window;
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .tcp_keepalive(Duration::from_secs(30));
-    if let Some(pem) = &upload.ca {
-        for cert in
-            reqwest::Certificate::from_pem_bundle(pem.as_bytes()).map_err(UploadError::Client)?
-        {
-            builder = builder.add_root_certificate(cert);
-        }
-    }
-    let client = builder.build().map_err(UploadError::Client)?;
+    let client = client(&upload)?;
     let mut pause = Duration::from_secs(1);
     loop {
         let error = match send(&client, &dir, &upload).await {
@@ -535,6 +581,28 @@ pub async fn collect(dir: PathBuf, upload: Upload) -> Result<Receipt, UploadErro
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(Duration::from_secs(30));
     }
+}
+
+/// The HTTP client an upload is sent with: trusting its CA, and connecting to its address.
+pub fn client(upload: &Upload) -> Result<reqwest::Client, UploadError> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_keepalive(Duration::from_secs(30));
+    if let Some(pem) = &upload.ca {
+        for cert in
+            reqwest::Certificate::from_pem_bundle(pem.as_bytes()).map_err(UploadError::Client)?
+        {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    if let Some(address) = upload.address
+        && let Some(host) = reqwest::Url::parse(&upload.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+    {
+        builder = builder.resolve(&host, address);
+    }
+    builder.build().map_err(UploadError::Client)
 }
 
 #[cfg(test)]
@@ -576,8 +644,66 @@ mod tests {
 
     fn planned(manifest: Value, dir: &str, cfg: &Config) -> Result<Normalized, ManifestError> {
         let queue = QueueName::parse("gpu").unwrap();
-        normalize(manifest, &Caller::for_test(), &queue, cfg)?
-            .collecting(Some(&ResultsDir::parse(dir)?), cfg)
+        normalize(manifest, &Caller::for_test(), &queue, cfg)?.collecting(
+            Some(&ResultsDir::parse(dir)?),
+            None,
+            cfg,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_guest_jobs_collector_uploads_to_its_environment_at_this_servers_address() {
+        let mut collector = Collector::for_test("quay.io/crucible/crucible-kueue:1", 4096);
+        collector.url = url::Url::parse("http://localhost:8850").unwrap();
+        let target = collector
+            .guest_target("team-a", "rp-1a2b3c4d", Duration::from_secs(43_200))
+            .await
+            .unwrap();
+        let upload = "http://localhost:8850/results/upload/team-a/rp-1a2b3c4d";
+        assert_eq!(target.url, upload);
+        let address = target.address.unwrap();
+        assert!(
+            address.ip().is_loopback() && address.port() == 8850,
+            "{address}"
+        );
+        assert_eq!(target.token_seconds, 43_200 + 600 + 30);
+
+        let cfg = Config {
+            results: Some(collector),
+            ..Config::default()
+        };
+        let n = normalize(
+            bench(),
+            &Caller::for_test(),
+            &QueueName::parse("gpu").unwrap(),
+            &cfg,
+        )
+        .unwrap()
+        .collecting(
+            Some(&ResultsDir::parse("/out").unwrap()),
+            Some(&target),
+            &cfg,
+        )
+        .unwrap();
+        let spec = n.object.pointer(POD_SPEC).unwrap();
+        assert_eq!(
+            spec["volumes"][1]["projected"]["sources"][0]["serviceAccountToken"],
+            json!({"audience": upload, "expirationSeconds": 43_830, "path": "token"})
+        );
+        let command = spec["initContainers"][0]["command"].as_array().unwrap();
+        assert_eq!(command[5], upload);
+        assert_eq!(
+            command[command.len() - 2..],
+            [json!("--address"), json!(address.to_string())]
+        );
+
+        let mut literal = Collector::for_test("i", 1);
+        literal.url = url::Url::parse("http://10.0.0.7:8850").unwrap();
+        let target = literal
+            .guest_target("team-a", "rp", Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(target.address, None, "an address needs no resolving");
     }
 
     #[test]
@@ -662,7 +788,7 @@ mod tests {
         let n = normalize(m, &Caller::for_test(), &queue, &cfg);
         let refused = match n {
             Ok(n) => n
-                .collecting(Some(&ResultsDir::parse("/out").unwrap()), &cfg)
+                .collecting(Some(&ResultsDir::parse("/out").unwrap()), None, &cfg)
                 .unwrap_err(),
             Err(e) => e,
         };
@@ -678,7 +804,11 @@ mod tests {
         let queue = QueueName::parse("gpu").unwrap();
         let plain = normalize(bench(), &Caller::for_test(), &queue, &cfg).unwrap();
         assert_eq!(
-            plain.clone().collecting(None, &cfg).unwrap().plan_hash,
+            plain
+                .clone()
+                .collecting(None, None, &cfg)
+                .unwrap()
+                .plan_hash,
             plain.plan_hash
         );
         let a = planned(bench(), "/out", &cfg).unwrap();
@@ -700,7 +830,7 @@ mod tests {
                 .unwrap()
                 .exposing(&[8000])
                 .unwrap()
-                .collecting(Some(&ResultsDir::parse("/out").unwrap()), &cfg)
+                .collecting(Some(&ResultsDir::parse("/out").unwrap()), None, &cfg)
                 .unwrap()
                 .plan_hash
         );

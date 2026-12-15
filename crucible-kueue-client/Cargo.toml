@@ -24,6 +24,7 @@ environments = ["crucible-kueue/environments"]
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.23"
 crucible-kueue = { path = "../crucible-kueue" }
 crucible-mcp-auth = { path = "../crucible-mcp-auth", features = ["e2e"] }
 http = "1"

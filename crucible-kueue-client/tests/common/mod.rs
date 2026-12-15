@@ -82,3 +82,47 @@ pub fn task_token() -> String {
     claims["act"] = json!({"sub": "crucible:run:crucible-run-brave-otter:task:probe"});
     testing::sign("a", &claims)
 }
+
+pub fn status(code: u16, body: serde_json::Value) -> http::Response<kube::client::Body> {
+    http::Response::builder()
+        .status(code)
+        .header("content-type", "application/json")
+        .body(kube::client::Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap()
+}
+
+/// Writes `len` bytes that do not compress to `path`, a megabyte at a time.
+pub fn noise(path: &std::path::Path, len: usize) {
+    let mut file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut left = len;
+    while left > 0 {
+        let mut block = Vec::with_capacity(1 << 20);
+        while block.len() < (1 << 20) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            block.extend_from_slice(&state.to_le_bytes());
+        }
+        block.truncate(left.min(1 << 20));
+        left -= block.len();
+        std::io::Write::write_all(&mut file, &block).unwrap();
+    }
+    std::io::Write::flush(&mut file).unwrap();
+}
+
+pub fn digest(path: &std::path::Path) -> Vec<u8> {
+    let mut hash = <sha2::Sha256 as sha2::Digest>::new();
+    std::io::copy(&mut std::fs::File::open(path).unwrap(), &mut hash).unwrap();
+    sha2::Digest::finalize(hash).to_vec()
+}
+
+pub fn same_files(a: &std::path::Path, b: &std::path::Path, paths: &[std::path::PathBuf]) {
+    for path in paths {
+        assert!(
+            digest(&a.join(path)) == digest(&b.join(path)),
+            "{} differs",
+            path.display()
+        );
+    }
+}

@@ -343,6 +343,9 @@ enum Command {
         /// Seconds to keep trying after SIGTERM.
         #[arg(long)]
         seconds: u32,
+        /// The address to connect to for the URL's host, in place of resolving it.
+        #[arg(long)]
+        address: Option<std::net::SocketAddr>,
     },
     #[command(
         about = "Run in an exposed workload's pod: terminate SPIRE mTLS from the owning run and forward to local exposed ports"
@@ -466,6 +469,7 @@ impl Cli {
             max_environments_per_run: self.max_environments_per_run,
             #[cfg(not(feature = "environments"))]
             max_environments_per_run: config::DEFAULT_MAX_ENVIRONMENTS_PER_RUN,
+            guest_api: config::GuestApi::Service,
         })
     }
 }
@@ -484,6 +488,7 @@ async fn main() -> anyhow::Result<()> {
         url,
         token,
         seconds,
+        address,
     }) = &cli.command
     {
         tracing_subscriber::fmt()
@@ -496,6 +501,7 @@ async fn main() -> anyhow::Result<()> {
             .init();
         let upload = collector::Upload {
             url: url.clone(),
+            address: *address,
             token: token.clone(),
             ca: std::env::var(collector::CA_ENV)
                 .ok()
@@ -827,12 +833,15 @@ mod tests {
             "/var/run/secrets/crucible-results/token",
             "--seconds",
             "600",
+            "--address",
+            "10.0.0.7:8850",
         ])
         .unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::Collect { dir, url, token, seconds: 600 })
-                if dir.as_os_str() == "/crucible-results"
+            Some(Command::Collect { dir, url, token, seconds: 600, address: Some(address) })
+                if address.to_string() == "10.0.0.7:8850"
+                    && dir.as_os_str() == "/crucible-results"
                     && url == "https://k:8850/results/upload"
                     && token.as_os_str() == "/var/run/secrets/crucible-results/token"
         ));

@@ -172,10 +172,12 @@ pub enum ToolError {
     Environment(#[from] crate::environment::EnvError),
     #[error("expose is not served in an environment; reach the workload from inside the guest")]
     GuestExpose,
-    #[error(
-        "results are not collected in an environment: its pods do not reach this server; have the workload print what it found and read workload_logs"
-    )]
-    GuestResults,
+    #[error("the address of this server's results URL, {host}, could not be found: {source}")]
+    ResultsAddress {
+        host: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("the results store failed {what}: {source}")]
     ResultsStore {
         what: String,
@@ -233,17 +235,19 @@ impl ToolError {
             | Self::NoCaller => "refused",
             Self::Rejected { .. } => "rejected",
             Self::NotFound { .. } | Self::NotServed { .. } => "not_found",
-            Self::NamespaceRequired { .. }
-            | Self::GuestExpose
-            | Self::GuestResults
-            | Self::GuestQueue { .. } => "refused",
-            Self::ResultsStore { .. } => "error",
+            Self::NamespaceRequired { .. } | Self::GuestExpose | Self::GuestQueue { .. } => {
+                "refused"
+            }
+            Self::ResultsStore { .. } | Self::ResultsAddress { .. } => "error",
             #[cfg(feature = "environments")]
             Self::NoEnvironments => "refused",
             #[cfg(not(feature = "environments"))]
             Self::EnvironmentsDisabled => "refused",
             #[cfg(feature = "environments")]
-            Self::Environment(crate::environment::EnvError::Guest { .. }) => "error",
+            Self::Environment(
+                crate::environment::EnvError::Guest { .. }
+                | crate::environment::EnvError::Secret { .. },
+            ) => "error",
             #[cfg(feature = "environments")]
             Self::Environment(_) => "refused",
             Self::Kube(e) if e.is_not_found() => "not_found",
@@ -1290,12 +1294,15 @@ impl KueueMcp {
         let lq = self.local_queue(caller, queue).await?;
         let queue = QueueName::parse(queue)?;
         let results = results.map(ResultsDir::parse).transpose()?;
-        if results.is_some() && caller.guest.is_some() {
-            return Err(ToolError::GuestResults);
-        }
+        let target = match (&results, &caller.guest, &self.config.results) {
+            (Some(_), Some(guest), Some(collector)) => {
+                Some(self.guest_target(collector, guest).await?)
+            }
+            _ => None,
+        };
         let normalized = manifest::normalize(manifest, caller, &queue, &self.config)?
             .cancel_with_run(cancel_with_run, caller, &self.config)?
-            .collecting(results.as_ref(), &self.config)?
+            .collecting(results.as_ref(), target.as_ref(), &self.config)?
             .exposing(expose)?
             .tunneling(caller, &self.config)?;
         let cq = self.cluster_queue(&lq).await?;
@@ -3211,12 +3218,12 @@ impl KueueMcp {
         let Some(collector) = &self.config.results else {
             return;
         };
-        if kind != WorkloadKind::Job || c.guest.is_some() {
+        if kind != WorkloadKind::Job {
             return;
         }
         let name = obj.metadata.name.as_deref().unwrap_or_default();
         let uid = obj.metadata.uid.as_deref().unwrap_or_default();
-        let Ok(key) = crate::results::store::JobKey::new(c.namespace.as_str(), name, uid) else {
+        let Ok(key) = results::results_key(c, name, uid) else {
             return;
         };
         if let Err(error) = collector.store.forget(&key).await {
@@ -4847,6 +4854,7 @@ mod tests {
                 );
                 let guest = crate::caller::Guest {
                     environment: "kserve".into(),
+                    uid: "env-uid".into(),
                     client: recording_cluster(guest_seen.clone(), guest),
                     home: Namespace::parse("team-a").unwrap(),
                     backing: Namespace::parse("env-kserve").unwrap(),
@@ -4910,6 +4918,7 @@ mod tests {
         );
         let guest = crate::caller::Guest {
             environment: "kserve".into(),
+            uid: "env-uid".into(),
             client,
             home: Namespace::parse("team-a").unwrap(),
             backing: Namespace::parse("env-kserve").unwrap(),

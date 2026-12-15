@@ -2123,6 +2123,7 @@ name = "crucible-kueue-client"
 version = "0.10.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "crucible-contract",
  "crucible-kueue",
  "crucible-mcp-auth",

@@ -120,18 +120,18 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
         auth::authenticate,
     ));
     let collecting = cfg.results.clone().map(|collector| {
-        tokio::spawn(
-            collector
-                .store
-                .clone()
-                .sweep_every(client.clone(), SWEEP_PERIOD),
-        );
+        tokio::spawn(collector.store.clone().sweep_every(
+            client.clone(),
+            cfg.guest_api,
+            SWEEP_PERIOD,
+        ));
         let uploads = results::upload::router(Arc::new(results::upload::Uploads {
             client: client.clone(),
             namespaces: namespaces.clone(),
             store: collector.store.clone(),
             audience: collector.upload_url(),
             max_bytes: collector.max_bytes,
+            guest_api: cfg.guest_api,
         }));
         let downloads = server::results::download_router(server::results::Downloads {
             mcp: Arc::new(server::KueueMcp::new(

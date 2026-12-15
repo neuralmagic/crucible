@@ -164,6 +164,27 @@ Sandboxed agents (Claude, Codex, OpenCode, Pi) call `crucible-kueue` over MCP th
 `mcp__kueue__environment_delete`. Because `os-supervisor` receives `--additional-ca-bundle`, MCP
 tool calls over cert-manager HTTPS work with no per-pack configuration.
 
+### Job results
+
+A Job submitted into an environment with `results` uploads its results directory like a Job on
+the host (see the `crucible-kueue` README), to
+`<--results-url>/results/upload/<namespace>/<environment>`:
+
+- **Token:** the collector's projected service account token is issued by the guest's API server
+  (vcluster requests it when it syncs the pod), bound to that environment's upload URL, and lasts
+  the environment's longest life plus the upload window.
+- **Reachability:** guest DNS does not resolve the host's Services, so the plan passes the
+  collector the address the server's Service name resolves to on the host (`--address`); the
+  collector connects there and still verifies the certificate for the Service name.
+- **Review:** the server reviews the token with the guest's API server, through the guest
+  kubeconfig it already holds, and reads the pod and its Job from the guest. A host token, or a
+  token bound to another environment, is refused.
+- **Retention:** the files are kept until the Job is deleted, or the environment is deleted or
+  expires. `client.results(..., environment=env_name)` downloads them.
+
+Workload pods in the environment's backing namespace need network access to the
+`crucible-kueue` Service on port 8850.
+
 ## Lifecycle and automatic teardown
 
 Playbooks should delete environments in a `finally` block via `client.environment_delete(name=...)`.

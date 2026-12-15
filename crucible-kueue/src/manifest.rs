@@ -2252,6 +2252,7 @@ mod tests {
                 .unwrap();
         caller.guest = Some(crate::caller::Guest {
             environment: "env-a".into(),
+            uid: "env-uid".into(),
             client,
             home: caller.namespace.clone(),
             backing: caller.namespace.clone(),
@@ -2891,6 +2892,7 @@ mod tests {
                 .unwrap();
         let guest = crate::caller::Guest {
             environment: "kserve".into(),
+            uid: "env-uid".into(),
             client,
             home: crate::caller::Namespace::parse("team-a").unwrap(),
             backing: crate::caller::Namespace::parse("env-kserve").unwrap(),

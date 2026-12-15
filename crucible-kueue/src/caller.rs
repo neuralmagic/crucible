@@ -246,6 +246,8 @@ pub struct Caller {
 #[derive(Clone)]
 pub struct Guest {
     pub environment: String,
+    /// The LLMWorkloadEnvironment's uid: a recreated environment is another guest.
+    pub uid: String,
     pub client: kube::Client,
     /// The host namespace the environment is in: where the caller acts, and its Secrets are.
     pub home: Namespace,

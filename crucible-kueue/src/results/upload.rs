@@ -2,10 +2,16 @@
 //! itself: its projected service account token, bound to this server's audience, is checked with
 //! a TokenReview, and the pod it names must be a live pod of a Job planned with results in a
 //! namespace this server serves. Nothing the request says decides which Job the files belong to.
+//!
+//! `POST /results/upload/{namespace}/{environment}` takes the same from a pod in an environment's
+//! guest. The guest's own API server issued its token, bound to that environment's audience, so
+//! the guest's API server reviews it and its pod and Job are read from the guest. A token from
+//! any other cluster or environment fails that review.
 
 use crate::collector;
+use crate::config::GuestApi;
 use crate::namespaces::Namespaces;
-use crate::results::store::{BadName, JobKey, Outcome, PodName, Store, Stored};
+use crate::results::store::{BadName, EnvironmentKey, JobKey, Outcome, PodName, Store, Stored};
 use crate::results::{MAX_MANIFEST_BYTES, Manifest, verify};
 use axum::Router;
 use axum::body::Body;
@@ -40,6 +46,21 @@ pub struct Uploads {
     pub audience: String,
     /// The most bytes of files one pod's upload may hold.
     pub max_bytes: u64,
+    pub guest_api: GuestApi,
+}
+
+/// The audience of the tokens of collectors in environment `environment` of namespace `home`,
+/// and where they upload: `audience` and the environment.
+pub fn environment_url(audience: &str, home: &str, environment: &str) -> String {
+    format!("{audience}/{home}/{environment}")
+}
+
+/// Where a token is reviewed and the pod it names is read: this cluster, or an environment's
+/// guest.
+struct Cluster {
+    client: kube::Client,
+    audience: String,
+    environment: Option<EnvironmentKey>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -52,6 +73,15 @@ enum Refused {
     Review(String),
     #[error("this server does not serve namespace {0}")]
     NotServed(String),
+    #[cfg(feature = "environments")]
+    #[error("namespace {namespace} has no environment {environment}")]
+    NoEnvironment {
+        namespace: String,
+        environment: String,
+    },
+    #[cfg(feature = "environments")]
+    #[error("environment {environment}'s guest could not be reached: {reason}")]
+    Guest { environment: String, reason: String },
     #[error("pod {0} is not a live pod carrying this server's results collector")]
     NotCollecting(String),
     #[error("reading {what} failed: {source}")]
@@ -69,7 +99,11 @@ impl Refused {
         match self {
             Self::NoToken | Self::Token(_) => StatusCode::UNAUTHORIZED,
             Self::NotServed(_) | Self::NotCollecting(_) | Self::Name(_) => StatusCode::FORBIDDEN,
+            #[cfg(feature = "environments")]
+            Self::NoEnvironment { .. } => StatusCode::FORBIDDEN,
             Self::Review(_) | Self::Kube { .. } => StatusCode::BAD_GATEWAY,
+            #[cfg(feature = "environments")]
+            Self::Guest { .. } => StatusCode::BAD_GATEWAY,
         }
     }
 }
@@ -137,14 +171,18 @@ async fn review(client: &kube::Client, token: String, audience: &str) -> Result<
     }
 }
 
-/// The Job whose live pod the token names, when that Job was planned with results.
-async fn job_of(uploads: &Uploads, token: &PodToken) -> Result<(JobKey, PodName), Refused> {
-    if !uploads.namespaces.serves(&token.namespace).await {
+/// The Job whose live pod the token names in `cluster`, when that Job was planned with results.
+async fn job_of(
+    uploads: &Uploads,
+    cluster: &Cluster,
+    token: &PodToken,
+) -> Result<(JobKey, PodName), Refused> {
+    if cluster.environment.is_none() && !uploads.namespaces.serves(&token.namespace).await {
         return Err(Refused::NotServed(token.namespace.clone()));
     }
     let not_collecting = || Refused::NotCollecting(token.pod.clone());
     let kube = |what: String| move |source| Refused::Kube { what, source };
-    let pod = Api::<Pod>::namespaced(uploads.client.clone(), &token.namespace)
+    let pod = Api::<Pod>::namespaced(cluster.client.clone(), &token.namespace)
         .get_opt(&token.pod)
         .await
         .map_err(kube(format!("pod {}", token.pod)))?
@@ -159,7 +197,7 @@ async fn job_of(uploads: &Uploads, token: &PodToken) -> Result<(JobKey, PodName)
         .into_iter()
         .find(|o| o.controller == Some(true) && o.kind == "Job" && o.api_version == "batch/v1")
         .ok_or_else(not_collecting)?;
-    let job = Api::<Job>::namespaced(uploads.client.clone(), &token.namespace)
+    let job = Api::<Job>::namespaced(cluster.client.clone(), &token.namespace)
         .get_opt(&owner.name)
         .await
         .map_err(kube(format!("Job {}", owner.name)))?
@@ -172,10 +210,24 @@ async fn job_of(uploads: &Uploads, token: &PodToken) -> Result<(JobKey, PodName)
     if job.metadata.uid.as_deref() != Some(owner.uid.as_str()) || !planned {
         return Err(not_collecting());
     }
-    Ok((
-        JobKey::new(&token.namespace, &owner.name, &owner.uid)?,
-        PodName::parse(&token.pod)?,
-    ))
+    let key = match &cluster.environment {
+        None => JobKey::new(&token.namespace, &owner.name, &owner.uid)?,
+        Some(env) => {
+            JobKey::in_environment(env.clone(), &token.namespace, &owner.name, &owner.uid)?
+        }
+    };
+    Ok((key, PodName::parse(&token.pod)?))
+}
+
+/// The pod a request's token names in `cluster`, and its Job.
+async fn identify(
+    uploads: &Uploads,
+    cluster: &Cluster,
+    headers: &HeaderMap,
+) -> Result<(JobKey, PodName), Refused> {
+    let token = bearer(headers).ok_or(Refused::NoToken)?;
+    let token = review(&cluster.client, token, &cluster.audience).await?;
+    job_of(uploads, cluster, &token).await
 }
 
 fn bearer(headers: &HeaderMap) -> Option<String> {
@@ -351,12 +403,68 @@ async fn store(
 }
 
 async fn upload(State(uploads): State<Arc<Uploads>>, headers: HeaderMap, body: Body) -> Response {
-    let identified = async {
-        let token = bearer(&headers).ok_or(Refused::NoToken)?;
-        let token = review(&uploads.client, token, &uploads.audience).await?;
-        job_of(&uploads, &token).await
+    let cluster = Cluster {
+        client: uploads.client.clone(),
+        audience: uploads.audience.clone(),
+        environment: None,
+    };
+    let identified = identify(&uploads, &cluster, &headers).await;
+    take(&uploads, identified, body).await
+}
+
+/// This cluster's view of environment `environment` in `home`: its key, and its guest.
+#[cfg(feature = "environments")]
+async fn guest_of(uploads: &Uploads, home: &str, environment: &str) -> Result<Cluster, Refused> {
+    use crate::environment::crd::LLMWorkloadEnvironment;
+    if !uploads.namespaces.serves(home).await {
+        return Err(Refused::NotServed(home.to_string()));
     }
-    .await;
+    let missing = || Refused::NoEnvironment {
+        namespace: home.to_string(),
+        environment: environment.to_string(),
+    };
+    let obj = Api::<LLMWorkloadEnvironment>::namespaced(uploads.client.clone(), home)
+        .get_opt(environment)
+        .await
+        .map_err(|source| Refused::Kube {
+            what: format!("environment {environment}"),
+            source,
+        })?
+        .ok_or_else(missing)?;
+    let key = EnvironmentKey::new(home, environment, obj.metadata.uid.as_deref().unwrap_or(""))?;
+    let guest = crate::environment::enter(&uploads.client, &obj, uploads.guest_api)
+        .await
+        .map_err(|e| Refused::Guest {
+            environment: environment.to_string(),
+            reason: e.to_string(),
+        })?;
+    Ok(Cluster {
+        client: guest.client,
+        audience: environment_url(&uploads.audience, home, environment),
+        environment: Some(key),
+    })
+}
+
+#[cfg(feature = "environments")]
+async fn upload_in_environment(
+    State(uploads): State<Arc<Uploads>>,
+    axum::extract::Path((home, environment)): axum::extract::Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let identified = match guest_of(&uploads, &home, &environment).await {
+        Ok(cluster) => identify(&uploads, &cluster, &headers).await,
+        Err(refused) => Err(refused),
+    };
+    take(&uploads, identified, body).await
+}
+
+/// Stores the upload of the pod `identified` names, or answers why it is refused.
+async fn take(
+    uploads: &Uploads,
+    identified: Result<(JobKey, PodName), Refused>,
+    body: Body,
+) -> Response {
     let (key, pod) = match identified {
         Ok(found) => found,
         Err(refused) => {
@@ -364,13 +472,14 @@ async fn upload(State(uploads): State<Arc<Uploads>>, headers: HeaderMap, body: B
             return answer(refused.status(), json!({"error": refused.to_string()}));
         }
     };
-    let stored = store(&uploads, &key, &pod, body).await;
+    let environment = key.environment().map_or("", |e| e.name()).to_string();
+    let stored = store(uploads, &key, &pod, body).await;
     let (status, record) = match stored {
         Ok(stored) => (StatusCode::OK, stored),
         Err((lost, manifest)) => (lost.status(), Stored::new(lost.outcome(), manifest)),
     };
     if let Err(error) = uploads.store.record(&key, &pod, &record).await {
-        tracing::error!(namespace = key.namespace(), job = key.job(), pod = pod.as_str(), %error, "recording a results upload failed");
+        tracing::error!(environment, namespace = key.namespace(), job = key.job(), pod = pod.as_str(), %error, "recording a results upload failed");
         return answer(
             StatusCode::INSUFFICIENT_STORAGE,
             json!({"error": format!("recording the upload failed: {error}")}),
@@ -384,6 +493,7 @@ async fn upload(State(uploads): State<Arc<Uploads>>, headers: HeaderMap, body: B
             archive_bytes,
         } => {
             tracing::info!(
+                environment,
                 namespace = key.namespace(),
                 job = key.job(),
                 pod = pod.as_str(),
@@ -398,14 +508,18 @@ async fn upload(State(uploads): State<Arc<Uploads>>, headers: HeaderMap, body: B
             )
         }
         Outcome::Refused { reason: error } | Outcome::Failed { error } => {
-            tracing::warn!(namespace = key.namespace(), job = key.job(), pod = pod.as_str(), %error, "results upload not stored");
+            tracing::warn!(environment, namespace = key.namespace(), job = key.job(), pod = pod.as_str(), %error, "results upload not stored");
             answer(status, json!({"error": error}))
         }
     }
 }
 
 pub fn router(uploads: Arc<Uploads>) -> Router {
-    Router::new()
-        .route(PATH, axum::routing::post(upload))
-        .with_state(uploads)
+    let router = Router::new().route(PATH, axum::routing::post(upload));
+    #[cfg(feature = "environments")]
+    let router = router.route(
+        &format!("{PATH}/{{namespace}}/{{environment}}"),
+        axum::routing::post(upload_in_environment),
+    );
+    router.with_state(uploads)
 }

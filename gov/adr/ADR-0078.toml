@@ -27,6 +27,7 @@ Constraints:
 - The manifest allowlist already admits an `emptyDir` and an init container with `restartPolicy: Always` (a native sidecar, Kubernetes 1.29 and later). The kubelet sends such a sidecar SIGTERM once the pod's regular containers have exited, pass or fail, and its exit code does not change the pod's phase or the Job's.
 - The kubelet gives such a sidecar the pod's `terminationGracePeriodSeconds` to finish after SIGTERM.
 - The API server issues a pod a projected service account token for a chosen audience, and a TokenReview of it names the pod.
+- Release validations run their benchmark Jobs inside environments: vcluster guests whose pods run on the host's nodes and network, whose tokens the guest's API server issues, and whose DNS does not resolve the host's Services. The server already holds each guest's administrator kubeconfig.
 """
 decision = """
 `workload_plan` and `workload_submit` take `results`, a directory in the workload's container. The server adds an `emptyDir` mounted there, a native sidecar that mounts it read-only, and a projected service account token whose audience is the server's upload URL. When the main containers exit the sidecar streams the directory to the server: one line listing every file and its size, then a gzipped tar. The server reviews the token, takes the upload only from that pod of a Job planned with results, checks the tar against the list, and stores it on its own volume under namespace, Job, Job uid and pod.
@@ -37,12 +38,15 @@ decision = """
 - The sidecar retries within an upload window the server sets, and the pod's grace period covers it.
 - The sidecar is the server's own image run as a collector, so a cluster mirrors no second image. The added volume, token and container are part of the plan hash and are reported with the server's other changes to the manifest.
 - The sidecar runs as the main container's `runAsUser` when the manifest sets one.
-- `results` is taken for a Job outside an environment. A kind that serves until stopped is refused, and so is a guest's Job, whose pods neither reach the server nor hold tokens its cluster reviews.
+- A Job in an environment uploads to a URL naming the environment, with a token the guest's API server issues for that URL. The server reviews it with that guest's API server and reads the pod and Job there; the plan gives the collector the address the server's Service name resolves to on the host, which guest DNS cannot resolve. The files are kept until the Job, or the environment, is deleted.
+- `results` is taken for a Job. A kind that serves until stopped is refused.
 """
 consequences = """
 A Job's files reach a task's workspace whole, at any size up to the server's bound, without passing through a model, from an image that knows nothing about crucible, and from a Job that failed as well as one that passed. Memory stays bounded on every hop: the sidecar, the server and the client stream.
 
-The server keeps state: a volume, one replica, and a deployment that recreates rather than rolls. Its account gains `tokenreviews` create. Workload pods need a route to the server.
+The server keeps state: a volume, one replica, and a deployment that recreates rather than rolls. Its account gains `tokenreviews` create. Workload pods, environments' included, need a route to the server.
+
+A guest's Job carries the Service's address at plan time; a Service recreated with another address before the Job ends loses that Job's upload, and says so.
 
 Results outlive the pod: a caller can collect after `workload_stop` or the pod's deletion, until the Job is deleted.
 
