@@ -313,8 +313,7 @@ pub(crate) struct Schedule {
     pub eligible_draft_version: Option<i64>,
     pub params: serde_json::Value,
     pub schema_digest: String,
-    pub max_cost: f64,
-    pub max_time: String,
+    pub bounds: crate::model::LaunchBoundsWire,
     pub advance_dedupe: bool,
     pub cron_expr: String,
     pub tz: String,
@@ -381,8 +380,7 @@ impl From<ScheduleRow> for Schedule {
             eligible_draft_version: c.eligible_draft_version,
             params: c.params,
             schema_digest: c.schema_digest,
-            max_cost: c.max_cost,
-            max_time: c.max_time,
+            bounds: c.bounds,
             advance_dedupe: c.advance_dedupe,
             cron_expr: row.cron_expr,
             tz: row.tz,
@@ -1053,7 +1051,15 @@ mod tests {
         let params = params();
         let stored = ScheduleStore::new(Db::new(pool.clone()))
             .create(
-                &adopted(PackRevision::Bytes("sha256:tar"), &params, &max_time, &spec),
+                &adopted(
+                    PackRevision::Bytes("sha256:tar"),
+                    &params,
+                    &crate::model::LaunchBounds {
+                        max_cost: 3.5,
+                        max_time: max_time.clone(),
+                    },
+                    &spec,
+                ),
                 Timestamp::now(),
             )
             .await
@@ -1079,7 +1085,7 @@ mod tests {
     fn adopted<'a>(
         pin: PackRevision<'a>,
         params: &'a serde_json::Value,
-        max_time: &'a MaxTime,
+        bounds: &'a crate::model::LaunchBounds,
         spec: &'a CronSpec,
     ) -> NewSchedule<'a> {
         NewSchedule {
@@ -1089,8 +1095,7 @@ mod tests {
                 eligible_draft_version: None,
                 params,
                 schema_digest: "sha256:schema",
-                max_cost: 3.5,
-                max_time,
+                bounds,
                 advance_dedupe: true,
                 enabled: true,
                 created_by: Some("wren"),
@@ -1165,7 +1170,15 @@ mod tests {
         );
         let scheduled = ScheduleStore::new(Db::new(pool.clone()))
             .create(
-                &adopted(PackRevision::Tree(&adopted_tree), &params, &max_time, &spec),
+                &adopted(
+                    PackRevision::Tree(&adopted_tree),
+                    &params,
+                    &crate::model::LaunchBounds {
+                        max_cost: 3.5,
+                        max_time: max_time.clone(),
+                    },
+                    &spec,
+                ),
                 Timestamp::now(),
             )
             .await?;
@@ -1204,7 +1217,15 @@ mod tests {
         );
         let scheduled = ScheduleStore::new(Db::new(pool.clone()))
             .create(
-                &adopted(PackRevision::Tree(&adopted_tree), &params, &max_time, &spec),
+                &adopted(
+                    PackRevision::Tree(&adopted_tree),
+                    &params,
+                    &crate::model::LaunchBounds {
+                        max_cost: 3.5,
+                        max_time: max_time.clone(),
+                    },
+                    &spec,
+                ),
                 Timestamp::now(),
             )
             .await?;
@@ -1264,7 +1285,15 @@ mod tests {
         let db = Db::new(pool.clone());
         let scheduled = ScheduleStore::new(db.clone())
             .create(
-                &adopted(PackRevision::Tree(&adopted_tree), &params, &max_time, &spec),
+                &adopted(
+                    PackRevision::Tree(&adopted_tree),
+                    &params,
+                    &crate::model::LaunchBounds {
+                        max_cost: 3.5,
+                        max_time: max_time.clone(),
+                    },
+                    &spec,
+                ),
                 Timestamp::now(),
             )
             .await?;
@@ -1315,7 +1344,15 @@ mod tests {
         );
         let scheduled = ScheduleStore::new(Db::new(pool.clone()))
             .create(
-                &adopted(PackRevision::Tree(&adopted_tree), &params, &max_time, &spec),
+                &adopted(
+                    PackRevision::Tree(&adopted_tree),
+                    &params,
+                    &crate::model::LaunchBounds {
+                        max_cost: 3.5,
+                        max_time: max_time.clone(),
+                    },
+                    &spec,
+                ),
                 Timestamp::now(),
             )
             .await?;
@@ -1375,7 +1412,11 @@ mod tests {
             CronSpec::parse("0 * * * *", "UTC").expect("expr"),
             params(),
         );
-        let new = adopted(PackRevision::Tree(&authorized), &params, &max_time, &spec);
+        let bounds = crate::model::LaunchBounds {
+            max_cost: 3.5,
+            max_time,
+        };
+        let new = adopted(PackRevision::Tree(&authorized), &params, &bounds, &spec);
         let store = ScheduleStore::new(Db::new(pool.clone()));
         let kept = store.create(&new, Timestamp::now()).await?;
         let repinned = pin_tree(&pool, "survey", "def456", &tree(b"v2")).await;
@@ -1435,7 +1476,11 @@ mod tests {
             CronSpec::parse("0 * * * *", "UTC").expect("expr"),
             params(),
         );
-        let new = adopted(PackRevision::Bytes("sha256:tar"), &params, &max_time, &spec);
+        let bounds = crate::model::LaunchBounds {
+            max_cost: 3.5,
+            max_time,
+        };
+        let new = adopted(PackRevision::Bytes("sha256:tar"), &params, &bounds, &spec);
         let converted = crate::playbooks::pack_trees::put_tree(
             &mut *pool.acquire().await?,
             &crate::playbooks::pack_trees::EncodedPack::new(tree(b"v1"))?,
@@ -1477,8 +1522,10 @@ mod tests {
             title: "reads a paper",
             params: &params,
             schema_digest: "sha256:schema",
-            max_cost: 1.0,
-            max_time: &max_time,
+            bounds: &crate::model::LaunchBounds {
+                max_cost: 1.0,
+                max_time: max_time.clone(),
+            },
             advance_dedupe: false,
             dedupe_schedule: None,
             origin: LaunchOrigin::Manual,
@@ -1543,8 +1590,10 @@ mod tests {
                 eligible_draft_version: None,
                 params: &params(),
                 schema_digest: "sha256:schema",
-                max_cost: 3.5,
-                max_time: &max_time,
+                bounds: &crate::model::LaunchBounds {
+                    max_cost: 3.5,
+                    max_time: max_time.clone(),
+                },
                 advance_dedupe: true,
                 enabled: true,
                 created_by: Some("wren"),
@@ -1623,8 +1672,10 @@ mod tests {
                         eligible_draft_version: Some(saved.version),
                         params: &serde_json::json!({}),
                         schema_digest: &schema_digest,
-                        max_cost: 1.0,
-                        max_time: &max_time,
+                        bounds: &crate::model::LaunchBounds {
+                            max_cost: 1.0,
+                            max_time: max_time.clone(),
+                        },
                         advance_dedupe: false,
                         enabled: true,
                         created_by: Some("wren"),
@@ -1687,8 +1738,10 @@ mod tests {
                         eligible_draft_version: Some(saved.version),
                         params: &params,
                         schema_digest: &schema_digest,
-                        max_cost: 1.0,
-                        max_time: &max_time,
+                        bounds: &crate::model::LaunchBounds {
+                            max_cost: 1.0,
+                            max_time: max_time.clone(),
+                        },
                         advance_dedupe: false,
                         enabled: true,
                         created_by: Some("wren"),
@@ -1955,8 +2008,10 @@ mod tests {
                 eligible_draft_version: None,
                 params: &params(),
                 schema_digest: "sha256:schema",
-                max_cost: 3.5,
-                max_time: &max_time,
+                bounds: &crate::model::LaunchBounds {
+                    max_cost: 3.5,
+                    max_time: max_time.clone(),
+                },
                 advance_dedupe: true,
                 enabled: true,
                 created_by: Some("alice"),
@@ -2018,8 +2073,10 @@ mod tests {
                         eligible_draft_version: None,
                         params: &params(),
                         schema_digest: "sha256:schema",
-                        max_cost: 3.5,
-                        max_time: &max_time,
+                        bounds: &crate::model::LaunchBounds {
+                            max_cost: 3.5,
+                            max_time: max_time.clone(),
+                        },
                         advance_dedupe: true,
                         enabled: true,
                         created_by: Some("wren"),
@@ -2255,8 +2312,10 @@ mod tests {
                     title: "reads a paper",
                     params: &params(),
                     schema_digest: "sha256:schema",
-                    max_cost: 3.5,
-                    max_time: &max_time,
+                    bounds: &crate::model::LaunchBounds {
+                        max_cost: 3.5,
+                        max_time: max_time.clone(),
+                    },
                     advance_dedupe: true,
                     dedupe_schedule: None,
                     origin: LaunchOrigin::Manual,
@@ -2901,8 +2960,10 @@ mod tests {
                         eligible_draft_version: Some(saved.version),
                         params: &serde_json::json!({}),
                         schema_digest: &schema_digest,
-                        max_cost: 1.0,
-                        max_time: &max_time,
+                        bounds: &crate::model::LaunchBounds {
+                            max_cost: 1.0,
+                            max_time: max_time.clone(),
+                        },
                         advance_dedupe: false,
                         enabled: true,
                         created_by: Some("wren"),
@@ -2970,6 +3031,10 @@ mod tests {
         let spec = CronSpec::parse("0 * * * *", "UTC").expect("expr");
         let store = ScheduleStore::new(Db::new(pool.clone()));
         let params = serde_json::json!({});
+        let bounds = crate::model::LaunchBounds {
+            max_cost: 1.0,
+            max_time,
+        };
         let saved_onto = |target: &'static str| NewSchedule {
             standing: NewStanding {
                 playbook: "studio",
@@ -2977,8 +3042,7 @@ mod tests {
                 eligible_draft_version: Some(saved.version),
                 params: &params,
                 schema_digest: &schema_digest,
-                max_cost: 1.0,
-                max_time: &max_time,
+                bounds: &bounds,
                 advance_dedupe: false,
                 enabled: true,
                 created_by: Some("wren"),
@@ -3252,8 +3316,10 @@ mod tests {
                 eligible_draft_version: None,
                 params: &params(),
                 schema_digest: "sha256:schema",
-                max_cost: 3.5,
-                max_time: &max_time,
+                bounds: &crate::model::LaunchBounds {
+                    max_cost: 3.5,
+                    max_time: max_time.clone(),
+                },
                 advance_dedupe: true,
                 enabled: true,
                 created_by: Some("wren"),
@@ -3307,8 +3373,10 @@ mod tests {
                 eligible_draft_version: None,
                 params: &params(),
                 schema_digest: "sha256:schema",
-                max_cost: 3.5,
-                max_time: &max_time,
+                bounds: &crate::model::LaunchBounds {
+                    max_cost: 3.5,
+                    max_time: max_time.clone(),
+                },
                 advance_dedupe: true,
                 enabled: false,
                 created_by: Some("wren"),
@@ -3530,8 +3598,10 @@ mod tests {
                 eligible_draft_version: None,
                 params: &params(),
                 schema_digest: "sha256:schema",
-                max_cost: 3.5,
-                max_time: &max_time,
+                bounds: &crate::model::LaunchBounds {
+                    max_cost: 3.5,
+                    max_time: max_time.clone(),
+                },
                 advance_dedupe: true,
                 enabled: true,
                 created_by: Some("wren"),

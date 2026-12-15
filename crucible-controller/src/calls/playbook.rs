@@ -477,7 +477,10 @@ impl TargetBackend for PlaybookBackend {
             .wall_clock_secs
             .filter(|s| *s > 0)
             .map_or(caps.max_time.secs(), |s| s.min(caps.max_time.secs()));
-        let max_time = format!("{max_time}s");
+        let bounds = crate::model::LaunchBoundsWire {
+            max_cost,
+            max_time: format!("{max_time}s"),
+        };
         let params: BTreeMap<String, String> = spec
             .values
             .iter()
@@ -489,8 +492,7 @@ impl TargetBackend for PlaybookBackend {
             pack,
             LaunchRequest {
                 params: &params,
-                max_cost,
-                max_time: &max_time,
+                bounds: &bounds,
                 schema_digest: None,
             },
             crate::launches::param_files::FileValues::Supplied(&files),
@@ -531,8 +533,7 @@ impl TargetBackend for PlaybookBackend {
             title: &title,
             params: &authorized.params,
             schema_digest: target.schema_digest(),
-            max_cost: authorized.max_cost,
-            max_time: &authorized.max_time,
+            bounds: &authorized.bounds,
             advance_dedupe: false,
             dedupe_schedule: None,
             origin: crate::model::LaunchOrigin::Call,
@@ -616,8 +617,8 @@ impl TargetBackend for PlaybookBackend {
                         spec.alias,
                         spec.call,
                         params.len(),
-                        authorized.max_cost,
-                        authorized.max_time
+                        authorized.bounds.max_cost,
+                        authorized.bounds.max_time
                     )),
                     None,
                 )

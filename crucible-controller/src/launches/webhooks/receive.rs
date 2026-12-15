@@ -209,8 +209,10 @@ mod tests {
                     eligible_draft_version: None,
                     params: &params,
                     schema_digest: "sha256:schema",
-                    max_cost: 5.0,
-                    max_time: &max_time,
+                    bounds: &crate::model::LaunchBounds {
+                        max_cost: 5.0,
+                        max_time: max_time.clone(),
+                    },
                     advance_dedupe: false,
                     enabled: true,
                     created_by: Some("tms"),

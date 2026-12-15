@@ -219,16 +219,15 @@ fn run_argv(manifest: &Path, opts: &RunRenderOpts) -> Vec<String> {
     ];
     if let RunRenderOpts::Playbook {
         params,
-        max_cost,
-        max_time,
+        bounds,
         variant,
         ..
     } = opts
     {
         argv.push("--max-cost".to_string());
-        argv.push(format!("{max_cost}"));
+        argv.push(format!("{}", bounds.max_cost));
         argv.push("--max-time".to_string());
-        argv.push(max_time.as_str().to_string());
+        argv.push(bounds.max_time.as_str().to_string());
         if let Some(variant) = variant {
             argv.push("--variant".to_string());
             argv.push(variant.to_string());
@@ -307,8 +306,8 @@ pub(crate) async fn start(
         }
     }
     let deadline = match &opts {
-        RunRenderOpts::Playbook { max_time, .. } => {
-            Duration::from_secs(max_time.secs()) + CEILING_SLACK
+        RunRenderOpts::Playbook { bounds, .. } => {
+            Duration::from_secs(bounds.max_time.secs()) + CEILING_SLACK
         }
         RunRenderOpts::Loop { .. } => CEILING_SLACK,
     };
@@ -786,8 +785,10 @@ mod tests {
     fn a_playbook_launch_names_no_tracker_item() {
         let playbook = RunRenderOpts::Playbook {
             params: Vec::new(),
-            max_cost: 1.0,
-            max_time: MaxTime::parse("30m").expect("duration"),
+            bounds: crate::model::LaunchBounds {
+                max_cost: 1.0,
+                max_time: MaxTime::parse("30m").expect("duration"),
+            },
             agent: crate::playbooks::providers::AgentSelection::default(),
             rerun: None,
             variant: None,
@@ -813,8 +814,10 @@ mod tests {
                 ("repo".to_string(), "owner/pack".to_string()),
                 ("depth".to_string(), "-deep".to_string()),
             ],
-            max_cost: 4.5,
-            max_time: MaxTime::parse("30m").expect("duration"),
+            bounds: crate::model::LaunchBounds {
+                max_cost: 4.5,
+                max_time: MaxTime::parse("30m").expect("duration"),
+            },
             agent: crate::playbooks::providers::AgentSelection::default(),
             rerun: None,
             variant: None,
@@ -844,8 +847,10 @@ mod tests {
     fn a_variant_reaches_the_local_argv() {
         let opts = RunRenderOpts::Playbook {
             params: vec![("topic".to_string(), "t".to_string())],
-            max_cost: 4.5,
-            max_time: MaxTime::parse("30m").expect("duration"),
+            bounds: crate::model::LaunchBounds {
+                max_cost: 4.5,
+                max_time: MaxTime::parse("30m").expect("duration"),
+            },
             agent: crate::playbooks::providers::AgentSelection::default(),
             rerun: None,
             variant: Some(
@@ -867,8 +872,10 @@ mod tests {
     fn a_resolved_provider_reaches_the_local_argv() {
         let opts = RunRenderOpts::Playbook {
             params: vec![],
-            max_cost: 4.5,
-            max_time: MaxTime::parse("30m").expect("duration"),
+            bounds: crate::model::LaunchBounds {
+                max_cost: 4.5,
+                max_time: MaxTime::parse("30m").expect("duration"),
+            },
             agent: crate::playbooks::providers::AgentSelection {
                 harness: Some(crucible::knobs::Harness::Codex),
                 model: Some("gpt-5.6-luna".to_string()),

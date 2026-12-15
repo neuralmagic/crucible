@@ -566,6 +566,38 @@ impl std::fmt::Display for MaxTime {
     }
 }
 
+/// Validated ceilings for one playbook run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaunchBounds {
+    pub max_cost: f64,
+    pub max_time: MaxTime,
+}
+
+/// Wire shape for [`LaunchBounds`], flattened onto launch request and response DTOs so adding a
+/// ceiling updates one type instead of every launch surface.
+#[derive(
+    Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, utoipa::ToSchema, sqlx::FromRow,
+)]
+pub struct LaunchBoundsWire {
+    pub max_cost: f64,
+    pub max_time: String,
+}
+
+impl From<&LaunchBounds> for LaunchBoundsWire {
+    fn from(bounds: &LaunchBounds) -> Self {
+        Self {
+            max_cost: bounds.max_cost,
+            max_time: bounds.max_time.as_str().to_string(),
+        }
+    }
+}
+
+impl From<LaunchBounds> for LaunchBoundsWire {
+    fn from(bounds: LaunchBounds) -> Self {
+        Self::from(&bounds)
+    }
+}
+
 /// `value` with every object's keys in sorted order, recursively, so a rendering or a digest of
 /// it does not depend on insertion order.
 pub(crate) fn sorted_json(value: serde_json::Value) -> serde_json::Value {
