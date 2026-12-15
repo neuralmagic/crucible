@@ -35,10 +35,12 @@ fn raise(error: Error) -> PyErr {
             json!({"kind": "not_granted"})
         }
         Error::Token { .. } => json!({"kind": "token"}),
-        Error::Client(_) | Error::CaCert { .. } | Error::Http { .. } => {
+        Error::Client(_) | Error::CaCert { .. } | Error::Http { .. } | Error::Digest { .. } => {
             json!({"kind": "transport"})
         }
-        Error::Protocol { .. } | Error::ResultsPath { .. } => json!({"kind": "protocol"}),
+        Error::Protocol { .. } | Error::ResultsPath { .. } | Error::Unpack(_) => {
+            json!({"kind": "protocol"})
+        }
         Error::NoResults { state, body, .. } => {
             json!({"kind": "no_results", "state": state, "body": body})
         }

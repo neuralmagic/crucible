@@ -2,9 +2,7 @@
 //! server never answers: a call the server refuses fails with its refusal, one it lets through
 //! fails only when it reaches Kubernetes.
 
-mod common;
-
-use common::{serve, task_token};
+use crate::common::{serve, task_token};
 use crucible_kueue_client::{Client, Error, Token};
 use serde_json::{Map, Value, json};
 use std::time::Duration;

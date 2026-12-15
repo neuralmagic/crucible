@@ -348,7 +348,22 @@ fn args(
         args.extend(["--storage-class".to_string(), class.clone()]);
     }
     args.extend(["--cluster-domain".to_string(), cfg.cluster_domain.clone()]);
-    args.extend(["--results-image".to_string(), image.to_string()]);
+    if let Some(bucket) = &cfg.results_bucket {
+        args.extend([
+            "--results-image".to_string(),
+            image.to_string(),
+            "--results-url".to_string(),
+            cfg.base_url(),
+            "--results-bucket".to_string(),
+            bucket.clone(),
+        ]);
+        if cfg.tls {
+            args.extend([
+                "--results-ca".to_string(),
+                format!("{}/ca.crt", KueueCfg::TLS_MOUNT_DIR),
+            ]);
+        }
+    }
     if let Some(mode) = &cfg.expose_mode {
         args.extend(["--expose-mode".to_string(), mode.clone()]);
     }
@@ -603,8 +618,9 @@ const ENVIRONMENT_GROUP: &str = "llm.redhat.com";
 const ENVIRONMENTS: &str = "llmworkloadenvironments";
 const WORKLOAD_VERBS: &[&str] = &["create", "get", "list", "patch", "delete"];
 
-/// Cluster-scoped reads (queue capacity and hardware are cluster facts) and the reviews that
-/// decide each caller's access as its `kube_user`.
+/// Cluster-scoped reads (queue capacity and hardware are cluster facts), the reviews that
+/// decide each caller's access as its `kube_user`, and the token reviews that identify the pod
+/// uploading results.
 fn cluster_role(authz: KubeAuthz) -> rbac::ClusterRole {
     let mut rules = vec![
         rule(
@@ -618,6 +634,7 @@ fn cluster_role(authz: KubeAuthz) -> rbac::ClusterRole {
             &["subjectaccessreviews"],
             &["create"],
         ),
+        rule(&["authentication.k8s.io"], &["tokenreviews"], &["create"]),
     ];
     if cfg!(feature = "kueue-environments") {
         rules.push(rule(
@@ -981,8 +998,6 @@ mod tests {
                 "crucible-kueue-e2e",
                 "--cluster-domain",
                 "cluster.local",
-                "--results-image",
-                "registry.example.com/crucible-kueue:latest",
                 "--insecure-jwks-http",
             ]
         );
@@ -1250,7 +1265,8 @@ mod tests {
             let verbs = rule["verbs"].as_array().unwrap();
             assert!(
                 verbs.iter().all(|v| *v == "get" || *v == "list")
-                    || rule["resources"] == serde_json::json!(["subjectaccessreviews"]),
+                    || rule["resources"] == serde_json::json!(["subjectaccessreviews"])
+                    || rule["resources"] == serde_json::json!(["tokenreviews"]),
                 "cluster-wide, the server only reads and reviews: {rule}"
             );
         }
@@ -1936,5 +1952,43 @@ mod tests {
         assert!(yaml.contains("crucible-kueue-tls"));
         assert!(yaml.contains("--tls-cert"));
         assert!(yaml.contains("scheme: HTTPS"));
+    }
+
+    #[test]
+    fn uploaded_results_use_the_configured_bucket_without_a_pvc() {
+        let docs = docs(&PROFILE.replace(
+            "kube_authz",
+            "results_bucket = \"s3://results/kueue\"\n        tls = true\n        kube_authz",
+        ));
+        assert!(
+            !docs.iter().any(|d| d["kind"] == "PersistentVolumeClaim"),
+            "results use S3, not a PVC"
+        );
+        let flags = args(&docs);
+        let flag = |name: &str| {
+            flags
+                .windows(2)
+                .find(|w| w[0] == name)
+                .map(|w| w[1].clone())
+        };
+        assert_eq!(
+            flag("--results-bucket").as_deref(),
+            Some("s3://results/kueue")
+        );
+        assert_eq!(
+            flag("--results-url").as_deref(),
+            Some("https://crucible-kueue.crucible-system.svc.cluster.local:8850")
+        );
+        assert_eq!(
+            flag("--results-ca").as_deref(),
+            Some("/etc/crucible-kueue/tls/ca.crt")
+        );
+        let cluster = find(&docs, "ClusterRole", "crucible-kueue-cluster");
+        assert!(
+            cluster["rules"].as_array().unwrap().contains(&serde_json::json!(
+                {"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]}
+            )),
+            "{cluster}"
+        );
     }
 }

@@ -276,6 +276,8 @@ pub struct KueueCfg {
     pub tunnel_port: Option<u16>,
     #[serde(default)]
     pub tls: bool,
+    #[serde(default)]
+    pub results_bucket: Option<String>,
 }
 
 impl KueueCfg {
@@ -367,8 +369,13 @@ impl KueueCfg {
 
     /// The MCP endpoint URL handed to the loop pod.
     pub fn url(&self) -> String {
+        format!("{}/mcp", self.base_url())
+    }
+
+    /// The Service's base URL, where workload pods upload their results.
+    pub fn base_url(&self) -> String {
         let scheme = if self.tls { "https" } else { "http" };
-        format!("{scheme}://{}:{}/mcp", self.service_host(), Self::PORT)
+        format!("{scheme}://{}:{}", self.service_host(), Self::PORT)
     }
 
     /// Where people's MCP clients reach the server on `cluster`: its `people_urls` entry, else

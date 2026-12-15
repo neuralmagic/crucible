@@ -2,12 +2,14 @@
 //! the server's URL and a token file from the engine in `CRUCIBLE_TASK_SERVERS`; each call is one
 //! `tools/call` request carrying the token the file holds at that moment.
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use crucible_contract::task_servers::{ENV_TASK_SERVERS, TaskServer};
+use flate2::read::GzDecoder;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 
 /// The name the controller grants crucible-kueue under.
 pub const DEFAULT_SERVER: &str = "kueue";
@@ -111,13 +113,17 @@ pub enum Error {
     NoResults {
         /// `<kind>/<name>`.
         workload: String,
-        /// `pending`, `withheld` or `failed`.
+        /// `pending`, `refused` or `failed`.
         state: String,
         /// What `workload_results` answered.
         body: Box<Value>,
     },
     #[error("the results name {path:?}, which is no file below the destination")]
     ResultsPath { path: String },
+    #[error("the downloaded results have digest {got}, not the {want} the server stored")]
+    Digest { want: String, got: String },
+    #[error("the downloaded results do not unpack: {0}")]
+    Unpack(String),
     #[error("writing {}: {source}", path.display())]
     Write {
         path: PathBuf,
@@ -153,43 +159,37 @@ fn detail(body: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// Writes each file of a `workload_results` reply's `contents` below `dest` and returns their
-/// paths relative to it.
-async fn write_contents(contents: &[Value], dest: &Path) -> Result<Vec<PathBuf>, Error> {
+/// The digest header of a downloaded archive.
+const SHA256_HEADER: &str = "x-crucible-sha256";
+
+/// Unpacks a gzipped tar of result files below `dest`, refusing any entry that is not a regular
+/// file below it, and returns their paths relative to `dest` in the archive's order.
+fn unpack(archive: impl Read, dest: &Path) -> Result<Vec<PathBuf>, Error> {
+    let broken = |e: std::io::Error| Error::Unpack(e.to_string());
+    let mut tar = tar::Archive::new(GzDecoder::new(archive));
     let mut written = Vec::new();
-    for file in contents {
-        let path = file.get("path").and_then(Value::as_str).unwrap_or_default();
-        let refused = || Error::ResultsPath {
-            path: path.to_string(),
-        };
-        let relative = Path::new(path);
+    for entry in tar.entries().map_err(broken)? {
+        let mut entry = entry.map_err(broken)?;
+        let raw = entry.path().map_err(broken)?;
+        let path = raw.to_string_lossy().into_owned();
+        let relative = PathBuf::from(&path);
         let below = relative
             .components()
             .all(|c| matches!(c, Component::Normal(_)));
-        if path.is_empty() || !below {
-            return Err(refused());
+        if path.is_empty() || !below || !entry.header().entry_type().is_file() {
+            return Err(Error::ResultsPath { path });
         }
-        let malformed = |reason: &str| Error::Protocol {
-            tool: "workload_results".into(),
-            reason: format!("{path}: {reason}"),
-        };
-        let data = match (file.get("text"), file.get("base64")) {
-            (Some(Value::String(text)), _) => text.clone().into_bytes(),
-            (None, Some(Value::String(encoded))) => STANDARD
-                .decode(encoded)
-                .map_err(|_| malformed("its base64 does not decode"))?,
-            _ => return Err(malformed("neither text nor base64")),
-        };
-        let full = dest.join(relative);
+        let full = dest.join(&relative);
         let write = |source| Error::Write {
             path: full.clone(),
             source,
         };
         if let Some(parent) = full.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(write)?;
+            std::fs::create_dir_all(parent).map_err(write)?;
         }
-        tokio::fs::write(&full, data).await.map_err(write)?;
-        written.push(relative.to_path_buf());
+        let mut file = std::fs::File::create(&full).map_err(write)?;
+        std::io::copy(&mut entry, &mut file).map_err(write)?;
+        written.push(relative);
     }
     Ok(written)
 }
@@ -207,6 +207,8 @@ pub struct Client {
     url: String,
     token: Token,
     http: reqwest::Client,
+    /// For downloads, which take as long as their size needs: no deadline, only an idle timeout.
+    transfer: reqwest::Client,
 }
 
 impl Client {
@@ -235,29 +237,36 @@ impl Client {
     }
 
     pub fn new(url: impl Into<String>, token: Token) -> Result<Self, Error> {
-        let mut builder = reqwest::Client::builder().timeout(REQUEST_TIMEOUT);
+        let mut certs = Vec::new();
         if let Ok(path) = std::env::var(ENV_CA_CERT)
             && !path.trim().is_empty()
         {
-            for cert in load_ca_bundle(Path::new(&path))? {
-                builder = builder.add_root_certificate(cert);
-            }
+            certs.extend(load_ca_bundle(Path::new(&path))?);
         } else {
             for path in DEFAULT_CA_PATHS {
                 if Path::new(path).is_file()
-                    && let Ok(certs) = load_ca_bundle(Path::new(path))
+                    && let Ok(found) = load_ca_bundle(Path::new(path))
                 {
-                    for cert in certs {
-                        builder = builder.add_root_certificate(cert);
-                    }
+                    certs.extend(found);
                 }
             }
         }
-        let http = builder.build().map_err(Error::Client)?;
+        let build = |builder: reqwest::ClientBuilder| {
+            certs
+                .iter()
+                .fold(builder, |b, cert| b.add_root_certificate(cert.clone()))
+                .build()
+                .map_err(Error::Client)
+        };
         Ok(Self {
             url: url.into(),
             token,
-            http,
+            http: build(reqwest::Client::builder().timeout(REQUEST_TIMEOUT))?,
+            transfer: build(
+                reqwest::Client::builder()
+                    .connect_timeout(REQUEST_TIMEOUT)
+                    .read_timeout(REQUEST_TIMEOUT),
+            )?,
         })
     }
 
@@ -361,9 +370,10 @@ impl Client {
     }
 
     /// Write the files a Job planned with `results` left in its results directory below `dest`,
-    /// from its newest pod or the one named, and return their paths relative to `dest`. A Job
+    /// from its newest pod or the one named, and return their paths relative to `dest`. The
+    /// archive streams to disk and its digest is checked before any file is written. A Job
     /// whose files are not collected is [`Error::NoResults`]: its containers have not exited,
-    /// its files were too large or too many, or the collector failed.
+    /// the server refused its files, or their upload failed.
     pub async fn results(
         &self,
         kind: &str,
@@ -373,11 +383,10 @@ impl Client {
         environment: Option<&str>,
         pod: Option<&str>,
     ) -> Result<Vec<PathBuf>, Error> {
+        const TOOL: &str = "workload_results";
         let mut arguments = Map::new();
         arguments.insert("kind".into(), json!(kind));
         arguments.insert("name".into(), json!(name));
-        arguments.insert("all".into(), json!(true));
-        arguments.insert("max_bytes".into(), json!(u64::MAX));
         for (key, value) in [
             ("namespace", namespace),
             ("environment", environment),
@@ -387,21 +396,79 @@ impl Client {
                 arguments.insert(key.into(), json!(value));
             }
         }
-        let reply = self.call("workload_results", arguments).await?;
-        let state = reply
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let complete = reply.get("truncated").and_then(Value::as_bool) == Some(false);
-        let contents = reply.get("contents").and_then(Value::as_array);
-        match (state, complete, contents) {
-            ("collected", true, Some(contents)) => write_contents(contents, dest).await,
-            _ => Err(Error::NoResults {
+        let reply = self.call(TOOL, arguments).await?;
+        let field = |key: &str| reply.get(key).and_then(Value::as_str).map(str::to_string);
+        let state = field("state").unwrap_or_default();
+        let (Some(download), Some(_)) = (field("download"), field("sha256")) else {
+            return Err(Error::NoResults {
                 workload: format!("{kind}/{name}"),
-                state: state.to_string(),
+                state,
                 body: Box::new(reply),
-            }),
+            });
+        };
+        let protocol = |reason: String| Error::Protocol {
+            tool: TOOL.into(),
+            reason,
+        };
+        let url = reqwest::Url::parse(&self.url)
+            .and_then(|base| base.join(&download))
+            .map_err(|e| protocol(format!("download {download:?} is no URL: {e}")))?;
+        let http = |source| Error::Http {
+            tool: TOOL.into(),
+            source,
+        };
+        let mut response = self
+            .transfer
+            .get(url)
+            .bearer_auth(self.bearer().await?)
+            .send()
+            .await
+            .map_err(http)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(Error::Refused {
+                tool: TOOL.into(),
+                status: status.as_u16(),
+                body: response.text().await.unwrap_or_default().trim().to_string(),
+            });
         }
+        let want = response
+            .headers()
+            .get(SHA256_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .ok_or_else(|| protocol(format!("the download carries no {SHA256_HEADER}")))?;
+        let write = |path: &Path| {
+            let path = path.to_path_buf();
+            move |source| Error::Write { path, source }
+        };
+        tokio::fs::create_dir_all(dest).await.map_err(write(dest))?;
+        let archive = dest.join(format!(".crucible-results-{}.tar.gz", std::process::id()));
+        let downloaded = async {
+            let mut file = tokio::fs::File::create(&archive)
+                .await
+                .map_err(write(&archive))?;
+            let mut hash = Sha256::new();
+            while let Some(chunk) = response.chunk().await.map_err(http)? {
+                hash.update(&chunk);
+                file.write_all(&chunk).await.map_err(write(&archive))?;
+            }
+            file.flush().await.map_err(write(&archive))?;
+            let got = hex::encode(hash.finalize());
+            if got != want {
+                return Err(Error::Digest { want, got });
+            }
+            let file = std::fs::File::open(&archive).map_err(write(&archive))?;
+            let dest = dest.to_path_buf();
+            tokio::task::spawn_blocking(move || unpack(std::io::BufReader::new(file), &dest))
+                .await
+                .map_err(|e| Error::Unpack(e.to_string()))?
+        }
+        .await;
+        let removed = tokio::fs::remove_file(&archive).await;
+        let written = downloaded?;
+        removed.map_err(write(&archive))?;
+        Ok(written)
     }
 
     /// Dropping the future stops the wait and leaves the workload as it is.
@@ -520,15 +587,34 @@ mod tests {
         assert_eq!(last_event(": keep-alive\n\n"), None);
     }
 
-    #[tokio::test]
-    async fn results_are_written_below_the_destination_as_the_bytes_collected() {
+    fn archive(entries: &[(&str, tar::EntryType, &[u8])]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        for (path, kind, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*kind);
+            header.set_size(u64::try_from(data.len()).unwrap());
+            header.set_mode(0o644);
+            let name = header.as_old_mut().name.as_mut_slice();
+            name[..path.len()].copy_from_slice(path.as_bytes());
+            header.set_cksum();
+            tar.append(&header, *data).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn results_are_written_below_the_destination_as_the_bytes_collected() {
         let dir = tempfile::tempdir().unwrap();
-        let contents = [
-            json!({"path": "result.json", "bytes": 9, "text": "{\"p50\":1}"}),
-            json!({"path": "runs/a b/trace.bin", "bytes": 3, "base64": "//4A"}),
-            json!({"path": "runs/empty", "bytes": 0, "text": ""}),
-        ];
-        let written = write_contents(&contents, dir.path()).await.unwrap();
+        let regular = tar::EntryType::Regular;
+        let packed = archive(&[
+            ("result.json", regular, b"{\"p50\":1}"),
+            ("runs/a b/trace.bin", regular, &[0xff, 0xfe, 0x00]),
+            ("runs/empty", regular, b""),
+        ]);
+        let written = unpack(packed.as_slice(), dir.path()).unwrap();
         assert_eq!(
             written,
             ["result.json", "runs/a b/trace.bin", "runs/empty"].map(PathBuf::from)
@@ -539,34 +625,28 @@ mod tests {
         assert_eq!(read("runs/empty"), b"");
     }
 
-    #[tokio::test]
-    async fn a_result_naming_a_path_outside_the_destination_is_refused_and_not_written() {
+    #[test]
+    fn a_result_naming_a_path_outside_the_destination_is_refused_and_not_written() {
         let outer = tempfile::tempdir().unwrap();
         let dest = outer.path().join("dest");
-        let absolute = outer.path().join("absolute").display().to_string();
-        for path in [
-            "../escaped",
-            "a/../../escaped",
-            absolute.as_str(),
-            "",
-            "./a",
+        for (path, kind) in [
+            ("../escaped", tar::EntryType::Regular),
+            ("a/../../escaped", tar::EntryType::Regular),
+            ("/absolute", tar::EntryType::Regular),
+            ("./a", tar::EntryType::Regular),
+            ("link", tar::EntryType::Symlink),
         ] {
-            let contents = [json!({"path": path, "bytes": 1, "text": "x"})];
-            let refused = write_contents(&contents, &dest).await.unwrap_err();
+            let packed = archive(&[(path, kind, b"x")]);
+            let refused = unpack(packed.as_slice(), &dest).unwrap_err();
             assert!(
                 matches!(&refused, Error::ResultsPath { path: got } if got == path),
                 "{path}: {refused}"
             );
         }
-        for malformed in [
-            json!({"path": "a", "bytes": 1, "base64": "!"}),
-            json!({"path": "a", "bytes": 1}),
-        ] {
-            assert!(matches!(
-                write_contents(&[malformed], &dest).await,
-                Err(Error::Protocol { .. })
-            ));
-        }
+        assert!(matches!(
+            unpack(&b"not gzip"[..], &dest),
+            Err(Error::Unpack(_))
+        ));
         assert_eq!(std::fs::read_dir(outer.path()).unwrap().count(), 0);
     }
 
@@ -581,8 +661,8 @@ mod tests {
             .to_string()
         };
         assert_eq!(
-            error("withheld", json!({"note": "its files total 9 bytes"})),
-            "Job/bench has no collected results (withheld): its files total 9 bytes"
+            error("refused", json!({"note": "the files total 9 bytes"})),
+            "Job/bench has no collected results (refused): the files total 9 bytes"
         );
         assert_eq!(
             error("failed", json!({"error": "digest", "note": "n"})),

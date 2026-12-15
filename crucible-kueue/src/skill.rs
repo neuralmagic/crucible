@@ -157,10 +157,7 @@ mod tests {
     #[test]
     fn rendered_skill_reflects_deployment_configuration() {
         let cfg = Config {
-            results: Some(Collector {
-                image: "collector:latest".into(),
-                max_bytes: 8192,
-            }),
+            results: Some(Collector::for_test("collector:latest", 8192)),
             storage_classes: ["lvms-b200-tier1-storage".into()].into_iter().collect(),
             storage_class_details: vec![StorageClassInfo {
                 name: "lvms-b200-tier1-storage".into(),

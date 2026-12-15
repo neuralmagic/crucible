@@ -228,9 +228,10 @@ class WaitTimeout(KueueError):
 class NoResults(KueueError):
     """The Job's result files are not collected.
 
-    ``state`` is ``pending`` (its containers have not exited), ``withheld`` (the
-    files were too large or too many) or ``failed``; ``body`` is what
-    ``workload_results`` answered, with the list of files when there is one.
+    ``state`` is ``pending`` (its containers have not exited), ``refused`` (the
+    files total more than the server takes from one pod) or ``failed``; ``body``
+    is what ``workload_results`` answered, with the list of files when there is
+    one.
     """
 
     def __init__(self, message: str, detail: Json) -> None:
@@ -719,9 +720,10 @@ class AsyncClient(_Tools[Awaitable[Json]]):
 
         Answers their paths relative to ``dest``. The Job must have been
         submitted with ``results`` and have finished, passed or failed; the
-        files come from its newest pod unless ``pod`` names one. Raises
-        ``NoResults`` when they are not collected. They are deleted with the
-        Job's pods, so fetch them before the Job is deleted.
+        files come from its newest pod unless ``pod`` names one. Every file is
+        written whole: the archive streams to disk and its digest is checked
+        before it is unpacked. Raises ``NoResults`` when they are not collected.
+        The server keeps them until the Job is deleted.
         """
         try:
             return json.loads(
@@ -1061,9 +1063,10 @@ class Client(_Tools[Json]):
 
         Answers their paths relative to ``dest``. The Job must have been
         submitted with ``results`` and have finished, passed or failed; the
-        files come from its newest pod unless ``pod`` names one. Raises
-        ``NoResults`` when they are not collected. They are deleted with the
-        Job's pods, so fetch them before the Job is deleted.
+        files come from its newest pod unless ``pod`` names one. Every file is
+        written whole: the archive streams to disk and its digest is checked
+        before it is unpacked. Raises ``NoResults`` when they are not collected.
+        The server keeps them until the Job is deleted.
         """
         try:
             return json.loads(
