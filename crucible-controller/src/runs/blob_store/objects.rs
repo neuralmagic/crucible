@@ -9,9 +9,10 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 use futures_util::{Stream, StreamExt};
 use std::str::FromStr;
+use std::time::Duration;
 
 const PART_BYTES: usize = 8 * 1024 * 1024;
-const CHECK_RETRY: std::time::Duration = std::time::Duration::from_secs(15);
+pub const CHECK_RETRY: Duration = Duration::from_secs(15);
 
 /// Why a `--evidence-bucket` value was refused.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -56,6 +57,10 @@ impl FromStr for BucketUri {
         })
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("object storage is unavailable: {0}")]
+pub struct StorageUnavailable(pub(crate) String);
 
 /// A bucket client plus where in it payloads live. Cheap to clone.
 #[derive(Clone, Debug)]
@@ -105,13 +110,13 @@ impl ObjectStore {
         Ok(())
     }
 
-    pub(crate) async fn check_until_reachable(self) {
+    pub async fn check_until_reachable(self, retry: Duration) {
         while let Err(e) = self.check().await {
             tracing::error!(
                 error = format!("{e:#}"),
                 "evidence bucket check failed, retrying"
             );
-            tokio::time::sleep(CHECK_RETRY).await;
+            tokio::time::sleep(retry).await;
         }
         tracing::info!(bucket = self.location.bucket(), "evidence bucket reachable");
     }
@@ -155,13 +160,20 @@ impl ObjectStore {
             .key(key)
             .send()
             .await
-            .map_err(|e| anyhow!("GetObject {key}: {}", DisplayErrorContext(e)))?;
+            .map_err(|e| {
+                let missing = e.as_service_error().is_some_and(|e| e.is_no_such_key());
+                let why = format!("GetObject {key}: {}", DisplayErrorContext(e));
+                match missing {
+                    true => anyhow!(why),
+                    false => StorageUnavailable(why).into(),
+                }
+            })?;
         let body = out
             .body
             .collect()
             .await
-            .with_context(|| format!("reading object {key}"))?;
-        Ok(body.into_bytes().to_vec())
+            .map_err(|e| StorageUnavailable(format!("reading object {key}: {e}")))?;
+        Ok(body.into_bytes().into())
     }
 
     pub(crate) async fn delete(&self, key: &str) -> Result<()> {

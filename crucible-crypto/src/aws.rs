@@ -3,7 +3,10 @@
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider, future};
-use std::time::SystemTime;
+use aws_smithy_runtime_api::client::result::ConnectorError;
+use std::time::{Duration, SystemTime};
+
+const READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub async fn sdk_config() -> aws_config::SdkConfig {
     aws_config::defaults(aws_config::BehaviorVersion::latest())
@@ -91,12 +94,17 @@ pub fn http_client() -> aws_smithy_runtime_api::client::http::SharedHttpClient {
         if let Some(t) = settings.connect_timeout() {
             builder = builder.connect_timeout(t);
         }
-        if let Some(t) = settings.read_timeout() {
-            builder = builder.read_timeout(t);
-        }
+        builder = builder.read_timeout(settings.read_timeout().unwrap_or(READ_TIMEOUT));
         let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
         aws_smithy_runtime_api::client::http::SharedHttpConnector::new(ReqwestConnector(client))
     })
+}
+
+fn connector_error(e: reqwest::Error) -> ConnectorError {
+    match e.is_timeout() {
+        true => ConnectorError::timeout(e.into()),
+        false => ConnectorError::io(e.into()),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -109,7 +117,6 @@ impl aws_smithy_runtime_api::client::http::HttpConnector for ReqwestConnector {
     ) -> aws_smithy_runtime_api::client::http::HttpConnectorFuture {
         let client = self.0.clone();
         aws_smithy_runtime_api::client::http::HttpConnectorFuture::new(async move {
-            use aws_smithy_runtime_api::client::result::ConnectorError;
             use http_body_util::BodyExt;
 
             let http_req = request
@@ -129,13 +136,10 @@ impl aws_smithy_runtime_api::client::http::HttpConnector for ReqwestConnector {
                 .body(collected)
                 .send()
                 .await
-                .map_err(|e| ConnectorError::io(e.into()))?;
+                .map_err(connector_error)?;
             let status = resp.status();
             let headers = resp.headers().clone();
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| ConnectorError::io(e.into()))?;
+            let bytes = resp.bytes().await.map_err(connector_error)?;
             let mut resp_builder =
                 aws_smithy_runtime_api::http::Response::new(status.into(), bytes.into());
             for (name, value) in &headers {

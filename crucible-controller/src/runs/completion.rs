@@ -4,6 +4,7 @@ use crate::client::Db;
 use crate::config::ControllerCfg;
 use crate::issues::model::{InputKind, split_issue_key};
 use crate::model::{ParkReason, ParkedBy, Status};
+use crate::runs::blob_store::objects::StorageUnavailable;
 use crate::runs::ingest;
 use crate::runs::workpod::RunDisposition;
 use anyhow::Result;
@@ -447,6 +448,7 @@ async fn pod_session(
     match locate_session(db, run).await {
         Ok(Some(session)) => return Ok(Some(session)),
         Ok(None) => {}
+        Err(e) if e.is::<StorageUnavailable>() => return Err(e),
         Err(e) => {
             tracing::warn!(issue_key = %key, run_id = %run.run_id, pod_name = %pod, error = format!("{e:#}"), "run completion: the uploaded session is unreadable; falling back to the log scrape");
         }

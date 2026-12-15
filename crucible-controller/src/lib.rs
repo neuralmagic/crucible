@@ -46,6 +46,7 @@ mod oidc_mirror;
 pub mod playbooks;
 pub mod runs;
 pub mod secrets;
+pub mod signing;
 mod spa;
 pub mod telemetry;
 pub mod testing;

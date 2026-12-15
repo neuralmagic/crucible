@@ -7,11 +7,14 @@
 use crate::agent_auth::bindings::BoundRun;
 use crate::agent_auth::cluster_spire::{ClusterSpire, SpireDirectory, SpireError};
 use crate::agent_auth::sandbox::{SandboxId, SandboxIdError};
+use crate::signing::{
+    KEY_FILE_VAR, KeyError, MintError, SigningKey, SigningKeys, published, token_id,
+};
 use crucible::deploy::servers::ServerSpec;
 use crucible_mcp_auth::jwks::Jwks;
 use crucible_mcp_auth::verify::{TokenError, Verifier, unverified_issuer};
-use jsonwebtoken::jwk::{Jwk, JwkSet, PublicKeyUse, ThumbprintHash};
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use jsonwebtoken::Algorithm;
+use jsonwebtoken::jwk::JwkSet;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::fmt;
@@ -34,8 +37,6 @@ pub const METADATA_PATH: &str = "/.well-known/oauth-authorization-server";
 
 /// RFC 7523 §2.2: the only `client_assertion_type` accepted.
 pub const JWT_BEARER: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
-
-const JTI_BYTES: usize = 16;
 
 /// The longest a JWT-SVID may live, `exp` minus `iat`. SPIRE issues them for five minutes by
 /// default; a longer-lived assertion is a replayable credential.
@@ -73,16 +74,8 @@ pub enum ConfigError {
          {MIN_TOKEN_TTL_SECS} to {MAX_TOKEN_TTL_SECS}"
     )]
     Ttl(String),
-    #[error("reading {path}: {source}")]
-    Read {
-        path: String,
-        source: std::io::Error,
-    },
-    #[error("loading the agent signing key {path}: {source}")]
-    Key {
-        path: String,
-        source: jsonwebtoken::errors::Error,
-    },
+    #[error(transparent)]
+    Key(#[from] KeyError),
     #[error("{var} is set, but CONTROLLER_AGENT_ISSUER is not; it does nothing without the issuer")]
     NoIssuer { var: &'static str },
 }
@@ -117,46 +110,6 @@ impl IssuerUrl {
 
     pub fn endpoint(&self, path: &str) -> String {
         format!("{}{path}", self.0)
-    }
-}
-
-/// The ES256 key minted tokens are signed with, and its public half as published.
-pub struct SigningKey {
-    kid: String,
-    key: EncodingKey,
-    public: Jwk,
-}
-
-impl SigningKey {
-    /// A PKCS#8 P-256 private key. Its `kid` is the RFC 7638 thumbprint of the public key, so a
-    /// rotated key gets a new `kid` without configuration.
-    pub fn from_pem(pem: &[u8]) -> Result<Self, jsonwebtoken::errors::Error> {
-        crucible_crypto::jwt::install_default();
-        let key = EncodingKey::from_ec_pem(pem)?;
-        let mut public = Jwk::from_encoding_key(&key, Algorithm::ES256)?;
-        let kid = public.thumbprint(ThumbprintHash::SHA256)?;
-        public.common.key_id = Some(kid.clone());
-        public.common.public_key_use = Some(PublicKeyUse::Signature);
-        Ok(Self { kid, key, public })
-    }
-
-    pub fn kid(&self) -> &str {
-        &self.kid
-    }
-
-    pub fn sign(&self, typ: &str, claims: &Value) -> Result<String, MintError> {
-        let mut header = Header::new(Algorithm::ES256);
-        header.kid = Some(self.kid.clone());
-        header.typ = Some(typ.to_string());
-        Ok(jsonwebtoken::encode(&header, claims, &self.key)?)
-    }
-}
-
-impl fmt::Debug for SigningKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SigningKey")
-            .field("kid", &self.kid)
-            .finish_non_exhaustive()
     }
 }
 
@@ -263,7 +216,6 @@ const DEPENDENT_VARS: &[&str] = &[
     "CONTROLLER_AGENT_TOKEN_TTL_SECS",
     "CONTROLLER_AGENT_SPIRE",
     "CONTROLLER_AGENT_TOKEN_ENDPOINT",
-    "CONTROLLER_AWS_ROLE_ARN",
     "CONTROLLER_PEOPLE_ACCESS_TTL_SECS",
     "CONTROLLER_PEOPLE_CLIENTS_FILE",
     "CONTROLLER_PEOPLE_CIMD_HOSTS",
@@ -284,31 +236,18 @@ impl AgentIssuerConfig {
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, ConfigError> {
         let get = |var: &str| get(var).filter(|v| !v.trim().is_empty());
         let Some(issuer) = get("CONTROLLER_AGENT_ISSUER") else {
-            return match DEPENDENT_VARS.iter().find(|var| get(var).is_some()) {
+            let aws = get(crate::aws_identity::ROLE_VAR).is_some();
+            let needs_issuer = |var: &&&str| !(aws && crate::signing::KEY_VARS.contains(*var));
+            return match DEPENDENT_VARS
+                .iter()
+                .filter(needs_issuer)
+                .find(|var| get(var).is_some())
+            {
                 Some(var) => Err(ConfigError::NoIssuer { var }),
                 None => Ok(None),
             };
         };
-        let need = |var: &'static str| get(var).ok_or(ConfigError::Missing { var });
-        let read = |path: String| {
-            std::fs::read(&path).map_err(|source| ConfigError::Read { path, source })
-        };
-        let load_key = |path: String| {
-            SigningKey::from_pem(&read(path.clone())?)
-                .map_err(|source| ConfigError::Key { path, source })
-        };
-        let signing_key = match get("CONTROLLER_AGENT_SIGNING_KEY") {
-            Some(pem) => {
-                SigningKey::from_pem(pem.as_bytes()).map_err(|source| ConfigError::Key {
-                    path: "CONTROLLER_AGENT_SIGNING_KEY".into(),
-                    source,
-                })?
-            }
-            None => load_key(need("CONTROLLER_AGENT_SIGNING_KEY_FILE")?)?,
-        };
-        let previous_key = get("CONTROLLER_AGENT_PREVIOUS_SIGNING_KEY_FILE")
-            .map(load_key)
-            .transpose()?;
+        let keys = SigningKeys::load(get)?.ok_or(ConfigError::Missing { var: KEY_FILE_VAR })?;
         let token_ttl = get("CONTROLLER_AGENT_TOKEN_TTL_SECS")
             .map(|raw| raw.parse())
             .transpose()?
@@ -333,8 +272,8 @@ impl AgentIssuerConfig {
         }
         Ok(Some(Self {
             issuer: IssuerUrl::parse(&issuer)?,
-            signing_key,
-            previous_key,
+            signing_key: keys.current,
+            previous_key: keys.previous,
             token_ttl,
             spire,
             audiences: Vec::new(),
@@ -609,14 +548,6 @@ impl fmt::Debug for Minted {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum MintError {
-    #[error("drawing random bytes for the token id failed")]
-    Random,
-    #[error("signing the access token: {0}")]
-    Sign(#[from] jsonwebtoken::errors::Error),
-}
-
 /// RFC 8414 authorization server metadata.
 #[derive(Debug, Serialize, PartialEq)]
 pub struct AuthorizationServerMetadata {
@@ -649,22 +580,6 @@ pub struct PeopleMetadata {
     pub client_id_metadata_documents: bool,
     /// Whether loopback public clients may register themselves.
     pub registration: bool,
-}
-
-pub(crate) fn published(current: &SigningKey, previous: Option<&SigningKey>) -> JwkSet {
-    JwkSet {
-        keys: std::iter::once(current)
-            .chain(previous.filter(|k| k.kid != current.kid))
-            .map(|k| k.public.clone())
-            .collect(),
-    }
-}
-
-/// A fresh random `jti`.
-pub fn token_id() -> Result<String, MintError> {
-    let mut jti = [0u8; JTI_BYTES];
-    crucible_crypto::fill_random(&mut jti).map_err(|_| MintError::Random)?;
-    Ok(crucible_contract::artifact::lower_hex(&jti))
 }
 
 pub struct AgentIssuer {
@@ -1563,7 +1478,7 @@ mod tests {
         assert_eq!(header.typ.as_deref(), Some("at+jwt"), "RFC 9068 §2.1");
         let mut claims = verified(&issuer, &minted.access_token).await;
         let jti = claims.remove("jti").unwrap();
-        assert_eq!(jti.as_str().unwrap().len(), 2 * JTI_BYTES);
+        assert_eq!(jti.as_str().unwrap().len(), 32);
         assert_eq!(
             Value::Object(claims),
             json!({
@@ -1689,25 +1604,6 @@ mod tests {
                 "{bad}"
             );
         }
-    }
-
-    #[test]
-    fn the_kid_is_the_public_key_thumbprint_and_debug_hides_the_key() {
-        let key = EcKey::generate();
-        let a = SigningKey::from_pem(key.pem().as_bytes()).unwrap();
-        let b = SigningKey::from_pem(key.pem().as_bytes()).unwrap();
-        let other = SigningKey::from_pem(EcKey::generate().pem().as_bytes()).unwrap();
-        assert_eq!(a.kid(), b.kid());
-        assert_ne!(a.kid(), other.kid());
-        assert_eq!(a.public.common.key_id.as_deref(), Some(a.kid()));
-        assert_eq!(
-            format!("{a:?}"),
-            format!("SigningKey {{ kid: {:?}, .. }}", a.kid())
-        );
-        assert!(
-            SigningKey::from_pem(b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n")
-                .is_err()
-        );
     }
 
     #[tokio::test]
@@ -1963,8 +1859,23 @@ mod tests {
         bad.insert("CONTROLLER_AGENT_SIGNING_KEY", "not a key".into());
         assert!(matches!(
             AgentIssuerConfig::from_lookup(lookup(&bad)),
-            Err(ConfigError::Key { .. })
+            Err(ConfigError::Key(KeyError::Load { .. }))
         ));
+    }
+
+    #[test]
+    fn the_signing_key_may_serve_aws_without_the_agent_issuer() {
+        let vars = HashMap::from([("CONTROLLER_AGENT_SIGNING_KEY", EcKey::generate().pem())]);
+        assert!(AgentIssuerConfig::from_lookup(lookup(&vars)).is_err());
+        let mut aws = vars.clone();
+        aws.insert(crate::aws_identity::ROLE_VAR, "arn".into());
+        assert!(
+            AgentIssuerConfig::from_lookup(lookup(&aws))
+                .unwrap()
+                .is_none()
+        );
+        aws.insert("CONTROLLER_AGENT_SPIRE", "x".into());
+        assert!(AgentIssuerConfig::from_lookup(lookup(&aws)).is_err());
     }
 
     #[tokio::test]

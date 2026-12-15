@@ -26,7 +26,7 @@ pub mod grants;
 pub mod registry;
 
 use crate::agent_auth::AgentAuth;
-use crate::agent_auth::issuer::{AUTHORIZE_PATH, AgentIssuer, MintError, token_id};
+use crate::agent_auth::issuer::{AUTHORIZE_PATH, AgentIssuer};
 use crate::agent_auth::people::cimd::{CIMD_HOSTS_ENV, CimdConfigError, CimdPolicy};
 use crate::agent_auth::people::clients::{
     CLIENTS_FILE_ENV, Client, ClientId, RedirectUri, RegistryError,
@@ -34,6 +34,7 @@ use crate::agent_auth::people::clients::{
 use crate::agent_auth::people::dynamic::{DCR_ENV, DcrConfigError, DcrPolicy, TRUSTED_PROXIES_ENV};
 use crate::agent_auth::people::registry::Clients;
 use crate::identity::api_key::constant_time_eq;
+use crate::signing::{MintError, token_id};
 use axum::extract::{Query, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};

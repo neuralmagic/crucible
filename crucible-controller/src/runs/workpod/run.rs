@@ -1881,6 +1881,11 @@ pub(crate) async fn apply_turn_artifacts(
     Ok(())
 }
 
+#[cfg(feature = "autoresearch")]
+const TURN_READ_RETRIES: u32 = 12;
+#[cfg(feature = "autoresearch")]
+const TURN_READ_DELAY: Duration = Duration::from_secs(10);
+
 /// Resolve one manifest entry to the bytes the turn uploaded, validating the content digest. `Err` when the
 /// pod marked it undelivered, no artifact is stored, or the stored digest doesn't match the
 /// manifest.
@@ -1899,8 +1904,27 @@ async fn resolve_turn_artifact(
     let owner = crate::runs::blob_store::ArtifactOwner::PodEvidence {
         pod: pod.to_string(),
     };
-    let payload = crate::runs::blob_store::get_artifact(blobs, &owner, art.kind.as_str())
-        .await
+    let mut attempt = 0;
+    let read = loop {
+        let read = crate::runs::blob_store::get_artifact(blobs, &owner, art.kind.as_str()).await;
+        match &read {
+            Err(e)
+                if e.is::<crate::runs::blob_store::objects::StorageUnavailable>()
+                    && attempt < TURN_READ_RETRIES =>
+            {
+                attempt += 1;
+                tracing::warn!(
+                    pod,
+                    attempt,
+                    error = format!("{e:#}"),
+                    "reading a turn's upload, retrying"
+                );
+                tokio::time::sleep(TURN_READ_DELAY).await;
+            }
+            _ => break read,
+        }
+    };
+    let payload = read
         .map_err(|e| format!("reading the uploaded {}: {e:#}", art.kind))?
         .ok_or_else(|| format!("the turn uploaded no {}", art.kind))?;
     let digest = content_digest(&payload.data);

@@ -24,7 +24,7 @@ use std::fmt::Write as _;
 
 pub mod objects;
 
-use objects::ObjectStore;
+use objects::{ObjectStore, StorageUnavailable};
 
 /// Chunk size for `artifact_chunks.data`: large enough to keep row count low, small enough to
 /// bound per-row TOAST and WAL cost.
@@ -76,6 +76,10 @@ impl BlobStore {
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    pub fn objects(&self) -> Option<&ObjectStore> {
+        self.objects.as_ref()
     }
 }
 
@@ -260,7 +264,7 @@ where
     let (id, prior) = match recorded {
         Ok(recorded) => recorded,
         Err(e) => {
-            delete_unreferenced(objects, &key).await;
+            discard_unrecorded(pool, objects, &key).await;
             return Err(e.into());
         }
     };
@@ -306,6 +310,15 @@ async fn take_prior_objects(
     owner: &ArtifactOwner,
     kind: &str,
 ) -> Result<Vec<String>> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!(
+            "artifact/{}/{}/{kind}",
+            owner.owner_kind(),
+            owner.owner_id()
+        ))
+        .execute(&mut **tx)
+        .await
+        .context("locking the artifact for replacement")?;
     let keys: Vec<Option<String>> = sqlx::query_scalar(
         r#"DELETE FROM artifacts WHERE owner_kind = $1 AND owner_id = $2 AND kind = $3
            RETURNING object_key"#,
@@ -317,6 +330,21 @@ async fn take_prior_objects(
     .await
     .context("clearing prior artifact")?;
     Ok(keys.into_iter().flatten().collect())
+}
+
+async fn discard_unrecorded(pool: &PgPool, objects: &ObjectStore, key: &str) {
+    let recorded: Result<bool, sqlx::Error> =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM artifacts WHERE object_key = $1)")
+            .bind(key)
+            .fetch_one(pool)
+            .await;
+    match recorded {
+        Ok(false) => delete_unreferenced(objects, key).await,
+        Ok(true) => {}
+        Err(e) => {
+            tracing::warn!(key, error = %e, "keeping an artifact object that may be recorded")
+        }
+    }
 }
 
 async fn delete_unreferenced(objects: &ObjectStore, key: &str) {
@@ -367,11 +395,14 @@ pub async fn get_artifact(
 
     let data = match (object_key, &blobs.objects) {
         (Some(key), Some(objects)) => Box::pin(objects.get(&key)).await?,
-        (Some(key), None) => anyhow::bail!(
-            "artifact {}/{}/{kind} is in object storage at {key}, and no evidence bucket is configured",
-            owner.owner_kind(),
-            owner.owner_id(),
-        ),
+        (Some(key), None) => {
+            return Err(StorageUnavailable(format!(
+                "artifact {}/{}/{kind} is at {key}, and no evidence bucket is configured",
+                owner.owner_kind(),
+                owner.owner_id(),
+            ))
+            .into());
+        }
         (None, _) => read_chunks(&blobs.pool, id, bytes).await?,
     };
     ensure!(
@@ -1100,6 +1131,27 @@ mod tests {
         keeps_owners_and_kinds_apart(&BlobStore::new(pool)).await;
     }
 
+    async fn lets_concurrent_writers_replace_each_other(blobs: &BlobStore) {
+        let owner = pod_owner();
+        for _ in 0..3 {
+            let writes =
+                (0..8u8).map(|i| put_artifact_bytes(blobs, &owner, "run-session", 64, vec![i; 8]));
+            for stored in futures_util::future::join_all(writes).await {
+                stored.expect("every writer succeeds");
+            }
+        }
+        let back = get_artifact(blobs, &owner, "run-session")
+            .await
+            .expect("get");
+        assert_eq!(back.expect("stored").data.len(), 8);
+        assert_eq!(artifact_rows(blobs.pool()).await, 1);
+    }
+
+    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+    async fn postgres_lets_concurrent_writers_replace_each_other(pool: PgPool) {
+        lets_concurrent_writers_replace_each_other(&BlobStore::new(pool)).await;
+    }
+
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
     async fn postgres_roundtrips_an_empty_payload(pool: PgPool) {
         roundtrips_an_empty_payload(&BlobStore::new(pool)).await;
@@ -1160,6 +1212,7 @@ mod tests {
             err.to_string().contains("no evidence bucket is configured"),
             "{err:#}"
         );
+        assert!(err.is::<StorageUnavailable>());
     }
 
     /// A per-test key prefix in a shared bucket on the S3-compatible server at
@@ -1408,6 +1461,100 @@ mod tests {
             get_run_session(&env.blobs, "run-old").await.expect("get"),
             Some("after\n".to_string())
         );
+    }
+
+    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+    async fn s3_lets_concurrent_writers_replace_each_other(pool: PgPool) {
+        let Some(env) = S3Env::new(pool).await else {
+            return;
+        };
+        lets_concurrent_writers_replace_each_other(&env.blobs).await;
+        assert_eq!(env.keys().await.len(), 1);
+    }
+
+    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+    async fn s3_discards_an_object_only_when_no_row_names_it(pool: PgPool) {
+        let Some(env) = S3Env::new(pool).await else {
+            return;
+        };
+        let stored = put_artifact_bytes(&env.blobs, &pod_owner(), "run-session", 64, vec![1; 8])
+            .await
+            .expect("put");
+        let recorded = env.object_key_of(stored.id).await;
+        let objects = env.blobs.objects().expect("bucket");
+        let orphan = objects.new_key();
+        objects
+            .upload(&orphan, 64, ok_stream(payload(8), 8))
+            .await
+            .expect("upload");
+        assert_eq!(env.keys().await.len(), 2);
+        discard_unrecorded(env.blobs.pool(), objects, &recorded).await;
+        discard_unrecorded(env.blobs.pool(), objects, &orphan).await;
+        assert_eq!(env.keys().await, [recorded]);
+    }
+
+    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+    async fn s3_tells_an_unreachable_store_from_a_missing_object(pool: PgPool) {
+        let Some(env) = S3Env::new(pool.clone()).await else {
+            return;
+        };
+        let owner = pod_owner();
+        put_artifact_bytes(&env.blobs, &owner, "run-session", 64, vec![1; 8])
+            .await
+            .expect("put");
+        let down = s3_sdk_config()
+            .expect("endpoint")
+            .into_builder()
+            .endpoint_url("http://127.0.0.1:1")
+            .build();
+        let location: BucketUri = format!("s3://{S3_TEST_BUCKET}").parse().expect("uri");
+        let down = BlobStore::new(pool).with_objects(ObjectStore::from_sdk_config(&down, location));
+        let err = get_artifact(&down, &owner, "run-session")
+            .await
+            .expect_err("unreachable");
+        assert!(err.is::<StorageUnavailable>(), "{err:#}");
+
+        for key in env.keys().await {
+            env.raw
+                .delete_object()
+                .bucket(S3_TEST_BUCKET)
+                .key(key)
+                .send()
+                .await
+                .expect("delete");
+        }
+        let err = get_artifact(&env.blobs, &owner, "run-session")
+            .await
+            .expect_err("missing");
+        assert!(!err.is::<StorageUnavailable>(), "{err:#}");
+    }
+
+    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+    async fn s3_check_waits_for_the_bucket(pool: PgPool) {
+        let Some(env) = S3Env::new(pool).await else {
+            return;
+        };
+        let bucket = format!("{S3_TEST_BUCKET}-{}", env.root);
+        let objects = ObjectStore::from_sdk_config(
+            &s3_sdk_config().expect("endpoint"),
+            format!("s3://{bucket}").parse().expect("uri"),
+        );
+        let retry = std::time::Duration::from_millis(50);
+        let mut waiting = tokio::spawn(objects.check_until_reachable(retry));
+        assert!(
+            tokio::time::timeout(retry * 6, &mut waiting).await.is_err(),
+            "still waiting without the bucket"
+        );
+        env.raw
+            .create_bucket()
+            .bucket(&bucket)
+            .send()
+            .await
+            .expect("create");
+        tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+            .await
+            .expect("notices the bucket")
+            .expect("join");
     }
 
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]

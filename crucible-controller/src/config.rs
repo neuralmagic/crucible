@@ -1096,12 +1096,10 @@ impl ControllerCfg {
             }
             Some(identity) => {
                 let conf = std::sync::Arc::new(identity).sdk_config().await;
-                let objects = crate::runs::blob_store::objects::ObjectStore::from_sdk_config(
+                crate::runs::blob_store::objects::ObjectStore::from_sdk_config(
                     &conf,
                     location.clone(),
-                );
-                tokio::spawn(objects.clone().check_until_reachable());
-                objects
+                )
             }
         };
         Ok(db.with_object_store(objects))

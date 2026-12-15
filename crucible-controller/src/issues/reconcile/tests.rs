@@ -2956,6 +2956,44 @@ async fn in_flight_running_is_not_self_healed(pool: PgPool) -> Result<()> {
     Ok(())
 }
 
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_finished_run_waits_for_unavailable_storage_instead_of_parking(
+    pool: PgPool,
+) -> Result<()> {
+    let _g = crate::ENV_LOCK.lock().await;
+    let (db, dir) = db_with(pool);
+    let mut cfg = cfg_with(dir.path(), Profile::default());
+    seed_running_pod_run(&db, "owner/repo#46", "run-46", "crucible-run-46").await?;
+    sqlx::query(
+        r#"INSERT INTO artifacts (owner_kind, owner_id, kind, digest, bytes, created_at, object_key)
+           VALUES ('run-session', 'run-46', 'run-session', 'sha256:00', 3, '2026-12-15T00:00:00Z', 'artifacts/k')"#,
+    )
+    .execute(db.pool())
+    .await?;
+    cfg.runtime.dispatcher = std::sync::Arc::new(RunPodDispatcher {
+        phase: crate::runs::workpod::TurnPhase::Succeeded,
+        logs: "the session was uploaded\n".into(),
+        created: Default::default(),
+    });
+
+    let err = reconcile(&db, &cfg, "owner/repo#46")
+        .await
+        .expect_err("the queue retries this");
+    assert!(
+        format!("{err:#}").contains("object storage is unavailable"),
+        "{err:#}"
+    );
+    let issue = crate::issues::store::get_issue(db.pool(), "owner/repo#46")
+        .await?
+        .expect("issue");
+    assert_eq!(issue.status, Status::Running);
+    let status: String = sqlx::query_scalar("SELECT status FROM runs WHERE run_id = 'run-46'")
+        .fetch_one(db.pool())
+        .await?;
+    assert_eq!(status, "running");
+    Ok(())
+}
+
 /// A TERMINAL pod whose logs carry no session material must fail LOUD, not wedge: the issue is
 /// machine-parked with the reason (event-visible), the run row leaves `running`, and the pod's
 /// ledger row is retained as failed for `kubectl logs`.

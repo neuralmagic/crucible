@@ -66,6 +66,14 @@ impl AgentAuth {
     ) -> anyhow::Result<Option<Arc<Self>>> {
         use anyhow::Context;
         let Some(issuer_cfg) = issuer::AgentIssuerConfig::from_env()? else {
+            if crate::aws_identity::configured()
+                && let Some(profile) = cfg.profile().await?
+            {
+                placement::check_key_exposure(
+                    placement::controller_namespace().as_deref(),
+                    &profile,
+                )?;
+            }
             return Ok(None);
         };
         let profile = cfg

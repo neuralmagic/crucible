@@ -1,8 +1,8 @@
 //! The controller as an OIDC issuer AWS IAM trusts, for clusters whose own service account issuer
 //! AWS cannot reach. Discovery and keys are served under `<CONTROLLER_EXTERNAL_URL>/aws`.
 
-use crate::agent_auth::issuer::{self, AgentIssuerConfig, MintError, SigningKey};
 use crate::oidc_mirror::external_url_from_env;
+use crate::signing::{self, KeyError, MintError, SigningKey, SigningKeys};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, http::header, routing::get};
 use jsonwebtoken::jwk::JwkSet;
@@ -11,7 +11,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use url::Url;
 
-const ROLE_VAR: &str = "CONTROLLER_AWS_ROLE_ARN";
+pub(crate) const ROLE_VAR: &str = "CONTROLLER_AWS_ROLE_ARN";
 const ISSUER_PATH: &str = "/aws";
 const DISCOVERY_PATH: &str = "/aws/.well-known/openid-configuration";
 const JWKS_PATH: &str = "/aws/jwks.json";
@@ -27,10 +27,10 @@ pub enum AwsIdentityError {
     NoExternalUrl,
     #[error("{ROLE_VAR} needs CONTROLLER_EXTERNAL_URL to be an https origin, got {0:?}")]
     ExternalUrl(String),
-    #[error("{ROLE_VAR} needs CONTROLLER_AGENT_ISSUER and its signing key")]
+    #[error("{ROLE_VAR} needs a signing key in CONTROLLER_AGENT_SIGNING_KEY_FILE")]
     NoSigningKey,
     #[error(transparent)]
-    Issuer(#[from] issuer::ConfigError),
+    Key(#[from] KeyError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,17 +73,25 @@ pub struct AwsIdentity {
     previous_key: Option<SigningKey>,
 }
 
+fn role_from_env() -> Option<String> {
+    std::env::var(ROLE_VAR)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+}
+
+pub(crate) fn configured() -> bool {
+    role_from_env().is_some()
+}
+
 impl AwsIdentity {
     pub fn from_env() -> Result<Option<Self>, AwsIdentityError> {
-        let Some(role) = std::env::var(ROLE_VAR)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-        else {
+        let Some(role) = role_from_env() else {
             return Ok(None);
         };
         let base = external_url_from_env().ok_or(AwsIdentityError::NoExternalUrl)?;
-        let keys = AgentIssuerConfig::from_env()?.ok_or(AwsIdentityError::NoSigningKey)?;
-        Self::new(role.trim(), &base, keys.signing_key, keys.previous_key).map(Some)
+        let keys = SigningKeys::load(|var| std::env::var(var).ok())?
+            .ok_or(AwsIdentityError::NoSigningKey)?;
+        Self::new(role.trim(), &base, keys.current, keys.previous).map(Some)
     }
 
     fn new(
@@ -98,7 +106,8 @@ impl AwsIdentity {
             && url.path() == "/"
             && url.query().is_none()
             && url.fragment().is_none()
-            && url.username().is_empty();
+            && url.username().is_empty()
+            && url.password().is_none();
         if !https_origin {
             return Err(refused());
         }
@@ -123,7 +132,7 @@ impl AwsIdentity {
                 "aud": AUDIENCE,
                 "iat": now,
                 "exp": now.saturating_add(TOKEN_TTL_SECS),
-                "jti": issuer::token_id()?,
+                "jti": signing::token_id()?,
             }),
         )
     }
@@ -141,7 +150,7 @@ impl AwsIdentity {
     }
 
     fn jwks(&self) -> JwkSet {
-        issuer::published(&self.key, self.previous_key.as_ref())
+        signing::published(&self.key, self.previous_key.as_ref())
     }
 
     pub async fn sdk_config(self: Arc<Self>) -> aws_config::SdkConfig {
@@ -246,6 +255,7 @@ mod tests {
             "http://controller.example.com",
             "https://controller.example.com/path",
             "https://controller.example.com?x=1",
+            "https://:secret@controller.example.com",
             "controller.example.com",
         ] {
             assert!(AwsIdentity::new(ROLE, base, key(), None).is_err(), "{base}");

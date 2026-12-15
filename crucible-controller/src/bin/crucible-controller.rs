@@ -875,6 +875,13 @@ async fn run_autopilot_daemon(mut cfg: crucible_controller::ControllerCfg) -> Re
     )
     .await?;
     let mut serving = tokio::spawn(surface.serve());
+    if let Some(objects) = db.blobs().objects() {
+        tokio::spawn(
+            objects
+                .clone()
+                .check_until_reachable(crucible_controller::runs::blob_store::objects::CHECK_RETRY),
+        );
+    }
 
     let lead = async {
         // ADR-0049 §1: everything below writes the ledger, so it waits for leadership. A standby
