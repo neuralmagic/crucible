@@ -556,7 +556,7 @@ impl Fetcher {
                     key: launch.key,
                     status: LaunchStatus::parse(&launch.status, launch.parked_reason.as_deref()),
                     cost: launch.cost_usd,
-                    cap: launch.max_cost,
+                    cap: launch.bounds.max_cost,
                     by: launch.created_by.unwrap_or_default(),
                     agent,
                     why: launch
@@ -570,7 +570,7 @@ impl Fetcher {
                     landed_at: stamp::utc(&launch.created_at)
                         .unwrap_or_else(|| launch.created_at.clone()),
                     origin: launch.origin,
-                    max_time: launch.max_time,
+                    max_time: launch.bounds.max_time,
                     runs: launch.runs,
                     description: launch.description.filter(|text| !text.is_empty()),
                     called_by: launch.called_by,

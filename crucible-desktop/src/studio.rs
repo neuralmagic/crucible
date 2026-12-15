@@ -489,8 +489,8 @@ impl App {
             problems,
             fix,
             dir,
-            max_cost: record.launch.max_cost,
-            max_time: Some(record.launch.max_time.clone())
+            max_cost: record.launch.bounds.max_cost,
+            max_time: Some(record.launch.bounds.max_time.clone())
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| "30m".to_string()),
         })

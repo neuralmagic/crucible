@@ -98,11 +98,11 @@ fn schedule_row(schedule: &crux::dto::Schedule, app: &App, now: i64, p: &Paint) 
     if !schedule.tz.is_empty() && schedule.tz != "UTC" {
         when.push(schedule.tz.clone());
     }
-    if schedule.max_cost > 0.0 {
-        when.push(format!("${:.2}", schedule.max_cost));
+    if schedule.bounds.max_cost > 0.0 {
+        when.push(format!("${:.2}", schedule.bounds.max_cost));
     }
-    if !schedule.max_time.is_empty() {
-        when.push(schedule.max_time.clone());
+    if !schedule.bounds.max_time.is_empty() {
+        when.push(schedule.bounds.max_time.clone());
     }
     if let Some(owner) = &schedule.owner_principal {
         when.push(owner.clone());
