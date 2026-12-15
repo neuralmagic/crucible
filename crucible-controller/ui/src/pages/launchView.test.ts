@@ -44,6 +44,8 @@ function detail(over: Partial<LaunchDetail> = {}, launch: Partial<LaunchDetail['
       cost_usd: 8.4,
       runs: 1,
       transport_losses: 0,
+      queued_secs: 0,
+      waiting_for_admission: false,
       created_by: 'wren',
       created_at: '2026-08-21T09:00:00Z',
       ...launch,
