@@ -430,6 +430,15 @@ fn deployment(
         image_pull_policy: Some("IfNotPresent".to_string()),
         args: Some(args(cfg, cluster, issuer, authz, image)?),
         env: Some(vec![env("RUST_LOG", "info".to_string())]),
+        env_from: cfg.results_bucket_secret.as_ref().map(|secret| {
+            vec![core::EnvFromSource {
+                secret_ref: Some(core::SecretEnvSource {
+                    name: secret.clone(),
+                    optional: Some(false),
+                }),
+                ..Default::default()
+            }]
+        }),
         ports: Some(vec![core::ContainerPort {
             name: Some(PORT_NAME.to_string()),
             container_port: i32::from(KueueCfg::PORT),
@@ -1958,11 +1967,16 @@ mod tests {
     fn uploaded_results_use_the_configured_bucket_without_a_pvc() {
         let docs = docs(&PROFILE.replace(
             "kube_authz",
-            "results_bucket = \"s3://results/kueue\"\n        tls = true\n        kube_authz",
+            "results_bucket = \"s3://results/kueue\"\n        results_bucket_secret = \"kueue-results-s3\"\n        tls = true\n        kube_authz",
         ));
         assert!(
             !docs.iter().any(|d| d["kind"] == "PersistentVolumeClaim"),
             "results use S3, not a PVC"
+        );
+        let deploy = find(&docs, "Deployment", "crucible-kueue");
+        assert_eq!(
+            deploy["spec"]["template"]["spec"]["containers"][0]["envFrom"][0]["secretRef"]["name"],
+            "kueue-results-s3"
         );
         let flags = args(&docs);
         let flag = |name: &str| {

@@ -303,6 +303,7 @@ impl KueueMcp {
             Outcome::Collected {
                 sha256,
                 archive_bytes,
+                ..
             } => (sha256, archive_bytes),
         };
         body["state"] = json!("collected");
@@ -320,7 +321,7 @@ impl KueueMcp {
             .min(MAX_CONTENT_BYTES);
         let stream = job
             .store
-            .open_archive(&job.key, pod)
+            .open_archive(&job.key, pod, &stored)
             .await
             .map_err(store_error(format!(
                 "opening the archive of pod {}",
@@ -488,11 +489,16 @@ async fn serve(
         Outcome::Collected {
             sha256,
             archive_bytes,
+            ..
         } => (sha256.clone(), *archive_bytes),
         Outcome::Refused { reason } => return refused(StatusCode::CONFLICT, reason.clone()),
         Outcome::Failed { error } => return refused(StatusCode::CONFLICT, error.clone()),
     };
-    let chunks = match collected.store.open_archive(&collected.key, &pod).await {
+    let chunks = match collected
+        .store
+        .open_archive(&collected.key, &pod, &stored)
+        .await
+    {
         Ok(stream) => stream,
         Err(error) => return refused(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };

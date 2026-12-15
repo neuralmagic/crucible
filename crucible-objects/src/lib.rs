@@ -130,6 +130,13 @@ pub struct Part {
     pub etag: Option<String>,
 }
 
+/// An object [`ObjectStore::list_sized`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub key: String,
+    pub bytes: u64,
+}
+
 /// An in-progress multipart upload in the bucket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InProgressUpload {
@@ -295,6 +302,25 @@ impl ObjectStore {
         Ok(())
     }
 
+    /// Writes `key` only if no object holds it yet (`If-None-Match: *`). Answers whether it was
+    /// written: false means another writer got there first, and its object is left alone.
+    pub async fn put_if_absent(&self, key: &str, data: Vec<u8>) -> Result<bool> {
+        let sent = self
+            .client
+            .put_object()
+            .bucket(&self.location.bucket)
+            .key(key)
+            .if_none_match("*")
+            .body(ByteStream::from(data))
+            .send()
+            .await;
+        match sent {
+            Ok(_) => Ok(true),
+            Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 412) => Ok(false),
+            Err(e) => Err(op_err("PutObject", key, e)),
+        }
+    }
+
     pub async fn upload<S, B, E>(
         &self,
         key: &str,
@@ -367,7 +393,17 @@ impl ObjectStore {
     }
 
     pub async fn list(&self, prefix: &str) -> Result<Vec<String>> {
-        let mut keys = Vec::new();
+        Ok(self
+            .list_sized(prefix)
+            .await?
+            .into_iter()
+            .map(|o| o.key)
+            .collect())
+    }
+
+    /// Every object under `prefix`, with its size.
+    pub async fn list_sized(&self, prefix: &str) -> Result<Vec<Listed>> {
+        let mut objects = Vec::new();
         let mut token: Option<String> = None;
         loop {
             let mut req = self
@@ -384,7 +420,10 @@ impl ObjectStore {
                 .map_err(|e| op_err("ListObjectsV2", prefix, e))?;
             for obj in out.contents() {
                 if let Some(key) = obj.key() {
-                    keys.push(key.to_string());
+                    objects.push(Listed {
+                        key: key.to_string(),
+                        bytes: obj.size().and_then(|n| u64::try_from(n).ok()).unwrap_or(0),
+                    });
                 }
             }
             if out.is_truncated() == Some(true) {
@@ -396,7 +435,7 @@ impl ObjectStore {
                 break;
             }
         }
-        Ok(keys)
+        Ok(objects)
     }
 
     pub async fn delete_prefix(&self, prefix: &str) -> Result<()> {

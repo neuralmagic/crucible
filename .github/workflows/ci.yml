@@ -164,8 +164,9 @@ jobs:
 
       # The artifact store's object-storage tests (crucible-controller/src/runs/blob_store.rs)
       # run against a real S3 gateway. CRUCIBLE_REQUIRE_S3_TESTS turns their skip into a failure.
+      # crucible-kueue's results store tests run against it too when the endpoint is set.
       - name: Start SeaweedFS
-        if: needs.changes.outputs.controller == 'true'
+        if: needs.changes.outputs.controller == 'true' || contains(needs.changes.outputs.packages, '-p crucible-kueue')
         env:
           SEAWEEDFS_IMAGE: chrislusf/seaweedfs:4.00
         run: |

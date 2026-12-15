@@ -19,14 +19,14 @@ The one channel out of a pod today is `workload_logs`: text, at most 1 MiB, retu
 
 Constraints:
 
-- The server's service account reads pods, pod logs and events in a workload namespace. It cannot exec into a pod and it keeps no state.
+- The server's service account reads pods, pod logs and events in a workload namespace. It cannot exec into a pod and it keeps no state of its own; the controller already keeps run evidence in an S3-compatible bucket through `crucible-objects`.
 - The caller picks the workload's image and command. Anything mounted into the pod is within their reach, and the image may hold no archive tool.
 - A pod that stays up to be read holds its Kueue quota, GPUs included.
 - Results are wanted most when the Job fails partway.
 - Benchmark Jobs write hundreds of megabytes of JSON per pod, and a result that is cut, sampled or silently left out is worse than none.
 - The manifest allowlist already admits an `emptyDir` and an init container with `restartPolicy: Always` (a native sidecar, Kubernetes 1.29 and later). The kubelet sends such a sidecar SIGTERM once the pod's regular containers have exited, pass or fail, and its exit code does not change the pod's phase or the Job's.
 - When the pod's containers exit on their own, the kubelet gives such a sidecar the pod's `terminationGracePeriodSeconds` to finish after SIGTERM. When the pod is deleted, one grace period covers all its containers: the regular containers get SIGTERM first, the sidecar gets it once they exit with what remains (at least 2 seconds), and whatever still runs when it ends is killed. Kubernetes has no grace period per container.
-- Object stores take large objects as multipart uploads: numbered parts of at least 5 MiB, at most 10,000 of them, each with its checksum, completed by one call that publishes the object whole; an incomplete upload is aborted or expires.
+- Object stores take large objects as multipart uploads: numbered parts of at least 5 MiB, at most 10,000 of them, each with its checksum, completed by one call that publishes the object whole; an incomplete upload is aborted or expires by a lifecycle rule. A PUT with `If-None-Match: *` writes an object only if none holds its key. Listing a prefix answers every object's size.
 - The API server issues a pod a projected service account token for a chosen audience, and a TokenReview of it names the pod.
 - Release validations run their benchmark Jobs inside environments: vcluster guests whose pods run on the host's nodes and network, whose tokens the guest's API server issues, and whose DNS does not resolve the host's Services. The server already holds each guest's administrator kubeconfig.
 """
@@ -34,11 +34,12 @@ decision = """
 `workload_plan` and `workload_submit` take `results`, a directory in the workload's container. The server adds an `emptyDir` mounted there, a native sidecar that mounts it read-only, and a projected service account token whose audience is the server's upload URL. When the main containers exit the sidecar uploads the directory to the server as a gzipped tar, in a multipart upload shaped like an object store's:
 
 1. **Open.** `POST` to the upload URL with a manifest listing every file and its size. The server reviews the token, opens a multipart upload in its S3-compatible bucket (`crucible-objects`) only for that pod of a Job planned with results, and answers the upload's id, its location and its part size: 8 MiB, or larger when the archive would take more than 10,000 parts.
-2. **Parts.** `PUT` each numbered part to the upload's location with its SHA-256. The server checks the digest and forwards the part to the bucket; a part that fails or breaks off is sent again alone, and a part sent again replaces the one held.
-3. **Finish.** `POST` to the location with the part count and the whole archive's SHA-256. The server completes the multipart upload in the bucket under namespace, Job, Job uid and pod, and records the outcome. `DELETE` aborts the upload.
+2. **Parts.** `PUT` each numbered part to the upload's location with its SHA-256. The server checks the digest and sends the part to the bucket as that multipart upload's part; a part that fails or breaks off is sent again alone, and a part sent again replaces the one held.
+3. **Finish.** `POST` to the location with the part count and the whole archive's SHA-256. The server completes the multipart upload into an object of its own under namespace, Job, Job uid and pod, reads it back to check it against the digest and the manifest (every file, in order, at its size, no path leaving the directory, nothing after the gzip trailer), and only then writes the pod's collected record naming it. A damaged archive is deleted and recorded as failed. `DELETE` aborts the upload.
 
-- An upload is reached by its id and the token it was opened with, or one the same pod was issued since. A failure affects only its own upload: once a pod's files are collected, opening another upload answers their receipt, and no later failure is recorded over them.
-- A periodic sweep aborts uploads opened longer ago than the upload window and a margin.
+- An upload is reached by its id and the token it was opened with, or one the same pod was issued since. A failure affects only its own upload: each upload completes into its own object, the collected record is written only if absent and read before any failure record, so once a pod's files are collected opening another upload answers their receipt and no later failure or upload replaces them.
+- Opening a new upload for a pod aborts the pod's earlier one. A periodic sweep aborts uploads opened longer ago than the upload window and a margin; a bucket lifecycle rule aborts any incomplete multipart upload the server lost track of.
+- Each namespace has a quota (32 GiB by default): its archives, its environments' and the room its open uploads may take. The server counts them by listing the bucket when an upload opens, under a lock that makes the check and the opening one step. An upload that would pass it is answered 507, which the sidecar retries like a 5xx.
 - `workload_results` answers the stored list, paged, and file contents within a byte budget, naming every file it leaves out. A download endpoint under the same token and `pods/log` access check streams the whole archive from the bucket with its digest, and the client library writes it to a directory, checking the digest before it unpacks and refusing a path that leaves the directory.
 - The server refuses a pod's files whole, loudly, when they total more than its setting (8 GiB by default). It takes any number of files. Nothing is truncated or sampled.
 - The store keeps a Job's files until the Job is deleted, by `workload_delete` or its finished retention; a periodic sweep removes those of Jobs that are gone or recreated.
@@ -66,6 +67,12 @@ The pod holds its Kueue quota, GPUs included, while the sidecar uploads. A serve
 A Job's containers that exit within their own grace period leave the sidecar the whole upload window when the pod is deleted. A container that ignores SIGTERM uses the whole grace period, the kubelet then leaves the sidecar 2 seconds, and that pod's files are lost.
 
 A broken connection costs at most one part. A server restart costs nothing: open uploads and their parts live in the bucket.
+
+Finishing reads the archive back once from the bucket, so the receipt states what is stored, not what the collector claimed. The bucket must honor `If-None-Match` on PUT; one that ignores it would let a second upload of the same pod, finishing at the same moment, replace the first's record with its own whole archive.
+
+Quota is counted from the bucket itself, with no second record of usage that could drift from it. Opening an upload costs a listing of its namespace's prefixes. Two server replicas, during a rollout, each hold their own lock, so a namespace can pass its quota by the uploads they open at the same moment.
+
+One namespace cannot fill the bucket for the others. A namespace at its quota waits, retrying, until Jobs' results are deleted or its other uploads finish, and loses the files when the window closes first.
 
 A file the sidecar's user cannot read, or a directory nested past 64 levels, is listed as unread with the reason, not dropped.
 
