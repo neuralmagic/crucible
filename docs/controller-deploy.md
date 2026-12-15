@@ -107,7 +107,7 @@ still no access keys.
 | --- | --- |
 | `CONTROLLER_AWS_ROLE_ARN` | The IAM role to assume. |
 | `CONTROLLER_EXTERNAL_URL` | The controller's public `https` origin. The issuer is `<origin>/aws`. |
-| `CONTROLLER_AGENT_ISSUER` and its signing key | The same key signs the AWS token. See [Agent tokens](#agent-tokens). |
+| `CONTROLLER_AGENT_SIGNING_KEY_FILE` | Signs the AWS token. The agent token issuer uses the same key, but does not have to be on. See [Agent tokens](#agent-tokens). |
 | `AWS_REGION` | The bucket's region. |
 
 Expose `/aws` on the public origin, and check that
@@ -119,6 +119,9 @@ provider for `<origin>/aws` with client ID `sts.amazonaws.com`. The role's trust
 AWS reads the signing keys from the controller itself, so the bucket check runs after startup here.
 The controller starts even if the bucket is unreachable, logs `evidence bucket check failed` and
 retries every 15 seconds. Look for `evidence bucket reachable` after a rollout.
+
+Roll out the image and the role first, and set `CONTROLLER_EVIDENCE_BUCKET` in a second rollout. The
+first one publishes the keys AWS needs, and leaves no replica that cannot read the bucket.
 
 Postgres keeps one metadata row per payload (owner, kind, digest, size, object key), and every
 read checks the size and sha256 digest. Payloads stored before the bucket was set are still
