@@ -4,8 +4,9 @@
 
 use crate::agent_auth::bindings::Binding;
 use crate::agent_auth::cluster_spire::ClusterSpire;
-use crate::agent_auth::issuer::{AgentIssuer, AgentIssuerConfig, Audience, IssuerUrl, SigningKey};
+use crate::agent_auth::issuer::{AgentIssuer, AgentIssuerConfig, Audience, IssuerUrl};
 use crate::agent_auth::sandbox::SandboxId;
+use crate::signing::SigningKey;
 use base64::Engine;
 use crucible_mcp_auth::jwks::Jwks;
 use jsonwebtoken::jwk::{Jwk, JwkSet};

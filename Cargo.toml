@@ -4,6 +4,7 @@ members = [
     "crucible-runner",
     "crucible-contract",
     "crucible-crypto",
+    "crucible-objects",
     "crucible-view",
     "crucible-vcs",
     "crucible-harness",
