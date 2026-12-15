@@ -69,7 +69,7 @@ the projected token. Set `VAULT_AUTH=jwt`, `VAULT_JWT_ROLE=crucible-hub`, and
 ## A local dev server
 
 `vault server -dev` is sufficient for development. The end-to-end suite of the controller
-uses it (`crucible-controller/tests/vault_e2e.rs`, which creates its own mount, roles, and
+uses it (`crucible-controller/tests/it/vault_e2e.rs`, which creates its own mount, roles, and
 policies). Run the bootstrap above against
 `docker run -d -p 8200:8200 -e VAULT_DEV_ROOT_TOKEN_ID=root hashicorp/vault:2.0` to get a
 working registry. Set `VAULT_SECRET_ID` directly, not as a file.

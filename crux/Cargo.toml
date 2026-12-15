@@ -47,11 +47,7 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [[test]]
-name = "surface"
-required-features = ["cli"]
-
-[[test]]
-name = "roundtrip"
+name = "it"
 required-features = ["cli"]
 
 [dev-dependencies]

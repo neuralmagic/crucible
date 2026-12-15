@@ -11,7 +11,7 @@
 //! Run with the cluster values `crucible_mcp_auth::testing::cluster` documents, plus:
 //!   CRUCIBLE_KUEUE_E2E_CONTEXT=<kube context> CRUCIBLE_KUEUE_E2E_NAMESPACE=<namespace> \
 //!   CRUCIBLE_KUEUE_E2E_QUEUE=<local queue> CRUCIBLE_KUEUE_E2E_DATABASE_URL=<postgres url> \
-//!   cargo test -p crucible-controller --test kueue_oidc_e2e -- --ignored --nocapture --test-threads=1
+//!   cargo test -p crucible-controller --test it kueue_oidc_e2e:: -- --ignored --nocapture --test-threads=1
 //! The cluster needs the caller role bound to Group crucible:runs in that namespace, as the
 //! deploy profile's shared_namespaces render does; the realm's spike client carries the person's
 //! user for the RBAC test.
@@ -309,7 +309,7 @@ async fn serve_kueue(kube: kube::Client, controller: &str) -> String {
     let http = cluster::routes_http(cluster::ingress_ip());
     let server = ResourceServer::with_jwks(config, |t| Jwks::new(http.clone(), t.jwks_uri.clone()));
     let policy = ToolPolicy::from_toml(include_str!(
-        "../../crucible-kueue/deploy/kueue-policy.toml"
+        "../../../crucible-kueue/deploy/kueue-policy.toml"
     ))
     .unwrap();
     let reviewer = Arc::new(SubjectAccessReviewer::new(

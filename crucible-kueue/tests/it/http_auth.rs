@@ -96,7 +96,7 @@ async fn serve_with_kube(
 }
 
 fn shipped_policy() -> ToolPolicy {
-    ToolPolicy::from_toml(include_str!("../deploy/kueue-policy.toml")).unwrap()
+    ToolPolicy::from_toml(include_str!("../../deploy/kueue-policy.toml")).unwrap()
 }
 
 async fn connect(url: &str, token: &str) -> Client {
