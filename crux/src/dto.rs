@@ -1288,10 +1288,16 @@ pub struct StaleBase {
 /// Per-run cost and wall-clock ceilings flattened onto launch request and response DTOs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LaunchBounds {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_f64")]
     pub max_cost: f64,
     #[serde(default)]
     pub max_time: String,
+}
+
+fn de_f64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    serde_json::Number::deserialize(d)?
+        .as_f64()
+        .ok_or_else(|| serde::de::Error::custom("expected a finite number"))
 }
 
 /// The admin ceilings a launch's `--max-cost` and `--max-time` are bounded by.

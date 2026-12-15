@@ -577,8 +577,16 @@ pub struct LaunchBounds {
     Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, utoipa::ToSchema, sqlx::FromRow,
 )]
 pub struct LaunchBoundsWire {
+    #[serde(deserialize_with = "de_f64")]
     pub max_cost: f64,
     pub max_time: String,
+}
+
+fn de_f64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    use serde::Deserialize;
+    serde_json::Number::deserialize(d)?
+        .as_f64()
+        .ok_or_else(|| serde::de::Error::custom("expected a finite number"))
 }
 
 impl From<&LaunchBounds> for LaunchBoundsWire {
