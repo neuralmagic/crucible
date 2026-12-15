@@ -19,10 +19,11 @@
 use base64::Engine;
 use crucible_controller::agent_auth::bindings::{self, Binding};
 use crucible_controller::agent_auth::issuer::{
-    AgentIssuer, AgentIssuerConfig, Audience, IssuerUrl, SigningKey,
+    AgentIssuer, AgentIssuerConfig, Audience, IssuerUrl,
 };
 use crucible_controller::agent_auth::sandbox::SandboxId;
 use crucible_controller::agent_auth::{AgentAuth, router as agent_router};
+use crucible_controller::signing::SigningKey;
 use crucible_mcp_auth::jwks::Jwks;
 use crucible_mcp_auth::kube::{GroupSource, SubjectAccessReviewer};
 use crucible_mcp_auth::policy::ToolPolicy;

@@ -105,9 +105,9 @@ pub(crate) async fn get_task_evidence(
     let latest = mine.iter().max_by_key(|r| r.iter);
 
     let (session, bundle) = tokio::try_join!(
-        task_evidence::run_session(state.db.pool(), &state.scratch_dir, &run_id),
+        task_evidence::run_session(state.db.blobs(), &state.scratch_dir, &run_id),
         crate::runs::blob_store::get_run_bundle(
-            state.db.pool(),
+            state.db.blobs(),
             &run_id,
             crucible_contract::ArtifactKind::RunFiles,
         ),
@@ -299,14 +299,14 @@ async fn pod_run_log(
     {
         return (Some((text.into_bytes(), RunLogSource::LivePod)), None);
     }
-    match crate::runs::blob_store::get_run_engine_log(state.db.pool(), run_id).await {
+    match crate::runs::blob_store::get_run_engine_log(state.db.blobs(), run_id).await {
         Ok(Some(log)) => return (Some((log.into_bytes(), RunLogSource::Stored)), None),
         Ok(None) => {}
         Err(e) => {
             tracing::warn!(run_id, error = %e, "reading the stored engine log failed");
         }
     }
-    match crate::runs::blob_store::get_run_session(state.db.pool(), run_id).await {
+    match crate::runs::blob_store::get_run_session(state.db.blobs(), run_id).await {
         Ok(Some(session)) => (Some((session.into_bytes(), RunLogSource::Session)), None),
         Ok(None) => (None, Some(pod_location(run, &state.pod_namespace))),
         Err(e) => {
@@ -390,7 +390,7 @@ pub(crate) async fn get_run_files(
         return Ok(not_found(format!("run not found: {run_id}")));
     }
     let files = match crate::runs::blob_store::get_run_bundle(
-        state.db.pool(),
+        state.db.blobs(),
         &run_id,
         crucible_contract::ArtifactKind::RunFiles,
     )
@@ -433,7 +433,7 @@ pub(crate) async fn get_run_file(
         return Ok(not_found(format!("run not found: {run_id}")));
     }
     let body = match crate::runs::blob_store::get_run_bundle(
-        state.db.pool(),
+        state.db.blobs(),
         &run_id,
         crucible_contract::ArtifactKind::RunFiles,
     )

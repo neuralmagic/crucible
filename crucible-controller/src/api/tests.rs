@@ -11395,7 +11395,7 @@ async fn evidence_rig(db: &Db, scratch: &std::path::Path) -> Result<()> {
         "{\"v\":1,\"kind\":\"task_result\",\"task\":\"triage[1027]\",\"status\":\"pass\",",
         "\"iter\":1,\"attempts\":2,\"output\":{\"classification\":\"feature\"}}\n",
     );
-    crate::runs::blob_store::put_run_session(db.pool(), "run-ev", session.as_bytes()).await?;
+    crate::runs::blob_store::put_run_session(db.blobs(), "run-ev", session.as_bytes()).await?;
 
     let files = crate::runs::task_evidence::files_root(scratch, "run-ev").join("triage[1027]");
     std::fs::create_dir_all(&files)?;
@@ -11640,7 +11640,7 @@ async fn a_run_lists_and_serves_the_files_its_tasks_captured(pool: PgPool) -> Re
     assert!(empty["files"].as_array().expect("files").is_empty());
 
     crate::runs::blob_store::put_run_bundle(
-        &pool,
+        &crate::runs::blob_store::BlobStore::new(pool.clone()),
         "run-pod",
         crucible_contract::ArtifactKind::RunFiles,
         run_files_bundle(&[
@@ -11724,7 +11724,7 @@ async fn task_evidence_serves_a_pod_runs_files_from_its_stored_bundle(pool: PgPo
     assert!(before["files"].as_array().expect("files").is_empty());
 
     crate::runs::blob_store::put_run_bundle(
-        &pool,
+        &crate::runs::blob_store::BlobStore::new(pool.clone()),
         "run-pod",
         crucible_contract::ArtifactKind::RunFiles,
         run_files_bundle(&[
@@ -11829,7 +11829,7 @@ async fn slash_instance_run(db: &Db, run_id: &str, pod: Option<&str>) -> Result<
         "{\"v\":1,\"kind\":\"task_result\",\"task\":\"review[llm-d/llm-d-router]\",",
         "\"status\":\"pass\",\"iter\":0,\"attempts\":1,\"output\":{\"verdict\":\"ok\"}}\n",
     );
-    crate::runs::blob_store::put_run_session(db.pool(), run_id, session.as_bytes()).await?;
+    crate::runs::blob_store::put_run_session(db.blobs(), run_id, session.as_bytes()).await?;
     Ok(())
 }
 
@@ -11990,7 +11990,7 @@ async fn run_log_serves_local_output_and_points_a_pod_run_at_its_pod(pool: PgPoo
 
     // Once the run's session is ingested it outlives the pod, so the log is served from the store.
     crate::runs::blob_store::put_run_session(
-        &pool,
+        &crate::runs::blob_store::BlobStore::new(pool.clone()),
         "run-pod",
         b"task scan: pass\ntask roundup: pass\n",
     )
@@ -12009,7 +12009,7 @@ async fn run_log_serves_local_output_and_points_a_pod_run_at_its_pod(pool: PgPoo
 
     // The engine log kept at completion is the pod's own output and wins over the session.
     crate::runs::blob_store::put_run_engine_log(
-        &pool,
+        &crate::runs::blob_store::BlobStore::new(pool.clone()),
         "run-pod",
         "gateway_boot: driver=kubernetes\ntriage[a]: transport retries exhausted\n",
     )
@@ -12026,7 +12026,12 @@ async fn run_log_serves_local_output_and_points_a_pod_run_at_its_pod(pool: PgPoo
     let long: String = (0..2000)
         .map(|i| format!("line {i:04} {}\n", "z".repeat(500)))
         .collect();
-    crate::runs::blob_store::put_run_engine_log(&pool, "run-pod", &long).await?;
+    crate::runs::blob_store::put_run_engine_log(
+        &crate::runs::blob_store::BlobStore::new(pool.clone()),
+        "run-pod",
+        &long,
+    )
+    .await?;
     let (status, tail) = get_json_value(&app, "/api/runs/run-pod/log").await;
     assert_eq!(status, StatusCode::OK, "{tail}");
     assert_eq!(tail["truncated"], true);
@@ -16475,7 +16480,7 @@ async fn a_real_blocks_run_serves_its_graph_evidence_and_crux_views(pool: PgPool
         BLOCKS_SESSION,
     )
     .await?;
-    crate::runs::blob_store::put_run_session(db.pool(), "run-blocks", BLOCKS_SESSION.as_bytes())
+    crate::runs::blob_store::put_run_session(db.blobs(), "run-blocks", BLOCKS_SESSION.as_bytes())
         .await?;
     let app = app(db);
 

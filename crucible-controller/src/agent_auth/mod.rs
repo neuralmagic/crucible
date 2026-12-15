@@ -25,7 +25,7 @@ pub mod placement;
 pub mod sandbox;
 pub mod spire;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 
 use crate::agent_auth::issuer::{Actor, AgentGrant, AgentIssuer, AssertionError, GrantError};
 use axum::Json;
@@ -66,6 +66,14 @@ impl AgentAuth {
     ) -> anyhow::Result<Option<Arc<Self>>> {
         use anyhow::Context;
         let Some(issuer_cfg) = issuer::AgentIssuerConfig::from_env()? else {
+            if crate::aws_identity::configured()
+                && let Some(profile) = cfg.profile().await?
+            {
+                placement::check_key_exposure(
+                    placement::controller_namespace().as_deref(),
+                    &profile,
+                )?;
+            }
             return Ok(None);
         };
         let profile = cfg

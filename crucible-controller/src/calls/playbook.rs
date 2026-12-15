@@ -215,7 +215,7 @@ async fn started_run<'a>(
 
 async fn run_file(ctx: &CallCtx, run: &str, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
     match crate::runs::blob_store::get_run_bundle(
-        ctx.db.pool(),
+        ctx.db.blobs(),
         run,
         crucible_contract::ArtifactKind::RunFiles,
     )
@@ -287,7 +287,7 @@ async fn progress(ctx: &CallCtx, call: &CallRecord) -> Result<ProgressGraph, Cal
     let Some(run) = started_run(ctx, call).await? else {
         return Ok(call.interface.graph.pending());
     };
-    let session = crate::runs::task_evidence::run_session(ctx.db.pool(), &ctx.scratch_dir, run)
+    let session = crate::runs::task_evidence::run_session(ctx.db.blobs(), &ctx.scratch_dir, run)
         .await?
         .unwrap_or_default();
     Ok(crate::calls::progress::fold(
@@ -322,7 +322,8 @@ async fn outcome(ctx: &CallCtx, call: &CallRecord) -> Result<Option<Outcome>, Ca
         Some(status) if status == "running" => return Ok(None),
         Some(status) => status,
     };
-    let session = crate::runs::task_evidence::run_session(pool, &ctx.scratch_dir, run).await?;
+    let session =
+        crate::runs::task_evidence::run_session(ctx.db.blobs(), &ctx.scratch_dir, run).await?;
     match session.as_deref().map(crate::calls::compile::verdict) {
         Some(Verdict::Valid) => passed(ctx, call, run, session.as_deref().unwrap_or_default())
             .await
@@ -707,17 +708,17 @@ impl TargetBackend for PlaybookBackend {
         call: &CallRecord,
         node: &str,
     ) -> Result<String, CallError> {
-        let pool = ctx.db.pool();
+        let blobs = ctx.db.blobs();
         let Some(run) = started_run(ctx, call).await? else {
             return Err(CallError::Refused(format!(
                 "the target run of call {} has not started",
                 call.id
             )));
         };
-        let session = crate::runs::task_evidence::run_session(pool, &ctx.scratch_dir, run)
+        let session = crate::runs::task_evidence::run_session(blobs, &ctx.scratch_dir, run)
             .await?
             .unwrap_or_default();
-        let engine = match crate::runs::blob_store::get_run_engine_log(pool, run).await? {
+        let engine = match crate::runs::blob_store::get_run_engine_log(blobs, run).await? {
             Some(log) => Some(log),
             None => crate::runs::task_evidence::engine_log_bytes(&ctx.scratch_dir, run)
                 .await
