@@ -42,10 +42,8 @@ dto! {
         #[schema(value_type = Object)]
         pub params: serde_json::Value,
         pub schema_digest: String,
-        pub max_cost: f64,
-        pub max_time: String,
-        /// How long a run may wait for Kueue to admit its workloads; null is unbounded.
-        pub max_queue: Option<String>,
+        #[serde(flatten)]
+        pub bounds: crate::model::LaunchBoundsWire,
         /// Whether a firing may advance the dedupe state.
         pub advance_dedupe: bool,
         /// The recurring-input cursor, when this schedule declares one.
@@ -146,12 +144,8 @@ pub(crate) struct ScheduleBody {
     /// The param values, validated against the pack's stored schema and frozen.
     #[serde(default)]
     params: std::collections::BTreeMap<String, String>,
-    max_cost: f64,
-    max_time: String,
-    /// How long a run may wait for Kueue to admit its workloads. Absent waits for as long as it
-    /// takes.
-    #[serde(default)]
-    max_queue: Option<String>,
+    #[serde(flatten)]
+    bounds: crate::model::LaunchBoundsWire,
     /// A five-field cron expression (`0 6 * * MON-FRI`).
     cron_expr: String,
     /// The IANA zone the expression is read in. Absent ⇒ `UTC`.
@@ -278,9 +272,7 @@ async fn authorize_schedule(
         pack,
         LaunchRequest {
             params: &body.params,
-            max_cost: body.max_cost,
-            max_time: &body.max_time,
-            max_queue: body.max_queue.as_deref(),
+            bounds: &body.bounds,
             schema_digest: body.schema_digest.as_deref(),
         },
     )
@@ -406,9 +398,7 @@ pub(crate) async fn create_schedule(
                     eligible_draft_version: authorized.pack.target().draft_version(),
                     params: &authorized.params,
                     schema_digest: authorized.pack.target().schema_digest(),
-                    max_cost: authorized.max_cost,
-                    max_time: &authorized.max_time,
-                    max_queue: authorized.max_queue.as_ref(),
+                    bounds: &authorized.bounds,
                     advance_dedupe: body.advance_dedupe,
                     enabled: body.enabled,
                     created_by: actor,
@@ -612,9 +602,7 @@ pub(crate) async fn update_schedule(
                     eligible_draft_version: authorized.pack.target().draft_version(),
                     params: &authorized.params,
                     schema_digest: authorized.pack.target().schema_digest(),
-                    max_cost: authorized.max_cost,
-                    max_time: &authorized.max_time,
-                    max_queue: authorized.max_queue.as_ref(),
+                    bounds: &authorized.bounds,
                     advance_dedupe: body.advance_dedupe,
                     enabled: body.enabled,
                     created_by: actor,

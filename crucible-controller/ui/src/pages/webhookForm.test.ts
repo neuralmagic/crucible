@@ -80,8 +80,8 @@ describe('createBody', () => {
       max_launches_per_hour: 10,
       retention_days: 14,
       dispatch_target: null,
-      max_queue: null,
     });
+    expect('max_queue' in body, 'a blank queue limit waits as long as admission takes').toBe(false);
     expect(createBody('p', 'd', { ...state, maxQueue: ' 6h ' }).max_queue).toBe('6h');
   });
 

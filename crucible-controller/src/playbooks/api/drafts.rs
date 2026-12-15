@@ -1503,12 +1503,8 @@ pub(crate) async fn clone_playbook_draft(
 pub(crate) struct LaunchDraftBody {
     #[serde(default)]
     params: std::collections::BTreeMap<String, String>,
-    max_cost: f64,
-    max_time: String,
-    /// How long the run may wait for Kueue to admit its workloads. Absent waits for as long as it
-    /// takes.
-    #[serde(default)]
-    max_queue: Option<String>,
+    #[serde(flatten)]
+    bounds: crate::model::LaunchBoundsWire,
     /// The schema digest the form was rendered against. A save that landed since is a 409.
     #[serde(default)]
     schema_digest: Option<String>,
@@ -1618,9 +1614,7 @@ pub(crate) async fn launch_playbook_draft(
         head,
         LaunchRequest {
             params: &body.params,
-            max_cost: body.max_cost,
-            max_time: &body.max_time,
-            max_queue: body.max_queue.as_deref(),
+            bounds: &body.bounds,
             schema_digest: body.schema_digest.as_deref(),
         },
         match uploader.as_deref() {
@@ -1634,8 +1628,7 @@ pub(crate) async fn launch_playbook_draft(
         Err(refusal) => return refusal,
     };
     let head = authorized.pack;
-    let max_time = authorized.max_time;
-    let max_queue = authorized.max_queue;
+    let bounds = authorized.bounds;
     let saver = match crate::playbooks::api::saver::resolve_saver(
         &state,
         &caller,
@@ -1688,9 +1681,7 @@ pub(crate) async fn launch_playbook_draft(
         title: &title,
         params: &authorized.params,
         schema_digest: &head.schema_digest,
-        max_cost: body.max_cost,
-        max_time: &max_time,
-        max_queue: max_queue.as_ref(),
+        bounds: &bounds,
         advance_dedupe: false,
         dedupe_schedule: None,
         origin: crate::model::LaunchOrigin::Draft,
@@ -1793,10 +1784,11 @@ pub(crate) async fn launch_playbook_draft(
                 "new",
                 "new",
                 Some(&format!(
-                    "draft {id} launched at version {} ({} params, max_cost {}, max_time {max_time})",
+                    "draft {id} launched at version {} ({} params, max_cost {}, max_time {})",
                     head.version,
                     body.params.len(),
-                    body.max_cost
+                    bounds.max_cost,
+                    bounds.max_time,
                 )),
                 None,
             )
@@ -1813,9 +1805,7 @@ pub(crate) async fn launch_playbook_draft(
             playbook: id,
             params: body.params,
             schema_digest: head.schema_digest,
-            max_cost: body.max_cost,
-            max_time: max_time.as_str().to_string(),
-            max_queue: max_queue.map(|q| q.as_str().to_string()),
+            bounds: bounds.into(),
             advance_dedupe: false,
             dedupe_schedule: None,
             dispatch_target,

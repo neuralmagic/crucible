@@ -4,6 +4,7 @@ use crate::client::Db;
 use crate::config::ControllerCfg;
 use crate::issues::model::{InputKind, split_issue_key};
 use crate::model::{ParkReason, ParkedBy, Status};
+use crate::runs::blob_store::objects::StorageUnavailable;
 use crate::runs::ingest;
 use crate::runs::workpod::RunDisposition;
 use anyhow::Result;
@@ -325,7 +326,7 @@ async fn locate_session(db: &Db, run: &crate::runs::model::RunningRun) -> Result
             }
         }
     }
-    crate::runs::blob_store::get_run_session(db.pool(), &run.run_id).await
+    crate::runs::blob_store::get_run_session(db.blobs(), &run.run_id).await
 }
 
 /// The pod leg of the completion edge: peek the pod's phase and, once terminal, keep its log and
@@ -473,6 +474,7 @@ async fn pod_session(
     match locate_session(db, run).await {
         Ok(Some(session)) => return Ok(Some(session)),
         Ok(None) => {}
+        Err(e) if e.is::<StorageUnavailable>() => return Err(e),
         Err(e) => {
             tracing::warn!(issue_key = %key, run_id = %run.run_id, pod_name = %pod, error = format!("{e:#}"), "run completion: the uploaded session is unreadable; falling back to the log scrape");
         }
@@ -484,7 +486,7 @@ async fn pod_session(
     use crate::runs::workpod::RunSessionScrape;
     let reason = match crate::runs::workpod::extract_run_session_logs(&logs) {
         RunSessionScrape::Found(payload) => {
-            crate::runs::blob_store::put_run_session(db.pool(), &run.run_id, payload.as_bytes())
+            crate::runs::blob_store::put_run_session(db.blobs(), &run.run_id, payload.as_bytes())
                 .await?;
             tracing::info!(issue_key = %key, run_id = %run.run_id, pod_name = %pod, "run completion: session log scraped from the finished pod's logs");
             return Ok(Some(payload));
@@ -539,7 +541,7 @@ pub(crate) async fn keep_engine_log(
     let engine = crate::runs::workpod::engine_log_of(&logs);
     if !engine.trim().is_empty()
         && let Err(e) =
-            crate::runs::blob_store::put_run_engine_log(db.pool(), run_id, &engine).await
+            crate::runs::blob_store::put_run_engine_log(db.blobs(), run_id, &engine).await
     {
         tracing::warn!(%run_id, pod_name = %pod, error = format!("{e:#}"), "keeping the run pod's engine log failed");
     }
@@ -562,9 +564,9 @@ pub(crate) async fn run_pod_deadline(
     Ok(
         match crate::launches::store::get_playbook_launch(db.pool(), key).await? {
             Some(launch) => {
-                Duration::from_secs(launch.max_time.secs())
+                Duration::from_secs(launch.bounds.max_time.secs())
                     + RUN_POD_STARTUP_MARGIN
-                    + queued.extension(launch.max_queue.as_ref())
+                    + queued.extension(launch.bounds.max_queue.as_ref())
             }
             None => Duration::from_secs(cfg.loop_run_max_age.secs()),
         },
@@ -579,7 +581,7 @@ async fn queue_wait_exceeded(
 ) -> Result<Option<crate::model::MaxQueue>> {
     Ok(crate::launches::store::get_playbook_launch(db.pool(), key)
         .await?
-        .and_then(|launch| launch.max_queue)
+        .and_then(|launch| launch.bounds.max_queue)
         .filter(|max_queue| queued.exceeds(Some(max_queue))))
 }
 

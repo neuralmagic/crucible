@@ -18,7 +18,7 @@ ALLOW=(
   "kube:buildit crucible-controller crucible-desktop crucible-kueue crucible-kueue-client crucible-mcp-auth forge"
   "sqlx:crucible-controller"
   "git2:crucible crucible-vcs forge epp-tools"
-  "aws-sdk-s3:crucible"
+  "aws-sdk-s3:crucible crucible-objects"
   "ratatui:"
   "crossterm:"
   "parquet:crucible-controller"

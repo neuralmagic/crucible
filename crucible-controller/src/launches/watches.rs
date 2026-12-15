@@ -56,9 +56,7 @@ pub(crate) struct Watch {
     pub adopted_tree_digest: Option<String>,
     pub params: serde_json::Value,
     pub schema_digest: String,
-    pub max_cost: f64,
-    pub max_time: String,
-    pub max_queue: Option<String>,
+    pub bounds: crate::model::LaunchBoundsWire,
     pub tracker: String,
     pub query: String,
     pub key_param: String,
@@ -111,9 +109,7 @@ impl From<WatchRow> for Watch {
             adopted_tree_digest: c.adopted_tree_digest,
             params: c.params,
             schema_digest: c.schema_digest,
-            max_cost: c.max_cost,
-            max_time: c.max_time,
-            max_queue: c.max_queue,
+            bounds: c.bounds,
             tracker: row.tracker,
             query: row.query,
             key_param: row.key_param,
@@ -626,9 +622,11 @@ mod tests {
                     eligible_draft_version: None,
                     params: &params,
                     schema_digest: "sha256:schema",
-                    max_cost: 25.0,
-                    max_time: &max_time,
-                    max_queue: None,
+                    bounds: &crate::model::LaunchBounds {
+                        max_cost: 25.0,
+                        max_time: max_time.clone(),
+                        max_queue: None,
+                    },
                     advance_dedupe: false,
                     enabled: true,
                     created_by: Some("tms"),
@@ -794,9 +792,11 @@ mod tests {
                     eligible_draft_version: None,
                     params: &params,
                     schema_digest: "sha256:schema",
-                    max_cost: 25.0,
-                    max_time: &max_time,
-                    max_queue: None,
+                    bounds: &crate::model::LaunchBounds {
+                        max_cost: 25.0,
+                        max_time: max_time.clone(),
+                        max_queue: None,
+                    },
                     advance_dedupe: false,
                     enabled: true,
                     created_by: Some("tms"),
@@ -1038,9 +1038,11 @@ mod tests {
                     eligible_draft_version: None,
                     params: &params,
                     schema_digest: "sha256:schema",
-                    max_cost: 10.0,
-                    max_time: &max_time,
-                    max_queue: None,
+                    bounds: &crate::model::LaunchBounds {
+                        max_cost: 10.0,
+                        max_time: max_time.clone(),
+                        max_queue: None,
+                    },
                     advance_dedupe: false,
                     enabled: true,
                     created_by: Some("tms"),
@@ -1060,7 +1062,7 @@ mod tests {
         .expect("update")
         .expect("row");
         assert_eq!(edited.query, "labels = backport-request");
-        assert_eq!(edited.max_cost, 10.0);
+        assert_eq!(edited.bounds.max_cost, 10.0);
         assert_eq!(
             edited.watermark, "2026-08-01T00:00:00Z",
             "kept without since"

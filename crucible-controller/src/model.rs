@@ -602,6 +602,49 @@ impl std::fmt::Display for MaxQueue {
     }
 }
 
+/// Validated ceilings for one playbook run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaunchBounds {
+    pub max_cost: f64,
+    pub max_time: MaxTime,
+    /// How long the run may wait for Kueue to admit its workloads; `None` waits indefinitely.
+    pub max_queue: Option<MaxQueue>,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, utoipa::ToSchema, sqlx::FromRow,
+)]
+pub struct LaunchBoundsWire {
+    #[serde(deserialize_with = "de_f64")]
+    pub max_cost: f64,
+    pub max_time: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_queue: Option<String>,
+}
+
+fn de_f64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    use serde::Deserialize;
+    serde_json::Number::deserialize(d)?
+        .as_f64()
+        .ok_or_else(|| serde::de::Error::custom("expected a finite number"))
+}
+
+impl From<&LaunchBounds> for LaunchBoundsWire {
+    fn from(bounds: &LaunchBounds) -> Self {
+        Self {
+            max_cost: bounds.max_cost,
+            max_time: bounds.max_time.as_str().to_string(),
+            max_queue: bounds.max_queue.as_ref().map(|q| q.as_str().to_string()),
+        }
+    }
+}
+
+impl From<LaunchBounds> for LaunchBoundsWire {
+    fn from(bounds: LaunchBounds) -> Self {
+        Self::from(&bounds)
+    }
+}
+
 /// `value` with every object's keys in sorted order, recursively, so a rendering or a digest of
 /// it does not depend on insertion order.
 pub(crate) fn sorted_json(value: serde_json::Value) -> serde_json::Value {

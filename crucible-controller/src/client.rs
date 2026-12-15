@@ -99,13 +99,14 @@ pub fn sibling_db_url(url: &str, name: &str) -> Result<String> {
     Ok(parsed.into())
 }
 
-/// The controller's ledger handle: a Postgres pool plus the event log every transition appends to,
-/// and an optional metrics registry. The registry is `None` for the many test constructions and
+/// The controller's ledger handle: a Postgres pool, the artifact payload store, the event log every
+/// transition appends to, and an optional metrics registry. The registry is `None` for the many test constructions and
 /// attached once at startup ([`Db::with_metrics`]) so the choke points re-export what they ingest;
 /// it's a cheap `Arc` clone, so every `Db` clone shares the one registry.
 #[derive(Clone)]
 pub struct Db {
     pool: PgPool,
+    blobs: crate::runs::blob_store::BlobStore,
     events: EventLog,
     metrics: Option<crate::metrics::Metrics>,
 }
@@ -116,6 +117,7 @@ impl Db {
     pub(crate) fn new(pool: PgPool) -> Self {
         let events = EventLog::new(pool.clone());
         Db {
+            blobs: crate::runs::blob_store::BlobStore::new(pool.clone()),
             pool,
             events,
             metrics: None,
@@ -144,6 +146,18 @@ impl Db {
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    pub fn with_object_store(
+        mut self,
+        objects: crate::runs::blob_store::objects::ObjectStore,
+    ) -> Self {
+        self.blobs = self.blobs.with_objects(objects);
+        self
+    }
+
+    pub fn blobs(&self) -> &crate::runs::blob_store::BlobStore {
+        &self.blobs
     }
 
     pub fn events(&self) -> &EventLog {
@@ -609,7 +623,11 @@ mod tests {
                 "25f17c1320e8ade0d0be1ad9e135e0da52eb35f6b74c49841174e9698969f8dd",
             ),
             (
-                "0100_run_queue.sql",
+                "0100_artifact_object_key.sql",
+                "154a978ea0947b7e0c0d8cecd93b9961c1ad0c951c8ae0fa0480e5fd158b51d9",
+            ),
+            (
+                "0101_run_queue.sql",
                 "4f0214c479f8441113dc5f0333ff53a9e558660f2a66e6653bb2ed93b0ea111c",
             ),
         ];

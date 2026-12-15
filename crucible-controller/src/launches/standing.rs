@@ -33,9 +33,7 @@ pub(crate) struct NewStanding<'a> {
     /// The validated `{name: value}` object every firing launches.
     pub params: &'a serde_json::Value,
     pub schema_digest: &'a str,
-    pub max_cost: f64,
-    pub max_time: &'a MaxTime,
-    pub max_queue: Option<&'a crate::model::MaxQueue>,
+    pub bounds: &'a crate::model::LaunchBounds,
     pub advance_dedupe: bool,
     pub enabled: bool,
     pub created_by: Option<&'a str>,
@@ -124,9 +122,8 @@ pub(crate) struct Standing {
     pub eligible_draft_version: Option<i64>,
     pub params: serde_json::Value,
     pub schema_digest: String,
-    pub max_cost: f64,
-    pub max_time: String,
-    pub max_queue: Option<String>,
+    #[sqlx(flatten)]
+    pub bounds: crate::model::LaunchBoundsWire,
     pub advance_dedupe: bool,
     pub enabled: bool,
     pub consecutive_failures: i64,
@@ -218,8 +215,8 @@ pub(crate) async fn insert(
     .bind(new.eligible_draft_version)
     .bind(new.params)
     .bind(new.schema_digest)
-    .bind(new.max_cost)
-    .bind(new.max_time.as_str())
+    .bind(new.bounds.max_cost)
+    .bind(new.bounds.max_time.as_str())
     .bind(new.advance_dedupe)
     .bind(new.enabled)
     .bind(new.created_by)
@@ -229,7 +226,12 @@ pub(crate) async fn insert(
     .bind(new.agent_provider)
     .bind(new.agent_model)
     .bind(now)
-    .bind(new.max_queue.map(crate::model::MaxQueue::as_str))
+    .bind(
+        new.bounds
+            .max_queue
+            .as_ref()
+            .map(crate::model::MaxQueue::as_str),
+    )
     .execute(&mut **tx)
     .await
     .context("insert standing launch")?;
@@ -268,8 +270,8 @@ pub(crate) async fn replace(
     .bind(new.eligible_draft_version)
     .bind(new.params)
     .bind(new.schema_digest)
-    .bind(new.max_cost)
-    .bind(new.max_time.as_str())
+    .bind(new.bounds.max_cost)
+    .bind(new.bounds.max_time.as_str())
     .bind(new.advance_dedupe)
     .bind(new.enabled)
     .bind(new.created_by)
@@ -279,7 +281,12 @@ pub(crate) async fn replace(
     .bind(new.agent_provider)
     .bind(new.agent_model)
     .bind(now)
-    .bind(new.max_queue.map(crate::model::MaxQueue::as_str))
+    .bind(
+        new.bounds
+            .max_queue
+            .as_ref()
+            .map(crate::model::MaxQueue::as_str),
+    )
     .execute(&mut **tx)
     .await
     .context("replace standing launch")?;
@@ -451,14 +458,20 @@ pub(crate) async fn fire(
         )
         .into());
     }
-    let max_time =
-        MaxTime::parse(&core.max_time).map_err(|e| format!("{noun} stored max_time: {e}"))?;
+    let max_time = MaxTime::parse(&core.bounds.max_time)
+        .map_err(|e| format!("{noun} stored max_time: {e}"))?;
     let max_queue = core
+        .bounds
         .max_queue
         .as_deref()
         .map(crate::model::MaxQueue::parse)
         .transpose()
         .map_err(|e| format!("{noun} stored max_queue: {e}"))?;
+    let bounds = crate::model::LaunchBounds {
+        max_cost: core.bounds.max_cost,
+        max_time,
+        max_queue,
+    };
     let params = overlaid_params(core, schema, firing.overlay)?;
     let launch = NewPlaybookLaunch {
         choice_snapshots: None,
@@ -467,9 +480,7 @@ pub(crate) async fn fire(
         title: firing.title.unwrap_or(description),
         params: &params,
         schema_digest: &core.schema_digest,
-        max_cost: core.max_cost,
-        max_time: &max_time,
-        max_queue: max_queue.as_ref(),
+        bounds: &bounds,
         advance_dedupe: core.advance_dedupe,
         dedupe_schedule: firing.dedupe_schedule,
         origin: firing.origin,
@@ -1321,9 +1332,11 @@ mod tests {
                 eligible_draft_version: None,
                 params: &params,
                 schema_digest: "sha256:schema",
-                max_cost: 25.0,
-                max_time: &max_time,
-                max_queue,
+                bounds: &crate::model::LaunchBounds {
+                    max_cost: 25.0,
+                    max_time: max_time.clone(),
+                    max_queue: max_queue.cloned(),
+                },
                 advance_dedupe: false,
                 enabled: true,
                 created_by: Some("tms"),
@@ -1416,7 +1429,7 @@ mod tests {
             .await
             .expect("read")
             .expect("launch row");
-        assert_eq!(launch.max_queue, Some(max_queue));
+        assert_eq!(launch.bounds.max_queue, Some(max_queue));
     }
 
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]

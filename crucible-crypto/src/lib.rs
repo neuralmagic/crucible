@@ -4,6 +4,8 @@
 //! dynamically linked system `libcrypto.so.3` so RHEL FIPS mode enforces algorithm policy.
 
 pub mod aead;
+#[cfg(feature = "aws")]
+pub mod aws;
 pub mod fips;
 #[cfg(feature = "gcp")]
 pub mod gcp;

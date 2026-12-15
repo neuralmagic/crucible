@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::controller::{DEFAULT_TIMEOUT, RunClient, RunEndpoint, non_empty_env};
 use crate::plan::admission::{Admission, Lane, Refusal};
 use crate::plan::attempt::{Attempt, AttemptOutcome, BatchItem, TransportFailure};
 use crate::plan::files::CapturedFiles;
@@ -27,28 +28,15 @@ const DEFAULT_POLL: Duration = Duration::from_secs(3);
 const MAX_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_ERROR_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_LOST_WINDOW: Duration = Duration::from_secs(15 * 60);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_DISPATCH_TRIES: u32 = 10;
 const DISPATCH_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_DISPATCH_BACKOFF: Duration = Duration::from_secs(15);
 
 /// The controller that launched this run, reached at its call API with the run's own pod token.
+#[derive(Debug)]
 pub struct Controller {
-    url: String,
-    run: String,
-    token: String,
-    client: reqwest::blocking::Client,
+    client: RunClient,
     interval: Duration,
-}
-
-impl std::fmt::Debug for Controller {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Controller")
-            .field("url", &self.url)
-            .field("run", &self.run)
-            .field("interval", &self.interval)
-            .finish_non_exhaustive()
-    }
 }
 
 /// What a dispatch answered.
@@ -88,17 +76,13 @@ impl DispatchError {
 
 impl Controller {
     pub fn from_env() -> Option<Self> {
-        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        let interval = env(POLL_ENV)
+        let interval = non_empty_env(POLL_ENV)
             .and_then(|v| v.parse().ok())
             .map_or(DEFAULT_POLL, Duration::from_secs);
-        Controller::new(
-            env(crucible_contract::ENV_CONTROLLER_URL)?,
-            env(crucible_contract::ENV_RUN_NAME)?,
-            env(crucible_contract::ENV_POD_TOKEN)?,
+        Some(Controller {
+            client: RunClient::from_env(DEFAULT_TIMEOUT)?,
             interval,
-        )
-        .ok()
+        })
     }
 
     pub fn new(
@@ -107,40 +91,21 @@ impl Controller {
         token: String,
         interval: Duration,
     ) -> Result<Self, String> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()
+        let client = RunEndpoint::new(url, run, token)
+            .blocking_client(DEFAULT_TIMEOUT)
             .map_err(|e| e.to_string())?;
-        Ok(Controller {
-            url,
-            run,
-            token,
-            client,
-            interval,
-        })
+        Ok(Controller { client, interval })
     }
 
     fn at(&self, path: &str, call: Option<&CallId>) -> String {
-        crucible_contract::calls::url(&self.url, path, &self.run, call)
-    }
-
-    fn checked(
-        resp: reqwest::Result<reqwest::blocking::Response>,
-    ) -> Result<reqwest::blocking::Response, String> {
-        let resp = resp.map_err(|e| e.to_string())?;
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(resp);
-        }
-        let body = resp.text().unwrap_or_default();
-        Err(format!("HTTP {status}: {}", body.trim()))
+        let ep = self.client.endpoint();
+        crucible_contract::calls::url(ep.base(), path, ep.run(), call)
     }
 
     fn dispatch(&self, request: &DispatchRequest) -> Result<Dispatch, DispatchError> {
         let resp = self
             .client
             .post(self.at(CALLS_PATH, None))
-            .bearer_auth(&self.token)
             .json(request)
             .send()
             .map_err(|e| DispatchError::Retryable(e.to_string()))?;
@@ -161,21 +126,16 @@ impl Controller {
     }
 
     fn state(&self, call: &CallId) -> Result<CallState, String> {
-        Self::checked(
-            self.client
-                .get(self.at(CALL_PATH, Some(call)))
-                .bearer_auth(&self.token)
-                .send(),
-        )?
-        .json()
-        .map_err(|e| format!("decoding the call state: {e}"))
+        RunClient::json(
+            self.client.get(self.at(CALL_PATH, Some(call))).send(),
+            "the call state",
+        )
     }
 
     fn cancel(&self, call: &CallId) -> Result<(), String> {
-        Self::checked(
+        RunClient::checked(
             self.client
                 .post(self.at(CALL_CANCEL_PATH, Some(call)))
-                .bearer_auth(&self.token)
                 .send(),
         )
         .map(drop)
@@ -186,14 +146,7 @@ impl Controller {
             "{digest}",
             &crucible_contract::artifact::path_segment(digest),
         );
-        Self::checked(
-            self.client
-                .put(url)
-                .bearer_auth(&self.token)
-                .body(bytes)
-                .send(),
-        )
-        .map(drop)
+        RunClient::checked(self.client.put(url).body(bytes).send()).map(drop)
     }
 
     pub fn param_file(&self, digest: &str) -> Result<Vec<u8>, String> {
@@ -201,7 +154,7 @@ impl Controller {
             "{digest}",
             &crucible_contract::artifact::path_segment(digest),
         );
-        let resp = Self::checked(self.client.get(url).bearer_auth(&self.token).send())?;
+        let resp = RunClient::checked(self.client.get(url).send())?;
         if resp
             .content_length()
             .is_some_and(|len| len > MAX_FILE_PARAM_BYTES)
@@ -227,7 +180,7 @@ impl Controller {
         let url = self
             .at(CALL_RESULT_FILE_PATH, Some(call))
             .replace("{*path}", &escaped.join("/"));
-        Self::checked(self.client.get(url).bearer_auth(&self.token).send())?
+        RunClient::checked(self.client.get(url).send())?
             .bytes()
             .map(|b| b.to_vec())
             .map_err(|e| e.to_string())

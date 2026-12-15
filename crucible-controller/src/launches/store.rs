@@ -41,8 +41,12 @@ pub(crate) async fn insert_playbook_launch_with(
     let (exposure_json, exposure_digest) = exposure.stored()?;
     let now = crate::clock::now_rfc3339();
     let tier = Tier::T1.as_str();
-    let max_time = launch.max_time.as_str();
-    let max_queue = launch.max_queue.map(crate::model::MaxQueue::as_str);
+    let max_time = launch.bounds.max_time.as_str();
+    let max_queue = launch
+        .bounds
+        .max_queue
+        .as_ref()
+        .map(crate::model::MaxQueue::as_str);
     let origin = launch.origin.as_str();
     let rerun_of = launch.rerun.map(|r| r.run.as_str());
     let rerun_from = serde_json::json!(launch.rerun.map(|r| r.from.as_slice()).unwrap_or_default());
@@ -81,7 +85,7 @@ pub(crate) async fn insert_playbook_launch_with(
         launch.playbook,
         launch.params,
         launch.schema_digest,
-        launch.max_cost,
+        launch.bounds.max_cost,
         max_time,
         launch.advance_dedupe,
         launch.dedupe_schedule,
@@ -144,9 +148,11 @@ pub(crate) async fn get_playbook_launch(
         playbook: row.playbook,
         params: decode_params(&row.params),
         schema_digest: row.schema_digest,
-        max_cost: row.max_cost,
-        max_time,
-        max_queue,
+        bounds: crate::model::LaunchBounds {
+            max_cost: row.max_cost,
+            max_time,
+            max_queue,
+        },
         created_by: row.created_by,
         launcher_groups: decode_groups(row.launcher_groups.as_ref()),
         created_at: row.created_at,
@@ -304,9 +310,11 @@ pub(crate) async fn list_playbook_runs(
                 params: r.params,
                 schema_digest: r.schema_digest,
                 current_schema_digest: r.current_schema_digest,
-                max_cost: r.max_cost,
-                max_time: r.max_time,
-                max_queue: r.max_queue,
+                bounds: crate::model::LaunchBoundsWire {
+                    max_cost: r.max_cost,
+                    max_time: r.max_time,
+                    max_queue: r.max_queue,
+                },
                 advance_dedupe: r.advance_dedupe,
                 origin: LaunchOrigin::parse(&r.origin)?,
                 draft_version: r.draft_version,
@@ -548,8 +556,12 @@ pub(crate) async fn adopt_draft_branch_launch(
     let (exposure_json, exposure_digest) = exposure.stored()?;
     let now = crate::clock::now_rfc3339();
     let tier = Tier::T1.as_str();
-    let max_time = launch.max_time.as_str();
-    let max_queue = launch.max_queue.map(crate::model::MaxQueue::as_str);
+    let max_time = launch.bounds.max_time.as_str();
+    let max_queue = launch
+        .bounds
+        .max_queue
+        .as_ref()
+        .map(crate::model::MaxQueue::as_str);
     let origin = launch.origin.as_str();
     let rerun_of = launch.rerun.map(|r| r.run.as_str());
     let rerun_from = serde_json::json!(launch.rerun.map(|r| r.from.as_slice()).unwrap_or_default());
@@ -592,7 +604,7 @@ pub(crate) async fn adopt_draft_branch_launch(
     .bind(launch.playbook)
     .bind(launch.params)
     .bind(launch.schema_digest)
-    .bind(launch.max_cost)
+    .bind(launch.bounds.max_cost)
     .bind(max_time)
     .bind(launch.advance_dedupe)
     .bind(launch.dedupe_schedule)

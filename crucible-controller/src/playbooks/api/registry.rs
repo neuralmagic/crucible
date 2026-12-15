@@ -594,15 +594,8 @@ pub(crate) struct LaunchPlaybookBody {
     /// The param values, `{name: value}`, validated against the pack's stored schema.
     #[serde(default)]
     params: std::collections::BTreeMap<String, String>,
-    /// The launcher's per-run cost ceiling in USD, bounded by `CONTROLLER_PLAYBOOK_MAX_COST_USD`.
-    max_cost: f64,
-    /// The launcher's wall-clock ceiling (`90s`, `30m`, `2h`), bounded by
-    /// `CONTROLLER_PLAYBOOK_MAX_TIME`.
-    max_time: String,
-    /// How long the run may wait for Kueue to admit its workloads, in the same grammar. Absent
-    /// waits for as long as it takes; the wait does not count against `max_time`.
-    #[serde(default)]
-    max_queue: Option<String>,
+    #[serde(flatten)]
+    bounds: crate::model::LaunchBoundsWire,
     /// The schema digest the form was rendered against. When it no longer matches the stored one,
     /// a pin bump moved the form under the launcher and the launch is refused.
     #[serde(default)]
@@ -639,10 +632,8 @@ pub struct PlaybookLaunchAck {
     pub playbook: String,
     pub params: std::collections::BTreeMap<String, String>,
     pub schema_digest: String,
-    pub max_cost: f64,
-    pub max_time: String,
-    /// How long the run may wait for Kueue to admit its workloads; null is unbounded.
-    pub max_queue: Option<String>,
+    #[serde(flatten)]
+    pub bounds: crate::model::LaunchBoundsWire,
     pub advance_dedupe: bool,
     /// The schedule whose dedupe state this run may advance; null when none was named.
     pub dedupe_schedule: Option<String>,
@@ -700,9 +691,7 @@ pub(crate) async fn launch_playbook(
         pack,
         LaunchRequest {
             params: &body.params,
-            max_cost: body.max_cost,
-            max_time: &body.max_time,
-            max_queue: body.max_queue.as_deref(),
+            bounds: &body.bounds,
             schema_digest: body.schema_digest.as_deref(),
         },
         match uploader.as_deref() {
@@ -775,9 +764,7 @@ pub(crate) async fn launch_playbook(
         title: &pack.description,
         params: &authorized.params,
         schema_digest: &pack.schema_digest,
-        max_cost: authorized.max_cost,
-        max_time: &authorized.max_time,
-        max_queue: authorized.max_queue.as_ref(),
+        bounds: &authorized.bounds,
         advance_dedupe: body.advance_dedupe,
         dedupe_schedule: dedupe_schedule.as_deref(),
         origin: crate::model::LaunchOrigin::Manual,
@@ -828,7 +815,7 @@ pub(crate) async fn launch_playbook(
         Err(e) => return ApiError::from(e).into_response(),
     }
 
-    let max_time = authorized.max_time;
+    let bounds = authorized.bounds;
     state
         .audit(
             crate::event_log::Event::now(
@@ -836,10 +823,11 @@ pub(crate) async fn launch_playbook(
                 "new",
                 "new",
                 Some(&format!(
-                    "playbook {id} launched at {} ({} params, max_cost {}, max_time {max_time})",
+                    "playbook {id} launched at {} ({} params, max_cost {}, max_time {})",
                     pack.rev,
                     body.params.len(),
-                    body.max_cost
+                    bounds.max_cost,
+                    bounds.max_time,
                 )),
                 None,
             )
@@ -856,9 +844,7 @@ pub(crate) async fn launch_playbook(
             playbook: pack.id,
             params: body.params,
             schema_digest: pack.schema_digest,
-            max_cost: authorized.max_cost,
-            max_time: max_time.as_str().to_string(),
-            max_queue: authorized.max_queue.map(|q| q.as_str().to_string()),
+            bounds: bounds.into(),
             advance_dedupe: body.advance_dedupe,
             dedupe_schedule,
             dispatch_target,

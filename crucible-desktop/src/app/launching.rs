@@ -422,19 +422,19 @@ impl App {
                     .collect();
                 let cost = stored
                     .as_ref()
-                    .map(|s| s.max_cost)
+                    .map(|s| s.bounds.max_cost)
                     .or(newest.as_ref().map(|n| n.cap))
                     .unwrap_or(5.0)
                     .min(max_cost);
                 let time = stored
                     .as_ref()
-                    .map(|s| s.max_time.clone())
+                    .map(|s| s.bounds.max_time.clone())
                     .or(newest.as_ref().map(|n| n.max_time.clone()))
                     .filter(|t| form::minutes(t).is_some())
                     .unwrap_or_else(|| "30m".to_string());
                 let queue = stored
                     .as_ref()
-                    .map(|s| s.max_queue.clone())
+                    .map(|s| s.bounds.max_queue.clone())
                     .or(newest.as_ref().map(|n| n.max_queue.clone()))
                     .flatten()
                     .filter(|q| form::minutes(q).is_some())

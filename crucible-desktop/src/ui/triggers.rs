@@ -162,13 +162,13 @@ fn webhook_row(hook: &Webhook, open: bool, app: &App, now: i64, p: &Paint) -> El
     if hook.max_launches_per_hour > 0 {
         caps.push(format!("{}/hour", hook.max_launches_per_hour));
     }
-    if hook.max_cost > 0.0 {
-        caps.push(format!("${:.2}", hook.max_cost));
+    if hook.bounds.max_cost > 0.0 {
+        caps.push(format!("${:.2}", hook.bounds.max_cost));
     }
-    if !hook.max_time.is_empty() {
-        caps.push(hook.max_time.clone());
+    if !hook.bounds.max_time.is_empty() {
+        caps.push(hook.bounds.max_time.clone());
     }
-    if let Some(queue) = &hook.max_queue {
+    if let Some(queue) = &hook.bounds.max_queue {
         caps.push(format!("queue ≤ {queue}"));
     }
     if let Some(target) = &hook.dispatch_target {

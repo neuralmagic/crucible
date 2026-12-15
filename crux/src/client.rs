@@ -2645,7 +2645,7 @@ mod tests {
         assert_eq!(hooks[0].derive["repo"], "body.repository.full_name");
         assert_eq!(hooks[0].params["limit"], "1");
         assert_eq!(
-            (hooks[0].max_cost, hooks[0].max_time.as_str()),
+            (hooks[0].bounds.max_cost, hooks[0].bounds.max_time.as_str()),
             (3.0, "25m")
         );
 
@@ -2748,9 +2748,11 @@ mod tests {
             params: BTreeMap::from([("limit".into(), "1".into())]),
             max_launches_per_hour: 3,
             retention_days: 7,
-            max_cost: 3.0,
-            max_time: "25m".into(),
-            max_queue: Some("2h".into()),
+            bounds: dto::LaunchBounds {
+                max_cost: 3.0,
+                max_time: "25m".into(),
+                max_queue: Some("2h".into()),
+            },
             dispatch_target: None,
         };
         let created = client.create_webhook(&body).await.expect("create");

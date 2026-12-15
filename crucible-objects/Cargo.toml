@@ -1,0 +1,19 @@
+[package]
+name = "crucible-objects"
+description = "S3-compatible object storage over system OpenSSL."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+aws-config = { version = "1", default-features = false, features = ["rt-tokio"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["http-1x", "rt-tokio"] }
+bytes = "1"
+crucible-crypto = { path = "../crucible-crypto", features = ["aws"] }
+futures-util = "0.3"
+sha2 = "0.10"
+thiserror.workspace = true
+tokio.workspace = true
+tracing = "0.1"

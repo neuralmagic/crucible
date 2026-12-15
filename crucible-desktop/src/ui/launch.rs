@@ -58,13 +58,13 @@ pub(crate) fn launch_view(launch: Option<&PlaybookLaunch>, p: &Paint) -> El {
     };
     let mut how = facts("launch-how", "How it ran", p)
         .item_mono("agent", agent)
-        .item_mono("max cost", format!("${:.2}", record.max_cost))
+        .item_mono("max cost", format!("${:.2}", record.bounds.max_cost))
         .item_mono(
             "max time",
-            if record.max_time.is_empty() {
+            if record.bounds.max_time.is_empty() {
                 "none".to_string()
             } else {
-                record.max_time.clone()
+                record.bounds.max_time.clone()
             },
         )
         .item_mono(
@@ -75,7 +75,7 @@ pub(crate) fn launch_view(launch: Option<&PlaybookLaunch>, p: &Paint) -> El {
                 record.origin.clone()
             },
         );
-    if let Some(queue) = &record.max_queue {
+    if let Some(queue) = &record.bounds.max_queue {
         how = how.item_mono("max queue", queue.clone());
     }
     if let Some(version) = record.draft_version {

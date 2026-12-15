@@ -2630,7 +2630,7 @@ async fn ingest_completion_scrapes_the_session_from_the_finished_pods_logs(
 
     assert!(outcome?, "the completion edge ingested");
     assert_eq!(
-        crate::runs::blob_store::get_run_engine_log(db.pool(), "run-40")
+        crate::runs::blob_store::get_run_engine_log(db.blobs(), "run-40")
             .await?
             .as_deref(),
         Some(
@@ -2639,7 +2639,7 @@ async fn ingest_completion_scrapes_the_session_from_the_finished_pods_logs(
         ),
         "the pod's own output before the delimiter outlives the pod"
     );
-    let written = crate::runs::blob_store::get_run_session(db.pool(), "run-40")
+    let written = crate::runs::blob_store::get_run_session(db.blobs(), "run-40")
         .await?
         .expect("the scraped session log was stored");
     assert!(
@@ -2664,7 +2664,7 @@ async fn ingest_completion_scrapes_the_session_from_the_finished_pods_logs(
 /// Store a gzipped run-session exactly where a pod's upload lands it: the run's own artifact.
 async fn seed_uploaded_run_session(pool: &sqlx::PgPool, run_id: &str, ndjson: &str) {
     crate::runs::blob_store::put_artifact_bytes(
-        pool,
+        &crate::runs::blob_store::BlobStore::new(pool.clone()),
         &crate::runs::blob_store::ArtifactOwner::Run {
             run_id: run_id.to_string(),
         },
@@ -2719,7 +2719,7 @@ async fn ingest_completion_takes_the_uploaded_run_session(pool: PgPool) -> Resul
         "the completion edge ingested the uploaded session"
     );
     assert_eq!(
-        crate::runs::blob_store::get_run_engine_log(db.pool(), "run-43")
+        crate::runs::blob_store::get_run_engine_log(db.blobs(), "run-43")
             .await?
             .as_deref(),
         Some("podman login noise\n"),
@@ -2957,6 +2957,44 @@ async fn in_flight_running_is_not_self_healed(pool: PgPool) -> Result<()> {
     Ok(())
 }
 
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_finished_run_waits_for_unavailable_storage_instead_of_parking(
+    pool: PgPool,
+) -> Result<()> {
+    let _g = crate::ENV_LOCK.lock().await;
+    let (db, dir) = db_with(pool);
+    let mut cfg = cfg_with(dir.path(), Profile::default());
+    seed_running_pod_run(&db, "owner/repo#46", "run-46", "crucible-run-46").await?;
+    sqlx::query(
+        r#"INSERT INTO artifacts (owner_kind, owner_id, kind, digest, bytes, created_at, object_key)
+           VALUES ('run-session', 'run-46', 'run-session', 'sha256:00', 3, '2026-12-15T00:00:00Z', 'artifacts/k')"#,
+    )
+    .execute(db.pool())
+    .await?;
+    cfg.runtime.dispatcher = std::sync::Arc::new(RunPodDispatcher {
+        phase: crate::runs::workpod::TurnPhase::Succeeded,
+        logs: "the session was uploaded\n".into(),
+        created: Default::default(),
+    });
+
+    let err = reconcile(&db, &cfg, "owner/repo#46")
+        .await
+        .expect_err("the queue retries this");
+    assert!(
+        format!("{err:#}").contains("object storage is unavailable"),
+        "{err:#}"
+    );
+    let issue = crate::issues::store::get_issue(db.pool(), "owner/repo#46")
+        .await?
+        .expect("issue");
+    assert_eq!(issue.status, Status::Running);
+    let status: String = sqlx::query_scalar("SELECT status FROM runs WHERE run_id = 'run-46'")
+        .fetch_one(db.pool())
+        .await?;
+    assert_eq!(status, "running");
+    Ok(())
+}
+
 /// A TERMINAL pod whose logs carry no session material must fail LOUD, not wedge: the issue is
 /// machine-parked with the reason (event-visible), the run row leaves `running`, and the pod's
 /// ledger row is retained as failed for `kubectl logs`.
@@ -2990,7 +3028,7 @@ async fn ingest_completion_parks_loud_when_a_terminal_pod_has_no_session(
 
     assert!(!outcome?, "nothing ingested");
     assert!(
-        crate::runs::blob_store::get_run_session(db.pool(), "run-41")
+        crate::runs::blob_store::get_run_session(db.blobs(), "run-41")
             .await?
             .is_none()
     );
@@ -3161,7 +3199,7 @@ async fn ingest_completion_waits_quietly_while_the_pod_still_runs(pool: PgPool) 
         Status::Running
     );
     assert!(
-        crate::runs::blob_store::get_run_session(db.pool(), "run-42")
+        crate::runs::blob_store::get_run_session(db.blobs(), "run-42")
             .await?
             .is_none()
     );
@@ -6802,9 +6840,11 @@ async fn adopt_launch_with_groups(
                     title: "a survey",
                     params: &params,
                     schema_digest: "sha256:form",
-                    max_cost,
-                    max_time: &max_time,
-                    max_queue: None,
+                    bounds: &crate::model::LaunchBounds {
+                        max_cost,
+                        max_time: max_time.clone(),
+                        max_queue: None,
+                    },
                     advance_dedupe: false,
                     dedupe_schedule: None,
                     origin: crate::model::LaunchOrigin::Manual,
@@ -6849,9 +6889,11 @@ async fn scheduled_launch_with_cursor(db: &Db, key: &str) -> String {
                     eligible_draft_version: None,
                     params: &params,
                     schema_digest: "sha256:form",
-                    max_cost: 3.5,
-                    max_time: &max_time,
-                    max_queue: None,
+                    bounds: &crate::model::LaunchBounds {
+                        max_cost: 3.5,
+                        max_time: max_time.clone(),
+                        max_queue: None,
+                    },
                     advance_dedupe: true,
                     enabled: true,
                     created_by: Some("wren"),
@@ -6878,9 +6920,11 @@ async fn scheduled_launch_with_cursor(db: &Db, key: &str) -> String {
             title: "a survey",
             params: &params,
             schema_digest: "sha256:form",
-            max_cost: 3.5,
-            max_time: &max_time,
-            max_queue: None,
+            bounds: &crate::model::LaunchBounds {
+                max_cost: 3.5,
+                max_time: max_time.clone(),
+                max_queue: None,
+            },
             advance_dedupe: true,
             dedupe_schedule: Some(&scheduled.id),
             origin: crate::model::LaunchOrigin::Schedule,
@@ -7920,7 +7964,7 @@ async fn a_restart_adopts_the_local_runs_it_orphaned(pool: PgPool) -> Result<()>
         .fetch_one(db.pool())
         .await?;
     assert_eq!(
-        crate::runs::blob_store::get_run_session(db.pool(), &run_id).await?,
+        crate::runs::blob_store::get_run_session(db.blobs(), &run_id).await?,
         Some(playbook_log("finished")),
         "a folded local session is stored like a pod's, so a rerun can read it"
     );
@@ -8508,7 +8552,7 @@ async fn a_cancel_parks_the_launch_deletes_its_pod_and_marks_the_run_cancelled(
         "the pod is deleted on the spoke it runs on"
     );
     assert_eq!(
-        crate::runs::blob_store::get_run_engine_log(db.pool(), "run-cancel-1")
+        crate::runs::blob_store::get_run_engine_log(db.blobs(), "run-cancel-1")
             .await?
             .as_deref(),
         Some("gateway_boot: ok\nsetup: cloning vllm\n"),

@@ -3,43 +3,13 @@
 
 use std::time::Duration;
 
+use crucible::controller::{DEFAULT_TIMEOUT, RunEndpoint};
+
 const MAX_ATTEMPTS: u32 = 3;
 const BACKOFF: Duration = Duration::from_secs(1);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Where this pod binds its sandboxes: the controller, the run, and the run's pod token.
-pub(crate) struct BindTarget {
-    base: String,
-    run: String,
-    token: String,
-}
-
-impl BindTarget {
-    /// Present only when the controller injected its URL, the run's id, and the pod token.
-    pub(crate) fn from_env() -> Option<Self> {
-        Some(Self::new(
-            non_empty_env(crucible_contract::ENV_CONTROLLER_URL)?,
-            non_empty_env(crucible_contract::ENV_RUN_NAME)?,
-            non_empty_env(crucible_contract::ENV_POD_TOKEN)?,
-        ))
-    }
-
-    pub(crate) fn new(
-        base: impl Into<String>,
-        run: impl Into<String>,
-        token: impl Into<String>,
-    ) -> Self {
-        Self {
-            base: base.into().trim_end_matches('/').to_string(),
-            run: run.into(),
-            token: token.into(),
-        }
-    }
-}
-
-fn non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|s| !s.is_empty())
-}
+pub(crate) type BindTarget = RunEndpoint;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum BindError {
@@ -62,20 +32,15 @@ pub(crate) async fn bind_sandbox(
     target: &BindTarget,
     binding: &crucible_contract::sandbox::SandboxBinding,
 ) -> Result<(), BindError> {
-    let client = reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()
+    let client = target
+        .async_client(DEFAULT_TIMEOUT)
         .map_err(BindError::Client)?;
-    let url = format!(
-        "{}{}",
-        target.base,
-        crucible_contract::sandbox::binding_path(&target.run)
-    );
+    let url = target.url(&crucible_contract::sandbox::binding_path(target.run()));
     let mut last = String::new();
     for attempt in 1..=MAX_ATTEMPTS {
         match client
             .post(&url)
-            .bearer_auth(&target.token)
+            .bearer_auth(target.token())
             .json(binding)
             .send()
             .await
@@ -96,7 +61,7 @@ pub(crate) async fn bind_sandbox(
     }
     Err(BindError::Refused {
         sandbox_id: binding.sandbox_id.clone(),
-        run: target.run.clone(),
+        run: target.run().to_string(),
         last,
     })
 }
