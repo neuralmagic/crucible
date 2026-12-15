@@ -78,6 +78,16 @@ pub fn covered(waits: &[Wait], since: Timestamp, now: Timestamp) -> SignedDurati
     total
 }
 
+fn environments() -> kube::discovery::ApiResource {
+    kube::discovery::ApiResource {
+        group: "llm.redhat.com".into(),
+        version: "v1alpha1".into(),
+        api_version: "llm.redhat.com/v1alpha1".into(),
+        kind: "LLMWorkloadEnvironment".into(),
+        plural: "llmworkloadenvironments".into(),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum QueueError {
     #[error("reading run workloads' waits in {namespace}: {source}")]
@@ -158,7 +168,60 @@ impl RunWaits {
                 waits.entry(run.clone()).or_default().push(wait);
             }
         }
+        for (run, backing) in self.environments(client, namespace).await.map_err(failed)? {
+            let workloads: Vec<Workload> = kueue::list(
+                client,
+                &version.workloads(),
+                Some(&backing),
+                &ListParams::default(),
+            )
+            .await
+            .map_err(|source| QueueError::Kube {
+                namespace: backing.clone(),
+                source,
+            })?;
+            waits
+                .entry(run)
+                .or_default()
+                .extend(workloads.iter().filter_map(wait));
+        }
         Ok(waits)
+    }
+
+    /// The run-owned environments in `namespace`, each as its run and the host namespace that
+    /// backs its guest. The host's Kueue admits the guest's pods there, so every Workload in it
+    /// is the run's.
+    async fn environments(
+        &self,
+        client: &kube::Client,
+        namespace: &str,
+    ) -> Result<Vec<(String, String)>, KubeError> {
+        let l = &self.labels;
+        let selector = ListParams::default().labels(&format!(
+            "{}={},{}=run,{}",
+            l.managed_by, l.manager, l.owner_kind, l.run_id
+        ));
+        let found: Vec<DynamicObject> =
+            match kueue::list(client, &environments(), Some(namespace), &selector).await {
+                Ok(found) => found,
+                Err(e) if e.is_not_found() => return Ok(Vec::new()),
+                Err(e) => return Err(e),
+            };
+        Ok(found
+            .iter()
+            .filter(|env| {
+                env.metadata
+                    .labels
+                    .as_ref()
+                    .and_then(|labels| labels.get(&l.owner_kind))
+                    .is_some_and(|kind| kind == "run")
+            })
+            .filter_map(|env| {
+                let (_, run) = self.owner(&env.metadata)?;
+                let backing = env.data.pointer("/status/namespaceRef/name")?.as_str()?;
+                (!backing.is_empty()).then(|| (run, backing.to_string()))
+            })
+            .collect())
     }
 
     fn owner(
@@ -248,6 +311,86 @@ mod tests {
         let mut stopped = workload(json!([cond("QuotaReserved", "False", 0)]));
         stopped.spec.active = Some(false);
         assert_eq!(wait(&stopped), None);
+    }
+
+    fn cluster(routes: Vec<(&'static str, serde_json::Value)>) -> kube::Client {
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let path = request.uri().path().to_string();
+            let items = routes
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map_or(json!([]), |(_, items)| items.clone());
+            async move {
+                let body =
+                    json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": items});
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+            }
+        });
+        kube::Client::new(service, "default")
+    }
+
+    fn pending(name: &str, owner_uid: &str, since: i64) -> serde_json::Value {
+        json!({
+            "metadata": {"name": name, "creationTimestamp": stamp(since),
+                         "ownerReferences": [{"apiVersion": "v1", "kind": "Pod", "name": "p", "uid": owner_uid}]},
+            "status": {"conditions": [cond("QuotaReserved", "False", since)]},
+        })
+    }
+
+    fn run_labels(run: &str, owner: &str) -> serde_json::Value {
+        json!({"crucible.dev/managed-by": "crucible-kueue", "crucible.dev/owner-kind": owner,
+               "crucible.dev/run-id": run})
+    }
+
+    #[tokio::test]
+    async fn every_workload_in_a_run_owned_environment_waits_for_that_run() {
+        let client = cluster(vec![
+            (
+                "/apis/batch/v1/namespaces/team-a/jobs",
+                json!([{"metadata": {"name": "bench", "uid": "job-1", "labels": run_labels("run-a", "run")}}]),
+            ),
+            (
+                "/apis/kueue.x-k8s.io/v1beta2/namespaces/team-a/workloads",
+                json!([
+                    pending("job-bench", "job-1", 5),
+                    pending("stranger", "other", 0)
+                ]),
+            ),
+            (
+                "/apis/llm.redhat.com/v1alpha1/namespaces/team-a/llmworkloadenvironments",
+                json!([
+                    {"metadata": {"name": "rp", "uid": "env-1", "labels": run_labels("run-b", "run")},
+                     "status": {"namespaceRef": {"name": "env-rp"}}},
+                    {"metadata": {"name": "mine", "uid": "env-2", "labels": run_labels("run-c", "person")},
+                     "status": {"namespaceRef": {"name": "env-mine"}}},
+                ]),
+            ),
+            (
+                "/apis/kueue.x-k8s.io/v1beta2/namespaces/env-rp/workloads",
+                json!([pending("pod-vllm-x-default", "host-pod", 20)]),
+            ),
+            (
+                "/apis/kueue.x-k8s.io/v1beta2/namespaces/env-mine/workloads",
+                json!([pending("pod-other", "host-pod-2", 0)]),
+            ),
+        ]);
+        let waits = crate::queue::RunWaits::default()
+            .of(&client, crate::kueue::KueueVersion::V1beta2, "team-a")
+            .await
+            .unwrap();
+        assert_eq!(waits.get("run-a"), Some(&vec![open(5)]));
+        assert_eq!(
+            waits.get("run-b"),
+            Some(&vec![open(20)]),
+            "the guest's pods wait in the environment's backing namespace"
+        );
+        assert_eq!(waits.len(), 2, "{waits:?}");
     }
 
     #[test]
