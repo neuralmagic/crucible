@@ -571,6 +571,7 @@ impl Fetcher {
                         .unwrap_or_else(|| launch.created_at.clone()),
                     origin: launch.origin,
                     max_time: launch.max_time,
+                    max_queue: launch.max_queue,
                     runs: launch.runs,
                     description: launch.description.filter(|text| !text.is_empty()),
                     called_by: launch.called_by,

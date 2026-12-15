@@ -269,7 +269,7 @@ function ParamsSection({ launch }: { launch: LaunchDetail['launch'] }) {
     <Section>
       <SectionHeader
         title="Parameters"
-        note={`max $${launch.max_cost.toFixed(2)} / ${launch.max_time}${launch.advance_dedupe ? ' · dedupe advances' : ''}`}
+        note={`max $${launch.max_cost.toFixed(2)} / ${launch.max_time}${typeof launch.max_queue === 'string' ? ` · queue ≤ ${launch.max_queue}` : ''}${launch.advance_dedupe ? ' · dedupe advances' : ''}`}
       />
       <SectionBody>
         {entries.length === 0 ? (

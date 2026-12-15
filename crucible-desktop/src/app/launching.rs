@@ -143,6 +143,7 @@ impl App {
             typing: Default::default(),
             cost: TextEdit::new(""),
             time: TextEdit::new(""),
+            queue: TextEdit::new(""),
             runs_on: runs_on::RunsOnForm::default(),
             caps: (0.0, String::new()),
             problems: Vec::new(),
@@ -187,13 +188,15 @@ impl App {
             launcher.caps.0,
             &launcher.caps.1,
         );
+        let queue = form::queue_limit(&launcher.queue.text);
         launcher.problems = params.as_ref().err().cloned().unwrap_or_default();
         launcher
             .problems
             .extend(uploads.as_ref().err().cloned().unwrap_or_default());
         launcher.problems.sort_by_key(|(at, _)| *at);
-        launcher.refusal = ceilings.as_ref().err().cloned();
-        let (Ok(params), Ok(uploads), Ok((max_cost, max_time))) = (params, uploads, ceilings)
+        launcher.refusal = ceilings.as_ref().err().or(queue.as_ref().err()).cloned();
+        let (Ok(params), Ok(uploads), Ok((max_cost, max_time)), Ok(max_queue)) =
+            (params, uploads, ceilings, queue)
         else {
             return;
         };
@@ -212,6 +215,7 @@ impl App {
                 &params,
                 max_cost,
                 &max_time,
+                max_queue.as_deref(),
                 launcher.digest.as_deref(),
             ) {
                 Ok(mut body) => {
@@ -229,6 +233,7 @@ impl App {
             params,
             max_cost,
             &max_time,
+            max_queue.as_deref(),
             launcher.digest.as_deref(),
             launcher.rerun.as_ref(),
         );
@@ -253,12 +258,14 @@ impl App {
         let Some(launcher) = &mut self.remote.launcher else {
             return;
         };
-        let (max_cost, max_time) = match form::ceilings(
+        let ceilings = form::ceilings(
             &launcher.cost.text,
             &launcher.time.text,
             launcher.caps.0,
             &launcher.caps.1,
-        ) {
+        )
+        .and_then(|(cost, time)| Ok((cost, time, form::queue_limit(&launcher.queue.text)?)));
+        let (max_cost, max_time, max_queue) = match ceilings {
             Ok(ceilings) => ceilings,
             Err(why) => {
                 launcher.refusal = Some(why);
@@ -271,6 +278,7 @@ impl App {
             serde_json::json!({ crate::form::CHOICES_REFRESH: "true" }),
             max_cost,
             &max_time,
+            max_queue.as_deref(),
             launcher.digest.as_deref(),
             None,
         );
@@ -424,8 +432,16 @@ impl App {
                     .or(newest.as_ref().map(|n| n.max_time.clone()))
                     .filter(|t| form::minutes(t).is_some())
                     .unwrap_or_else(|| "30m".to_string());
+                let queue = stored
+                    .as_ref()
+                    .map(|s| s.max_queue.clone())
+                    .or(newest.as_ref().map(|n| n.max_queue.clone()))
+                    .flatten()
+                    .filter(|q| form::minutes(q).is_some())
+                    .unwrap_or_default();
                 launcher.cost = TextEdit::new(format!("{cost:.2}"));
                 launcher.time = TextEdit::new(&time);
+                launcher.queue = TextEdit::new(&queue);
                 launcher.caps = (max_cost, max_time);
                 launcher.stage = Stage::Ready;
             }

@@ -44,6 +44,8 @@ dto! {
         pub schema_digest: String,
         pub max_cost: f64,
         pub max_time: String,
+        /// How long a run may wait for Kueue to admit its workloads; null is unbounded.
+        pub max_queue: Option<String>,
         /// Whether a firing may advance the dedupe state.
         pub advance_dedupe: bool,
         /// The recurring-input cursor, when this schedule declares one.
@@ -146,6 +148,10 @@ pub(crate) struct ScheduleBody {
     params: std::collections::BTreeMap<String, String>,
     max_cost: f64,
     max_time: String,
+    /// How long a run may wait for Kueue to admit its workloads. Absent waits for as long as it
+    /// takes.
+    #[serde(default)]
+    max_queue: Option<String>,
     /// A five-field cron expression (`0 6 * * MON-FRI`).
     cron_expr: String,
     /// The IANA zone the expression is read in. Absent ⇒ `UTC`.
@@ -274,6 +280,7 @@ async fn authorize_schedule(
             params: &body.params,
             max_cost: body.max_cost,
             max_time: &body.max_time,
+            max_queue: body.max_queue.as_deref(),
             schema_digest: body.schema_digest.as_deref(),
         },
     )
@@ -401,6 +408,7 @@ pub(crate) async fn create_schedule(
                     schema_digest: authorized.pack.target().schema_digest(),
                     max_cost: authorized.max_cost,
                     max_time: &authorized.max_time,
+                    max_queue: authorized.max_queue.as_ref(),
                     advance_dedupe: body.advance_dedupe,
                     enabled: body.enabled,
                     created_by: actor,
@@ -606,6 +614,7 @@ pub(crate) async fn update_schedule(
                     schema_digest: authorized.pack.target().schema_digest(),
                     max_cost: authorized.max_cost,
                     max_time: &authorized.max_time,
+                    max_queue: authorized.max_queue.as_ref(),
                     advance_dedupe: body.advance_dedupe,
                     enabled: body.enabled,
                     created_by: actor,

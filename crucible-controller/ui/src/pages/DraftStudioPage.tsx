@@ -161,6 +161,7 @@ function DraftStudio({ id }: { id: string }) {
   const [values, setValues] = useState<Record<string, string>>({});
   const [maxCost, setMaxCost] = useState(DEFAULT_MAX_COST);
   const [maxTime, setMaxTime] = useState(DEFAULT_MAX_TIME);
+  const [maxQueue, setMaxQueue] = useState('');
   const [agent, setAgent] = useState<AgentPick>(NO_AGENT_PICK);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<ReadonlyMap<string, string>>(NO_ERRORS);
@@ -306,7 +307,7 @@ function DraftStudio({ id }: { id: string }) {
     try {
       const ack = await launch.mutateAsync({
         params: { path: { id } },
-        body: draftLaunchBody(specs, values, { maxCost, maxTime, schemaDigest }, agent),
+        body: draftLaunchBody(specs, values, { maxCost, maxTime, maxQueue, schemaDigest }, agent),
       });
       void navigate(`/playbook-runs/${encodeURIComponent(ack.key)}`);
     } catch (err: unknown) {
@@ -327,7 +328,7 @@ function DraftStudio({ id }: { id: string }) {
     try {
       const ack = await launch.mutateAsync({
         params: { path: { id } },
-        body: draftRefreshBody({ maxCost, maxTime, schemaDigest }),
+        body: draftRefreshBody({ maxCost, maxTime, maxQueue, schemaDigest }),
       });
       void navigate(`/playbook-runs/${encodeURIComponent(ack.key)}`);
     } catch (err: unknown) {
@@ -805,6 +806,15 @@ function DraftStudio({ id }: { id: string }) {
                   hint={
                     caps.data === undefined ? undefined : `This controller caps it at ${caps.data.max_time}.`
                   }
+                />
+                <TextField
+                  id="studio-max-queue"
+                  label="Max queue"
+                  mono
+                  value={maxQueue}
+                  placeholder="no limit"
+                  onChange={setMaxQueue}
+                  hint="How long it may wait for cluster capacity. Blank waits as long as it takes."
                 />
                 <ProviderModelField
                   idPrefix="studio"

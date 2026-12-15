@@ -397,6 +397,14 @@
           "format": "double",
           "type": "number"
         },
+        "max_queue": {
+          "default": null,
+          "description": "How long the run may wait for Kueue to admit it, e.g. `6h`. The wait does not count\nagainst `max_time`. Omit to wait as long as it takes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "max_time": {
           "description": "Wall-clock ceiling, e.g. `30m`, `2h`.",
           "type": "string"
@@ -753,6 +761,14 @@
           "description": "Dollar ceiling for this launch. The controller refuses anything above the admin cap.",
           "format": "double",
           "type": "number"
+        },
+        "max_queue": {
+          "default": null,
+          "description": "How long the run may wait for Kueue to admit it, e.g. `6h`. The wait does not count\nagainst `max_time`. Omit to wait as long as it takes.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "max_time": {
           "description": "Wall-clock ceiling, e.g. `30m`, `2h`.",

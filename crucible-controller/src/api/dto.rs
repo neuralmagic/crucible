@@ -1521,6 +1521,7 @@ mod tests {
             schema_digest: "sha256:form".to_string(),
             max_cost: 3.5,
             max_time: "30m".to_string(),
+            max_queue: Some("6h".to_string()),
             advance_dedupe: false,
             dedupe_schedule: None,
             dispatch_target: "hub".to_string(),
@@ -1545,6 +1546,7 @@ mod tests {
         assert_eq!(v["schema_digest"], "sha256:form");
         assert_eq!(v["max_cost"], 3.5);
         assert_eq!(v["max_time"], "30m");
+        assert_eq!(v["max_queue"], "6h");
         assert_eq!(v["advance_dedupe"], false);
         assert_eq!(v["dispatch_target"], "hub");
         assert_eq!(v["actor"], "wren");
@@ -1570,6 +1572,7 @@ mod tests {
                 current_schema_digest: Some("sha256:moved".to_string()),
                 max_cost: 3.5,
                 max_time: "30m".to_string(),
+                max_queue: Some("6h".to_string()),
                 advance_dedupe: true,
                 origin: crate::model::LaunchOrigin::Deferred,
                 draft_version: None,
@@ -1602,6 +1605,7 @@ mod tests {
         );
         assert_eq!(v["max_cost"], 3.5);
         assert_eq!(v["max_time"], "30m");
+        assert_eq!(v["max_queue"], "6h");
         assert_eq!(v["advance_dedupe"], true);
         assert_eq!(v["origin"], "deferred");
         assert_eq!(v["status"], "done");
@@ -1623,6 +1627,7 @@ mod tests {
             schema_digest: "sha256:form".to_string(),
             max_cost: 3.5,
             max_time: "30m".to_string(),
+            max_queue: Some("6h".to_string()),
             advance_dedupe: false,
             dedupe_schedule: None,
             fire_at: "2026-08-23T14:00:00Z".to_string(),
@@ -1644,6 +1649,7 @@ mod tests {
         assert_eq!(v["schema_digest"], "sha256:form");
         assert_eq!(v["max_cost"], 3.5);
         assert_eq!(v["max_time"], "30m");
+        assert_eq!(v["max_queue"], "6h");
         assert_eq!(v["advance_dedupe"], false);
         assert_eq!(v["fire_at"], "2026-08-23T14:00:00Z");
         assert_eq!(v["status"], "fired");

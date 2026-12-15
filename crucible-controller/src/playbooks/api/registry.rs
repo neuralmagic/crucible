@@ -599,6 +599,10 @@ pub(crate) struct LaunchPlaybookBody {
     /// The launcher's wall-clock ceiling (`90s`, `30m`, `2h`), bounded by
     /// `CONTROLLER_PLAYBOOK_MAX_TIME`.
     max_time: String,
+    /// How long the run may wait for Kueue to admit its workloads, in the same grammar. Absent
+    /// waits for as long as it takes; the wait does not count against `max_time`.
+    #[serde(default)]
+    max_queue: Option<String>,
     /// The schema digest the form was rendered against. When it no longer matches the stored one,
     /// a pin bump moved the form under the launcher and the launch is refused.
     #[serde(default)]
@@ -637,6 +641,8 @@ pub struct PlaybookLaunchAck {
     pub schema_digest: String,
     pub max_cost: f64,
     pub max_time: String,
+    /// How long the run may wait for Kueue to admit its workloads; null is unbounded.
+    pub max_queue: Option<String>,
     pub advance_dedupe: bool,
     /// The schedule whose dedupe state this run may advance; null when none was named.
     pub dedupe_schedule: Option<String>,
@@ -696,6 +702,7 @@ pub(crate) async fn launch_playbook(
             params: &body.params,
             max_cost: body.max_cost,
             max_time: &body.max_time,
+            max_queue: body.max_queue.as_deref(),
             schema_digest: body.schema_digest.as_deref(),
         },
         match uploader.as_deref() {
@@ -770,6 +777,7 @@ pub(crate) async fn launch_playbook(
         schema_digest: &pack.schema_digest,
         max_cost: authorized.max_cost,
         max_time: &authorized.max_time,
+        max_queue: authorized.max_queue.as_ref(),
         advance_dedupe: body.advance_dedupe,
         dedupe_schedule: dedupe_schedule.as_deref(),
         origin: crate::model::LaunchOrigin::Manual,
@@ -850,6 +858,7 @@ pub(crate) async fn launch_playbook(
             schema_digest: pack.schema_digest,
             max_cost: authorized.max_cost,
             max_time: max_time.as_str().to_string(),
+            max_queue: authorized.max_queue.map(|q| q.as_str().to_string()),
             advance_dedupe: body.advance_dedupe,
             dedupe_schedule,
             dispatch_target,

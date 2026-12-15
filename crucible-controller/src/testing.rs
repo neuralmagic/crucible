@@ -255,6 +255,7 @@ pub(crate) async fn launch_playbook(
             schema_digest: "sha256:schema",
             max_cost: 1.0,
             max_time: &max_time,
+            max_queue: None,
             advance_dedupe: false,
             dedupe_schedule: None,
             origin: crate::model::LaunchOrigin::Manual,

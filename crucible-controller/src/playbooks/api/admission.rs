@@ -215,6 +215,7 @@ pub(crate) struct LaunchRequest<'a> {
     pub params: &'a std::collections::BTreeMap<String, String>,
     pub max_cost: f64,
     pub max_time: &'a str,
+    pub max_queue: Option<&'a str>,
     /// The schema digest the form was rendered against.
     pub schema_digest: Option<&'a str>,
 }
@@ -227,6 +228,7 @@ pub(crate) struct AuthorizedLaunch<P> {
     pub params: serde_json::Value,
     pub max_cost: f64,
     pub max_time: crate::model::MaxTime,
+    pub max_queue: Option<crate::model::MaxQueue>,
     /// The `{param: {run_id, digest}}` choice snapshots the values were validated against.
     pub choice_snapshots: serde_json::Value,
     pub files: Vec<crate::launches::param_files::ParamFile>,
@@ -269,7 +271,7 @@ pub(crate) async fn admit_with_files<P: Admissible>(
     files: FileValues<'_>,
 ) -> Result<AuthorizedLaunch<P>, Response> {
     let target = pack.target();
-    let (schema, max_time) = admit_pack(state, target, request).await?;
+    let (schema, max_time, max_queue) = admit_pack(state, target, request).await?;
     let (schema, choice_snapshots) =
         crate::playbooks::choices::attach(state.db.pool(), target.id(), &schema)
             .await
@@ -310,6 +312,7 @@ pub(crate) async fn admit_with_files<P: Admissible>(
         params,
         max_cost: request.max_cost,
         max_time,
+        max_queue,
         choice_snapshots,
         files: owned,
     })
@@ -331,13 +334,21 @@ fn without_required<'a>(
 }
 
 /// [`admit`] up to the values, for a standing launch whose values are only complete at each
-/// firing: the schema to validate the fixed values against, and the bounded `max_time`.
+/// firing: the schema to validate the fixed values against, the bounded `max_time`, and the
+/// `max_queue`, if any.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn admit_pack(
     state: &ApiState,
     target: LaunchTarget<'_>,
     request: LaunchRequest<'_>,
-) -> Result<(serde_json::Value, crate::model::MaxTime), Response> {
+) -> Result<
+    (
+        serde_json::Value,
+        crate::model::MaxTime,
+        Option<crate::model::MaxQueue>,
+    ),
+    Response,
+> {
     target.check_schema_digest(request.schema_digest)?;
     if let Some(refusal) = match target.agent() {
         Some(agent) => state.dispatch.refusal(agent),
@@ -347,8 +358,10 @@ pub(crate) async fn admit_pack(
     }
     let max_time = check_ceilings(&state.playbook_caps, request.max_cost, request.max_time)
         .map_err(|field| invalid_fields(vec![field]))?;
+    let max_queue =
+        check_max_queue(request.max_queue).map_err(|field| invalid_fields(vec![field]))?;
     let schema = target.schema(state.db.pool()).await?;
-    Ok((schema, max_time))
+    Ok((schema, max_time, max_queue))
 }
 
 /// Check the launcher's ceilings against the admin caps. Ceilings are the launcher's — the pack
@@ -388,6 +401,19 @@ pub(crate) fn check_ceilings(
         ));
     }
     Ok(max_time)
+}
+
+/// Parse the launcher's `max_queue`. None is unbounded, and no cap applies.
+pub(crate) fn check_max_queue(
+    max_queue: Option<&str>,
+) -> Result<Option<crate::model::MaxQueue>, FieldError> {
+    max_queue
+        .map(crate::model::MaxQueue::parse)
+        .transpose()
+        .map_err(|message| FieldError {
+            field: "max_queue".to_string(),
+            message,
+        })
 }
 
 /// Refuse a launch of `tree` the engine would refuse at startup: compiled with the launch's

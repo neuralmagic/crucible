@@ -40,6 +40,8 @@ dto! {
         pub schema_digest: String,
         pub max_cost: f64,
         pub max_time: String,
+        /// How long a run may wait for Kueue to admit its workloads; null is unbounded.
+        pub max_queue: Option<String>,
         /// The tracker swept (`jira`).
         pub tracker: String,
         /// The query in the tracker's native language.
@@ -98,6 +100,10 @@ pub(crate) struct WatchBody {
     params: std::collections::BTreeMap<String, String>,
     max_cost: f64,
     max_time: String,
+    /// How long a run may wait for Kueue to admit its workloads. Absent waits for as long as it
+    /// takes.
+    #[serde(default)]
+    max_queue: Option<String>,
     /// The schema digest the form was rendered against, refused when the pack has moved on.
     #[serde(default)]
     schema_digest: Option<String>,
@@ -254,13 +260,14 @@ async fn authorize_watch(
         crate::authz::action::Verb::Read,
     )
     .await?;
-    let (schema, max_time) = admit_pack(
+    let (schema, max_time, max_queue) = admit_pack(
         state,
         pack.target(),
         LaunchRequest {
             params: &body.params,
             max_cost: body.max_cost,
             max_time: &body.max_time,
+            max_queue: body.max_queue.as_deref(),
             schema_digest: body.schema_digest.as_deref(),
         },
     )
@@ -276,6 +283,7 @@ async fn authorize_watch(
             params,
             max_cost: body.max_cost,
             max_time,
+            max_queue,
             files: Vec::new(),
         },
         kind,
@@ -353,6 +361,7 @@ pub(crate) async fn create_watch(
                 schema_digest: &authorized.pack.schema_digest,
                 max_cost: authorized.max_cost,
                 max_time: &authorized.max_time,
+                max_queue: authorized.max_queue.as_ref(),
                 advance_dedupe: false,
                 enabled: body.enabled,
                 created_by: actor,
@@ -546,6 +555,7 @@ pub(crate) async fn update_watch(
                 schema_digest: &authorized.pack.schema_digest,
                 max_cost: authorized.max_cost,
                 max_time: &authorized.max_time,
+                max_queue: authorized.max_queue.as_ref(),
                 advance_dedupe: false,
                 enabled: body.enabled,
                 created_by: actor,

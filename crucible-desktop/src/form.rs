@@ -771,6 +771,17 @@ pub fn ceilings(
     Ok((cost, time.trim().to_string()))
 }
 
+/// The queue limit a launch asks for: empty waits as long as it takes.
+pub fn queue_limit(queue: &str) -> Result<Option<String>, String> {
+    let queue = queue.trim();
+    if queue.is_empty() {
+        return Ok(None);
+    }
+    minutes(queue)
+        .map(|_| Some(queue.to_string()))
+        .ok_or_else(|| "The queue limit reads like 30m or 6h, or stays empty".to_string())
+}
+
 /// What the controller said when it refused a launch: each field's message, else its `error`,
 /// else the error as it came.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -813,7 +824,7 @@ mod tests {
 
     use crate::form::{
         Answer, Confirmation, Field, FileSpec, Kind, Refusal, Scale, Upload, ceilings, duration,
-        fields, minutes, params, upload, uploads,
+        fields, minutes, params, queue_limit, upload, uploads,
     };
 
     #[test]
@@ -1005,6 +1016,17 @@ mod tests {
         assert!(ceilings("0", "20m", 50.0, "3h").is_err());
         assert!(ceilings("lots", "20m", 50.0, "3h").is_err());
         assert!(ceilings("3", "soon", 50.0, "3h").is_err());
+        assert_eq!(
+            queue_limit(" "),
+            Ok(None),
+            "an empty queue limit is unbounded"
+        );
+        assert_eq!(
+            queue_limit("48h"),
+            Ok(Some("48h".into())),
+            "no cap bounds the wait"
+        );
+        assert!(queue_limit("soon").is_err());
     }
 
     fn release() -> serde_json::Value {

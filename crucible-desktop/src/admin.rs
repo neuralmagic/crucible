@@ -1525,6 +1525,7 @@ mod tests {
                 &serde_json::json!({"limit": 5, "repo": "a/b"}),
                 3.0,
                 "45m",
+                Some("6h"),
                 Some("sha256:d"),
             )
             .expect("valid");
@@ -1532,7 +1533,7 @@ mod tests {
             body,
             serde_json::json!({"advance_dedupe": true, "enabled": true, "owner": "team:infra",
                 "playbook": "cve", "target_kind": "draft_head",
-                "params": {"limit": "5", "repo": "a/b"}, "max_cost": 3.0, "max_time": "45m",
+                "params": {"limit": "5", "repo": "a/b"}, "max_cost": 3.0, "max_time": "45m", "max_queue": "6h",
                 "cron_expr": "0 6 * * 1", "tz": "America/New_York",
                 "schema_digest": "sha256:d"})
         );
@@ -1544,7 +1545,7 @@ mod tests {
             r#"{"id":"s1","playbook":"report","cron_expr":"0 9 * * *","enabled":false,
                 "next_due_at":null,"last_fired_at":null,"consecutive_failures":0,
                 "owner_principal":"user:wren","target_kind":"adopted","params":{"a":"1"},
-                "max_cost":1.0,"max_time":"10m","advance_dedupe":false,"tz":"UTC",
+                "max_cost":1.0,"max_time":"10m","max_queue":"2h","advance_dedupe":false,"tz":"UTC",
                 "dispatch_target":"wharf","agent_provider":"vertex","agent_model":"m",
                 "cursor":{"from":"result","param":"since","path":null}}"#,
         )
@@ -1558,6 +1559,7 @@ mod tests {
                 2.0,
                 "20m",
                 None,
+                None,
             )
             .expect("valid");
         assert_eq!(body["owner"], "team:infra");
@@ -1568,6 +1570,10 @@ mod tests {
         assert_eq!(body["provider"], "vertex");
         assert_eq!(body["cursor"]["param"], "since");
         assert_eq!(body["target_kind"], "adopted");
+        assert!(
+            body["max_queue"].is_null(),
+            "the form shows the queue limit, so clearing it clears the stored one"
+        );
     }
 
     #[test]
@@ -1594,10 +1600,10 @@ mod tests {
         let params = serde_json::json!({});
         let mut form = ScheduleForm::new("user:me");
         form.cron = TextEdit::new("0 9 * *");
-        assert!(form.body(&target, &params, 1.0, "5m", None).is_err());
+        assert!(form.body(&target, &params, 1.0, "5m", None, None).is_err());
         form.cron = TextEdit::new("0 9 * * *");
         form.tz = TextEdit::new(" ");
-        assert!(form.body(&target, &params, 1.0, "5m", None).is_err());
+        assert!(form.body(&target, &params, 1.0, "5m", None, None).is_err());
     }
 
     #[test]

@@ -491,6 +491,9 @@ export function validateParam(
 export interface LaunchCeilings {
   maxCost: number;
   maxTime: string;
+  /// How long the run may wait for cluster capacity. Blank omits the field, which waits as long as
+  /// it takes.
+  maxQueue?: string;
   schemaDigest: string;
   /// The cluster to dispatch onto. Blank omits the field, which selects the controller's default.
   dispatchTarget?: string;
@@ -529,11 +532,13 @@ export function refreshBody(ceilings: LaunchCeilings): LaunchPlaybookBody {
 
 function bodyOf(params: Record<string, string>, ceilings: LaunchCeilings): LaunchPlaybookBody {
   const target = (ceilings.dispatchTarget ?? '').trim();
+  const queue = (ceilings.maxQueue ?? '').trim();
   return {
     params,
     max_cost: ceilings.maxCost,
     max_time: ceilings.maxTime.trim(),
     schema_digest: ceilings.schemaDigest,
+    ...(queue === '' ? {} : { max_queue: queue }),
     ...(target === '' ? {} : { dispatch_target: target }),
     ...agentPickFields(ceilings.agent),
   };
@@ -607,6 +612,12 @@ export function validateMaxTime(value: string, cap: string | null): string | nul
   return null;
 }
 
+/// The queue limit takes the same grammar as `max_time`, and no cap: blank waits as long as it takes.
+export function validateMaxQueue(value: string): string | null {
+  if (value.trim() === '') return null;
+  return parseMaxTime(value) === null ? 'max_queue takes a duration like 30m or 6h, or stays blank' : null;
+}
+
 /// What the form fires: one launch now, or a schedule that fires it repeatedly. The values and
 /// ceilings are the same document either way.
 export type LaunchMode = 'now' | 'schedule';
@@ -647,6 +658,7 @@ export function scheduleBody(
     max_cost: launch.max_cost,
     max_time: launch.max_time,
     schema_digest: launch.schema_digest,
+    ...(launch.max_queue === undefined ? {} : { max_queue: launch.max_queue }),
     ...(launch.dispatch_target === undefined ? {} : { dispatch_target: launch.dispatch_target }),
     ...agentPickFields(ceilings.agent),
     cron_expr: recurrence.cronExpr.trim(),
@@ -679,6 +691,8 @@ export interface RunSnapshot {
   values: Record<string, string>;
   maxCost: number;
   maxTime: string;
+  /// Blank when the launch waited as long as it took.
+  maxQueue: string;
   agent: AgentPick;
 }
 
@@ -689,6 +703,7 @@ export function runSnapshot(run: {
   params: unknown;
   max_cost: number;
   max_time: string;
+  max_queue?: string | null;
   agent_provider?: string | null;
   agent_model?: string | null;
 }): RunSnapshot {
@@ -702,6 +717,7 @@ export function runSnapshot(run: {
     values,
     maxCost: run.max_cost,
     maxTime: run.max_time,
+    maxQueue: run.max_queue ?? '',
     agent: { provider: run.agent_provider ?? '', model: run.agent_model ?? '' },
   };
 }

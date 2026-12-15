@@ -46,6 +46,8 @@ pub struct PlaybookRunDto {
     pub schema_drifted: bool,
     pub max_cost: f64,
     pub max_time: String,
+    /// How long a run may wait for Kueue to admit its workloads; null is unbounded.
+    pub max_queue: Option<String>,
     /// Whether this run was opted into advancing the schedule dedupe state.
     pub advance_dedupe: bool,
     /// `manual` (a form POST), `deferred` (a one-shot's `fire_at` came due), `schedule` (a
@@ -102,6 +104,7 @@ impl From<PlaybookRun> for PlaybookRunDto {
             schema_drifted,
             max_cost: r.max_cost,
             max_time: r.max_time,
+            max_queue: r.max_queue,
             advance_dedupe: r.advance_dedupe,
             origin: r.origin.as_str().to_string(),
             draft_version: r.draft_version,
@@ -473,6 +476,8 @@ dto! {
         pub schema_digest: String,
         pub max_cost: f64,
         pub max_time: String,
+        /// How long a run may wait for Kueue to admit its workloads; null is unbounded.
+        pub max_queue: Option<String>,
         pub advance_dedupe: bool,
         /// The schedule whose dedupe state the firing may advance; null when none was named.
         pub dedupe_schedule: Option<String>,
@@ -513,6 +518,10 @@ pub(crate) struct CreateOneShotBody {
     params: std::collections::BTreeMap<String, String>,
     max_cost: f64,
     max_time: String,
+    /// How long a run may wait for Kueue to admit its workloads. Absent waits for as long as it
+    /// takes.
+    #[serde(default)]
+    max_queue: Option<String>,
     /// When to fire, as an RFC3339 instant. Any offset is accepted and stored as UTC.
     fire_at: String,
     /// The schema digest the form was rendered against, refused when the pack has moved on.
@@ -592,6 +601,7 @@ pub(crate) async fn create_one_shot(
             params: &body.params,
             max_cost: body.max_cost,
             max_time: &body.max_time,
+            max_queue: body.max_queue.as_deref(),
             schema_digest: body.schema_digest.as_deref(),
         },
     )
@@ -660,6 +670,7 @@ pub(crate) async fn create_one_shot(
                 schema_digest: &authorized.pack.schema_digest,
                 max_cost: authorized.max_cost,
                 max_time: &authorized.max_time,
+                max_queue: authorized.max_queue.as_ref(),
                 advance_dedupe: body.advance_dedupe,
                 enabled: true,
                 created_by: actor,

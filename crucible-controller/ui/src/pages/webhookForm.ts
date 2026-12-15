@@ -24,6 +24,8 @@ export interface WebhookFormState {
   retentionDays: number;
   maxCost: number;
   maxTime: string;
+  /// Blank waits as long as admission takes.
+  maxQueue: string;
   dispatchTarget: string;
 }
 
@@ -46,6 +48,7 @@ export function initialState(specs: readonly ParamFieldSpec[]): WebhookFormState
     retentionDays: 14,
     maxCost: 5,
     maxTime: '30m',
+    maxQueue: '',
     dispatchTarget: '',
   };
 }
@@ -127,6 +130,7 @@ export function createBody(playbook: string, schemaDigest: string, state: Webhoo
     retention_days: state.retentionDays,
     max_cost: state.maxCost,
     max_time: state.maxTime.trim(),
+    max_queue: state.maxQueue.trim() === '' ? null : state.maxQueue.trim(),
     dispatch_target: state.dispatchTarget === '' ? null : state.dispatchTarget,
   };
 }
@@ -194,6 +198,7 @@ export function stateFromWebhook(webhook: WebhookDto, specs: readonly ParamField
     retentionDays: webhook.retention_days,
     maxCost: webhook.max_cost,
     maxTime: webhook.max_time,
+    maxQueue: webhook.max_queue ?? '',
     dispatchTarget: webhook.dispatch_target ?? '',
   };
 }

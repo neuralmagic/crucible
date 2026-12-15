@@ -1702,6 +1702,8 @@ pub struct PlaybookRun {
     #[serde(default)]
     pub max_time: String,
     #[serde(default)]
+    pub max_queue: Option<String>,
+    #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
     pub created_at: String,
@@ -1747,6 +1749,8 @@ pub struct LaunchRecord {
     pub max_cost: f64,
     #[serde(default)]
     pub max_time: String,
+    #[serde(default)]
+    pub max_queue: Option<String>,
     #[serde(default)]
     pub origin: String,
     #[serde(default)]
@@ -1884,6 +1888,8 @@ pub struct Schedule {
     #[serde(default)]
     pub max_time: String,
     #[serde(default)]
+    pub max_queue: Option<String>,
+    #[serde(default)]
     pub advance_dedupe: bool,
     /// The recurring-input cursor, when it declares one.
     #[serde(default)]
@@ -1922,6 +1928,7 @@ impl Schedule {
             "params": params,
             "max_cost": self.max_cost,
             "max_time": self.max_time,
+            "max_queue": self.max_queue,
             "cron_expr": self.cron_expr,
             "tz": self.tz,
             "schema_digest": (!self.schema_digest.is_empty()).then_some(&self.schema_digest),
@@ -2017,6 +2024,8 @@ pub struct Webhook {
     #[serde(default)]
     pub max_time: String,
     #[serde(default)]
+    pub max_queue: Option<String>,
+    #[serde(default)]
     pub dispatch_target: Option<String>,
     /// The header an `hmac_sha256` webhook reads the signature from.
     #[serde(default)]
@@ -2050,6 +2059,7 @@ pub struct WebhookBody {
     pub retention_days: i32,
     pub max_cost: f64,
     pub max_time: String,
+    pub max_queue: Option<String>,
     pub dispatch_target: Option<String>,
 }
 
@@ -2141,6 +2151,8 @@ pub struct LaunchAck {
     pub max_cost: f64,
     #[serde(default)]
     pub max_time: String,
+    #[serde(default)]
+    pub max_queue: Option<String>,
     #[serde(default)]
     pub actor: Option<String>,
     #[serde(default)]
@@ -2306,7 +2318,8 @@ mod tests {
                 "next_due_at":null,"last_fired_at":null,"consecutive_failures":0,
                 "owner_principal":"team:infra","target_kind":"draft_head",
                 "params":{"repo":"owner/repo","limit":5,"dry":true},"schema_digest":"abc",
-                "max_cost":2.5,"max_time":"45m","advance_dedupe":false,"tz":"America/New_York",
+                "max_cost":2.5,"max_time":"45m","max_queue":"6h","advance_dedupe":false,
+                "tz":"America/New_York",
                 "dispatch_target":"wharf","agent_provider":"vertex","agent_model":"m",
                 "cursor":{"from":"result","param":"since","path":null}}"#,
         )
@@ -2316,7 +2329,8 @@ mod tests {
             serde_json::json!({
                 "owner": "team:infra", "playbook": "report", "target_kind": "draft_head",
                 "params": {"repo": "owner/repo", "limit": "5", "dry": "true"},
-                "max_cost": 2.5, "max_time": "45m", "cron_expr": "0 9 * * MON-FRI",
+                "max_cost": 2.5, "max_time": "45m", "max_queue": "6h",
+                "cron_expr": "0 9 * * MON-FRI",
                 "tz": "America/New_York", "schema_digest": "abc", "advance_dedupe": false,
                 "enabled": false, "dispatch_target": "wharf", "provider": "vertex", "model": "m",
                 "cursor": {"from": "result", "param": "since", "path": null},

@@ -139,6 +139,13 @@ pub struct Launch {
     #[arg(long)]
     #[schemars(description = "Wall-clock ceiling, e.g. `30m`, `2h`.")]
     pub max_time: String,
+    /// How long the run may wait for Kueue to admit it, e.g. 6h. Omit to wait as long as it takes.
+    #[arg(long)]
+    #[serde(default)]
+    #[schemars(
+        description = "How long the run may wait for Kueue to admit it, e.g. `6h`. The wait does not count\nagainst `max_time`. Omit to wait as long as it takes."
+    )]
+    pub max_queue: Option<String>,
     /// Cluster to dispatch onto. Omit for the controller's default.
     #[arg(long)]
     #[serde(default)]
@@ -187,6 +194,7 @@ impl Operation for Launch {
             "max_cost": self.max_cost,
             "max_time": self.max_time,
         });
+        put_trimmed(&mut body, "max_queue", self.max_queue.as_deref());
         put_trimmed(
             &mut body,
             "dispatch_target",
@@ -506,6 +514,7 @@ mod tests {
             params: serde_json::json!({}),
             max_cost: 1.0,
             max_time: "5m".into(),
+            max_queue: None,
             dispatch_target: None,
             provider: None,
             model: None,
@@ -518,6 +527,7 @@ mod tests {
             params: serde_json::json!({"topic": "attention sinks"}),
             max_cost: 4.0,
             max_time: "30m".into(),
+            max_queue: None,
             dispatch_target: Some("  ".into()),
             provider: Some("plat-openai".into()),
             model: Some(" gpt-5.6-luna ".into()),

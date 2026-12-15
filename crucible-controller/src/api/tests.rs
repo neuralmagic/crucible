@@ -7773,6 +7773,7 @@ async fn a_valid_launch_adopts_the_issue_the_row_and_the_pack(pool: PgPool) -> R
             "params": {"topic": "attention sinks", "depth": "deep"},
             "max_cost": 3.5,
             "max_time": "30m",
+            "max_queue": "6h",
             "schema_digest": digest,
         }),
     )
@@ -7781,6 +7782,7 @@ async fn a_valid_launch_adopts_the_issue_the_row_and_the_pack(pool: PgPool) -> R
     let key = ack["key"].as_str().expect("key").to_string();
     assert!(key.starts_with("playbook:survey:"), "{key}");
     assert_eq!(ack["max_time"], "30m");
+    assert_eq!(ack["max_queue"], "6h");
     assert_eq!(ack["actor"], "wren");
 
     let issue = crate::issues::store::get_issue(db.pool(), &key)
@@ -7812,6 +7814,7 @@ async fn a_valid_launch_adopts_the_issue_the_row_and_the_pack(pool: PgPool) -> R
     assert_eq!(launch.schema_digest, digest);
     assert!((launch.max_cost - 3.5).abs() < 1e-9);
     assert_eq!(launch.max_time.as_str(), "30m");
+    assert_eq!(launch.max_queue.as_ref().map(|q| q.as_str()), Some("6h"));
 
     // The launch owns a copy of the pack, so a later re-pin of the registry cannot change what
     // this run executes.
@@ -7858,6 +7861,36 @@ async fn ceilings_above_the_admin_caps_are_refused(pool: PgPool) -> Result<()> {
             "a refused ceiling names its own input: {body}"
         );
     }
+    Ok(())
+}
+
+/// `max_queue` is the launcher's alone: no admin cap bounds it, and a malformed one is refused by
+/// name.
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn max_queue_is_uncapped_and_refused_by_name_when_malformed(pool: PgPool) -> Result<()> {
+    let (db, dir) = db_with(pool);
+    let caps = crate::config::PlaybookCaps {
+        max_cost: 5.0,
+        max_time: crate::model::MaxTime::parse("1h").expect("duration"),
+    };
+    let app = app_with_playbook_caps(db, vec!["wren".to_string()], caps);
+    register_survey(&app, dir.path(), LAUNCH_WORKFLOW).await;
+    let launch = |max_queue: &str| {
+        serde_json::json!({
+            "params": {"topic": "attention sinks", "depth": "deep"},
+            "max_cost": 3.0,
+            "max_time": "30m",
+            "max_queue": max_queue,
+        })
+    };
+
+    let (status, body) = post_launch(&app, "survey", launch("forever")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["fields"][0]["field"], "max_queue", "{body}");
+
+    let (status, ack) = post_launch(&app, "survey", launch("48h")).await;
+    assert_eq!(status, StatusCode::CREATED, "{ack}");
+    assert_eq!(ack["max_queue"], "48h");
     Ok(())
 }
 
@@ -8614,6 +8647,7 @@ async fn a_launch_cannot_advance_another_playbooks_cursor(pool: PgPool) -> Resul
                     schema_digest: "sha256:other",
                     max_cost: 1.0,
                     max_time: &max_time,
+                    max_queue: None,
                     advance_dedupe: true,
                     enabled: true,
                     created_by: Some("wren"),

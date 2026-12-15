@@ -1505,6 +1505,10 @@ pub(crate) struct LaunchDraftBody {
     params: std::collections::BTreeMap<String, String>,
     max_cost: f64,
     max_time: String,
+    /// How long the run may wait for Kueue to admit its workloads. Absent waits for as long as it
+    /// takes.
+    #[serde(default)]
+    max_queue: Option<String>,
     /// The schema digest the form was rendered against. A save that landed since is a 409.
     #[serde(default)]
     schema_digest: Option<String>,
@@ -1616,6 +1620,7 @@ pub(crate) async fn launch_playbook_draft(
             params: &body.params,
             max_cost: body.max_cost,
             max_time: &body.max_time,
+            max_queue: body.max_queue.as_deref(),
             schema_digest: body.schema_digest.as_deref(),
         },
         match uploader.as_deref() {
@@ -1630,6 +1635,7 @@ pub(crate) async fn launch_playbook_draft(
     };
     let head = authorized.pack;
     let max_time = authorized.max_time;
+    let max_queue = authorized.max_queue;
     let saver = match crate::playbooks::api::saver::resolve_saver(
         &state,
         &caller,
@@ -1684,6 +1690,7 @@ pub(crate) async fn launch_playbook_draft(
         schema_digest: &head.schema_digest,
         max_cost: body.max_cost,
         max_time: &max_time,
+        max_queue: max_queue.as_ref(),
         advance_dedupe: false,
         dedupe_schedule: None,
         origin: crate::model::LaunchOrigin::Draft,
@@ -1808,6 +1815,7 @@ pub(crate) async fn launch_playbook_draft(
             schema_digest: head.schema_digest,
             max_cost: body.max_cost,
             max_time: max_time.as_str().to_string(),
+            max_queue: max_queue.map(|q| q.as_str().to_string()),
             advance_dedupe: false,
             dedupe_schedule: None,
             dispatch_target,

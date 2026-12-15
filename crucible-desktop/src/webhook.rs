@@ -39,6 +39,8 @@ pub struct WebhookForm {
     pub retention: TextEdit,
     pub cost: TextEdit,
     pub time: TextEdit,
+    /// How long a launch may wait for cluster capacity, or blank for no limit.
+    pub queue: TextEdit,
     /// The dispatch target, or blank for the controller's default.
     pub target: TextEdit,
     /// A sample delivery body and its `Name: value` headers, for the preview.
@@ -66,6 +68,7 @@ impl WebhookForm {
             retention: TextEdit::new("14"),
             cost: TextEdit::new("5"),
             time: TextEdit::new("30m"),
+            queue: TextEdit::new(""),
             target: TextEdit::new(""),
             sample: TextEdit::new("{}"),
             headers: TextEdit::new(""),
@@ -91,6 +94,7 @@ impl WebhookForm {
             retention: TextEdit::new(hook.retention_days.to_string()),
             cost: TextEdit::new(format!("{}", hook.max_cost)),
             time: TextEdit::new(&hook.max_time),
+            queue: TextEdit::new(hook.max_queue.as_deref().unwrap_or_default()),
             target: TextEdit::new(hook.dispatch_target.as_deref().unwrap_or_default()),
             stored: (hook.derive.clone(), hook.params.clone()),
             ..WebhookForm::new(&hook.playbook)
@@ -195,6 +199,7 @@ impl WebhookForm {
         if crate::form::minutes(max_time).is_none() {
             return Err("Max time is a duration such as 30m or 2h".into());
         }
+        let max_queue = crate::form::queue_limit(&self.queue.text)?;
         let mut derive = BTreeMap::new();
         let mut params = BTreeMap::new();
         for choice in &self.choices {
@@ -220,6 +225,7 @@ impl WebhookForm {
             retention_days: whole(&self.retention, "Retention days", 1)?,
             max_cost,
             max_time: max_time.to_string(),
+            max_queue,
             dispatch_target: (!target.is_empty()).then(|| target.to_string()),
         })
     }
@@ -331,6 +337,10 @@ mod tests {
             (body.max_time.as_str(), body.dispatch_target),
             ("30m", None)
         );
+        assert_eq!(
+            body.max_queue, None,
+            "a new webhook waits as long as it takes"
+        );
 
         form.lay_out("triage", &[field("only", "x")]);
         assert_eq!(
@@ -370,6 +380,7 @@ mod tests {
             retention_days: 7,
             max_cost: 3.0,
             max_time: "25m".into(),
+            max_queue: Some("2h".into()),
             dispatch_target: Some("waldorf".into()),
             filter: Some("headers[\"x-github-event\"] == \"issues\"".into()),
             dedupe: Some("string(body.issue.id)".into()),
@@ -408,6 +419,7 @@ mod tests {
             (3, 7, 3.0)
         );
         assert_eq!(body.dispatch_target.as_deref(), Some("waldorf"));
+        assert_eq!(body.max_queue.as_deref(), Some("2h"));
 
         form.apply(&github());
         assert_eq!(form.verifier, WebhookVerifier::PathToken);

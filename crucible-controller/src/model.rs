@@ -514,12 +514,16 @@ impl MaxTime {
     /// Parse a duration string, mirroring the engine's grammar. `Err` carries the launcher-facing
     /// message.
     pub fn parse(raw: &str) -> Result<Self, String> {
+        Self::parse_as("max_time", raw)
+    }
+
+    fn parse_as(field: &str, raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         let split = trimmed
             .find(|c: char| c.is_ascii_alphabetic())
             .unwrap_or(trimmed.len());
         let (digits, unit) = trimmed.split_at(split);
-        let bad = || format!("max_time {raw:?} is not a duration (try `90s`, `30m`, `2h`)");
+        let bad = || format!("{field} {raw:?} is not a duration (try `90s`, `30m`, `2h`)");
         let n: u64 = digits.parse().map_err(|_| bad())?;
         let per_unit = match unit {
             "" | "s" | "sec" => 1,
@@ -529,7 +533,7 @@ impl MaxTime {
         };
         let secs = n.checked_mul(per_unit).ok_or_else(bad)?;
         if secs == 0 {
-            return Err("max_time must be greater than zero".to_string());
+            return Err(format!("{field} must be greater than zero"));
         }
         Ok(MaxTime {
             raw: trimmed.to_string(),
@@ -563,6 +567,31 @@ impl MaxTime {
 impl std::fmt::Display for MaxTime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.raw)
+    }
+}
+
+/// How long one playbook run may wait for Kueue to admit its workloads, in [`MaxTime`]'s
+/// grammar. A launch without one waits for as long as it takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaxQueue(MaxTime);
+
+impl MaxQueue {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        MaxTime::parse_as("max_queue", raw).map(MaxQueue)
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub fn secs(&self) -> u64 {
+        self.0.secs()
+    }
+}
+
+impl std::fmt::Display for MaxQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
     }
 }
 

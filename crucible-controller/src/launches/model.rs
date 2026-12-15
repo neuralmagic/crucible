@@ -22,6 +22,7 @@ pub(crate) struct NewPlaybookLaunch<'a> {
     pub schema_digest: &'a str,
     pub max_cost: f64,
     pub max_time: &'a crate::model::MaxTime,
+    pub max_queue: Option<&'a crate::model::MaxQueue>,
     /// Whether this run may move the schedule dedupe state (the cursor, the seen-set) forward.
     pub advance_dedupe: bool,
     /// The schedule whose cursor this run may advance. `None` moves nothing, which is what makes
@@ -86,6 +87,7 @@ pub(crate) struct PlaybookLaunch {
     pub schema_digest: String,
     pub max_cost: f64,
     pub max_time: crate::model::MaxTime,
+    pub max_queue: Option<crate::model::MaxQueue>,
     /// Who launched it and the groups their claims carried, as the launch was authorized. A
     /// dispatch happens long after that session is gone, so the ownership check at launch reads
     /// these rather than a live claim.
@@ -346,6 +348,7 @@ pub(crate) struct PlaybookRun {
     pub current_schema_digest: Option<String>,
     pub max_cost: f64,
     pub max_time: String,
+    pub max_queue: Option<String>,
     pub advance_dedupe: bool,
     pub origin: LaunchOrigin,
     /// The draft version this launch froze; `None` when `playbook` names a registered pack.

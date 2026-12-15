@@ -75,6 +75,9 @@ pub(crate) fn launch_view(launch: Option<&PlaybookLaunch>, p: &Paint) -> El {
                 record.origin.clone()
             },
         );
+    if let Some(queue) = &record.max_queue {
+        how = how.item_mono("max queue", queue.clone());
+    }
     if let Some(version) = record.draft_version {
         how = how.item_mono("draft", format!("version {version}"));
     }

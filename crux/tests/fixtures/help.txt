@@ -529,6 +529,9 @@ Options:
       --max-time <MAX_TIME>
           Wall-clock ceiling, e.g. 30m, 2h
 
+      --max-queue <MAX_QUEUE>
+          How long the run may wait for Kueue to admit it, e.g. 6h. Omit to wait as long as it takes
+
       --dispatch-target <DISPATCH_TARGET>
           Cluster to dispatch onto. Omit for the controller's default
 
@@ -576,6 +579,8 @@ Options:
           controller's static token, which authenticates as nobody [env: CONTROLLER_API_TOKEN]
       --max-time <MAX_TIME>
           Wall-clock ceiling, e.g. 30m, 2h
+      --max-queue <MAX_QUEUE>
+          How long the run may wait for Kueue to admit it, e.g. 6h. Omit to wait as long as it takes
       --dispatch-target <DISPATCH_TARGET>
           Cluster to dispatch onto. Omit for the controller's default
       --provider <PROVIDER>
@@ -900,6 +905,10 @@ Options:
       --max-time <MAX_TIME>
           Wall-clock ceiling for each firing, e.g. 30m, 2h
 
+      --max-queue <MAX_QUEUE>
+          How long each firing may wait for Kueue admission, e.g. 6h. Omit to wait as long as it
+          takes
+
       --cron-expr <CRON_EXPR>
           Five-field cron expression, e.g. '0 6 * * MON-FRI'
 
@@ -947,6 +956,9 @@ Options:
           controller's static token, which authenticates as nobody [env: CONTROLLER_API_TOKEN]
       --max-time <MAX_TIME>
           Wall-clock ceiling for each firing, e.g. 30m, 2h
+      --max-queue <MAX_QUEUE>
+          How long each firing may wait for Kueue admission, e.g. 6h. Omit to wait as long as it
+          takes
       --cron-expr <CRON_EXPR>
           Five-field cron expression, e.g. '0 6 * * MON-FRI'
       --tz <TZ>
@@ -4113,6 +4125,9 @@ Options:
       --max-time <MAX_TIME>
           Wall-clock ceiling, e.g. 30m, 2h
 
+      --max-queue <MAX_QUEUE>
+          How long the run may wait for Kueue to admit it, e.g. 6h. Omit to wait as long as it takes
+
       --schema-digest <SCHEMA_DIGEST>
           The schema digest these values were filled against (see `draft-preview`). A save that
           landed since is refused instead of launched
@@ -4164,6 +4179,8 @@ Options:
           controller's static token, which authenticates as nobody [env: CONTROLLER_API_TOKEN]
       --max-time <MAX_TIME>
           Wall-clock ceiling, e.g. 30m, 2h
+      --max-queue <MAX_QUEUE>
+          How long the run may wait for Kueue to admit it, e.g. 6h. Omit to wait as long as it takes
       --schema-digest <SCHEMA_DIGEST>
           The schema digest these values were filled against (see `draft-preview`). A save that
           landed since is refused instead of launched

@@ -189,14 +189,16 @@ export function isDirty(state: StudioState): boolean {
 export function draftLaunchBody(
   specs: readonly ParamFieldSpec[],
   values: Readonly<Record<string, string>>,
-  ceilings: { maxCost: number; maxTime: string; schemaDigest: string | null },
+  ceilings: { maxCost: number; maxTime: string; maxQueue?: string; schemaDigest: string | null },
   agent: AgentPick
 ): LaunchDraftBody {
   const params = trimmedParams(specs, values);
+  const queue = (ceilings.maxQueue ?? '').trim();
   return {
     params,
     max_cost: ceilings.maxCost,
     max_time: ceilings.maxTime.trim(),
+    ...(queue === '' ? {} : { max_queue: queue }),
     schema_digest: ceilings.schemaDigest ?? undefined,
     ...agentPickFields(agent),
   };
@@ -206,12 +208,15 @@ export function draftLaunchBody(
 export function draftRefreshBody(ceilings: {
   maxCost: number;
   maxTime: string;
+  maxQueue?: string;
   schemaDigest: string | null;
 }): LaunchDraftBody {
+  const queue = (ceilings.maxQueue ?? '').trim();
   return {
     params: { [CHOICES_REFRESH]: 'true' },
     max_cost: ceilings.maxCost,
     max_time: ceilings.maxTime.trim(),
+    ...(queue === '' ? {} : { max_queue: queue }),
     schema_digest: ceilings.schemaDigest ?? undefined,
   };
 }

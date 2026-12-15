@@ -253,6 +253,8 @@ pub struct Launcher {
     pub typing: std::collections::BTreeSet<usize>,
     pub cost: TextEdit,
     pub time: TextEdit,
+    /// How long the run may wait for Kueue admission; empty is unbounded.
+    pub queue: TextEdit,
     /// Where it runs: the dispatch target, and the agent's provider and model.
     pub runs_on: runs_on::RunsOnForm,
     /// The admin caps: dollars and a duration.

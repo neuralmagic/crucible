@@ -2750,6 +2750,7 @@ mod tests {
             retention_days: 7,
             max_cost: 3.0,
             max_time: "25m".into(),
+            max_queue: Some("2h".into()),
             dispatch_target: None,
         };
         let created = client.create_webhook(&body).await.expect("create");
@@ -2781,7 +2782,7 @@ mod tests {
             "filter": "body.action == \"opened\"", "dedupe": "string(body.issue.id)",
             "derive": { "repo": "body.repository.full_name" }, "params": { "limit": "1" },
             "max_launches_per_hour": 3, "retention_days": 7, "max_cost": 3.0,
-            "max_time": "25m", "dispatch_target": null,
+            "max_time": "25m", "max_queue": "2h", "dispatch_target": null,
         });
         let transform = serde_json::json!({
             "filter": "body.action == \"opened\"", "dedupe": "string(body.issue.id)",

@@ -34,6 +34,7 @@ function detail(over: Partial<LaunchDetail> = {}, launch: Partial<LaunchDetail['
       schema_drifted: false,
       max_cost: 12,
       max_time: '2h',
+      max_queue: null,
       advance_dedupe: false,
       origin: 'manual',
       draft_version: null,
@@ -260,11 +261,12 @@ describe('rerun', () => {
   });
 
   it('launches with the parent launch\'s own values and ceilings', () => {
-    const { launch } = detail({}, { max_cost: 3, max_time: '45m' });
+    const { launch } = detail({}, { max_cost: 3, max_time: '45m', max_queue: '6h' });
     expect(rerunLaunchBody(launch, 'RUN-0412', ['fix'])).toEqual({
       params: {},
       max_cost: 3,
       max_time: '45m',
+      max_queue: '6h',
       rerun: { of: 'RUN-0412', from: ['fix'] },
     });
   });

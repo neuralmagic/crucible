@@ -41,6 +41,7 @@ pub fn launch_body(
     params: Value,
     max_cost: f64,
     max_time: &str,
+    max_queue: Option<&str>,
     digest: Option<&str>,
     rerun: Option<&Rerun>,
 ) -> Value {
@@ -64,6 +65,9 @@ pub fn launch_body(
         "max_cost": max_cost,
         "max_time": max_time,
     });
+    if let Some(max_queue) = max_queue {
+        body["max_queue"] = Value::String(max_queue.to_string());
+    }
     if let Some(digest) = digest.filter(|_| target.branch().is_some()) {
         body["schema_digest"] = Value::String(digest.to_string());
     }
@@ -561,6 +565,7 @@ mod tests {
             json!({"repo": "a/b", "limit": 2, "deep": true}),
             3.0,
             "20m",
+            Some("6h"),
             Some("sha256:cc"),
             None,
         );
@@ -570,6 +575,7 @@ mod tests {
                 "params": {"repo": "a/b", "limit": "2", "deep": "true"},
                 "max_cost": 3.0,
                 "max_time": "20m",
+                "max_queue": "6h",
                 "schema_digest": "sha256:cc",
                 "branch": "main",
             })
@@ -586,6 +592,7 @@ mod tests {
             json!({"limit": 2}),
             3.0,
             "20m",
+            None,
             Some("sha256:cc"),
             None,
         );
@@ -602,6 +609,7 @@ mod tests {
             ask.params.clone(),
             3.0,
             "20m",
+            None,
             Some("ignored for a registered playbook"),
             Some(&ask),
         );

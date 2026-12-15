@@ -28,6 +28,11 @@ pub struct ScheduleCreate {
     pub max_cost: f64,
     #[arg(long, help = "Wall-clock ceiling for each firing, e.g. 30m, 2h")]
     pub max_time: String,
+    #[arg(
+        long,
+        help = "How long each firing may wait for Kueue admission, e.g. 6h. Omit to wait as long as it takes"
+    )]
+    pub max_queue: Option<String>,
     #[arg(long, help = "Five-field cron expression, e.g. '0 6 * * MON-FRI'")]
     pub cron_expr: String,
     #[arg(
@@ -68,6 +73,7 @@ impl Operation for ScheduleCreate {
             "cron_expr": self.cron_expr,
             "tz": self.tz,
         });
+        put_trimmed(&mut body, "max_queue", self.max_queue.as_deref());
         put_trimmed(
             &mut body,
             "dispatch_target",

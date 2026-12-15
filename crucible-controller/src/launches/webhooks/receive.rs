@@ -211,6 +211,7 @@ mod tests {
                     schema_digest: "sha256:schema",
                     max_cost: 5.0,
                     max_time: &max_time,
+                    max_queue: None,
                     advance_dedupe: false,
                     enabled: true,
                     created_by: Some("tms"),

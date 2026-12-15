@@ -365,6 +365,13 @@ fn bounds(form: &WebhookForm, p: &Paint) -> El {
             NARROW,
         ))
         .child(small(
+            "Max queue",
+            "webhook-queue",
+            &form.queue,
+            |form| &mut form.queue,
+            NARROW,
+        ))
+        .child(small(
             "Retention days",
             "webhook-retention",
             &form.retention,

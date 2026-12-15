@@ -344,7 +344,7 @@ describe('draftLaunchBody', () => {
     { name: 'topic', valueType: 'string', required: true, defaultValue: null, pattern: null, description: null, multiline: false, choices: null, enabledBy: null, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null },
     { name: 'depth', valueType: 'string', required: false, defaultValue: null, pattern: null, description: null, multiline: false, choices: null, enabledBy: null, choicesFrom: null, choicesSnapshot: null, allowOther: false, placeholderFrom: null, placeholderSnapshot: null, confirmFrom: null, confirmSnapshot: null },
   ];
-  const ceilings = { maxCost: 2.5, maxTime: ' 30m ', schemaDigest: 'sha256:bb' };
+  const ceilings = { maxCost: 2.5, maxTime: ' 30m ', maxQueue: ' 6h ', schemaDigest: 'sha256:bb' };
 
   it('trims the values, drops a blank optional, and sends a blank required', () => {
     const body = draftLaunchBody(specs, { topic: ' attention ', depth: '  ' }, ceilings, NO_AGENT_PICK);
@@ -352,6 +352,7 @@ describe('draftLaunchBody', () => {
       params: { topic: 'attention' },
       max_cost: 2.5,
       max_time: '30m',
+      max_queue: '6h',
       schema_digest: 'sha256:bb',
     });
     expect(draftLaunchBody(specs, {}, ceilings, NO_AGENT_PICK).params).toEqual({ topic: '' });
