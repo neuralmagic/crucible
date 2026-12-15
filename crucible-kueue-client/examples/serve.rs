@@ -1,7 +1,7 @@
 //! Serves the test crucible-kueue for clients in other languages: prints one JSON line with its
 //! URL and a task token, then runs until stdin closes.
 
-#[path = "../tests/common/mod.rs"]
+#[path = "../tests/it/common/mod.rs"]
 mod common;
 
 fn main() {
