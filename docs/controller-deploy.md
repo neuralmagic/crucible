@@ -519,7 +519,9 @@ needs no credential (`http://host.openshell.internal:8853/git/<owner>/<repo>.git
 
 The credential goes only as far as the run's `[outputs.draft-pr]` bound allows, a personal access
 token included, however much more its owner could reach: reads of a bound or
-public repository; pushes, and opening a pull request (spending the bound's count), on a bound one;
+public repository; pushes, git data writes (blobs, trees, commits and branch refs, which GitHub
+signs when the token is a GitHub App's), and opening a pull request (spending the bound's count),
+on a bound one;
 labels, reviewers and edits on pull requests the run opened. GraphQL is parsed and scoped field by
 field the same way. A task's request carrying a credential of its own, such as the engine's own
 clone or publish push, is relayed with it untouched, and one carrying none that the bound does not
