@@ -5,10 +5,8 @@ use std::time::Duration;
 use reqwest::blocking::{Client as BlockingClient, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 
-/// Default per-request timeout for controller RPCs.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Return `name` from the process environment when set and non-empty.
 pub fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
@@ -32,7 +30,6 @@ impl std::fmt::Debug for RunEndpoint {
 }
 
 impl RunEndpoint {
-    /// Present only when the controller injected its URL, the run's id, and the pod token.
     pub fn from_env() -> Option<Self> {
         Some(Self::new(
             non_empty_env(crucible_contract::ENV_CONTROLLER_URL)?,
@@ -61,12 +58,10 @@ impl RunEndpoint {
         &self.token
     }
 
-    /// Build `<base><path>` where `path` starts with `/`.
     pub fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
     }
 
-    /// Build `<base>/api/runs/<escaped-run><suffix>`.
     pub fn run_url(&self, suffix: &str) -> String {
         format!(
             "{}/api/runs/{}{suffix}",
@@ -100,7 +95,6 @@ impl std::fmt::Debug for RunClient {
 }
 
 impl RunClient {
-    /// Present only when the run-pod env vars are set and the HTTP client builds.
     pub fn from_env(timeout: Duration) -> Option<Self> {
         RunEndpoint::from_env()?.blocking_client(timeout).ok()
     }
@@ -126,7 +120,6 @@ impl RunClient {
         self.client.put(url).bearer_auth(self.endpoint.token())
     }
 
-    /// Return the response when 2xx, else a concise error naming the HTTP status and trimmed body.
     pub fn checked(resp: reqwest::Result<Response>) -> Result<Response, String> {
         let resp = resp.map_err(|e| e.to_string())?;
         let status = resp.status();
@@ -137,7 +130,6 @@ impl RunClient {
         Err(format!("HTTP {status}: {}", body.trim()))
     }
 
-    /// Check the response status and decode its JSON body, naming `what` on decode failure.
     pub fn json<T: DeserializeOwned>(
         resp: reqwest::Result<Response>,
         what: &str,

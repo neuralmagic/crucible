@@ -157,9 +157,9 @@ pub fn running(launch: &crux::dto::PlaybookRun, now: i64) -> Running {
         key: launch.key.clone(),
         playbook: launch.playbook.clone(),
         cost: launch.cost_usd.unwrap_or_default(),
-        cap: launch.max_cost,
+        cap: launch.bounds.max_cost,
         elapsed: (now - landed).max(0),
-        max: crate::form::minutes(&launch.max_time).map(|m| m as i64 * 60),
+        max: crate::form::minutes(&launch.bounds.max_time).map(|m| m as i64 * 60),
     }
 }
 

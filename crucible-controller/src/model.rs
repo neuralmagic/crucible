@@ -573,8 +573,6 @@ pub struct LaunchBounds {
     pub max_time: MaxTime,
 }
 
-/// Wire shape for [`LaunchBounds`], flattened onto launch request and response DTOs so adding a
-/// ceiling updates one type instead of every launch surface.
 #[derive(
     Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, utoipa::ToSchema, sqlx::FromRow,
 )]
