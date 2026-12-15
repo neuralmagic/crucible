@@ -4,6 +4,7 @@
 
 pub mod command_judge;
 pub mod command_world;
+pub mod controller;
 pub mod crucible;
 pub mod deadline;
 pub mod deploy;
