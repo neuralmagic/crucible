@@ -4,7 +4,8 @@ name: Desktop
 # ci.yml never builds it) on macOS and Fedora, and assemble its .app bundle and RPM. Runs only when the app, the crates it
 # builds from (crux, crucible-contract, crucible-lsp, crucible-view, and the root Cargo.toml whose
 # workspace dependencies they inherit), the example packs its view tests load, or this
-# workflow change: macOS runner minutes are billed.
+# workflow change: macOS runner minutes are billed. The release bundle and RPM build on main, and
+# on a pull request only when it changes the app or this workflow.
 on:
   push:
     branches: [main]
@@ -48,6 +49,29 @@ env:
   CARGO_NET_RETRY: "10"
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      package: ${{ steps.pick.outputs.package }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            echo "package=true" >>"$GITHUB_OUTPUT"
+          elif gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" \
+              --jq '.files[] | .filename, (.previous_filename // empty)' >"$RUNNER_TEMP/changed" &&
+            [ "$(wc -l <"$RUNNER_TEMP/changed")" -lt 300 ] &&
+            ! grep -qE '^(crucible-desktop/|\.github/workflows/desktop\.yml$)' "$RUNNER_TEMP/changed"; then
+            echo "package=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "package=true" >>"$GITHUB_OUTPUT"
+          fi
+
   check:
     runs-on: macos-latest
     steps:
@@ -108,6 +132,8 @@ jobs:
   # The release bundle, built the way the release workflow builds it, so a change that breaks the
   # bundle fails here rather than on a tag.
   bundle:
+    needs: changes
+    if: needs.changes.outputs.package == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -170,6 +196,7 @@ jobs:
   # The app on Fedora: clippy, the tests (the instance hand-off on a session bus), a headless
   # render through Mesa's software Vulkan, and the RPM, installed and started.
   linux:
+    needs: changes
     runs-on: ubuntu-latest
     container: registry.fedoraproject.org/fedora:45
     steps:
@@ -219,6 +246,7 @@ jobs:
           test -s /tmp/local.png
 
       - name: RPM
+        if: needs.changes.outputs.package == 'true'
         env:
           SQLX_OFFLINE: "true"
         run: |
@@ -234,6 +262,7 @@ jobs:
           test -s /usr/share/licenses/crucible-playbooks/THIRD-PARTY-NOTICES
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.0
+        if: needs.changes.outputs.package == 'true'
         with:
           name: crucible-playbooks-rpm
           path: crucible-desktop/target/linux/*.rpm
