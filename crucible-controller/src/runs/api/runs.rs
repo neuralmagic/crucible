@@ -238,7 +238,7 @@ pub(crate) async fn get_run_graph(
         Some(plan) => (plan.plan_version, plan.graph_json, results),
         None => {
             let live = crate::runs::task_evidence::run_session(
-                state.db.pool(),
+                state.db.blobs(),
                 &state.scratch_dir,
                 &run_id,
             )
@@ -297,7 +297,7 @@ pub(crate) async fn get_run_graph(
     let session = match read {
         true if cached_session.is_some() => cached_session,
         true => {
-            crate::runs::task_evidence::run_session(state.db.pool(), &state.scratch_dir, &run_id)
+            crate::runs::task_evidence::run_session(state.db.blobs(), &state.scratch_dir, &run_id)
                 .await?
         }
         false => None,
@@ -754,7 +754,7 @@ pub(crate) async fn get_artifact(
     crate::runs::artifacts::serve_artifact(
         state.db.metrics(),
         Some(&state.contracts),
-        state.db.pool(),
+        state.db.blobs(),
         run.session_uri.as_deref(),
         &run_id,
         &path,
