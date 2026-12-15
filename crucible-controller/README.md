@@ -58,13 +58,13 @@ SQLX_OFFLINE=true cargo test -p crucible-controller
 
 ### The Vault suite
 
-`tests/vault_e2e.rs` drives the Vault client against a real server — no mocks. It uses the one at
+`tests/it/vault_e2e.rs` drives the Vault client against a real server — no mocks. It uses the one at
 `VAULT_ADDR`/`VAULT_TOKEN` when both are set (how CI runs it), and otherwise spawns a
 `vault server -dev` per test from the `vault` binary on PATH:
 
 ```sh
 brew install hashicorp/tap/vault    # or any 1.x/2.x release on PATH
-SQLX_OFFLINE=true cargo test -p crucible-controller --test vault_e2e
+SQLX_OFFLINE=true cargo test -p crucible-controller --test it vault_e2e::
 ```
 
 Without the binary, `just dev-vault` runs one in docker instead (a `crucible-test-vault` container
@@ -74,7 +74,7 @@ on 58200, provisioned with the KV v2 mount and a fixed AppRole, idempotent on re
 ```sh
 just dev-vault
 export VAULT_ADDR=http://127.0.0.1:58200 VAULT_TOKEN=crucible-dev-root
-SQLX_OFFLINE=true cargo test -p crucible-controller --test vault_e2e
+SQLX_OFFLINE=true cargo test -p crucible-controller --test it vault_e2e::
 ```
 
 With neither a server nor a binary the tests print `SKIP` and pass. Set

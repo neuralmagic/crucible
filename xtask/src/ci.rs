@@ -92,7 +92,7 @@ const KIND_E2E: Paths = Paths {
     prefixes: &["e2e/kind/", "scripts/kind-e2e/", "examples/schema-repair/"],
 };
 
-/// Trees crucible-lsp/tests/packs.rs walks by joining path components.
+/// Trees crucible-lsp/tests/it/packs.rs walks by joining path components.
 const PACK_TREES: Paths = Paths {
     files: &[],
     prefixes: &["examples/", "e2e/"],
@@ -136,7 +136,7 @@ const VAULT: Paths = Paths {
     files: &[
         "crucible-controller/Cargo.toml",
         "crucible-controller/src/lib.rs",
-        "crucible-controller/tests/vault_e2e.rs",
+        "crucible-controller/tests/it/vault_e2e.rs",
         "crucible-controller/src/issues/reconcile/tests.rs",
         "crucible-controller/src/runs/workpod/gateway.rs",
         "crucible-controller/src/runs/workpod/tests.rs",
