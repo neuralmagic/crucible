@@ -60,8 +60,8 @@ pub struct WebhookDto {
     pub filter: String,
     pub dedupe: String,
     pub schema_digest: String,
-    pub max_cost: f64,
-    pub max_time: String,
+    #[serde(flatten)]
+    pub bounds: crate::model::LaunchBoundsWire,
     /// `path_token` or `hmac_sha256`.
     pub verifier: String,
     /// The header an `hmac_sha256` signature is in.
@@ -103,8 +103,7 @@ impl From<Webhook> for WebhookDto {
             filter: w.filter,
             dedupe: w.dedupe,
             schema_digest: c.schema_digest,
-            max_cost: c.max_cost,
-            max_time: c.max_time,
+            bounds: c.bounds,
             verifier: w.verifier.as_str().to_string(),
             header: w.header,
             max_launches_per_hour: w.max_launches_per_hour,
@@ -209,8 +208,8 @@ pub(crate) struct WebhookBody {
     max_launches_per_hour: i32,
     #[serde(default = "default_retention")]
     retention_days: i32,
-    max_cost: f64,
-    max_time: String,
+    #[serde(flatten)]
+    bounds: crate::model::LaunchBoundsWire,
     /// The schema digest the form was rendered against, refused when the pack has moved on.
     #[serde(default)]
     schema_digest: Option<String>,
@@ -431,13 +430,12 @@ async fn authorize_webhook(
         crate::authz::action::Verb::Read,
     )
     .await?;
-    let (schema, max_time) = admit_pack(
+    let (schema, bounds) = admit_pack(
         state,
         pack.target(),
         LaunchRequest {
             params: &body.params,
-            max_cost: body.max_cost,
-            max_time: &body.max_time,
+            bounds: &body.bounds,
             schema_digest: body.schema_digest.as_deref(),
         },
     )
@@ -467,8 +465,7 @@ async fn authorize_webhook(
                 choice_snapshots: serde_json::json!({}),
                 pack,
                 params,
-                max_cost: body.max_cost,
-                max_time,
+                bounds,
                 files: Vec::new(),
             },
             verifier,
@@ -492,8 +489,7 @@ fn new_webhook<'a>(
             eligible_draft_version: None,
             params: &authorized.launch.params,
             schema_digest: &authorized.launch.pack.schema_digest,
-            max_cost: authorized.launch.max_cost,
-            max_time: &authorized.launch.max_time,
+            bounds: &authorized.launch.bounds,
             advance_dedupe: false,
             enabled: body.enabled,
             created_by: saver.actor.as_deref(),

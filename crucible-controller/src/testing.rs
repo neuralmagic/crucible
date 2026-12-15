@@ -255,8 +255,10 @@ pub(crate) async fn launch_playbook(
             title: "survey",
             params: &params,
             schema_digest: "sha256:schema",
-            max_cost: 1.0,
-            max_time: &max_time,
+            bounds: &crate::model::LaunchBounds {
+                max_cost: 1.0,
+                max_time: max_time.clone(),
+            },
             advance_dedupe: false,
             dedupe_schedule: None,
             origin: crate::model::LaunchOrigin::Manual,

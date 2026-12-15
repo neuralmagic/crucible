@@ -1,4 +1,10 @@
 import type { components } from '../api/schema';
+import {
+  launchBoundsFromWire,
+  launchBoundsWire,
+  type LaunchBounds,
+  type LaunchBoundsWire,
+} from './launchBounds';
 import { isRecord } from '../json';
 import { agentPickFields, type AgentPick } from './agentPick';
 
@@ -488,9 +494,7 @@ export function validateParam(
   return re.test(trimmed) ? null : `${spec.name} must match ${spec.pattern}`;
 }
 
-export interface LaunchCeilings {
-  maxCost: number;
-  maxTime: string;
+export interface LaunchCeilings extends LaunchBounds {
   schemaDigest: string;
   /// The cluster to dispatch onto. Blank omits the field, which selects the controller's default.
   dispatchTarget?: string;
@@ -531,8 +535,7 @@ function bodyOf(params: Record<string, string>, ceilings: LaunchCeilings): Launc
   const target = (ceilings.dispatchTarget ?? '').trim();
   return {
     params,
-    max_cost: ceilings.maxCost,
-    max_time: ceilings.maxTime.trim(),
+    ...launchBoundsWire(ceilings),
     schema_digest: ceilings.schemaDigest,
     ...(target === '' ? {} : { dispatch_target: target }),
     ...agentPickFields(ceilings.agent),
@@ -644,8 +647,7 @@ export function scheduleBody(
   return {
     playbook: recurrence.playbook,
     params: launch.params,
-    max_cost: launch.max_cost,
-    max_time: launch.max_time,
+    ...launchBoundsWire(ceilings),
     schema_digest: launch.schema_digest,
     ...(launch.dispatch_target === undefined ? {} : { dispatch_target: launch.dispatch_target }),
     ...agentPickFields(ceilings.agent),
@@ -675,23 +677,21 @@ export function browserTimeZone(): string {
 }
 
 /// A launch's frozen authorization, as form state.
-export interface RunSnapshot {
+export interface RunSnapshot extends LaunchBounds {
   values: Record<string, string>;
-  maxCost: number;
-  maxTime: string;
   agent: AgentPick;
 }
 
 /// Read a relaunch's prefill out of a launch row. `params` is opaque JSONB on the wire, so string
 /// values are narrowed out of it and anything else is dropped rather than stringified into an
 /// input the relaunch would then post back as a value nobody wrote.
-export function runSnapshot(run: {
-  params: unknown;
-  max_cost: number;
-  max_time: string;
-  agent_provider?: string | null;
-  agent_model?: string | null;
-}): RunSnapshot {
+export function runSnapshot(
+  run: LaunchBoundsWire & {
+    params: unknown;
+    agent_provider?: string | null;
+    agent_model?: string | null;
+  }
+): RunSnapshot {
   const values: Record<string, string> = {};
   if (isRecord(run.params)) {
     for (const [name, value] of Object.entries(run.params)) {
@@ -700,8 +700,7 @@ export function runSnapshot(run: {
   }
   return {
     values,
-    maxCost: run.max_cost,
-    maxTime: run.max_time,
+    ...launchBoundsFromWire(run),
     agent: { provider: run.agent_provider ?? '', model: run.agent_model ?? '' },
   };
 }

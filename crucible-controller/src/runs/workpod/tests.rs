@@ -3050,8 +3050,10 @@ async fn a_loop_run_exports_its_item_and_a_playbook_launch_exports_none(
                 ("depth".to_string(), "--deep".to_string()),
                 ("topic".to_string(), "attention sinks".to_string()),
             ],
-            max_cost: 3.5,
-            max_time: crate::model::MaxTime::parse("30m").expect("duration"),
+            bounds: crate::model::LaunchBounds {
+                max_cost: 3.5,
+                max_time: crate::model::MaxTime::parse("30m").expect("duration"),
+            },
             agent: AgentSelection::default(),
             rerun: None,
             variant: None,
@@ -3424,8 +3426,10 @@ async fn a_resolved_provider_reaches_the_playbook_wrapper(pool: sqlx::PgPool) ->
         None,
         RunRenderOpts::Playbook {
             params: vec![("topic".to_string(), "attention sinks".to_string())],
-            max_cost: 3.5,
-            max_time: crate::model::MaxTime::parse("30m").expect("duration"),
+            bounds: crate::model::LaunchBounds {
+                max_cost: 3.5,
+                max_time: crate::model::MaxTime::parse("30m").expect("duration"),
+            },
             agent: AgentSelection::from_resolved(resolved.as_ref()),
             rerun: None,
             variant: None,
@@ -3592,8 +3596,10 @@ async fn dispatch_run_renders_a_playbook_launch_from_its_stored_row(
                 ("depth".to_string(), "--deep".to_string()),
                 ("topic".to_string(), "attention sinks".to_string()),
             ],
-            max_cost: 3.5,
-            max_time: crate::model::MaxTime::parse("30m").expect("duration"),
+            bounds: crate::model::LaunchBounds {
+                max_cost: 3.5,
+                max_time: crate::model::MaxTime::parse("30m").expect("duration"),
+            },
             agent: AgentSelection::default(),
             rerun: None,
             variant: None,
@@ -3675,8 +3681,10 @@ async fn dispatch_run_mints_the_run_token_into_its_secret(pool: sqlx::PgPool) ->
         None,
         RunRenderOpts::Playbook {
             params: vec![("topic".to_string(), "t".to_string())],
-            max_cost: 3.5,
-            max_time: crate::model::MaxTime::parse("30m").expect("duration"),
+            bounds: crate::model::LaunchBounds {
+                max_cost: 3.5,
+                max_time: crate::model::MaxTime::parse("30m").expect("duration"),
+            },
             agent: AgentSelection::default(),
             rerun: Some(crate::launches::model::RerunOf {
                 run: "playbook_survey_0199c0de-42".to_string(),

@@ -7810,8 +7810,8 @@ async fn a_valid_launch_adopts_the_issue_the_row_and_the_pack(pool: PgPool) -> R
         "values read back sorted, so a launch always renders the same argv"
     );
     assert_eq!(launch.schema_digest, digest);
-    assert!((launch.max_cost - 3.5).abs() < 1e-9);
-    assert_eq!(launch.max_time.as_str(), "30m");
+    assert!((launch.bounds.max_cost - 3.5).abs() < 1e-9);
+    assert_eq!(launch.bounds.max_time.as_str(), "30m");
 
     // The launch owns a copy of the pack, so a later re-pin of the registry cannot change what
     // this run executes.
@@ -8612,8 +8612,10 @@ async fn a_launch_cannot_advance_another_playbooks_cursor(pool: PgPool) -> Resul
                     eligible_draft_version: None,
                     params: &serde_json::json!({}),
                     schema_digest: "sha256:other",
-                    max_cost: 1.0,
-                    max_time: &max_time,
+                    bounds: &crate::model::LaunchBounds {
+                        max_cost: 1.0,
+                        max_time: max_time.clone(),
+                    },
                     advance_dedupe: true,
                     enabled: true,
                     created_by: Some("wren"),
@@ -10168,7 +10170,7 @@ async fn a_draft_launches_with_ceilings_and_freezes_its_version(pool: PgPool) ->
         .await?
         .expect("launch row");
     assert_eq!(launch.playbook, "studio");
-    assert_eq!(launch.max_time.as_str(), "30m");
+    assert_eq!(launch.bounds.max_time.as_str(), "30m");
     let row = sqlx::query!(
         "SELECT origin, draft_version FROM playbook_launches WHERE key = $1",
         key

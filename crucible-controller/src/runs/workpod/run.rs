@@ -142,8 +142,7 @@ pub enum RunRenderOpts {
     /// and ceilings come off the stored launch row rather than the controller's config.
     Playbook {
         params: Vec<(String, String)>,
-        max_cost: f64,
-        max_time: crate::model::MaxTime,
+        bounds: crate::model::LaunchBounds,
         agent: AgentSelection,
         /// The finished run this launch reruns.
         rerun: Option<crate::launches::model::RerunOf>,
@@ -174,7 +173,7 @@ impl RunRenderOpts {
     pub(crate) fn max_time_secs(&self) -> Option<u64> {
         match self {
             RunRenderOpts::Loop { .. } => None,
-            RunRenderOpts::Playbook { max_time, .. } => Some(max_time.secs()),
+            RunRenderOpts::Playbook { bounds, .. } => Some(bounds.max_time.secs()),
         }
     }
 
@@ -231,19 +230,18 @@ impl RunRenderOpts {
             },
             RunRenderOpts::Playbook {
                 params,
-                max_cost,
-                max_time,
+                bounds,
                 rerun,
                 variant,
                 interactive_mux,
                 ..
             } => RenderOpts {
-                max_cost: *max_cost,
+                max_cost: bounds.max_cost,
                 digests,
                 pack,
                 playbook: Some(PlaybookLaunch {
-                    max_time: max_time.engine()?,
-                    max_cost: *max_cost,
+                    max_time: bounds.max_time.engine()?,
+                    max_cost: bounds.max_cost,
                     params: params.iter().cloned().collect(),
                     rerun: rerun.as_ref().map(|r| crucible::deploy::RerunLaunch {
                         parent: r.run.clone(),

@@ -1,4 +1,5 @@
 import type { components } from '../api/schema';
+import { launchBoundsWire, type LaunchBounds } from './launchBounds';
 import { fileTree, firstFile } from '../editor/fileTree';
 import { agentPickFields, type AgentPick } from './agentPick';
 import { CHOICES_REFRESH, trimmedParams, type ParamFieldSpec } from './playbookLaunchForm';
@@ -189,29 +190,25 @@ export function isDirty(state: StudioState): boolean {
 export function draftLaunchBody(
   specs: readonly ParamFieldSpec[],
   values: Readonly<Record<string, string>>,
-  ceilings: { maxCost: number; maxTime: string; schemaDigest: string | null },
+  ceilings: LaunchBounds & { schemaDigest: string | null },
   agent: AgentPick
 ): LaunchDraftBody {
   const params = trimmedParams(specs, values);
   return {
     params,
-    max_cost: ceilings.maxCost,
-    max_time: ceilings.maxTime.trim(),
+    ...launchBoundsWire(ceilings),
     schema_digest: ceilings.schemaDigest ?? undefined,
     ...agentPickFields(agent),
   };
 }
 
 /// The POST body of a draft refresh: no params, only the setting that runs the option tasks.
-export function draftRefreshBody(ceilings: {
-  maxCost: number;
-  maxTime: string;
-  schemaDigest: string | null;
-}): LaunchDraftBody {
+export function draftRefreshBody(
+  ceilings: LaunchBounds & { schemaDigest: string | null }
+): LaunchDraftBody {
   return {
     params: { [CHOICES_REFRESH]: 'true' },
-    max_cost: ceilings.maxCost,
-    max_time: ceilings.maxTime.trim(),
+    ...launchBoundsWire(ceilings),
     schema_digest: ceilings.schemaDigest ?? undefined,
   };
 }

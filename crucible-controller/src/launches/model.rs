@@ -20,8 +20,7 @@ pub(crate) struct NewPlaybookLaunch<'a> {
     /// The validated `{name: value}` object.
     pub params: &'a serde_json::Value,
     pub schema_digest: &'a str,
-    pub max_cost: f64,
-    pub max_time: &'a crate::model::MaxTime,
+    pub bounds: &'a crate::model::LaunchBounds,
     /// Whether this run may move the schedule dedupe state (the cursor, the seen-set) forward.
     pub advance_dedupe: bool,
     /// The schedule whose cursor this run may advance. `None` moves nothing, which is what makes
@@ -84,8 +83,7 @@ pub(crate) struct PlaybookLaunch {
     /// The values, sorted by name so a launch always renders the same argv.
     pub params: Vec<(String, String)>,
     pub schema_digest: String,
-    pub max_cost: f64,
-    pub max_time: crate::model::MaxTime,
+    pub bounds: crate::model::LaunchBounds,
     /// Who launched it and the groups their claims carried, as the launch was authorized. A
     /// dispatch happens long after that session is gone, so the ownership check at launch reads
     /// these rather than a live claim.
@@ -344,8 +342,7 @@ pub(crate) struct PlaybookRun {
     pub schema_digest: String,
     /// The registry's current digest, so a prefill can warn that the form moved under the launch.
     pub current_schema_digest: Option<String>,
-    pub max_cost: f64,
-    pub max_time: String,
+    pub bounds: crate::model::LaunchBoundsWire,
     pub advance_dedupe: bool,
     pub origin: LaunchOrigin,
     /// The draft version this launch froze; `None` when `playbook` names a registered pack.

@@ -1,4 +1,5 @@
 import type { components } from '../api/schema.d';
+import { launchBoundsFromWire, launchBoundsWire, type LaunchBounds } from './launchBounds';
 import type { ParamFieldSpec } from './playbookLaunchForm';
 
 export type WebhookBody = components['schemas']['WebhookBody'];
@@ -14,7 +15,7 @@ export interface ParamChoice {
   expression: string;
 }
 
-export interface WebhookFormState {
+export interface WebhookFormState extends LaunchBounds {
   verifier: Verifier;
   header: string;
   filter: string;
@@ -22,8 +23,6 @@ export interface WebhookFormState {
   choices: Record<string, ParamChoice>;
   maxLaunchesPerHour: number;
   retentionDays: number;
-  maxCost: number;
-  maxTime: string;
   dispatchTarget: string;
 }
 
@@ -125,8 +124,7 @@ export function createBody(playbook: string, schemaDigest: string, state: Webhoo
     params,
     max_launches_per_hour: state.maxLaunchesPerHour,
     retention_days: state.retentionDays,
-    max_cost: state.maxCost,
-    max_time: state.maxTime.trim(),
+    ...launchBoundsWire(state),
     dispatch_target: state.dispatchTarget === '' ? null : state.dispatchTarget,
   };
 }
@@ -192,8 +190,7 @@ export function stateFromWebhook(webhook: WebhookDto, specs: readonly ParamField
     choices,
     maxLaunchesPerHour: webhook.max_launches_per_hour,
     retentionDays: webhook.retention_days,
-    maxCost: webhook.max_cost,
-    maxTime: webhook.max_time,
+    ...launchBoundsFromWire(webhook),
     dispatchTarget: webhook.dispatch_target ?? '',
   };
 }

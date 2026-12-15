@@ -531,7 +531,9 @@ const RUN_POD_STARTUP_MARGIN: Duration = Duration::from_secs(60 * 60);
 pub(crate) async fn run_pod_deadline(db: &Db, cfg: &ControllerCfg, key: &str) -> Result<Duration> {
     Ok(
         match crate::launches::store::get_playbook_launch(db.pool(), key).await? {
-            Some(launch) => Duration::from_secs(launch.max_time.secs()) + RUN_POD_STARTUP_MARGIN,
+            Some(launch) => {
+                Duration::from_secs(launch.bounds.max_time.secs()) + RUN_POD_STARTUP_MARGIN
+            }
             None => Duration::from_secs(cfg.loop_run_max_age.secs()),
         },
     )

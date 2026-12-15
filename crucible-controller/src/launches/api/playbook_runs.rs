@@ -44,8 +44,8 @@ pub struct PlaybookRunDto {
     /// True when the pack has been re-pinned onto a different form since this launch, so a
     /// prefill of these values may no longer satisfy it.
     pub schema_drifted: bool,
-    pub max_cost: f64,
-    pub max_time: String,
+    #[serde(flatten)]
+    pub bounds: crate::model::LaunchBoundsWire,
     /// Whether this run was opted into advancing the schedule dedupe state.
     pub advance_dedupe: bool,
     /// `manual` (a form POST), `deferred` (a one-shot's `fire_at` came due), `schedule` (a
@@ -100,8 +100,7 @@ impl From<PlaybookRun> for PlaybookRunDto {
             schema_digest: r.schema_digest,
             current_schema_digest: r.current_schema_digest,
             schema_drifted,
-            max_cost: r.max_cost,
-            max_time: r.max_time,
+            bounds: r.bounds,
             advance_dedupe: r.advance_dedupe,
             origin: r.origin.as_str().to_string(),
             draft_version: r.draft_version,
@@ -471,8 +470,8 @@ dto! {
         #[schema(value_type = Object)]
         pub params: serde_json::Value,
         pub schema_digest: String,
-        pub max_cost: f64,
-        pub max_time: String,
+        #[serde(flatten)]
+        pub bounds: crate::model::LaunchBoundsWire,
         pub advance_dedupe: bool,
         /// The schedule whose dedupe state the firing may advance; null when none was named.
         pub dedupe_schedule: Option<String>,
@@ -511,8 +510,8 @@ pub(crate) struct CreateOneShotBody {
     /// The param values, validated now against the pack's stored schema and frozen.
     #[serde(default)]
     params: std::collections::BTreeMap<String, String>,
-    max_cost: f64,
-    max_time: String,
+    #[serde(flatten)]
+    bounds: crate::model::LaunchBoundsWire,
     /// When to fire, as an RFC3339 instant. Any offset is accepted and stored as UTC.
     fire_at: String,
     /// The schema digest the form was rendered against, refused when the pack has moved on.
@@ -590,8 +589,7 @@ pub(crate) async fn create_one_shot(
         pack,
         LaunchRequest {
             params: &body.params,
-            max_cost: body.max_cost,
-            max_time: &body.max_time,
+            bounds: &body.bounds,
             schema_digest: body.schema_digest.as_deref(),
         },
     )
@@ -658,8 +656,7 @@ pub(crate) async fn create_one_shot(
                 eligible_draft_version: None,
                 params: &authorized.params,
                 schema_digest: &authorized.pack.schema_digest,
-                max_cost: authorized.max_cost,
-                max_time: &authorized.max_time,
+                bounds: &authorized.bounds,
                 advance_dedupe: body.advance_dedupe,
                 enabled: true,
                 created_by: actor,
