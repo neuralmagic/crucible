@@ -325,8 +325,13 @@ impl<'p, 'a> RunLedger<'p, 'a> {
     }
 
     pub(crate) fn in_grace(&self) -> bool {
-        self.run_ceiling
-            .is_some_and(|ceiling| !ceiling.graced(self.grace).unwrap_or(ceiling).reached())
+        self.run_ceiling.as_ref().is_some_and(|ceiling| {
+            !ceiling
+                .clone()
+                .graced(self.grace)
+                .unwrap_or_else(|| ceiling.clone())
+                .reached()
+        })
     }
 
     pub(crate) fn graced(&self, frame: FrameId, t: &Task, spends: bool) -> bool {
@@ -494,6 +499,7 @@ mod tests {
         let clock = Clock {
             started: Instant::now(),
             before: Duration::ZERO,
+            queued: None,
         };
         let mut ledger =
             RunLedger::new(1.0, clock, None, Duration::ZERO, u64::MAX, None, on_result);
@@ -765,6 +771,7 @@ mod tests {
             Clock {
                 started: std::time::Instant::now(),
                 before: std::time::Duration::ZERO,
+                queued: None,
             },
             None,
             std::time::Duration::ZERO,

@@ -526,7 +526,7 @@ pub fn run(
                 files,
                 budget: *budget,
             };
-            match dispatch_once(controller, &request, deadline) {
+            match dispatch_once(controller, &request, deadline.as_ref()) {
                 Ok(Dispatch::Created(created)) => {
                     let event = SessionEvent::CallDispatched {
                         task: key.task.clone(),
@@ -560,7 +560,7 @@ pub fn run(
             }
         }
     };
-    let state = match wait(controller, &call, deadline) {
+    let state = match wait(controller, &call, deadline.as_ref()) {
         Waited::Ended(state) => *state,
         Waited::TimedOut(deadline) => {
             if let Err(error) = controller.cancel(&call) {
@@ -612,7 +612,7 @@ pub fn run(
 fn dispatch_once(
     controller: &Controller,
     request: &DispatchRequest,
-    deadline: Option<crate::deadline::Deadline>,
+    deadline: Option<&crate::deadline::Deadline>,
 ) -> Result<Dispatch, DispatchError> {
     let mut tries = 0;
     loop {
@@ -631,10 +631,11 @@ fn dispatch_once(
         let pause = match deadline {
             Some(deadline) => {
                 let now = Instant::now();
-                if now >= deadline.at {
+                let at = deadline.at();
+                if now >= at {
                     return Err(error);
                 }
-                pause.min(deadline.at - now)
+                pause.min(at - now)
             }
             None => pause,
         };
@@ -676,7 +677,7 @@ fn error_backoff(base: Duration, failures: u32) -> Duration {
 fn wait(
     controller: &Controller,
     call: &CallId,
-    deadline: Option<crate::deadline::Deadline>,
+    deadline: Option<&crate::deadline::Deadline>,
 ) -> Waited {
     let started = Instant::now();
     let mut failures: u32 = 0;
@@ -706,8 +707,8 @@ fn wait(
         };
         let now = Instant::now();
         let pause = match deadline {
-            Some(deadline) if now >= deadline.at => return Waited::TimedOut(deadline),
-            Some(deadline) => pause.min(deadline.at - now),
+            Some(deadline) if now >= deadline.at() => return Waited::TimedOut(deadline.clone()),
+            Some(deadline) => pause.min(deadline.at() - now),
             None => pause,
         };
         std::thread::sleep(pause);

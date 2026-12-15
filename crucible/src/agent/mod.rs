@@ -604,7 +604,7 @@ mod tests {
             "prompt",
             false,
             None,
-            deadline,
+            deadline.clone(),
             |line, _s, _ev| lines.push(line.to_string()),
         );
         let _ = std::fs::remove_dir_all(&p.workspace);

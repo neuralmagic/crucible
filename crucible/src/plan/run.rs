@@ -669,6 +669,7 @@ pub fn run<E: Engine>(
         .as_ref()
         .map(|p| crate::plan::files::CapturedFiles::new(&p.state));
     let clock = crate::plan::admission::TaskClock::default();
+    let queued = playbook.then(crate::plan::queued::watch_from_env).flatten();
     let blocks = plan.plan().tasks.iter().any(|t| t.block().is_some());
     let mut took = BTreeMap::new();
     let out = execute(
@@ -676,6 +677,7 @@ pub fn run<E: Engine>(
         &substrate,
         ExecCfg {
             wall_clock: ceilings.wall_clock,
+            queued: queued.as_ref(),
             history: Some(&history),
             early_completion: playbook,
             prior: prior.as_ref(),

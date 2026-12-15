@@ -752,6 +752,7 @@ mod tests {
             Clock {
                 started: Instant::now(),
                 before: Duration::ZERO,
+                queued: None,
             },
             None,
             Duration::ZERO,

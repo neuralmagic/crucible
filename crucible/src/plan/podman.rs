@@ -7,7 +7,7 @@ use crucible_contract::command::CommandSpec;
 use crucible_contract::execution::Execution;
 use serde::Deserialize;
 
-use crate::deadline::{Bound, Deadline};
+use crate::deadline::Deadline;
 use crate::host_env::HostEnv;
 use crate::plan::ir::{Task, TaskKind};
 use crate::plan::output::{Captured, Finished, Output, run_echoed, run_redacted};
@@ -113,12 +113,15 @@ impl Container {
         self.cleanup = false;
         let mut command = crate::podman::command();
         command.args(["rm", "--force", "--ignore", "--time", "0", &self.name]);
-        control(&mut command, "remove", Some(after(Duration::from_secs(10)))).map_err(
-            |source| Error::Cleanup {
-                name: self.name.clone(),
-                source: Box::new(source),
-            },
-        )?;
+        control(
+            &mut command,
+            "remove",
+            Deadline::fixed(Instant::now(), Duration::from_secs(10)),
+        )
+        .map_err(|source| Error::Cleanup {
+            name: self.name.clone(),
+            source: Box::new(source),
+        })?;
         Ok(())
     }
 }
@@ -133,15 +136,8 @@ impl Drop for Container {
     }
 }
 
-fn after(duration: Duration) -> Deadline {
-    Deadline {
-        at: Instant::now() + duration,
-        bound: Bound::Run(duration),
-    }
-}
-
-fn check_deadline(deadline: Option<Deadline>, operation: &'static str) -> Result<(), Error> {
-    if deadline.is_some_and(|deadline| Instant::now() >= deadline.at) {
+fn check_deadline(deadline: Option<&Deadline>, operation: &'static str) -> Result<(), Error> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline.at()) {
         return Err(Error::OperationTimeout { operation });
     }
     Ok(())
@@ -152,8 +148,8 @@ fn control(
     operation: &'static str,
     deadline: Option<Deadline>,
 ) -> Result<Captured, Error> {
-    let deadline = deadline.or_else(|| Some(after(Duration::from_secs(60))));
-    check_deadline(deadline, operation)?;
+    let deadline = deadline.or_else(|| Deadline::fixed(Instant::now(), Duration::from_secs(60)));
+    check_deadline(deadline.as_ref(), operation)?;
     match run_echoed(command, deadline, "podman", std::io::sink(), |_| {})
         .map_err(|source| Error::Io { operation, source })?
     {
@@ -287,7 +283,7 @@ pub(crate) fn run(
     let result = execute(&mut container, &invocation, record);
     container.remove()?;
     if let Some(deadline) = invocation.deadline
-        && Instant::now() >= deadline.at
+        && Instant::now() >= deadline.at()
         && matches!(result, Err(Error::OperationTimeout { .. }))
     {
         return Ok(Finished::Killed(deadline));
@@ -328,7 +324,7 @@ fn execute(
         .to_str()
         .filter(|value| !value.contains([',', '\n', '\r']))
         .ok_or(Error::MountPath)?;
-    let host = host(invocation.deadline)?;
+    let host = host(invocation.deadline.clone())?;
     let mut create = crate::podman::command();
     create.args([
         "create",
@@ -375,8 +371,8 @@ fn execute(
         .arg("--workdir")
         .arg(Path::new("/workspace").join(relative));
     resources(&mut create, execution, &host)?;
-    if let Some(deadline) = invocation.deadline {
-        let remaining = deadline.at.saturating_duration_since(Instant::now());
+    if let Some(at) = invocation.deadline.as_ref().and_then(Deadline::fixed_at) {
+        let remaining = at.saturating_duration_since(Instant::now());
         create.arg(format!(
             "--timeout={}",
             remaining.as_secs().saturating_add(1)
@@ -402,21 +398,21 @@ fn execute(
         }
     }
     container.cleanup = true;
-    control(&mut create, "create", invocation.deadline)?;
+    control(&mut create, "create", invocation.deadline.clone())?;
     drop(env.file);
     if invocation.named_inputs.is_none() {
         let mut copy = crate::podman::command();
         copy.arg("cp")
             .arg(invocation.inputs_file)
             .arg(format!("{}:{INPUTS_PATH}", container.name));
-        control(&mut copy, "copy inputs", invocation.deadline)?;
+        control(&mut copy, "copy inputs", invocation.deadline.clone())?;
     }
     let mut start = crate::podman::command();
     start.args(["start", "--attach", "--sig-proxy=true", &container.name]);
-    check_deadline(invocation.deadline, "start")?;
+    check_deadline(invocation.deadline.as_ref(), "start")?;
     run_redacted(
         &mut start,
-        invocation.deadline,
+        invocation.deadline.clone(),
         &invocation.task.name.0,
         std::io::stderr(),
         record,
@@ -430,7 +426,7 @@ fn execute(
 
 #[cfg(test)]
 mod tests {
-    use crate::plan::podman::{Error, after, control};
+    use crate::plan::podman::{Error, control};
 
     #[test]
     fn expired_control_deadlines_never_spawn_the_command() {
@@ -442,7 +438,10 @@ mod tests {
             control(
                 &mut command,
                 "start",
-                Some(after(std::time::Duration::ZERO))
+                crate::deadline::Deadline::fixed(
+                    std::time::Instant::now(),
+                    std::time::Duration::ZERO
+                )
             ),
             Err(Error::OperationTimeout { operation: "start" })
         ));

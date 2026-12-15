@@ -228,15 +228,20 @@ pub(crate) fn run_batch_with_retries<'a>(
             })
             .collect();
         runner.budget_left(ledger.budget - ledger.spent);
-        let admission = Admission::new(ledger.budget, ledger.spent, ledger.run_ceiling, cfg.width)
-            .journaled(cfg.journal)
-            .clocked(cfg.clock)
-            .graced(ledger.grace, exempt.graced.clone())
-            .counted(
-                ledger.dispatches,
-                ledger.dispatch_ceiling,
-                exempt.uncapped.clone(),
-            );
+        let admission = Admission::new(
+            ledger.budget,
+            ledger.spent,
+            ledger.run_ceiling.clone(),
+            cfg.width,
+        )
+        .journaled(cfg.journal)
+        .clocked(cfg.clock)
+        .graced(ledger.grace, exempt.graced.clone())
+        .counted(
+            ledger.dispatches,
+            ledger.dispatch_ceiling,
+            exempt.uncapped.clone(),
+        );
         let attempts = match items.as_slice() {
             [only] if single => vec![admission.run(only, |lane| {
                 runner.run(only.task, only.attempt, &only.inputs, Some(lane))

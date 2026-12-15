@@ -250,7 +250,7 @@ fn after_the_wall_clock_ceiling_only_non_spending_ensure_tasks_run_under_the_gra
         r.deadlines
             .iter()
             .find(|(task, _)| task == "b/tidy")
-            .and_then(|(_, d)| d.map(|d| d.bound)),
+            .and_then(|(_, d)| d.as_ref().map(crate::deadline::Deadline::bound)),
         Some(Bound::Grace {
             ceiling: Duration::from_millis(200),
             grace: crate::duration::EnsureGrace::DEFAULT.get(),

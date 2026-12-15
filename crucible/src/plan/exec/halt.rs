@@ -1,6 +1,6 @@
 //! The ceilings that stop dispatch in every frame, and the ones a dispatch ran past.
 
-use crate::deadline::{Bound, Deadline};
+use crate::deadline::Bound;
 use crate::plan::admission::Refusal;
 use crate::plan::attempt::AttemptOutcome;
 use crate::plan::exec::types::PlanExit;
@@ -65,10 +65,8 @@ impl Overrun {
             budget: false,
             time: matches!(
                 outcome,
-                AttemptOutcome::TimedOut(Deadline {
-                    bound: Bound::Run(_) | Bound::Grace { .. },
-                    ..
-                })
+                AttemptOutcome::TimedOut(deadline)
+                    if matches!(deadline.bound(), Bound::Run(_) | Bound::Grace { .. })
             ),
             dispatch: false,
         }
