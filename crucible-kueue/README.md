@@ -121,23 +121,45 @@ containers. The server mounts an `emptyDir` there in each of them and adds a `cr
 sidecar (an init container that restarts always, Kubernetes 1.29 and later) running this
 server's image as `crucible-kueue collect`, with a projected service account token whose audience
 is the server's upload URL. When the Job's containers exit, passed or failed, the kubelet stops
-the sidecar, which then streams the directory to `<--results-url>/results/upload`: one JSON line
-listing every file, then a gzipped tar of them. It retries within `--results-upload-seconds`
-(default 600), and the pod's `terminationGracePeriodSeconds` is raised to cover that window. The
-additions are in the plan's `server_changes`, its requests (10m CPU, 32Mi) and its hash. The
-sidecar runs as the first container's `runAsUser` and `runAsGroup` when the manifest sets them.
-Any other kind is refused.
+the sidecar, which then uploads the directory in parts:
 
-The server takes an upload only from the pod its token was issued to: a TokenReview against the
+1. `POST <--results-url>/results/upload` with a JSON manifest listing every file opens an upload
+   and answers its id, its `location` (`/results/uploads/<id>`) and its part size (8 MiB, larger
+   only past 10,000 parts).
+2. `PUT <location>/<n>` sends part `n` of the gzipped tar with its SHA-256 in
+   `x-crucible-sha256`. The server keeps a part only when the digest matches, so a part that
+   fails or breaks off is sent again alone.
+3. `POST <location>` with the part count and the whole archive's SHA-256 joins the parts, checks
+   them against the manifest and the digest, and publishes the archive atomically.
+   `DELETE <location>` drops an upload.
+
+The sidecar retries transport errors, 5xx (507 included), 408 and 429 with backoff within
+`--results-upload-seconds` (default 600), and opens a new upload if the server lost its one.
+The pod keeps its GPUs while it uploads. The pod's `terminationGracePeriodSeconds` becomes its
+own (30 when unset) plus that window and 30 seconds. When the pod is deleted (`workload_stop`,
+preemption, the Job's deletion), the kubelet sends SIGTERM to the Job's containers, stops the
+sidecar once they exit, and kills whatever still runs when the grace period ends; a sidecar it
+stops at that point gets 2 seconds. A container that exits within its own grace period leaves the
+whole window; one that ignores SIGTERM leaves none, and its files are lost. Kubernetes has no
+per-container grace period. The additions are in the plan's
+`server_changes`, its requests (10m CPU, 32Mi) and its hash. The sidecar runs as the first
+container's `runAsUser` and `runAsGroup` when the manifest sets them. Any other kind is refused.
+
+The server opens an upload only for the pod its token was issued to: a TokenReview against the
 server's audience names the pod, which must be live, carry the collector and belong to a Job
-planned with results in a served namespace. It refuses files totalling more than
-`--results-max-bytes` (default 8 GiB) with HTTP 413, checks the tar against the listing (every
-file, in order, at its size, with no path leaving the directory and nothing after the gzip
+planned with results in a served namespace. Parts and the finishing call need the same token, or
+one the same pod was issued since. The server refuses files totalling more than
+`--results-max-bytes` (default 8 GiB) with HTTP 413. It answers 507 while the namespace's
+archives, its environments' and the room its open uploads reserve would pass
+`--results-namespace-max-bytes` (default 32 GiB). It checks the joined tar against the listing
+(every file, in order, at its size, with no path leaving the directory and nothing after the gzip
 trailer), and stores it on its own volume (`--results-store`) under namespace, Job, Job uid and
-pod. A file the sidecar's user cannot read, or a directory nested more than 64 deep, is listed in
-`unread` with the reason. The store keeps a Job's files until the Job is deleted, by
-`workload_delete` or its `ttlSecondsAfterFinished`; a sweep every five minutes removes those of
-Jobs that are gone or were recreated.
+pod. Once a pod's files are collected nothing replaces them: opening another upload answers the
+receipt, and a later failure is not recorded over them. A file the sidecar's user cannot read,
+or a directory nested more than 64 deep, is listed in `unread` with the reason. The store keeps a
+Job's files until the Job is deleted, by `workload_delete` or its `ttlSecondsAfterFinished`; a
+sweep every five minutes removes those of Jobs that are gone or were recreated, and uploads
+opened longer ago than the upload window and its margin.
 
 A Job in an environment collects the same way. Its sidecar uploads to
 `<--results-url>/results/upload/<namespace>/<environment>`, with a token the guest's API server
@@ -157,8 +179,8 @@ past the budget are in `omitted`. `GET /results/<namespace>/<job>/<pod>`, or
 `/results/<namespace>/environments/<environment>/<job>/<pod>` (the reply's `download`, relative to
 the MCP URL), streams the whole archive with its digest in `x-crucible-sha256`, under
 the same token and access check; the client library's `results()` downloads it to disk, checks
-the digest, then unpacks every file. `whoami` answers `results_max_bytes`, or null on a server
-that collects none.
+the digest, then unpacks every file. `whoami` answers `results_max_bytes` and
+`results_namespace_max_bytes`, or null on a server that collects none.
 
 ## Environments
 
@@ -424,7 +446,10 @@ cargo test -p crucible-kueue --test cluster_e2e -- --ignored --nocapture
 ```
 
 The results tests also need `CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE`, an image of this checkout's
-`crucible-kueue` the cluster can pull.
+`crucible-kueue` the cluster can pull, `CRUCIBLE_KUEUE_E2E_RESULTS_BIND` (the local address the
+test's server listens on) and `CRUCIBLE_KUEUE_E2E_RESULTS_URL` (the URL the cluster's pods reach
+it at), and the context's identity needs `create` on `tokenreviews`. With them set, the
+environment test also collects a guest Job's files.
 
 The crucible suites that drive the controller's agent token endpoint live in crucible-controller
 (`cargo test -p crucible-controller --test kueue_oidc_e2e` and `--test kueue_gateway_e2e`), so

@@ -1,6 +1,7 @@
-//! The upload a Job's result files travel in: one JSON [`Manifest`] line naming every file the
-//! collector found, then a gzipped tar of exactly those files. The collector writes it with
-//! [`Directory::upload`]; the server stores the tar after [`verify`] has matched it to the manifest.
+//! How a Job's result files travel: the collector opens an upload with a [`Manifest`] naming every
+//! file it found, sends a gzipped tar of exactly those files ([`Directory::archive`]) in numbered
+//! parts, each with its digest, and finishes it with the whole archive's digest. The server keeps
+//! the archive once [`verify`] has matched it to the manifest.
 
 pub mod store;
 pub mod upload;
@@ -16,8 +17,44 @@ use std::path::{Component, Path, PathBuf};
 /// The deepest directory the collector descends into; anything deeper is listed as unread.
 const MAX_DEPTH: usize = 64;
 
-/// The longest manifest line the server reads.
+/// The longest manifest the server reads.
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+
+/// The size of every part of an upload but its last.
+pub const PART_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The header carrying the hex SHA-256 of an uploaded part or a downloaded archive.
+pub const SHA256_HEADER: &str = "x-crucible-sha256";
+
+/// What the server answers a collector that opens an upload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Begun {
+    /// The pod's files are already collected; no later upload replaces them.
+    Collected(Receipt),
+    /// Send the archive's parts below `location`, the upload's path, then finish it there.
+    Open {
+        upload: String,
+        part_bytes: u64,
+        location: String,
+    },
+}
+
+/// The call that finishes an upload: how many parts the archive was sent in, and its digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finish {
+    pub parts: u32,
+    pub sha256: String,
+}
+
+/// What the server keeps of a pod's files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub files: usize,
+    pub bytes: u64,
+    pub sha256: String,
+    pub archive_bytes: u64,
+}
 
 /// What a tar adds around each file, at most: its header, its padding, and a long name's blocks.
 const TAR_OVERHEAD: u64 = 8192;
@@ -162,13 +199,6 @@ impl Directory {
             }
         }
         tar.into_inner()?.finish()?.flush()
-    }
-
-    /// Writes the upload: the manifest line, then the archive.
-    pub fn upload(&self, mut out: impl Write) -> io::Result<()> {
-        serde_json::to_writer(&mut out, &self.manifest)?;
-        out.write_all(b"\n")?;
-        self.archive(out)
     }
 }
 
@@ -575,18 +605,5 @@ mod tests {
         for bad in ["", "/a", "..", "a/../b", "./a", "a/.."] {
             assert!(!confined(bad), "{bad}");
         }
-    }
-
-    #[test]
-    fn the_upload_is_the_manifest_line_then_the_archive() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("a\nb"), b"x").unwrap();
-        let walked = Directory::walk(dir.path());
-        let mut out = Vec::new();
-        walked.upload(&mut out).unwrap();
-        let newline = out.iter().position(|b| *b == b'\n').unwrap();
-        let manifest: Manifest = serde_json::from_slice(&out[..newline]).unwrap();
-        assert_eq!(manifest, walked.manifest);
-        verify(&out[newline + 1..], &manifest).unwrap();
     }
 }

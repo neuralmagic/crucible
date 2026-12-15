@@ -1,18 +1,27 @@
-//! `POST /results/upload`: where a Job's collector sends its pod's files. The caller is the pod
-//! itself: its projected service account token, bound to this server's audience, is checked with
-//! a TokenReview, and the pod it names must be a live pod of a Job planned with results in a
-//! namespace this server serves. Nothing the request says decides which Job the files belong to.
+//! `POST /results/upload`: where a Job's collector opens an upload of its pod's files. The caller
+//! is the pod itself: its projected service account token, bound to this server's audience, is
+//! checked with a TokenReview, and the pod it names must be a live pod of a Job planned with
+//! results in a namespace this server serves. Nothing the request says decides which Job the
+//! files belong to.
 //!
 //! `POST /results/upload/{namespace}/{environment}` takes the same from a pod in an environment's
 //! guest. The guest's own API server issued its token, bound to that environment's audience, so
 //! the guest's API server reviews it and its pod and Job are read from the guest. A token from
 //! any other cluster or environment fails that review.
+//!
+//! An open upload takes its archive's parts at `PUT /results/uploads/{upload}/{part}`, each with
+//! its digest, and is finished at `POST /results/uploads/{upload}`, which checks the joined
+//! archive against the manifest before it is kept, or dropped with `DELETE`. Only the token the
+//! upload was opened with, or one the same pod was issued since, reaches it.
 
 use crate::collector;
 use crate::config::GuestApi;
 use crate::namespaces::Namespaces;
-use crate::results::store::{BadName, EnvironmentKey, JobKey, Outcome, PodName, Store, Stored};
-use crate::results::{MAX_MANIFEST_BYTES, Manifest, verify};
+use crate::results::store::{
+    BadName, Begin, EnvironmentKey, JobKey, Open, Outcome, PodName, Store, Stored, Unassembled,
+    UploadId,
+};
+use crate::results::{Begun, Finish, MAX_MANIFEST_BYTES, Manifest, SHA256_HEADER};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
@@ -32,11 +41,16 @@ use tokio::io::AsyncWriteExt;
 
 pub const PATH: &str = "/results/upload";
 
+/// Where open uploads take their parts.
+pub const UPLOADS: &str = "/results/uploads";
+
+const MAX_FINISH_BYTES: usize = 64 * 1024;
+
 const POD_NAME: &str = "authentication.kubernetes.io/pod-name";
 const POD_UID: &str = "authentication.kubernetes.io/pod-uid";
 const SERVICE_ACCOUNT: &str = "system:serviceaccount:";
 
-/// What the upload route needs.
+/// What the upload routes need.
 pub struct Uploads {
     /// This server's own credential: it reviews tokens and reads pods and Jobs.
     pub client: kube::Client,
@@ -46,6 +60,8 @@ pub struct Uploads {
     pub audience: String,
     /// The most bytes of files one pod's upload may hold.
     pub max_bytes: u64,
+    /// The most bytes one namespace's results, its environments' included, may take.
+    pub namespace_max_bytes: u64,
     pub guest_api: GuestApi,
 }
 
@@ -65,7 +81,7 @@ struct Cluster {
 
 #[derive(Debug, thiserror::Error)]
 enum Refused {
-    #[error("the upload carries no bearer token")]
+    #[error("the request carries no bearer token")]
     NoToken,
     #[error("the token was not accepted for this server: {0}")]
     Token(String),
@@ -84,6 +100,8 @@ enum Refused {
     Guest { environment: String, reason: String },
     #[error("pod {0} is not a live pod carrying this server's results collector")]
     NotCollecting(String),
+    #[error("the token names pod {got}, not pod {want}, which opened this upload")]
+    OtherPod { got: String, want: String },
     #[error("reading {what} failed: {source}")]
     Kube {
         what: String,
@@ -98,13 +116,20 @@ impl Refused {
     fn status(&self) -> StatusCode {
         match self {
             Self::NoToken | Self::Token(_) => StatusCode::UNAUTHORIZED,
-            Self::NotServed(_) | Self::NotCollecting(_) | Self::Name(_) => StatusCode::FORBIDDEN,
+            Self::NotServed(_) | Self::NotCollecting(_) | Self::OtherPod { .. } | Self::Name(_) => {
+                StatusCode::FORBIDDEN
+            }
             #[cfg(feature = "environments")]
             Self::NoEnvironment { .. } => StatusCode::FORBIDDEN,
             Self::Review(_) | Self::Kube { .. } => StatusCode::BAD_GATEWAY,
             #[cfg(feature = "environments")]
             Self::Guest { .. } => StatusCode::BAD_GATEWAY,
         }
+    }
+
+    fn answer(self) -> Response {
+        tracing::warn!(error = %self, "results upload refused");
+        error(self.status(), self.to_string())
     }
 }
 
@@ -115,6 +140,18 @@ fn answer(status: StatusCode, body: serde_json::Value) -> Response {
         body.to_string(),
     )
         .into_response()
+}
+
+fn error(status: StatusCode, error: impl std::fmt::Display) -> Response {
+    answer(status, json!({"error": error.to_string()}))
+}
+
+fn storage(error: std::io::Error) -> Response {
+    tracing::error!(%error, "the results store failed");
+    self::error(
+        StatusCode::INSUFFICIENT_STORAGE,
+        format!("the results store failed: {error}"),
+    )
 }
 
 /// The pod a token was issued to: namespace, name and uid.
@@ -219,17 +256,6 @@ async fn job_of(
     Ok((key, PodName::parse(&token.pod)?))
 }
 
-/// The pod a request's token names in `cluster`, and its Job.
-async fn identify(
-    uploads: &Uploads,
-    cluster: &Cluster,
-    headers: &HeaderMap,
-) -> Result<(JobKey, PodName), Refused> {
-    let token = bearer(headers).ok_or(Refused::NoToken)?;
-    let token = review(&cluster.client, token, &cluster.audience).await?;
-    job_of(uploads, cluster, &token).await
-}
-
 fn bearer(headers: &HeaderMap) -> Option<String> {
     headers
         .get(header::AUTHORIZATION)?
@@ -240,176 +266,16 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
-/// How an upload that got past authentication ended, when it did not store the files.
-#[derive(Debug, thiserror::Error)]
-enum Lost {
-    #[error("{0}")]
-    Refused(String),
-    #[error("{0}")]
-    Malformed(String),
-    #[error("{0}")]
-    Damaged(String),
-    #[error("the upload broke off: {0}")]
-    BrokeOff(String),
-    #[error("storing the files failed: {0}")]
-    Storage(std::io::Error),
+fn digest(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
 }
 
-impl Lost {
-    fn status(&self) -> StatusCode {
-        match self {
-            Self::Refused(_) => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::Malformed(_) | Self::Damaged(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::BrokeOff(_) => StatusCode::BAD_REQUEST,
-            Self::Storage(_) => StatusCode::INSUFFICIENT_STORAGE,
-        }
-    }
-
-    fn outcome(&self) -> Outcome {
-        match self {
-            Self::Refused(reason) => Outcome::Refused {
-                reason: reason.clone(),
-            },
-            other => Outcome::Failed {
-                error: other.to_string(),
-            },
-        }
-    }
-}
-
-/// Splits the manifest line off the front of the body.
-async fn manifest(
-    body: &mut (impl futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin),
-) -> Result<(Manifest, Vec<u8>), Lost> {
-    let mut head = Vec::new();
-    loop {
-        if let Some(end) = head.iter().position(|b| *b == b'\n') {
-            let rest = head.split_off(end + 1);
-            let manifest = serde_json::from_slice(&head[..end]).map_err(|e| {
-                Lost::Malformed(format!("the manifest line is not a manifest: {e}"))
-            })?;
-            return Ok((manifest, rest));
-        }
-        if head.len() > MAX_MANIFEST_BYTES {
-            return Err(Lost::Refused(format!(
-                "the manifest line is longer than {MAX_MANIFEST_BYTES} bytes"
-            )));
-        }
-        match body.next().await {
-            Some(Ok(chunk)) => head.extend_from_slice(&chunk),
-            Some(Err(e)) => return Err(Lost::BrokeOff(e.to_string())),
-            None => {
-                return Err(Lost::Malformed(
-                    "the body ends before its manifest line".into(),
-                ));
-            }
-        }
-    }
-}
-
-/// Writes the archive to `partial` and checks it against the manifest; answers its digest and
-/// length.
-async fn receive(
-    mut file: tokio::fs::File,
-    partial: &Path,
-    first: Vec<u8>,
-    body: &mut (impl futures_util::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin),
-    manifest: &Manifest,
-) -> Result<(String, u64), Lost> {
-    let cap = manifest.archive_cap();
-    let mut hash = Sha256::new();
-    let mut bytes: u64 = 0;
-    let mut chunk = axum::body::Bytes::from(first);
-    loop {
-        bytes = bytes.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-        if bytes > cap {
-            return Err(Lost::Damaged(format!(
-                "the archive is larger than {cap} bytes, the most its {} listed bytes take",
-                manifest.bytes()
-            )));
-        }
-        hash.update(&chunk);
-        file.write_all(&chunk).await.map_err(Lost::Storage)?;
-        chunk = match body.next().await {
-            Some(Ok(chunk)) => chunk,
-            Some(Err(e)) => {
-                return Err(Lost::BrokeOff(format!("after {bytes} archive bytes: {e}")));
-            }
-            None => break,
-        };
-    }
-    file.sync_all().await.map_err(Lost::Storage)?;
-    drop(file);
-    let path = partial.to_path_buf();
-    let manifest = manifest.clone();
-    tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(&path).map_err(Lost::Storage)?;
-        verify(file, &manifest).map_err(|e| Lost::Damaged(e.to_string()))
-    })
-    .await
-    .map_err(|e| Lost::Storage(std::io::Error::other(e.to_string())))??;
-    Ok((hex::encode(hash.finalize()), bytes))
-}
-
-async fn store(
-    uploads: &Uploads,
-    key: &JobKey,
-    pod: &PodName,
-    body: Body,
-) -> Result<Stored, (Lost, Manifest)> {
-    let mut body = body.into_data_stream();
-    let (manifest, first) = manifest(&mut body)
-        .await
-        .map_err(|lost| (lost, Manifest::default()))?;
-    let total = manifest.bytes();
-    if total > uploads.max_bytes {
-        return Err((
-            Lost::Refused(format!(
-                "the files total {total} bytes, over the {} bytes this server takes from one pod",
-                uploads.max_bytes
-            )),
-            manifest,
-        ));
-    }
-    let (partial, file) = match uploads.store.partial(key, pod).await {
-        Ok(opened) => opened,
-        Err(e) => return Err((Lost::Storage(e), manifest)),
-    };
-    let received = receive(file, &partial, first, &mut body, &manifest).await;
-    let committed = match received {
-        Ok(digest) => uploads
-            .store
-            .commit(key, pod, &partial)
-            .await
-            .map(|()| digest)
-            .map_err(Lost::Storage),
-        Err(lost) => Err(lost),
-    };
-    match committed {
-        Ok((sha256, archive_bytes)) => Ok(Stored::new(
-            Outcome::Collected {
-                sha256,
-                archive_bytes,
-            },
-            manifest,
-        )),
-        Err(lost) => {
-            if let Err(error) = tokio::fs::remove_file(&partial).await {
-                tracing::warn!(path = %partial.display(), %error, "could not remove a partial upload");
-            }
-            Err((lost, manifest))
-        }
-    }
-}
-
-async fn upload(State(uploads): State<Arc<Uploads>>, headers: HeaderMap, body: Body) -> Response {
-    let cluster = Cluster {
+fn host(uploads: &Uploads) -> Cluster {
+    Cluster {
         client: uploads.client.clone(),
         audience: uploads.audience.clone(),
         environment: None,
-    };
-    let identified = identify(&uploads, &cluster, &headers).await;
-    take(&uploads, identified, body).await
+    }
 }
 
 /// This cluster's view of environment `environment` in `home`: its key, and its guest.
@@ -445,81 +311,533 @@ async fn guest_of(uploads: &Uploads, home: &str, environment: &str) -> Result<Cl
     })
 }
 
+/// Where the Jobs of `environment`, or of this cluster, are read.
+async fn cluster_of(
+    uploads: &Uploads,
+    environment: Option<&EnvironmentKey>,
+) -> Result<Cluster, Refused> {
+    let Some(env) = environment else {
+        return Ok(host(uploads));
+    };
+    #[cfg(feature = "environments")]
+    {
+        let cluster = guest_of(uploads, env.home(), env.name()).await?;
+        match &cluster.environment {
+            Some(now) if now == env => Ok(cluster),
+            _ => Err(Refused::NoEnvironment {
+                namespace: env.home().to_string(),
+                environment: env.name().to_string(),
+            }),
+        }
+    }
+    #[cfg(not(feature = "environments"))]
+    Err(Refused::NotServed(env.home().to_string()))
+}
+
+#[derive(Debug, thiserror::Error)]
+enum Unread {
+    #[error("it is longer than {0} bytes")]
+    TooLong(usize),
+    #[error("it broke off: {0}")]
+    BrokeOff(String),
+}
+
+/// A whole request body of at most `limit` bytes.
+async fn read_body(body: Body, limit: usize) -> Result<Vec<u8>, Unread> {
+    let mut stream = body.into_data_stream();
+    let mut read = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| Unread::BrokeOff(e.to_string()))?;
+        if read.len().saturating_add(chunk.len()) > limit {
+            return Err(Unread::TooLong(limit));
+        }
+        read.extend_from_slice(&chunk);
+    }
+    Ok(read)
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn collected(stored: &Stored) -> Option<Response> {
+    stored
+        .receipt()
+        .map(|receipt| answer(StatusCode::OK, json!(Begun::Collected(receipt))))
+}
+
+async fn begin(State(uploads): State<Arc<Uploads>>, headers: HeaderMap, body: Body) -> Response {
+    open(&uploads, Ok(host(&uploads)), &headers, body).await
+}
+
 #[cfg(feature = "environments")]
-async fn upload_in_environment(
+async fn begin_in_environment(
     State(uploads): State<Arc<Uploads>>,
     axum::extract::Path((home, environment)): axum::extract::Path<(String, String)>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let identified = match guest_of(&uploads, &home, &environment).await {
-        Ok(cluster) => identify(&uploads, &cluster, &headers).await,
-        Err(refused) => Err(refused),
-    };
-    take(&uploads, identified, body).await
+    let cluster = guest_of(&uploads, &home, &environment).await;
+    open(&uploads, cluster, &headers, body).await
 }
 
-/// Stores the upload of the pod `identified` names, or answers why it is refused.
-async fn take(
+/// Opens an upload for the pod a request's token names in `cluster`, of the files its manifest
+/// lists, or answers why not.
+async fn open(
     uploads: &Uploads,
-    identified: Result<(JobKey, PodName), Refused>,
+    cluster: Result<Cluster, Refused>,
+    headers: &HeaderMap,
     body: Body,
 ) -> Response {
-    let (key, pod) = match identified {
+    let identified = async {
+        let cluster = cluster?;
+        let raw = bearer(headers).ok_or(Refused::NoToken)?;
+        let token = review(&cluster.client, raw.clone(), &cluster.audience).await?;
+        let (key, pod) = job_of(uploads, &cluster, &token).await?;
+        Ok::<_, Refused>((key, pod, token.uid, digest(&raw), cluster.audience))
+    };
+    let (key, pod, pod_uid, token_sha256, audience) = match identified.await {
         Ok(found) => found,
-        Err(refused) => {
-            tracing::warn!(error = %refused, "results upload refused");
-            return answer(refused.status(), json!({"error": refused.to_string()}));
-        }
+        Err(refused) => return refused.answer(),
     };
     let environment = key.environment().map_or("", |e| e.name()).to_string();
-    let stored = store(uploads, &key, &pod, body).await;
-    let (status, record) = match stored {
-        Ok(stored) => (StatusCode::OK, stored),
-        Err((lost, manifest)) => (lost.status(), Stored::new(lost.outcome(), manifest)),
+    let manifest = match read_body(body, MAX_MANIFEST_BYTES).await {
+        Ok(raw) => serde_json::from_slice::<Manifest>(&raw)
+            .map_err(|e| format!("the manifest is not a manifest: {e}")),
+        Err(e @ Unread::TooLong(_)) => Err(format!("the manifest is refused: {e}")),
+        Err(e @ Unread::BrokeOff(_)) => {
+            return error(StatusCode::BAD_REQUEST, format!("the manifest {e}"));
+        }
     };
-    if let Err(error) = uploads.store.record(&key, &pod, &record).await {
-        tracing::error!(environment, namespace = key.namespace(), job = key.job(), pod = pod.as_str(), %error, "recording a results upload failed");
-        return answer(
-            StatusCode::INSUFFICIENT_STORAGE,
-            json!({"error": format!("recording the upload failed: {error}")}),
+    let manifest = match manifest {
+        Ok(manifest) => manifest,
+        Err(reason) => {
+            tracing::warn!(environment, namespace = key.namespace(), job = key.job(), pod = pod.as_str(), %reason, "results upload refused");
+            return error(StatusCode::UNPROCESSABLE_ENTITY, reason);
+        }
+    };
+    let total = manifest.bytes();
+    if total > uploads.max_bytes {
+        let reason = format!(
+            "the files total {total} bytes, over the {} bytes this server takes from one pod",
+            uploads.max_bytes
         );
+        let refused = Stored::new(
+            Outcome::Refused {
+                reason: reason.clone(),
+            },
+            manifest,
+        );
+        return match uploads.store.record(&key, &pod, &refused).await {
+            Ok(in_force) => collected(&in_force).unwrap_or_else(|| {
+                tracing::warn!(
+                    environment,
+                    namespace = key.namespace(),
+                    job = key.job(),
+                    pod = pod.as_str(),
+                    bytes = total,
+                    "results upload refused over the pod limit"
+                );
+                error(StatusCode::PAYLOAD_TOO_LARGE, reason)
+            }),
+            Err(e) => storage(e),
+        };
     }
-    let files = record.manifest.files.len();
-    let bytes = record.manifest.bytes();
-    match &record.outcome {
-        Outcome::Collected {
-            sha256,
-            archive_bytes,
-        } => {
+    let (part_bytes, max_parts) = Open::parts_of(&manifest);
+    let open = Open {
+        key,
+        pod,
+        pod_uid,
+        audience,
+        token_sha256,
+        manifest,
+        part_bytes,
+        max_parts,
+        opened: now(),
+    };
+    let (key, pod) = (&open.key, &open.pod);
+    match uploads
+        .store
+        .begin(&open, uploads.namespace_max_bytes)
+        .await
+    {
+        Ok(Begin::Opened(id)) => {
             tracing::info!(
                 environment,
                 namespace = key.namespace(),
                 job = key.job(),
                 pod = pod.as_str(),
-                files,
-                bytes,
-                archive_bytes,
-                "results stored"
+                upload = id.as_str(),
+                files = open.manifest.files.len(),
+                bytes = total,
+                "results upload opened"
             );
             answer(
-                status,
-                json!({"files": files, "bytes": bytes, "sha256": sha256, "archive_bytes": archive_bytes}),
+                StatusCode::CREATED,
+                json!(Begun::Open {
+                    upload: id.as_str().to_string(),
+                    part_bytes,
+                    location: format!("{UPLOADS}/{}", id.as_str()),
+                }),
             )
         }
-        Outcome::Refused { reason: error } | Outcome::Failed { error } => {
-            tracing::warn!(environment, namespace = key.namespace(), job = key.job(), pod = pod.as_str(), %error, "results upload not stored");
-            answer(status, json!({"error": error}))
+        Ok(Begin::Collected(stored)) => collected(&stored).unwrap_or_else(|| {
+            storage(std::io::Error::other("a collected record holds no receipt"))
+        }),
+        Ok(Begin::OverQuota {
+            namespace,
+            used,
+            wanted,
+            limit,
+        }) => {
+            tracing::warn!(
+                environment,
+                namespace,
+                job = key.job(),
+                pod = pod.as_str(),
+                used,
+                wanted,
+                limit,
+                "results upload deferred over the namespace quota"
+            );
+            error(
+                StatusCode::INSUFFICIENT_STORAGE,
+                format!(
+                    "namespace {namespace} holds {used} bytes of results and open uploads, and this upload may take {wanted} more, over its {limit}-byte quota; try again once Jobs' results are deleted or other uploads finish"
+                ),
+            )
+        }
+        Err(e) => storage(e),
+    }
+}
+
+/// The open upload `raw` names, when the request's token is the one it was opened with or one
+/// issued since to the same pod.
+async fn authorized(
+    uploads: &Uploads,
+    raw: &str,
+    headers: &HeaderMap,
+) -> Result<(UploadId, Open), Box<Response>> {
+    let missing = || {
+        Box::new(error(
+            StatusCode::NOT_FOUND,
+            format!("there is no upload {raw:?}"),
+        ))
+    };
+    let id = UploadId::parse(raw).ok_or_else(missing)?;
+    let open = match uploads.store.upload(&id).await {
+        Ok(Some(open)) => open,
+        Ok(None) => return Err(missing()),
+        Err(e) => return Err(Box::new(storage(e))),
+    };
+    let token = bearer(headers).ok_or_else(|| Box::new(Refused::NoToken.answer()))?;
+    if crucible_crypto::constant_time_eq(digest(&token).as_bytes(), open.token_sha256.as_bytes()) {
+        return Ok((id, open));
+    }
+    let reviewed = async {
+        let cluster = cluster_of(uploads, open.key.environment()).await?;
+        let got = review(&cluster.client, token, &open.audience).await?;
+        if got.namespace != open.key.namespace()
+            || got.pod != open.pod.as_str()
+            || got.uid != open.pod_uid
+        {
+            return Err(Refused::OtherPod {
+                got: format!("{}/{}", got.namespace, got.pod),
+                want: format!("{}/{}", open.key.namespace(), open.pod.as_str()),
+            });
+        }
+        Ok(())
+    };
+    match reviewed.await {
+        Ok(()) => Ok((id, open)),
+        Err(refused) => Err(Box::new(refused.answer())),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum PartLost {
+    #[error("it is longer than the upload's {0}-byte parts")]
+    TooLong(u64),
+    #[error("it broke off after {bytes} bytes: {error}")]
+    BrokeOff { bytes: u64, error: String },
+    #[error("storing it failed: {0}")]
+    Storage(std::io::Error),
+}
+
+/// Writes a part's bytes to `file`; answers their digest and length.
+async fn receive_part(
+    mut file: tokio::fs::File,
+    body: Body,
+    most: u64,
+) -> Result<(String, u64), PartLost> {
+    let mut stream = body.into_data_stream();
+    let mut hash = Sha256::new();
+    let mut bytes: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| PartLost::BrokeOff {
+            bytes,
+            error: e.to_string(),
+        })?;
+        bytes = bytes.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        if bytes > most {
+            return Err(PartLost::TooLong(most));
+        }
+        hash.update(&chunk);
+        file.write_all(&chunk).await.map_err(PartLost::Storage)?;
+    }
+    file.sync_all().await.map_err(PartLost::Storage)?;
+    Ok((hex::encode(hash.finalize()), bytes))
+}
+
+async fn discard(path: &Path) {
+    if let Err(error) = tokio::fs::remove_file(path).await {
+        tracing::warn!(path = %path.display(), %error, "could not remove a received part");
+    }
+}
+
+async fn put_part(
+    State(uploads): State<Arc<Uploads>>,
+    axum::extract::Path((raw, part)): axum::extract::Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let (id, open) = match authorized(&uploads, &raw, &headers).await {
+        Ok(found) => found,
+        Err(refused) => return *refused,
+    };
+    let part = match part.parse::<u32>() {
+        Ok(n) if (1..=open.max_parts).contains(&n) => n,
+        _ => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "part {part:?} is not one of the upload's parts, 1 to {}",
+                    open.max_parts
+                ),
+            );
+        }
+    };
+    let Some(want) = headers
+        .get(SHA256_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase)
+    else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!("part {part} carries no {SHA256_HEADER} header"),
+        );
+    };
+    let (received, file) = match uploads.store.part_file(&id, part).await {
+        Ok(opened) => opened,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return error(StatusCode::NOT_FOUND, format!("there is no upload {raw:?}"));
+        }
+        Err(e) => return storage(e),
+    };
+    let (sha256, bytes) = match receive_part(file, body, open.part_bytes).await {
+        Ok(got) => got,
+        Err(lost) => {
+            discard(&received).await;
+            return match lost {
+                PartLost::Storage(e) => storage(e),
+                PartLost::TooLong(_) => error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("part {part}: {lost}"),
+                ),
+                PartLost::BrokeOff { .. } => {
+                    error(StatusCode::BAD_REQUEST, format!("part {part}: {lost}"))
+                }
+            };
+        }
+    };
+    if sha256 != want {
+        discard(&received).await;
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!("part {part}'s {bytes} bytes have digest {sha256}, not the {want} sent"),
+        );
+    }
+    match uploads.store.keep_part(&id, part, &received).await {
+        Ok(()) => answer(
+            StatusCode::OK,
+            json!({"part": part, "bytes": bytes, "sha256": sha256}),
+        ),
+        Err(e) => {
+            discard(&received).await;
+            storage(e)
         }
     }
 }
 
+/// Whether parts `held` are exactly 1 to `parts`, every one but the last `part_bytes` long.
+fn complete(held: &[(u32, u64)], parts: u32, part_bytes: u64) -> Result<(), String> {
+    if parts == 0 {
+        return Err("an archive is sent in at least one part".into());
+    }
+    let want = usize::try_from(parts).unwrap_or(usize::MAX);
+    for (i, n) in (1..=parts).enumerate() {
+        match held.get(i) {
+            Some((got, _)) if *got == n => {}
+            _ => return Err(format!("part {n} of {parts} has not been received")),
+        }
+    }
+    if let Some((extra, _)) = held.get(want) {
+        return Err(format!(
+            "the upload holds part {extra}, past the {parts} its archive was sent in"
+        ));
+    }
+    let short = held
+        .iter()
+        .take(want.saturating_sub(1))
+        .find(|(_, len)| *len != part_bytes);
+    match short {
+        Some((n, len)) => Err(format!(
+            "part {n} holds {len} bytes; every part but the last holds {part_bytes}"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Records that upload `id` failed and drops it, unless the pod's files are collected.
+async fn failed(uploads: &Uploads, id: &UploadId, open: &Open, reason: String) -> Response {
+    let (key, pod) = (&open.key, &open.pod);
+    let record = Stored::new(
+        Outcome::Failed {
+            error: reason.clone(),
+        },
+        open.manifest.clone(),
+    );
+    let in_force = uploads.store.record(key, pod, &record).await;
+    if let Err(e) = uploads.store.abort(id).await {
+        tracing::warn!(upload = id.as_str(), error = %e, "could not remove a failed upload");
+    }
+    match in_force {
+        Ok(stored) => match stored.receipt() {
+            Some(receipt) => answer(StatusCode::OK, json!(receipt)),
+            None => {
+                tracing::warn!(namespace = key.namespace(), job = key.job(), pod = pod.as_str(), error = %reason, "results upload not stored");
+                error(StatusCode::UNPROCESSABLE_ENTITY, reason)
+            }
+        },
+        Err(e) => storage(e),
+    }
+}
+
+async fn finish(
+    State(uploads): State<Arc<Uploads>>,
+    axum::extract::Path(raw): axum::extract::Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let (id, open) = match authorized(&uploads, &raw, &headers).await {
+        Ok(found) => found,
+        Err(refused) => return *refused,
+    };
+    let finish = match read_body(body, MAX_FINISH_BYTES).await {
+        Ok(raw) => serde_json::from_slice::<Finish>(&raw).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    let finish = match finish {
+        Ok(finish) => finish,
+        Err(e) => return error(StatusCode::BAD_REQUEST, format!("the finish call: {e}")),
+    };
+    let held = match uploads.store.parts(&id).await {
+        Ok(held) => held,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return error(StatusCode::NOT_FOUND, format!("there is no upload {raw:?}"));
+        }
+        Err(e) => return storage(e),
+    };
+    if let Err(missing) = complete(&held, finish.parts, open.part_bytes) {
+        return error(StatusCode::CONFLICT, missing);
+    }
+    let assembled = match uploads
+        .store
+        .assemble(&id, finish.parts, &open.manifest)
+        .await
+    {
+        Ok(assembled) => assembled,
+        Err(Unassembled::Storage(e)) => return storage(e),
+        Err(Unassembled::Damaged(damaged)) => {
+            return failed(&uploads, &id, &open, damaged.to_string()).await;
+        }
+    };
+    if assembled.sha256 != finish.sha256.to_ascii_lowercase() {
+        let reason = format!(
+            "the parts join into an archive with digest {}, not the {} the collector sent",
+            assembled.sha256, finish.sha256
+        );
+        return failed(&uploads, &id, &open, reason).await;
+    }
+    let stored = Stored::new(
+        Outcome::Collected {
+            sha256: assembled.sha256.clone(),
+            archive_bytes: assembled.bytes,
+        },
+        open.manifest.clone(),
+    );
+    let in_force = uploads
+        .store
+        .publish(&open.key, &open.pod, &assembled.path, &stored)
+        .await;
+    if let Err(e) = uploads.store.abort(&id).await {
+        tracing::warn!(upload = id.as_str(), error = %e, "could not remove a finished upload");
+    }
+    let in_force = match in_force {
+        Ok(in_force) => in_force,
+        Err(e) => return storage(e),
+    };
+    let Some(receipt) = in_force.receipt() else {
+        return storage(std::io::Error::other("a published record holds no receipt"));
+    };
+    let key = &open.key;
+    tracing::info!(
+        environment = key.environment().map_or("", |e| e.name()),
+        namespace = key.namespace(),
+        job = key.job(),
+        pod = open.pod.as_str(),
+        files = receipt.files,
+        bytes = receipt.bytes,
+        archive_bytes = receipt.archive_bytes,
+        parts = finish.parts,
+        "results stored"
+    );
+    answer(StatusCode::OK, json!(receipt))
+}
+
+async fn abort(
+    State(uploads): State<Arc<Uploads>>,
+    axum::extract::Path(raw): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (id, _) = match authorized(&uploads, &raw, &headers).await {
+        Ok(found) => found,
+        Err(refused) => return *refused,
+    };
+    match uploads.store.abort(&id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => storage(e),
+    }
+}
+
 pub fn router(uploads: Arc<Uploads>) -> Router {
-    let router = Router::new().route(PATH, axum::routing::post(upload));
+    let router = Router::new()
+        .route(PATH, axum::routing::post(begin))
+        .route(
+            &format!("{UPLOADS}/{{upload}}"),
+            axum::routing::post(finish).delete(abort),
+        )
+        .route(
+            &format!("{UPLOADS}/{{upload}}/{{part}}"),
+            axum::routing::put(put_part),
+        );
     #[cfg(feature = "environments")]
     let router = router.route(
         &format!("{PATH}/{{namespace}}/{{environment}}"),
-        axum::routing::post(upload_in_environment),
+        axum::routing::post(begin_in_environment),
     );
     router.with_state(uploads)
 }

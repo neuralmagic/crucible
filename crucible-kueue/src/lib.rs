@@ -124,6 +124,7 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
             client.clone(),
             cfg.guest_api,
             SWEEP_PERIOD,
+            collector.abandoned_after(),
         ));
         let uploads = results::upload::router(Arc::new(results::upload::Uploads {
             client: client.clone(),
@@ -131,6 +132,7 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
             store: collector.store.clone(),
             audience: collector.upload_url(),
             max_bytes: collector.max_bytes,
+            namespace_max_bytes: collector.namespace_max_bytes,
             guest_api: cfg.guest_api,
         }));
         let downloads = server::results::download_router(server::results::Downloads {

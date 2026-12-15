@@ -167,8 +167,9 @@ tool calls over cert-manager HTTPS work with no per-pack configuration.
 ### Job results
 
 A Job submitted into an environment with `results` uploads its results directory like a Job on
-the host (see the `crucible-kueue` README), to
-`<--results-url>/results/upload/<namespace>/<environment>`:
+the host (see the `crucible-kueue` README). It opens the upload at
+`<--results-url>/results/upload/<namespace>/<environment>`, then sends its parts to the
+`/results/uploads/<id>` that call answers:
 
 - **Token:** the collector's projected service account token is issued by the guest's API server
   (vcluster requests it when it syncs the pod), bound to that environment's upload URL, and lasts
@@ -179,6 +180,7 @@ the host (see the `crucible-kueue` README), to
 - **Review:** the server reviews the token with the guest's API server, through the guest
   kubeconfig it already holds, and reads the pod and its Job from the guest. A host token, or a
   token bound to another environment, is refused.
+- **Quota:** the environment's files count against the namespace it is in.
 - **Retention:** the files are kept until the Job is deleted, or the environment is deleted or
   expires. `client.results(..., environment=env_name)` downloads them.
 

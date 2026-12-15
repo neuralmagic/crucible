@@ -6,11 +6,15 @@
 mod common;
 
 use common::{config, noise, same_files, serve_on, status, task_token};
-use crucible_kueue::collector::{Collector, Upload, UploadError, send};
-use crucible_kueue::results::store::Store;
+use crucible_kueue::collector::{
+    self, Collector, Upload, UploadError, begin, finish, located, put_part,
+};
+use crucible_kueue::results::store::{JobKey, Open, Outcome, PodName, Store, Stored};
+use crucible_kueue::results::{Begun, Directory, Manifest, SHA256_HEADER};
 use crucible_kueue_client::{Client, Error, Token};
 use serde_json::{Map, Value, json};
-use std::time::Duration;
+use sha2::Digest;
+use std::time::{Duration, Instant};
 
 const POD_TOKEN: &str = "pod-token";
 const POD: &str = "bench-x7k2p";
@@ -84,11 +88,16 @@ fn cluster(audience: String) -> kube::Client {
 struct Served {
     client: Client,
     upload: Upload,
+    store: Store,
     _store: tempfile::TempDir,
     _token: tempfile::TempDir,
 }
 
 async fn serve_collecting(max_bytes: u64) -> Served {
+    serve_with_quota(max_bytes, u64::MAX).await
+}
+
+async fn serve_with_quota(max_bytes: u64, namespace_max_bytes: u64) -> Served {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base: reqwest::Url = format!("http://{}", listener.local_addr().unwrap())
         .parse()
@@ -97,6 +106,7 @@ async fn serve_collecting(max_bytes: u64) -> Served {
     let collector = Collector {
         image: "kueue".into(),
         max_bytes,
+        namespace_max_bytes,
         url: base,
         ca: None,
         upload_seconds: 60,
@@ -117,6 +127,7 @@ async fn serve_collecting(max_bytes: u64) -> Served {
             ca: None,
             window: Duration::from_secs(60),
         },
+        store: Store::new(store.path()),
         _store: store,
         _token: token,
     }
@@ -145,7 +156,7 @@ async fn every_file_a_pod_uploads_downloads_whole_whatever_its_size_or_count() {
         .unwrap();
     }
 
-    let receipt = send(&reqwest::Client::new(), dir.path(), &served.upload)
+    let receipt = collector::upload(&reqwest::Client::new(), dir.path(), &served.upload)
         .await
         .unwrap();
     assert_eq!(receipt.files, 5002);
@@ -205,7 +216,7 @@ async fn files_over_the_servers_limit_are_refused_loudly_and_nothing_is_written(
     let served = serve_collecting(1000).await;
     let dir = tempfile::tempdir().unwrap();
     noise(&dir.path().join("big.bin"), 1001);
-    let refused = send(&reqwest::Client::new(), dir.path(), &served.upload)
+    let refused = collector::upload(&reqwest::Client::new(), dir.path(), &served.upload)
         .await
         .unwrap_err();
     assert!(
@@ -247,7 +258,7 @@ async fn an_upload_without_the_pods_token_is_refused() {
         token: forged.path().join("token"),
         ..served.upload.clone()
     };
-    let refused = send(&reqwest::Client::new(), dir.path(), &upload)
+    let refused = collector::upload(&reqwest::Client::new(), dir.path(), &upload)
         .await
         .unwrap_err();
     assert!(
@@ -263,4 +274,220 @@ async fn an_upload_without_the_pods_token_is_refused() {
         .await
         .unwrap();
     assert_eq!(listed["state"], "pending", "{listed:#}");
+}
+
+/// The archive the collector sends of `dir`, and its manifest.
+fn archived(dir: &std::path::Path) -> (Manifest, Vec<u8>) {
+    let walked = Directory::walk(dir);
+    let mut archive = Vec::new();
+    walked.archive(&mut archive).unwrap();
+    (walked.manifest, archive)
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
+/// Opens an upload of `manifest` as the pod: where it is, and the size of its parts.
+async fn opened(served: &Served, manifest: &Manifest) -> (reqwest::Url, usize) {
+    match begin(&reqwest::Client::new(), &served.upload, manifest)
+        .await
+        .unwrap()
+    {
+        Begun::Open {
+            location,
+            part_bytes,
+            ..
+        } => (
+            located(&served.upload, &location).unwrap(),
+            usize::try_from(part_bytes).unwrap(),
+        ),
+        other => panic!("no upload was opened: {other:?}"),
+    }
+}
+
+async fn downloaded_whole(served: &Served, dir: &std::path::Path) {
+    let dest = tempfile::tempdir().unwrap();
+    let written = served
+        .client
+        .results("Job", "bench", dest.path(), None, None, None)
+        .await
+        .unwrap();
+    same_files(dir, dest.path(), &written);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn collected_files_outlive_a_lost_receipt_and_every_retry_after_it() {
+    let served = serve_collecting(u64::MAX).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("result.json"), br#"{"p50": 1.5}"#).unwrap();
+    noise(&dir.path().join("trace.bin"), 1 << 20);
+    let (manifest, archive) = archived(dir.path());
+    let http = reqwest::Client::new();
+    let (at, _) = opened(&served, &manifest).await;
+    put_part(&http, &served.upload, &at, 1, archive.clone().into())
+        .await
+        .unwrap();
+    let receipt = finish(&http, &served.upload, &at, 1, &sha256(&archive))
+        .await
+        .unwrap();
+
+    let again = finish(&http, &served.upload, &at, 1, &sha256(&archive))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&again, UploadError::Answered { status: 404, .. }),
+        "{again}"
+    );
+    let mut damaged = manifest.clone();
+    damaged.files.pop();
+    for retry in [&manifest, &damaged] {
+        assert_eq!(
+            begin(&http, &served.upload, retry).await.unwrap(),
+            Begun::Collected(receipt.clone()),
+            "a retry opens no upload that could replace the collected files"
+        );
+    }
+    assert_eq!(
+        collector::upload(&http, dir.path(), &served.upload)
+            .await
+            .unwrap(),
+        receipt
+    );
+    downloaded_whole(&served, dir.path()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_whose_connection_drops_is_sent_again_alone_and_the_archive_comes_back_whole() {
+    use tokio::io::AsyncWriteExt;
+    let served = serve_collecting(u64::MAX).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("result.json"), br#"{"p50": 1.5}"#).unwrap();
+    noise(&dir.path().join("trace.bin"), 20 << 20);
+    let (manifest, archive) = archived(dir.path());
+    let http = reqwest::Client::new();
+    let (at, size) = opened(&served, &manifest).await;
+    let parts: Vec<&[u8]> = archive.chunks(size).collect();
+    assert_eq!(parts.len(), 3);
+    put_part(&http, &served.upload, &at, 1, parts[0].to_vec().into())
+        .await
+        .unwrap();
+
+    let address = at.socket_addrs(|| None).unwrap()[0];
+    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let head = format!(
+        "PUT {}/2 HTTP/1.1\r\nhost: {address}\r\nauthorization: Bearer {POD_TOKEN}\r\n{SHA256_HEADER}: {}\r\ncontent-length: {}\r\n\r\n",
+        at.path(),
+        sha256(parts[1]),
+        parts[1].len()
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    socket.write_all(&parts[1][..size / 2]).await.unwrap();
+    drop(socket);
+
+    let early = finish(&http, &served.upload, &at, 3, &sha256(&archive))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&early, UploadError::Answered { status: 409, error }
+            if error == "part 2 of 3 has not been received"),
+        "{early}"
+    );
+    for (n, part) in [(2, parts[1]), (3, parts[2])] {
+        put_part(&http, &served.upload, &at, n, part.to_vec().into())
+            .await
+            .unwrap();
+    }
+    let receipt = finish(&http, &served.upload, &at, 3, &sha256(&archive))
+        .await
+        .unwrap();
+    assert_eq!(receipt.sha256, sha256(&archive));
+    assert_eq!(receipt.archive_bytes, u64::try_from(archive.len()).unwrap());
+    downloaded_whole(&served, dir.path()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_whose_digest_does_not_match_its_bytes_is_refused() {
+    let served = serve_collecting(u64::MAX).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("result.json"), br#"{"p50": 1.5}"#).unwrap();
+    let (manifest, archive) = archived(dir.path());
+    let http = reqwest::Client::new();
+    let (at, _) = opened(&served, &manifest).await;
+    let wrong = http
+        .put(format!("{at}/1"))
+        .bearer_auth(POD_TOKEN)
+        .header(SHA256_HEADER, sha256(b"other bytes"))
+        .body(archive.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 400);
+    let error: Value = serde_json::from_str(&wrong.text().await.unwrap()).unwrap();
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("not the {} sent", sha256(b"other bytes"))),
+        "{error}"
+    );
+    let early = finish(&http, &served.upload, &at, 1, &sha256(&archive))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&early, UploadError::Answered { status: 409, .. }),
+        "{early}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_namespace_past_its_quota_is_answered_507_and_the_upload_waits_for_room() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("result.json"), br#"{"p50": 1.5}"#).unwrap();
+    let (manifest, _) = archived(dir.path());
+    let (part_bytes, parts) = Open::parts_of(&manifest);
+    let served = serve_with_quota(u64::MAX, part_bytes * u64::from(parts) + 100).await;
+    let earlier = JobKey::new("team-e2e", "earlier", "earlier-uid").unwrap();
+    let source = served.store.root().join("earlier.tar.gz");
+    std::fs::write(&source, [0; 200]).unwrap();
+    served
+        .store
+        .publish(
+            &earlier,
+            &PodName::parse("earlier-a").unwrap(),
+            &source,
+            &Stored::new(
+                Outcome::Collected {
+                    sha256: sha256(&[0; 200]),
+                    archive_bytes: 200,
+                },
+                Manifest::default(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let refused = begin(&reqwest::Client::new(), &served.upload, &manifest)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, UploadError::Answered { status: 507, error }
+            if error.starts_with("namespace team-e2e holds 200 bytes")),
+        "{refused}"
+    );
+    assert!(refused.transient());
+
+    let started = Instant::now();
+    let waiting = tokio::spawn({
+        let upload = served.upload.clone();
+        let dir = dir.path().to_path_buf();
+        async move { collector::upload(&reqwest::Client::new(), &dir, &upload).await }
+    });
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!waiting.is_finished(), "the upload waits for room");
+    served.store.forget(&earlier).await.unwrap();
+    let receipt = waiting.await.unwrap().unwrap();
+    assert_eq!(receipt.files, 1);
+    assert!(started.elapsed() >= Duration::from_millis(1500));
+    downloaded_whole(&served, dir.path()).await;
 }

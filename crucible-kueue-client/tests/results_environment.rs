@@ -9,7 +9,7 @@ mod common;
 
 use base64::Engine;
 use common::{config, noise, same_files, serve_on, status, task_token};
-use crucible_kueue::collector::{Collector, Upload, UploadError, client, send};
+use crucible_kueue::collector::{self, Collector, Upload, UploadError, client};
 use crucible_kueue::config::GuestApi;
 use crucible_kueue::results::store::Store;
 use crucible_kueue::results::upload::environment_url;
@@ -178,6 +178,7 @@ async fn serve_environment() -> Served {
     let collector = Collector {
         image: "kueue".into(),
         max_bytes: u64::MAX,
+        namespace_max_bytes: u64::MAX,
         url: format!("http://{address}").parse().unwrap(),
         ca: None,
         upload_seconds: 60,
@@ -223,7 +224,7 @@ async fn a_guest_pods_files_are_reviewed_by_its_guest_stored_and_downloaded_whol
     std::fs::write(dir.path().join("result.json"), br#"{"p50": 2.5}"#).unwrap();
     noise(&dir.path().join("runs/trace.bin"), 3 << 20);
 
-    let receipt = send(&client(&served.upload).unwrap(), dir.path(), &served.upload)
+    let receipt = collector::upload(&client(&served.upload).unwrap(), dir.path(), &served.upload)
         .await
         .unwrap();
     assert_eq!(receipt.files, 2);
@@ -279,7 +280,9 @@ async fn a_guest_token_is_refused_at_this_clusters_url_and_another_environments(
             address: None,
             ..served.upload.clone()
         };
-        let refused = send(&http, dir.path(), &upload).await.unwrap_err();
+        let refused = collector::upload(&http, dir.path(), &upload)
+            .await
+            .unwrap_err();
         assert!(
             matches!(&refused, UploadError::Answered { status: 401, .. }),
             "{url}: {refused}"
@@ -292,7 +295,7 @@ async fn a_guest_token_is_refused_at_this_clusters_url_and_another_environments(
         token: forged.path().join("token"),
         ..served.upload.clone()
     };
-    let refused = send(&client(&upload).unwrap(), dir.path(), &upload)
+    let refused = collector::upload(&client(&upload).unwrap(), dir.path(), &upload)
         .await
         .unwrap_err();
     assert!(

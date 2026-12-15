@@ -8,7 +8,7 @@ use crate::kueue::KubeError;
 use crate::manifest::{ManifestError, WorkloadKind};
 use crate::report;
 use crate::results::store::{BadName, EnvironmentKey, JobKey, Outcome, PodName, Store, Stored};
-use crate::results::{Entry, select};
+use crate::results::{Entry, SHA256_HEADER, select};
 use crate::server::{Access, DEFAULT_LOG_BUDGET, KueueMcp, ToolError};
 use axum::Router;
 use axum::body::Body;
@@ -32,9 +32,6 @@ pub const MAX_CONTENT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The most files one `workload_results` call lists.
 const FILES_PAGE: usize = 4096;
-
-/// The digest header of a downloaded archive: the hex SHA-256 of the gzipped tar.
-pub const SHA256_HEADER: &str = "x-crucible-sha256";
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ResultsArgs {

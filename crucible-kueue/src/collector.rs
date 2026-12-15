@@ -4,14 +4,18 @@
 
 use crate::config::Config;
 use crate::manifest::{self, ManifestError, Normalized, WorkloadKind};
-use crate::results::Directory;
 use crate::results::store::Store;
+use crate::results::{Begun, Directory, Finish, Manifest, SHA256_HEADER};
+use axum::body::Bytes;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{SignalKind, signal};
+
+pub use crate::results::Receipt;
 
 /// The name of the volume and the container the server adds.
 pub const NAME: &str = "crucible-results";
@@ -31,10 +35,15 @@ pub const CA_ENV: &str = "CRUCIBLE_RESULTS_CA";
 
 pub const DEFAULT_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
+pub const DEFAULT_NAMESPACE_MAX_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+
 pub const DEFAULT_UPLOAD_SECONDS: u32 = 600;
 
 /// How long the kubelet gives the collector beyond its upload window before it kills it.
 const GRACE_MARGIN_SECONDS: u32 = 30;
+
+/// The grace period Kubernetes gives a pod that sets none.
+const DEFAULT_GRACE_SECONDS: u64 = 30;
 
 const TOKEN_SECONDS: u32 = 3600;
 
@@ -47,6 +56,8 @@ pub struct Collector {
     pub image: String,
     /// The most bytes of files the server takes from one pod.
     pub max_bytes: u64,
+    /// The most bytes the server keeps for one namespace and its environments.
+    pub namespace_max_bytes: u64,
     /// This server's base URL as workload pods reach it.
     pub url: url::Url,
     /// The PEM bundle collectors verify the server's certificate with, for an `https` URL.
@@ -64,6 +75,13 @@ impl Collector {
             self.url.as_str().trim_end_matches('/'),
             crate::results::upload::PATH
         )
+    }
+
+    /// How long after it was opened an upload is past every collector's window.
+    pub fn abandoned_after(&self) -> Duration {
+        Duration::from_secs(u64::from(
+            self.upload_seconds.saturating_add(GRACE_MARGIN_SECONDS),
+        ))
     }
 
     /// Where the collectors of a Job in this cluster upload.
@@ -122,6 +140,7 @@ impl Collector {
         Self {
             image: image.to_string(),
             max_bytes,
+            namespace_max_bytes: DEFAULT_NAMESPACE_MAX_BYTES,
             url: url::Url::parse("https://crucible-kueue.crucible-system.svc.cluster.local:8850")
                 .unwrap_or_else(|e| panic!("{e}")),
             ca: None,
@@ -344,18 +363,19 @@ impl Normalized {
             "{POD_SPEC}: added the {NAME} volume at {}, the {NAME} container, which uploads the files there to this server when the Job's containers exit, and the {TOKEN_VOLUME} volume holding its token",
             dir.as_str()
         ));
-        let grace = collector
-            .upload_seconds
-            .saturating_add(GRACE_MARGIN_SECONDS);
-        let set = spec
+        let own = spec
             .get("terminationGracePeriodSeconds")
-            .and_then(Value::as_u64);
-        if set.is_none_or(|s| s < u64::from(grace)) {
-            spec.insert("terminationGracePeriodSeconds".into(), json!(grace));
-            self.server_changes.push(format!(
-                "{POD_SPEC}/terminationGracePeriodSeconds: set to {grace}, the collector's upload window and a margin"
-            ));
-        }
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_GRACE_SECONDS);
+        let grace = own.saturating_add(u64::from(
+            collector
+                .upload_seconds
+                .saturating_add(GRACE_MARGIN_SECONDS),
+        ));
+        spec.insert("terminationGracePeriodSeconds".into(), json!(grace));
+        self.server_changes.push(format!(
+            "{POD_SPEC}/terminationGracePeriodSeconds: set to {grace}, the containers' own {own} and the collector's upload window and a margin"
+        ));
         self.server_changes
             .extend(manifest::add_pull_secrets(spec, POD_SPEC, cfg)?);
         self.pod_sets = manifest::pod_sets_of(self.kind, &self.object)?;
@@ -411,10 +431,12 @@ pub enum UploadError {
     Client(#[source] reqwest::Error),
     #[error("archiving the files: {0}")]
     Archive(#[source] io::Error),
-    #[error("sending the files: {0}")]
+    #[error("sending to the server: {0}")]
     Send(#[source] reqwest::Error),
     #[error("the server answered HTTP {status}: {error}")]
     Answered { status: u16, error: String },
+    #[error("the server answered {got}, which is not {want}")]
+    Unexpected { want: &'static str, got: String },
     #[error("the server stored an archive with digest {stored}, not the {sent} sent")]
     Digest { stored: String, sent: String },
     #[error("the archiver stopped: {0}")]
@@ -422,171 +444,375 @@ pub enum UploadError {
 }
 
 impl UploadError {
-    /// Whether the same upload may succeed if tried again.
-    fn transient(&self) -> bool {
+    /// Whether the same call may succeed if made again.
+    pub fn transient(&self) -> bool {
         match self {
-            Self::Token { .. } | Self::Send(_) | Self::Digest { .. } | Self::Join(_) => true,
-            Self::Answered { status, .. } => *status >= 500 && *status != 507,
-            Self::Client(_) | Self::Archive(_) => false,
+            Self::Token { .. } | Self::Send(_) | Self::Join(_) => true,
+            Self::Answered { status, .. } => *status >= 500 || matches!(status, 408 | 429),
+            Self::Client(_) | Self::Archive(_) | Self::Unexpected { .. } | Self::Digest { .. } => {
+                false
+            }
+        }
+    }
+
+    fn status(&self) -> Option<u16> {
+        match self {
+            Self::Answered { status, .. } => Some(*status),
+            _ => None,
         }
     }
 }
 
-const CHUNK: usize = 256 * 1024;
-
-/// The archive's bytes in chunks for the request body, and their digest and length.
-struct Chunks {
-    tx: tokio::sync::mpsc::Sender<io::Result<Vec<u8>>>,
+/// The archive's bytes cut into parts of `size` for the server, and their digest.
+struct Parts {
+    tx: tokio::sync::mpsc::Sender<Bytes>,
+    size: usize,
     pending: Vec<u8>,
     hash: Sha256,
-    bytes: u64,
 }
 
-impl Chunks {
-    fn send(&mut self, chunk: Vec<u8>) -> io::Result<()> {
+impl Parts {
+    fn send(&mut self, part: Vec<u8>) -> io::Result<()> {
         self.tx
-            .blocking_send(Ok(chunk))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the request ended"))
+            .blocking_send(Bytes::from(part))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the upload ended"))
+    }
+
+    /// Sends what is left as the last part; answers the archive's digest.
+    fn finish(mut self) -> io::Result<String> {
+        let last = std::mem::take(&mut self.pending);
+        self.send(last)?;
+        Ok(hex::encode(self.hash.finalize()))
     }
 }
 
-impl Write for Chunks {
+impl Write for Parts {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.hash.update(buf);
-        self.bytes += u64::try_from(buf.len()).unwrap_or(u64::MAX);
         self.pending.extend_from_slice(buf);
-        if self.pending.len() >= CHUNK {
-            let chunk = std::mem::replace(&mut self.pending, Vec::with_capacity(CHUNK));
-            self.send(chunk)?;
+        while self.pending.len() > self.size {
+            let rest = self.pending.split_off(self.size);
+            let part = std::mem::replace(&mut self.pending, rest);
+            self.send(part)?;
         }
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if !self.pending.is_empty() {
-            let chunk = std::mem::take(&mut self.pending);
-            self.send(chunk)?;
-        }
         Ok(())
     }
 }
 
-/// What the server stored.
-#[derive(Debug, serde::Deserialize, serde::Serialize)]
-pub struct Receipt {
-    pub files: usize,
-    pub bytes: u64,
-    pub sha256: String,
-    pub archive_bytes: u64,
+async fn token(upload: &Upload) -> Result<String, UploadError> {
+    tokio::fs::read_to_string(&upload.token)
+        .await
+        .map(|t| t.trim().to_string())
+        .map_err(|source| UploadError::Token {
+            path: upload.token.clone(),
+            source,
+        })
 }
 
-/// Sends the files under `dir` to the server once.
-pub async fn send(
+/// Sends `request` with the pod's token; answers the body of a successful response.
+async fn call(upload: &Upload, request: reqwest::RequestBuilder) -> Result<String, UploadError> {
+    let response = request
+        .bearer_auth(token(upload).await?)
+        .send()
+        .await
+        .map_err(UploadError::Send)?;
+    let status = response.status();
+    let text = response.text().await.map_err(UploadError::Send)?;
+    if status.is_success() {
+        return Ok(text);
+    }
+    let error = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or(text);
+    Err(UploadError::Answered {
+        status: status.as_u16(),
+        error,
+    })
+}
+
+fn parsed<T: serde::de::DeserializeOwned>(
+    text: &str,
+    want: &'static str,
+) -> Result<T, UploadError> {
+    serde_json::from_str(text).map_err(|e| UploadError::Unexpected {
+        want,
+        got: format!("{text:?} ({e})"),
+    })
+}
+
+/// Opens an upload of the files `manifest` lists.
+pub async fn begin(
+    client: &reqwest::Client,
+    upload: &Upload,
+    manifest: &Manifest,
+) -> Result<Begun, UploadError> {
+    let body = serde_json::to_vec(manifest).map_err(|e| UploadError::Archive(e.into()))?;
+    let text = call(
+        upload,
+        client
+            .post(&upload.url)
+            .header("content-type", "application/json")
+            .body(body),
+    )
+    .await?;
+    parsed(&text, "an opened upload")
+}
+
+/// The URL of the upload the server opened at `location`.
+pub fn located(upload: &Upload, location: &str) -> Result<reqwest::Url, UploadError> {
+    reqwest::Url::parse(&upload.url)
+        .and_then(|base| base.join(location))
+        .map_err(|e| UploadError::Unexpected {
+            want: "an upload's path",
+            got: format!("{location:?} ({e})"),
+        })
+}
+
+/// Sends part `part` of the archive to the upload at `at`.
+pub async fn put_part(
+    client: &reqwest::Client,
+    upload: &Upload,
+    at: &reqwest::Url,
+    part: u32,
+    bytes: Bytes,
+) -> Result<(), UploadError> {
+    let sha256 = hex::encode(Sha256::digest(&bytes));
+    call(
+        upload,
+        client
+            .put(format!("{at}/{part}"))
+            .header(SHA256_HEADER, sha256)
+            .header("content-type", "application/octet-stream")
+            .body(bytes),
+    )
+    .await
+    .map(drop)
+}
+
+/// Finishes the upload at `at`, whose archive went in `parts` parts and has digest `sha256`.
+pub async fn finish(
+    client: &reqwest::Client,
+    upload: &Upload,
+    at: &reqwest::Url,
+    parts: u32,
+    sha256: &str,
+) -> Result<Receipt, UploadError> {
+    let finish = Finish {
+        parts,
+        sha256: sha256.to_string(),
+    };
+    let body = serde_json::to_vec(&finish).map_err(|e| UploadError::Archive(e.into()))?;
+    let text = call(
+        upload,
+        client
+            .post(at.clone())
+            .header("content-type", "application/json")
+            .body(body),
+    )
+    .await?;
+    parsed(&text, "a receipt")
+}
+
+/// Drops the upload at `at`.
+pub async fn abort(
+    client: &reqwest::Client,
+    upload: &Upload,
+    at: &reqwest::Url,
+) -> Result<(), UploadError> {
+    call(upload, client.delete(at.clone())).await.map(drop)
+}
+
+/// Backs off between tries until the upload window closes.
+struct Window {
+    deadline: Instant,
+    pause: Duration,
+}
+
+impl Window {
+    const FIRST: Duration = Duration::from_secs(1);
+
+    fn new(length: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + length,
+            pause: Self::FIRST,
+        }
+    }
+
+    /// Waits before the next try; false when the window closes first.
+    async fn wait(&mut self, error: &UploadError) -> bool {
+        if Instant::now() + self.pause >= self.deadline {
+            return false;
+        }
+        tracing::warn!(%error, retry_in = ?self.pause, "results upload failed; trying again");
+        tokio::time::sleep(self.pause).await;
+        self.pause = (self.pause * 2).min(Duration::from_secs(30));
+        true
+    }
+
+    /// Makes `call` until it succeeds, fails in a way `retry` says will last, or the window
+    /// closes.
+    async fn retried<T, F, Fut>(
+        &mut self,
+        mut call: F,
+        retry: impl Fn(&UploadError) -> bool,
+    ) -> Result<T, UploadError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, UploadError>>,
+    {
+        loop {
+            match call().await {
+                Ok(done) => {
+                    self.pause = Self::FIRST;
+                    return Ok(done);
+                }
+                Err(error) if retry(&error) && self.wait(&error).await => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+/// How an attempt at an upload ended without a receipt.
+enum Ended {
+    /// The server no longer holds the upload; a new one may be opened.
+    Lost(UploadError),
+    Failed(UploadError),
+}
+
+impl From<UploadError> for Ended {
+    fn from(error: UploadError) -> Self {
+        match error.status() {
+            Some(404) => Self::Lost(error),
+            _ => Self::Failed(error),
+        }
+    }
+}
+
+/// Sends the archive of `walked` in parts to the upload at `at`, then finishes it.
+async fn send_parts(
+    client: &reqwest::Client,
+    walked: &Arc<Directory>,
+    upload: &Upload,
+    window: &mut Window,
+    at: &reqwest::Url,
+    part_bytes: u64,
+) -> Result<Receipt, Ended> {
+    let size = usize::try_from(part_bytes).map_err(|_| UploadError::Unexpected {
+        want: "a part size this host can hold",
+        got: part_bytes.to_string(),
+    })?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+    let dir = walked.clone();
+    let archiver = tokio::task::spawn_blocking(move || {
+        let mut parts = Parts {
+            tx,
+            size,
+            pending: Vec::with_capacity(size),
+            hash: Sha256::new(),
+        };
+        dir.archive(&mut parts)?;
+        parts.finish()
+    });
+    let mut sent: u32 = 0;
+    while let Some(bytes) = rx.recv().await {
+        sent = sent.saturating_add(1);
+        let part = sent;
+        window
+            .retried(
+                || put_part(client, upload, at, part, bytes.clone()),
+                |e| e.transient() || e.status() == Some(400),
+            )
+            .await?;
+    }
+    let sha256 = archiver
+        .await
+        .map_err(|e| UploadError::Join(e.to_string()))?
+        .map_err(UploadError::Archive)?;
+    let receipt = window
+        .retried(
+            || finish(client, upload, at, sent, &sha256),
+            UploadError::transient,
+        )
+        .await?;
+    if receipt.sha256 != sha256 {
+        return Err(Ended::Failed(UploadError::Digest {
+            stored: receipt.sha256,
+            sent: sha256,
+        }));
+    }
+    Ok(receipt)
+}
+
+/// Uploads the files under `dir` within the upload's window: it opens an upload, sends the
+/// archive in parts, resending only a part that failed, and finishes it. A failure that may pass
+/// is tried again; an upload the server lost is opened anew.
+pub async fn upload(
     client: &reqwest::Client,
     dir: &Path,
     upload: &Upload,
 ) -> Result<Receipt, UploadError> {
-    let token = tokio::fs::read_to_string(&upload.token)
-        .await
-        .map_err(|source| UploadError::Token {
-            path: upload.token.clone(),
-            source,
-        })?;
-    let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(8);
+    let mut window = Window::new(upload.window);
     let dir = dir.to_path_buf();
-    let archiver = tokio::task::spawn_blocking(move || {
-        let walked = Directory::walk(&dir);
-        let mut line = serde_json::to_vec(&walked.manifest)?;
-        line.push(b'\n');
-        let mut chunks = Chunks {
-            tx,
-            pending: Vec::with_capacity(CHUNK),
-            hash: Sha256::new(),
-            bytes: 0,
+    let walked = Arc::new(
+        tokio::task::spawn_blocking(move || Directory::walk(&dir))
+            .await
+            .map_err(|e| UploadError::Join(e.to_string()))?,
+    );
+    loop {
+        let begun = window
+            .retried(
+                || begin(client, upload, &walked.manifest),
+                UploadError::transient,
+            )
+            .await?;
+        let (location, part_bytes) = match begun {
+            Begun::Collected(receipt) => return Ok(receipt),
+            Begun::Open {
+                location,
+                part_bytes,
+                ..
+            } => (location, part_bytes),
         };
-        chunks.send(line)?;
-        let archived = walked.archive(&mut chunks).and_then(|()| chunks.flush());
-        if let Err(e) = archived {
-            let _ = chunks
-                .tx
-                .blocking_send(Err(io::Error::new(e.kind(), e.to_string())));
-            return Err(e);
+        let at = located(upload, &location)?;
+        match send_parts(client, &walked, upload, &mut window, &at, part_bytes).await {
+            Ok(receipt) => return Ok(receipt),
+            Err(Ended::Lost(error)) => {
+                if !window.wait(&error).await {
+                    return Err(error);
+                }
+            }
+            Err(Ended::Failed(error)) => {
+                if let Err(abort_error) = abort(client, upload, &at).await {
+                    tracing::warn!(error = %abort_error, "could not drop the failed upload");
+                }
+                return Err(error);
+            }
         }
-        Ok(hex::encode(chunks.hash.finalize()))
-    });
-    let body = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
-    });
-    let sent = client
-        .post(&upload.url)
-        .bearer_auth(token.trim())
-        .header("content-type", "application/octet-stream")
-        .body(reqwest::Body::wrap_stream(body))
-        .send()
-        .await;
-    let digest = match archiver
-        .await
-        .map_err(|e| UploadError::Join(e.to_string()))?
-    {
-        Ok(digest) => Some(digest),
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => None,
-        Err(e) => return Err(UploadError::Archive(e)),
-    };
-    let response = sent.map_err(UploadError::Send)?;
-    let status = response.status();
-    let text = response.text().await.map_err(UploadError::Send)?;
-    let answered = |error: String| UploadError::Answered {
-        status: status.as_u16(),
-        error,
-    };
-    if !status.is_success() {
-        let error = serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
-            .unwrap_or(text);
-        return Err(answered(error));
-    }
-    let receipt: Receipt = serde_json::from_str(&text)
-        .map_err(|e| answered(format!("an answer that is no receipt: {e}")))?;
-    match digest {
-        Some(sent) if sent == receipt.sha256 => Ok(receipt),
-        sent => Err(UploadError::Digest {
-            stored: receipt.sha256,
-            sent: sent.unwrap_or_default(),
-        }),
     }
 }
 
 /// Waits for SIGTERM, which the kubelet sends once the pod's own containers have exited, then
-/// uploads the files under `dir`, trying again within the upload window while the failure is
-/// one that may pass.
+/// uploads the files under `dir`.
 pub async fn collect(dir: PathBuf, upload: Upload) -> Result<Receipt, UploadError> {
     let mut term = signal(SignalKind::terminate()).map_err(UploadError::Archive)?;
     term.recv().await;
-    let deadline = Instant::now() + upload.window;
     let client = client(&upload)?;
-    let mut pause = Duration::from_secs(1);
-    loop {
-        let error = match send(&client, &dir, &upload).await {
-            Ok(receipt) => {
-                tracing::info!(files = receipt.files, bytes = receipt.bytes, sha256 = %receipt.sha256, "results uploaded");
-                return Ok(receipt);
-            }
-            Err(error) => error,
-        };
-        if !error.transient() || Instant::now() + pause >= deadline {
-            return Err(error);
-        }
-        tracing::warn!(%error, retry_in = ?pause, "results upload failed; trying again");
-        tokio::time::sleep(pause).await;
-        pause = (pause * 2).min(Duration::from_secs(30));
-    }
+    let receipt = self::upload(&client, &dir, &upload).await?;
+    tracing::info!(files = receipt.files, bytes = receipt.bytes, sha256 = %receipt.sha256, "results uploaded");
+    Ok(receipt)
 }
 
 /// The HTTP client an upload is sent with: trusting its CA, and connecting to its address.
 pub fn client(upload: &Upload) -> Result<reqwest::Client, UploadError> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(120))
         .tcp_keepalive(Duration::from_secs(30));
     if let Some(pem) = &upload.ca {
         for cert in
@@ -723,7 +949,7 @@ mod tests {
             spec["containers"][0]["volumeMounts"],
             json!([{"name": "crucible-results", "mountPath": "/work/out"}])
         );
-        assert_eq!(spec["terminationGracePeriodSeconds"], 630);
+        assert_eq!(spec["terminationGracePeriodSeconds"], 660);
         assert_eq!(
             spec["initContainers"],
             json!([{
@@ -755,13 +981,13 @@ mod tests {
             n.server_changes,
             [
                 "/spec/template/spec: added the crucible-results volume at /work/out, the crucible-results container, which uploads the files there to this server when the Job's containers exit, and the crucible-results-token volume holding its token",
-                "/spec/template/spec/terminationGracePeriodSeconds: set to 630, the collector's upload window and a margin",
+                "/spec/template/spec/terminationGracePeriodSeconds: set to 660, the containers' own 30 and the collector's upload window and a margin",
             ]
         );
     }
 
     #[test]
-    fn a_longer_grace_period_is_kept_and_the_ca_reaches_the_collector() {
+    fn the_containers_own_grace_period_is_kept_ahead_of_the_upload_and_the_ca_reaches_it() {
         let mut m = bench();
         m["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] = json!(3600);
         let mut cfg = collecting_cfg();
@@ -770,8 +996,7 @@ mod tests {
         }
         let n = planned(m, "/out", &cfg).unwrap();
         let spec = n.object.pointer(POD_SPEC).unwrap();
-        assert_eq!(spec["terminationGracePeriodSeconds"], 3600);
-        assert_eq!(n.server_changes.len(), 1, "{:?}", n.server_changes);
+        assert_eq!(spec["terminationGracePeriodSeconds"], 3600 + 600 + 30);
         assert_eq!(
             spec["initContainers"][0]["env"],
             json!([{"name": "CRUCIBLE_RESULTS_CA", "value": "-----BEGIN CERTIFICATE-----"}])
