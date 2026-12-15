@@ -4,7 +4,7 @@
 //! CRUCIBLE_CI_KONFLUX_API=https://api.stone-prd-rh01.pg1f.p1.openshiftapps.com:6443 \
 //! CRUCIBLE_CI_KONFLUX_NAMESPACE=open-data-hub-tenant \
 //! CRUCIBLE_CI_KONFLUX_TOKEN=$(oc whoami -t) \
-//!   cargo test -p crucible-ci --test konflux_live -- --ignored --nocapture
+//!   cargo test -p crucible-ci --test it konflux_live:: -- --ignored --nocapture
 //! ```
 //!
 //! The test picks a commit that has Pipelines-as-Code runs on the cluster now, so it does not

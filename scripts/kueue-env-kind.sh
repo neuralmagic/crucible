@@ -316,7 +316,7 @@ run_test() {
     HTTPS_PROXY="http://127.0.0.1:${PROXY_PORT}" \
     NO_PROXY="127.0.0.1,localhost" \
     cargo test -p crucible-kueue --features environments,kube/http-proxy \
-        --test cluster_e2e a_job_in_an_environment_runs_in_its_guest_and_queues_on_the_host \
+        --test it cluster_e2e::a_job_in_an_environment_runs_in_its_guest_and_queues_on_the_host \
         -- --ignored --nocapture
 }
 

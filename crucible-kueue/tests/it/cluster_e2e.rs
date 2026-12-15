@@ -3,7 +3,7 @@
 //!
 //! Run with:
 //!   CRUCIBLE_KUEUE_E2E_CONTEXT=<kube context> CRUCIBLE_KUEUE_E2E_NAMESPACE=<ns> \
-//!   CRUCIBLE_KUEUE_E2E_QUEUE=<local queue> cargo test --test cluster_e2e -- --ignored --nocapture
+//!   CRUCIBLE_KUEUE_E2E_QUEUE=<local queue> cargo test --test it cluster_e2e:: -- --ignored --nocapture
 //!   CRUCIBLE_KUEUE_E2E_KUBE_USER=<person's user, in tenant mode only>
 //!   CRUCIBLE_KUEUE_E2E_KUBE_GROUPS=<comma-separated groups of that user, optional>
 //!   CRUCIBLE_KUEUE_E2E_MODE=crucible|tenant (default crucible)

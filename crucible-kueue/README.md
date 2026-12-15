@@ -247,8 +247,8 @@ Any caller who may use a queue can discover its hardware. `hardware_describe` an
 `queue_describe` need only `get` or the submit verb (`use`) on the LocalQueue, and
 `hardware_describe` reads the nodes behind the queue's flavors with the server's own account, so
 no RBAC on nodes is needed: it answers each flavor's node labels and taints, node counts per GPU
-product and their accelerator capacity, never node names. `tests/http_auth.rs` and
-`tests/cluster_e2e.rs` hold this.
+product and their accelerator capacity, never node names. `tests/it/http_auth.rs` and
+`tests/it/cluster_e2e.rs` hold this.
 
 ## Generic Kueue MCP
 
@@ -396,13 +396,13 @@ above (people's tokens with `preferred_username`, `tenant`, `rbac`, another labe
 CRUCIBLE_KUEUE_E2E_CONTEXT=<ctx> CRUCIBLE_KUEUE_E2E_NAMESPACE=<namespace> \
 CRUCIBLE_KUEUE_E2E_QUEUE=crucible-e2e CRUCIBLE_KUEUE_E2E_KUBE_USER=<user> \
 CRUCIBLE_KUEUE_E2E_KUBE_GROUPS=<groups> CRUCIBLE_KUEUE_E2E_MODE=crucible|tenant \
-cargo test -p crucible-kueue --test cluster_e2e -- --ignored --nocapture
+cargo test -p crucible-kueue --test it cluster_e2e:: -- --ignored --nocapture
 ```
 
 The results tests also need `CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE`, an image of this checkout's
 `crucible-kueue` the cluster can pull.
 
 The crucible suites that drive the controller's agent token endpoint live in crucible-controller
-(`cargo test -p crucible-controller --test kueue_oidc_e2e` and `--test kueue_gateway_e2e`), so
+(`cargo test -p crucible-controller --test it kueue_oidc_e2e::` and `--test it kueue_gateway_e2e::`), so
 crucible-kueue builds with crucible-mcp-auth as its only workspace dependency. The full path, from
 a controller dispatch to a sandboxed agent's Job, is `just kueue-e2e`.

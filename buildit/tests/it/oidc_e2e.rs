@@ -4,7 +4,7 @@
 //!
 //! Run with the cluster values `crucible_mcp_auth::testing::cluster` documents, plus:
 //!   BUILDIT_E2E_CONTEXT=<kube context> BUILDIT_E2E_NAMESPACE=<namespace> \
-//!   cargo test -p buildit --test oidc_e2e -- --ignored --nocapture
+//!   cargo test -p buildit --test it oidc_e2e:: -- --ignored --nocapture
 //! The spawned server fetches the realm's keys itself, so the realm host must resolve locally.
 
 use crucible_mcp_auth::testing::cluster;

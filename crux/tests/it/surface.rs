@@ -1,6 +1,6 @@
 //! The two surfaces a caller sees: every MCP tool as `tools/list` returns it, and every CLI
 //! subcommand's help. Both are pinned to a fixture, so a change to either is a diff in review.
-//! `CRUX_UPDATE_SURFACE=1 cargo test -p crux --test surface` rewrites the fixtures.
+//! `CRUX_UPDATE_SURFACE=1 cargo test -p crux --test it surface::` rewrites the fixtures.
 
 use std::fmt::Write as _;
 use std::path::Path;

@@ -43,5 +43,5 @@ with an agent provider and model, under a time ceiling of 3h. The A100 Jobs need
 whose flavors offer `NVIDIA-A100-SXM4-80GB`.
 
 ```sh
-cargo test -p crucible --test vllm_hill_climb_example
+cargo test -p crucible --test it vllm_hill_climb_example::
 ```
