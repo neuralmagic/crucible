@@ -1429,7 +1429,7 @@ fn wide_propose(
     );
     if let Some(crate::agent::turn::TurnFailure::DeadlineExceeded(deadline)) = turn.failure() {
         let _ = std::fs::remove_dir_all(&worktree);
-        return Attempt::timed_out(turn.cost_usd, *deadline);
+        return Attempt::timed_out(turn.cost_usd, deadline.clone());
     }
     if let Some(failure) = turn.failure() {
         let _ = std::fs::remove_dir_all(&worktree);

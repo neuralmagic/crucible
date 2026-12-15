@@ -228,6 +228,7 @@ async fn start(db: &Db, cfg: &ControllerCfg, issue: &Issue) -> Result<()> {
         params: launch.params,
         max_cost: launch.max_cost,
         max_time: launch.max_time,
+        max_queue: launch.max_queue,
         agent,
         rerun: launch.rerun,
         variant: launch.variant,

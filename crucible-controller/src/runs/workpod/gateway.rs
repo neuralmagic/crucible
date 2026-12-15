@@ -89,8 +89,8 @@ pub(crate) struct GatewayTls {
 
 /// The days a run's certificates must outlive minting: its deadline rounded up plus slack, or a
 /// fixed span for a run with none.
-pub(crate) fn validity_days(max_time_secs: Option<u64>) -> i64 {
-    match max_time_secs {
+pub(crate) fn validity_days(lifetime_secs: Option<u64>) -> i64 {
+    match lifetime_secs {
         Some(secs) => i64::try_from(secs.div_ceil(86_400))
             .unwrap_or(UNBOUNDED_VALIDITY_DAYS)
             .saturating_add(VALIDITY_SLACK_DAYS),
@@ -194,13 +194,13 @@ pub struct RunGateway<'a> {
 
 impl<'a> RunGateway<'a> {
     /// Create the gateway Service for `run_pod` and mint the run's TLS for its address, valid for
-    /// the run's `max_time_secs` plus slack.
+    /// the run's `lifetime_secs` plus slack, or a fixed span for a run with no bound.
     pub async fn reserve(
         dispatcher: &dyn PodDispatcher,
         cluster: &str,
         profile: &'a DeployProfile,
         run_pod: &str,
-        max_time_secs: Option<u64>,
+        lifetime_secs: Option<u64>,
     ) -> Result<Self> {
         let names = GatewayNames::for_run_pod(run_pod);
         let service = dispatcher
@@ -212,7 +212,7 @@ impl<'a> RunGateway<'a> {
             .await
             .context("creating the run's gateway Service")?;
         let gateway_ip = cluster_ip(&service)?;
-        let tls = GatewayTls::mint(gateway_ip, today(), validity_days(max_time_secs))?;
+        let tls = GatewayTls::mint(gateway_ip, today(), validity_days(lifetime_secs))?;
         Ok(Self {
             profile,
             names,

@@ -2,6 +2,7 @@
 // of React so the diff-line classification stays unit-testable in isolation.
 
 import type { components } from '../api/schema';
+import { formatSecs } from './runGrid';
 
 export type Candidate = components['schemas']['CandidateDto'];
 
@@ -20,6 +21,14 @@ export function formatCost(cost: number | null | undefined): string {
 export function transportLossLabel(losses: number | null | undefined): string | null {
   if (!losses || losses <= 0) return null;
   return losses === 1 ? '1 task lost to transport' : `${losses} tasks lost to transport`;
+}
+
+/// How long the run waited for Kueue to admit its workloads, which its max_time does not count;
+/// null when it never waited.
+export function queuedLabel(secs: number | null | undefined, waiting: boolean): string | null {
+  if (waiting) return `waiting for GPUs, queued ${formatSecs(secs ?? 0)}`;
+  if (!secs) return null;
+  return `queued ${formatSecs(secs)} for GPUs`;
 }
 
 /// Human file size for the artifact manifest; null/undefined (an S3 entry the controller can't

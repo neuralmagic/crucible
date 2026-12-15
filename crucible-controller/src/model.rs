@@ -157,6 +157,9 @@ pub enum ParkReason {
         deadline_secs: u64,
         last_observation: Option<String>,
     },
+    /// The run's workloads waited longer than its launch's `max_queue` for Kueue to admit them,
+    /// so the controller deleted its pod.
+    QueueWaitExceeded { run_id: String, max_queue: String },
     /// Session bytes were present, but did not contain a valid terminal shutdown event.
     TerminalSessionInvalid { run_id: String, detail: String },
     /// The run's own shutdown reported `outcome: "error"`; `engine_reason` rides verbatim (opaque
@@ -275,6 +278,10 @@ impl std::fmt::Display for ParkReason {
                     .as_deref()
                     .map(|detail| format!(" (last observed: {detail})"))
                     .unwrap_or_default()
+            ),
+            Self::QueueWaitExceeded { run_id, max_queue } => write!(
+                f,
+                "run {run_id} waited longer than max_queue {max_queue} for GPUs and was stopped"
             ),
             Self::TerminalSessionInvalid { run_id, detail } => {
                 write!(

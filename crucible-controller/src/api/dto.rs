@@ -328,6 +328,11 @@ pub struct RunDto {
     pub capability_digest: Option<String>,
     /// True when the run launched on the unverified-image override rather than a match.
     pub image_override: bool,
+    /// Wall time the run spent with a workload waiting for Kueue to admit it, which does not
+    /// count against its `max_time`; null when nothing of it has been counted.
+    pub queued_secs: Option<u64>,
+    /// Whether a workload of the run was waiting for admission when last counted.
+    pub waiting_for_admission: bool,
     pub parent: Option<RunParentDto>,
     pub children: Vec<RunChildDto>,
 }
@@ -364,6 +369,8 @@ impl RunDto {
             dispatch: r.dispatch.as_str().to_string(),
             cluster: r.location.cluster,
             namespace: r.location.namespace,
+            queued_secs: None,
+            waiting_for_admission: false,
             parent: None,
             children: Vec::new(),
         }
@@ -1586,6 +1593,8 @@ mod tests {
                 cost_usd: Some(1.25),
                 runs: 2,
                 transport_losses: 0,
+                queued_secs: 0,
+                waiting_for_admission: false,
                 created_by: Some("wren".to_string()),
                 created_at: "2026-08-22T00:00:00Z".to_string(),
             },

@@ -8723,6 +8723,102 @@ async fn a_playbook_pod_stuck_past_its_max_time_is_deleted_and_parked(pool: PgPo
     Ok(())
 }
 
+async fn record_time_queued(db: &Db, run_id: &str, secs: i64) -> Result<()> {
+    sqlx::query("INSERT INTO run_queue (run_id, queued_secs, counted_until) VALUES ($1, $2, $3)")
+        .bind(run_id)
+        .bind(secs)
+        .bind(crate::clock::now_rfc3339())
+        .execute(db.pool())
+        .await?;
+    Ok(())
+}
+
+/// Time the run spent waiting for Kueue to admit its workloads does not count against its pod's
+/// `max_time` bound: 91m after dispatch, 30m of it queued, is inside 30m + 1h.
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_playbook_pods_bound_moves_later_by_its_runs_time_queued(pool: PgPool) -> Result<()> {
+    let _g = crate::ENV_LOCK.lock().await;
+    let (db, dir) = db_with(pool);
+    let cfg = cfg_with(dir.path(), Profile::default());
+    let key = "playbook:survey:0199c0de-7c2c-71a5-8000-23";
+    let pod = "crucible-run-queued-1";
+    seed_playbook_pod_run(
+        &db,
+        key,
+        "run-queued-1",
+        pod,
+        "waldorf",
+        std::time::Duration::from_secs(91 * 60),
+    )
+    .await?;
+    record_time_queued(&db, "run-queued-1", 30 * 60).await?;
+    let running = std::sync::Arc::new(ClusterRunPodDispatcher::on(
+        "waldorf",
+        crate::runs::workpod::TurnPhase::TimedOut,
+    ));
+    resync_and_reconcile(&db, &cfg, running.clone()).await?;
+    assert!(running.deleted().is_empty());
+    assert_eq!(run_status(&db, "run-queued-1").await?, "running");
+    Ok(())
+}
+
+/// A run that waits longer than its launch's `max_queue` is stopped with its own reason; with no
+/// `max_queue` the same wait never stops it.
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_run_queued_past_its_max_queue_is_stopped_and_unset_never_is(pool: PgPool) -> Result<()> {
+    let _g = crate::ENV_LOCK.lock().await;
+    let (db, dir) = db_with(pool);
+    let cfg = cfg_with(dir.path(), Profile::default());
+    let key = "playbook:survey:0199c0de-7c2c-71a5-8000-24";
+    let pod = "crucible-run-queued-2";
+    seed_playbook_pod_run(
+        &db,
+        key,
+        "run-queued-2",
+        pod,
+        "waldorf",
+        std::time::Duration::from_secs(10 * 60),
+    )
+    .await?;
+    record_time_queued(&db, "run-queued-2", 7 * 3600).await?;
+    let running = || {
+        std::sync::Arc::new(ClusterRunPodDispatcher::on(
+            "waldorf",
+            crate::runs::workpod::TurnPhase::TimedOut,
+        ))
+    };
+
+    let unbounded = running();
+    resync_and_reconcile(&db, &cfg, unbounded.clone()).await?;
+    assert!(unbounded.deleted().is_empty());
+    assert_eq!(run_status(&db, "run-queued-2").await?, "running");
+
+    sqlx::query("UPDATE playbook_launches SET max_queue = '6h' WHERE key = $1")
+        .bind(key)
+        .execute(db.pool())
+        .await?;
+    let bounded = running();
+    resync_and_reconcile(&db, &cfg, bounded.clone()).await?;
+    assert_eq!(
+        bounded.deleted(),
+        vec![("waldorf".to_string(), pod.to_string())]
+    );
+    assert_eq!(
+        run_status(&db, "run-queued-2").await?,
+        "infrastructure-error"
+    );
+    let reason = crate::issues::store::get_issue(db.pool(), key)
+        .await?
+        .expect("issue")
+        .parked_reason
+        .unwrap_or_default();
+    assert_eq!(
+        reason,
+        "run run-queued-2 waited longer than max_queue 6h for GPUs and was stopped"
+    );
+    Ok(())
+}
+
 /// A loop run has no `max_time`; its pod is bounded by the controller's loop-run bound instead.
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn a_loop_pod_is_bounded_by_the_loop_run_max_age(pool: PgPool) -> Result<()> {

@@ -137,7 +137,13 @@ pub async fn verify(pool: &PgPool, presented: &str) -> Result<Grant, TokenRefusa
         return Err(TokenRefusal::Revoked { at });
     }
     if expired(&row.expires_at) {
-        return Err(TokenRefusal::Expired { at: row.expires_at });
+        let expires_at = match &row.run_id {
+            Some(run) => later_by_time_queued(pool, run, &row.expires_at).await,
+            None => row.expires_at,
+        };
+        if expired(&expires_at) {
+            return Err(TokenRefusal::Expired { at: expires_at });
+        }
     }
     let subject = match (row.run_id, row.turn_pod) {
         (Some(run), None) => Subject::Run(run),
@@ -148,6 +154,28 @@ pub async fn verify(pool: &PgPool, presented: &str) -> Result<Grant, TokenRefusa
         subject,
         reads_run: row.reads_run,
     })
+}
+
+/// A run token's expiry moved later by the run's time queued, which its `max_time` lifetime
+/// leaves out. An expiry or ledger that cannot be read stays where it was.
+async fn later_by_time_queued(pool: &PgPool, run_id: &str, expires_at: &str) -> String {
+    let queued = match crate::runs::queue::counted(pool, run_id).await {
+        Ok(queued) => queued,
+        Err(e) => {
+            tracing::warn!(error = format!("{e:#}"), %run_id, "reading the run's time queued");
+            return expires_at.to_string();
+        }
+    };
+    expires_at
+        .parse::<jiff::Timestamp>()
+        .ok()
+        .and_then(|at| {
+            at.checked_add(jiff::SignedDuration::from_secs(
+                i64::try_from(queued.secs).ok()?,
+            ))
+            .ok()
+        })
+        .map_or_else(|| expires_at.to_string(), stamp)
 }
 
 /// Revoke every live token of `subject`.
@@ -282,6 +310,24 @@ mod tests {
             verify(&pool, &token).await,
             Err(TokenRefusal::Expired { .. })
         ));
+    }
+
+    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+    async fn a_run_token_outlives_its_lifetime_by_the_runs_time_queued(pool: PgPool) {
+        let token = mint(&pool, &run("run-b"), None, Duration::ZERO)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO runs (run_id, status) VALUES ('run-b', 'running')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO run_queue (run_id, queued_secs, counted_until) VALUES ('run-b', 3600, '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(verify(&pool, &token).await.is_ok());
     }
 
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]

@@ -373,7 +373,33 @@ async fn pod_session(
         Ok(t) if t.phase != TurnPhase::TimedOut => {}
         Ok(t) => {
             if let Some(row) = &work_pod {
-                let deadline = run_pod_deadline(db, cfg, key).await?;
+                let queued = crate::runs::queue::counted(db.pool(), &run.run_id).await?;
+                if let Some(max_queue) = queue_wait_exceeded(db, key, queued).await? {
+                    if !crate::runs::workpod::delete_for_sweep(
+                        dispatcher.as_ref(),
+                        &cluster,
+                        &ns,
+                        pod,
+                    )
+                    .await
+                    {
+                        return Ok(None);
+                    }
+                    tracing::warn!(issue_key = %key, run_id = %run.run_id, pod_name = %pod, queued_secs = queued.secs, %max_queue, "run completion: the run waited longer than its max_queue for admission; deleted its pod");
+                    fail_run_without_terminal_evidence(
+                        db,
+                        key,
+                        &run.run_id,
+                        Some(pod),
+                        ParkReason::QueueWaitExceeded {
+                            run_id: run.run_id.clone(),
+                            max_queue: max_queue.to_string(),
+                        },
+                    )
+                    .await?;
+                    return Ok(None);
+                }
+                let deadline = run_pod_deadline(db, cfg, key, queued).await?;
                 if run_pod_overran(&row.created_at, deadline) {
                     if !crate::runs::workpod::delete_for_sweep(
                         dispatcher.as_ref(),
@@ -525,14 +551,36 @@ pub(crate) async fn keep_engine_log(
 const RUN_POD_STARTUP_MARGIN: Duration = Duration::from_secs(60 * 60);
 
 /// How long a run pod of `key` may stay non-terminal after dispatch: a playbook launch's
-/// `max_time` plus [`RUN_POD_STARTUP_MARGIN`], else the controller's loop-run bound.
-pub(crate) async fn run_pod_deadline(db: &Db, cfg: &ControllerCfg, key: &str) -> Result<Duration> {
+/// `max_time` plus [`RUN_POD_STARTUP_MARGIN`] plus the time it spent `queued`, else the
+/// controller's loop-run bound.
+pub(crate) async fn run_pod_deadline(
+    db: &Db,
+    cfg: &ControllerCfg,
+    key: &str,
+    queued: crate::runs::queue::Queued,
+) -> Result<Duration> {
     Ok(
         match crate::launches::store::get_playbook_launch(db.pool(), key).await? {
-            Some(launch) => Duration::from_secs(launch.max_time.secs()) + RUN_POD_STARTUP_MARGIN,
+            Some(launch) => {
+                Duration::from_secs(launch.max_time.secs())
+                    + RUN_POD_STARTUP_MARGIN
+                    + queued.extension(launch.max_queue.as_ref())
+            }
             None => Duration::from_secs(cfg.loop_run_max_age.secs()),
         },
     )
+}
+
+/// The `max_queue` of `key`'s launch, when its run has waited longer than that for admission.
+async fn queue_wait_exceeded(
+    db: &Db,
+    key: &str,
+    queued: crate::runs::queue::Queued,
+) -> Result<Option<crate::model::MaxQueue>> {
+    Ok(crate::launches::store::get_playbook_launch(db.pool(), key)
+        .await?
+        .and_then(|launch| launch.max_queue)
+        .filter(|max_queue| queued.exceeds(Some(max_queue))))
 }
 
 /// Whether a run pod dispatched at `created_at` has outlived `deadline`. An unparseable stamp

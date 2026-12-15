@@ -18,6 +18,7 @@ pub mod manifest;
 pub mod namespaces;
 pub mod profile;
 pub mod quantity;
+pub mod queue;
 pub mod report;
 pub mod results;
 pub mod server;

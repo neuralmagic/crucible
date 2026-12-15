@@ -134,6 +134,20 @@ pub(crate) fn launch_view(launch: Option<&PlaybookLaunch>, p: &Paint) -> El {
             ),
         );
     }
+    if record.queued_secs > 0 || record.waiting_for_admission {
+        dispatched = dispatched.item_mono(
+            "queued for GPUs",
+            format!(
+                "{}{}, not counted against max_time",
+                crate::ui::tasks::duration(record.queued_secs as f64),
+                if record.waiting_for_admission {
+                    ", still waiting"
+                } else {
+                    ""
+                }
+            ),
+        );
+    }
     let mut engine = col().w_full().gap(8.0).child(dispatched.build(p.k));
     if let Some(failure) = &dispatch.failure {
         engine = engine.child(

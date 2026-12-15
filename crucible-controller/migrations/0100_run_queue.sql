@@ -7,7 +7,7 @@ ALTER TABLE playbook_standing_launches ADD COLUMN max_queue TEXT;
 -- `counted_until`. `waiting` says whether one still was then.
 CREATE TABLE run_queue (
     run_id        TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
-    queued_ms     BIGINT  NOT NULL DEFAULT 0 CHECK (queued_ms >= 0),
+    queued_secs   BIGINT  NOT NULL DEFAULT 0 CHECK (queued_secs >= 0),
     counted_until TEXT    NOT NULL,
     waiting       BOOLEAN NOT NULL DEFAULT false
 );

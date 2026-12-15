@@ -364,6 +364,39 @@ pub(crate) async fn start(
     })
 }
 
+/// Wait for the engine to exit within `deadline` of now, moved later by the run's time queued as
+/// it accrues.
+async fn wait_within(
+    db: &Db,
+    run_id: &str,
+    deadline: Duration,
+    child: &mut tokio::process::Child,
+) -> Result<std::io::Result<std::process::ExitStatus>, tokio::time::error::Elapsed> {
+    let started = tokio::time::Instant::now();
+    loop {
+        let queued = match crate::runs::queue::counted(db.pool(), run_id).await {
+            Ok(queued) => queued.duration(),
+            Err(e) => {
+                tracing::warn!(%run_id, error = format!("{e:#}"), "reading the local run's time queued");
+                Duration::ZERO
+            }
+        };
+        let left =
+            (started + deadline + queued).saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, child.wait()).await {
+            Err(elapsed)
+                if crate::runs::queue::counted(db.pool(), run_id)
+                    .await
+                    .map_or(true, |q| q.duration() <= queued) =>
+            {
+                return Err(elapsed);
+            }
+            Err(_) => continue,
+            done => return done,
+        }
+    }
+}
+
 /// Drive one local run to its end: stream its output into the log, kill it if it outlives its own
 /// ceiling, and fold whatever session it published into the ledger through the pod path's
 /// completion. A run that published nothing parks the launch with the supervisor's account of how
@@ -394,7 +427,7 @@ pub async fn supervise(db: Db, key: String, run: LocalRun) {
         streams.spawn(async move { pump(BufReader::new(err), &run_id, "stderr", log, tail).await });
     }
 
-    let outcome = match tokio::time::timeout(deadline, child.wait()).await {
+    let outcome = match wait_within(&db, &run_id, deadline, &mut child).await {
         Ok(Ok(status)) => {
             drop(group);
             format!("engine exited {status}")
@@ -788,6 +821,7 @@ mod tests {
             params: Vec::new(),
             max_cost: 1.0,
             max_time: MaxTime::parse("30m").expect("duration"),
+            max_queue: None,
             agent: crate::playbooks::providers::AgentSelection::default(),
             rerun: None,
             variant: None,
@@ -815,6 +849,7 @@ mod tests {
             ],
             max_cost: 4.5,
             max_time: MaxTime::parse("30m").expect("duration"),
+            max_queue: None,
             agent: crate::playbooks::providers::AgentSelection::default(),
             rerun: None,
             variant: None,
@@ -846,6 +881,7 @@ mod tests {
             params: vec![("topic".to_string(), "t".to_string())],
             max_cost: 4.5,
             max_time: MaxTime::parse("30m").expect("duration"),
+            max_queue: None,
             agent: crate::playbooks::providers::AgentSelection::default(),
             rerun: None,
             variant: Some(
@@ -869,6 +905,7 @@ mod tests {
             params: vec![],
             max_cost: 4.5,
             max_time: MaxTime::parse("30m").expect("duration"),
+            max_queue: None,
             agent: crate::playbooks::providers::AgentSelection {
                 harness: Some(crucible::knobs::Harness::Codex),
                 model: Some("gpt-5.6-luna".to_string()),

@@ -254,6 +254,7 @@ pub(crate) async fn list_playbook_runs(
                page.agent_provider AS "agent_provider?", page.agent_model AS "agent_model?",
                c.cost_usd AS "cost_usd?", c.runs AS "runs!: i64",
                c.transport_losses AS "transport_losses!: i64",
+               c.queued_secs AS "queued_secs!: i64", c.waiting AS "waiting_for_admission!: bool",
                page.created_by AS "created_by?", page.created_at AS "created_at!"
         FROM (
             SELECT pl.key, pl.playbook, pl.params, pl.schema_digest, pl.max_cost, pl.max_time, pl.max_queue,
@@ -275,8 +276,11 @@ pub(crate) async fn list_playbook_runs(
             SELECT SUM(r.cost_usd) AS cost_usd, COUNT(*) AS runs,
                    COALESCE(SUM((SELECT COUNT(*) FROM run_task_results t
                                  WHERE t.run_id = r.run_id AND t.status = 'transport')), 0)::bigint
-                       AS transport_losses
+                       AS transport_losses,
+                   COALESCE(SUM(q.queued_secs), 0)::bigint AS queued_secs,
+                   COALESCE(BOOL_OR(r.status = 'running' AND q.waiting), false) AS waiting
             FROM runs r
+            LEFT JOIN run_queue q ON q.run_id = r.run_id
             WHERE r.issue = page.key
         ) c ON TRUE
         ORDER BY page.created_at DESC, page.key DESC
@@ -316,6 +320,8 @@ pub(crate) async fn list_playbook_runs(
                 cost_usd: r.cost_usd,
                 runs: r.runs,
                 transport_losses: r.transport_losses,
+                queued_secs: r.queued_secs,
+                waiting_for_admission: r.waiting_for_admission,
                 created_by: r.created_by,
                 created_at: r.created_at,
             })

@@ -1768,6 +1768,10 @@ pub struct LaunchRecord {
     #[serde(default)]
     pub transport_losses: i64,
     #[serde(default)]
+    pub queued_secs: i64,
+    #[serde(default)]
+    pub waiting_for_admission: bool,
+    #[serde(default)]
     pub advance_dedupe: bool,
 }
 

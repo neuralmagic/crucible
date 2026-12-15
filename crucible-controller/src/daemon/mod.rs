@@ -275,6 +275,10 @@ pub(crate) async fn agent_sources(
             db.clone(),
             cfg.clone(),
         )));
+        sources.push(Arc::new(crate::runs::queue::QueueSweep::new(
+            db.clone(),
+            cfg.clone(),
+        )));
     }
     sources
 }

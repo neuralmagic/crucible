@@ -29,6 +29,23 @@ pub fn environments_selector() -> String {
     format!("{LABEL_MANAGED_BY}={MANAGED_BY},{LABEL_OWNER_KIND}={OWNER_RUN}")
 }
 
+/// Every `(cluster, namespace)` the deploy profile's Kueue workloads run in.
+pub(crate) fn kueue_targets(profile: &DeployProfile) -> Vec<(String, String)> {
+    let Some(kueue) = &profile.kueue else {
+        return Vec::new();
+    };
+    kueue
+        .clusters
+        .iter()
+        .flat_map(|c| {
+            kueue
+                .workload_namespaces
+                .iter()
+                .map(move |ns| (c.clone(), ns.to_string()))
+        })
+        .collect()
+}
+
 /// `LLMWorkloadEnvironment` objects owned by a run pod in `[kueue] workload_namespaces`.
 #[derive(Default)]
 pub struct KueueEnvironments;
@@ -40,19 +57,7 @@ impl RunResource for KueueEnvironments {
     }
 
     fn targets(&self, profile: &DeployProfile) -> Vec<(String, String)> {
-        let Some(kueue) = &profile.kueue else {
-            return Vec::new();
-        };
-        kueue
-            .clusters
-            .iter()
-            .flat_map(|c| {
-                kueue
-                    .workload_namespaces
-                    .iter()
-                    .map(move |ns| (c.clone(), ns.to_string()))
-            })
-            .collect()
+        kueue_targets(profile)
     }
 
     async fn list_run_keys(

@@ -144,6 +144,7 @@ pub enum RunRenderOpts {
         params: Vec<(String, String)>,
         max_cost: f64,
         max_time: crate::model::MaxTime,
+        max_queue: Option<crate::model::MaxQueue>,
         agent: AgentSelection,
         /// The finished run this launch reruns.
         rerun: Option<crate::launches::model::RerunOf>,
@@ -170,11 +171,16 @@ impl RunRenderOpts {
         }
     }
 
-    /// The run's wall-clock ceiling in seconds, when it states one.
-    pub(crate) fn max_time_secs(&self) -> Option<u64> {
+    /// The longest the run can last in seconds, when it has a bound: its `max_time` plus its
+    /// `max_queue`, as time queued does not count against `max_time`.
+    pub(crate) fn lifetime_secs(&self) -> Option<u64> {
         match self {
             RunRenderOpts::Loop { .. } => None,
-            RunRenderOpts::Playbook { max_time, .. } => Some(max_time.secs()),
+            RunRenderOpts::Playbook {
+                max_time,
+                max_queue,
+                ..
+            } => max_queue.as_ref().map(|q| max_time.secs() + q.secs()),
         }
     }
 
@@ -988,7 +994,7 @@ pub(crate) async fn dispatch_run(
             } => Some(rerun.run.as_str()),
             _ => None,
         };
-        let lifetime = crate::runs::completion::run_pod_deadline(db, cfg, issue_key).await?;
+        let lifetime = crate::runs::completion::run_pod_deadline(db, cfg, issue_key, Default::default()).await?;
         let token = crate::runs::pod_token::mint(
             db.pool(),
             &crate::runs::pod_token::Subject::Run(run_id.to_string()),
@@ -1030,7 +1036,7 @@ pub(crate) async fn dispatch_run(
                     &cluster,
                     gateway_profile,
                     &pod_name,
-                    opts.max_time_secs(),
+                    opts.lifetime_secs(),
                 )
                 .await?;
                 delivery.merge(reserved.loop_delivery()).map_err(|e| {

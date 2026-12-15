@@ -143,20 +143,29 @@ pub fn render(profile: &DeployProfile, opts: &RenderOpts, target: &KueueTarget) 
     if !profile.cluster.sandbox_readers.is_empty() {
         for namespace in &cfg.workload_namespaces {
             let name = "crucible-kueue-workloads-reaper";
-            let role = rbac::Role {
-                metadata: meta(name, Some(namespace.as_str())),
-                rules: Some(
-                    SERVED_KINDS
-                        .iter()
-                        .map(|(group, plural)| rbac::PolicyRule {
-                            api_groups: Some(vec![(*group).into()]),
-                            resources: Some(vec![(*plural).into()]),
-                            verbs: vec!["get".into(), "list".into(), "delete".into()],
-                            ..Default::default()
-                        })
-                        .collect(),
-                ),
-            };
+            let role =
+                rbac::Role {
+                    metadata: meta(name, Some(namespace.as_str())),
+                    rules: Some(
+                        SERVED_KINDS
+                            .iter()
+                            .map(|(group, plural)| rbac::PolicyRule {
+                                api_groups: Some(vec![(*group).into()]),
+                                resources: Some(vec![(*plural).into()]),
+                                verbs: vec!["get".into(), "list".into(), "delete".into()],
+                                ..Default::default()
+                            })
+                            .chain(QUEUE_READS.iter().map(|(group, plural, verbs)| {
+                                rbac::PolicyRule {
+                                    api_groups: Some(vec![(*group).into()]),
+                                    resources: Some(vec![(*plural).into()]),
+                                    verbs: verbs.iter().map(|v| (*v).into()).collect(),
+                                    ..Default::default()
+                                }
+                            }))
+                            .collect(),
+                    ),
+                };
             let binding = rbac::RoleBinding {
                 metadata: meta(name, Some(namespace.as_str())),
                 role_ref: rbac::RoleRef {
@@ -765,6 +774,13 @@ const SERVED_KINDS: &[(&str, &str)] = &[
     ("serving.kserve.io", "llminferenceservices"),
 ];
 
+/// What the controller reads to count a run's time queued: the Workloads Kueue admits, and the
+/// pods that own some of them.
+const QUEUE_READS: &[(&str, &str, &[&str])] = &[
+    ("kueue.x-k8s.io", "workloads", &["get", "list"]),
+    ("", "pods", &["list"]),
+];
+
 const CALLER_KIND_VERBS: &[&str] = &["create", "get", "list", "patch", "update", "delete"];
 
 /// The caller role bound to Group `crucible:runs` in `namespace`.
@@ -889,8 +905,10 @@ mod tests {
                     let rules = grant["rules"].as_array().unwrap();
                     assert_eq!(
                         rules.len(),
-                        crucible_kueue::manifest::WorkloadKind::ALL.len()
+                        crucible_kueue::manifest::WorkloadKind::ALL.len() + 2
                     );
+                    assert!(rules.contains(&serde_json::json!({"apiGroups": ["kueue.x-k8s.io"], "resources": ["workloads"], "verbs": ["get", "list"]})));
+                    assert!(rules.contains(&serde_json::json!({"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]})));
                     for kind in crucible_kueue::manifest::WorkloadKind::ALL {
                         let resource = kind.api_resource();
                         let (group, plural) = (resource.group, resource.plural);
