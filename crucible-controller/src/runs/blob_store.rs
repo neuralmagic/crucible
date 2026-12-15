@@ -18,13 +18,11 @@ use anyhow::{Context, Result, ensure};
 use crucible_contract::content_digest;
 use crucible_contract::pack_tree::{PackTree, TreeDigest};
 use futures_util::{Stream, StreamExt};
-use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
-use std::fmt::Write as _;
 
-pub mod objects;
+pub use crucible_objects as objects;
 
-use objects::{ObjectStore, StorageUnavailable};
+use objects::{Chunker, ObjectStore, StorageUnavailable, UploadError};
 
 /// Chunk size for `artifact_chunks.data`: large enough to keep row count low, small enough to
 /// bound per-row TOAST and WAL cost.
@@ -153,6 +151,16 @@ pub enum PutArtifactError {
     Store(#[from] anyhow::Error),
 }
 
+impl From<UploadError> for PutArtifactError {
+    fn from(err: UploadError) -> Self {
+        match err {
+            UploadError::TooLarge { limit } => PutArtifactError::TooLarge { limit },
+            UploadError::Source(msg) => PutArtifactError::Source(msg),
+            UploadError::Store(err) => PutArtifactError::Store(err),
+        }
+    }
+}
+
 /// Store one artifact payload from a stream of byte pieces. Replaces any prior payload for the
 /// same `(owner, kind)`. An error (including the cap) leaves the prior payload in place.
 pub async fn put_artifact<S, B, E>(
@@ -245,6 +253,10 @@ where
     Ok(StoredArtifact { id, digest, bytes })
 }
 
+fn new_artifact_key(objects: &ObjectStore) -> String {
+    objects.key(&format!("artifacts/{}", uuid::Uuid::now_v7()))
+}
+
 async fn put_object<S, B, E>(
     pool: &PgPool,
     objects: &ObjectStore,
@@ -258,7 +270,7 @@ where
     B: AsRef<[u8]>,
     E: std::fmt::Display,
 {
-    let key = objects.new_key();
+    let key = new_artifact_key(objects);
     let uploaded = objects.upload(&key, max_bytes, stream).await?;
     let recorded = record_object(pool, owner, kind, &key, &uploaded).await;
     let (id, prior) = match recorded {
@@ -744,58 +756,10 @@ pub async fn set_autopilot(
     })
 }
 
-/// Fixed-size splitter with an inline hasher: feed arbitrary pieces, get back full chunks as they
-/// fill, and the tail + `sha256:<hex>` digest + total byte count at the end.
-struct Chunker {
-    chunk_bytes: usize,
-    buf: Vec<u8>,
-    hasher: Sha256,
-    total: u64,
-}
-
-impl Chunker {
-    fn new(chunk_bytes: usize) -> Self {
-        Chunker {
-            chunk_bytes,
-            buf: Vec::new(),
-            hasher: Sha256::new(),
-            total: 0,
-        }
-    }
-
-    fn total(&self) -> u64 {
-        self.total
-    }
-
-    fn push(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
-        self.hasher.update(data);
-        self.total += data.len() as u64;
-        self.buf.extend_from_slice(data);
-        let mut full = Vec::new();
-        while self.buf.len() >= self.chunk_bytes {
-            let rest = self.buf.split_off(self.chunk_bytes);
-            full.push(std::mem::replace(&mut self.buf, rest));
-        }
-        full
-    }
-
-    fn finish(self) -> (Option<Vec<u8>>, String, u64) {
-        let hash = self.hasher.finalize();
-        let mut digest = String::with_capacity("sha256:".len() + hash.len() * 2);
-        digest.push_str("sha256:");
-        for b in hash {
-            let _ = write!(digest, "{b:02x}");
-        }
-        let tail = (!self.buf.is_empty()).then_some(self.buf);
-        (tail, digest, self.total)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::runs::blob_store::objects::BucketUri;
     use crate::runs::blob_store::*;
-    use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, SharedCredentialsProvider};
     use futures_util::stream;
 
     #[test]
@@ -1216,10 +1180,10 @@ mod tests {
     }
 
     /// A per-test key prefix in a shared bucket on the S3-compatible server at
-    /// `CRUCIBLE_TEST_S3_ENDPOINT`, and a raw client to inspect it with.
+    /// `CRUCIBLE_TEST_S3_ENDPOINT`.
     struct S3Env {
         blobs: BlobStore,
-        raw: aws_sdk_s3::Client,
+        objects: ObjectStore,
         root: String,
     }
 
@@ -1244,76 +1208,42 @@ mod tests {
             return None;
         };
         let key = |var: &str| std::env::var(var).unwrap_or_else(|_| "crucible-test".to_string());
-        let creds = Credentials::new(
+        Some(crucible_crypto::aws::static_config(
+            endpoint,
+            "us-east-1",
             key("CRUCIBLE_TEST_S3_ACCESS_KEY"),
             key("CRUCIBLE_TEST_S3_SECRET_KEY"),
-            None,
-            None,
-            "crucible-test",
-        );
-        Some(
-            aws_config::SdkConfig::builder()
-                .endpoint_url(endpoint)
-                .region(Region::new("us-east-1"))
-                .credentials_provider(SharedCredentialsProvider::new(creds))
-                .behavior_version(BehaviorVersion::latest())
-                .http_client(crucible_crypto::aws::http_client())
-                .build(),
-        )
+        ))
     }
 
     impl S3Env {
         async fn new(pool: PgPool) -> Option<S3Env> {
             let conf = s3_sdk_config()?;
-            let raw = aws_sdk_s3::Client::from_conf(
-                aws_sdk_s3::config::Builder::from(&conf)
-                    .force_path_style(true)
-                    .build(),
-            );
-            if let Err(create) = raw.create_bucket().bucket(S3_TEST_BUCKET).send().await {
-                raw.head_bucket()
-                    .bucket(S3_TEST_BUCKET)
-                    .send()
-                    .await
-                    .unwrap_or_else(|head| panic!("create bucket: {create:?}; head: {head:?}"));
-            }
             let root = format!("t-{}", uuid::Uuid::now_v7().simple());
             let location: BucketUri = format!("s3://{S3_TEST_BUCKET}/{root}/")
                 .parse()
                 .expect("uri");
             let objects = ObjectStore::from_sdk_config(&conf, location);
-            objects.check().await.expect("bucket reachable");
+            objects.ensure_bucket().await.expect("bucket reachable");
             Some(S3Env {
-                blobs: BlobStore::new(pool).with_objects(objects),
-                raw,
+                blobs: BlobStore::new(pool).with_objects(objects.clone()),
+                objects,
                 root,
             })
         }
 
         async fn keys(&self) -> Vec<String> {
-            let out = self
-                .raw
-                .list_objects_v2()
-                .bucket(S3_TEST_BUCKET)
-                .prefix(format!("{}/", self.root))
-                .send()
+            self.objects
+                .list(&format!("{}/", self.root))
                 .await
-                .expect("list objects");
-            out.contents()
-                .iter()
-                .filter_map(|o| o.key().map(str::to_string))
-                .collect()
+                .expect("list objects")
         }
 
         async fn uploads_in_progress(&self) -> usize {
-            self.raw
-                .list_multipart_uploads()
-                .bucket(S3_TEST_BUCKET)
-                .prefix(format!("{}/", self.root))
-                .send()
+            self.objects
+                .list_multipart_uploads(&format!("{}/", self.root))
                 .await
                 .expect("list multipart uploads")
-                .uploads()
                 .len()
         }
 
@@ -1423,12 +1353,8 @@ mod tests {
         let stored = put_artifact_bytes(&env.blobs, &owner, "scope-pack", u64::MAX, payload(64))
             .await
             .expect("put");
-        env.raw
-            .put_object()
-            .bucket(S3_TEST_BUCKET)
-            .key(env.object_key_of(stored.id).await)
-            .body(vec![0xAAu8; 64].into())
-            .send()
+        env.objects
+            .put(&env.object_key_of(stored.id).await, vec![0xAAu8; 64])
             .await
             .expect("overwrite behind the store");
         let err = get_artifact(&env.blobs, &owner, "scope-pack")
@@ -1482,7 +1408,7 @@ mod tests {
             .expect("put");
         let recorded = env.object_key_of(stored.id).await;
         let objects = env.blobs.objects().expect("bucket");
-        let orphan = objects.new_key();
+        let orphan = new_artifact_key(objects);
         objects
             .upload(&orphan, 64, ok_stream(payload(8), 8))
             .await
@@ -1515,13 +1441,7 @@ mod tests {
         assert!(err.is::<StorageUnavailable>(), "{err:#}");
 
         for key in env.keys().await {
-            env.raw
-                .delete_object()
-                .bucket(S3_TEST_BUCKET)
-                .key(key)
-                .send()
-                .await
-                .expect("delete");
+            env.objects.delete(&key).await.expect("delete");
         }
         let err = get_artifact(&env.blobs, &owner, "run-session")
             .await
@@ -1540,17 +1460,12 @@ mod tests {
             format!("s3://{bucket}").parse().expect("uri"),
         );
         let retry = std::time::Duration::from_millis(50);
-        let mut waiting = tokio::spawn(objects.check_until_reachable(retry));
+        let mut waiting = tokio::spawn(objects.clone().check_until_reachable(retry));
         assert!(
             tokio::time::timeout(retry * 6, &mut waiting).await.is_err(),
             "still waiting without the bucket"
         );
-        env.raw
-            .create_bucket()
-            .bucket(&bucket)
-            .send()
-            .await
-            .expect("create");
+        objects.create_bucket().await.expect("create");
         tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
             .await
             .expect("notices the bucket")

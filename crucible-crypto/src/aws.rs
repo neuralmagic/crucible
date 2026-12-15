@@ -4,6 +4,13 @@ use aws_credential_types::Credentials;
 use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider, future};
 use aws_smithy_runtime_api::client::result::ConnectorError;
+use aws_smithy_types::body::SdkBody;
+use bytes::Bytes;
+use futures_util::{Stream, TryStreamExt};
+use http_body::Frame;
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
@@ -13,6 +20,22 @@ pub async fn sdk_config() -> aws_config::SdkConfig {
         .http_client(http_client())
         .load()
         .await
+}
+
+pub fn static_config(
+    endpoint: impl Into<String>,
+    region: &'static str,
+    access_key: impl Into<String>,
+    secret_key: impl Into<String>,
+) -> aws_config::SdkConfig {
+    let creds = Credentials::new(access_key, secret_key, None, None, "static");
+    aws_config::SdkConfig::builder()
+        .endpoint_url(endpoint)
+        .region(aws_config::Region::new(region))
+        .credentials_provider(SharedCredentialsProvider::new(creds))
+        .behavior_version(aws_config::BehaviorVersion::latest())
+        .http_client(http_client())
+        .build()
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -139,9 +162,9 @@ impl aws_smithy_runtime_api::client::http::HttpConnector for ReqwestConnector {
                 .map_err(connector_error)?;
             let status = resp.status();
             let headers = resp.headers().clone();
-            let bytes = resp.bytes().await.map_err(connector_error)?;
-            let mut resp_builder =
-                aws_smithy_runtime_api::http::Response::new(status.into(), bytes.into());
+            let stream = resp.bytes_stream().map_err(connector_error);
+            let body = SdkBody::from_body_1_x(ResponseBody(Mutex::new(Box::pin(stream))));
+            let mut resp_builder = aws_smithy_runtime_api::http::Response::new(status.into(), body);
             for (name, value) in &headers {
                 if let Ok(v) = value.to_str() {
                     resp_builder
@@ -151,5 +174,31 @@ impl aws_smithy_runtime_api::client::http::HttpConnector for ReqwestConnector {
             }
             Ok(resp_builder)
         })
+    }
+}
+
+type ResponseStream = Pin<Box<dyn Stream<Item = Result<Bytes, ConnectorError>> + Send>>;
+
+struct ResponseBody(Mutex<ResponseStream>);
+
+impl http_body::Body for ResponseBody {
+    type Data = Bytes;
+    type Error = ConnectorError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let stream = self
+            .get_mut()
+            .0
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
+        match stream.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }

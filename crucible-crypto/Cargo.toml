@@ -20,7 +20,7 @@ tokio-openssl = { version = "0.6", optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 tower = { version = "0.5", optional = true }
 http = { version = "1", optional = true }
-reqwest = { version = "0.13", default-features = false, features = ["json", "form", "native-tls"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "native-tls", "stream"], optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 base64 = { version = "0.23", optional = true }
@@ -32,11 +32,14 @@ aws-credential-types = { version = "1", optional = true }
 aws-sdk-sts = { version = "1", optional = true, default-features = false, features = ["rt-tokio"] }
 aws-smithy-runtime-api = { version = "1", optional = true, features = ["client", "http-1x"] }
 aws-smithy-types = { version = "1", optional = true, features = ["http-body-1-x"] }
+bytes = { version = "1", optional = true }
+futures-util = { version = "0.3", optional = true }
+http-body = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
 
 [features]
 default = []
-aws = ["dep:aws-config", "dep:aws-credential-types", "dep:aws-sdk-sts", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types", "dep:http-body-util", "dep:reqwest"]
+aws = ["dep:aws-config", "dep:aws-credential-types", "dep:aws-sdk-sts", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types", "dep:bytes", "dep:futures-util", "dep:http-body", "dep:http-body-util", "dep:reqwest"]
 jwt = ["dep:jsonwebtoken", "dep:signature"]
 rcgen = ["dep:rcgen"]
 tonic-mtls = ["dep:tonic", "dep:tokio", "dep:tokio-openssl", "dep:hyper-util", "dep:tower", "dep:http"]

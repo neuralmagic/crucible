@@ -19,6 +19,7 @@ crucible-ci = { path = "../crucible-ci" }
 crucible-kueue = { path = "../crucible-kueue" }
 crucible-contract = { path = "../crucible-contract", features = ["openapi"] }
 crucible-crypto = { path = "../crucible-crypto", features = ["aws", "jwt", "rcgen", "gcp"] }
+crucible-objects = { path = "../crucible-objects" }
 crucible = { path = "../crucible", default-features = false }
 crucible-vcs = { path = "../crucible-vcs" }
 # The cluster-boundary traits (PodDispatcher, ConfigMapApi) are async + used as `dyn`, which
@@ -67,7 +68,6 @@ sqlx = { version = "0.9", default-features = false, features = [
 ] }
 uuid.workspace = true
 aws-config = { version = "1", default-features = false, features = ["rt-tokio"] }
-aws-sdk-s3 = { version = "1", default-features = false, features = ["http-1x", "rt-tokio"] }
 # Compile-time SQL assembly: a query spliced from `const` column lists stays `&'static str`.
 const_format = "0.2"
 jsonschema.workspace = true

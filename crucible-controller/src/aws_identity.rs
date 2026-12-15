@@ -288,22 +288,14 @@ mod tests {
         let app = router(&identity);
         tokio::spawn(async move { axum::serve(listener, app).await });
 
-        let s3 = aws_sdk_s3::Client::from_conf(
-            aws_sdk_s3::config::Builder::from(&identity.sdk_config().await)
-                .force_path_style(true)
-                .build(),
-        );
         let bucket = format!("aws-identity-{}", uuid::Uuid::now_v7().simple());
-        s3.create_bucket().bucket(&bucket).send().await.unwrap();
-        s3.put_object()
-            .bucket(&bucket)
-            .key("k")
-            .body(b"evidence".to_vec().into())
-            .send()
-            .await
-            .unwrap();
-        let got = s3.get_object().bucket(&bucket).key("k").send().await;
-        let got = got.unwrap().body.collect().await.unwrap().into_bytes();
-        assert_eq!(got.as_ref(), b"evidence");
+        let objects = crucible_objects::ObjectStore::from_sdk_config(
+            &identity.sdk_config().await,
+            format!("s3://{bucket}").parse().unwrap(),
+        );
+        objects.create_bucket().await.unwrap();
+        objects.put("k", b"evidence".to_vec()).await.unwrap();
+        let got = objects.get("k").await.unwrap();
+        assert_eq!(got, b"evidence");
     }
 }
