@@ -8862,19 +8862,6 @@ impl crate::runs::workpod::PodDispatcher for TlsSecrets {
             .extend(values.clone());
         Ok(())
     }
-    async fn secret_data(
-        &self,
-        _cluster: &str,
-        namespace: &str,
-        name: &str,
-    ) -> Result<Option<BTreeMap<String, String>>> {
-        Ok(self
-            .data
-            .lock()
-            .expect("lock")
-            .get(&(namespace.to_string(), name.to_string()))
-            .cloned())
-    }
     async fn await_terminal(
         &self,
         _cluster: &str,
@@ -8893,8 +8880,9 @@ impl crate::runs::workpod::PodDispatcher for TlsSecrets {
 }
 
 /// A run whose time queued carries its deadline past its gateway certificates gets new ones before
-/// the old expire, issued under the CA key its supervisors already trust; a run that never queued
-/// keeps the certificates it was dispatched with.
+/// the old expire, issued under the CA key kept in Vault that its supervisors already trust; a run
+/// that never queued keeps the certificates it was dispatched with, and a run that ended has its
+/// kept key deleted.
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn a_queued_runs_gateway_certificates_are_renewed_before_they_expire(
     pool: PgPool,
@@ -8902,6 +8890,11 @@ async fn a_queued_runs_gateway_certificates_are_renewed_before_they_expire(
     use crate::runs::workpod::gateway::{GatewayTls, renew, validity_days};
     use crucible::deploy::render::gateway::GatewayNames;
     let _g = crate::ENV_LOCK.lock().await;
+    let Some(vault) = crate::secrets::vault::dev::DevVault::start().await else {
+        return Ok(());
+    };
+    let mount = crate::secrets::vault::dev::uniq("crucible");
+    let hub = vault.hub_client(&mount).await;
     let (db, dir) = db_with(pool);
     let cfg = cfg_with(dir.path(), Profile::default());
     let key = "playbook:survey:0199c0de-7c2c-71a5-8000-25";
@@ -8934,6 +8927,8 @@ async fn a_queued_runs_gateway_certificates_are_renewed_before_they_expire(
     .bind(crate::clock::stamp(tls.not_after))
     .execute(db.pool())
     .await?;
+    let kept = format!("crucible/run-gateway/{pod}");
+    vault.put(&mount, &kept, "ca.key", &tls.ca_key).await;
     let names = GatewayNames::for_run_pod(pod);
     let run_secret = crate::secrets::deliver::secret_name(pod);
     let secrets = TlsSecrets::default();
@@ -8946,10 +8941,6 @@ async fn a_queued_runs_gateway_certificates_are_renewed_before_they_expire(
         };
         let mut data = secrets.data.lock().expect("lock");
         let sandbox = |name: &str| ("sandboxes".to_string(), name.to_string());
-        data.insert(
-            sandbox(&names.ca_secret),
-            entry(&[("ca.crt", &tls.ca), ("ca.key", &tls.ca_key)]),
-        );
         data.insert(
             sandbox(&names.server_secret),
             entry(&[
@@ -8976,7 +8967,7 @@ async fn a_queued_runs_gateway_certificates_are_renewed_before_they_expire(
         );
     }
 
-    renew(&db, &cfg, &secrets, now).await?;
+    renew(&db, &cfg, &secrets, &hub, now).await?;
     assert_eq!(
         secrets.get("sandboxes", &names.server_secret)["tls.crt"],
         tls.server.cert,
@@ -8984,7 +8975,7 @@ async fn a_queued_runs_gateway_certificates_are_renewed_before_they_expire(
     );
 
     record_time_queued(&db, run_id, 3 * 86_400).await?;
-    renew(&db, &cfg, &secrets, now).await?;
+    renew(&db, &cfg, &secrets, &hub, now).await?;
     let server = secrets.get("sandboxes", &names.server_secret);
     assert_ne!(server["tls.crt"], tls.server.cert);
     let old_expiry = openssl::asn1::Asn1Time::from_unix(tls.not_after.as_second())?;
@@ -9019,6 +9010,21 @@ async fn a_queued_runs_gateway_certificates_are_renewed_before_they_expire(
             .fetch_one(db.pool())
             .await?;
     assert_ne!(recorded, crate::clock::stamp(tls.not_after));
+
+    sqlx::query("UPDATE work_pods SET state = 'collected' WHERE pod_name = $1")
+        .bind(pod)
+        .execute(db.pool())
+        .await?;
+    renew(&db, &cfg, &secrets, &hub, now).await?;
+    assert_eq!(
+        vault.get(&mount, &kept, "ca.key").await,
+        None,
+        "an ended run's CA key is deleted"
+    );
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM run_gateway_tls")
+        .fetch_one(db.pool())
+        .await?;
+    assert_eq!(left, 0);
     Ok(())
 }
 

@@ -119,7 +119,7 @@ pub(crate) fn human_router(
         guard: both.clone(),
     });
     let decisions = decisions::run_routes(state.db.clone());
-    let queue = runs::queue::run_routes(state.db.clone());
+    let queue = runs::queue::api::run_routes(state.db.clone());
     let calls = calls::api::run_routes(state.clone());
     let draft_git = playbooks::api::git_http::router(state.clone(), both.clone());
     let router = api::router(state)

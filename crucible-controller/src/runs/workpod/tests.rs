@@ -6617,7 +6617,6 @@ async fn an_isolated_dispatch_starts_the_runs_gateway_beside_its_sandboxes(
             ("pod", "sandboxes"),
             ("secret", "sandboxes"),
             ("secret", "sandboxes"),
-            ("secret", "sandboxes"),
             ("pod", "autoresearch"),
             ("secret", "autoresearch"),
             ("configmap", "autoresearch"),
@@ -6812,6 +6811,70 @@ async fn an_isolated_dispatch_starts_the_runs_gateway_beside_its_sandboxes(
         gateway_env(crucible::openshell::gateway::SERVE_GATEWAY_ID_ENV).as_deref(),
         Some(names.gateway_id.as_str())
     );
+    Ok(())
+}
+
+/// The run's CA key goes to the controller's Vault and into no Secret on the run's cluster, where
+/// it would let anyone reading the sandbox's Secrets issue certificates for the run's gateway.
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn an_isolated_runs_gateway_ca_key_is_kept_in_vault_and_never_on_the_cluster(
+    pool: sqlx::PgPool,
+) -> Result<()> {
+    let _g = crate::ENV_LOCK.lock().await;
+    let Some(vault) = crate::secrets::vault::dev::DevVault::start().await else {
+        return Ok(());
+    };
+    let mount = crate::secrets::vault::dev::uniq("crucible");
+    let hub = vault.hub_client(&mount).await;
+    let tmp = tempfile::tempdir()?;
+    let db = Db::new(pool);
+    let profile = isolated_profile(tmp.path());
+    let mut cfg = pod_cfg(&profile, "img");
+    cfg.runtime.vault = Some(Arc::new(hub));
+    let dispatcher = Arc::new(GatewayDispatcher::default());
+    let out = dispatch_run(
+        &db,
+        &cfg,
+        dispatcher.clone(),
+        &dispatching(&db, "owner/repo#7", "owner_repo_7-43").await,
+        &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
+        &BTreeMap::new(),
+        None,
+        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+        None,
+    )
+    .await?;
+    let RunAdmission::Launched { pod_name, .. } = out else {
+        panic!("expected a launch, got {out:?}");
+    };
+    let kept = vault
+        .get(
+            &mount,
+            &format!("crucible/run-gateway/{pod_name}"),
+            "ca.key",
+        )
+        .await
+        .expect("the CA key is kept in Vault");
+    assert!(kept.starts_with("-----BEGIN PRIVATE KEY-----"));
+    for event in dispatcher.events() {
+        if let GatewayEvent::Secret { namespace, secret } = event {
+            assert!(
+                !secret
+                    .string_data
+                    .iter()
+                    .flatten()
+                    .any(|(_, value)| *value == kept),
+                "Secret {namespace}/{:?} carries the CA key",
+                secret.metadata.name
+            );
+        }
+    }
+    let recorded: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM run_gateway_tls WHERE pod_name = $1")
+            .bind(&pod_name)
+            .fetch_one(db.pool())
+            .await?;
+    assert_eq!(recorded, 1);
     Ok(())
 }
 
@@ -7442,7 +7505,6 @@ async fn an_isolated_turn_gets_its_own_gateway(pool: sqlx::PgPool) -> Result<()>
             ("service", "autoresearch"),
             ("networkpolicy", "sandboxes"),
             ("pod", "sandboxes"),
-            ("secret", "sandboxes"),
             ("secret", "sandboxes"),
             ("secret", "sandboxes"),
             ("pod", "autoresearch"),

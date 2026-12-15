@@ -18,6 +18,7 @@
 //! halfway leaves the label the sweep finds it by.
 
 use crate::runs::workpod::*;
+use crate::secrets::vault::{KvData, VaultClient, VaultPath};
 use anyhow::{Context, Result};
 use crucible::deploy::DeployProfile;
 use crucible::deploy::render::gateway::{
@@ -88,7 +89,8 @@ pub(crate) struct Leaf {
 /// Service IP, and client certificates for the loop pod and the run's supervisors.
 pub(crate) struct GatewayTls {
     pub ca: String,
-    /// Kept so a renewal re-issues under the same key: supervisors read their trusted CA once.
+    /// Kept, in Vault only, so a renewal re-issues under the same key: supervisors read their
+    /// trusted CA once.
     pub ca_key: String,
     /// When every certificate here expires.
     pub not_after: jiff::Timestamp,
@@ -258,9 +260,21 @@ impl<'a> RunGateway<'a> {
         })
     }
 
-    /// Record the started gateway of a playbook run, so [`renew`] can replace its certificates if
-    /// the run's time queued moves its deadline past them.
-    pub(crate) async fn record(&self, pool: &sqlx::PgPool, run: &RunRef<'_>) -> Result<()> {
+    /// Keep the run's CA key in Vault and record its started gateway, so [`renew`] can replace its
+    /// certificates if the run's time queued moves its deadline past them.
+    pub(crate) async fn record(
+        &self,
+        pool: &sqlx::PgPool,
+        vault: &VaultClient,
+        run: &RunRef<'_>,
+    ) -> Result<()> {
+        vault
+            .put(
+                &ca_key_path(&self.names.run_pod)?,
+                &KvData::new().with(CA_KEY_FIELD, self.tls.ca_key.as_str()),
+            )
+            .await
+            .context("keeping the run's gateway CA key in Vault")?;
         sqlx::query(
             "INSERT INTO run_gateway_tls \
              (pod_name, run_id, issue_key, cluster, sandbox_namespace, loop_namespace, gateway_ip, \
@@ -413,13 +427,6 @@ impl<'a> RunGateway<'a> {
             )
             .await
             .context("creating the supervisors' gateway client Secret")?;
-        let mut ca =
-            render::gateway_ca_secret(self.profile, &self.names, &self.tls.ca, &self.tls.ca_key);
-        ca.metadata.owner_references = Some(vec![owner]);
-        dispatcher
-            .create_secret(cluster, &ns, ca)
-            .await
-            .context("creating the gateway's CA Secret")?;
         Ok(())
     }
 }
@@ -488,10 +495,17 @@ pub(crate) fn renewal_due(
     queued.secs > 0 && deadline + RENEW_AHEAD > not_after
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum RenewError {
-    #[error("Secret {namespace}/{secret} holding the run's gateway CA key is gone")]
-    CaKeyMissing { namespace: String, secret: String },
+/// The field of a run's Vault entry its gateway CA key is kept under.
+const CA_KEY_FIELD: &str = "ca.key";
+
+/// Where a run pod's gateway CA key is kept: under the controller's own Vault prefix, which
+/// nothing on the run's cluster can read.
+fn ca_key_path(run_pod: &str) -> Result<VaultPath> {
+    VaultPath::parse(&format!(
+        "{}/run-gateway/{run_pod}",
+        crate::secrets::MOUNT_PREFIX
+    ))
+    .with_context(|| format!("naming the Vault path of {run_pod}'s gateway CA key"))
 }
 
 struct Recorded {
@@ -506,17 +520,20 @@ struct Recorded {
     created_at: jiff::Timestamp,
 }
 
-/// Renew the gateway certificates of every running playbook run whose time queued has moved its
-/// deadline within [`RENEW_AHEAD`] of their expiry, under the same CA key, so peers that loaded
-/// the CA once keep trusting them. The gateway and the engine reload their files on change.
+/// Renew the gateway certificates of every running run whose time queued has moved its deadline
+/// within [`RENEW_AHEAD`] of their expiry, under the same CA key, so peers that loaded the CA once
+/// keep trusting them; the gateway and the engine reload their files on change. The CA key of a
+/// run no longer running is deleted.
 pub(crate) async fn renew(
     db: &crate::client::Db,
     cfg: &crate::config::ControllerCfg,
     dispatcher: &dyn PodDispatcher,
+    vault: &VaultClient,
     now: jiff::Timestamp,
 ) -> Result<()> {
+    forget_ended(db.pool(), vault).await?;
     for run in recorded(db.pool()).await? {
-        if let Err(e) = renew_run(db, cfg, dispatcher, &run, now).await {
+        if let Err(e) = renew_run(db, cfg, dispatcher, vault, &run, now).await {
             tracing::warn!(
                 run_id = %run.run_id,
                 pod = %run.pod_name,
@@ -533,6 +550,7 @@ async fn renew_run(
     db: &crate::client::Db,
     cfg: &crate::config::ControllerCfg,
     dispatcher: &dyn PodDispatcher,
+    vault: &VaultClient,
     run: &Recorded,
     now: jiff::Timestamp,
 ) -> Result<()> {
@@ -544,17 +562,17 @@ async fn renew_run(
         return Ok(());
     }
     let names = GatewayNames::for_run_pod(&run.pod_name);
-    let ca_key = dispatcher
-        .secret_data(&run.cluster, &run.sandbox_namespace, &names.ca_secret)
-        .await?
-        .and_then(|mut data| data.remove("ca.key"))
-        .ok_or_else(|| RenewError::CaKeyMissing {
-            namespace: run.sandbox_namespace.clone(),
-            secret: names.ca_secret.clone(),
-        })?;
+    let kept = vault
+        .get(&ca_key_path(&run.pod_name)?, None)
+        .await
+        .context("reading the run's gateway CA key from Vault")?;
+    let ca_key = kept
+        .data
+        .get(CA_KEY_FIELD)
+        .context("the run's Vault entry holds no gateway CA key")?;
     let left = u64::try_from(deadline.duration_since(now).as_secs()).unwrap_or(0);
     let today = now.to_zoned(jiff::tz::TimeZone::UTC).date();
-    let tls = GatewayTls::renew(&ca_key, run.gateway_ip, today, validity_days(Some(left)))?;
+    let tls = GatewayTls::renew(ca_key, run.gateway_ip, today, validity_days(Some(left)))?;
     let values = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
         pairs
             .iter()
@@ -562,11 +580,6 @@ async fn renew_run(
             .collect()
     };
     let rewrites = [
-        (
-            &run.sandbox_namespace,
-            names.ca_secret.clone(),
-            values(&[("ca.crt", &tls.ca)]),
-        ),
         (
             &run.sandbox_namespace,
             names.server_secret.clone(),
@@ -613,6 +626,30 @@ async fn renew_run(
         not_after = %tls.not_after,
         "renewed the run's gateway certificates"
     );
+    Ok(())
+}
+
+/// Delete the kept CA key of every recorded run whose pod is no longer running, then its record.
+async fn forget_ended(pool: &sqlx::PgPool, vault: &VaultClient) -> Result<()> {
+    let ended: Vec<String> = sqlx::query_scalar(
+        "SELECT g.pod_name FROM run_gateway_tls g \
+         LEFT JOIN work_pods w ON w.pod_name = g.pod_name \
+         WHERE w.state IS DISTINCT FROM 'running'",
+    )
+    .fetch_all(pool)
+    .await
+    .context("reading the ended runs' gateway records")?;
+    for pod in ended {
+        vault
+            .delete_all(&ca_key_path(&pod)?)
+            .await
+            .with_context(|| format!("deleting {pod}'s gateway CA key from Vault"))?;
+        sqlx::query("DELETE FROM run_gateway_tls WHERE pod_name = $1")
+            .bind(&pod)
+            .execute(pool)
+            .await
+            .context("forgetting the ended run's gateway record")?;
+    }
     Ok(())
 }
 

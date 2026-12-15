@@ -13,8 +13,6 @@ pub enum Unsupported {
     NetworkPolicies,
     #[error("this dispatcher rewrites no Secrets")]
     SecretValues,
-    #[error("this dispatcher reads no Secrets")]
-    SecretReads,
     #[error("this dispatcher cannot delete run-bound Kueue workloads")]
     KueueWorkloadCleanup,
     #[error("this dispatcher cannot list run-bound Kueue workloads")]
@@ -76,15 +74,6 @@ pub trait PodDispatcher: Send + Sync {
         _values: &BTreeMap<String, String>,
     ) -> Result<()> {
         Err(Unsupported::SecretValues.into())
-    }
-    /// The data of the Secret `name`, or `None` when there is none.
-    async fn secret_data(
-        &self,
-        _cluster: &str,
-        _namespace: &str,
-        _name: &str,
-    ) -> Result<Option<BTreeMap<String, String>>> {
-        Err(Unsupported::SecretReads.into())
     }
     /// The `names` that no Secret in `namespace` carries. The default finds none missing.
     async fn missing_secrets(

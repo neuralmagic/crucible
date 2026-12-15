@@ -1093,17 +1093,29 @@ pub(crate) async fn dispatch_run(
                     &sandbox_ports,
                 )
                 .await?;
-            gateway
-                .record(
-                    db.pool(),
-                    &crate::runs::workpod::gateway::RunRef {
-                        run_id,
-                        issue_key,
-                        cluster: &cluster,
-                        loop_namespace: &namespace,
-                    },
-                )
-                .await?;
+            match cfg.runtime.vault.as_deref() {
+                Some(vault) => {
+                    gateway
+                        .record(
+                            db.pool(),
+                            vault,
+                            &crate::runs::workpod::gateway::RunRef {
+                                run_id,
+                                issue_key,
+                                cluster: &cluster,
+                                loop_namespace: &namespace,
+                            },
+                        )
+                        .await?
+                }
+                None => tracing::warn!(
+                    run_id,
+                    pod = %pod_name,
+                    reason = "VAULT_ADDR is unset",
+                    "the run's gateway CA key is not kept, so time queued cannot renew its \
+                     certificates"
+                ),
+            }
         }
         crate::runs::workpod::registries::write(
             db.pool(),

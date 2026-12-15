@@ -117,34 +117,6 @@ impl PodDispatcher for KubePodDispatcher {
         Ok(())
     }
 
-    async fn secret_data(
-        &self,
-        cluster: &str,
-        namespace: &str,
-        name: &str,
-    ) -> Result<Option<BTreeMap<String, String>>> {
-        let client = self.clusters.client(cluster).await?;
-        let api: kube::Api<Secret> = kube::Api::namespaced(client, namespace);
-        let listed = api
-            .list(&kube::api::ListParams::default().fields(&format!("metadata.name={name}")))
-            .await
-            .with_context(|| format!("reading Secret {namespace}/{name}"))?;
-        let Some(secret) = listed.items.into_iter().next() else {
-            return Ok(None);
-        };
-        secret
-            .data
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(key, value)| {
-                String::from_utf8(value.0)
-                    .map(|value| (key.clone(), value))
-                    .with_context(|| format!("Secret {namespace}/{name} key {key} is not UTF-8"))
-            })
-            .collect::<Result<_>>()
-            .map(Some)
-    }
-
     async fn missing_secrets(
         &self,
         cluster: &str,

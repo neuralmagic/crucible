@@ -3,13 +3,14 @@
 //! clocks leave it out and its `max_queue` bounds it.
 
 use crate::model::MaxQueue;
-use crate::runs::workpod::{PodDispatcher, WorkPodState};
 use anyhow::{Context, Result};
 use crucible_kueue::queue::{Wait, covered};
 use jiff::Timestamp;
 use sqlx::{PgExecutor, Row};
-use std::collections::BTreeMap;
 use std::time::Duration;
+
+pub(crate) mod api;
+pub(crate) mod sweep;
 
 /// How far past its last count a run still waiting is taken to keep waiting. A sweep that stops
 /// reading the cluster must not stop the run's clocks for good.
@@ -141,125 +142,6 @@ pub(crate) async fn count(
     .context("recording the run's time queued")?;
     tx.commit().await?;
     Ok(())
-}
-
-/// Count every running run's time queued from the Workloads in the deploy profile's Kueue
-/// namespaces. A namespace that cannot be read skips the whole count, so no run's wait there is
-/// passed over.
-pub(crate) async fn sweep(
-    db: &crate::client::Db,
-    dispatcher: &dyn PodDispatcher,
-    targets: &[(String, String)],
-) -> Result<()> {
-    let mut waits: BTreeMap<String, Vec<Wait>> = BTreeMap::new();
-    for (cluster, namespace) in targets {
-        if !dispatcher.reaches(cluster) {
-            continue;
-        }
-        for (pod, found) in dispatcher
-            .kueue_run_waits(cluster, namespace)
-            .await
-            .with_context(|| format!("reading run workloads' waits in {cluster}/{namespace}"))?
-        {
-            waits.entry(pod).or_default().extend(found);
-        }
-    }
-    let now = Timestamp::now();
-    let running =
-        crate::runs::work_pods::work_pods_in_states(db.pool(), &[WorkPodState::Running]).await?;
-    for pod in running {
-        let found = waits.get(&pod.pod_name).map_or(&[][..], Vec::as_slice);
-        count(db.pool(), &pod.pod_name, found, now).await?;
-    }
-    Ok(())
-}
-
-/// The discovery-tick source that keeps running runs' time queued counted.
-pub(crate) struct QueueSweep {
-    db: crate::client::Db,
-    cfg: crate::config::ControllerCfg,
-}
-
-impl QueueSweep {
-    pub(crate) fn new(db: crate::client::Db, cfg: crate::config::ControllerCfg) -> Self {
-        Self { db, cfg }
-    }
-}
-
-impl crate::daemon::queue::DiscoverySource for QueueSweep {
-    fn poll(
-        &self,
-        _queue: crate::daemon::queue::WorkQueue,
-    ) -> crate::daemon::queue::BoxFuture<Result<()>> {
-        let db = self.db.clone();
-        let cfg = self.cfg.clone();
-        Box::pin(async move {
-            let Some(profile) = cfg.profile().await? else {
-                return Ok(());
-            };
-            let targets = crate::runs::workpod::environments::kueue_targets(&profile);
-            if let Err(e) = sweep(&db, cfg.runtime.dispatcher.as_ref(), &targets).await {
-                tracing::warn!(
-                    error = format!("{e:#}"),
-                    "counting runs' time queued failed"
-                );
-            }
-            if let Err(e) = crate::runs::workpod::gateway::renew(
-                &db,
-                &cfg,
-                cfg.runtime.dispatcher.as_ref(),
-                jiff::Timestamp::now(),
-            )
-            .await
-            {
-                tracing::warn!(
-                    error = format!("{e:#}"),
-                    "renewing runs' gateway certificates failed"
-                );
-            }
-            Ok(())
-        })
-    }
-}
-
-/// The run-facing route: the run's own pod token reads its time queued, which its engine leaves
-/// out of its wall-clock ceiling.
-pub(crate) fn run_routes(db: crate::Db) -> axum::Router {
-    axum::Router::new()
-        .route("/api/runs/{run_id}/queue", axum::routing::get(get_queue))
-        .layer(axum::middleware::from_fn_with_state(
-            db.clone(),
-            crate::decisions::require_run_token,
-        ))
-        .with_state(db)
-}
-
-async fn get_queue(
-    axum::Extension(grant): axum::Extension<crate::runs::pod_token::Grant>,
-    axum::extract::State(db): axum::extract::State<crate::Db>,
-    axum::extract::Path(run_id): axum::extract::Path<String>,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    if !grant.may_write_run(&run_id) {
-        return (
-            axum::http::StatusCode::FORBIDDEN,
-            axum::Json(crate::api::state::ErrorBody::new(
-                "this pod token reads only its own run's time queued",
-            )),
-        )
-            .into_response();
-    }
-    match as_of(db.pool(), &run_id, Timestamp::now()).await {
-        Ok(queued) => {
-            let queued = queued.unwrap_or_default();
-            axum::Json(crucible_contract::queue::RunQueue {
-                queued_secs: queued.secs as f64,
-                waiting: queued.waiting,
-            })
-            .into_response()
-        }
-        Err(e) => crate::api::state::ApiError::from(e).into_response(),
-    }
 }
 
 #[cfg(test)]

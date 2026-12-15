@@ -32,8 +32,14 @@ TTL ends, and gets a new token when a renewal fails or Vault denies a call. The 
 retries a denied call exactly one time after a new login. Secret values cannot go into logs:
 tokens, secret ids, and payloads are redacted in `Debug` and have no `Display`.
 
+The controller also keeps the CA key of each running isolated run's gateway at
+`<mount>/crucible/run-gateway/<run-pod>`. It renews the gateway's certificates with that key when
+the run's time queued for GPUs moves the run's deadline past them, and deletes the key once the
+run's pod is no longer running. The key never goes to the run's cluster.
+
 Without `VAULT_ADDR`, the controller is not a Vault client. The write routes of the registry
-answer 503, and all other functions work.
+answer 503, and a run's gateway CA key is dropped once its certificates are issued, so time
+queued cannot extend them. All other functions work.
 
 ## Bootstrapping a mount and an AppRole
 
