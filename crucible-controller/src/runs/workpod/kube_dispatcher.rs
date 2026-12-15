@@ -92,9 +92,21 @@ impl PodDispatcher for KubePodDispatcher {
         key: &str,
         value: &str,
     ) -> Result<()> {
+        let values = BTreeMap::from([(key.to_string(), value.to_string())]);
+        self.set_secret_values(cluster, namespace, secret, &values)
+            .await
+    }
+
+    async fn set_secret_values(
+        &self,
+        cluster: &str,
+        namespace: &str,
+        secret: &str,
+        values: &BTreeMap<String, String>,
+    ) -> Result<()> {
         let client = self.clusters.client(cluster).await?;
         let api: kube::Api<Secret> = kube::Api::namespaced(client, namespace);
-        let patch = serde_json::json!({ "stringData": { key: value } });
+        let patch = serde_json::json!({ "stringData": values });
         api.patch(
             secret,
             &kube::api::PatchParams::default(),
@@ -103,6 +115,34 @@ impl PodDispatcher for KubePodDispatcher {
         .await
         .with_context(|| format!("patching Secret {namespace}/{secret}"))?;
         Ok(())
+    }
+
+    async fn secret_data(
+        &self,
+        cluster: &str,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<BTreeMap<String, String>>> {
+        let client = self.clusters.client(cluster).await?;
+        let api: kube::Api<Secret> = kube::Api::namespaced(client, namespace);
+        let listed = api
+            .list(&kube::api::ListParams::default().fields(&format!("metadata.name={name}")))
+            .await
+            .with_context(|| format!("reading Secret {namespace}/{name}"))?;
+        let Some(secret) = listed.items.into_iter().next() else {
+            return Ok(None);
+        };
+        secret
+            .data
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(key, value)| {
+                String::from_utf8(value.0)
+                    .map(|value| (key.clone(), value))
+                    .with_context(|| format!("Secret {namespace}/{name} key {key} is not UTF-8"))
+            })
+            .collect::<Result<_>>()
+            .map(Some)
     }
 
     async fn missing_secrets(

@@ -17,6 +17,7 @@ use crate::runs::completion::*;
 use crate::runs::model::NewRun;
 use crucible_contract::Tier;
 use sqlx::PgPool;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 fn db_with(pool: PgPool) -> (Db, tempfile::TempDir) {
@@ -8816,6 +8817,208 @@ async fn a_run_queued_past_its_max_queue_is_stopped_and_unset_never_is(pool: PgP
         reason,
         "run run-queued-2 waited longer than max_queue 6h for GPUs and was stopped"
     );
+    Ok(())
+}
+
+/// The Secrets a run's gateway TLS lives in, as the cluster holds them.
+#[derive(Default)]
+struct TlsSecrets {
+    data: std::sync::Mutex<BTreeMap<(String, String), BTreeMap<String, String>>>,
+}
+
+impl TlsSecrets {
+    fn get(&self, namespace: &str, name: &str) -> BTreeMap<String, String> {
+        self.data
+            .lock()
+            .expect("lock")
+            .get(&(namespace.to_string(), name.to_string()))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::runs::workpod::PodDispatcher for TlsSecrets {
+    async fn create(
+        &self,
+        _cluster: &str,
+        _ns: &str,
+        pod: k8s_openapi::api::core::v1::Pod,
+    ) -> Result<k8s_openapi::api::core::v1::Pod> {
+        Ok(pod)
+    }
+    async fn set_secret_values(
+        &self,
+        _cluster: &str,
+        namespace: &str,
+        secret: &str,
+        values: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.data
+            .lock()
+            .expect("lock")
+            .get_mut(&(namespace.to_string(), secret.to_string()))
+            .ok_or_else(|| anyhow::anyhow!("no Secret {namespace}/{secret}"))?
+            .extend(values.clone());
+        Ok(())
+    }
+    async fn secret_data(
+        &self,
+        _cluster: &str,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<BTreeMap<String, String>>> {
+        Ok(self
+            .data
+            .lock()
+            .expect("lock")
+            .get(&(namespace.to_string(), name.to_string()))
+            .cloned())
+    }
+    async fn await_terminal(
+        &self,
+        _cluster: &str,
+        _ns: &str,
+        _n: &str,
+        _t: std::time::Duration,
+    ) -> Result<crate::runs::workpod::TerminalState> {
+        anyhow::bail!("no pods here")
+    }
+    async fn logs(&self, _cluster: &str, _ns: &str, _n: &str) -> Result<String> {
+        Ok(String::new())
+    }
+    async fn delete(&self, _cluster: &str, _ns: &str, _name: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A run whose time queued carries its deadline past its gateway certificates gets new ones before
+/// the old expire, issued under the CA key its supervisors already trust; a run that never queued
+/// keeps the certificates it was dispatched with.
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_queued_runs_gateway_certificates_are_renewed_before_they_expire(
+    pool: PgPool,
+) -> Result<()> {
+    use crate::runs::workpod::gateway::{GatewayTls, renew, validity_days};
+    use crucible::deploy::render::gateway::GatewayNames;
+    let _g = crate::ENV_LOCK.lock().await;
+    let (db, dir) = db_with(pool);
+    let cfg = cfg_with(dir.path(), Profile::default());
+    let key = "playbook:survey:0199c0de-7c2c-71a5-8000-25";
+    let (run_id, pod) = ("run-queued-3", "crucible-run-queued-3");
+    seed_playbook_pod_run(
+        &db,
+        key,
+        run_id,
+        pod,
+        "waldorf",
+        std::time::Duration::from_secs(10 * 60),
+    )
+    .await?;
+    let now = jiff::Timestamp::now();
+    let ip: std::net::IpAddr = "172.30.0.10".parse()?;
+    let tls = GatewayTls::mint(
+        ip,
+        now.to_zoned(jiff::tz::TimeZone::UTC).date(),
+        validity_days(Some(30 * 60)),
+    )?;
+    sqlx::query(
+        "INSERT INTO run_gateway_tls (pod_name, run_id, issue_key, cluster, sandbox_namespace, \
+         loop_namespace, gateway_ip, not_after) \
+         VALUES ($1, $2, $3, 'waldorf', 'sandboxes', 'autoresearch', $4, $5)",
+    )
+    .bind(pod)
+    .bind(run_id)
+    .bind(key)
+    .bind(ip.to_string())
+    .bind(crate::clock::stamp(tls.not_after))
+    .execute(db.pool())
+    .await?;
+    let names = GatewayNames::for_run_pod(pod);
+    let run_secret = crate::secrets::deliver::secret_name(pod);
+    let secrets = TlsSecrets::default();
+    {
+        let entry = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let mut data = secrets.data.lock().expect("lock");
+        let sandbox = |name: &str| ("sandboxes".to_string(), name.to_string());
+        data.insert(
+            sandbox(&names.ca_secret),
+            entry(&[("ca.crt", &tls.ca), ("ca.key", &tls.ca_key)]),
+        );
+        data.insert(
+            sandbox(&names.server_secret),
+            entry(&[
+                ("ca.crt", &tls.ca),
+                ("tls.crt", &tls.server.cert),
+                ("tls.key", &tls.server.key),
+            ]),
+        );
+        data.insert(
+            sandbox(&names.client_secret),
+            entry(&[
+                ("ca.crt", &tls.ca),
+                ("tls.crt", &tls.supervisor_client.cert),
+                ("tls.key", &tls.supervisor_client.key),
+            ]),
+        );
+        data.insert(
+            ("autoresearch".to_string(), run_secret.clone()),
+            entry(&[
+                ("openshell-gateway-ca.crt", &tls.ca),
+                ("openshell-gateway-tls.crt", &tls.loop_client.cert),
+                ("openshell-gateway-tls.key", &tls.loop_client.key),
+            ]),
+        );
+    }
+
+    renew(&db, &cfg, &secrets, now).await?;
+    assert_eq!(
+        secrets.get("sandboxes", &names.server_secret)["tls.crt"],
+        tls.server.cert,
+        "a run that never queued keeps its certificates"
+    );
+
+    record_time_queued(&db, run_id, 3 * 86_400).await?;
+    renew(&db, &cfg, &secrets, now).await?;
+    let server = secrets.get("sandboxes", &names.server_secret);
+    assert_ne!(server["tls.crt"], tls.server.cert);
+    let old_expiry = openssl::asn1::Asn1Time::from_unix(tls.not_after.as_second())?;
+    let renewed_at = openssl::asn1::Asn1Time::from_unix(now.as_second())?;
+    assert!(
+        renewed_at < old_expiry,
+        "renewed before the old certificates expire"
+    );
+    let deadline = openssl::asn1::Asn1Time::from_unix(
+        (now + jiff::SignedDuration::from_secs(3 * 86_400 + 30 * 60 + 3600)).as_second(),
+    )?;
+    for (namespace, secret, cert) in [
+        ("sandboxes", &names.server_secret, "tls.crt"),
+        ("sandboxes", &names.client_secret, "tls.crt"),
+        ("autoresearch", &run_secret, "openshell-gateway-tls.crt"),
+    ] {
+        let renewed = secrets.get(namespace, secret);
+        let leaf = openssl::x509::X509::from_pem(renewed[cert].as_bytes())?;
+        assert!(
+            leaf.not_after() > deadline,
+            "{secret}'s certificate outlives the deadline its time queued moved"
+        );
+        let trusted = openssl::x509::X509::from_pem(tls.ca.as_bytes())?;
+        assert!(
+            leaf.verify(trusted.public_key()?.as_ref())?,
+            "{secret}'s certificate verifies under the CA its peers loaded at dispatch"
+        );
+    }
+    let recorded: String =
+        sqlx::query_scalar("SELECT not_after FROM run_gateway_tls WHERE pod_name = $1")
+            .bind(pod)
+            .fetch_one(db.pool())
+            .await?;
+    assert_ne!(recorded, crate::clock::stamp(tls.not_after));
     Ok(())
 }
 

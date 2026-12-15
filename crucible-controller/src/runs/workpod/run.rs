@@ -171,16 +171,11 @@ impl RunRenderOpts {
         }
     }
 
-    /// The longest the run can last in seconds, when it has a bound: its `max_time` plus its
-    /// `max_queue`, as time queued does not count against `max_time`.
-    pub(crate) fn lifetime_secs(&self) -> Option<u64> {
+    /// The run's wall-clock ceiling in seconds, when it states one.
+    pub(crate) fn max_time_secs(&self) -> Option<u64> {
         match self {
             RunRenderOpts::Loop { .. } => None,
-            RunRenderOpts::Playbook {
-                max_time,
-                max_queue,
-                ..
-            } => max_queue.as_ref().map(|q| max_time.secs() + q.secs()),
+            RunRenderOpts::Playbook { max_time, .. } => Some(max_time.secs()),
         }
     }
 
@@ -1036,7 +1031,7 @@ pub(crate) async fn dispatch_run(
                     &cluster,
                     gateway_profile,
                     &pod_name,
-                    opts.lifetime_secs(),
+                    opts.max_time_secs(),
                 )
                 .await?;
                 delivery.merge(reserved.loop_delivery()).map_err(|e| {
@@ -1096,6 +1091,17 @@ pub(crate) async fn dispatch_run(
                     &namespace,
                     &pod,
                     &sandbox_ports,
+                )
+                .await?;
+            gateway
+                .record(
+                    db.pool(),
+                    &crate::runs::workpod::gateway::RunRef {
+                        run_id,
+                        issue_key,
+                        cluster: &cluster,
+                        loop_namespace: &namespace,
+                    },
                 )
                 .await?;
         }

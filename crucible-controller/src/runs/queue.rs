@@ -204,6 +204,19 @@ impl crate::daemon::queue::DiscoverySource for QueueSweep {
                     "counting runs' time queued failed"
                 );
             }
+            if let Err(e) = crate::runs::workpod::gateway::renew(
+                &db,
+                &cfg,
+                cfg.runtime.dispatcher.as_ref(),
+                jiff::Timestamp::now(),
+            )
+            .await
+            {
+                tracing::warn!(
+                    error = format!("{e:#}"),
+                    "renewing runs' gateway certificates failed"
+                );
+            }
             Ok(())
         })
     }

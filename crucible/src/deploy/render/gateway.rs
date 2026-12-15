@@ -70,6 +70,8 @@ pub struct GatewayNames {
     pub server_secret: String,
     /// The client material the driver mounts into supervisors.
     pub client_secret: String,
+    /// The run CA's certificate and key, which no pod mounts.
+    pub ca_secret: String,
     /// The gateway's OpenShell id: the [`GATEWAY_ID_LABEL`] on everything it creates, and the
     /// `gateway/<id>` segment of its sandboxes' SPIFFE IDs.
     pub gateway_id: String,
@@ -83,6 +85,7 @@ impl GatewayNames {
             loop_service: label_safe(run_pod),
             server_secret: format!("{run_pod}-gw-tls"),
             client_secret: format!("{run_pod}-gw-client"),
+            ca_secret: format!("{run_pod}-gw-ca"),
             gateway_id: label_safe(run_pod),
         }
     }
@@ -469,6 +472,29 @@ pub fn gateway_tls_secret(
             ("ca.crt".to_string(), material.ca.to_string()),
             ("tls.crt".to_string(), material.cert.to_string()),
             ("tls.key".to_string(), material.key.to_string()),
+        ])),
+        ..Default::default()
+    }
+}
+
+/// The Secret holding the run CA's certificate under `ca.crt` and its key under `ca.key`.
+pub fn gateway_ca_secret(
+    profile: &DeployProfile,
+    names: &GatewayNames,
+    ca: &str,
+    key: &str,
+) -> core::Secret {
+    core::Secret {
+        metadata: ObjectMeta {
+            name: Some(names.ca_secret.clone()),
+            namespace: Some(sandbox_namespace(profile)),
+            labels: Some(gateway_labels(names)),
+            ..Default::default()
+        },
+        type_: Some("Opaque".to_string()),
+        string_data: Some(BTreeMap::from([
+            ("ca.crt".to_string(), ca.to_string()),
+            ("ca.key".to_string(), key.to_string()),
         ])),
         ..Default::default()
     }

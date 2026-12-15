@@ -92,6 +92,26 @@ pub struct OpenSslP384KeyPair {
 }
 
 impl OpenSslP384KeyPair {
+    /// The P-384 key a PKCS#8 PEM [`Self::serialize_pem`] produced holds.
+    pub fn from_pem(pem: &str) -> Result<Self, rcgen::Error> {
+        let ec = PKey::private_key_from_pem(pem.as_bytes())
+            .and_then(|pkey| pkey.ec_key())
+            .map_err(|_| rcgen::Error::CouldNotParseKeyPair)?;
+        if ec.group().curve_name() != Some(Nid::SECP384R1) {
+            return Err(rcgen::Error::CouldNotParseKeyPair);
+        }
+        let mut ctx = BigNumContext::new().map_err(|_| rcgen::Error::CouldNotParseKeyPair)?;
+        let public_uncompressed = ec
+            .public_key()
+            .to_bytes(ec.group(), PointConversionForm::UNCOMPRESSED, &mut ctx)
+            .map_err(|_| rcgen::Error::CouldNotParseKeyPair)?;
+        let pkey = PKey::from_ec_key(ec).map_err(|_| rcgen::Error::CouldNotParseKeyPair)?;
+        Ok(Self {
+            pkey,
+            public_uncompressed,
+        })
+    }
+
     pub fn generate() -> Result<Self, rcgen::Error> {
         let group = EcGroup::from_curve_name(Nid::SECP384R1)
             .map_err(|_| rcgen::Error::KeyGenerationUnavailable)?;

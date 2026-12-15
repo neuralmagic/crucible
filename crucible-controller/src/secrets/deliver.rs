@@ -89,6 +89,8 @@ pub struct Delivery {
     pub env: Vec<(String, String)>,
     /// Absolute container path to Secret key, for every file projection.
     pub files: Vec<(String, String)>,
+    /// Directories of Secret keys mounted whole, so a rewritten key reaches the running pod.
+    pub dirs: Vec<SecretDir>,
     /// Plain environment, no Secret behind it: a provider's endpoint and the wire API it speaks.
     pub plain_env: Vec<(String, String)>,
     /// The env projections the registry marked agent-visible: the agent runs the tool itself, or
@@ -103,6 +105,14 @@ pub struct Delivery {
     /// alone, never the loop's, so no task can read it.
     pub git_token: Option<GitToken>,
     pub jira_env: Vec<(String, String)>,
+}
+
+/// Secret keys mounted as the files of one directory: `items` pairs each key with its file name.
+/// Unlike a file projection, the kubelet carries a rewritten key into the running pod.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SecretDir {
+    pub path: String,
+    pub items: Vec<(String, String)>,
 }
 
 impl Delivery {
@@ -152,10 +162,27 @@ impl Delivery {
                 });
             }
         }
+        let under = |path: &str, dir: &str| path == dir || path.starts_with(&format!("{dir}/"));
+        for dir in &other.dirs {
+            let clash = self
+                .dirs
+                .iter()
+                .map(|d| d.path.as_str())
+                .chain(self.files.iter().map(|(p, _)| p.as_str()))
+                .find(|p| under(p, &dir.path) || under(&dir.path, p));
+            if let Some(first) = clash {
+                return Err(DeliverError::Collision {
+                    first: first.to_string(),
+                    second: dir.path.clone(),
+                    path: dir.path.clone(),
+                });
+            }
+        }
         self.github.extend(other.github);
         self.data.extend(other.data);
         self.env.extend(other.env);
         self.files.extend(other.files);
+        self.dirs.extend(other.dirs);
         self.plain_env.extend(other.plain_env);
         self.agent_visible.extend(other.agent_visible);
         self.jira_env.extend(other.jira_env);
@@ -518,7 +545,42 @@ pub fn stamp(pod: &mut core::Pod, secret: &str, delivery: &Delivery) {
                 ..Default::default()
             });
     }
+    let dir_volume = |i: usize| format!("{VOLUME}-dir-{i}");
+    for (i, dir) in delivery.dirs.iter().enumerate() {
+        spec.volumes
+            .get_or_insert_with(Default::default)
+            .push(core::Volume {
+                name: dir_volume(i),
+                secret: Some(core::SecretVolumeSource {
+                    secret_name: Some(secret.to_string()),
+                    default_mode: Some(MODE),
+                    items: Some(
+                        dir.items
+                            .iter()
+                            .map(|(key, file)| core::KeyToPath {
+                                key: key.clone(),
+                                path: file.clone(),
+                                mode: None,
+                            })
+                            .collect(),
+                    ),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+    }
     for container in spec.containers.iter_mut() {
+        for (i, dir) in delivery.dirs.iter().enumerate() {
+            container
+                .volume_mounts
+                .get_or_insert_with(Default::default)
+                .push(core::VolumeMount {
+                    name: dir_volume(i),
+                    mount_path: dir.path.clone(),
+                    read_only: Some(true),
+                    ..Default::default()
+                });
+        }
         // What the loop may relay into the agent's sandbox. A plain value, not a secretKeyRef:
         // these are projection names, not secrets. Absent when nothing is agent-visible, which is
         // what makes the relay withhold everything by default.

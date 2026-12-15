@@ -610,7 +610,7 @@ mod tests {
             ),
             (
                 "0100_run_queue.sql",
-                "b9dfa47c3497aaf43a2667d041a8e0c9bbabe1ec7c3589511dd90e117582ec13",
+                "ccab9f55aeb46d1d103fcbe14c5efa4ff3f618c1cc7b293f30687abff1ddc634",
             ),
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
