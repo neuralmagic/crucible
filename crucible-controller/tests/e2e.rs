@@ -39,7 +39,9 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Serializes the tests in this binary: they mutate process-global env vars and the process-wide
 /// launcher seam. (The crate's own ENV_LOCK is `cfg(test)`-internal; integration tests need their
-/// own. Cargo runs test *binaries* sequentially, so cross-binary races don't exist.)
+/// own. Cargo runs test *binaries* sequentially, so cross-binary races don't exist.) That is why
+/// this file is its own binary rather than a module of `tests/it`: a `PATH` holding its `gh`/`git`
+/// shims must not reach another test's subprocesses.
 static E2E_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // --- the in-memory GitHub World -----------------------------------------------------------------

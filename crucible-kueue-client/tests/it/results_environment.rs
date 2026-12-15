@@ -5,10 +5,8 @@
 
 #![cfg(feature = "environments")]
 
-mod common;
-
+use crate::common::{config, noise, same_files, serve_on, status, task_token};
 use base64::Engine;
-use common::{config, noise, same_files, serve_on, status, task_token};
 use crucible_kueue::collector::{self, Collector, Upload, UploadError, client};
 use crucible_kueue::config::GuestApi;
 use crucible_kueue::results::store::Store;

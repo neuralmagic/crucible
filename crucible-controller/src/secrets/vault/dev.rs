@@ -1,7 +1,7 @@
 //! A real Vault for the in-crate tests that need one — the secrets registry's routes write bytes,
 //! and a registry test that did not is testing nothing.
 //!
-//! The server comes from one of two places, exactly as `tests/vault_e2e.rs` finds it: CI exports
+//! The server comes from one of two places, exactly as `tests/it/vault_e2e.rs` finds it: CI exports
 //! `VAULT_ADDR` plus a root `VAULT_TOKEN`, and a laptop with the `vault` binary on PATH gets a dev
 //! server spawned here. With neither, [`DevVault::start`] returns `None` and the caller skips —
 //! unless `CRUCIBLE_REQUIRE_VAULT_TESTS` is set, which turns the skip into a failure so CI cannot

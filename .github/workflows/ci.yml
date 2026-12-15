@@ -162,7 +162,7 @@ jobs:
         if: needs.changes.outputs.controller == 'true'
         uses: ./.github/actions/postgres
 
-      # The Vault client's e2e suite (crucible-controller/tests/vault_e2e.rs) talks to a real
+      # The Vault client's e2e suite (crucible-controller/tests/it/vault_e2e.rs) talks to a real
       # Vault — no mocks. This container IS `vault server -dev`: in-memory, auto-unsealed, root
       # token known. The tests provision their own KV v2 mount, AppRole/JWT roles, and policies on
       # it, each under its own path prefix so they can share one server. CRUCIBLE_REQUIRE_VAULT_TESTS

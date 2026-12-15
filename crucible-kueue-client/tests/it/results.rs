@@ -3,9 +3,7 @@
 //! client lists and downloads it. `CRUCIBLE_KUEUE_RESULTS_TEST_BYTES` sizes the large file
 //! (default 8 MiB).
 
-mod common;
-
-use common::{config, noise, same_files, serve_on, status, task_token};
+use crate::common::{config, noise, same_files, serve_on, status, task_token};
 use crucible_kueue::collector::{
     self, Collector, Upload, UploadError, begin, finish, located, put_part,
 };

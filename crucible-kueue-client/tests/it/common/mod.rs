@@ -56,7 +56,7 @@ pub async fn serve_on(
         crucible_kueue::Options {
             oidc: Arc::new(server),
             policy: ToolPolicy::from_toml(include_str!(
-                "../../../crucible-kueue/deploy/kueue-policy.toml"
+                "../../../../crucible-kueue/deploy/kueue-policy.toml"
             ))
             .unwrap(),
             reviewer: Some(Arc::new(TeamE2e) as Arc<dyn AccessReview>),
