@@ -1,7 +1,7 @@
 use anyhow::Result;
 use k8s_openapi::api::core::v1::{ConfigMap, Pod, Secret, Service};
 use k8s_openapi::api::networking::v1::NetworkPolicy;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 /// A create the dispatcher has no implementation for.
@@ -62,16 +62,6 @@ pub trait PodDispatcher: Send + Sync {
         _secret: &str,
         _key: &str,
         _value: &str,
-    ) -> Result<()> {
-        Err(Unsupported::SecretValues.into())
-    }
-    /// Replace `values`' keys of an existing Secret in one write, so no reader sees half of them.
-    async fn set_secret_values(
-        &self,
-        _cluster: &str,
-        _namespace: &str,
-        _secret: &str,
-        _values: &BTreeMap<String, String>,
     ) -> Result<()> {
         Err(Unsupported::SecretValues.into())
     }

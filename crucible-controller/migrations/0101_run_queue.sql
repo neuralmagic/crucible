@@ -11,16 +11,3 @@ CREATE TABLE run_queue (
     counted_until TEXT    NOT NULL,
     waiting       BOOLEAN NOT NULL DEFAULT false
 );
-
--- A playbook run's isolated gateway certificates, renewed when its time queued moves its deadline
--- past `not_after`. The CA key is kept in the controller's Vault, deleted once the run ends.
-CREATE TABLE run_gateway_tls (
-    pod_name          TEXT PRIMARY KEY REFERENCES work_pods(pod_name) ON DELETE CASCADE,
-    run_id            TEXT NOT NULL,
-    issue_key         TEXT NOT NULL,
-    cluster           TEXT NOT NULL,
-    sandbox_namespace TEXT NOT NULL,
-    loop_namespace    TEXT NOT NULL,
-    gateway_ip        TEXT NOT NULL,
-    not_after         TEXT NOT NULL
-);

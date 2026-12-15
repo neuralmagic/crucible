@@ -1,5 +1,4 @@
-//! The discovery-tick sweep that counts running runs' time queued from Kueue's Workloads and
-//! renews the gateway certificates of runs whose time queued outgrew them.
+//! The discovery-tick sweep that counts running runs' time queued from Kueue's Workloads.
 
 use crate::runs::queue::count;
 use crate::runs::workpod::{PodDispatcher, WorkPodState};
@@ -67,21 +66,6 @@ impl crate::daemon::queue::DiscoverySource for QueueSweep {
                 tracing::warn!(
                     error = format!("{e:#}"),
                     "counting runs' time queued failed"
-                );
-            }
-            if let Some(vault) = cfg.runtime.vault.as_deref()
-                && let Err(e) = crate::runs::workpod::gateway::renew(
-                    &db,
-                    &cfg,
-                    cfg.runtime.dispatcher.as_ref(),
-                    vault,
-                    jiff::Timestamp::now(),
-                )
-                .await
-            {
-                tracing::warn!(
-                    error = format!("{e:#}"),
-                    "renewing runs' gateway certificates failed"
                 );
             }
             Ok(())

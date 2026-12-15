@@ -92,21 +92,9 @@ impl PodDispatcher for KubePodDispatcher {
         key: &str,
         value: &str,
     ) -> Result<()> {
-        let values = BTreeMap::from([(key.to_string(), value.to_string())]);
-        self.set_secret_values(cluster, namespace, secret, &values)
-            .await
-    }
-
-    async fn set_secret_values(
-        &self,
-        cluster: &str,
-        namespace: &str,
-        secret: &str,
-        values: &BTreeMap<String, String>,
-    ) -> Result<()> {
         let client = self.clusters.client(cluster).await?;
         let api: kube::Api<Secret> = kube::Api::namespaced(client, namespace);
-        let patch = serde_json::json!({ "stringData": values });
+        let patch = serde_json::json!({ "stringData": { key: value } });
         api.patch(
             secret,
             &kube::api::PatchParams::default(),

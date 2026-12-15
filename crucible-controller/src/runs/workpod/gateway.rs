@@ -18,7 +18,6 @@
 //! halfway leaves the label the sweep finds it by.
 
 use crate::runs::workpod::*;
-use crate::secrets::vault::{KvData, VaultClient, VaultPath};
 use anyhow::{Context, Result};
 use crucible::deploy::DeployProfile;
 use crucible::deploy::render::gateway::{
@@ -30,7 +29,6 @@ use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType,
     ExtendedKeyUsagePurpose, IsCa, KeyUsagePurpose, SanType,
 };
-use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 /// How long a run's gateway certificates stay valid past its deadline, from the day before they
@@ -43,12 +41,6 @@ const UNBOUNDED_VALIDITY_DAYS: i64 = 30;
 const CA_KEY: &str = "openshell-gateway-ca.crt";
 const CERT_KEY: &str = "openshell-gateway-tls.crt";
 const KEY_KEY: &str = "openshell-gateway-tls.key";
-/// The loop pod's client material: each run Secret key and the file it is mounted as.
-const LOOP_FILES: [(&str, &str); 3] = [
-    (CA_KEY, "ca.crt"),
-    (CERT_KEY, "tls.crt"),
-    (KEY_KEY, "tls.key"),
-];
 
 #[derive(Debug, thiserror::Error)]
 pub enum DispatchError {
@@ -86,14 +78,10 @@ pub(crate) struct Leaf {
 }
 
 /// One run's gateway mTLS: a CA nobody else trusts, the gateway's server certificate for its
-/// Service IP, and client certificates for the loop pod and the run's supervisors.
+/// Service IP, and client certificates for the loop pod and the run's supervisors. The CA key is
+/// dropped once these are issued.
 pub(crate) struct GatewayTls {
     pub ca: String,
-    /// Kept, in Vault only, so a renewal re-issues under the same key: supervisors read their
-    /// trusted CA once.
-    pub ca_key: String,
-    /// When every certificate here expires.
-    pub not_after: jiff::Timestamp,
     pub server: Leaf,
     pub loop_client: Leaf,
     pub supervisor_client: Leaf,
@@ -112,30 +100,6 @@ pub(crate) fn validity_days(lifetime_secs: Option<u64>) -> i64 {
 
 impl GatewayTls {
     pub(crate) fn mint(
-        gateway: IpAddr,
-        today: jiff::civil::Date,
-        valid_days: i64,
-    ) -> Result<Self, GatewayTlsError> {
-        Self::issue(OpenSslP384KeyPair::generate()?, gateway, today, valid_days)
-    }
-
-    /// Certificates as [`Self::mint`]'s, under the CA key `ca_key` already holds.
-    pub(crate) fn renew(
-        ca_key: &str,
-        gateway: IpAddr,
-        today: jiff::civil::Date,
-        valid_days: i64,
-    ) -> Result<Self, GatewayTlsError> {
-        Self::issue(
-            OpenSslP384KeyPair::from_pem(ca_key)?,
-            gateway,
-            today,
-            valid_days,
-        )
-    }
-
-    fn issue(
-        ca_key: OpenSslP384KeyPair,
         gateway: IpAddr,
         today: jiff::civil::Date,
         valid_days: i64,
@@ -163,8 +127,7 @@ impl GatewayTls {
         stamp(&mut ca, "crucible run gateway CA")?;
         ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         ca.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        let ca_key_pem = ca_key.serialize_pem()?;
-        let ca = CertifiedIssuer::self_signed(ca, ca_key)?;
+        let ca = CertifiedIssuer::self_signed(ca, OpenSslP384KeyPair::generate()?)?;
 
         let leaf = |cn: &str, sans: Vec<SanType>, usage: ExtendedKeyUsagePurpose| {
             let mut params = CertificateParams::default();
@@ -196,8 +159,6 @@ impl GatewayTls {
         )?;
         Ok(Self {
             ca: ca.pem(),
-            ca_key: ca_key_pem,
-            not_after: not_after.to_zoned(jiff::tz::TimeZone::UTC)?.timestamp(),
             server,
             loop_client,
             supervisor_client,
@@ -260,41 +221,6 @@ impl<'a> RunGateway<'a> {
         })
     }
 
-    /// Keep the run's CA key in Vault and record its started gateway, so [`renew`] can replace its
-    /// certificates if the run's time queued moves its deadline past them.
-    pub(crate) async fn record(
-        &self,
-        pool: &sqlx::PgPool,
-        vault: &VaultClient,
-        run: &RunRef<'_>,
-    ) -> Result<()> {
-        vault
-            .put(
-                &ca_key_path(&self.names.run_pod)?,
-                &KvData::new().with(CA_KEY_FIELD, self.tls.ca_key.as_str()),
-            )
-            .await
-            .context("keeping the run's gateway CA key in Vault")?;
-        sqlx::query(
-            "INSERT INTO run_gateway_tls \
-             (pod_name, run_id, issue_key, cluster, sandbox_namespace, loop_namespace, gateway_ip, \
-              not_after) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        )
-        .bind(&self.names.run_pod)
-        .bind(run.run_id)
-        .bind(run.issue_key)
-        .bind(run.cluster)
-        .bind(self.profile.cluster.sandbox_namespace())
-        .bind(run.loop_namespace)
-        .bind(self.gateway_ip.to_string())
-        .bind(crate::clock::stamp(self.tls.not_after))
-        .execute(pool)
-        .await
-        .context("recording the run's gateway certificates")?;
-        Ok(())
-    }
-
     /// The URL the loop pod dials.
     pub fn url(&self) -> String {
         render::gateway_url(self.gateway_ip)
@@ -312,6 +238,12 @@ impl<'a> RunGateway<'a> {
     /// The loop pod's share: its client material as files under [`render::CLIENT_TLS_DIR`] and the
     /// env pointing the engine at the gateway.
     pub(crate) fn loop_delivery(&self) -> crate::secrets::deliver::Delivery {
+        let file = |name: &str, key: &str| {
+            (
+                format!("{}/{name}", render::CLIENT_TLS_DIR),
+                key.to_string(),
+            )
+        };
         crate::secrets::deliver::Delivery {
             data: [
                 (CA_KEY.to_string(), self.tls.ca.clone()),
@@ -319,13 +251,11 @@ impl<'a> RunGateway<'a> {
                 (KEY_KEY.to_string(), self.tls.loop_client.key.clone()),
             ]
             .into(),
-            dirs: vec![crate::secrets::deliver::SecretDir {
-                path: render::CLIENT_TLS_DIR.to_string(),
-                items: LOOP_FILES
-                    .iter()
-                    .map(|(key, file)| (key.to_string(), file.to_string()))
-                    .collect(),
-            }],
+            files: vec![
+                file("ca.crt", CA_KEY),
+                file("tls.crt", CERT_KEY),
+                file("tls.key", KEY_KEY),
+            ],
             plain_env: render::loop_pod_env(self.gateway_ip)
                 .into_iter()
                 .filter_map(|e| Some((e.name, e.value?)))
@@ -471,222 +401,6 @@ async fn delete_created(
     dispatcher
         .delete_selected(cluster, namespace, &created)
         .await
-}
-
-/// The playbook run a gateway serves.
-pub(crate) struct RunRef<'a> {
-    pub run_id: &'a str,
-    pub issue_key: &'a str,
-    pub cluster: &'a str,
-    pub loop_namespace: &'a str,
-}
-
-/// How long before a run's deadline would outlive its certificates they are renewed.
-const RENEW_AHEAD: jiff::SignedDuration = jiff::SignedDuration::from_hours(1);
-
-/// Whether certificates valid until `not_after` must be renewed for a run whose time queued moved
-/// its deadline to `deadline`. A run that never queued keeps the certificates it was dispatched
-/// with.
-pub(crate) fn renewal_due(
-    not_after: jiff::Timestamp,
-    deadline: jiff::Timestamp,
-    queued: crate::runs::queue::Queued,
-) -> bool {
-    queued.secs > 0 && deadline + RENEW_AHEAD > not_after
-}
-
-/// The field of a run's Vault entry its gateway CA key is kept under.
-const CA_KEY_FIELD: &str = "ca.key";
-
-/// Where a run pod's gateway CA key is kept: under the controller's own Vault prefix, which
-/// nothing on the run's cluster can read.
-fn ca_key_path(run_pod: &str) -> Result<VaultPath> {
-    VaultPath::parse(&format!(
-        "{}/run-gateway/{run_pod}",
-        crate::secrets::MOUNT_PREFIX
-    ))
-    .with_context(|| format!("naming the Vault path of {run_pod}'s gateway CA key"))
-}
-
-struct Recorded {
-    pod_name: String,
-    run_id: String,
-    issue_key: String,
-    cluster: String,
-    sandbox_namespace: String,
-    loop_namespace: String,
-    gateway_ip: IpAddr,
-    not_after: jiff::Timestamp,
-    created_at: jiff::Timestamp,
-}
-
-/// Renew the gateway certificates of every running run whose time queued has moved its deadline
-/// within [`RENEW_AHEAD`] of their expiry, under the same CA key, so peers that loaded the CA once
-/// keep trusting them; the gateway and the engine reload their files on change. The CA key of a
-/// run no longer running is deleted.
-pub(crate) async fn renew(
-    db: &crate::client::Db,
-    cfg: &crate::config::ControllerCfg,
-    dispatcher: &dyn PodDispatcher,
-    vault: &VaultClient,
-    now: jiff::Timestamp,
-) -> Result<()> {
-    forget_ended(db.pool(), vault).await?;
-    for run in recorded(db.pool()).await? {
-        if let Err(e) = renew_run(db, cfg, dispatcher, vault, &run, now).await {
-            tracing::warn!(
-                run_id = %run.run_id,
-                pod = %run.pod_name,
-                not_after = %run.not_after,
-                error = format!("{e:#}"),
-                "renewing the run's gateway certificates failed"
-            );
-        }
-    }
-    Ok(())
-}
-
-async fn renew_run(
-    db: &crate::client::Db,
-    cfg: &crate::config::ControllerCfg,
-    dispatcher: &dyn PodDispatcher,
-    vault: &VaultClient,
-    run: &Recorded,
-    now: jiff::Timestamp,
-) -> Result<()> {
-    let queued = crate::runs::queue::counted(db.pool(), &run.run_id).await?;
-    let lifetime =
-        crate::runs::completion::run_pod_deadline(db, cfg, &run.issue_key, queued).await?;
-    let deadline = run.created_at + jiff::SignedDuration::try_from(lifetime)?;
-    if !renewal_due(run.not_after, deadline, queued) {
-        return Ok(());
-    }
-    let names = GatewayNames::for_run_pod(&run.pod_name);
-    let kept = vault
-        .get(&ca_key_path(&run.pod_name)?, None)
-        .await
-        .context("reading the run's gateway CA key from Vault")?;
-    let ca_key = kept
-        .data
-        .get(CA_KEY_FIELD)
-        .context("the run's Vault entry holds no gateway CA key")?;
-    let left = u64::try_from(deadline.duration_since(now).as_secs()).unwrap_or(0);
-    let today = now.to_zoned(jiff::tz::TimeZone::UTC).date();
-    let tls = GatewayTls::renew(ca_key, run.gateway_ip, today, validity_days(Some(left)))?;
-    let values = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-    };
-    let rewrites = [
-        (
-            &run.sandbox_namespace,
-            names.server_secret.clone(),
-            values(&[
-                ("ca.crt", &tls.ca),
-                ("tls.crt", &tls.server.cert),
-                ("tls.key", &tls.server.key),
-            ]),
-        ),
-        (
-            &run.sandbox_namespace,
-            names.client_secret.clone(),
-            values(&[
-                ("ca.crt", &tls.ca),
-                ("tls.crt", &tls.supervisor_client.cert),
-                ("tls.key", &tls.supervisor_client.key),
-            ]),
-        ),
-        (
-            &run.loop_namespace,
-            crate::secrets::deliver::secret_name(&run.pod_name),
-            values(&[
-                (CA_KEY, &tls.ca),
-                (CERT_KEY, &tls.loop_client.cert),
-                (KEY_KEY, &tls.loop_client.key),
-            ]),
-        ),
-    ];
-    for (namespace, secret, values) in &rewrites {
-        dispatcher
-            .set_secret_values(&run.cluster, namespace, secret, values)
-            .await
-            .with_context(|| format!("rewriting Secret {namespace}/{secret}"))?;
-    }
-    sqlx::query("UPDATE run_gateway_tls SET not_after = $2 WHERE pod_name = $1")
-        .bind(&run.pod_name)
-        .bind(crate::clock::stamp(tls.not_after))
-        .execute(db.pool())
-        .await
-        .context("recording the run's renewed gateway certificates")?;
-    tracing::info!(
-        run_id = %run.run_id,
-        pod = %run.pod_name,
-        not_after = %tls.not_after,
-        "renewed the run's gateway certificates"
-    );
-    Ok(())
-}
-
-/// Delete the kept CA key of every recorded run whose pod is no longer running, then its record.
-async fn forget_ended(pool: &sqlx::PgPool, vault: &VaultClient) -> Result<()> {
-    let ended: Vec<String> = sqlx::query_scalar(
-        "SELECT g.pod_name FROM run_gateway_tls g \
-         LEFT JOIN work_pods w ON w.pod_name = g.pod_name \
-         WHERE w.state IS DISTINCT FROM 'running'",
-    )
-    .fetch_all(pool)
-    .await
-    .context("reading the ended runs' gateway records")?;
-    for pod in ended {
-        vault
-            .delete_all(&ca_key_path(&pod)?)
-            .await
-            .with_context(|| format!("deleting {pod}'s gateway CA key from Vault"))?;
-        sqlx::query("DELETE FROM run_gateway_tls WHERE pod_name = $1")
-            .bind(&pod)
-            .execute(pool)
-            .await
-            .context("forgetting the ended run's gateway record")?;
-    }
-    Ok(())
-}
-
-async fn recorded(pool: &sqlx::PgPool) -> Result<Vec<Recorded>> {
-    use sqlx::Row;
-    let rows = sqlx::query(
-        "SELECT g.pod_name, g.run_id, g.issue_key, g.cluster, g.sandbox_namespace, \
-                g.loop_namespace, g.gateway_ip, g.not_after, w.created_at \
-         FROM run_gateway_tls g \
-         JOIN work_pods w ON w.pod_name = g.pod_name AND w.state = 'running'",
-    )
-    .fetch_all(pool)
-    .await
-    .context("reading the running runs' gateway certificates")?;
-    rows.iter()
-        .map(|r| {
-            let at = |column: &str| -> Result<jiff::Timestamp> {
-                let raw: String = r.try_get(column)?;
-                raw.parse()
-                    .with_context(|| format!("parsing {column} {raw:?}"))
-            };
-            let ip: String = r.try_get("gateway_ip")?;
-            Ok(Recorded {
-                pod_name: r.try_get("pod_name")?,
-                run_id: r.try_get("run_id")?,
-                issue_key: r.try_get("issue_key")?,
-                cluster: r.try_get("cluster")?,
-                sandbox_namespace: r.try_get("sandbox_namespace")?,
-                loop_namespace: r.try_get("loop_namespace")?,
-                gateway_ip: ip
-                    .parse()
-                    .with_context(|| format!("parsing the gateway address {ip:?}"))?,
-                not_after: at("not_after")?,
-                created_at: at("created_at")?,
-            })
-        })
-        .collect()
 }
 
 /// A [`crate::daemon::queue::DiscoverySource`] that runs [`sweep_orphan_gateways`] on the daemon's

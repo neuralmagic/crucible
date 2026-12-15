@@ -137,9 +137,6 @@ const VAULT: Paths = Paths {
         "crucible-controller/Cargo.toml",
         "crucible-controller/src/lib.rs",
         "crucible-controller/tests/it/vault_e2e.rs",
-        "crucible-controller/src/issues/reconcile/tests.rs",
-        "crucible-controller/src/runs/workpod/gateway.rs",
-        "crucible-controller/src/runs/workpod/tests.rs",
     ],
     prefixes: &[
         "crucible-controller/src/secrets/",

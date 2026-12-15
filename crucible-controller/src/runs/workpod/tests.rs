@@ -6701,28 +6701,14 @@ async fn an_isolated_dispatch_starts_the_runs_gateway_beside_its_sandboxes(
         loop_env(crucible::openshell::gateway::GATEWAY_CLIENT_TLS_DIR_ENV).as_deref(),
         Some(render::CLIENT_TLS_DIR)
     );
-    let mounted: Vec<&k8s_openapi::api::core::v1::VolumeMount> = loop_container
+    let mounted: Vec<&str> = loop_container
         .volume_mounts
         .iter()
         .flatten()
-        .filter(|m| m.mount_path.starts_with(render::CLIENT_TLS_DIR))
+        .map(|m| m.mount_path.as_str())
+        .filter(|p| p.starts_with(render::CLIENT_TLS_DIR))
         .collect();
-    assert_eq!(mounted.len(), 1, "{mounted:?}");
-    assert_eq!(
-        mounted[0].sub_path, None,
-        "a subPath mount never sees a renewed certificate"
-    );
-    let files: Vec<&str> = loop_spec
-        .volumes
-        .iter()
-        .flatten()
-        .find(|v| v.name == mounted[0].name)
-        .and_then(|v| v.secret.as_ref()?.items.as_ref())
-        .into_iter()
-        .flatten()
-        .map(|item| item.path.as_str())
-        .collect();
-    assert_eq!(files, ["ca.crt", "tls.crt", "tls.key"]);
+    assert_eq!(mounted.len(), 3, "{mounted:?}");
 
     let secrets: Vec<(&str, &k8s_openapi::api::core::v1::Secret)> = events
         .iter()
@@ -6863,74 +6849,10 @@ async fn an_isolated_dispatch_starts_the_runs_gateway_beside_its_sandboxes(
     Ok(())
 }
 
-/// The run's CA key goes to the controller's Vault and into no Secret on the run's cluster, where
-/// it would let anyone reading the sandbox's Secrets issue certificates for the run's gateway.
+/// An isolated playbook run's gateway certificates outlive its `max_time` plus `max_queue`, by at
+/// most the slack; with no `max_queue` its time queued is unbounded, so they get the fixed span.
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn an_isolated_runs_gateway_ca_key_is_kept_in_vault_and_never_on_the_cluster(
-    pool: sqlx::PgPool,
-) -> Result<()> {
-    let _g = crate::ENV_LOCK.lock().await;
-    let Some(vault) = crate::secrets::vault::dev::DevVault::start().await else {
-        return Ok(());
-    };
-    let mount = crate::secrets::vault::dev::uniq("crucible");
-    let hub = vault.hub_client(&mount).await;
-    let tmp = tempfile::tempdir()?;
-    let db = Db::new(pool);
-    let profile = isolated_profile(tmp.path());
-    let mut cfg = pod_cfg(&profile, "img");
-    cfg.runtime.vault = Some(Arc::new(hub));
-    let dispatcher = Arc::new(GatewayDispatcher::default());
-    let out = dispatch_run(
-        &db,
-        &cfg,
-        dispatcher.clone(),
-        &dispatching(&db, "owner/repo#7", "owner_repo_7-43").await,
-        &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
-        &BTreeMap::new(),
-        None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
-        None,
-    )
-    .await?;
-    let RunAdmission::Launched { pod_name, .. } = out else {
-        panic!("expected a launch, got {out:?}");
-    };
-    let kept = vault
-        .get(
-            &mount,
-            &format!("crucible/run-gateway/{pod_name}"),
-            "ca.key",
-        )
-        .await
-        .expect("the CA key is kept in Vault");
-    assert!(kept.starts_with("-----BEGIN PRIVATE KEY-----"));
-    for event in dispatcher.events() {
-        if let GatewayEvent::Secret { namespace, secret } = event {
-            assert!(
-                !secret
-                    .string_data
-                    .iter()
-                    .flatten()
-                    .any(|(_, value)| *value == kept),
-                "Secret {namespace}/{:?} carries the CA key",
-                secret.metadata.name
-            );
-        }
-    }
-    let recorded: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM run_gateway_tls WHERE pod_name = $1")
-            .bind(&pod_name)
-            .fetch_one(db.pool())
-            .await?;
-    assert_eq!(recorded, 1);
-    Ok(())
-}
-
-/// With no `max_queue`, an isolated playbook run's certificates still expire a day of slack past
-/// its `max_time`, rounded up to the next midnight, never at an unbounded span.
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn an_unqueued_playbook_runs_gateway_certificates_end_with_its_max_time(
+async fn a_playbook_runs_gateway_certificates_cover_its_max_time_and_max_queue(
     pool: sqlx::PgPool,
 ) -> Result<()> {
     use crucible::deploy::render::gateway as render;
@@ -6939,72 +6861,88 @@ async fn an_unqueued_playbook_runs_gateway_certificates_end_with_its_max_time(
     let db = Db::new(pool);
     let profile = isolated_profile(tmp.path());
     let cfg = pod_cfg(&profile, "img");
-    let dispatcher = Arc::new(GatewayDispatcher::default());
     let max_time = crate::model::MaxTime::parse("30m").expect("duration");
-    let dispatched_at = jiff::Timestamp::now();
-    let out = dispatch_run(
-        &db,
-        &cfg,
-        dispatcher.clone(),
-        &dispatching(
+    let max_queue = crate::model::MaxQueue::parse("72h").expect("duration");
+    let day = jiff::SignedDuration::from_hours(24);
+    let secs = |s: u64| jiff::SignedDuration::from_secs(i64::try_from(s).expect("secs"));
+    let bounded = secs(max_time.secs()) + secs(max_queue.secs());
+    for (n, max_queue, earliest, latest) in [
+        (
+            1,
+            Some(max_queue.clone()),
+            bounded,
+            bounded
+                + jiff::SignedDuration::from_hours(
+                    24 * (crate::runs::workpod::gateway::VALIDITY_SLACK_DAYS + 1),
+                ),
+        ),
+        (2, None, day * 29, day * 30),
+    ] {
+        let dispatcher = Arc::new(GatewayDispatcher::default());
+        let dispatched_at = jiff::Timestamp::now();
+        let out = dispatch_run(
             &db,
-            "playbook:survey:0199c0de-7c2c-71a5-8000-9",
-            "playbook_survey_0199c0de-9",
-        )
-        .await,
-        &materialized(crate::testing::fixtures::write_playbook_pack(
-            &tmp.path().join("playbook"),
-            crate::testing::fixtures::WORKFLOW_TOPIC_DEPTH,
-        )),
-        &BTreeMap::new(),
-        None,
-        RunRenderOpts::Playbook {
-            params: vec![
-                ("depth".to_string(), "--deep".to_string()),
-                ("topic".to_string(), "attention sinks".to_string()),
-            ],
-            bounds: crate::model::LaunchBounds {
-                max_cost: 3.5,
-                max_time: max_time.clone(),
-                max_queue: None,
+            &cfg,
+            dispatcher.clone(),
+            &dispatching(
+                &db,
+                &format!("playbook:survey:0199c0de-7c2c-71a5-8000-{n}"),
+                &format!("playbook_survey_0199c0de-{n}"),
+            )
+            .await,
+            &materialized(crate::testing::fixtures::write_playbook_pack(
+                &tmp.path().join(format!("playbook-{n}")),
+                crate::testing::fixtures::WORKFLOW_TOPIC_DEPTH,
+            )),
+            &BTreeMap::new(),
+            None,
+            RunRenderOpts::Playbook {
+                params: vec![
+                    ("depth".to_string(), "--deep".to_string()),
+                    ("topic".to_string(), "attention sinks".to_string()),
+                ],
+                bounds: crate::model::LaunchBounds {
+                    max_cost: 3.5,
+                    max_time: max_time.clone(),
+                    max_queue,
+                },
+                agent: AgentSelection::default(),
+                rerun: None,
+                variant: None,
+                interactive_mux: None,
             },
-            agent: AgentSelection::default(),
-            rerun: None,
-            variant: None,
-            interactive_mux: None,
-        },
-        None,
-    )
-    .await?;
-    let RunAdmission::Launched { pod_name, .. } = out else {
-        panic!("expected a launch, got {out:?}");
-    };
-    let names = render::GatewayNames::for_run_pod(&pod_name);
-    let events = dispatcher.events();
-    let server = events
-        .iter()
-        .find_map(|e| match e {
-            GatewayEvent::Secret { secret, .. }
-                if secret.metadata.name.as_deref() == Some(names.server_secret.as_str()) =>
-            {
-                Some(secret.as_ref())
-            }
-            _ => None,
-        })
-        .expect("the server Secret");
-    let cert = openssl::x509::X509::from_pem(string_data(server, "tls.crt").as_bytes())?;
-    let latest = dispatched_at
-        + jiff::SignedDuration::from_secs(i64::try_from(max_time.secs())?)
-        + jiff::SignedDuration::from_hours(
-            24 * (crate::runs::workpod::gateway::VALIDITY_SLACK_DAYS + 1),
+            None,
+        )
+        .await?;
+        let RunAdmission::Launched { pod_name, .. } = out else {
+            panic!("expected a launch, got {out:?}");
+        };
+        let names = render::GatewayNames::for_run_pod(&pod_name);
+        let events = dispatcher.events();
+        let server = events
+            .iter()
+            .find_map(|e| match e {
+                GatewayEvent::Secret { secret, .. }
+                    if secret.metadata.name.as_deref() == Some(names.server_secret.as_str()) =>
+                {
+                    Some(secret.as_ref())
+                }
+                _ => None,
+            })
+            .expect("the server Secret");
+        let cert = openssl::x509::X509::from_pem(string_data(server, "tls.crt").as_bytes())?;
+        let at = |offset: jiff::SignedDuration| {
+            openssl::asn1::Asn1Time::from_unix((dispatched_at + offset).as_second())
+        };
+        let (earliest, latest) = (at(earliest)?, at(latest)?);
+        assert!(
+            cert.not_after() >= earliest.as_ref() && cert.not_after() <= latest.as_ref(),
+            "run {n}: the certificate expires {}, outside {}..{}",
+            cert.not_after(),
+            earliest.as_ref(),
+            latest.as_ref()
         );
-    let latest = openssl::asn1::Asn1Time::from_unix(latest.as_second())?;
-    assert!(
-        cert.not_after() <= latest.as_ref(),
-        "the certificate expires {}, past max_time plus slack {}",
-        cert.not_after(),
-        latest.as_ref()
-    );
+    }
     Ok(())
 }
 

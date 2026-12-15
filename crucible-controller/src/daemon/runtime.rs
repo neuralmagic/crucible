@@ -26,9 +26,6 @@ pub struct Runtime {
     /// decisions. `None` decides with the shipped default: a test, or a command that never
     /// dispatches.
     pub policy: Option<ActivePolicy>,
-    /// The hub's Vault, where the controller keeps what no cluster may read. `None` keeps nothing:
-    /// a run's gateway CA key is dropped once its certificates are issued.
-    pub vault: Option<Arc<crate::secrets::vault::VaultClient>>,
 }
 
 impl Default for Runtime {
@@ -44,7 +41,6 @@ impl Default for Runtime {
             builds: Arc::new(crate::builds::backend::StubBuildBackend),
             queue: None,
             policy: None,
-            vault: None,
         }
     }
 }

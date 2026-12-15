@@ -169,11 +169,15 @@ impl RunRenderOpts {
         }
     }
 
-    /// The run's wall-clock ceiling in seconds, when it states one.
-    pub(crate) fn max_time_secs(&self) -> Option<u64> {
+    /// The longest the run can live in seconds: its `max_time` plus its `max_queue`. None when
+    /// either is unbounded, since time queued extends the run's deadline without limit.
+    pub(crate) fn lifetime_secs(&self) -> Option<u64> {
         match self {
             RunRenderOpts::Loop { .. } => None,
-            RunRenderOpts::Playbook { bounds, .. } => Some(bounds.max_time.secs()),
+            RunRenderOpts::Playbook { bounds, .. } => bounds
+                .max_queue
+                .as_ref()
+                .map(|max_queue| bounds.max_time.secs().saturating_add(max_queue.secs())),
         }
     }
 
@@ -1028,7 +1032,7 @@ pub(crate) async fn dispatch_run(
                     &cluster,
                     gateway_profile,
                     &pod_name,
-                    opts.max_time_secs(),
+                    opts.lifetime_secs(),
                 )
                 .await?;
                 delivery.merge(reserved.loop_delivery()).map_err(|e| {
@@ -1090,29 +1094,6 @@ pub(crate) async fn dispatch_run(
                     &sandbox_ports,
                 )
                 .await?;
-            match cfg.runtime.vault.as_deref() {
-                Some(vault) => {
-                    gateway
-                        .record(
-                            db.pool(),
-                            vault,
-                            &crate::runs::workpod::gateway::RunRef {
-                                run_id,
-                                issue_key,
-                                cluster: &cluster,
-                                loop_namespace: &namespace,
-                            },
-                        )
-                        .await?
-                }
-                None => tracing::warn!(
-                    run_id,
-                    pod = %pod_name,
-                    reason = "VAULT_ADDR is unset",
-                    "the run's gateway CA key is not kept, so time queued cannot renew its \
-                     certificates"
-                ),
-            }
         }
         crate::runs::workpod::registries::write(
             db.pool(),

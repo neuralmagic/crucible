@@ -2084,8 +2084,7 @@ exit $rc
             sandbox_rules.extend([
                 rule("", &["pods"], &["get", "list", "create", "delete"]),
                 rule("", &["pods/finalizers"], &["update"]),
-                rule("", &["services"], &["list", "create", "delete"]),
-                rule("", &["secrets"], &["list", "create", "patch", "delete"]),
+                rule("", &["services", "secrets"], &["list", "create", "delete"]),
                 rule(
                     "networking.k8s.io",
                     &["networkpolicies"],
@@ -4972,11 +4971,10 @@ mod tests {
                 {"apiGroups": ["agents.x-k8s.io"], "resources": ["sandboxes"], "verbs": ["get", "list", "patch", "delete"]},
                 {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "create", "delete"]},
                 {"apiGroups": [""], "resources": ["pods/finalizers"], "verbs": ["update"]},
-                {"apiGroups": [""], "resources": ["services"], "verbs": ["list", "create", "delete"]},
-                {"apiGroups": [""], "resources": ["secrets"], "verbs": ["list", "create", "patch", "delete"]},
+                {"apiGroups": [""], "resources": ["services", "secrets"], "verbs": ["list", "create", "delete"]},
                 {"apiGroups": ["networking.k8s.io"], "resources": ["networkpolicies"], "verbs": ["list", "create", "delete"]}
             ]),
-            "the controller starts, renews, and tears down each run's gateway there"
+            "the controller starts and tears down each run's gateway there"
         );
         let loop_services = read_docs
             .iter()

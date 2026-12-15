@@ -652,7 +652,6 @@ async fn run_autopilot_daemon(mut cfg: crucible_controller::ControllerCfg) -> Re
         clusters.clone(),
     ));
     cfg.runtime.dispatcher = dispatcher.clone();
-    cfg.runtime.vault = serve_vault.clone();
     // The contract check only refuses launches, never serving, so it runs in the background: an
     // unreachable registry must not hold the API listener shut past the liveness probe's patience.
     // Whatever this sweep does not reach, the first dispatch that needs it reads lazily.
