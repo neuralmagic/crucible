@@ -1085,9 +1085,25 @@ impl ControllerCfg {
         let Some(location) = &self.evidence_bucket else {
             return Ok(db);
         };
-        let objects =
-            crate::runs::blob_store::objects::ObjectStore::from_env(location.clone()).await;
-        objects.check().await?;
+        let identity =
+            crate::aws_identity::AwsIdentity::from_env().context("configuring the AWS identity")?;
+        let objects = match identity {
+            None => {
+                let objects =
+                    crate::runs::blob_store::objects::ObjectStore::from_env(location.clone()).await;
+                objects.check().await?;
+                objects
+            }
+            Some(identity) => {
+                let conf = std::sync::Arc::new(identity).sdk_config().await;
+                let objects = crate::runs::blob_store::objects::ObjectStore::from_sdk_config(
+                    &conf,
+                    location.clone(),
+                );
+                tokio::spawn(objects.clone().check_until_reachable());
+                objects
+            }
+        };
         Ok(db.with_object_store(objects))
     }
 

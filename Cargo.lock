@@ -1989,6 +1989,8 @@ name = "crucible-crypto"
 version = "0.10.0"
 dependencies = [
  "aws-config",
+ "aws-credential-types",
+ "aws-sdk-sts",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "base64 0.23.1",

@@ -71,7 +71,8 @@ transcripts) is stored as gzipped chunks in Postgres by default. A captured-file
 
 The controller needs `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, and
 `s3:AbortMultipartUpload` on `<prefix>/artifacts/*`, and `s3:ListBucket` on the bucket for its
-startup check. It refuses to start if the bucket is unreachable.
+startup check. It refuses to start if the bucket is unreachable, except
+[when it is its own issuer](#aws-without-irsa).
 
 ### AWS with IRSA
 
@@ -95,6 +96,29 @@ The cluster's pod identity webhook sets `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOK
 pods, so restart the controller after annotating. Set `CONTROLLER_EVIDENCE_BUCKET`, and
 `AWS_REGION` if the webhook does not. Leave `AWS_ENDPOINT_URL` and the access key variables unset:
 access keys win over the role, and `AWS_ENDPOINT_URL` also redirects the STS call.
+
+### AWS without IRSA
+
+IRSA needs a cluster whose service account issuer AWS can reach. On any other cluster the
+controller can be the issuer: it signs a five-minute token and trades it for the role, so there are
+still no access keys.
+
+| Variable | Notes |
+| --- | --- |
+| `CONTROLLER_AWS_ROLE_ARN` | The IAM role to assume. |
+| `CONTROLLER_EXTERNAL_URL` | The controller's public `https` origin. The issuer is `<origin>/aws`. |
+| `CONTROLLER_AGENT_ISSUER` and its signing key | The same key signs the AWS token. See [Agent tokens](#agent-tokens). |
+| `AWS_REGION` | The bucket's region. |
+
+Expose `/aws` on the public origin, and check that
+`<origin>/aws/.well-known/openid-configuration` loads from the internet. In AWS, create an IAM OIDC
+provider for `<origin>/aws` with client ID `sts.amazonaws.com`. The role's trust policy must allow
+`sts:AssumeRoleWithWebIdentity` from that provider, with `aud` equal to `sts.amazonaws.com` and
+`sub` equal to `crucible-controller`.
+
+AWS reads the signing keys from the controller itself, so the bucket check runs after startup here.
+The controller starts even if the bucket is unreachable, logs `evidence bucket check failed` and
+retries every 15 seconds. Look for `evidence bucket reachable` after a rollout.
 
 Postgres keeps one metadata row per payload (owner, kind, digest, size, object key), and every
 read checks the size and sha256 digest. Payloads stored before the bucket was set are still

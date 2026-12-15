@@ -28,13 +28,15 @@ prost = { version = "0.14", optional = true }
 tonic-prost = { version = "0.14", optional = true }
 tracing = { version = "0.1", optional = true }
 aws-config = { version = "1", optional = true, default-features = false, features = ["rt-tokio", "credentials-process", "sso"] }
+aws-credential-types = { version = "1", optional = true }
+aws-sdk-sts = { version = "1", optional = true, default-features = false, features = ["rt-tokio"] }
 aws-smithy-runtime-api = { version = "1", optional = true, features = ["client", "http-1x"] }
 aws-smithy-types = { version = "1", optional = true, features = ["http-body-1-x"] }
 http-body-util = { version = "0.1", optional = true }
 
 [features]
 default = []
-aws = ["dep:aws-config", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types", "dep:http-body-util", "dep:reqwest"]
+aws = ["dep:aws-config", "dep:aws-credential-types", "dep:aws-sdk-sts", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types", "dep:http-body-util", "dep:reqwest"]
 jwt = ["dep:jsonwebtoken", "dep:signature"]
 rcgen = ["dep:rcgen"]
 tonic-mtls = ["dep:tonic", "dep:tokio", "dep:tokio-openssl", "dep:hyper-util", "dep:tower", "dep:http"]

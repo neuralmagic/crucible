@@ -25,7 +25,7 @@ pub mod placement;
 pub mod sandbox;
 pub mod spire;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 
 use crate::agent_auth::issuer::{Actor, AgentGrant, AgentIssuer, AssertionError, GrantError};
 use axum::Json;

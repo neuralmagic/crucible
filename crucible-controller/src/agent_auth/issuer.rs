@@ -143,6 +143,13 @@ impl SigningKey {
     pub fn kid(&self) -> &str {
         &self.kid
     }
+
+    pub fn sign(&self, typ: &str, claims: &Value) -> Result<String, MintError> {
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some(self.kid.clone());
+        header.typ = Some(typ.to_string());
+        Ok(jsonwebtoken::encode(&header, claims, &self.key)?)
+    }
 }
 
 impl fmt::Debug for SigningKey {
@@ -256,6 +263,7 @@ const DEPENDENT_VARS: &[&str] = &[
     "CONTROLLER_AGENT_TOKEN_TTL_SECS",
     "CONTROLLER_AGENT_SPIRE",
     "CONTROLLER_AGENT_TOKEN_ENDPOINT",
+    "CONTROLLER_AWS_ROLE_ARN",
     "CONTROLLER_PEOPLE_ACCESS_TTL_SECS",
     "CONTROLLER_PEOPLE_CLIENTS_FILE",
     "CONTROLLER_PEOPLE_CIMD_HOSTS",
@@ -643,6 +651,15 @@ pub struct PeopleMetadata {
     pub registration: bool,
 }
 
+pub(crate) fn published(current: &SigningKey, previous: Option<&SigningKey>) -> JwkSet {
+    JwkSet {
+        keys: std::iter::once(current)
+            .chain(previous.filter(|k| k.kid != current.kid))
+            .map(|k| k.public.clone())
+            .collect(),
+    }
+}
+
 /// A fresh random `jti`.
 pub fn token_id() -> Result<String, MintError> {
     let mut jti = [0u8; JTI_BYTES];
@@ -860,10 +877,8 @@ impl AgentIssuer {
 
     /// Sign `claims` with the issuer's key, as a JWT access token (`typ: at+jwt`).
     pub fn sign(&self, claims: &Value) -> Result<String, MintError> {
-        let mut header = Header::new(Algorithm::ES256);
-        header.kid = Some(self.key.kid.clone());
-        header.typ = Some(crucible_mcp_auth::verify::ACCESS_TOKEN_TYP.to_string());
-        Ok(jsonwebtoken::encode(&header, claims, &self.key.key)?)
+        self.key
+            .sign(crucible_mcp_auth::verify::ACCESS_TOKEN_TYP, claims)
     }
 
     /// Sign `grant` as an access token issued at `now` (Unix seconds).
@@ -922,12 +937,7 @@ impl AgentIssuer {
 
     /// The current key, then the previous one while it is configured.
     pub fn jwks(&self) -> JwkSet {
-        JwkSet {
-            keys: std::iter::once(&self.key)
-                .chain(self.previous_key.iter().filter(|k| k.kid != self.key.kid))
-                .map(|k| k.public.clone())
-                .collect(),
-        }
+        published(&self.key, self.previous_key.as_ref())
     }
 
     /// The metadata document; `people` adds the authorization code grant for people's clients and,

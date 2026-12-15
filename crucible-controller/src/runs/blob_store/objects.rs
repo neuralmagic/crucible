@@ -11,6 +11,7 @@ use futures_util::{Stream, StreamExt};
 use std::str::FromStr;
 
 const PART_BYTES: usize = 8 * 1024 * 1024;
+const CHECK_RETRY: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Why a `--evidence-bucket` value was refused.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -102,6 +103,17 @@ impl ObjectStore {
                 )
             })?;
         Ok(())
+    }
+
+    pub(crate) async fn check_until_reachable(self) {
+        while let Err(e) = self.check().await {
+            tracing::error!(
+                error = format!("{e:#}"),
+                "evidence bucket check failed, retrying"
+            );
+            tokio::time::sleep(CHECK_RETRY).await;
+        }
+        tracing::info!(bucket = self.location.bucket(), "evidence bucket reachable");
     }
 
     pub(crate) fn new_key(&self) -> String {

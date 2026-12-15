@@ -21,6 +21,7 @@ extern crate self as crucible_controller;
 pub mod agent_auth;
 pub mod api;
 pub mod authz;
+pub mod aws_identity;
 #[cfg(feature = "autoresearch")]
 pub mod builds;
 pub mod calls;
@@ -271,6 +272,17 @@ impl Surface {
             .merge(push_router)
             .merge(mcp_router)
             .merge(oidc_mirror::router(mirror));
+        let router =
+            match aws_identity::AwsIdentity::from_env().context("configuring the AWS identity")? {
+                Some(identity) => {
+                    tracing::info!(
+                        issuer = identity.issuer(),
+                        "serving the AWS identity issuer"
+                    );
+                    router.merge(aws_identity::router(&identity))
+                }
+                None => router,
+            };
         // The sandbox bind, like the evidence routes, authenticates with the run's own pod token.
         let router = match agent_auth {
             Some(state) => router
