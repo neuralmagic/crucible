@@ -1,7 +1,6 @@
 //! How a Job's result files travel: the collector opens an upload with a [`Manifest`] naming every
 //! file it found, sends a gzipped tar of exactly those files ([`Directory::archive`]) in numbered
-//! parts, each with its digest, and finishes it with the whole archive's digest. The server keeps
-//! the archive once [`verify`] has matched it to the manifest.
+//! parts, each with its digest, and finishes it with the whole archive's digest.
 
 pub mod store;
 pub mod upload;
@@ -11,7 +10,7 @@ use flate2::bufread::GzDecoder;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// The deepest directory the collector descends into; anything deeper is listed as unread.
@@ -227,16 +226,6 @@ pub enum Damaged {
     Unpack(String),
     #[error("the archive names {0:?}, which is no file below the results directory")]
     Path(String),
-    #[error("the archive's entry {index} is {got:?}, where the manifest names {want:?}")]
-    Mismatch {
-        index: usize,
-        got: Entry,
-        want: Option<Entry>,
-    },
-    #[error("the archive holds {got} files, where the manifest names {want}")]
-    Missing { got: usize, want: usize },
-    #[error("bytes follow the archive's end")]
-    Trailing,
 }
 
 fn unpack(e: io::Error) -> Damaged {
@@ -249,49 +238,6 @@ fn entry_path(entry: &tar::Entry<impl Read>) -> Result<String, Damaged> {
     match entry.header().entry_type().is_file() && confined(&path) {
         true => Ok(path),
         false => Err(Damaged::Path(path)),
-    }
-}
-
-/// Checks that `archive` is a whole gzipped tar of exactly the files `manifest` names, in its
-/// order and at its sizes, and nothing after it.
-pub fn verify(archive: impl Read, manifest: &Manifest) -> Result<(), Damaged> {
-    let mut tar = tar::Archive::new(GzDecoder::new(io::BufReader::with_capacity(
-        1 << 16,
-        archive,
-    )));
-    let mut index = 0;
-    for entry in tar.entries().map_err(unpack)? {
-        let mut entry = entry.map_err(unpack)?;
-        let got = Entry {
-            path: entry_path(&entry)?,
-            bytes: entry.header().size().map_err(unpack)?,
-        };
-        let want = manifest.files.get(index);
-        if want != Some(&got) {
-            return Err(Damaged::Mismatch {
-                index,
-                got,
-                want: want.cloned(),
-            });
-        }
-        let read = io::copy(&mut (&mut entry).take(got.bytes), &mut io::sink()).map_err(unpack)?;
-        if read != got.bytes {
-            return Err(Damaged::Unpack(format!("{} ends early", got.path)));
-        }
-        index += 1;
-    }
-    if index != manifest.files.len() {
-        return Err(Damaged::Missing {
-            got: index,
-            want: manifest.files.len(),
-        });
-    }
-    let mut gz = tar.into_inner();
-    io::copy(&mut gz, &mut io::sink()).map_err(unpack)?;
-    let mut rest = gz.into_inner();
-    match rest.fill_buf().map_err(unpack)?.is_empty() {
-        true => Ok(()),
-        false => Err(Damaged::Trailing),
     }
 }
 
@@ -389,7 +335,6 @@ mod tests {
         assert!(manifest.unread.is_empty());
         assert_eq!(manifest.bytes(), 200_016);
         assert!(u64::try_from(archive.len()).unwrap() <= manifest.archive_cap());
-        verify(archive.as_slice(), &manifest).unwrap();
         let all = select(archive.as_slice(), None, u64::MAX).unwrap();
         assert_eq!(
             all.contents,
@@ -410,7 +355,13 @@ mod tests {
         }
         let (manifest, archive) = archived(dir.path());
         assert_eq!(manifest.files.len(), 5000);
-        verify(archive.as_slice(), &manifest).unwrap();
+        assert_eq!(
+            select(archive.as_slice(), None, u64::MAX)
+                .unwrap()
+                .contents
+                .len(),
+            5000
+        );
     }
 
     #[test]
@@ -479,7 +430,12 @@ mod tests {
         let (manifest, archive) = archived(&dir.path().join("absent"));
         assert_eq!(manifest.unread.len(), 1);
         assert_eq!(manifest.unread[0].path, ".");
-        verify(archive.as_slice(), &manifest).unwrap();
+        assert!(
+            select(archive.as_slice(), None, u64::MAX)
+                .unwrap()
+                .contents
+                .is_empty()
+        );
     }
 
     #[test]
@@ -507,52 +463,6 @@ mod tests {
         assert!(error.to_string().contains("log changed size"), "{error}");
     }
 
-    #[test]
-    fn an_archive_that_was_cut_altered_or_padded_does_not_verify() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("a"), noise(10_000)).unwrap();
-        fs::write(dir.path().join("b"), b"bee").unwrap();
-        let (manifest, archive) = archived(dir.path());
-
-        let cut = &archive[..archive.len() - 4];
-        assert!(matches!(verify(cut, &manifest), Err(Damaged::Unpack(_))));
-
-        let mut flipped = archive.clone();
-        let middle = flipped.len() / 2;
-        flipped[middle] ^= 0x55;
-        assert!(verify(flipped.as_slice(), &manifest).is_err());
-
-        let mut padded = archive.clone();
-        padded.extend_from_slice(b"junk");
-        assert_eq!(verify(padded.as_slice(), &manifest), Err(Damaged::Trailing));
-
-        let mut fewer = manifest.clone();
-        fewer.files.pop();
-        assert!(matches!(
-            verify(archive.as_slice(), &fewer),
-            Err(Damaged::Mismatch {
-                index: 1,
-                want: None,
-                ..
-            })
-        ));
-        let mut more = manifest.clone();
-        more.files.push(Entry {
-            path: "c".into(),
-            bytes: 1,
-        });
-        assert_eq!(
-            verify(archive.as_slice(), &more),
-            Err(Damaged::Missing { got: 2, want: 3 })
-        );
-        let mut resized = manifest.clone();
-        resized.files[1].bytes = 4;
-        assert!(matches!(
-            verify(archive.as_slice(), &resized),
-            Err(Damaged::Mismatch { index: 1, .. })
-        ));
-    }
-
     fn forged(entries: &[(&str, tar::EntryType)]) -> Vec<u8> {
         let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
         for (path, kind) in entries {
@@ -577,18 +487,6 @@ mod tests {
             ("link", tar::EntryType::Symlink),
         ] {
             let archive = forged(&[(path, kind)]);
-            let manifest = Manifest {
-                files: vec![Entry {
-                    path: path.into(),
-                    bytes: 1,
-                }],
-                unread: Vec::new(),
-            };
-            assert_eq!(
-                verify(archive.as_slice(), &manifest),
-                Err(Damaged::Path(path.to_string())),
-                "{path}"
-            );
             assert_eq!(
                 select(archive.as_slice(), None, 1024),
                 Err(Damaged::Path(path.to_string())),

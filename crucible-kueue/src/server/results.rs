@@ -25,7 +25,6 @@ use rmcp::schemars;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use tokio::io::AsyncReadExt;
 
 /// The most bytes of file contents one `workload_results` call returns.
 pub const MAX_CONTENT_BYTES: u64 = 16 * 1024 * 1024;
@@ -319,11 +318,19 @@ impl KueueMcp {
             .max_bytes
             .unwrap_or(DEFAULT_LOG_BUDGET as u64)
             .min(MAX_CONTENT_BYTES);
-        let path = job.store.archive(&job.key, pod);
+        let stream = job
+            .store
+            .open_archive(&job.key, pod)
+            .await
+            .map_err(store_error(format!(
+                "opening the archive of pod {}",
+                pod.as_str()
+            )))?;
         let chosen = wanted.clone();
         let selected = tokio::task::spawn_blocking(move || {
-            let file = std::fs::File::open(&path)?;
-            select(file, chosen.as_deref(), budget).map_err(std::io::Error::other)
+            let reader =
+                tokio_util::io::SyncIoBridge::new(tokio_util::io::StreamReader::new(stream));
+            select(reader, chosen.as_deref(), budget).map_err(std::io::Error::other)
         })
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))
@@ -485,22 +492,10 @@ async fn serve(
         Outcome::Refused { reason } => return refused(StatusCode::CONFLICT, reason.clone()),
         Outcome::Failed { error } => return refused(StatusCode::CONFLICT, error.clone()),
     };
-    let file = match tokio::fs::File::open(collected.store.archive(&collected.key, &pod)).await {
-        Ok(file) => file,
+    let chunks = match collected.store.open_archive(&collected.key, &pod).await {
+        Ok(stream) => stream,
         Err(error) => return refused(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };
-    let chunks = futures_util::stream::unfold(Some(file), |file| async move {
-        let mut file = file?;
-        let mut buf = vec![0u8; 256 * 1024];
-        match file.read(&mut buf).await {
-            Ok(0) => None,
-            Ok(n) => {
-                buf.truncate(n);
-                Some((Ok::<_, std::io::Error>(buf), Some(file)))
-            }
-            Err(e) => Some((Err(e), None)),
-        }
-    });
     tracing::info!(namespace = %namespace, environment = environment.as_deref().unwrap_or(""), job = %job, pod = pod.as_str(), archive_bytes, "results downloaded");
     (
         [

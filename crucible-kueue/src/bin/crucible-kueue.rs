@@ -247,7 +247,7 @@ struct Cli {
     #[arg(
         long,
         env = "CRUCIBLE_KUEUE_RESULTS_IMAGE",
-        requires_all = ["results_url", "results_store"]
+        requires_all = ["results_url", "results_backend"]
     )]
     results_image: Option<String>,
     /// This server's base URL as workload pods reach it, e.g. its Service URL. Collectors upload
@@ -257,9 +257,19 @@ struct Cli {
     /// PEM bundle collectors verify this server's certificate with, for an `https` results URL.
     #[arg(long, env = "CRUCIBLE_KUEUE_RESULTS_CA")]
     results_ca: Option<PathBuf>,
-    /// The directory, on a persistent volume, where uploaded results are kept until their Job is
-    /// deleted.
-    #[arg(long, env = "CRUCIBLE_KUEUE_RESULTS_STORE")]
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_RESULTS_BUCKET",
+        group = "results_backend",
+        help = "S3-compatible bucket (s3://bucket[/prefix]) where uploaded results are kept until their Job is deleted"
+    )]
+    results_bucket: Option<crucible_objects::BucketUri>,
+    #[arg(
+        long,
+        env = "CRUCIBLE_KUEUE_RESULTS_STORE",
+        group = "results_backend",
+        help = "Local directory where uploaded results are kept until their Job is deleted, for tests and local development without an S3 bucket"
+    )]
     results_store: Option<PathBuf>,
     /// The most bytes of files the server takes from one pod; an upload over it is refused and
     /// workload_results says so.
@@ -269,14 +279,6 @@ struct Cli {
         default_value_t = collector::DEFAULT_MAX_BYTES
     )]
     results_max_bytes: u64,
-    /// The most bytes of results the server keeps for one namespace, its environments' included,
-    /// counting the most its open uploads may take. An upload past it waits, retrying, for room.
-    #[arg(
-        long,
-        env = "CRUCIBLE_KUEUE_RESULTS_NAMESPACE_MAX_BYTES",
-        default_value_t = collector::DEFAULT_NAMESPACE_MAX_BYTES
-    )]
-    results_namespace_max_bytes: u64,
     /// Seconds a collector may spend uploading after its Job's containers exit; a pod's
     /// terminationGracePeriodSeconds is raised by it.
     #[arg(
@@ -394,7 +396,7 @@ fn seconds(s: &str) -> Result<Seconds, String> {
 }
 
 impl Cli {
-    fn config(&self) -> anyhow::Result<Config> {
+    fn config(&self, store: Option<Store>) -> anyhow::Result<Config> {
         if self.run_id_claim.is_empty() && !self.run_issuers.is_empty() {
             return Err(NoRunIdClaim.into());
         }
@@ -434,11 +436,10 @@ impl Cli {
             run_pull_secret_namespace: self.run_pull_secrets_namespace.clone(),
             storage_classes: self.storage_classes.iter().cloned().collect(),
             cluster_domain: self.cluster_domain.clone(),
-            results: match (&self.results_image, &self.results_url, &self.results_store) {
+            results: match (&self.results_image, &self.results_url, store) {
                 (Some(image), Some(url), Some(store)) => Some(Collector {
                     image: image.clone(),
                     max_bytes: self.results_max_bytes,
-                    namespace_max_bytes: self.results_namespace_max_bytes,
                     url: url.clone(),
                     ca: self
                         .results_ca
@@ -449,8 +450,15 @@ impl Cli {
                         })
                         .transpose()?,
                     upload_seconds: self.results_upload_seconds,
-                    store: Store::new(store.clone()),
+                    store,
                 }),
+                (Some(_), Some(_), None) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "--results-image requires --results-bucket (s3://...) or --results-store",
+                    )
+                    .into());
+                }
                 _ => None,
             },
             expose_mode: self.expose_mode,
@@ -558,7 +566,14 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .init();
-    let mut config = cli.config()?;
+    let results_store = match (&cli.results_bucket, &cli.results_store) {
+        (Some(bucket), _) => Some(Store::s3(
+            crucible_objects::ObjectStore::from_env(bucket.clone()).await,
+        )),
+        (None, Some(path)) => Some(Store::local(path.clone())),
+        (None, None) => None,
+    };
+    let mut config = cli.config(results_store)?;
     crucible_kueue::install_tls_provider();
     let options = kube::config::KubeConfigOptions {
         context: cli.context.clone(),
@@ -592,12 +607,11 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     if let Some(collector) = &config.results {
-        collector.store.check().await.with_context(|| {
-            format!(
-                "writing to the results store {}",
-                collector.store.root().display()
-            )
-        })?;
+        collector
+            .store
+            .check()
+            .await
+            .with_context(|| format!("reaching the results store {}", collector.store.label()))?;
     }
     let kinds = crucible_kueue::kinds::installed(&client)
         .await
@@ -793,7 +807,7 @@ mod tests {
             RESOURCE,
         ])
         .unwrap();
-        let got = cli.config().unwrap();
+        let got = cli.config(None).unwrap();
         let want = Config::default();
         assert_eq!(got.labels, want.labels);
         assert_eq!(got.ownership, want.ownership);
@@ -872,7 +886,7 @@ mod tests {
                 manager,
             ])
         };
-        let config = parse("team-b-kueue").unwrap().config().unwrap();
+        let config = parse("team-b-kueue").unwrap().config(None).unwrap();
         assert_eq!(config.labels.manager.as_str(), "team-b-kueue");
         assert_eq!(config.labels.managed_by, "crucible.dev/managed-by");
         for bad in ["", "Team_B", "a/b"] {
@@ -894,7 +908,7 @@ mod tests {
             "",
         ])
         .unwrap();
-        let error = cli.config().err().unwrap();
+        let error = cli.config(None).err().unwrap();
         assert!(error.downcast_ref::<NoRunIdClaim>().is_some(), "{error}");
     }
 
@@ -950,25 +964,23 @@ mod tests {
             "/var/lib/crucible-kueue/results",
             "--results-max-bytes",
             "1048576",
-            "--results-namespace-max-bytes",
-            "4194304",
             "--results-upload-seconds",
             "120",
         ])
         .unwrap();
-        let c = cli.config().unwrap();
+        let store = cli.results_store.clone().map(Store::local);
+        let c = cli.config(store).unwrap();
         assert_eq!(
             c.results,
             Some(Collector {
                 image: "quay.io/example/crucible-kueue:1".into(),
                 max_bytes: 1_048_576,
-                namespace_max_bytes: 4_194_304,
                 url: "https://crucible-kueue.crucible-system.svc.cluster.local:8850"
                     .parse()
                     .unwrap(),
                 ca: None,
                 upload_seconds: 120,
-                store: Store::new("/var/lib/crucible-kueue/results"),
+                store: Store::local("/var/lib/crucible-kueue/results"),
             })
         );
         assert_eq!(c.labels.run_id, "kueue-mcp.example.com/run-id");

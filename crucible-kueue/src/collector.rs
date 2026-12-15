@@ -35,8 +35,6 @@ pub const CA_ENV: &str = "CRUCIBLE_RESULTS_CA";
 
 pub const DEFAULT_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
-pub const DEFAULT_NAMESPACE_MAX_BYTES: u64 = 32 * 1024 * 1024 * 1024;
-
 pub const DEFAULT_UPLOAD_SECONDS: u32 = 600;
 
 /// How long the kubelet gives the collector beyond its upload window before it kills it.
@@ -56,8 +54,6 @@ pub struct Collector {
     pub image: String,
     /// The most bytes of files the server takes from one pod.
     pub max_bytes: u64,
-    /// The most bytes the server keeps for one namespace and its environments.
-    pub namespace_max_bytes: u64,
     /// This server's base URL as workload pods reach it.
     pub url: url::Url,
     /// The PEM bundle collectors verify the server's certificate with, for an `https` URL.
@@ -140,12 +136,11 @@ impl Collector {
         Self {
             image: image.to_string(),
             max_bytes,
-            namespace_max_bytes: DEFAULT_NAMESPACE_MAX_BYTES,
             url: url::Url::parse("https://crucible-kueue.crucible-system.svc.cluster.local:8850")
                 .unwrap_or_else(|e| panic!("{e}")),
             ca: None,
             upload_seconds: DEFAULT_UPLOAD_SECONDS,
-            store: Store::new("/nonexistent/results"),
+            store: Store::local("/nonexistent/results"),
         }
     }
 }

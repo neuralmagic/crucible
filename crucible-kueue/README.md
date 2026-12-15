@@ -129,9 +129,8 @@ the sidecar, which then uploads the directory in parts:
 2. `PUT <location>/<n>` sends part `n` of the gzipped tar with its SHA-256 in
    `x-crucible-sha256`. The server keeps a part only when the digest matches, so a part that
    fails or breaks off is sent again alone.
-3. `POST <location>` with the part count and the whole archive's SHA-256 joins the parts, checks
-   them against the manifest and the digest, and publishes the archive atomically.
-   `DELETE <location>` drops an upload.
+3. `POST <location>` with the part count and the whole archive's SHA-256 completes the multipart
+   upload in the bucket and records the outcome. `DELETE <location>` aborts an upload.
 
 The sidecar retries transport errors, 5xx (507 included), 408 and 429 with backoff within
 `--results-upload-seconds` (default 600), and opens a new upload if the server lost its one.
@@ -149,11 +148,9 @@ The server opens an upload only for the pod its token was issued to: a TokenRevi
 server's audience names the pod, which must be live, carry the collector and belong to a Job
 planned with results in a served namespace. Parts and the finishing call need the same token, or
 one the same pod was issued since. The server refuses files totalling more than
-`--results-max-bytes` (default 8 GiB) with HTTP 413. It answers 507 while the namespace's
-archives, its environments' and the room its open uploads reserve would pass
-`--results-namespace-max-bytes` (default 32 GiB). It checks the joined tar against the listing
-(every file, in order, at its size, with no path leaving the directory and nothing after the gzip
-trailer), and stores it on its own volume (`--results-store`) under namespace, Job, Job uid and
+`--results-max-bytes` (default 8 GiB) with HTTP 413, and stores the archive in an S3-compatible
+bucket (`--results-bucket s3://bucket[/prefix]`, or `--results-store <dir>` for local dev) under
+namespace, Job, Job uid and
 pod. Once a pod's files are collected nothing replaces them: opening another upload answers the
 receipt, and a later failure is not recorded over them. A file the sidecar's user cannot read,
 or a directory nested more than 64 deep, is listed in `unread` with the reason. The store keeps a
@@ -179,8 +176,8 @@ past the budget are in `omitted`. `GET /results/<namespace>/<job>/<pod>`, or
 `/results/<namespace>/environments/<environment>/<job>/<pod>` (the reply's `download`, relative to
 the MCP URL), streams the whole archive with its digest in `x-crucible-sha256`, under
 the same token and access check; the client library's `results()` downloads it to disk, checks
-the digest, then unpacks every file. `whoami` answers `results_max_bytes` and
-`results_namespace_max_bytes`, or null on a server that collects none.
+the digest, then unpacks every file. `whoami` answers `results_max_bytes`, or null on a server
+that collects none.
 
 ## Environments
 

@@ -123,7 +123,6 @@ pub fn render(profile: &DeployProfile, opts: &RenderOpts, target: &KueueTarget) 
             crate::deploy::render::pod::node_affinity(profile),
         )?),
     )?;
-    push("results PersistentVolumeClaim", yaml(&results_claim(cfg)))?;
     push("Service", yaml(&service(cfg)))?;
     push("cluster ClusterRole", yaml(&cluster_role(authz)))?;
     push(
@@ -349,19 +348,21 @@ fn args(
         args.extend(["--storage-class".to_string(), class.clone()]);
     }
     args.extend(["--cluster-domain".to_string(), cfg.cluster_domain.clone()]);
-    args.extend([
-        "--results-image".to_string(),
-        image.to_string(),
-        "--results-url".to_string(),
-        cfg.base_url(),
-        "--results-store".to_string(),
-        KueueCfg::RESULTS_MOUNT_DIR.to_string(),
-    ]);
-    if cfg.tls {
+    if let Some(bucket) = &cfg.results_bucket {
         args.extend([
-            "--results-ca".to_string(),
-            format!("{}/ca.crt", KueueCfg::TLS_MOUNT_DIR),
+            "--results-image".to_string(),
+            image.to_string(),
+            "--results-url".to_string(),
+            cfg.base_url(),
+            "--results-bucket".to_string(),
+            bucket.clone(),
         ]);
+        if cfg.tls {
+            args.extend([
+                "--results-ca".to_string(),
+                format!("{}/ca.crt", KueueCfg::TLS_MOUNT_DIR),
+            ]);
+        }
     }
     if let Some(mode) = &cfg.expose_mode {
         args.extend(["--expose-mode".to_string(), mode.clone()]);
@@ -461,30 +462,20 @@ fn deployment(
             }),
             ..Default::default()
         }),
-        volume_mounts: Some(
-            std::iter::once(core::VolumeMount {
-                name: "results".to_string(),
-                mount_path: KueueCfg::RESULTS_MOUNT_DIR.to_string(),
-                ..Default::default()
-            })
-            .chain(cfg.tls.then(|| core::VolumeMount {
+        volume_mounts: cfg.tls.then(|| {
+            vec![core::VolumeMount {
                 name: "tls".to_string(),
                 mount_path: KueueCfg::TLS_MOUNT_DIR.to_string(),
                 read_only: Some(true),
                 ..Default::default()
-            }))
-            .collect(),
-        ),
+            }]
+        }),
         ..Default::default()
     };
     Ok(apps::Deployment {
         metadata: meta(NAME, Some(cfg.namespace.as_str())),
         spec: Some(apps::DeploymentSpec {
             replicas: Some(1),
-            strategy: Some(apps::DeploymentStrategy {
-                type_: Some("Recreate".to_string()),
-                ..Default::default()
-            }),
             selector: LabelSelector {
                 match_labels: Some(labels()),
                 ..Default::default()
@@ -500,27 +491,16 @@ fn deployment(
                         name: pull_secret.to_string(),
                     }]),
                     containers: vec![container],
-                    volumes: Some(
-                        std::iter::once(core::Volume {
-                            name: "results".to_string(),
-                            persistent_volume_claim: Some(
-                                core::PersistentVolumeClaimVolumeSource {
-                                    claim_name: KueueCfg::RESULTS_CLAIM.to_string(),
-                                    ..Default::default()
-                                },
-                            ),
-                            ..Default::default()
-                        })
-                        .chain(cfg.tls.then(|| core::Volume {
+                    volumes: cfg.tls.then(|| {
+                        vec![core::Volume {
                             name: "tls".to_string(),
                             secret: Some(core::SecretVolumeSource {
                                 secret_name: Some(KueueCfg::TLS_SECRET_NAME.to_string()),
                                 ..Default::default()
                             }),
                             ..Default::default()
-                        }))
-                        .collect(),
-                    ),
+                        }]
+                    }),
                     affinity,
                     ..Default::default()
                 }),
@@ -529,26 +509,6 @@ fn deployment(
         }),
         ..Default::default()
     })
-}
-
-/// The volume the server keeps uploaded results on until their Jobs are deleted.
-fn results_claim(cfg: &KueueCfg) -> core::PersistentVolumeClaim {
-    core::PersistentVolumeClaim {
-        metadata: meta(KueueCfg::RESULTS_CLAIM, Some(cfg.namespace.as_str())),
-        spec: Some(core::PersistentVolumeClaimSpec {
-            access_modes: Some(vec!["ReadWriteOnce".to_string()]),
-            storage_class_name: cfg.results_storage_class.clone(),
-            resources: Some(core::VolumeResourceRequirements {
-                requests: Some(BTreeMap::from([(
-                    "storage".to_string(),
-                    Quantity(format!("{}Gi", cfg.results_gib)),
-                )])),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
 }
 
 fn cert_manager_objects(cfg: &KueueCfg) -> Vec<(&'static str, serde_json::Value)> {
@@ -1038,12 +998,6 @@ mod tests {
                 "crucible-kueue-e2e",
                 "--cluster-domain",
                 "cluster.local",
-                "--results-image",
-                "registry.example.com/crucible-kueue:latest",
-                "--results-url",
-                "http://crucible-kueue.crucible-system.svc.cluster.local:8850",
-                "--results-store",
-                "/var/lib/crucible-kueue/results",
                 "--insecure-jwks-http",
             ]
         );
@@ -1998,10 +1952,18 @@ mod tests {
         assert!(yaml.contains("crucible-kueue-tls"));
         assert!(yaml.contains("--tls-cert"));
         assert!(yaml.contains("scheme: HTTPS"));
-        let docs: Vec<serde_json::Value> = yaml
-            .split("---\n")
-            .map(|d| serde_norway::from_str(d).unwrap())
-            .collect();
+    }
+
+    #[test]
+    fn uploaded_results_use_the_configured_bucket_without_a_pvc() {
+        let docs = docs(&PROFILE.replace(
+            "kube_authz",
+            "results_bucket = \"s3://results/kueue\"\n        tls = true\n        kube_authz",
+        ));
+        assert!(
+            !docs.iter().any(|d| d["kind"] == "PersistentVolumeClaim"),
+            "results use S3, not a PVC"
+        );
         let flags = args(&docs);
         let flag = |name: &str| {
             flags
@@ -2010,6 +1972,10 @@ mod tests {
                 .map(|w| w[1].clone())
         };
         assert_eq!(
+            flag("--results-bucket").as_deref(),
+            Some("s3://results/kueue")
+        );
+        assert_eq!(
             flag("--results-url").as_deref(),
             Some("https://crucible-kueue.crucible-system.svc.cluster.local:8850")
         );
@@ -2017,41 +1983,12 @@ mod tests {
             flag("--results-ca").as_deref(),
             Some("/etc/crucible-kueue/tls/ca.crt")
         );
-    }
-
-    #[test]
-    fn uploaded_results_are_kept_on_the_servers_own_volume() {
-        let docs = docs(&PROFILE.replace(
-            "kube_authz",
-            "results_gib = 250\n        results_storage_class = \"fast\"\n        kube_authz",
-        ));
-        let claim = find(&docs, "PersistentVolumeClaim", "crucible-kueue-results");
-        assert_eq!(claim["metadata"]["namespace"], "crucible-system");
-        assert_eq!(claim["spec"]["resources"]["requests"]["storage"], "250Gi");
-        assert_eq!(claim["spec"]["storageClassName"], "fast");
-        let deploy = find(&docs, "Deployment", "crucible-kueue");
-        let pod = &deploy["spec"]["template"]["spec"];
-        assert_eq!(deploy["spec"]["strategy"]["type"], "Recreate");
-        assert_eq!(
-            pod["volumes"][0]["persistentVolumeClaim"]["claimName"],
-            "crucible-kueue-results"
-        );
-        assert_eq!(
-            pod["containers"][0]["volumeMounts"][0]["mountPath"],
-            "/var/lib/crucible-kueue/results"
-        );
         let cluster = find(&docs, "ClusterRole", "crucible-kueue-cluster");
         assert!(
             cluster["rules"].as_array().unwrap().contains(&serde_json::json!(
                 {"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]}
             )),
             "{cluster}"
-        );
-        let default = crate::deploy::kueue::tests::docs(PROFILE);
-        assert_eq!(
-            find(&default, "PersistentVolumeClaim", "crucible-kueue-results")["spec"]["resources"]
-                ["requests"]["storage"],
-            "100Gi"
         );
     }
 }

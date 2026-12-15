@@ -7,12 +7,12 @@ use crate::common::{config, noise, same_files, serve_on, status, task_token};
 use crucible_kueue::collector::{
     self, Collector, Upload, UploadError, begin, finish, located, put_part,
 };
-use crucible_kueue::results::store::{JobKey, Open, Outcome, PodName, Store, Stored};
+use crucible_kueue::results::store::Store;
 use crucible_kueue::results::{Begun, Directory, Manifest, SHA256_HEADER};
 use crucible_kueue_client::{Client, Error, Token};
 use serde_json::{Map, Value, json};
 use sha2::Digest;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const POD_TOKEN: &str = "pod-token";
 const POD: &str = "bench-x7k2p";
@@ -86,16 +86,11 @@ fn cluster(audience: String) -> kube::Client {
 struct Served {
     client: Client,
     upload: Upload,
-    store: Store,
     _store: tempfile::TempDir,
     _token: tempfile::TempDir,
 }
 
 async fn serve_collecting(max_bytes: u64) -> Served {
-    serve_with_quota(max_bytes, u64::MAX).await
-}
-
-async fn serve_with_quota(max_bytes: u64, namespace_max_bytes: u64) -> Served {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base: reqwest::Url = format!("http://{}", listener.local_addr().unwrap())
         .parse()
@@ -104,11 +99,10 @@ async fn serve_with_quota(max_bytes: u64, namespace_max_bytes: u64) -> Served {
     let collector = Collector {
         image: "kueue".into(),
         max_bytes,
-        namespace_max_bytes,
         url: base,
         ca: None,
         upload_seconds: 60,
-        store: Store::new(store.path()),
+        store: Store::local(store.path()),
     };
     let audience = collector.upload_url();
     let mut config = config();
@@ -125,7 +119,6 @@ async fn serve_with_quota(max_bytes: u64, namespace_max_bytes: u64) -> Served {
             ca: None,
             window: Duration::from_secs(60),
         },
-        store: Store::new(store.path()),
         _store: store,
         _token: token,
     }
@@ -436,56 +429,4 @@ async fn a_part_whose_digest_does_not_match_its_bytes_is_refused() {
         matches!(&early, UploadError::Answered { status: 409, .. }),
         "{early}"
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_namespace_past_its_quota_is_answered_507_and_the_upload_waits_for_room() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("result.json"), br#"{"p50": 1.5}"#).unwrap();
-    let (manifest, _) = archived(dir.path());
-    let (part_bytes, parts) = Open::parts_of(&manifest);
-    let served = serve_with_quota(u64::MAX, part_bytes * u64::from(parts) + 100).await;
-    let earlier = JobKey::new("team-e2e", "earlier", "earlier-uid").unwrap();
-    let source = served.store.root().join("earlier.tar.gz");
-    std::fs::write(&source, [0; 200]).unwrap();
-    served
-        .store
-        .publish(
-            &earlier,
-            &PodName::parse("earlier-a").unwrap(),
-            &source,
-            &Stored::new(
-                Outcome::Collected {
-                    sha256: sha256(&[0; 200]),
-                    archive_bytes: 200,
-                },
-                Manifest::default(),
-            ),
-        )
-        .await
-        .unwrap();
-
-    let refused = begin(&reqwest::Client::new(), &served.upload, &manifest)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&refused, UploadError::Answered { status: 507, error }
-            if error.starts_with("namespace team-e2e holds 200 bytes")),
-        "{refused}"
-    );
-    assert!(refused.transient());
-
-    let started = Instant::now();
-    let waiting = tokio::spawn({
-        let upload = served.upload.clone();
-        let dir = dir.path().to_path_buf();
-        async move { collector::upload(&reqwest::Client::new(), &dir, &upload).await }
-    });
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert!(!waiting.is_finished(), "the upload waits for room");
-    served.store.forget(&earlier).await.unwrap();
-    let receipt = waiting.await.unwrap().unwrap();
-    assert_eq!(receipt.files, 1);
-    assert!(started.elapsed() >= Duration::from_millis(1500));
-    downloaded_whole(&served, dir.path()).await;
 }

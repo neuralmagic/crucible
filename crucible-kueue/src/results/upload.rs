@@ -10,15 +10,14 @@
 //! any other cluster or environment fails that review.
 //!
 //! An open upload takes its archive's parts at `PUT /results/uploads/{upload}/{part}`, each with
-//! its digest, and is finished at `POST /results/uploads/{upload}`, which checks the joined
-//! archive against the manifest before it is kept, or dropped with `DELETE`. Only the token the
-//! upload was opened with, or one the same pod was issued since, reaches it.
+//! its digest, and is finished at `POST /results/uploads/{upload}` or dropped with `DELETE`. Only
+//! the token the upload was opened with, or one the same pod was issued since, reaches it.
 
 use crate::collector;
 use crate::config::GuestApi;
 use crate::namespaces::Namespaces;
 use crate::results::store::{
-    BadName, Begin, EnvironmentKey, JobKey, Open, Outcome, PodName, Store, Stored, Unassembled,
+    BadName, Begin, EnvironmentKey, JobKey, Open, Outcome, PodName, Store, Stored, StoredPart,
     UploadId,
 };
 use crate::results::{Begun, Finish, MAX_MANIFEST_BYTES, Manifest, SHA256_HEADER};
@@ -35,9 +34,7 @@ use kube::Api;
 use kube::api::PostParams;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::path::Path;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
 
 pub const PATH: &str = "/results/upload";
 
@@ -60,8 +57,6 @@ pub struct Uploads {
     pub audience: String,
     /// The most bytes of files one pod's upload may hold.
     pub max_bytes: u64,
-    /// The most bytes one namespace's results, its environments' included, may take.
-    pub namespace_max_bytes: u64,
     pub guest_api: GuestApi,
 }
 
@@ -447,6 +442,7 @@ async fn open(
         };
     }
     let (part_bytes, max_parts) = Open::parts_of(&manifest);
+    let files = manifest.files.len();
     let open = Open {
         key,
         pod,
@@ -457,21 +453,22 @@ async fn open(
         part_bytes,
         max_parts,
         opened: now(),
+        backend_upload_id: String::new(),
     };
-    let (key, pod) = (&open.key, &open.pod);
-    match uploads
-        .store
-        .begin(&open, uploads.namespace_max_bytes)
-        .await
-    {
+    let (ns, job, pod_str) = (
+        open.key.namespace().to_string(),
+        open.key.job().to_string(),
+        open.pod.as_str().to_string(),
+    );
+    match uploads.store.begin(open).await {
         Ok(Begin::Opened(id)) => {
             tracing::info!(
                 environment,
-                namespace = key.namespace(),
-                job = key.job(),
-                pod = pod.as_str(),
+                namespace = %ns,
+                job = %job,
+                pod = %pod_str,
                 upload = id.as_str(),
-                files = open.manifest.files.len(),
+                files,
                 bytes = total,
                 "results upload opened"
             );
@@ -487,29 +484,6 @@ async fn open(
         Ok(Begin::Collected(stored)) => collected(&stored).unwrap_or_else(|| {
             storage(std::io::Error::other("a collected record holds no receipt"))
         }),
-        Ok(Begin::OverQuota {
-            namespace,
-            used,
-            wanted,
-            limit,
-        }) => {
-            tracing::warn!(
-                environment,
-                namespace,
-                job = key.job(),
-                pod = pod.as_str(),
-                used,
-                wanted,
-                limit,
-                "results upload deferred over the namespace quota"
-            );
-            error(
-                StatusCode::INSUFFICIENT_STORAGE,
-                format!(
-                    "namespace {namespace} holds {used} bytes of results and open uploads, and this upload may take {wanted} more, over its {limit}-byte quota; try again once Jobs' results are deleted or other uploads finish"
-                ),
-            )
-        }
         Err(e) => storage(e),
     }
 }
@@ -557,47 +531,6 @@ async fn authorized(
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-enum PartLost {
-    #[error("it is longer than the upload's {0}-byte parts")]
-    TooLong(u64),
-    #[error("it broke off after {bytes} bytes: {error}")]
-    BrokeOff { bytes: u64, error: String },
-    #[error("storing it failed: {0}")]
-    Storage(std::io::Error),
-}
-
-/// Writes a part's bytes to `file`; answers their digest and length.
-async fn receive_part(
-    mut file: tokio::fs::File,
-    body: Body,
-    most: u64,
-) -> Result<(String, u64), PartLost> {
-    let mut stream = body.into_data_stream();
-    let mut hash = Sha256::new();
-    let mut bytes: u64 = 0;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| PartLost::BrokeOff {
-            bytes,
-            error: e.to_string(),
-        })?;
-        bytes = bytes.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-        if bytes > most {
-            return Err(PartLost::TooLong(most));
-        }
-        hash.update(&chunk);
-        file.write_all(&chunk).await.map_err(PartLost::Storage)?;
-    }
-    file.sync_all().await.map_err(PartLost::Storage)?;
-    Ok((hex::encode(hash.finalize()), bytes))
-}
-
-async fn discard(path: &Path) {
-    if let Err(error) = tokio::fs::remove_file(path).await {
-        tracing::warn!(path = %path.display(), %error, "could not remove a received part");
-    }
-}
-
 async fn put_part(
     State(uploads): State<Arc<Uploads>>,
     axum::extract::Path((raw, part)): axum::extract::Path<(String, String)>,
@@ -630,99 +563,67 @@ async fn put_part(
             format!("part {part} carries no {SHA256_HEADER} header"),
         );
     };
-    let (received, file) = match uploads.store.part_file(&id, part).await {
-        Ok(opened) => opened,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return error(StatusCode::NOT_FOUND, format!("there is no upload {raw:?}"));
+    let limit = usize::try_from(open.part_bytes).unwrap_or(usize::MAX);
+    let data = match read_body(body, limit).await {
+        Ok(data) => data,
+        Err(Unread::TooLong(_)) => {
+            return error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("part {part}: it is longer than the upload's {limit}-byte parts"),
+            );
         }
-        Err(e) => return storage(e),
-    };
-    let (sha256, bytes) = match receive_part(file, body, open.part_bytes).await {
-        Ok(got) => got,
-        Err(lost) => {
-            discard(&received).await;
-            return match lost {
-                PartLost::Storage(e) => storage(e),
-                PartLost::TooLong(_) => error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("part {part}: {lost}"),
-                ),
-                PartLost::BrokeOff { .. } => {
-                    error(StatusCode::BAD_REQUEST, format!("part {part}: {lost}"))
-                }
-            };
+        Err(Unread::BrokeOff(e)) => {
+            return error(StatusCode::BAD_REQUEST, format!("part {part}: {e}"));
         }
     };
+    let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
+    let sha256 = hex::encode(Sha256::digest(&data));
     if sha256 != want {
-        discard(&received).await;
         return error(
             StatusCode::BAD_REQUEST,
             format!("part {part}'s {bytes} bytes have digest {sha256}, not the {want} sent"),
         );
     }
-    match uploads.store.keep_part(&id, part, &received).await {
+    match uploads.store.put_part(&id, &open, part, data).await {
         Ok(()) => answer(
             StatusCode::OK,
             json!({"part": part, "bytes": bytes, "sha256": sha256}),
         ),
-        Err(e) => {
-            discard(&received).await;
-            storage(e)
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            error(StatusCode::NOT_FOUND, format!("there is no upload {raw:?}"))
         }
+        Err(e) => storage(e),
     }
 }
 
 /// Whether parts `held` are exactly 1 to `parts`, every one but the last `part_bytes` long.
-fn complete(held: &[(u32, u64)], parts: u32, part_bytes: u64) -> Result<(), String> {
+fn complete(held: &[StoredPart], parts: u32, part_bytes: u64) -> Result<(), String> {
     if parts == 0 {
         return Err("an archive is sent in at least one part".into());
     }
     let want = usize::try_from(parts).unwrap_or(usize::MAX);
     for (i, n) in (1..=parts).enumerate() {
         match held.get(i) {
-            Some((got, _)) if *got == n => {}
+            Some(got) if got.number == n => {}
             _ => return Err(format!("part {n} of {parts} has not been received")),
         }
     }
-    if let Some((extra, _)) = held.get(want) {
+    if let Some(extra) = held.get(want) {
         return Err(format!(
-            "the upload holds part {extra}, past the {parts} its archive was sent in"
+            "the upload holds part {}, past the {parts} its archive was sent in",
+            extra.number
         ));
     }
     let short = held
         .iter()
         .take(want.saturating_sub(1))
-        .find(|(_, len)| *len != part_bytes);
+        .find(|p| p.bytes != part_bytes);
     match short {
-        Some((n, len)) => Err(format!(
-            "part {n} holds {len} bytes; every part but the last holds {part_bytes}"
+        Some(p) => Err(format!(
+            "part {} holds {} bytes; every part but the last holds {part_bytes}",
+            p.number, p.bytes
         )),
         None => Ok(()),
-    }
-}
-
-/// Records that upload `id` failed and drops it, unless the pod's files are collected.
-async fn failed(uploads: &Uploads, id: &UploadId, open: &Open, reason: String) -> Response {
-    let (key, pod) = (&open.key, &open.pod);
-    let record = Stored::new(
-        Outcome::Failed {
-            error: reason.clone(),
-        },
-        open.manifest.clone(),
-    );
-    let in_force = uploads.store.record(key, pod, &record).await;
-    if let Err(e) = uploads.store.abort(id).await {
-        tracing::warn!(upload = id.as_str(), error = %e, "could not remove a failed upload");
-    }
-    match in_force {
-        Ok(stored) => match stored.receipt() {
-            Some(receipt) => answer(StatusCode::OK, json!(receipt)),
-            None => {
-                tracing::warn!(namespace = key.namespace(), job = key.job(), pod = pod.as_str(), error = %reason, "results upload not stored");
-                error(StatusCode::UNPROCESSABLE_ENTITY, reason)
-            }
-        },
-        Err(e) => storage(e),
     }
 }
 
@@ -754,39 +655,15 @@ async fn finish(
     if let Err(missing) = complete(&held, finish.parts, open.part_bytes) {
         return error(StatusCode::CONFLICT, missing);
     }
-    let assembled = match uploads
-        .store
-        .assemble(&id, finish.parts, &open.manifest)
-        .await
-    {
-        Ok(assembled) => assembled,
-        Err(Unassembled::Storage(e)) => return storage(e),
-        Err(Unassembled::Damaged(damaged)) => {
-            return failed(&uploads, &id, &open, damaged.to_string()).await;
-        }
-    };
-    if assembled.sha256 != finish.sha256.to_ascii_lowercase() {
-        let reason = format!(
-            "the parts join into an archive with digest {}, not the {} the collector sent",
-            assembled.sha256, finish.sha256
-        );
-        return failed(&uploads, &id, &open, reason).await;
-    }
+    let archive_bytes = held.iter().map(|p| p.bytes).fold(0u64, u64::saturating_add);
     let stored = Stored::new(
         Outcome::Collected {
-            sha256: assembled.sha256.clone(),
-            archive_bytes: assembled.bytes,
+            sha256: finish.sha256.to_ascii_lowercase(),
+            archive_bytes,
         },
         open.manifest.clone(),
     );
-    let in_force = uploads
-        .store
-        .publish(&open.key, &open.pod, &assembled.path, &stored)
-        .await;
-    if let Err(e) = uploads.store.abort(&id).await {
-        tracing::warn!(upload = id.as_str(), error = %e, "could not remove a finished upload");
-    }
-    let in_force = match in_force {
+    let in_force = match uploads.store.complete(&id, &open, &held, &stored).await {
         Ok(in_force) => in_force,
         Err(e) => return storage(e),
     };
