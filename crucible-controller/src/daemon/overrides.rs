@@ -29,42 +29,20 @@ pub struct OverrideStore {
     pool: PgPool,
 }
 
-type PendingRow = (
-    String,
-    String,
-    Option<String>,
-    Option<i64>,
-    Option<String>,
-    Option<String>,
-    Option<f64>,
-);
+type PendingRow = (String, String, Option<String>, Option<String>);
 
 fn pending_override(row: PendingRow) -> Result<Override> {
-    let (key, kind, reason, priority, actor, justification, max_cost) = row;
-    let justified = |kind: &str| {
-        justification
-            .clone()
-            .with_context(|| format!("the pending {kind} override for {key} has no justification"))
-    };
+    let (key, kind, reason, actor) = row;
     let kind = match kind.as_str() {
         "park" => OverrideKind::Park,
         "cancel" => OverrideKind::Cancel,
         "unpark" => OverrideKind::Unpark,
-        "bump" => OverrideKind::Bump,
-        "scope_now" => OverrideKind::ScopeNow {
-            justification: justified("scope_now")?,
-            max_cost,
-        },
-        "redispatch" => OverrideKind::Redispatch {
-            justification: justified("redispatch")?,
-        },
         other => bail!("the pending override for {key} has unknown kind {other:?}"),
     };
     Ok(Override {
         key: IssueKey(key),
         kind,
         reason,
-        priority,
         actor,
     })
 }
@@ -75,35 +53,21 @@ impl OverrideStore {
     }
 
     pub(crate) async fn stash(&self, ov: Override) -> Result<()> {
-        let (kind, justification, max_cost) = match &ov.kind {
-            OverrideKind::Park => ("park", None, None),
-            OverrideKind::Cancel => ("cancel", None, None),
-            OverrideKind::Unpark => ("unpark", None, None),
-            OverrideKind::Bump => ("bump", None, None),
-            OverrideKind::ScopeNow {
-                justification,
-                max_cost,
-            } => ("scope_now", Some(justification.as_str()), *max_cost),
-            OverrideKind::Redispatch { justification } => {
-                ("redispatch", Some(justification.as_str()), None)
-            }
+        let kind = match &ov.kind {
+            OverrideKind::Park => "park",
+            OverrideKind::Cancel => "cancel",
+            OverrideKind::Unpark => "unpark",
         };
         sqlx::query(
-            "INSERT INTO pending_overrides \
-             (key, kind, reason, priority, actor, justification, max_cost, submitted_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+            "INSERT INTO pending_overrides (key, kind, reason, actor, submitted_at) \
+             VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT (key) DO UPDATE SET kind = EXCLUDED.kind, reason = EXCLUDED.reason, \
-             priority = EXCLUDED.priority, actor = EXCLUDED.actor, \
-             justification = EXCLUDED.justification, max_cost = EXCLUDED.max_cost, \
-             submitted_at = EXCLUDED.submitted_at",
+             actor = EXCLUDED.actor, submitted_at = EXCLUDED.submitted_at",
         )
         .bind(&ov.key.0)
         .bind(kind)
         .bind(&ov.reason)
-        .bind(ov.priority)
         .bind(&ov.actor)
-        .bind(justification)
-        .bind(max_cost)
         .bind(crate::clock::now_rfc3339())
         .execute(&self.pool)
         .await
@@ -114,7 +78,7 @@ impl OverrideStore {
     async fn take(&self, key: &str) -> Result<Option<Override>> {
         let row: Option<PendingRow> = sqlx::query_as(
             "DELETE FROM pending_overrides WHERE key = $1 \
-             RETURNING key, kind, reason, priority, actor, justification, max_cost",
+             RETURNING key, kind, reason, actor",
         )
         .bind(key)
         .fetch_optional(&self.pool)
@@ -236,14 +200,6 @@ async fn apply(db: &Db, key: &str, ov: &Override, records_dispatchers: bool) -> 
             }
             Ok(())
         }
-        OverrideKind::Bump => apply_bump(db, key, ov.priority, ov.reason.as_deref(), actor).await,
-        OverrideKind::ScopeNow {
-            ref justification,
-            max_cost,
-        } => apply_scope_now(db, key, justification, max_cost, actor, requester).await,
-        OverrideKind::Redispatch { ref justification } => {
-            apply_redispatch(db, key, justification, actor, requester).await
-        }
     }
 }
 
@@ -291,174 +247,6 @@ async fn apply_park(db: &Db, key: &str, reason: Option<&str>, actor: Option<&str
     Ok(())
 }
 
-/// A human bump: reweight the priority without touching the lifecycle, and log a same-status
-/// event so the reweight shows up in the audit trail (it used to be invisible outside the row).
-async fn apply_bump(
-    db: &Db,
-    key: &str,
-    priority: Option<i64>,
-    reason: Option<&str>,
-    actor: Option<&str>,
-) -> Result<()> {
-    let Some(priority) = priority else {
-        return Ok(());
-    };
-    let Some(issue) = crate::issues::store::get_issue(db.pool(), key).await? else {
-        return Ok(());
-    };
-    if !crate::issues::store::set_priority(db.pool(), key, priority).await? {
-        return Ok(());
-    }
-    let note = format!(
-        "priority {} -> {}{}",
-        issue.priority,
-        priority,
-        reason.map(|r| format!(": {r}")).unwrap_or_default()
-    );
-    let status = issue.status.as_str();
-    db.events()
-        .append(&Event::now(key, status, status, Some(&note), None).by(actor))
-        .await?;
-    Ok(())
-}
-
-/// A human-triggered ScopeNow: unpark the issue if parked, set status to `new` (if not already),
-/// and stash the justification + max_cost on the issue so `reconcile_new` can detect and honor
-/// the ScopeNow bypass. The reconcile step reads the stashed fields and skips ALL gates.
-async fn apply_scope_now(
-    db: &Db,
-    key: &str,
-    justification: &str,
-    max_cost: Option<f64>,
-    actor: Option<&str>,
-    requester: Option<&str>,
-) -> Result<()> {
-    let Some(issue) = crate::issues::store::get_issue(db.pool(), key).await? else {
-        return Ok(());
-    };
-    // Unpark if parked (human or machine). Unpark restores the pre-park status, but ScopeNow's
-    // contract is a fresh scope from the top — force `new` when the restore landed elsewhere.
-    if issue.status == Status::Parked {
-        crate::issues::transitions::unpark(db.pool(), db.events(), key, Some(justification), actor)
-            .await?;
-        if let Some(unparked) = crate::issues::store::get_issue(db.pool(), key).await?
-            && unparked.status != Status::New
-        {
-            let mut tx = db.pool().begin().await?;
-            if crate::issues::store::claim_issue(&mut *tx, key, unparked.status, Status::New)
-                .await?
-            {
-                let reason = format!("ScopeNow: {justification}");
-                let ev = Event::now(
-                    key,
-                    unparked.status.as_str(),
-                    Status::New.as_str(),
-                    Some(&reason),
-                    None,
-                )
-                .by(actor);
-                crate::event_log::insert(&mut *tx, &ev).await?;
-                tx.commit().await?;
-                db.events().publish(&ev);
-            }
-        }
-    }
-    // Stash the ScopeNow intent on the issue row so reconcile_new can read it.
-    crate::runs::work_pods::set_scope_now(db.pool(), key, justification, max_cost).await?;
-    let status = if issue.status == Status::Parked {
-        "new"
-    } else {
-        issue.status.as_str()
-    };
-    db.events()
-        .append(
-            &Event::now(
-                key,
-                status,
-                status,
-                Some(&format!("ScopeNow: {justification}")),
-                None,
-            )
-            .by(actor),
-        )
-        .await?;
-    if let Some(requester) = requester {
-        request_dispatch(db.pool(), key, requester).await?;
-    }
-    Ok(())
-}
-
-/// A human-triggered redispatch: re-run an already-approved pack. Legal only from a finished run
-/// (`done` kept nothing, `pr-open` landed a draft PR); a live status is declined so we never race an
-/// in-flight run. The approval gate is re-verified against `scopes.approved_at` (never trusted from
-/// the request) — a never-scoped or unapproved issue is declined. On success the issue is routed back
-/// to `awaiting-approval` and the justification stashed, where [`crate::issues::reconcile::reconcile_awaiting`]
-/// re-verifies approval, mints a FRESH run id, and re-dispatches the SAME stored pack through the
-/// normal `dispatch_run` path (caps, ledger, park-on-error, run knobs all apply). The stash exempts
-/// that one dispatch from the autopilot pause and is cleared once the run launches.
-async fn apply_redispatch(
-    db: &Db,
-    key: &str,
-    justification: &str,
-    actor: Option<&str>,
-    requester: Option<&str>,
-) -> Result<()> {
-    let Some(issue) = crate::issues::store::get_issue(db.pool(), key).await? else {
-        return Ok(());
-    };
-    let decline = async |reason: &str| -> Result<()> {
-        db.events()
-            .append(
-                &Event::now(
-                    key,
-                    issue.status.as_str(),
-                    issue.status.as_str(),
-                    Some(reason),
-                    None,
-                )
-                .by(actor),
-            )
-            .await
-    };
-    if !matches!(issue.status, Status::Done | Status::PrOpen) {
-        return decline(&format!(
-            "redispatch declined: not a finished run (status {})",
-            issue.status.as_str()
-        ))
-        .await;
-    }
-    // Re-verify the approval gate rather than trusting the request: a never-scoped or unapproved
-    // pack can never be re-run.
-    let approved = match crate::issues::store::latest_scope_for_issue(db.pool(), key).await? {
-        Some(scope) => scope.is_approved(),
-        None => false,
-    };
-    if !approved {
-        return decline("redispatch declined: no approved pack to re-run").await;
-    }
-    let from = issue.status;
-    let mut tx = db.pool().begin().await?;
-    if crate::issues::store::claim_issue(&mut *tx, key, from, Status::AwaitingApproval).await? {
-        crate::runs::work_pods::set_redispatch(&mut *tx, key, justification).await?;
-        if let Some(requester) = requester {
-            request_dispatch(&mut *tx, key, requester).await?;
-        }
-        let reason = format!("redispatch: {justification}");
-        let ev = Event::now(
-            key,
-            from.as_str(),
-            Status::AwaitingApproval.as_str(),
-            Some(&reason),
-            None,
-        )
-        .by(actor);
-        crate::event_log::insert(&mut *tx, &ev).await?;
-        tx.commit().await?;
-        db.events().publish(&ev);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,7 +290,6 @@ mod tests {
                 key: IssueKey("owner/repo#1".into()),
                 kind: OverrideKind::Cancel,
                 reason: Some("cancelled by wren".into()),
-                priority: None,
                 actor: Some("wren".into()),
             })
             .await?;
@@ -548,37 +335,27 @@ mod tests {
             OverrideKind::Park,
             OverrideKind::Cancel,
             OverrideKind::Unpark,
-            OverrideKind::Bump,
-            OverrideKind::ScopeNow {
-                justification: "customer down".into(),
-                max_cost: Some(12.5),
-            },
-            OverrideKind::Redispatch {
-                justification: "flaky node".into(),
-            },
         ];
         for kind in kinds {
             let ov = Override {
                 key: IssueKey("owner/repo#1".into()),
                 kind,
                 reason: Some("why".into()),
-                priority: Some(3),
                 actor: Some("wren".into()),
             };
             store.stash(ov.clone()).await?;
             assert_eq!(store.take("owner/repo#1").await?, Some(ov));
         }
 
-        let bump = |priority| Override {
+        let park = |reason: &str| Override {
             key: IssueKey("owner/repo#1".into()),
-            kind: OverrideKind::Bump,
-            reason: None,
-            priority: Some(priority),
+            kind: OverrideKind::Park,
+            reason: Some(reason.into()),
             actor: None,
         };
-        store.stash(bump(1)).await?;
-        store.stash(bump(2)).await?;
-        assert_eq!(store.take("owner/repo#1").await?, Some(bump(2)));
+        store.stash(park("first")).await?;
+        store.stash(park("second")).await?;
+        assert_eq!(store.take("owner/repo#1").await?, Some(park("second")));
         assert_eq!(store.take("owner/repo#1").await?, None);
         Ok(())
     }
@@ -593,7 +370,6 @@ mod tests {
                 key: IssueKey("owner/repo#1".into()),
                 kind: OverrideKind::Park,
                 reason: Some("don't touch this".into()),
-                priority: None,
                 actor: None,
             })
             .await?;
@@ -630,7 +406,6 @@ mod tests {
                 key: IssueKey("owner/repo#1".into()),
                 kind: OverrideKind::Park,
                 reason: Some("not worth a run".into()),
-                priority: None,
                 actor: Some("wren".into()),
             })
             .await?;
@@ -639,39 +414,6 @@ mod tests {
 
         let events = db.events().read_for_key("owner/repo#1").await?;
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].actor.as_deref(), Some("wren"));
-        Ok(())
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn bump_override_logs_an_attributed_audit_event(pool: PgPool) -> Result<()> {
-        let (db, _d) = db_with(pool);
-        crate::issues::store::upsert_issue(db.pool(), &issue("owner/repo#1")).await?;
-        let store = OverrideStore::new(db.pool().clone());
-        store
-            .stash(Override {
-                key: IssueKey("owner/repo#1".into()),
-                kind: OverrideKind::Bump,
-                reason: Some("customer escalation".into()),
-                priority: Some(42),
-                actor: Some("wren".into()),
-            })
-            .await?;
-
-        apply_pending(&db, &store, "owner/repo#1", false).await?;
-
-        let got = crate::issues::store::get_issue(db.pool(), "owner/repo#1")
-            .await?
-            .expect("issue");
-        assert_eq!(got.priority, 42);
-        let events = db.events().read_for_key("owner/repo#1").await?;
-        assert_eq!(events.len(), 1, "the reweight lands in the audit trail");
-        assert_eq!(events[0].from, "new");
-        assert_eq!(events[0].to, "new", "a bump is not a lifecycle transition");
-        assert_eq!(
-            events[0].reason.as_deref(),
-            Some("priority 0 -> 42: customer escalation")
-        );
         assert_eq!(events[0].actor.as_deref(), Some("wren"));
         Ok(())
     }
@@ -695,7 +437,6 @@ mod tests {
             key: IssueKey("owner/repo#1".into()),
             kind: OverrideKind::Unpark,
             reason: None,
-            priority: None,
             actor: Some(actor.into()),
         };
         store.stash(unpark("mallory")).await?;
@@ -723,9 +464,8 @@ mod tests {
         store
             .stash(Override {
                 key: IssueKey("owner/repo#1".into()),
-                kind: OverrideKind::Bump,
-                reason: None,
-                priority: Some(5),
+                kind: OverrideKind::Park,
+                reason: Some("hold".into()),
                 actor: Some("carol".into()),
             })
             .await?;
@@ -733,7 +473,7 @@ mod tests {
         assert_eq!(
             requested_by(&db, "owner/repo#1").await.as_deref(),
             Some("user:bob"),
-            "a priority bump causes no dispatch, so it records nobody"
+            "a park causes no dispatch, so it records nobody"
         );
 
         crate::issues::transitions::park_and_purge(
@@ -774,7 +514,6 @@ mod tests {
                 key: IssueKey("owner/repo#1".into()),
                 kind: OverrideKind::Unpark,
                 reason: None,
-                priority: None,
                 actor: Some("bob".into()),
             })
             .await?;
@@ -851,95 +590,6 @@ mod tests {
     }
 
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn a_redispatch_acts_for_whoever_asked_for_it(pool: PgPool) -> Result<()> {
-        let (db, _d) = db_with(pool);
-        seed_finished_with_approval(&db, "owner/repo#1", Status::Done).await?;
-        let store = OverrideStore::new(db.pool().clone());
-        store
-            .stash(Override {
-                key: IssueKey("owner/repo#1".into()),
-                kind: OverrideKind::Redispatch {
-                    justification: "another pass".into(),
-                },
-                reason: None,
-                priority: None,
-                actor: Some("Dana".into()),
-            })
-            .await?;
-        apply_pending(&db, &store, "owner/repo#1", true).await?;
-        assert_eq!(
-            requested_by(&db, "owner/repo#1").await.as_deref(),
-            Some("user:dana")
-        );
-        assert_eq!(
-            stamped_run(&db, "owner/repo#1", "run-again", "user:alice")
-                .await?
-                .as_deref(),
-            Some("user:dana")
-        );
-        Ok(())
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn a_declined_redispatch_records_nobody(pool: PgPool) -> Result<()> {
-        let (db, _d) = db_with(pool);
-        crate::issues::store::upsert_issue(db.pool(), &issue("owner/repo#1")).await?;
-        let store = OverrideStore::new(db.pool().clone());
-        store
-            .stash(Override {
-                key: IssueKey("owner/repo#1".into()),
-                kind: OverrideKind::Redispatch {
-                    justification: "not finished".into(),
-                },
-                reason: None,
-                priority: None,
-                actor: Some("dana".into()),
-            })
-            .await?;
-        apply_pending(&db, &store, "owner/repo#1", true).await?;
-        assert_eq!(requested_by(&db, "owner/repo#1").await, None);
-        Ok(())
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn a_scope_now_acts_for_whoever_asked_for_it(pool: PgPool) -> Result<()> {
-        let (db, _d) = db_with(pool);
-        crate::issues::store::upsert_issue(db.pool(), &issue("owner/repo#1")).await?;
-        crate::issues::transitions::park_and_purge(
-            db.pool(),
-            "owner/repo#1",
-            "waiting",
-            ParkedBy::Human,
-        )
-        .await?;
-        let store = OverrideStore::new(db.pool().clone());
-        store
-            .stash(Override {
-                key: IssueKey("owner/repo#1".into()),
-                kind: OverrideKind::ScopeNow {
-                    justification: "customer escalation".into(),
-                    max_cost: None,
-                },
-                reason: None,
-                priority: None,
-                actor: Some("erin".into()),
-            })
-            .await?;
-        apply_pending(&db, &store, "owner/repo#1", true).await?;
-        assert_eq!(
-            requested_by(&db, "owner/repo#1").await.as_deref(),
-            Some("user:erin")
-        );
-        assert_eq!(
-            stamped_run(&db, "owner/repo#1", "run-scoped", "user:owner")
-                .await?
-                .as_deref(),
-            Some("user:erin")
-        );
-        Ok(())
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
     async fn unpark_override_returns_a_human_park_to_new(pool: PgPool) -> Result<()> {
         let (db, _d) = db_with(pool);
         crate::issues::store::upsert_issue(db.pool(), &issue("owner/repo#1")).await?;
@@ -957,7 +607,6 @@ mod tests {
                 key: IssueKey("owner/repo#1".into()),
                 kind: OverrideKind::Unpark,
                 reason: Some("operator revived it".into()),
-                priority: None,
                 actor: None,
             })
             .await?;
@@ -1086,268 +735,6 @@ mod tests {
             Status::New,
             "a legacy NULL stamp falls back to new"
         );
-        Ok(())
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn bump_override_reweights_priority_without_touching_status(pool: PgPool) -> Result<()> {
-        let (db, _d) = db_with(pool);
-        crate::issues::store::upsert_issue(db.pool(), &issue("owner/repo#1")).await?;
-        assert!(
-            crate::issues::store::claim_issue(
-                db.pool(),
-                "owner/repo#1",
-                Status::New,
-                Status::Scoped
-            )
-            .await?
-        );
-        let store = OverrideStore::new(db.pool().clone());
-        store
-            .stash(Override {
-                key: IssueKey("owner/repo#1".into()),
-                kind: OverrideKind::Bump,
-                reason: None,
-                priority: Some(42),
-                actor: None,
-            })
-            .await?;
-        apply_pending(&db, &store, "owner/repo#1", false).await?;
-
-        let got = crate::issues::store::get_issue(db.pool(), "owner/repo#1")
-            .await?
-            .expect("issue");
-        assert_eq!(got.priority, 42);
-        assert_eq!(
-            got.status,
-            Status::Scoped,
-            "bump leaves the lifecycle alone"
-        );
-        Ok(())
-    }
-
-    /// A ScopeNow on a parked issue whose pre-park status wasn't `new` forces it back to `new`,
-    /// and the forced transition lands in the event history (a silent status flip would leave the
-    /// history naming the wrong status).
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn scope_now_on_a_parked_issue_logs_the_forced_return_to_new(pool: PgPool) -> Result<()> {
-        let (db, _d) = db_with(pool);
-        crate::issues::store::upsert_issue(db.pool(), &issue("owner/repo#1")).await?;
-        crate::issues::store::claim_issue(
-            db.pool(),
-            "owner/repo#1",
-            Status::New,
-            Status::AwaitingApproval,
-        )
-        .await?;
-        crate::issues::transitions::park_and_purge(
-            db.pool(),
-            "owner/repo#1",
-            "wedged",
-            ParkedBy::Machine,
-        )
-        .await?;
-
-        let store = OverrideStore::new(db.pool().clone());
-        store
-            .stash(Override {
-                key: IssueKey("owner/repo#1".into()),
-                kind: OverrideKind::ScopeNow {
-                    justification: "customer escalation".into(),
-                    max_cost: None,
-                },
-                reason: None,
-                priority: None,
-                actor: Some("wren".into()),
-            })
-            .await?;
-        apply_pending(&db, &store, "owner/repo#1", false).await?;
-
-        let got = crate::issues::store::get_issue(db.pool(), "owner/repo#1")
-            .await?
-            .expect("issue");
-        assert_eq!(got.status, Status::New, "forced back to new");
-        assert_eq!(
-            got.scope_now_justification.as_deref(),
-            Some("customer escalation")
-        );
-        let events = db.events().read_for_key("owner/repo#1").await?;
-        let forced = events
-            .iter()
-            .find(|e| e.from == "awaiting-approval" && e.to == "new")
-            .expect("the forced transition is in the history");
-        assert_eq!(
-            forced.reason.as_deref(),
-            Some("ScopeNow: customer escalation")
-        );
-        assert_eq!(forced.actor.as_deref(), Some("wren"));
-        Ok(())
-    }
-
-    /// Seed an issue at a finished status with a recorded, approved scope — the post-run state a
-    /// redispatch acts on. Returns nothing; the issue key + approval gate are the fixture.
-    async fn seed_finished_with_approval(db: &Db, key: &str, from: Status) -> Result<()> {
-        crate::issues::store::upsert_issue(db.pool(), &issue(key)).await?;
-        assert!(crate::issues::store::claim_issue(db.pool(), key, Status::New, from).await?);
-        let scope_id = crate::issues::store::insert_scope(
-            db.pool(),
-            &crate::issues::model::NewScope {
-                issue: key.into(),
-                pack_digest: Some("v1:abc".into()),
-                check_outcome: Some("PASS".into()),
-            },
-        )
-        .await?;
-        sqlx::query(
-            "UPDATE scopes SET approved_by='alice', approved_at='2026-07-02T00:00:00Z' WHERE id=$1",
-        )
-        .bind(scope_id)
-        .execute(db.pool())
-        .await?;
-        Ok(())
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn redispatch_reopens_the_approval_approval_from_done(pool: PgPool) -> Result<()> {
-        let (db, _d) = db_with(pool);
-        seed_finished_with_approval(&db, "owner/repo#1", Status::Done).await?;
-        let store = OverrideStore::new(db.pool().clone());
-        store
-            .stash(Override {
-                key: IssueKey("owner/repo#1".into()),
-                kind: OverrideKind::Redispatch {
-                    justification: "re-run: prior run was degenerate".into(),
-                },
-                reason: Some("re-run: prior run was degenerate".into()),
-                priority: None,
-                actor: Some("wren".into()),
-            })
-            .await?;
-
-        apply_pending(&db, &store, "owner/repo#1", false).await?;
-
-        let got = crate::issues::store::get_issue(db.pool(), "owner/repo#1")
-            .await?
-            .expect("issue");
-        assert_eq!(
-            got.status,
-            Status::AwaitingApproval,
-            "a redispatch routes the finished run back to the approval gate"
-        );
-        assert_eq!(
-            got.redispatch_justification.as_deref(),
-            Some("re-run: prior run was degenerate"),
-            "the one-shot stash is set for the awaiting-approval reconcile"
-        );
-        let events = db.events().read_for_key("owner/repo#1").await?;
-        let last = events.last().expect("redispatch event");
-        assert_eq!(last.from, "done");
-        assert_eq!(last.to, "awaiting-approval");
-        assert_eq!(last.actor.as_deref(), Some("wren"));
-        Ok(())
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn redispatch_reopens_the_approval_from_pr_open(pool: PgPool) -> Result<()> {
-        let (db, _d) = db_with(pool);
-        seed_finished_with_approval(&db, "owner/repo#2", Status::PrOpen).await?;
-        let store = OverrideStore::new(db.pool().clone());
-        store
-            .stash(Override {
-                key: IssueKey("owner/repo#2".into()),
-                kind: OverrideKind::Redispatch {
-                    justification: "another pass".into(),
-                },
-                reason: None,
-                priority: None,
-                actor: None,
-            })
-            .await?;
-
-        apply_pending(&db, &store, "owner/repo#2", false).await?;
-
-        let got = crate::issues::store::get_issue(db.pool(), "owner/repo#2")
-            .await?
-            .expect("issue");
-        assert_eq!(got.status, Status::AwaitingApproval);
-        assert!(got.redispatch_justification.is_some());
-        Ok(())
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn redispatch_declined_when_never_scoped(pool: PgPool) -> Result<()> {
-        let (db, _d) = db_with(pool);
-        crate::issues::store::upsert_issue(db.pool(), &issue("owner/repo#3")).await?;
-        assert!(
-            crate::issues::store::claim_issue(db.pool(), "owner/repo#3", Status::New, Status::Done)
-                .await?
-        );
-        let store = OverrideStore::new(db.pool().clone());
-        store
-            .stash(Override {
-                key: IssueKey("owner/repo#3".into()),
-                kind: OverrideKind::Redispatch {
-                    justification: "no pack exists".into(),
-                },
-                reason: None,
-                priority: None,
-                actor: Some("wren".into()),
-            })
-            .await?;
-
-        apply_pending(&db, &store, "owner/repo#3", false).await?;
-
-        let got = crate::issues::store::get_issue(db.pool(), "owner/repo#3")
-            .await?
-            .expect("issue");
-        assert_eq!(
-            got.status,
-            Status::Done,
-            "a never-scoped issue can't be re-run — it stays put"
-        );
-        assert!(got.redispatch_justification.is_none());
-        let events = db.events().read_for_key("owner/repo#3").await?;
-        let last = events.last().expect("decline event");
-        assert_eq!(last.from, "done");
-        assert_eq!(last.to, "done", "a decline is not a transition");
-        assert!(
-            last.reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("declined")
-        );
-        Ok(())
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn redispatch_declined_from_a_live_status(pool: PgPool) -> Result<()> {
-        let (db, _d) = db_with(pool);
-        // Approved but still running: redispatch must not race the in-flight run.
-        seed_finished_with_approval(&db, "owner/repo#4", Status::Running).await?;
-        let store = OverrideStore::new(db.pool().clone());
-        store
-            .stash(Override {
-                key: IssueKey("owner/repo#4".into()),
-                kind: OverrideKind::Redispatch {
-                    justification: "too eager".into(),
-                },
-                reason: None,
-                priority: None,
-                actor: None,
-            })
-            .await?;
-
-        apply_pending(&db, &store, "owner/repo#4", false).await?;
-
-        let got = crate::issues::store::get_issue(db.pool(), "owner/repo#4")
-            .await?
-            .expect("issue");
-        assert_eq!(
-            got.status,
-            Status::Running,
-            "a live run is never re-dispatched from under itself"
-        );
-        assert!(got.redispatch_justification.is_none());
         Ok(())
     }
 }

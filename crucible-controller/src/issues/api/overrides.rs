@@ -61,7 +61,6 @@ pub(crate) struct OverrideAck {
     key: String,
     action: &'static str,
     reason: Option<String>,
-    priority: Option<i64>,
     actor: Option<String>,
 }
 
@@ -90,7 +89,6 @@ async fn submit_override(
         key: ov.key.0.clone(),
         action,
         reason: ov.reason.clone(),
-        priority: ov.priority,
         actor: ov.actor.clone(),
     };
     state.sink.submit(ov).await?;
@@ -128,7 +126,6 @@ pub(crate) async fn park_issue(
             key: IssueKey(key),
             kind: OverrideKind::Park,
             reason: Some(body.value.reason),
-            priority: None,
             actor: identity.0,
         },
         "park",
@@ -207,7 +204,6 @@ pub(crate) async fn unpark_issue(
             key: IssueKey(key),
             kind: OverrideKind::Unpark,
             reason: body.value.reason,
-            priority: None,
             actor: identity.0,
         },
         "unpark",

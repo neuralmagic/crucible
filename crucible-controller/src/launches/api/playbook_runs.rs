@@ -429,7 +429,6 @@ pub(crate) async fn cancel_playbook_run(
             key: crate::daemon::queue::IssueKey(key.clone()),
             kind: crate::daemon::queue::OverrideKind::Cancel,
             reason: Some(reason.clone()),
-            priority: None,
             actor: identity.0.clone(),
         })
         .await?;

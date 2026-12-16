@@ -961,7 +961,6 @@ mod tests {
                 key: IssueKey(key.into()),
                 kind: OverrideKind::Unpark,
                 reason: None,
-                priority: None,
                 actor: Some("Bob".into()),
             })
             .await

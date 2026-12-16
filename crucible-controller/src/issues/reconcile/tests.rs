@@ -3052,7 +3052,6 @@ async fn a_cancel_parks_the_launch_deletes_its_pod_and_marks_the_run_cancelled(
         key: crate::daemon::queue::IssueKey(key.into()),
         kind: crate::daemon::queue::OverrideKind::Cancel,
         reason: None,
-        priority: None,
         actor: Some("wseaton".into()),
     })
     .await?;

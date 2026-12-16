@@ -416,27 +416,6 @@ pub(crate) async fn unpark_issue(
     Ok(row.map(|r| r.status))
 }
 
-/// Set an issue's scheduling priority (a human bump). Priority is orthogonal to status,
-/// so this touches no lifecycle column — it just re-weights the `ORDER BY tier, priority` pick.
-#[tracing::instrument(name = "db.set_priority", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", key = %key), err)]
-pub(crate) async fn set_priority(
-    ex: impl PgExecutor<'_>,
-    key: &str,
-    priority: i64,
-) -> Result<bool> {
-    let updated_at = crate::clock::now_rfc3339();
-    let res = sqlx::query!(
-        "UPDATE issues SET priority = $1, updated_at = $2 WHERE key = $3",
-        priority,
-        updated_at,
-        key,
-    )
-    .execute(ex)
-    .await
-    .context("set_priority")?;
-    Ok(res.rows_affected() >= 1)
-}
-
 /// Record that `actor` (a login) asked for `key`'s next dispatch, so the run it gets is dispatched
 /// for them; [`crate::runs::store::stamp_dispatcher`] consumes it. A name that is not
 /// login-shaped (a service account, a free-text label) clears any earlier request instead, so that
@@ -522,30 +501,6 @@ pub(crate) mod tests {
             labels: Vec::new(),
             upstream_updated_at: None,
         }
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn upsert_does_not_clobber_human_bumped_priority(pool: PgPool) -> Result<()> {
-        let iss = seed("owner/repo#99", "owner/repo", 0);
-        upsert_issue(&pool, &iss).await?;
-
-        let row = get_issue(&pool, "owner/repo#99").await?.expect("inserted");
-        assert_eq!(row.priority, 0, "initial insert sets priority 0");
-
-        set_priority(&pool, "owner/repo#99", 9).await?;
-        let row = get_issue(&pool, "owner/repo#99").await?.expect("bumped");
-        assert_eq!(row.priority, 9, "human bump took effect");
-
-        let iss_again = seed("owner/repo#99", "owner/repo", 0);
-        upsert_issue(&pool, &iss_again).await?;
-        let row = get_issue(&pool, "owner/repo#99")
-            .await?
-            .expect("re-upserted");
-        assert_eq!(
-            row.priority, 9,
-            "triage re-upsert must NOT clobber the human-bumped priority"
-        );
-        Ok(())
     }
 
     /// The adopt transaction re-reads the registry digest, so a re-register between the

@@ -759,13 +759,11 @@ pub struct BrokerContracts {
     pub names: Vec<String>,
 }
 
-/// The ack every park/unpark/bump/redispatch returns. `actor` is the identity the controller
+/// The ack every park/unpark returns. `actor` is the identity the controller
 /// attributed the change to — the one fact worth echoing back at a human.
 #[derive(Debug, Clone, Deserialize)]
 pub struct OverrideAck {
     pub key: String,
-    #[serde(default)]
-    pub priority: Option<i64>,
     #[serde(default)]
     pub actor: Option<String>,
 }

@@ -217,26 +217,6 @@ pub(crate) async fn get_work_pod(
         .transpose()
 }
 
-/// Stash a ScopeNow override on the issue row so reconcile_new can detect and honor it.
-#[tracing::instrument(name = "db.set_scope_now", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", key = %key), err)]
-pub(crate) async fn set_scope_now(
-    ex: impl PgExecutor<'_>,
-    key: &str,
-    justification: &str,
-    max_cost: Option<f64>,
-) -> Result<()> {
-    sqlx::query!(
-        "UPDATE issues SET scope_now_justification = $1, scope_now_max_cost = $2 WHERE key = $3",
-        justification,
-        max_cost,
-        key,
-    )
-    .execute(ex)
-    .await
-    .context("set_scope_now")?;
-    Ok(())
-}
-
 /// Record (or dedup) a turn upload's pointer (`pod_artifacts`). Content-addressed: a re-POST of
 /// the same (pod, kind) with the same digest is idempotent (`INSERT OR REPLACE` with an identical
 /// row), so the caller can treat the pre-existing digest as the dedup signal. Runtime query (not
@@ -291,25 +271,6 @@ pub(crate) async fn pod_artifact(
         bytes: r.get("bytes"),
         created_at: r.get("created_at"),
     }))
-}
-
-/// Stash a redispatch justification on the issue row so the awaiting-approval reconcile detects the
-/// human-authorized re-run and honors it past the autopilot pause.
-#[tracing::instrument(name = "db.set_redispatch", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", key = %key), err)]
-pub(crate) async fn set_redispatch(
-    ex: impl PgExecutor<'_>,
-    key: &str,
-    justification: &str,
-) -> Result<()> {
-    sqlx::query!(
-        "UPDATE issues SET redispatch_justification = $1 WHERE key = $2",
-        justification,
-        key,
-    )
-    .execute(ex)
-    .await
-    .context("set_redispatch")?;
-    Ok(())
 }
 
 #[cfg(test)]

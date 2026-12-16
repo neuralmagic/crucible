@@ -692,7 +692,6 @@ impl TargetBackend for PlaybookBackend {
                 key: crate::daemon::queue::IssueKey(launch.clone()),
                 kind: crate::daemon::queue::OverrideKind::Cancel,
                 reason: Some(format!("cancelled by its calling run {}", call.parent_run)),
-                priority: None,
                 actor: None,
             })
             .await?;
