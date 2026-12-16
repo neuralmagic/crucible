@@ -15,7 +15,7 @@
 use crate::playbooks::pack_trees::{PACK_COLS, PackRef};
 use anyhow::{Context, Result, ensure};
 use crucible_contract::content_digest;
-use crucible_contract::pack_tree::{PackTree, TreeDigest};
+use crucible_contract::pack_tree::PackTree;
 use futures_util::{Stream, StreamExt};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
@@ -118,15 +118,6 @@ pub struct StoredArtifact {
 pub struct ArtifactPayload {
     pub data: Vec<u8>,
     pub digest: String,
-}
-
-/// One `pack_steering` row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SteeringEntry {
-    pub seq: i64,
-    pub body_md: String,
-    pub author: Option<String>,
-    pub created_at: String,
 }
 
 /// Why [`put_artifact`] refused or failed, split so the ingest approval can map cap violations to 413
@@ -580,14 +571,16 @@ pub fn gunzip_maybe(raw: &[u8]) -> Result<String> {
     }
 }
 
+#[cfg(test)]
 /// What a pack write stored: the content digest of the tarball written to the legacy bytes
 /// column, and the tree it encodes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredPack {
     pub digest: String,
-    pub tree: TreeDigest,
+    pub tree: crucible_contract::pack_tree::TreeDigest,
 }
 
+#[cfg(test)]
 /// Store (or replace) one sanitized issue key's frozen pack: the tree, and its tarball beside it.
 pub(crate) async fn put_pack(
     conn: &mut sqlx::PgConnection,
@@ -656,50 +649,6 @@ pub async fn get_pack(pool: &PgPool, issue_slug: &str) -> Result<Option<PackTree
         .await
         .with_context(|| format!("reading pack {issue_slug}"))
         .map(Some)
-}
-
-/// Append one steering entry for an issue's pack. Returns the assigned seq (1-based).
-pub async fn append_steering(
-    pool: &PgPool,
-    issue_slug: &str,
-    body_md: &str,
-    author: Option<&str>,
-) -> Result<i64> {
-    let row = sqlx::query(
-        r#"INSERT INTO pack_steering (issue_slug, seq, body_md, author, created_at)
-           SELECT $1, COALESCE(MAX(seq), 0) + 1, $2, $3, $4
-           FROM pack_steering WHERE issue_slug = $1
-           RETURNING seq"#,
-    )
-    .bind(issue_slug)
-    .bind(body_md)
-    .bind(author)
-    .bind(crate::clock::now_rfc3339())
-    .fetch_one(pool)
-    .await
-    .context("appending steering")?;
-    Ok(row.get("seq"))
-}
-
-/// Every steering entry for an issue's pack, oldest first.
-pub async fn list_steering(pool: &PgPool, issue_slug: &str) -> Result<Vec<SteeringEntry>> {
-    let rows = sqlx::query(
-        r#"SELECT seq, body_md, author, created_at FROM pack_steering
-           WHERE issue_slug = $1 ORDER BY seq"#,
-    )
-    .bind(issue_slug)
-    .fetch_all(pool)
-    .await
-    .context("listing steering")?;
-    Ok(rows
-        .into_iter()
-        .map(|r| SteeringEntry {
-            seq: r.get("seq"),
-            body_md: r.get("body_md"),
-            author: r.get("author"),
-            created_at: r.get("created_at"),
-        })
-        .collect())
 }
 
 #[cfg(test)]
@@ -1505,34 +1454,5 @@ mod tests {
             Some(second.clone())
         );
         assert_eq!(stored_tree().await, Some(second.digest().to_string()));
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn steering_appends_in_order_per_issue(pool: sqlx::PgPool) {
-        assert!(
-            list_steering(&pool, "owner_repo_7")
-                .await
-                .expect("list")
-                .is_empty()
-        );
-        let s1 = append_steering(&pool, "owner_repo_7", "try the cache", Some("wren"))
-            .await
-            .expect("append");
-        let s2 = append_steering(&pool, "owner_repo_7", "narrower repro", None)
-            .await
-            .expect("append");
-        // A different issue starts its own sequence.
-        let other = append_steering(&pool, "owner_repo_8", "unrelated", None)
-            .await
-            .expect("append");
-        assert_eq!((s1, s2, other), (1, 2, 1));
-
-        let entries = list_steering(&pool, "owner_repo_7").await.expect("list");
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].seq, 1);
-        assert_eq!(entries[0].body_md, "try the cache");
-        assert_eq!(entries[0].author.as_deref(), Some("wren"));
-        assert_eq!(entries[1].seq, 2);
-        assert!(entries[1].author.is_none());
     }
 }

@@ -42,7 +42,7 @@ wire_enum!(SortDir, "sort direction", parse_only, {
 });
 
 /// A filesystem- and slug-safe name for an issue key (`owner/repo#7` → `owner_repo_7`) — the
-/// `pack_tarballs`/`pack_steering` key and the pack PR branch token.
+/// `pack_tarballs` key and the pack PR branch token.
 pub(crate) fn sanitize_key(key: &str) -> String {
     key.replace(['/', '#', ':'], "_")
 }

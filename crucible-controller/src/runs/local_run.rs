@@ -273,7 +273,7 @@ pub(crate) async fn start(
     .await
     .context("joining the local pack write")?
     .context("writing the launch's pack for a local run")?;
-    let inputs = crate::runs::workpod::run_inputs(db, issue_key, &pack).await?;
+    let inputs = crate::runs::workpod::run_inputs(db, issue_key).await?;
     crate::playbooks::packs::write_files(&inputs, &pack)
         .context("writing the run's inputs over its pack")?;
 

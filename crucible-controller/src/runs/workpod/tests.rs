@@ -845,14 +845,11 @@ async fn dispatch_run_creates_and_stamps_both_docs_and_owner_refs_the_cm(
     Ok(())
 }
 
-/// The pack key of a dispatched run's ConfigMap holds exactly the stored tree, and the run's
-/// steering rides beside it as the `STEER.md` the run reads. A pack directory that no longer reads
+/// The pack key of a dispatched run's ConfigMap holds exactly the stored tree. A pack directory that no longer reads
 /// back to the tree it was materialized from is refused before any pod is created.
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn dispatch_delivers_the_stored_tree_with_steering_beside_it(
-    pool: sqlx::PgPool,
-) -> Result<()> {
-    use crucible_contract::pack_tree::{read_tar_gz, walk_dir};
+async fn dispatch_delivers_exactly_the_stored_tree(pool: sqlx::PgPool) -> Result<()> {
+    use crucible_contract::pack_tree::walk_dir;
     let _g = crate::ENV_LOCK.lock().await;
     let tmp = tempfile::tempdir()?;
     let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
@@ -866,10 +863,8 @@ async fn dispatch_delivers_the_stored_tree_with_steering_beside_it(
         deleted: Arc::new(Mutex::new(Vec::new())),
     });
     let dir = crate::testing::fixtures::write_loop_pack(tmp.path());
-    std::fs::write(dir.join("STEER.md"), "frozen guidance\n")?;
     let stored = walk_dir(&dir)?.tree;
     crate::playbooks::packs::store_pack_tree(db.pool(), "owner/repo#7", &dir).await?;
-    crate::runs::blob_store::append_steering(db.pool(), "owner_repo_7", "go left", None).await?;
     let pack = crate::playbooks::packs::materialize_pack(db.pool(), "owner/repo#7")
         .await?
         .expect("stored");
@@ -897,10 +892,7 @@ async fn dispatch_delivers_the_stored_tree_with_steering_beside_it(
         .expect("binary data");
     assert_eq!(
         data.keys().map(String::as_str).collect::<Vec<_>>(),
-        vec![
-            crucible::deploy::RUN_INPUTS_KEY,
-            crucible::deploy::PACK_TARBALL_KEY
-        ]
+        vec![crucible::deploy::PACK_TARBALL_KEY]
     );
     let delivered = &data[crucible::deploy::PACK_TARBALL_KEY].0;
     assert_eq!(
@@ -908,14 +900,6 @@ async fn dispatch_delivers_the_stored_tree_with_steering_beside_it(
         &stored.tarball()?,
         "the stored tree's own tarball"
     );
-    let inputs = read_tar_gz(&data[crucible::deploy::RUN_INPUTS_KEY].0)?.tree;
-    let steer = String::from_utf8(inputs.files()[&"STEER.md".parse()?].clone())?;
-    assert_eq!(inputs.files().len(), 1, "steering is the only input");
-    assert!(
-        steer.starts_with("frozen guidance\n<!-- steer @"),
-        "{steer}"
-    );
-    assert!(steer.ends_with("by control -->\ngo left\n"), "{steer}");
 
     std::fs::write(pack.path().join("stray.txt"), "not stored")?;
     let err = format!(

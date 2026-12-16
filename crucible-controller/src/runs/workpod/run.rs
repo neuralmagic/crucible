@@ -225,13 +225,8 @@ fn render_run_docs_for_cluster(
 /// at.
 pub type RunInputs = BTreeMap<PackFilePath, Vec<u8>>;
 
-/// The per-run inputs a run of `issue_key` receives beside the pack written at `pack_dir`: its
-/// steering, as the `STEER.md` the run reads, and the cursor file of the schedule that fired it.
-pub(crate) async fn run_inputs(db: &Db, issue_key: &str, pack_dir: &Path) -> Result<RunInputs> {
+pub(crate) async fn run_inputs(db: &Db, issue_key: &str) -> Result<RunInputs> {
     let mut inputs = RunInputs::new();
-    if let Some(steer) = crate::playbooks::packs::steer_md(db.pool(), issue_key, pack_dir).await? {
-        inputs.insert(crate::playbooks::packs::STEER_MD.parse()?, steer);
-    }
     if let Some((path, body)) = crate::launches::schedules::ScheduleStore::new(db.clone())
         .cursor_file(issue_key)
         .await?
@@ -558,7 +553,7 @@ fn secrets_refused(db: &Db, reason: String) -> RunAdmission {
 /// session ingest — never by this primitive.
 ///
 /// The pack ConfigMap delivers exactly `pack`'s tree, refused unless it reads back to
-/// `pack`'s digest, with the run's steering and cursor file beside it ([`RunInputs`]).
+/// `pack`'s digest, with the run's cursor file beside it ([`RunInputs`]).
 ///
 /// The cap counts `issues` at `running` (`count_running`, one run per running issue — today's
 /// authoritative concurrent-run count), not the `work_pods` rows: gating on the existing count
@@ -639,7 +634,7 @@ pub(crate) async fn dispatch_run(
         None => None,
     };
 
-    let inputs = run_inputs(db, issue_key, pack.path()).await?;
+    let inputs = run_inputs(db, issue_key).await?;
 
     // Resolve the scope's bindings BEFORE anything is written: a refusal must leave no work-pod
     // row, no Secret, and no pod behind.

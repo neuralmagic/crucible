@@ -1,17 +1,15 @@
 //! Pack storage over Postgres: a frozen scope pack is the stored tree its `pack_tarballs` row
-//! (keyed by the sanitized issue key) names, beside the gzipped tarball older controllers read,
-//! and human steering lives beside it as `pack_steering` rows. Readers that need a working tree
+//! (keyed by the sanitized issue key) names, beside the gzipped tarball older controllers read.
+//! Readers that need a working tree
 //! call [`materialize_pack`], which writes exactly the stored tree into a scratch
 //! [`tempfile::TempDir`]; readers acting for a scope (the approval PR push, `[build]` planning, a
-//! loop run's render) call `materialize_frozen`, which writes the tree the scope froze. A run receives the
-//! steering rows beside that tree as [`steer_md`], in the exact marker-wrapped shape
-//! `crucible/src/control.rs::append_steer` writes. Readers that need one file (`SCOPE.md`) read
+//! loop run's render) call `materialize_frozen`, which writes the tree the scope froze. Readers that
+//! need one file (`SCOPE.md`) read
 //! it alone via [`read_pack_file`].
 
 #![allow(clippy::disallowed_macros)]
 
 use crate::playbooks::pack_trees::EncodedPack;
-use crate::runs::blob_store::StoredPack;
 use anyhow::{Context, Result};
 use crucible::manifest::variant::VariantName;
 use crucible_contract::pack_tree::{
@@ -162,7 +160,12 @@ fn append_dir(
 }
 
 /// Store `pack` as `key`'s durable pack.
-pub(crate) async fn store_pack(pool: &PgPool, key: &str, pack: &Deliverable) -> Result<StoredPack> {
+#[cfg(test)]
+pub(crate) async fn store_pack(
+    pool: &PgPool,
+    key: &str,
+    pack: &Deliverable,
+) -> Result<crate::runs::blob_store::StoredPack> {
     let mut conn = pool.acquire().await.context("pack store connection")?;
     crate::runs::blob_store::put_pack(&mut conn, &crate::model::sanitize_key(key), pack.pack())
         .await
@@ -170,7 +173,12 @@ pub(crate) async fn store_pack(pool: &PgPool, key: &str, pack: &Deliverable) -> 
 
 /// Store the pack in a local directory as `key`'s durable pack, refused when it is not a pack or
 /// is over the delivery budget.
-pub async fn store_pack_tree(pool: &PgPool, key: &str, dir: &Path) -> Result<StoredPack> {
+#[cfg(test)]
+pub(crate) async fn store_pack_tree(
+    pool: &PgPool,
+    key: &str,
+    dir: &Path,
+) -> Result<crate::runs::blob_store::StoredPack> {
     let root = dir.to_path_buf();
     let pack = tokio::task::spawn_blocking(move || deliverable(&root))
         .await
@@ -247,41 +255,6 @@ pub(crate) async fn materialize_pack(pool: &PgPool, key: &str) -> Result<Option<
         .with_context(|| format!("writing the stored pack for {key}"))
         .map(Some)
 }
-
-/// The `STEER.md` a run of `key` receives beside the pack written at `pack_dir`: the pack's own
-/// `STEER.md` with `key`'s steering rows appended, ordered by seq and each stamped with the row's
-/// recorded time, so the same pack and rows always give the same bytes. `None` when `key` has no
-/// steering rows.
-pub(crate) async fn steer_md(pool: &PgPool, key: &str, pack_dir: &Path) -> Result<Option<Vec<u8>>> {
-    let slug = crate::model::sanitize_key(key);
-    let steering = crate::runs::blob_store::list_steering(pool, &slug).await?;
-    if steering.is_empty() {
-        return Ok(None);
-    }
-    let mut out = match tokio::fs::read(pack_dir.join(STEER_MD)).await {
-        Ok(frozen) => frozen,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e).context("reading the pack's STEER.md"),
-    };
-    for s in &steering {
-        let ts: jiff::Timestamp = s
-            .created_at
-            .parse()
-            .with_context(|| format!("parsing steering timestamp {:?}", s.created_at))?;
-        out.extend_from_slice(
-            format!(
-                "<!-- steer @{} by control -->\n{}\n",
-                ts.as_second(),
-                s.body_md.trim()
-            )
-            .as_bytes(),
-        );
-    }
-    Ok(Some(out))
-}
-
-/// The pack-relative path a run reads steering from.
-pub(crate) const STEER_MD: &str = "STEER.md";
 
 /// Why a pack tree could not be read back as text files.
 #[derive(Debug, thiserror::Error)]
@@ -373,68 +346,6 @@ mod tests {
             .expect("store");
         assert_eq!(stored.tree, tree.digest());
         assert_eq!(stored_row().await, expected);
-    }
-
-    /// Steering rows never enter the materialized tree; they are appended onto the pack's own
-    /// `STEER.md` in the copy a run receives beside it, in seq order and the same bytes each time.
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn steering_rows_append_onto_steer_md_beside_the_tree(pool: sqlx::PgPool) {
-        let tree = sample_tree();
-        std::fs::write(tree.path().join("STEER.md"), "frozen guidance\n").unwrap();
-        store_pack_tree(&pool, "owner/repo#7", tree.path())
-            .await
-            .expect("store");
-        let stored = walk_dir(tree.path()).expect("walk").tree;
-        let pack = materialize_pack(&pool, "owner/repo#7")
-            .await
-            .expect("materialize")
-            .expect("stored");
-        assert_eq!(
-            steer_md(&pool, "owner/repo#7", pack.path())
-                .await
-                .expect("steer"),
-            None,
-            "no rows, nothing beside the tree"
-        );
-        crate::runs::blob_store::append_steering(
-            &pool,
-            "owner_repo_7",
-            "hoist the dup check",
-            Some("a"),
-        )
-        .await
-        .expect("append");
-        crate::runs::blob_store::append_steering(&pool, "owner_repo_7", "pick fail-closed", None)
-            .await
-            .expect("append");
-
-        let pack = materialize_pack(&pool, "owner/repo#7")
-            .await
-            .expect("materialize")
-            .expect("stored");
-        assert_eq!(walk_dir(pack.path()).expect("walk").tree, stored);
-        assert_eq!(pack.digest(), &stored.digest());
-        let first = steer_md(&pool, "owner/repo#7", pack.path())
-            .await
-            .expect("steer")
-            .expect("rows");
-        let text = String::from_utf8(first.clone()).expect("text");
-        assert!(text.starts_with("frozen guidance\n"), "{text}");
-        assert_eq!(text.matches("by control -->").count(), 2);
-        let dup = text.find("hoist the dup check").expect("first entry");
-        let fail = text.find("pick fail-closed").expect("second entry");
-        assert!(dup < fail, "seq order preserved");
-
-        let bare = materialize_tree(&PackTree::default()).expect("empty");
-        let second = steer_md(&pool, "owner/repo#7", bare.path())
-            .await
-            .expect("steer")
-            .expect("rows");
-        assert_eq!(
-            [b"frozen guidance\n".as_slice(), &second].concat(),
-            first,
-            "a pack without STEER.md receives the rows alone"
-        );
     }
 
     /// A pack within the budget yields the tarball a run receives; one over it is refused with
