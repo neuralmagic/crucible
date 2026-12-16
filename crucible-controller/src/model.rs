@@ -28,7 +28,7 @@ pub struct LedgerDay {
     pub(crate) total_usd: f64,
 }
 
-/// Ascending or descending — the `dir=` query param paired with [`SortKey`].
+/// Ascending or descending — the `dir=` query param.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, strum::EnumIter)]
 pub enum SortDir {
     Asc,

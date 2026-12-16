@@ -45,32 +45,6 @@ pub struct RunningRun {
     pub(crate) pod: Option<String>,
 }
 
-/// A turn upload's pointer to persist (`pod_artifacts`): the content digest of one artifact a
-/// turn pod uploaded. Pointer only — the bytes live in the artifact chunk tables
-/// ([`crate::runs::blob_store`]).
-#[derive(Debug, Clone, PartialEq)]
-pub struct NewPodArtifact {
-    /// The uploading pod (the `{pod}` path segment).
-    pub(crate) pod: String,
-    /// The artifact-kind wire spelling (`scope-pack` / …), the `{kind}` path segment.
-    pub(crate) kind: String,
-    /// `sha256:<hex>` of the (compressed) bytes — the content address dedup + fold validate on.
-    pub(crate) digest: String,
-    /// The (compressed) size the approval recorded.
-    pub(crate) bytes: i64,
-}
-
-/// One `pod_artifacts` row read back: the upload pointer the fold resolves and validates against
-/// the Tier 1 manifest digest.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PodArtifactRow {
-    pub(crate) pod: String,
-    pub(crate) kind: String,
-    pub(crate) digest: String,
-    pub(crate) bytes: i64,
-    pub(crate) created_at: String,
-}
-
 /// Where a run's engine ran: a controller-owned work pod, or a supervised subprocess on the
 /// controller's own machine (the config-gated local mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

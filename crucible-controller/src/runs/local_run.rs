@@ -587,13 +587,7 @@ async fn controller_env(
     run_id: &str,
     lifetime: std::time::Duration,
 ) -> Result<Vec<(String, String)>> {
-    let token = crate::runs::pod_token::mint(
-        db.pool(),
-        &crate::runs::pod_token::Subject::Run(run_id.to_owned()),
-        None,
-        lifetime,
-    )
-    .await?;
+    let token = crate::runs::pod_token::mint(db.pool(), run_id, None, lifetime).await?;
     Ok(vec![
         (
             crucible_contract::ENV_CONTROLLER_URL.to_string(),

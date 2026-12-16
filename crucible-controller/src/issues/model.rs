@@ -1,10 +1,8 @@
 //! The issue slice's row and query types.
 
 use crate::model::{ParkedBy, Status};
-use crate::wire_enum::wire_enum;
 
 use anyhow::{Context, Result};
-use crucible_contract::Tier;
 
 /// The source an issue came from, persisted via `issues.input_kind` plus the existing
 /// `key`/`repo` columns. `Unknown` is the inert fallback for a tag this binary doesn't
@@ -134,30 +132,6 @@ fn split_playbook_key(key: &str) -> Option<(String, String)> {
     Some((playbook.to_string(), launch.to_string()))
 }
 
-/// The `upstream=` filter: an issue's current state on GitHub, derived from the retired shape —
-/// a closed upstream issue is always `(parked, machine, "upstream closed")` here, and untracked
-/// closed issues never get a row at all, so the park shape is the full closed set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIter)]
-pub enum UpstreamState {
-    Open,
-    Closed,
-}
-
-/// Which `new` issues a bulk force-re-rank clears the rank cache for
-/// (`POST /api/issues/rerank`). Scoped to `status = 'new'` rows because the reconcile sweep only
-/// ranks at the `new` stage — clearing anything else would be a silent no-op.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RerankScope {
-    /// Every `new` issue, ranked or not (a ranker model/prompt change invalidates everything).
-    All,
-    /// Every `new` issue whose standing verdict is this tier.
-    Tier(Tier),
-    /// Every `new` issue with no verdict at all (`tier IS NULL` — earlier rank attempts failed).
-    Unranked,
-}
-
-impl RerankScope {}
-
 /// One `issues` row, decoded into strong types (`status`, `parked_by`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Issue {
@@ -282,13 +256,7 @@ pub struct Scope {
     pub tree_digest: Option<crucible_contract::pack_tree::TreeDigest>,
 }
 
-impl Scope {
-    /// The approval is open when a human has recorded an approval. Until then a
-    /// `scoped`/`awaiting-approval` row waits — reconcile never launches an unapproved pack.
-    pub fn is_approved(&self) -> bool {
-        self.approved_at.is_some()
-    }
-}
+impl Scope {}
 
 /// A surviving pack to record after a scope proposal passed check + selftest ([`crate::issues::reconcile`]).
 #[derive(Debug, Clone)]
@@ -297,39 +265,6 @@ pub struct NewScope {
     pub pack_digest: Option<String>,
     pub check_outcome: Option<String>,
 }
-
-/// The columns the issues table can be sorted by (the `/`  and `/api/issues` `sort=` param).
-/// A closed enum, not a raw string, so [`crate::issues::store::list_issues_filtered`] can whitelist
-/// the ORDER BY column instead of interpolating user input into SQL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, strum::EnumIter)]
-pub enum SortKey {
-    #[default]
-    Updated,
-    /// Upstream activity time (`upstream_updated_at`) — GitHub's clock, not ours.
-    Upstream,
-    Tier,
-    Priority,
-    Title,
-}
-
-/// The filterable input-kind discriminants for [`IssueQuery`]: deserialized from the `?kind=` value
-/// and matched against the stored `input_kind` tag. Non-exhaustive so a new [`InputKind`] arm
-/// becomes a filter option by adding it here deliberately, not by silently accepting a stray string.
-/// `Unknown` isn't offered — it has no stable tag to filter on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-#[non_exhaustive]
-pub enum IssueKind {
-    #[serde(rename = "github")]
-    GitHub,
-    #[serde(rename = "scenario")]
-    Scenario,
-    #[serde(rename = "jira")]
-    Jira,
-    #[serde(rename = "playbook")]
-    Playbook,
-}
-
-impl IssueKind {}
 
 /// `owner/repo#N` -> `(owner/repo, N)`, the `scope.rs` `parse_issue` sibling for a key already
 /// known to be well-formed (every issue in the DB entered through triage's own upsert).
@@ -342,20 +277,6 @@ pub(crate) fn split_issue_key(key: &str) -> Result<(String, u64)> {
         .with_context(|| format!("issue key number isn't an integer: {key:?}"))?;
     Ok((repo.to_string(), number))
 }
-
-wire_enum!(UpstreamState, "upstream state", parse_only, {
-    UpstreamState::Open => "open",
-    UpstreamState::Closed => "closed",
-});
-
-// The `sort=` query param.
-wire_enum!(SortKey, "sort key", parse_only, {
-    SortKey::Updated => "updated",
-    SortKey::Upstream => "upstream",
-    SortKey::Tier => "tier",
-    SortKey::Priority => "priority",
-    SortKey::Title => "title",
-});
 
 #[cfg(test)]
 mod tests {

@@ -808,7 +808,7 @@ async fn ingest_completion_takes_the_uploaded_run_session(pool: PgPool) -> Resul
     seed_running_pod_run(&db, "owner/repo#43", "run-43", "crucible-run-43").await?;
     let token = crate::runs::pod_token::mint(
         db.pool(),
-        &crate::runs::pod_token::Subject::Run("run-43".to_string()),
+        "run-43",
         None,
         std::time::Duration::from_secs(3600),
     )

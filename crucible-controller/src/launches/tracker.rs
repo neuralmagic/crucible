@@ -10,27 +10,6 @@ use crate::wire_enum::wire_enum;
 use anyhow::Result;
 use std::collections::BTreeMap;
 
-/// One upstream issue, normalized. `body` is plain text — impls that only get rich text must
-/// down-convert. Anything outside the common fields rides in `extra_fields` so the mapping is
-/// lossless without per-tracker types.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrackerIssue {
-    /// Tracker-local id (`PROJ-123`, `owner/repo#42`).
-    pub(crate) id: String,
-    pub(crate) title: String,
-    pub(crate) body: Option<String>,
-    pub(crate) labels: Vec<String>,
-    /// Human-facing link to the issue.
-    pub(crate) url: String,
-    /// Last-modified timestamp in the tracker's native string form; feeds the search watermark.
-    pub(crate) updated_at: String,
-    /// `false` once closed/resolved upstream.
-    pub(crate) open: bool,
-    /// Tracker-specific fields the common shape has no slot for (issue type, priority, epic link,
-    /// …), keyed by the tracker's own field names.
-    pub(crate) extra_fields: BTreeMap<String, serde_json::Value>,
-}
-
 /// A search hit: enough to decide "changed since last sweep", hydrated lazily via a full issue
 /// fetch.
 #[derive(Debug, Clone, PartialEq, Eq)]

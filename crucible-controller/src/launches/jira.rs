@@ -59,25 +59,6 @@ impl JiraConfig {
     }
 }
 
-/// A validated Jira issue identity: a site label + a `PROJ-N` issue key split into its project and
-/// number. Constructing one guarantees the key parses, so the stored `jira:{site}:{PROJ-N}` key
-/// round-trips cleanly through [`crate::issues::model::InputKind::from_parts`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JiraRef {
-    site: String,
-    project: String,
-    number: u64,
-}
-
-impl JiraRef {}
-
-/// The fetched issue content the adopt path stores: the loop only ever sees these two strings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JiraIssue {
-    pub(crate) title: String,
-    pub(crate) body: String,
-}
-
 /// Search pages per sweep runaway guard (a page is [`SEARCH_PAGE_SIZE`] issues).
 const MAX_SEARCH_PAGES: usize = 50;
 const SEARCH_PAGE_SIZE: u32 = 100;

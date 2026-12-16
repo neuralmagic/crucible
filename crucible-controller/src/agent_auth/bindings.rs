@@ -774,8 +774,8 @@ mod tests {
         (router(state), directory)
     }
 
-    async fn token(pool: &PgPool, subject: crate::runs::pod_token::Subject) -> String {
-        crate::runs::pod_token::mint(pool, &subject, None, std::time::Duration::from_secs(600))
+    async fn token(pool: &PgPool, run_id: &str) -> String {
+        crate::runs::pod_token::mint(pool, run_id, None, std::time::Duration::from_secs(600))
             .await
             .unwrap()
     }
@@ -800,13 +800,11 @@ mod tests {
 
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
     async fn the_route_binds_under_the_name_the_cluster_gives_for_the_runs_own_token(pool: PgPool) {
-        use crate::runs::pod_token::Subject;
         running_run(&pool, "crucible-run-a", "run-a", Some("user:alice")).await;
         running_run(&pool, "crucible-run-b", "run-b", Some("user:alice")).await;
         let body = serde_json::to_string(&wire("sbx-1", Some("/sandbox/repo"))).unwrap();
-        let a_token = token(&pool, Subject::Run("run-a".into())).await;
-        let b_token = token(&pool, Subject::Run("run-b".into())).await;
-        let turn_token = token(&pool, Subject::Turn("crucible-run-a".into())).await;
+        let a_token = token(&pool, "run-a").await;
+        let b_token = token(&pool, "run-b").await;
 
         let (app_a, a_directory) = app(pool.clone(), PROFILE, &[("crucible-run-a", "sbx-1")]).await;
         for (presented, status) in [
@@ -814,7 +812,6 @@ mod tests {
             (Some("cr_notapodtoken"), StatusCode::UNAUTHORIZED),
             (Some("crr_unknown_secret"), StatusCode::UNAUTHORIZED),
             (Some(b_token.as_str()), StatusCode::FORBIDDEN),
-            (Some(turn_token.as_str()), StatusCode::FORBIDDEN),
         ] {
             let (got, text) = post(app_a.clone(), presented, "run-a", &body).await;
             assert_eq!(got, status, "{presented:?}: {text}");
@@ -892,7 +889,7 @@ mod tests {
         running_run(&pool, "crucible-run-a", "run-a", Some("user:alice")).await;
         let unplaced = PROFILE.replace("sandbox_namespace = \"sandboxes\"\n", "");
         let (app, _) = app(pool.clone(), &unplaced, &[("crucible-run-a", "sbx-1")]).await;
-        let a_token = token(&pool, crate::runs::pod_token::Subject::Run("run-a".into())).await;
+        let a_token = token(&pool, "run-a").await;
         let body = serde_json::to_string(&wire("sbx-1", None)).unwrap();
         let (status, text) = post(app, Some(&a_token), "run-a", &body).await;
         assert_eq!(status, StatusCode::CONFLICT, "{text}");

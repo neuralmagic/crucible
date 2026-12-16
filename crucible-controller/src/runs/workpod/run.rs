@@ -896,7 +896,7 @@ pub(crate) async fn dispatch_run(
         let lifetime = crate::runs::completion::run_pod_deadline(db, cfg, issue_key, Default::default()).await?;
         let token = crate::runs::pod_token::mint(
             db.pool(),
-            &crate::runs::pod_token::Subject::Run(run_id.to_string()),
+            run_id,
             reads_run,
             lifetime,
         )
@@ -1096,12 +1096,7 @@ pub(crate) async fn dispatch_run(
                     "a failed launch left its gateway; the gateway sweep removes it"
                 );
             }
-            if let Err(revoke) = crate::runs::pod_token::revoke(
-                db.pool(),
-                &crate::runs::pod_token::Subject::Run(run_id.to_string()),
-            )
-            .await
-            {
+            if let Err(revoke) = crate::runs::pod_token::revoke(db.pool(), run_id).await {
                 tracing::warn!(
                     error = format!("{revoke:#}"),
                     run_id,

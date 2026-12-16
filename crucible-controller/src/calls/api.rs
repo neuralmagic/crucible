@@ -953,14 +953,9 @@ mod tests {
     }
 
     async fn mint_token(pool: &PgPool, run: &str) -> String {
-        crate::runs::pod_token::mint(
-            pool,
-            &crate::runs::pod_token::Subject::Run(run.to_string()),
-            None,
-            std::time::Duration::from_secs(3600),
-        )
-        .await
-        .expect("token")
+        crate::runs::pod_token::mint(pool, run, None, std::time::Duration::from_secs(3600))
+            .await
+            .expect("token")
     }
 
     fn post(path: &str, token: &str, body: &DispatchRequest) -> Request<Body> {

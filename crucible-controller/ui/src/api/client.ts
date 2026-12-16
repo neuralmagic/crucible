@@ -126,14 +126,3 @@ export async function fetchFlowEnriched(
   return { ok: false, status: res.status, error };
 }
 
-/// Fetch the latest scope turn's preserved agent transcript (session NDJSON) for an issue, or
-/// `null` when none was recorded (404 — a pre-transcript scope, or a turn that never streamed).
-/// Same honest plain-text model as fetchArtifact: the endpoint serves NDJSON, not a JSON schema.
-export async function fetchScopeTranscript(issueKey: string): Promise<string | null> {
-  const res = await rawFetch(`/api/issues/${encodeURIComponent(issueKey)}/scope-transcript`);
-  if (res.status === 404) return null;
-  if (!res.ok) {
-    throw new Error(`scope transcript: ${res.status} ${res.statusText}`);
-  }
-  return res.text();
-}

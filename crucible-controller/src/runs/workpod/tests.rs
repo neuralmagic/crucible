@@ -1516,10 +1516,7 @@ async fn dispatch_run_mints_the_run_token_into_its_secret(pool: sqlx::PgPool) ->
     let grant = crate::runs::pod_token::verify(db.pool(), &token)
         .await
         .expect("a live token");
-    assert_eq!(
-        grant.subject,
-        crate::runs::pod_token::Subject::Run("playbook_survey_0199c0de-43".to_string())
-    );
+    assert_eq!(grant.run_id, "playbook_survey_0199c0de-43");
     assert_eq!(
         grant.reads_run.as_deref(),
         Some("playbook_survey_0199c0de-42")

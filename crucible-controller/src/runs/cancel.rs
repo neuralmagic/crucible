@@ -88,11 +88,7 @@ pub async fn cancel_runs(
             .await?;
         }
         crate::runs::store::set_run_status(db.pool(), &run_id, "cancelled").await?;
-        crate::runs::pod_token::revoke(
-            db.pool(),
-            &crate::runs::pod_token::Subject::Run(run_id.clone()),
-        )
-        .await?;
+        crate::runs::pod_token::revoke(db.pool(), &run_id).await?;
         tracing::info!(issue_key = %key, run_id = %run_id, pod_name = %pod, cluster = %cluster, "cancel: deleted the run's pod");
         cancelled += 1;
     }

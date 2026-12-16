@@ -7909,13 +7909,9 @@ async fn an_instance_whose_key_holds_a_slash_uploads_lists_and_serves_its_eviden
     slash_instance_run(&db, "run-local", None).await?;
     let app = human_app_over(db, pool.clone(), dir.path()).await;
 
-    let token = crate::runs::pod_token::mint(
-        &pool,
-        &crate::runs::pod_token::Subject::Run("run-pod".to_string()),
-        None,
-        std::time::Duration::from_secs(3600),
-    )
-    .await?;
+    let token =
+        crate::runs::pod_token::mint(&pool, "run-pod", None, std::time::Duration::from_secs(3600))
+            .await?;
     let upload = HttpRequest::put("/api/evidence/runs/run-pod/run-files")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .body(Body::from(run_files_bundle(&[(

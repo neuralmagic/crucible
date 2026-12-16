@@ -1,6 +1,5 @@
 //! Payload storage (migration `0004_shared_state.sql`): artifact bodies, pack tarballs, steering
-//! appends, and the autopilot flag. This module owns the bytes; the existing `pod_artifacts`
-//! pointer rows stay where they are.
+//! appends, and the autopilot flag.
 //!
 //! An artifact's `artifacts` row is always in Postgres. Its bytes are ordered gzipped chunks in
 //! `artifact_chunks`, or, when the [`BlobStore`] has an [`ObjectStore`], one object named by the
