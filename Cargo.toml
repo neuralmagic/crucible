@@ -89,3 +89,7 @@ split-debuginfo = "off"
 
 [profile.release]
 opt-level = 2
+
+[profile.model]
+inherits = "test"
+opt-level = 2

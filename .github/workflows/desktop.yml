@@ -54,7 +54,16 @@ jobs:
     timeout-minutes: 5
     outputs:
       package: ${{ steps.pick.outputs.package }}
+      trusted: ${{ steps.trust.outputs.trusted }}
     steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions
+
+      - id: trust
+        uses: ./.github/actions/trust
+
       - id: pick
         env:
           GH_TOKEN: ${{ github.token }}
@@ -74,6 +83,9 @@ jobs:
 
   check:
     runs-on: macos-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -85,7 +97,11 @@ jobs:
         with:
           rustflags: ""
           components: rustfmt, clippy
+          cache: ${{ github.event.pull_request.head.repo.fork == true }}
           cache-workspaces: crucible-desktop -> target
+
+      - if: github.event.pull_request.head.repo.fork != true
+        uses: ./.github/actions/sccache-oidc
 
       # Rune at its pinned revision plus the patches the app carries, into vendor/rune.
       - name: Rune
@@ -119,22 +135,15 @@ jobs:
       - name: stack example
         run: cargo test --locked --manifest-path examples/stack/ui/stack/Cargo.toml --target-dir target/view-plugins
 
-      # The browser build: the library, and the crux client under it, linted for wasm32.
-      - name: web
-        env:
-          RUSTFLAGS: ""
-        run: |
-          rustup target add wasm32-unknown-unknown
-          cargo clippy -p crux --no-default-features --locked --target wasm32-unknown-unknown -- -D warnings
-          cd crucible-desktop
-          cargo clippy --lib --locked --target wasm32-unknown-unknown -- -D warnings
-
   # The release bundle, built the way the release workflow builds it, so a change that breaks the
   # bundle fails here rather than on a tag.
   bundle:
     needs: changes
     if: needs.changes.outputs.package == 'true'
     runs-on: macos-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -145,9 +154,13 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
         with:
           rustflags: ""
+          cache: ${{ github.event.pull_request.head.repo.fork == true }}
           cache-workspaces: |
             . -> target
             crucible-desktop -> target
+
+      - if: github.event.pull_request.head.repo.fork != true
+        uses: ./.github/actions/sccache-oidc
 
       - name: Rune
         run: sh crucible-desktop/rune-patches.sh
@@ -194,13 +207,15 @@ jobs:
           retention-days: 14
 
   # The app on Fedora: clippy, the tests (the instance hand-off on a session bus), a headless
-  # render through Mesa's software Vulkan, and the RPM, installed and started.
+  # render through Mesa's software Vulkan, the wasm32 lint, and the RPM, installed and started.
+  # Trusted runs take the org's Fedora runners with sccache; the rest a hosted Fedora container.
   linux:
     needs: changes
-    runs-on: ubuntu-latest
-    container: registry.fedoraproject.org/fedora:45
+    runs-on: ${{ needs.changes.outputs.trusted == 'true' && fromJSON('["self-hosted", "beefy", "rust"]') || 'ubuntu-latest' }}
+    container: ${{ needs.changes.outputs.trusted != 'true' && 'registry.fedoraproject.org/fedora:45' || '' }}
     steps:
       - name: git
+        if: runner.environment == 'github-hosted'
         run: dnf -y install git
 
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -208,15 +223,34 @@ jobs:
           persist-credentials: false
 
       - name: Fedora packages
-        run: sh crucible-desktop/linux/deps.sh
+        run: |
+          if [ "$(id -u)" = 0 ]; then
+            sh crucible-desktop/linux/deps.sh
+          else
+            sudo sh crucible-desktop/linux/deps.sh
+          fi
 
       - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
         with:
           components: clippy
+          target: wasm32-unknown-unknown
           rustflags: ""
+          cache: ${{ runner.environment == 'github-hosted' }}
           cache-workspaces: |
             . -> target
             crucible-desktop -> target
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Enable sccache + mold
+        if: runner.environment == 'self-hosted'
+        run: |
+          {
+            echo "SCCACHE_BUCKET=llm-d-sccache-783952637884"
+            echo "SCCACHE_REGION=us-east-1"
+            echo "SCCACHE_S3_KEY_PREFIX=crucible"
+            echo "RUSTC_WRAPPER=sccache"
+            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold"
+          } >> "$GITHUB_ENV"
 
       - name: Rune
         run: sh crucible-desktop/rune-patches.sh
@@ -245,6 +279,15 @@ jobs:
           cargo run --locked -- --scene local --snap /tmp/local.png --size 1120x720
           test -s /tmp/local.png
 
+      # The browser build: the library, and the crux client under it, linted for wasm32.
+      - name: web
+        env:
+          RUSTFLAGS: ""
+        run: |
+          cargo clippy -p crux --no-default-features --locked --target wasm32-unknown-unknown -- -D warnings
+          cd crucible-desktop
+          cargo clippy --lib --locked --target wasm32-unknown-unknown -- -D warnings
+
       - name: RPM
         if: needs.changes.outputs.package == 'true'
         env:
@@ -254,7 +297,11 @@ jobs:
           cargo build --release --locked -p crucible-lsp
           ( cd crucible-desktop && cargo build --release --locked )
           sh crucible-desktop/linux-bundle.sh
-          dnf -y install crucible-desktop/target/linux/*.rpm
+          if [ "$(id -u)" = 0 ]; then
+            dnf -y install crucible-desktop/target/linux/*.rpm
+          else
+            sudo dnf -y install crucible-desktop/target/linux/*.rpm
+          fi
           code=0
           crucible-playbooks --keep </dev/null || code=$?
           test "$code" -eq 2
