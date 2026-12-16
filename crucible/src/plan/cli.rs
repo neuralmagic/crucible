@@ -576,7 +576,7 @@ config:
     })
 }
 
-#[cfg(any(feature = "autoresearch", test))]
+#[cfg(test)]
 /// Render a validated graph to PNG.
 pub fn render_png_to(
     plan: &ValidPlan,

@@ -101,19 +101,6 @@ fn pack_pr_token() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// The pack-PR credential: an App installation token when the deploy configured one
-/// (`cfg.github_app`, from the `CONTROLLER_GITHUB_APP_*` env vars — the durable path, since the
-/// org's token policy forbids long-lived PATs), else the [`pack_pr_token`] env chain. A configured
-/// App that fails to mint is an error, never a silent PAT fallback — the retry re-drives it.
-/// Installation tokens are documented to work both as the `x-access-token` git password and as
-/// `GH_TOKEN` for `gh`, so one credential serves both halves of [`open_pack_pr`].
-#[cfg(feature = "autoresearch")]
-pub(crate) async fn resolve_pack_pr_token(
-    cfg: &crate::config::ControllerCfg,
-) -> Result<Option<String>> {
-    resolve_pack_pr_token_for(cfg.github_app.as_ref()).await
-}
-
 /// [`resolve_pack_pr_token`] against the App source alone, for callers that hold the source rather
 /// than the whole parsed config.
 pub(crate) async fn resolve_pack_pr_token_for(
@@ -431,68 +418,6 @@ mod tests {
             std::env::remove_var("CRUCIBLE_BIN");
         }
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// The pack-PR credential preference order: a configured GitHub App wins over a set PAT
-    /// (minting through a wiremock exchange, never the real GitHub); no App ⇒ the env chain.
-    #[cfg(feature = "autoresearch")]
-    #[tokio::test]
-    async fn resolve_pack_pr_token_prefers_the_app_over_the_pat_chain() -> Result<()> {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let _g = crate::ENV_LOCK.lock().await;
-        let vars = ["AUTORESEARCH_PR_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"];
-        let prior: Vec<_> = vars.iter().map(std::env::var_os).collect();
-        unsafe {
-            std::env::set_var("AUTORESEARCH_PR_TOKEN", "pat-chain-token");
-        }
-        unsafe {
-            std::env::remove_var("GITHUB_TOKEN");
-        }
-        unsafe {
-            std::env::remove_var("GH_TOKEN");
-        }
-
-        // No App threaded → the PAT chain answers.
-        let mut cfg = crate::testing::cfg_from_args(["ctl"]);
-        assert_eq!(
-            resolve_pack_pr_token(&cfg).await?.as_deref(),
-            Some("pat-chain-token")
-        );
-
-        // App threaded → the installation token wins even with the PAT still set.
-        let server = MockServer::start().await;
-        let expires = jiff::Timestamp::from_second(jiff::Timestamp::now().as_second() + 3600)?;
-        Mock::given(method("POST"))
-            .and(path("/app/installations/7/access_tokens"))
-            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
-                "token": "ghs_app_token",
-                "expires_at": expires.to_string(),
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let dir = tempfile::tempdir()?;
-        let key = crate::secrets::github_app::testkey::write_test_key(dir.path());
-        cfg.github_app = Some(crate::secrets::github_app::GithubAppTokenSource::new(
-            "4210340",
-            "7",
-            key,
-            server.uri(),
-        ));
-        assert_eq!(
-            resolve_pack_pr_token(&cfg).await?.as_deref(),
-            Some("ghs_app_token")
-        );
-
-        for (v, p) in vars.iter().zip(prior) {
-            match p {
-                Some(val) => unsafe { std::env::set_var(v, val) },
-                None => unsafe { std::env::remove_var(v) },
-            }
-        }
-        Ok(())
     }
 
     fn run_git(args: &[&str]) -> Result<()> {

@@ -28,21 +28,6 @@ pub fn write_exec(path: &std::path::Path, body: &str) {
     );
 }
 
-/// A `ControllerCfg` for tests that drive the daemon against a temp state dir and a fresh test
-/// ledger, every field set explicitly rather than taken from the clap defaults.
-#[cfg(all(test, feature = "autoresearch"))]
-pub(crate) fn controller_cfg(
-    state_dir: &std::path::Path,
-    repos: Vec<String>,
-) -> crate::config::ControllerCfg {
-    crate::config::ControllerCfg {
-        db: crate::test_ledger_url(),
-        evidence_bucket: None,
-        repos,
-        ..cfg_with(state_dir)
-    }
-}
-
 /// A `ControllerCfg` parsed from `args` the way the binary parses its command line: clap defaults
 /// and `CONTROLLER_*` env vars apply. `args[0]` is the program name.
 #[cfg(test)]
@@ -124,9 +109,7 @@ pub(crate) fn cfg_with(state_dir: &std::path::Path) -> crate::config::Controller
         operator_groups: vec![],
         publishers: vec![],
         session_secure_cookies: true,
-        #[cfg(feature = "autoresearch")]
-        autopilot: None,
-        autoresearch: cfg!(feature = "autoresearch"),
+        autoresearch: false,
         overrides_configmap: "crucible-controller-overrides".to_string(),
         overrides_namespace: None,
         overrides: None,

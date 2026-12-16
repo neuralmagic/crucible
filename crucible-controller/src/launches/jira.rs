@@ -13,8 +13,6 @@
 #![allow(clippy::disallowed_macros)]
 
 use crate::daemon::queue::BoxFuture;
-#[cfg(feature = "autoresearch")]
-use crate::launches::tracker::TrackerIssue;
 use crate::launches::tracker::{
     EmittedKind, IssueEmitter, NewTrackerIssue, TrackerHit, TrackerKind, TrackerQueryError,
 };
@@ -59,34 +57,6 @@ impl JiraConfig {
             api_token,
         })
     }
-
-    /// The site label for the stored key (`jira:{site}:{PROJ-N}`), derived from the base URL's host:
-    /// the first DNS label of `example.atlassian.net` is `example`. Falls back to the whole host, then
-    /// to `jira`, so the key is always well-formed even for an unusual base URL. Callers may override
-    /// this with an explicit site on the adopt request.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn site_label(&self) -> String {
-        let after_scheme = self
-            .base_url
-            .split_once("://")
-            .map(|(_, rest)| rest)
-            .unwrap_or(&self.base_url);
-        let host = after_scheme
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .split(':') // drop any :port
-            .next()
-            .unwrap_or("");
-        let first_label = host.split('.').next().unwrap_or("");
-        if !first_label.is_empty() {
-            first_label.to_string()
-        } else if !host.is_empty() {
-            host.to_string()
-        } else {
-            "jira".to_string()
-        }
-    }
 }
 
 /// A validated Jira issue identity: a site label + a `PROJ-N` issue key split into its project and
@@ -99,69 +69,13 @@ pub struct JiraRef {
     number: u64,
 }
 
-impl JiraRef {
-    /// Parse from a site label and a raw `PROJ-N` issue key (case preserved). `Err` on a blank site
-    /// or a key that isn't `PROJECT-<number>` — the caller turns that into a 422, not an `Unknown`
-    /// row (adoption is human-driven, so a malformed key is a request error worth reporting).
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn parse(site: &str, issue_key: &str) -> Result<Self> {
-        let site = site.trim();
-        if site.is_empty() {
-            bail!("site must be non-empty");
-        }
-        if site.contains(':') {
-            bail!("site must not contain a colon");
-        }
-        let issue_key = issue_key.trim();
-        let (project, num) = issue_key
-            .rsplit_once('-')
-            .with_context(|| format!("issue key `{issue_key}` is not PROJECT-NUMBER"))?;
-        if project.is_empty() {
-            bail!("issue key `{issue_key}` has an empty project");
-        }
-        let number: u64 = num
-            .parse()
-            .with_context(|| format!("issue key `{issue_key}` has a non-numeric issue number"))?;
-        Ok(Self {
-            site: site.to_string(),
-            project: project.to_string(),
-            number,
-        })
-    }
-
-    /// The `PROJ-N` issue key as Jira's REST API and `/browse/` URLs expect it.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn issue_key(&self) -> String {
-        format!("{}-{}", self.project, self.number)
-    }
-
-    /// The stored `issues.key` for this ref — the `jira:{site}:{PROJ-N}` form
-    /// [`crate::issues::model::InputKind::from_parts`] decodes back into `InputKind::Jira`.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn storage_key(&self) -> String {
-        format!("jira:{}:{}", self.site, self.issue_key())
-    }
-}
+impl JiraRef {}
 
 /// The fetched issue content the adopt path stores: the loop only ever sees these two strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JiraIssue {
     pub(crate) title: String,
     pub(crate) body: String,
-}
-
-/// Fetch one Jira issue's title + body by key. Takes the creds explicitly (no env reads), so a test
-/// can point `cfg.base_url` at a local listener without racing process-global env. The issue key is
-/// logged (it's not sensitive); the body never is.
-#[cfg(feature = "autoresearch")]
-#[tracing::instrument(name = "jira.fetch_issue", skip(cfg), fields(otel.kind = "client", peer.service = "jira", issue = %jira_ref.issue_key()), err)]
-pub(crate) async fn fetch_jira_issue(cfg: &JiraConfig, jira_ref: &JiraRef) -> Result<JiraIssue> {
-    let tracker = JiraTracker::new(cfg.clone())?;
-    let issue = tracker.fetch(&jira_ref.issue_key()).await?;
-    Ok(JiraIssue {
-        title: issue.title,
-        body: issue.body.unwrap_or_default(),
-    })
 }
 
 /// Search pages per sweep runaway guard (a page is [`SEARCH_PAGE_SIZE`] issues).
@@ -179,14 +93,6 @@ const WATERMARK_SLACK_HOURS: i64 = 24;
 pub struct JiraTracker {
     cfg: JiraConfig,
     client: reqwest::Client,
-}
-
-/// The full api/2 issue payload: known fields are pulled out by name, the rest becomes
-/// [`TrackerIssue::extra_fields`].
-#[cfg(feature = "autoresearch")]
-#[derive(serde::Deserialize)]
-struct RawFullIssue {
-    fields: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(serde::Deserialize)]
@@ -266,63 +172,6 @@ impl JiraTracker {
             .get(url)
             .basic_auth(&self.cfg.email, Some(&self.cfg.api_token))
             .header(reqwest::header::ACCEPT, "application/json")
-    }
-
-    #[cfg(feature = "autoresearch")]
-    async fn fetch(&self, id: &str) -> Result<TrackerIssue> {
-        let url = format!("{}/rest/api/2/issue/{id}", self.cfg.base_url);
-        let resp = self
-            .get(&url)
-            .send()
-            .await
-            .context("sending the Jira issue request")?;
-        let resp = expect_success(resp, &format!("fetching {id}")).await?;
-        let raw: RawFullIssue = resp
-            .json()
-            .await
-            .with_context(|| format!("decoding Jira issue {id}"))?;
-        let mut fields = raw.fields;
-
-        let title = match fields.remove("summary") {
-            Some(serde_json::Value::String(s)) => s,
-            _ => bail!("jira issue {id} has no summary"),
-        };
-        let body = match fields.remove("description") {
-            Some(serde_json::Value::String(s)) => Some(s),
-            _ => None,
-        };
-        let labels = match fields.remove("labels") {
-            Some(serde_json::Value::Array(items)) => items
-                .into_iter()
-                .filter_map(|v| match v {
-                    serde_json::Value::String(s) => Some(s),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        let updated_at = match fields.remove("updated") {
-            Some(serde_json::Value::String(s)) => s,
-            _ => String::new(),
-        };
-        // `status` stays in extra_fields (its name is information); only the category maps.
-        let open = fields
-            .get("status")
-            .and_then(|s| s.pointer("/statusCategory/key"))
-            .and_then(|v| v.as_str())
-            .map(|k| k != "done")
-            .unwrap_or(true);
-
-        Ok(TrackerIssue {
-            id: id.to_string(),
-            title,
-            body,
-            labels,
-            url: format!("{}/browse/{id}", self.cfg.base_url),
-            updated_at,
-            open,
-            extra_fields: fields.into_iter().filter(|(_, v)| !v.is_null()).collect(),
-        })
     }
 
     /// The watch trigger's page walk: hits at or after `watermark` (the tracker's native
@@ -587,8 +436,6 @@ pub fn trackers(jira: Option<JiraConfig>) -> Trackers {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "autoresearch")]
-    use crate::issues::model::InputKind;
     use crate::launches::jira::*;
     use crate::launches::tracker::TrackerQueryError;
     use std::sync::{Arc, Mutex};
@@ -660,49 +507,6 @@ mod tests {
             api_token: "tok".to_string(),
         })
         .expect("client builds")
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[tokio::test]
-    async fn tracker_fetch_maps_common_fields_and_keeps_extras() {
-        let payload = serde_json::json!({
-            "fields": {
-                "summary": "Fix the router",
-                "description": "steps",
-                "labels": ["agentops", "llm-d"],
-                "updated": "2026-07-22T14:30:00.000+0000",
-                "status": {"name": "Closed", "statusCategory": {"key": "done"}},
-                "customfield_10014": "ACME-9000",
-                "assignee": null
-            }
-        });
-        let (addr, requests) = spawn_server(vec![payload.to_string()]);
-        let t = tracker_for(addr);
-
-        let issue = t.fetch("ACME-1").await.expect("fetch");
-        assert_eq!(issue.title, "Fix the router");
-        assert_eq!(issue.body.as_deref(), Some("steps"));
-        assert_eq!(issue.labels, vec!["agentops", "llm-d"]);
-        assert_eq!(issue.updated_at, "2026-07-22T14:30:00.000+0000");
-        assert!(!issue.open, "done status category means closed");
-        assert_eq!(issue.url, format!("http://{addr}/browse/ACME-1"));
-        assert_eq!(
-            issue
-                .extra_fields
-                .get("customfield_10014")
-                .and_then(|v| v.as_str()),
-            Some("ACME-9000"),
-            "unmapped fields ride in extra_fields"
-        );
-        assert!(
-            issue.extra_fields.contains_key("status"),
-            "status stays lossless in extra_fields"
-        );
-        assert!(
-            !issue.extra_fields.contains_key("assignee"),
-            "null fields are dropped"
-        );
-        assert!(requests.lock().unwrap()[0].starts_with("GET /rest/api/2/issue/ACME-1"));
     }
 
     #[tokio::test]
@@ -862,88 +666,6 @@ mod tests {
         );
     }
 
-    /// Live smoke against a real Jira Cloud instance — run explicitly with
-    /// `JIRA_LIVE_BASE_URL/EMAIL/TOKEN/ISSUE set` + `cargo test ... live_smoke -- --ignored`.
-    /// Read-only (fetch + search); comment posting is covered by the listener tests.
-    #[cfg(feature = "autoresearch")]
-    #[tokio::test]
-    #[ignore = "hits a live Jira instance; needs JIRA_LIVE_* env"]
-    async fn live_smoke_fetch_and_search() {
-        let need = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} must be set"));
-        let cfg = JiraConfig {
-            base_url: need("JIRA_LIVE_BASE_URL"),
-            email: need("JIRA_LIVE_EMAIL"),
-            api_token: need("JIRA_LIVE_TOKEN"),
-        };
-        let issue_key = need("JIRA_LIVE_ISSUE");
-        let project = issue_key.rsplit_once('-').expect("PROJ-N").0.to_string();
-        let t = JiraTracker::new(cfg).expect("client");
-
-        let issue = t.fetch(&issue_key).await.expect("live fetch");
-        assert!(!issue.title.is_empty());
-        assert!(!issue.updated_at.is_empty());
-        eprintln!(
-            "fetched {issue_key}: title={:?} open={} labels={:?} extra_fields={} updated={}",
-            issue.title,
-            issue.open,
-            issue.labels,
-            issue.extra_fields.len(),
-            issue.updated_at
-        );
-
-        let hits = t
-            .search(&format!("project = {project}"), Some(&issue.updated_at))
-            .await
-            .expect("live search");
-        eprintln!("search since {}: {} hits", issue.updated_at, hits.len());
-        assert!(
-            hits.iter().any(|h| h.id == issue_key),
-            "the fetched issue must appear in a search watermarked at its own updated time"
-        );
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn jira_ref_parses_and_round_trips_through_input_kind() {
-        let r = JiraRef::parse("example", "ACME-1234").expect("valid key");
-        assert_eq!(r.issue_key(), "ACME-1234");
-        assert_eq!(r.storage_key(), "jira:example:ACME-1234");
-        assert_eq!(
-            InputKind::from_parts("jira", &r.storage_key()),
-            InputKind::Jira {
-                site: "example".to_string(),
-                project: "ACME".to_string(),
-                number: 1234,
-            }
-        );
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn jira_ref_trims_and_preserves_project_case() {
-        let r = JiraRef::parse("  example ", "  Infra-7 ").expect("valid key");
-        assert_eq!(r.issue_key(), "Infra-7");
-        assert_eq!(r.storage_key(), "jira:example:Infra-7");
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn jira_ref_rejects_malformed_keys() {
-        for (site, key) in [
-            ("example", "NOHYPHEN"),
-            ("example", "PROJ-"),
-            ("example", "PROJ-abc"),
-            ("example", "-7"),
-            ("", "PROJ-1"),
-            ("red:hat", "PROJ-1"),
-        ] {
-            assert!(
-                JiraRef::parse(site, key).is_err(),
-                "site={site:?} key={key:?} should be rejected"
-            );
-        }
-    }
-
     #[test]
     fn jira_config_requires_all_three_parts() {
         assert!(JiraConfig::from_parts(None, Some("e".into()), Some("t".into())).is_none());
@@ -960,88 +682,5 @@ mod tests {
         )
         .expect("all present");
         assert_eq!(cfg.base_url, "https://x", "trailing slash trimmed");
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn site_label_derives_from_base_url_host() {
-        let cfg = |u: &str| JiraConfig {
-            base_url: u.to_string(),
-            email: "e".into(),
-            api_token: "t".into(),
-        };
-        assert_eq!(cfg("https://example.atlassian.net").site_label(), "example");
-        assert_eq!(cfg("http://localhost:8080").site_label(), "localhost");
-        assert_eq!(cfg("https://jira.example.com/").site_label(), "jira");
-    }
-
-    /// A real HTTP round-trip against a one-shot local listener returning a canonical
-    /// `/rest/api/2/issue/{KEY}` payload — no mock client, the actual reqwest path.
-    #[cfg(feature = "autoresearch")]
-    #[tokio::test]
-    async fn fetch_jira_issue_pulls_summary_and_description() -> Result<()> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept");
-            let mut buf = vec![0u8; 4096];
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let _ = socket.read(&mut buf).await;
-            let body = serde_json::json!({
-                "fields": {"summary": "Fix the router", "description": "steps to repro\nmore"}
-            })
-            .to_string();
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = socket.write_all(resp.as_bytes()).await;
-            let _ = socket.flush().await;
-        });
-        let cfg = JiraConfig {
-            base_url: format!("http://{addr}"),
-            email: "me@example.com".to_string(),
-            api_token: "tok".to_string(),
-        };
-        let r = JiraRef::parse("example", "ACME-1")?;
-        let issue = fetch_jira_issue(&cfg, &r).await?;
-        assert_eq!(issue.title, "Fix the router");
-        assert_eq!(issue.body, "steps to repro\nmore");
-        server.await.expect("server task");
-        Ok(())
-    }
-
-    /// A null description (Jira's empty-body shape) decodes to an empty string, not an error.
-    #[cfg(feature = "autoresearch")]
-    #[tokio::test]
-    async fn fetch_jira_issue_tolerates_null_description() -> Result<()> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept");
-            let mut buf = vec![0u8; 4096];
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let _ = socket.read(&mut buf).await;
-            let body =
-                serde_json::json!({"fields": {"summary": "t", "description": null}}).to_string();
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = socket.write_all(resp.as_bytes()).await;
-            let _ = socket.flush().await;
-        });
-        let cfg = JiraConfig {
-            base_url: format!("http://{addr}"),
-            email: "me@example.com".to_string(),
-            api_token: "tok".to_string(),
-        };
-        let r = JiraRef::parse("example", "ACME-2")?;
-        let issue = fetch_jira_issue(&cfg, &r).await?;
-        assert_eq!(issue.body, "");
-        server.await.expect("server task");
-        Ok(())
     }
 }

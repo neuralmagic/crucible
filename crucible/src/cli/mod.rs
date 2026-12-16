@@ -5,20 +5,12 @@ pub(crate) mod check;
 pub(crate) mod init;
 pub(crate) mod ps;
 pub(crate) mod run;
-#[cfg(feature = "autoresearch")]
-pub(crate) mod scored;
 pub(crate) mod selftest;
 pub(crate) mod setup;
 pub(crate) use crucible::workspace;
 
 use crate::args::Args;
-#[cfg(feature = "autoresearch")]
-use crate::control::pr_watch;
 use crate::openshell;
-#[cfg(feature = "autoresearch")]
-use crate::scope;
-#[cfg(feature = "autoresearch")]
-use crate::scope::rank_grounded;
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -81,13 +73,6 @@ pub(crate) enum Cmd {
         #[arg(long)]
         clusters: Option<PathBuf>,
     },
-    /// The scoping pipeline: ingest the goal, optionally `--propose` a fresh
-    /// pack via one agent turn, validate the manifest (`crucible check`), and freeze a `SCOPE.md`
-    /// recording the goal source, the check outcome, and the pack's `RunIdentity` digest. No
-    /// isolation preflight (S3), no draft-PR approval (S4), the freeze report names those as
-    /// pending.
-    #[cfg(feature = "autoresearch")]
-    Scope(scope::ScopeArgs),
     /// List every crucible loop pod in the cluster (kube-native): NAME, NAMESPACE, PHASE, AGE,
     /// RESTARTS, and a best-effort ITER (ships as `-` for now, see `ps.rs`'s module doc). Selects
     /// on the `app.kubernetes.io/managed-by=crucible` label every rendered loop pod carries.
@@ -119,50 +104,6 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: DepsAction,
     },
-    /// Print the loop's control states: the transition table the driver runs on, as the
-    /// reference page (`docs/loop-states.md` is generated from it), as Graphviz dot (the
-    /// page's diagram), or as mermaid.
-    #[cfg(feature = "autoresearch")]
-    LoopStates {
-        #[arg(long, default_value = "markdown")]
-        format: StatesFormat,
-    },
-    /// Watch one or more draft PRs' review comments and either steer a live run or reseed the next
-    /// one: each NEW human comment is delivered either to a live run's control bridge as a `steer`,
-    /// or appended to a reseed file that the next run's first turn reads, exactly one of
-    /// `--control-addr`/`--reseed` is required. A kept composite candidate is a SET of linked PRs
-    /// (one per component fork); pass `--pr` more than once to watch them all in one process.
-    #[cfg(feature = "autoresearch")]
-    WatchPr {
-        /// The PR to watch, e.g. `https://github.com/owner/repo/pull/42` (repeatable, a composite
-        /// candidate opens one linked PR per component).
-        #[arg(long = "pr", required = true)]
-        pr: Vec<String>,
-        /// The live run's control-bridge address (host:port, from its `--control-port`). Exactly one of
-        /// this or `--reseed` is required.
-        #[arg(long)]
-        control_addr: Option<String>,
-        /// A file (typically the NEXT run's `STEER.md`) to append fresh comments to instead of steering
-        /// a live run, "start with reseed": no run needs to be up. Exactly one of this or
-        /// `--control-addr` is required.
-        #[arg(long)]
-        reseed: Option<PathBuf>,
-        /// Our own bot login to ignore, so the watcher never steers on the publisher's own comments.
-        #[arg(long, default_value = "")]
-        bot_user: String,
-        /// Allowlist a specific commenter login (repeatable). When ANY are given, ONLY these logins may
-        /// steer. Otherwise the default gate applies: only commenters GitHub reports with write access
-        /// (author_association OWNER/MEMBER/COLLABORATOR), a steer drives an agent that edits + deploys.
-        #[arg(long = "allow-user")]
-        allow_user: Vec<String>,
-        /// Seconds between polls.
-        #[arg(long, default_value_t = pr_watch::DEFAULT_POLL_SECS)]
-        poll_secs: u64,
-        /// Fetch once and exit instead of polling forever, the scripting shape: collect whatever
-        /// review a PR has accumulated (with no live run to baseline against) and reseed the next run.
-        #[arg(long)]
-        once: bool,
-    },
     /// Download one published object at an exact `s3://bucket/key` URI to a local file, the general
     /// GetObject the controller's artifact proxy shells so no S3 client leaks into
     /// `crucible-controller`. Nothing is appended to the URI; the caller passes the exact key.
@@ -174,13 +115,6 @@ pub(crate) enum Cmd {
         #[arg(long, short)]
         out: PathBuf,
     },
-    /// Grounded triage ranking: run ONE code-grounded ranking turn over an existing checkout and
-    /// print the verdict JSON `{tier,rationale,confidence,cost_usd,over_budget}`. The controller's
-    /// cheap text-only ranker escalates to this when it is unsure; the turn is read-only (a
-    /// throwaway worktree contains any write). The caller owns `--workspace`, this command never
-    /// clones or mutates it.
-    #[cfg(feature = "autoresearch")]
-    RankGrounded(rank_grounded::RankGroundedArgs),
     /// Dispatch a named `[build.<name>]` from the domain manifest, wait for it, and print the
     /// digest-pinned ref. The cluster backend renders a detached rootless-buildah Job; the
     /// `github-actions` backend dispatches a `workflow_dispatch`, correlates + polls the run, and pins

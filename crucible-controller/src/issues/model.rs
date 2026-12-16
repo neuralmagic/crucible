@@ -1,7 +1,5 @@
 //! The issue slice's row and query types.
 
-#[cfg(feature = "autoresearch")]
-use crate::model::ParkReason;
 use crate::model::{ParkedBy, SortDir, Status};
 use crate::wire_enum::wire_enum;
 
@@ -40,7 +38,7 @@ pub enum InputKind {
 }
 
 impl InputKind {
-    #[cfg(any(test, feature = "autoresearch"))]
+    #[cfg(test)]
     /// The DB discriminant vocabulary. Stable strings, never renamed — the tests pin these
     /// spellings against the serialized DTO `type` field.
     pub(crate) fn tag(&self) -> &str {
@@ -93,27 +91,6 @@ impl InputKind {
                 tag: other.to_string(),
             },
         }
-    }
-
-    /// The stored `input_kind` tags whose kind has a live upstream. Kept in lockstep with
-    /// [`InputKind::has_upstream`] by `input_kind_upstream_tags_match_has_upstream`.
-    ///
-    /// Filters that read `upstream_updated_at` need this: only these rows ever get the stamp, so a
-    /// filter that requires one has to spare the rest instead of silently emptying them out.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) const UPSTREAM_TAGS: &'static [&'static str] = &["github"];
-
-    /// Whether this kind has a live upstream (fetchable title/body/labels, staleness/close
-    /// detection). `false` routes the row past reconcile's autopilot gates.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn has_upstream(&self) -> bool {
-        matches!(self, InputKind::GitHub { .. })
-    }
-
-    /// Can receive a published PR link back on the source item, and gets a draft-PR approval gate.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn accepts_pr_backlink(&self) -> bool {
-        matches!(self, InputKind::GitHub { .. })
     }
 }
 
@@ -179,17 +156,7 @@ pub enum RerankScope {
     Unranked,
 }
 
-impl RerankScope {
-    /// The human spelling for the audit event and the ack body.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn describe(self) -> String {
-        match self {
-            RerankScope::All => "all".to_string(),
-            RerankScope::Tier(t) => format!("tier {}", t.as_str()),
-            RerankScope::Unranked => "unranked".to_string(),
-        }
-    }
-}
+impl RerankScope {}
 
 /// One `issues` row, decoded into strong types (`status`, `parked_by`).
 #[derive(Debug, Clone, PartialEq)]
@@ -262,14 +229,7 @@ pub struct Issue {
     pub(crate) agent_model: Option<String>,
 }
 
-impl Issue {
-    /// Parse `parked_reason` (if any) into its typed [`ParkReason`] — the boundary callers use to
-    /// branch on WHICH reason a row carries instead of matching its stored text.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn park_reason(&self) -> Option<ParkReason> {
-        self.parked_reason.as_deref().map(ParkReason::parse)
-    }
-}
+impl Issue {}
 
 /// Discovery metadata for [`crate::client::Db::upsert_issue`]: what triage knows about an issue
 /// independent of its lifecycle and its tier. An upsert sets these columns and never disturbs
@@ -375,35 +335,6 @@ pub struct NewScope {
     pub check_outcome: Option<String>,
 }
 
-/// Immutable provenance for an administrator-supplied autoresearch pack entering at the
-/// approved-scope boundary.
-#[cfg(feature = "autoresearch")]
-#[derive(Debug, Clone)]
-pub(crate) struct NewDirectPack<'a> {
-    pub key: &'a str,
-    pub title: &'a str,
-    pub body: &'a str,
-    pub repo: &'a str,
-    pub git_ref: &'a str,
-    pub pack_digest: &'a str,
-    pub tree: &'a crucible_contract::pack_tree::TreeDigest,
-    pub created_by: &'a str,
-}
-
-/// A scope turn's structured report to persist (`scope_reports`): the exact
-/// `crucible scope --json` object, verbatim, plus the dispatch context the UI links back to
-/// (which pod ran it, did the pack survive). Written on every turn that produced a report —
-/// success or failure — so a parked issue keeps its evidence.
-#[cfg(feature = "autoresearch")]
-#[derive(Debug, Clone)]
-pub struct NewScopeReport {
-    pub(crate) issue_key: String,
-    /// The scope work pod, or `None` for the local subprocess executor.
-    pub(crate) pod_name: Option<String>,
-    pub(crate) survived: bool,
-    pub(crate) report_json: String,
-}
-
 /// One `scope_reports` row read back; the latest per issue is what
 /// `GET /api/issues/{key}/scope-report` serves.
 #[derive(Debug, Clone, PartialEq)]
@@ -414,17 +345,6 @@ pub struct ScopeReportRow {
     pub(crate) survived: bool,
     pub(crate) report_json: String,
     pub(crate) created_at: String,
-}
-
-/// A scope turn's preserved agent transcript to persist (`scope_transcripts`): the session NDJSON
-/// the propose/refine/adversary turns streamed, gzipped exactly as the engine delivered it (over
-/// the pod-log marker line or the local `--transcript-out` file).
-#[cfg(feature = "autoresearch")]
-#[derive(Debug, Clone)]
-pub struct NewScopeTranscript {
-    pub(crate) scope_report_id: i64,
-    pub(crate) issue_key: String,
-    pub(crate) transcript_gz: Vec<u8>,
 }
 
 /// One `scope_transcripts` row read back; the latest per issue is what
@@ -469,18 +389,7 @@ pub enum IssueKind {
     Playbook,
 }
 
-impl IssueKind {
-    /// The stored `input_kind` tag this filter matches — kept in lockstep with [`InputKind::tag`].
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn tag(self) -> &'static str {
-        match self {
-            IssueKind::GitHub => "github",
-            IssueKind::Scenario => "scenario",
-            IssueKind::Jira => "jira",
-            IssueKind::Playbook => "playbook",
-        }
-    }
-}
+impl IssueKind {}
 
 /// The `status=`/`tier=`/`repo=` filter set + `sort=`/`dir=` — shared by the `/` UI page and
 /// `GET /api/issues` so both call the same [`crate::issues::store::list_issues_filtered`].
@@ -583,229 +492,6 @@ mod tests {
         Ok(())
     }
 
-    /// `operations::core::funnel_counts`'s `parked_reason LIKE 'stale%'` aggregate counts exactly
-    /// these two variants' renderings without parsing every row in Rust — this guards that the SQL
-    /// literal and the enum's `Display` can't silently drift apart.
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn stale_variants_render_with_the_sql_likes_stale_prefix() {
-        assert!(
-            ParkReason::StaleRankHorizon { days: 30 }
-                .to_string()
-                .starts_with("stale")
-        );
-        assert!(
-            ParkReason::StaleAlreadyImplemented {
-                rationale: "x".to_string()
-            }
-            .to_string()
-            .starts_with("stale")
-        );
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn park_reason_round_trips_the_recognized_variants() {
-        for (reason, rendered) in [
-            (ParkReason::UpstreamClosed, "upstream closed"),
-            (
-                ParkReason::StaleRankHorizon { days: 30 },
-                "stale: no upstream activity in 30 days",
-            ),
-            (
-                ParkReason::StaleAlreadyImplemented {
-                    rationale: String::new(),
-                },
-                "stale per grounded ranker: already implemented",
-            ),
-            (ParkReason::Unscopeable, "unscopeable per ranker"),
-            (
-                ParkReason::UnsupportedTurnOption {
-                    option: "needs --broker-measure".to_string(),
-                },
-                "unsupported turn option: needs --broker-measure",
-            ),
-            (
-                ParkReason::ScopeProducedNoPack,
-                "scope produced no frozen pack",
-            ),
-            (
-                ParkReason::ImageBuildFailed { evidence: None },
-                "image build failed: no build-log pointer published",
-            ),
-            (
-                ParkReason::ImageBuildFailed {
-                    evidence: Some("https://example/log".to_string()),
-                },
-                "image build failed: https://example/log",
-            ),
-            (
-                ParkReason::ContractRejected {
-                    image: "quay.io/x/loop@sha256:abc".to_string(),
-                    engine_version: "unknown".to_string(),
-                    controller_version: "1.0.0".to_string(),
-                },
-                "contract rejection: quay.io/x/loop@sha256:abc carries engine contract unknown, \
-                 this controller is built against 1.0.0",
-            ),
-        ] {
-            let text = reason.to_string();
-            assert_eq!(text, rendered);
-            assert_eq!(ParkReason::parse(&text), reason);
-        }
-    }
-
-    /// The launch page's secrets call-out reads `secrets_refusal`, so a persisted or replayed
-    /// reason has to come back as the variant that carries one, not as `Legacy`.
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn a_secrets_park_round_trips_and_yields_its_refusal() {
-        let reason = ParkReason::SecretsUnresolved {
-            detail: "the pack declares secret pr_token, and repo owner/repo has no binding for it"
-                .to_string(),
-        };
-        let text = reason.to_string();
-        assert_eq!(
-            text,
-            "secrets: the pack declares secret pr_token, and repo owner/repo has no binding for it"
-        );
-        let parsed = ParkReason::parse(&text);
-        assert_eq!(parsed, reason);
-        assert_eq!(
-            parsed.secrets_refusal(),
-            Some("the pack declares secret pr_token, and repo owner/repo has no binding for it")
-        );
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn an_unowned_secret_refusal_names_the_secret_and_its_owner() {
-        let text = ParkReason::SecretsUnresolved {
-            detail:
-                "secret pr_token is bound to repo owner/repo and owned by group:/groups/team-x; \
-                     the launcher is not group:/groups/team-x and holds no group that is"
-                    .to_string(),
-        }
-        .to_string();
-        let refusal = ParkReason::parse(&text)
-            .secrets_refusal()
-            .expect("a secrets park carries its refusal")
-            .to_string();
-        assert!(refusal.contains("pr_token"), "{refusal}");
-        assert!(refusal.contains("group:/groups/team-x"), "{refusal}");
-    }
-
-    /// Only an unresolved-secrets park is the launcher's binding to fix, so nothing else may light
-    /// the bind-it-here call-out.
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn only_an_unresolved_secrets_park_carries_a_refusal() {
-        assert_eq!(ParkReason::parse("no repro").secrets_refusal(), None);
-        assert_eq!(ParkReason::UpstreamClosed.secrets_refusal(), None);
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn park_reason_unrecognized_text_falls_back_to_legacy() {
-        assert_eq!(
-            ParkReason::parse("no repro"),
-            ParkReason::Legacy("no repro".to_string())
-        );
-        assert!(!ParkReason::parse("no repro").auto_unparkable_on_activity());
-        assert!(!ParkReason::parse("no repro").is_image_build_failure());
-        assert!(!ParkReason::parse("no repro").is_stale_closable());
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn input_kind_github_round_trips_and_has_upstream() {
-        let kind = InputKind::from_parts("github", "neuralmagic/crucible#42");
-        assert_eq!(
-            kind,
-            InputKind::GitHub {
-                owner: "neuralmagic".to_string(),
-                repo: "crucible".to_string(),
-                number: 42,
-            }
-        );
-        assert_eq!(kind.tag(), "github");
-        assert!(kind.has_upstream());
-        assert!(kind.accepts_pr_backlink());
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn input_kind_scenario_round_trips_and_has_no_upstream() {
-        let kind = InputKind::from_parts("scenario", "scenario:01hz3q3q3q3q3q3q3q3q3q3q3q");
-        assert_eq!(
-            kind,
-            InputKind::Scenario {
-                id: "01hz3q3q3q3q3q3q3q3q3q3q3q".to_string(),
-            }
-        );
-        assert_eq!(kind.tag(), "scenario");
-        assert!(!kind.has_upstream());
-        assert!(!kind.accepts_pr_backlink());
-    }
-
-    /// `UPSTREAM_TAGS` drives a SQL clause, so it can drift from `has_upstream` silently. Pin it
-    /// against a sample of every filterable kind.
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn input_kind_upstream_tags_match_has_upstream() {
-        let samples = [
-            InputKind::from_parts("github", "owner/repo#1"),
-            InputKind::from_parts("scenario", "scenario:abc"),
-            InputKind::from_parts("jira", "jira:example:ACME-1"),
-            InputKind::from_parts("playbook", "playbook:survey:0199c0de-7c2c-71a5-8000-1"),
-        ];
-        for kind in samples {
-            assert_eq!(
-                InputKind::UPSTREAM_TAGS.contains(&kind.tag()),
-                kind.has_upstream(),
-                "{:?}: UPSTREAM_TAGS disagrees with has_upstream",
-                kind
-            );
-        }
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn input_kind_jira_round_trips_and_has_no_upstream() {
-        let kind = InputKind::from_parts("jira", "jira:example:ACME-1234");
-        assert_eq!(
-            kind,
-            InputKind::Jira {
-                site: "example".to_string(),
-                project: "ACME".to_string(),
-                number: 1234,
-            }
-        );
-        assert_eq!(kind.tag(), "jira");
-        // Adopt-driven: the body is captured once at adopt time, so a Jira row flows the scenario
-        // scope path (no live re-fetch) and gets the UI-native approval gate, not a draft-PR one.
-        assert!(!kind.has_upstream());
-        assert!(!kind.accepts_pr_backlink());
-    }
-
-    /// A launch key round-trips through the stored tag + key, and stays outside every
-    /// upstream-shaped gate: there is nothing to re-fetch and nothing to link a PR back to.
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn input_kind_playbook_round_trips_and_has_no_upstream() {
-        let kind = InputKind::from_parts("playbook", "playbook:survey:0199c0de-7c2c-71a5-8000-1");
-        assert_eq!(
-            kind,
-            InputKind::Playbook {
-                playbook: "survey".to_string(),
-                launch: "0199c0de-7c2c-71a5-8000-1".to_string(),
-            }
-        );
-        assert_eq!(kind.tag(), "playbook");
-        assert!(!kind.has_upstream());
-        assert!(!kind.accepts_pr_backlink());
-    }
-
     #[test]
     fn input_kind_unparseable_playbook_key_falls_back_to_unknown() {
         for bad_key in [
@@ -824,21 +510,6 @@ mod tests {
                 "{bad_key:?} should degrade to Unknown"
             );
         }
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn input_kind_unrecognized_tag_falls_back_to_unknown() {
-        let kind = InputKind::from_parts("gitlab", "gitlab:group/proj!7");
-        assert_eq!(
-            kind,
-            InputKind::Unknown {
-                tag: "gitlab".to_string()
-            }
-        );
-        assert_eq!(kind.tag(), "gitlab");
-        assert!(!kind.has_upstream());
-        assert!(!kind.accepts_pr_backlink());
     }
 
     #[test]
@@ -860,24 +531,6 @@ mod tests {
                     tag: "jira".to_string()
                 },
                 "{bad_key} must degrade to Unknown, never error"
-            );
-        }
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn input_kind_unparseable_github_key_falls_back_to_unknown_not_error() {
-        for bad_key in ["no-hash", "owner/repo#not-a-number", "no-slash#1"] {
-            let kind = InputKind::from_parts("github", bad_key);
-            assert_eq!(
-                kind,
-                InputKind::Unknown {
-                    tag: "github".to_string()
-                }
-            );
-            assert!(
-                !kind.has_upstream(),
-                "an Unknown row must never claim upstream"
             );
         }
     }

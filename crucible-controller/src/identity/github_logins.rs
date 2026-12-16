@@ -24,13 +24,6 @@ impl GithubLogins {
         GithubLogins { by_github }
     }
 
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn crucible_login(&self, github: &str) -> Option<&str> {
-        self.by_github
-            .get(&github.to_lowercase())
-            .map(String::as_str)
-    }
-
     pub(crate) fn github_logins(&self, crucible: &str) -> Vec<&str> {
         self.by_github
             .iter()

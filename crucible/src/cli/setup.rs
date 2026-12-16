@@ -10,8 +10,6 @@ use anyhow::{Context, Result};
 use std::path::Path;
 
 pub(crate) use crate::plan::setup::Start;
-#[cfg(feature = "autoresearch")]
-pub(crate) use crate::plan::setup::warn_inherited_env;
 
 /// What the frozen manifest projects onto a run: the bounds the broker enforces, and the grants
 /// the capability disclosure covers.

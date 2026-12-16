@@ -16,9 +16,6 @@ pub struct Runtime {
     /// The engine contract gate. `None` admits every target: a test, or a command that never
     /// dispatches.
     pub contracts: Option<Arc<ContractRegistry>>,
-    /// What runs a declared `[build]`; the not-installed backend refuses with a typed reason.
-    #[cfg(feature = "autoresearch")]
-    pub builds: Arc<dyn crate::builds::backend::BuildBackend>,
     /// The reconcile queue a collection re-drives a queued issue through once it frees a slot.
     /// `None` leaves the backlog to the timeout sweep and the next pass.
     pub queue: Option<WorkQueue>,
@@ -37,8 +34,6 @@ impl Default for Runtime {
                 crate::runs::clusters::ClusterClients::new(None),
             ))),
             contracts: None,
-            #[cfg(feature = "autoresearch")]
-            builds: Arc::new(crate::builds::backend::StubBuildBackend),
             queue: None,
             policy: None,
         }
@@ -76,13 +71,5 @@ impl Runtime {
             Some(active) => Ok(active.current()),
             None => Engine::load(DEFAULT_POLICY).map(Arc::new),
         }
-    }
-
-    /// The engine version the registry last recorded for `target`, or `None` without a registry.
-    /// Names an engine in a refusal; the gate itself is [`Runtime::admit_contract`].
-    #[cfg(feature = "autoresearch")]
-    pub(crate) async fn recorded_engine_version(&self, target: &DispatchTarget) -> Option<String> {
-        let registry = self.contracts.as_ref()?;
-        Some(registry.record(target).await.engine_version)
     }
 }

@@ -125,180 +125,6 @@ pub(crate) async fn set_work_pod_state(
     Ok(())
 }
 
-/// Count the active (running) work pods of one kind — the per-kind concurrency cap query.
-#[cfg(feature = "autoresearch")]
-#[tracing::instrument(name = "db.count_active_work_pods", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", kind = %kind), err)]
-pub(crate) async fn count_active_work_pods(ex: impl PgExecutor<'_>, kind: &str) -> Result<u32> {
-    let row = sqlx::query!(
-        r#"SELECT COUNT(*) AS "n!: i64" FROM work_pods WHERE kind = $1 AND state = 'running'"#,
-        kind,
-    )
-    .fetch_one(ex)
-    .await
-    .context("count_active_work_pods")?;
-    Ok(u32::try_from(row.n).unwrap_or(u32::MAX))
-}
-
-/// Count the turns of one kind dispatched on a UTC day (`YYYY-MM-DD`) — the per-kind daily turn
-/// budget query. A still-`queued` row hasn't spent a turn, so it's excluded; every other state has.
-#[cfg(feature = "autoresearch")]
-#[tracing::instrument(name = "db.count_work_pod_turns_on_day", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", kind = %kind, day = %day), err)]
-pub(crate) async fn count_work_pod_turns_on_day(
-    ex: impl PgExecutor<'_>,
-    kind: &str,
-    day: &str,
-) -> Result<u32> {
-    let row = sqlx::query!(
-        r#"
-        SELECT COUNT(*) AS "n!: i64" FROM work_pods
-        WHERE kind = $1 AND state <> 'queued' AND substr(created_at, 1, 10) = $2
-        "#,
-        kind,
-        day,
-    )
-    .fetch_one(ex)
-    .await
-    .context("count_work_pod_turns_on_day")?;
-    Ok(u32::try_from(row.n).unwrap_or(u32::MAX))
-}
-
-/// The queued work pod for one kind + issue, or `None` — the dedupe check before queueing, and the
-/// row a spawn consumes (its reserved pod name is reused). At most one row per (kind, issue) is ever
-/// `queued`, enforced by this lookup at the only insert site.
-#[cfg(feature = "autoresearch")]
-#[tracing::instrument(name = "db.find_queued_work_pod", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", kind = %kind, issue_key = %issue_key), err)]
-pub(crate) async fn find_queued_work_pod(
-    ex: impl PgExecutor<'_>,
-    kind: &str,
-    issue_key: &str,
-) -> Result<Option<WorkPodRow>> {
-    let sql = const_format::formatcp!(
-        "SELECT {WORK_POD_COLS} FROM work_pods \
-         WHERE kind = $1 AND issue_key = $2 AND state = 'queued' \
-         ORDER BY created_at ASC, pod_name ASC LIMIT 1"
-    );
-    sqlx::query(sql)
-        .bind(kind)
-        .bind(issue_key)
-        .fetch_optional(ex)
-        .await
-        .context("find_queued_work_pod")?
-        .map(|r| decode_work_pod(&r))
-        .transpose()
-}
-
-/// Consume a queued row by promoting it to `running` in place (the spawn that drains it). Resets
-/// `created_at` to now: for a spent turn that column means "when the turn dispatched" (the daily
-/// budget's clock), not "when it entered the queue". A no-op on a row that isn't `queued`.
-#[cfg(feature = "autoresearch")]
-#[tracing::instrument(name = "db.promote_queued_work_pod", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", pod_name = %pod_name), err)]
-pub(crate) async fn promote_queued_work_pod(ex: impl PgExecutor<'_>, pod_name: &str) -> Result<()> {
-    let now = crate::clock::now_rfc3339();
-    sqlx::query!(
-        "UPDATE work_pods SET state = 'running', created_at = $1, updated_at = $2 \
-         WHERE pod_name = $3 AND state = 'queued'",
-        now,
-        now,
-        pod_name,
-    )
-    .execute(ex)
-    .await
-    .context("promote_queued_work_pod")?;
-    Ok(())
-}
-
-/// The running work pod for one kind + issue, or `None` — the ADOPTION lookup a dispatch runs
-/// before it mints a fresh pod. A turn already in flight for this issue (its in-band collector died
-/// on a controller restart, or a level-triggered re-drive raced the original dispatch) is collected
-/// on its existing pod, never relaunched: relaunching would spend the turn's money twice and orphan
-/// the first pod's verdict. At most one row per (kind, issue) is ever `running` (a spawn
-/// promotes/inserts exactly one), so this `LIMIT 1` is exact. Mirrors [`find_queued_work_pod`].
-#[cfg(feature = "autoresearch")]
-#[tracing::instrument(name = "db.find_running_work_pod", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", kind = %kind, issue_key = %issue_key), err)]
-pub(crate) async fn find_running_work_pod(
-    ex: impl PgExecutor<'_>,
-    kind: &str,
-    issue_key: &str,
-) -> Result<Option<WorkPodRow>> {
-    let sql = const_format::formatcp!(
-        "SELECT {WORK_POD_COLS} FROM work_pods \
-         WHERE kind = $1 AND issue_key = $2 AND state = 'running' \
-         ORDER BY created_at ASC, pod_name ASC LIMIT 1"
-    );
-    sqlx::query(sql)
-        .bind(kind)
-        .bind(issue_key)
-        .fetch_optional(ex)
-        .await
-        .context("find_running_work_pod")?
-        .map(|r| decode_work_pod(&r))
-        .transpose()
-}
-
-/// Compare-and-swap a `work_pods` row out of `running` into a terminal-collection state
-/// (`collected`/`failed`), returning whether THIS caller won the transition. The single-booking
-/// guard: the in-band collector and a level-triggered re-drive can both reach one terminal turn pod
-/// at the same instant, so the turn's cost (and the succeeded-pod GC) is booked only by the CAS
-/// winner. A read-then-write couldn't close that race — the `WHERE state = 'running'` does, atomically.
-/// `terminal_at` is stamped on the first observation (COALESCE keeps an earlier one), the retention
-/// clock a `failed` pod's sweep counts from.
-#[cfg(feature = "autoresearch")]
-#[tracing::instrument(name = "db.try_finish_running_work_pod", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", pod_name = %pod_name), err)]
-pub(crate) async fn try_finish_running_work_pod(
-    ex: impl PgExecutor<'_>,
-    pod_name: &str,
-    to: WorkPodState,
-    result: Option<&str>,
-    error: Option<&str>,
-) -> Result<bool> {
-    let now = crate::clock::now_rfc3339();
-    let state = to.as_str();
-    let affected = sqlx::query!(
-        r#"
-        UPDATE work_pods
-        SET state = $1,
-            result = COALESCE($2, result),
-            error = COALESCE($3, error),
-            updated_at = $4,
-            terminal_at = COALESCE(terminal_at, $5)
-        WHERE pod_name = $6 AND state = 'running'
-        "#,
-        state,
-        result,
-        error,
-        now,
-        now,
-        pod_name,
-    )
-    .execute(ex)
-    .await
-    .context("try_finish_running_work_pod")?
-    .rows_affected();
-    Ok(affected == 1)
-}
-
-/// The oldest still-queued work pod of one kind (FIFO backpressure drain), or `None`.
-#[cfg(feature = "autoresearch")]
-#[cfg(test)]
-#[tracing::instrument(name = "db.next_queued_work_pod", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", kind = %kind), err)]
-pub(crate) async fn next_queued_work_pod(
-    ex: impl PgExecutor<'_>,
-    kind: &str,
-) -> Result<Option<WorkPodRow>> {
-    let sql = const_format::formatcp!(
-        "SELECT {WORK_POD_COLS} FROM work_pods \
-         WHERE kind = $1 AND state = 'queued' \
-         ORDER BY created_at ASC, pod_name ASC LIMIT 1"
-    );
-    sqlx::query(sql)
-        .bind(kind)
-        .fetch_optional(ex)
-        .await
-        .context("next_queued_work_pod")?
-        .map(|r| decode_work_pod(&r))
-        .transpose()
-}
-
 /// A queued work pod considered for draining onto a freed slot: its reserved pod name, the issue to
 /// re-drive, and whether that issue has since PARKED (a `LEFT JOIN issues`). A parked candidate is
 /// future spend the park explicitly rejected — the drain purges it (row → `swept`) instead of
@@ -309,44 +135,6 @@ pub struct QueuedCandidate {
     pub(crate) pod_name: String,
     pub(crate) issue_key: Option<String>,
     pub(crate) parked: bool,
-}
-
-/// The eldest-first queued work pods of `kind`, up to `limit`, each tagged with whether its issue is
-/// parked — the queue drain's single candidate scan. The parked flag rides a `LEFT JOIN issues` so
-/// the caller needn't re-query per row (the sweep backstop's "one query per kind" budget). FIFO by
-/// `created_at` then `pod_name`, identical to [`next_queued_work_pod`], so the drain honors queue
-/// order.
-#[cfg(feature = "autoresearch")]
-#[tracing::instrument(name = "db.queued_candidates", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", kind = %kind), err)]
-pub(crate) async fn queued_candidates(
-    ex: impl PgExecutor<'_>,
-    kind: &str,
-    limit: i64,
-) -> Result<Vec<QueuedCandidate>> {
-    let rows = sqlx::query!(
-        r#"
-        SELECT wp.pod_name AS "pod_name!", wp.issue_key,
-               COALESCE(i.status = 'parked', FALSE) AS "parked!: bool"
-        FROM work_pods wp
-        LEFT JOIN issues i ON i.key = wp.issue_key
-        WHERE wp.kind = $1 AND wp.state = 'queued'
-        ORDER BY wp.created_at ASC, wp.pod_name ASC
-        LIMIT $2
-        "#,
-        kind,
-        limit,
-    )
-    .fetch_all(ex)
-    .await
-    .context("queued_candidates")?;
-    Ok(rows
-        .into_iter()
-        .map(|r| QueuedCandidate {
-            pod_name: r.pod_name,
-            issue_key: r.issue_key,
-            parked: r.parked,
-        })
-        .collect())
 }
 
 /// Delete every QUEUED work pod of an issue — the park purge. A park rejects the future spend those
@@ -367,24 +155,6 @@ pub(crate) async fn purge_queued_work_pods(
     .execute(ex)
     .await
     .context("purge_queued_work_pods")?
-    .rows_affected();
-    Ok(affected)
-}
-
-/// Delete one specific QUEUED work pod by name — the drain's purge of a single parked-issue row it
-/// skipped past. The `state = 'queued'` guard makes it a no-op if the row was meanwhile promoted, so
-/// it can never race a spawn. Same rationale as [`purge_queued_work_pods`]: a queued row created no
-/// pod, so deleting it leaks nothing and keeps it out of the turn budget.
-#[cfg(feature = "autoresearch")]
-#[tracing::instrument(name = "db.delete_queued_work_pod", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", pod_name = %pod_name), err)]
-pub(crate) async fn delete_queued_work_pod(ex: impl PgExecutor<'_>, pod_name: &str) -> Result<u64> {
-    let affected = sqlx::query!(
-        "DELETE FROM work_pods WHERE pod_name = $1 AND state = 'queued'",
-        pod_name,
-    )
-    .execute(ex)
-    .await
-    .context("delete_queued_work_pod")?
     .rows_affected();
     Ok(affected)
 }
@@ -459,36 +229,6 @@ pub(crate) async fn get_work_pod(
         .transpose()
 }
 
-/// The newest `limit` work-pod rows, optionally narrowed by state and/or kind — the
-/// `GET /api/turns` audit view. `state`/`kind` arrive pre-validated (parsed into the strong
-/// [`WorkPodState`]/[`crate::runs::workpod::WorkKind`] by the API layer, then spelled back), never raw
-/// caller input. Ties on `created_at` (second-resolution stamps) break on `pod_name` for a
-/// stable page.
-#[cfg(feature = "autoresearch")]
-#[tracing::instrument(name = "db.list_work_pods", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
-pub(crate) async fn list_work_pods(
-    ex: impl PgExecutor<'_>,
-    state: Option<&str>,
-    kind: Option<&str>,
-    limit: i64,
-) -> Result<Vec<WorkPodRow>> {
-    let sql = const_format::formatcp!(
-        "SELECT {WORK_POD_COLS} FROM work_pods \
-         WHERE ($1 IS NULL OR state = $2) AND ($3 IS NULL OR kind = $4) \
-         ORDER BY created_at DESC, pod_name DESC LIMIT $5"
-    );
-    let rows = sqlx::query(sql)
-        .bind(state)
-        .bind(state)
-        .bind(kind)
-        .bind(kind)
-        .bind(limit)
-        .fetch_all(ex)
-        .await
-        .context("list_work_pods")?;
-    rows.iter().map(decode_work_pod).collect()
-}
-
 /// Stash a ScopeNow override on the issue row so reconcile_new can detect and honor it.
 #[tracing::instrument(name = "db.set_scope_now", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", key = %key), err)]
 pub(crate) async fn set_scope_now(
@@ -506,20 +246,6 @@ pub(crate) async fn set_scope_now(
     .execute(ex)
     .await
     .context("set_scope_now")?;
-    Ok(())
-}
-
-/// Clear the ScopeNow override after the scope dispatch completes (or is declined).
-#[cfg(feature = "autoresearch")]
-#[tracing::instrument(name = "db.clear_scope_now", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", key = %key), err)]
-pub(crate) async fn clear_scope_now(ex: impl PgExecutor<'_>, key: &str) -> Result<()> {
-    sqlx::query!(
-        "UPDATE issues SET scope_now_justification = NULL, scope_now_max_cost = NULL WHERE key = $1",
-        key,
-    )
-    .execute(ex)
-    .await
-    .context("clear_scope_now")?;
     Ok(())
 }
 
@@ -595,20 +321,6 @@ pub(crate) async fn set_redispatch(
     .execute(ex)
     .await
     .context("set_redispatch")?;
-    Ok(())
-}
-
-/// Clear the redispatch stash once the re-dispatched run launches.
-#[cfg(feature = "autoresearch")]
-#[tracing::instrument(name = "db.clear_redispatch", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", key = %key), err)]
-pub(crate) async fn clear_redispatch(ex: impl PgExecutor<'_>, key: &str) -> Result<()> {
-    sqlx::query!(
-        "UPDATE issues SET redispatch_justification = NULL WHERE key = $1",
-        key,
-    )
-    .execute(ex)
-    .await
-    .context("clear_redispatch")?;
     Ok(())
 }
 

@@ -17,8 +17,6 @@
 //! - [`AgentSource::Command`]: run a deterministic shell command in the workspace for
 //!   examples/tests; native `AgentEvent` JSON lines are decoded, everything else is raw.
 
-#[cfg(feature = "autoresearch")]
-pub(crate) mod activity;
 pub(crate) mod agent_session;
 pub(crate) mod engine;
 pub(crate) mod event;
@@ -32,8 +30,6 @@ pub(crate) mod turn;
 use crate::agent::event::{AgentEvent, RawStream};
 use crate::agent::harness::backend;
 use crate::args::{Args, Paths};
-#[cfg(feature = "autoresearch")]
-use crate::manifest::AgentBackend;
 use crucible::deadline::{Deadline, Supervised};
 use crucible_harness::otel::OtelCollector;
 use std::io::{BufRead, BufReader, Read};
@@ -63,20 +59,6 @@ pub enum AgentSource {
     /// The `command` backend: run a fixed shell command in the workspace as the proposal
     /// (deterministic, no LLM). Its stdout flows through the same sink; cost is 0.
     Command(String),
-}
-
-#[cfg(feature = "autoresearch")]
-pub(crate) fn supports_persistent_sessions(args: &Args) -> bool {
-    backend_supports_persistent_sessions(args.agent_backend, args.harness())
-}
-
-#[cfg(feature = "autoresearch")]
-/// Capability predicate used by runtime admission and scope preview.
-pub(crate) fn backend_supports_persistent_sessions(
-    backend: AgentBackend,
-    harness: crate::knobs::Harness,
-) -> bool {
-    backend == AgentBackend::Command || harness.spec().persistent_sessions
 }
 
 /// A spawned transport: a child process plus the streams a turn reads from it.
@@ -234,20 +216,6 @@ fn local_command(
             .env_remove(crucible::plan::INPUTS_FILE_ENV);
     }
     Ok(cmd)
-}
-
-#[cfg(feature = "autoresearch")]
-/// Run one agent turn against the source resolved from `args`. `sink(raw_line, stream,
-/// event)` is called per output line; returns the turn's [`TurnOutcome`]: the highest cost the
-/// agent reported (0 if none) plus the transport failure that stopped it, if any.
-pub fn run_turn(
-    args: &Args,
-    p: &Paths,
-    prompt: &str,
-    json: bool,
-    sink: impl FnMut(&str, RawStream, Option<&AgentEvent>),
-) -> TurnOutcome {
-    run_turn_with_session(args, p, prompt, json, None, None, sink)
 }
 
 /// Run a turn using a prepared session; the caller commits successful transport afterward. A turn

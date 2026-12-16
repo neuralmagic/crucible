@@ -6,15 +6,7 @@
 //! events). All drive the identical keep/discard logic, so headless is a first-class
 //! mode, not a degraded fallback.
 
-#[cfg(feature = "autoresearch")]
-pub(crate) mod console;
 pub(crate) use crucible::evidence as evidence_client;
 pub(crate) mod flow_dd;
-#[cfg(feature = "autoresearch")]
-pub(crate) mod reporter;
-#[cfg(feature = "autoresearch")]
-pub(crate) mod result_mode;
 pub(crate) mod sandbox_bind;
 pub(crate) mod session;
-#[cfg(feature = "autoresearch")]
-pub(crate) mod stream;

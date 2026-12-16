@@ -22,14 +22,7 @@ pub struct RepoRef {
     name: String,
 }
 
-impl RepoRef {
-    /// The `owner/repo` wire form the rest of the controller (the `repos`/`issues` tables, the
-    /// GitHub API paths) already speaks.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn as_repo_string(&self) -> String {
-        format!("{}/{}", self.org, self.name)
-    }
-}
+impl RepoRef {}
 
 impl fmt::Display for RepoRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -115,78 +108,9 @@ impl fmt::Display for WhitelistError {
 
 impl std::error::Error for WhitelistError {}
 
-/// The deploy-pinned org whitelist (`CONTROLLER_ALLOWED_ORGS` / `--allowed-org`) plus the
-/// env-seeded repo list (`CONTROLLER_WATCHED_REPOS` / `--repo`) that's exempt from it — those
-/// repos were operator-provisioned at deploy time, not added live through the API. An empty
-/// whitelist locks new-repo addition closed by default (matching [`crate::identity::auth::Roles`]'s
-/// empty-list-locks-closed convention), while env-seeded repos keep working untouched.
-#[cfg(feature = "autoresearch")]
-#[derive(Debug, Clone, Default)]
-pub struct RepoWhitelist {
-    allowed_orgs: Vec<String>,
-    env_repos: Vec<String>,
-}
-
-#[cfg(feature = "autoresearch")]
-fn normalize(items: Vec<String>) -> Vec<String> {
-    items
-        .into_iter()
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-#[cfg(feature = "autoresearch")]
-impl RepoWhitelist {
-    /// Build from the raw config lists (arbitrary case/whitespace; normalized once here).
-    pub(crate) fn new(allowed_orgs: Vec<String>, env_repos: Vec<String>) -> Self {
-        RepoWhitelist {
-            allowed_orgs: normalize(allowed_orgs),
-            env_repos: normalize(env_repos),
-        }
-    }
-
-    /// Whether `repo` (`org/name`) was seeded from the boot-time env config — exempt from the
-    /// whitelist check, compared case-insensitively (repo casing in config/DB isn't normalized).
-    fn is_env_seeded(&self, repo: &str) -> bool {
-        let repo = repo.to_lowercase();
-        self.env_repos.contains(&repo)
-    }
-
-    /// The deploy-pinned allowed-org list (normalized). Surfaced read-only (`GET /api/access`) so
-    /// the `/admin` repo-add form can show the boundary instead of leaving admins to guess which
-    /// orgs `POST /api/repos` will accept.
-    pub(crate) fn allowed_orgs(&self) -> &[String] {
-        &self.allowed_orgs
-    }
-
-    /// Check `repo_ref` against the whitelist: allowed if its org (case-insensitively) is on the
-    /// list, or if the full `org/name` was env-seeded at boot.
-    pub(crate) fn check(&self, repo_ref: &RepoRef) -> Result<(), WhitelistError> {
-        if self.is_env_seeded(&repo_ref.as_repo_string()) {
-            return Ok(());
-        }
-        let org = repo_ref.org.to_lowercase();
-        if self.allowed_orgs.contains(&org) {
-            Ok(())
-        } else {
-            Err(WhitelistError::OrgNotAllowed)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn parses_a_well_formed_repo() {
-        let r: RepoRef = "owner/repo".parse().expect("parses");
-        assert_eq!(r.org, "owner");
-        assert_eq!(r.name, "repo");
-        assert_eq!(r.as_repo_string(), "owner/repo");
-    }
 
     #[test]
     fn rejects_wrong_slash_count() {
@@ -272,53 +196,5 @@ mod tests {
         let r: RepoRef = "my-org_1/repo.name_v2".parse().expect("parses");
         assert_eq!(r.org, "my-org_1");
         assert_eq!(r.name, "repo.name_v2");
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn whitelist_matches_org_case_insensitively() {
-        let wl = RepoWhitelist::new(vec!["NeuralMagic".to_string()], vec![]);
-        let r: RepoRef = "neuralmagic/llm-d".parse().expect("parses");
-        assert!(wl.check(&r).is_ok());
-        let r2: RepoRef = "NEURALMAGIC/llm-d".parse().expect("parses");
-        assert!(wl.check(&r2).is_ok());
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn whitelist_rejects_org_not_on_the_list() {
-        let wl = RepoWhitelist::new(vec!["neuralmagic".to_string()], vec![]);
-        let r: RepoRef = "someoneelse/repo".parse().expect("parses");
-        assert_eq!(wl.check(&r).unwrap_err(), WhitelistError::OrgNotAllowed);
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn empty_whitelist_locks_closed() {
-        let wl = RepoWhitelist::new(vec![], vec![]);
-        let r: RepoRef = "anyone/repo".parse().expect("parses");
-        assert_eq!(wl.check(&r).unwrap_err(), WhitelistError::OrgNotAllowed);
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn env_seeded_repo_is_exempt_from_the_whitelist() {
-        let wl = RepoWhitelist::new(vec![], vec!["owner/repo".to_string()]);
-        let r: RepoRef = "owner/repo".parse().expect("parses");
-        assert!(
-            wl.check(&r).is_ok(),
-            "env-seeded repo bypasses the org check"
-        );
-        // A different repo under the same org is NOT exempt just because one sibling was seeded.
-        let r2: RepoRef = "owner/other".parse().expect("parses");
-        assert_eq!(wl.check(&r2).unwrap_err(), WhitelistError::OrgNotAllowed);
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn env_seeded_match_is_case_insensitive() {
-        let wl = RepoWhitelist::new(vec![], vec!["Owner/Repo".to_string()]);
-        let r: RepoRef = "owner/repo".parse().expect("parses");
-        assert!(wl.check(&r).is_ok());
     }
 }

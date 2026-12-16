@@ -414,13 +414,6 @@ impl ParkReason {
         Self::Legacy(s.to_string())
     }
 
-    /// Gates `reconcile_parked`'s ONLY auto-unpark path. Replaces the
-    /// `starts_with("stale: no upstream activity")` match.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn auto_unparkable_on_activity(&self) -> bool {
-        matches!(self, Self::StaleRankHorizon { .. })
-    }
-
     /// The SPA's secrets call-out: the refusal a launch was parked on, which names the declared
     /// name nothing is bound to or the secret the launcher does not own. Derived here so no page
     /// has to match on the reason's wording.
@@ -429,18 +422,6 @@ impl ParkReason {
             Self::SecretsUnresolved { detail } => Some(detail),
             _ => None,
         }
-    }
-
-    /// The SPA's "closable upstream" signal (`IssueDto::stale_closable`).
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn is_stale_closable(&self) -> bool {
-        matches!(self, Self::StaleAlreadyImplemented { .. })
-    }
-
-    /// Replaces `api/builds.rs`'s `starts_with("image build failed:")`.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn is_image_build_failure(&self) -> bool {
-        matches!(self, Self::ImageBuildFailed { .. })
     }
 }
 

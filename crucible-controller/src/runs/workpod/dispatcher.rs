@@ -229,50 +229,11 @@ pub struct TerminalState {
 }
 
 impl TerminalState {
-    /// The kubelet termination envelope, available only for a terminal pod.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn termination_message(&self) -> Option<&str> {
-        match self.phase {
-            TurnPhase::TimedOut => None,
-            TurnPhase::Succeeded | TurnPhase::Failed => self.message.as_deref(),
-        }
-    }
-
     /// The current container-waiting reason, available only while the pod is non-terminal.
     pub(crate) fn waiting_detail(&self) -> Option<&str> {
         match self.phase {
             TurnPhase::TimedOut => self.message.as_deref(),
             TurnPhase::Succeeded | TurnPhase::Failed => None,
         }
-    }
-}
-
-/// Whether an orphaned turn pod can be adopted NOW without blocking the single queue worker: already
-/// terminal (collect the result), or gone (adopt anyway — the collection records the lost turn so the
-/// row never wedges at `running`). A still-running pod says no: dispatch defers it (a `Launched`
-/// outcome) and the completion watch re-drives on its terminal edge. The 1s poll is the whole point —
-/// it never parks the worker on a live 5-120 minute turn. Shared by the reconcile adopt-first pre-pass
-/// and the dispatch-side adopt guard.
-///
-/// A transient or auth-rejected API failure also defers adoption: an unanswered call does not
-/// establish that the pod is gone, and adopting then would record a possibly-live turn as lost.
-/// Only a definitive 404 (or a non-kube error, matching pre-existing behavior) adopts.
-#[cfg(feature = "autoresearch")]
-pub(crate) async fn turn_pod_adoptable(
-    dispatcher: &dyn PodDispatcher,
-    cluster: &str,
-    namespace: &str,
-    pod_name: &str,
-) -> bool {
-    match dispatcher
-        .await_terminal(cluster, namespace, pod_name, Duration::from_secs(1))
-        .await
-    {
-        Ok(t) => t.phase != TurnPhase::TimedOut,
-        Err(e) => !matches!(
-            crate::runs::workpod::retry::classify_chain(&e),
-            Some(crate::runs::workpod::retry::KubeFailure::Transient)
-                | Some(crate::runs::workpod::retry::KubeFailure::AuthRejected(_))
-        ),
     }
 }

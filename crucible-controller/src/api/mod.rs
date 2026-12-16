@@ -18,8 +18,6 @@ pub mod state;
 use state::*;
 
 mod agent_auth;
-#[cfg(feature = "autoresearch")]
-mod autoresearch;
 mod conditional;
 
 pub(crate) mod dto;
@@ -478,8 +476,6 @@ pub(crate) fn openapi_spec() -> anyhow::Result<String> {
     let mut doc = ApiDoc::openapi();
     doc.merge(agent_auth::IdentityDoc::openapi());
     doc.merge(agent_auth::AgentToolsDoc::openapi());
-    #[cfg(feature = "autoresearch")]
-    doc.merge(autoresearch::AutoresearchDoc::openapi());
     Ok(doc.to_json()?)
 }
 
@@ -774,12 +770,6 @@ pub fn router(state: ApiState) -> Router {
             crate::authz::shares::grant_provider_share,
             crate::authz::shares::revoke_provider_share
         ));
-    #[cfg(feature = "autoresearch")]
-    let router = if state.autoresearch {
-        autoresearch::routes(router)
-    } else {
-        router
-    };
     let router = match state.identities {
         true => agent_auth::identity_routes(router),
         false => router,

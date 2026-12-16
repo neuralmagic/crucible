@@ -21,7 +21,6 @@ pub(crate) enum RunError {
     PlaybookNeedsBudget,
     #[error("--rex-port requires --mux rex, got --mux {mux}")]
     RexPortRequiresRexMux { mux: &'static str },
-    #[cfg(not(feature = "autoresearch"))]
     #[error(
         "this crucible was built without the scored loop; rebuild with `--features autoresearch`, \
          or run a playbook with `crucible plan run`"
@@ -77,36 +76,6 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
         std::process::exit(1);
     }
 
-    #[cfg(feature = "autoresearch")]
-    if let Some(Cmd::Scope(args)) = cli.command {
-        // The engine runtime a `--propose` openshell turn runs on; held for the duration of
-        // `scope::run`.
-        let engine = crate::agent::engine::EngineCtx::new()?;
-        return crate::scope::run(args, engine.handle());
-    }
-
-    #[cfg(feature = "autoresearch")]
-    if let Some(Cmd::WatchPr {
-        pr,
-        control_addr,
-        reseed,
-        bot_user,
-        allow_user,
-        poll_secs,
-        once,
-    }) = cli.command
-    {
-        return crate::cli::scored::watch_pr(
-            &pr,
-            control_addr,
-            reseed,
-            bot_user,
-            allow_user,
-            poll_secs,
-            once,
-        );
-    }
-
     if let Some(Cmd::OpenshellGateway) = cli.command {
         return crate::openshell::gateway::serve();
     }
@@ -128,29 +97,6 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
         // The engine runtime the S3 GetObject block_ons on (for `object_store::fetch_object`).
         let engine = crate::agent::engine::EngineCtx::new()?;
         return crate::object_store::fetch_object(uri, out, &engine.handle());
-    }
-
-    // One code-grounded ranking turn over an existing checkout. A cheap, checkout-backed agent turn
-    // that gates scope spend by confirming an API-tier verdict. Prints verdict JSON. The controller
-    // shells this from its escalation arm.
-    #[cfg(feature = "autoresearch")]
-    if let Some(Cmd::LoopStates { format }) = &cli.command {
-        print!(
-            "{}",
-            match format {
-                crate::cli::StatesFormat::Markdown => crate::runloop::machine::markdown(),
-                crate::cli::StatesFormat::Mermaid => crate::runloop::machine::mermaid(),
-                crate::cli::StatesFormat::Dot => crate::runloop::machine::dot(),
-            }
-        );
-        return Ok(());
-    }
-
-    #[cfg(feature = "autoresearch")]
-    if let Some(Cmd::RankGrounded(args)) = cli.command {
-        // The engine runtime an openshell grounded turn runs on.
-        let engine = crate::agent::engine::EngineCtx::new()?;
-        return crate::scope::rank_grounded::run(args, engine.handle());
     }
 
     if let Some(Cmd::Deps {
@@ -465,18 +411,6 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
         };
     }
 
-    // One run path: a `crucible.toml` manifest builds the World + Judge and anchors every path.
-    // The engine runtime is created here, once, and its handle rides the run's Args to every async
-    // call site (the openshell turns, the swept S3 publish calls). Held to the end of the process
-    // (the loop exits via `process::exit`), so the runtime stays alive under the loop.
-    #[cfg(feature = "autoresearch")]
-    {
-        let engine = crate::agent::engine::EngineCtx::new()?;
-        let mut run = cli.run;
-        run.engine = Some(engine.handle());
-        crate::cli::scored::run_from_manifest(run)
-    }
-    #[cfg(not(feature = "autoresearch"))]
     {
         let _ = cli.run;
         Err(RunError::ScoredLoopNotBuilt.into())

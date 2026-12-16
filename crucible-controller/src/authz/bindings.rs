@@ -960,112 +960,6 @@ pub static BINDINGS: &[Binding] = &[
     bind("GET", "/api/teams/{slug}/audit", R::Team, V::Read, Route),
 ];
 
-/// The autoresearch lane's bindings, served only when that lane is built.
-#[cfg(feature = "autoresearch")]
-static AUTORESEARCH_BINDINGS: &[Binding] = &[
-    bind("GET", "/api/autopilot", R::Platform, V::Read, Route),
-    bind("POST", "/api/autopilot", R::Platform, V::Update, Platform),
-    bind("GET", "/api/issues", R::Issue, V::Read, Route),
-    bind("GET", "/api/issues/facets", R::Issue, V::Read, Route),
-    bind("POST", "/api/issues/rerank", R::Issue, V::Launch, Platform),
-    bind("GET", "/api/issues/{key}", R::Issue, V::Read, Route),
-    bind("GET", "/api/issues/{key}/journey", R::Issue, V::Read, Route),
-    bind("GET", "/api/issues/{key}/builds", R::Build, V::Read, Route),
-    bind(
-        "GET",
-        "/api/issues/{key}/scope-report",
-        R::Issue,
-        V::Read,
-        Route,
-    ),
-    bind(
-        "GET",
-        "/api/issues/{key}/scope-transcript",
-        R::Issue,
-        V::Read,
-        Route,
-    ),
-    bind(
-        "POST",
-        "/api/issues/{key}/bump",
-        R::Issue,
-        V::Update,
-        Platform,
-    ),
-    bind(
-        "POST",
-        "/api/issues/{key}/redispatch",
-        R::Issue,
-        V::Launch,
-        Platform,
-    ),
-    bind(
-        "POST",
-        "/api/issues/{key}/rerank",
-        R::Issue,
-        V::Launch,
-        Platform,
-    ),
-    bind(
-        "POST",
-        "/api/issues/{key}/scope",
-        R::Issue,
-        V::Launch,
-        Platform,
-    ),
-    bind(
-        "GET",
-        "/api/approvals/{scope_id}/evidence",
-        R::Issue,
-        V::Read,
-        Route,
-    ),
-    bind("POST", "/api/jira", R::Issue, V::Create, Platform),
-    bind("POST", "/api/scenarios", R::Issue, V::Create, Platform),
-    bind(
-        "POST",
-        "/api/scenarios/{key}/approve",
-        R::Issue,
-        V::Approve,
-        Platform,
-    ),
-    bind("GET", "/api/turns", R::Issue, V::Read, Route),
-    bind("GET", "/api/turns/{pod_name}", R::Issue, V::Read, Route),
-    bind(
-        "GET",
-        "/api/turns/{pod_name}/live",
-        R::Issue,
-        V::Read,
-        Route,
-    ),
-    bind("GET", "/api/repos", R::Repo, V::Read, Route),
-    bind("POST", "/api/repos", R::Repo, V::Create, Platform),
-    bind("DELETE", "/api/repos/{repo}", R::Repo, V::Delete, Platform),
-    bind(
-        "POST",
-        "/api/repos/{repo}/pause",
-        R::Repo,
-        V::Update,
-        Platform,
-    ),
-    bind(
-        "POST",
-        "/api/repos/{repo}/resume",
-        R::Repo,
-        V::Update,
-        Platform,
-    ),
-    bind("GET", "/api/builds", R::Build, V::Read, Route),
-    bind(
-        "POST",
-        "/api/builds/{id}/rebuild",
-        R::Build,
-        V::Update,
-        Platform,
-    ),
-    bind("POST", "/api/packs/launch", R::Playbook, V::Launch, Route),
-];
-
 /// The cluster identity, consent and MCP sign-in routes, served when people sign in to MCP clients
 /// or link cluster identities.
 static IDENTITY_BINDINGS: &[Binding] = &[
@@ -1137,20 +1031,11 @@ pub fn bindings() -> impl Iterator<Item = &'static Binding> {
         .iter()
         .chain(IDENTITY_BINDINGS)
         .chain(AGENT_TOOL_BINDINGS);
-    #[cfg(feature = "autoresearch")]
-    let core = core.chain(AUTORESEARCH_BINDINGS.iter());
     core
 }
 
 /// Whether `binding` belongs to the autoresearch lane, which only an entitled caller may reach.
 fn in_autoresearch_lane(binding: &Binding) -> bool {
-    #[cfg(feature = "autoresearch")]
-    {
-        AUTORESEARCH_BINDINGS
-            .as_ptr_range()
-            .contains(&std::ptr::from_ref(binding))
-    }
-    #[cfg(not(feature = "autoresearch"))]
     {
         let _ = binding;
         false

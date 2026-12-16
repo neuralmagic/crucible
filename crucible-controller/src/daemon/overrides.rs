@@ -122,19 +122,6 @@ impl OverrideStore {
         .with_context(|| format!("taking the pending override for {key}"))?;
         row.map(pending_override).transpose()
     }
-
-    /// Every intent waiting to be applied, in key order.
-    #[cfg(all(test, feature = "autoresearch"))]
-    pub(crate) async fn submitted(&self) -> Result<Vec<Override>> {
-        let rows: Vec<PendingRow> = sqlx::query_as(
-            "SELECT key, kind, reason, priority, actor, justification, max_cost \
-             FROM pending_overrides ORDER BY key",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .context("reading the pending overrides")?;
-        rows.into_iter().map(pending_override).collect()
-    }
 }
 
 /// Where the API/UI hands an [`Override`] off: stash the intent durably, enqueue the key. Reconcile
@@ -155,12 +142,6 @@ impl QueueOverrideSink {
         self.store.stash(ov).await?;
         self.queue.enqueue_urgent(key);
         Ok(())
-    }
-
-    /// Every intent submitted and not yet applied.
-    #[cfg(all(test, feature = "autoresearch"))]
-    pub(crate) async fn pending(&self) -> Result<Vec<Override>> {
-        self.store.submitted().await
     }
 }
 

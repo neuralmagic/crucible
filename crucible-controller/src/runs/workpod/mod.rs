@@ -33,7 +33,6 @@ pub(crate) mod agent_servers;
 pub mod buildit;
 mod core;
 pub(crate) mod dispatcher;
-mod drain;
 pub mod environments;
 pub mod gateway;
 mod git_sidecar;
@@ -46,8 +45,6 @@ pub(crate) mod retry;
 mod run;
 pub(crate) mod run_resources;
 mod scrape;
-#[cfg(feature = "autoresearch")]
-mod spec;
 mod sweep;
 #[cfg(test)]
 mod tests;
@@ -75,14 +72,8 @@ pub(crate) async fn issue_dispatch_cluster(
 }
 
 pub(crate) use core::*;
-#[cfg(feature = "autoresearch")]
-pub(crate) use dispatcher::*;
-#[cfg(feature = "autoresearch")]
-pub(crate) use drain::*;
 pub(crate) use markers::*;
 pub(crate) use run::run_inputs;
-#[cfg(feature = "autoresearch")]
-pub(crate) use run::*;
 pub(crate) use scrape::*;
 pub(crate) use sweep::*;
 
@@ -97,7 +88,5 @@ pub use run::{
     LaunchSecrets, RunAdmission, RunDisposition, RunDocs, RunRenderOpts, collect_run_pod,
     render_run_docs, run_pod_name, stamp_run_pod,
 };
-#[cfg(feature = "autoresearch")]
-pub use run::{ScopeOutcome, dispatch_scope};
 pub(crate) use run::{dispatch_run, teardown_run_resources};
 pub use sweep::reconcile_on_startup;

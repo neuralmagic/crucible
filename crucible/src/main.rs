@@ -31,23 +31,15 @@ mod agent;
 mod args;
 mod cli;
 mod control;
-#[cfg(feature = "autoresearch")]
-mod identity;
 mod object_store;
 mod process;
 mod report;
-#[cfg(feature = "autoresearch")]
-mod runloop;
-#[cfg(feature = "autoresearch")]
-mod scope;
 #[cfg(test)]
 mod test_fixtures;
 #[cfg(test)]
 mod testing;
 pub(crate) use crucible_harness::stream_json;
 
-#[cfg(feature = "autoresearch")]
-use crucible::errors;
 use crucible::{deploy, duration, exposure, flow, knobs, manifest, outputs, turn_trace};
 
 /// The OpenShell turn runtime. The gateway client and the egress policy are library code (the
@@ -71,14 +63,12 @@ mod openshell {
 mod plan {
     #[cfg(test)]
     pub use crucible::plan::resume;
-    #[cfg(feature = "autoresearch")]
-    pub use crucible::plan::worktree;
     pub use crucible::plan::{
         INPUTS_ENV, INPUTS_FILE_ENV, STAGED_INPUTS, TASK_NAME_ENV, admission, attempt, exec,
         history, input_delivery, ir, machine, route, run, runner, setup, starlark, task_runner,
         term_img, workflow, workspace_runner,
     };
-    #[cfg(any(test, feature = "autoresearch"))]
+    #[cfg(test)]
     pub use crucible::plan::{files, template};
 
     pub mod cli;

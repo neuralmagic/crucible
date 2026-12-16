@@ -1,15 +1,9 @@
 //! The shared vocabulary of a run: its CLI options ([`Args`]), the paths everything anchors
 //! off ([`Paths`]), and the inputs resolved once before the loop starts ([`Prepared`]).
 
-#[cfg(feature = "autoresearch")]
-use crate::duration::parse_duration;
-#[cfg(feature = "autoresearch")]
-use crate::identity;
 use crate::manifest;
 use crate::openshell;
 use std::path::PathBuf;
-#[cfg(feature = "autoresearch")]
-use std::time::Duration;
 
 /// Which front-end to drive the loop with.
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -202,20 +196,20 @@ pub(crate) struct Args {
     /// Publish-on-keep (composite only): per-component `(name, owner/repo)` fork map, populated from the
     /// composite manifest's `[[component]].pr_repo`, not a CLI flag. Each touched component opens one
     /// cross-linked draft PR against its fork.
-    #[cfg_attr(not(feature = "autoresearch"), allow(dead_code))]
+    #[allow(dead_code)]
     #[arg(skip)]
     pub component_pr_repos: Vec<(String, String)>,
     /// Declared pipeline artifacts (from `[[workspace.artifact]]`), for the publish layer:
     /// each `embed` match lands in the PR body and the S3 run record. No CLI flag.
-    #[cfg_attr(not(feature = "autoresearch"), allow(dead_code))]
+    #[allow(dead_code)]
     #[arg(skip)]
     pub artifacts: Vec<manifest::Artifact>,
     /// Wide-round search config (from `[search]`). No CLI flag, set by `run_from_manifest`.
-    #[cfg_attr(not(feature = "autoresearch"), allow(dead_code))]
+    #[allow(dead_code)]
     #[arg(skip)]
     pub search: Option<manifest::SearchCfg>,
     /// Manifest-only authored workflow.
-    #[cfg_attr(not(feature = "autoresearch"), allow(dead_code))]
+    #[allow(dead_code)]
     #[arg(skip)]
     pub workflow: Option<crate::plan::workflow::WorkflowCfg>,
     /// Manifest injects restored in each task workspace.
@@ -255,18 +249,6 @@ impl Args {
         <Flagless as clap::Parser>::try_parse_from(["crucible"]).map(|f| f.run)
     }
 
-    #[cfg(feature = "autoresearch")]
-    /// Parse `--max-time` (e.g. `30m`) into a duration; None when unset/invalid.
-    pub(crate) fn max_time(&self) -> Option<Duration> {
-        parse_duration(&self.max_time)
-    }
-
-    #[cfg(feature = "autoresearch")]
-    /// Parse `--max-park` into a duration; None = wait on an approval indefinitely.
-    pub(crate) fn max_park(&self) -> Option<Duration> {
-        parse_duration(&self.max_park)
-    }
-
     /// The resolved agent harness: CLI `--harness` > manifest `[agent].harness` (folded on by
     /// `apply_agent_cfg`) > claude. Paths that never see a manifest (rank-grounded, scope) get
     /// the claude default.
@@ -286,13 +268,6 @@ impl Args {
     /// vendor rates, else nothing.
     pub(crate) fn pricing(&self) -> crate::agent::event::Pricing {
         crate::agent::event::Pricing::resolve(self.model(), self.price.as_ref())
-    }
-
-    /// The engine runtime, which every async call site runs on; an error, never a panic, when
-    /// the arm that built this run never built one.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn engine_handle(&self) -> Result<&tokio::runtime::Handle, EngineUninitialized> {
-        self.engine.as_ref().ok_or(EngineUninitialized)
     }
 
     /// The slice a harness backend reads to build a turn.
@@ -343,15 +318,6 @@ impl Args {
     }
 }
 
-/// An async call site reached before the arm that owns the run built the engine runtime.
-#[cfg(feature = "autoresearch")]
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "the engine runtime is not initialized (EngineCtx::new was not called before an async call \
-     site) — this is an engine wiring bug"
-)]
-pub(crate) struct EngineUninitialized;
-
 /// What a harness backend reads off a run to build one turn: the resolved harness and model,
 /// the agent knobs, and the manifest `[agent].env`.
 #[derive(Clone, Copy)]
@@ -394,35 +360,6 @@ pub(crate) struct SandboxTurn<'a> {
 }
 
 pub(crate) use crucible::paths::Paths;
-
-/// Inputs resolved once before the loop (and before any UI takes the screen).
-#[cfg(feature = "autoresearch")]
-#[derive(Clone)]
-pub(crate) struct Prepared {
-    pub goal: String,
-    pub template: String,
-    /// `<YYYYMMDDTHHMMSSZ>-<goal-slug>`: the publish join key (S3 prefix, branch, PR↔S3).
-    pub run_id: String,
-    /// Cross-run memory: the prior run's tried-ideas rows for this goal, seeded from S3 at startup
-    /// (empty when there's no prior run / no results bucket). Rendered into `RESULTS.md` so the
-    /// agent's "read what's been tried" step inherits history across runs, not just iterations.
-    pub prior: String,
-    /// The world's comparability key, computed once at setup from the frozen manifest + workspace(s).
-    /// Stamped into the session log and publish summary at run start.
-    pub identity: identity::RunIdentity,
-    /// `[judge].skip_baseline`: baseline (and re-scope re-baseline) snapshots only, no measure.
-    pub skip_baseline: bool,
-    /// `[preflight]`: the rung ladder run against the unmodified tree before iteration 1. `None`
-    /// = no preflight.
-    pub preflight: Option<manifest::PreflightCfg>,
-    /// The build modes a `{mode}` preflight rung fans out over, from
-    /// `[measure.build].mutable_kwargs.mode`. Empty when the domain declares none (validation
-    /// already rejected a `{mode}` rung in that case).
-    pub preflight_modes: Vec<String>,
-    /// `[agent].seed_diff` content, handed to iteration 1's prompt as labeled seed material (its
-    /// content hash rides `identity.seed_hash`). `None` = an unseeded run.
-    pub seed_diff: Option<String>,
-}
 
 /// The agent a launch names in place of the manifest's `[agent]` defaults. A task that pins its
 /// own harness or model keeps it; the override replaces only what the manifest would have

@@ -675,69 +675,6 @@ fn report_spend(lane: &Lane<'_>, banked: f64, live: &mut TurnCost, ev: &AgentEve
     }
 }
 
-#[cfg(feature = "autoresearch")]
-/// What the scored loop's candidate turn reports while it runs.
-pub(crate) enum CandidateEvent<'a> {
-    /// The turn is about to start, resuming or starting this session if it has one.
-    Starting(Option<&'a crate::agent::agent_session::SessionTurn>),
-    /// One line of the agent's output, with the event it decoded to, if any.
-    Line(&'a str, RawStream, Option<&'a AgentEvent>),
-}
-
-/// The scored loop's candidate turn for `task`: `prompt`, or `resume_prompt` when the task's
-/// session resumes, run in the shared workspace under `deadline`. The turn edits the
-/// workspace and writes no result file, so a turn whose transport held passes, and one whose
-/// own result says it failed is a measured failure of the candidate.
-#[cfg(feature = "autoresearch")]
-pub(crate) fn candidate_turn(
-    runner: &HarnessRunner,
-    task: &Task,
-    prompt: &str,
-    resume_prompt: &str,
-    deadline: Option<Deadline>,
-    on_event: &mut dyn FnMut(CandidateEvent<'_>),
-) -> Attempt {
-    let session = match crate::agent::agent_session::prepare_named(
-        &runner.paths.state,
-        task.session.as_deref(),
-    ) {
-        Ok(session) => session,
-        Err(note) => return Attempt::transport(TransportCause::Workspace, note),
-    };
-    on_event(CandidateEvent::Starting(session.as_ref()));
-    let cx = TurnCx {
-        args: &runner.dispatch,
-        paths: &runner.paths,
-        name: &task.name.0,
-        deadline,
-        ledgered: task.session.is_some(),
-        lane: None,
-    };
-    let prompt = crate::agent::agent_session::effective_prompt(
-        session.as_ref(),
-        prompt,
-        Some(resume_prompt),
-    );
-    let (cost, stop) = stream_turn(
-        &cx,
-        prompt,
-        session.as_ref(),
-        0.0,
-        &mut |line, stream, ev| on_event(CandidateEvent::Line(line, stream, ev)),
-    );
-    let outcome = match stop {
-        TurnStop::Clean => AttemptOutcome::Pass(serde_json::json!({ "cost_usd": cost })),
-        TurnStop::TimedOut(deadline) => AttemptOutcome::TimedOut(deadline),
-        TurnStop::Transport(failure) => AttemptOutcome::Transport(failure),
-        TurnStop::Reported(failure) => AttemptOutcome::fail(failure.note),
-    };
-    Attempt {
-        outcome,
-        cost_usd: cost,
-        repairs: Vec::new(),
-    }
-}
-
 /// Resume `session` to fix a passing attempt whose output breaks the task's declared emits or
 /// files, for at most `task.repair` turns. Each turn is told what broke, in the masked notes
 /// validation produced, and its result replaces the attempt's; a turn that writes no result

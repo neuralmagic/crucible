@@ -28,19 +28,6 @@ pub(crate) struct Cli {
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Cmd {
-    /// Discovery (lane B): scan watched repos' issues (since each repo's watermark), rank them by
-    /// judge-tier, and upsert them into the controller ledger.
-    #[cfg(feature = "autoresearch")]
-    Triage {
-        #[command(flatten)]
-        cfg: crucible_controller::ControllerCfg,
-        /// Force a full resync: ignore each watched repo's stored watermark for this one sweep
-        /// and re-fetch + re-upsert every issue, not just what changed. The backfill/repair path
-        /// for columns added to `issues` after rows were first triaged (e.g. `title`/`author`),
-        /// since a normal sweep only re-fetches issues whose upstream `updated_at` moved.
-        #[arg(long)]
-        full: bool,
-    },
     /// Controller: reconcile the ledger — pick → scope → approve → launch → record — either once to
     /// quiescence (`--once`) or as a resident daemon.
     Autopilot {
@@ -83,35 +70,6 @@ pub(crate) enum Cmd {
     OidcClaims {
         #[arg(long, default_value = "openid email profile")]
         scopes: String,
-    },
-    /// Measurement harness: for each already-ranked issue in a repo, run the grounded ranker and emit
-    /// a markdown report comparing the API tier against the grounded tier (agreement rate,
-    /// disagreement matrix, cost, wall time) plus the raw rows as JSONL. Read-only over the ledger:
-    /// it writes no tiers, only `rank-compare` ledger rows, and is resumable (skips issues already
-    /// in the out JSONL).
-    #[cfg(feature = "autoresearch")]
-    RankCompare {
-        #[command(flatten)]
-        cfg: crucible_controller::ControllerCfg,
-        /// The repo whose ranked issues to compare (owner/repo). Positional: the flattened
-        /// controller config already owns the repeatable `--repo` flag, so a long flag here
-        /// would collide and clap silently feeds every value to the flattened one.
-        #[arg(value_name = "REPO")]
-        repo: String,
-        /// Cap the number of issues compared this run (0 = all).
-        #[arg(long, default_value_t = 0)]
-        limit: usize,
-        /// Only compare issues the API ranker actually ranked (a non-null ranked-content hash),
-        /// excluding any tier set by other means.
-        #[arg(long)]
-        only_ranked: bool,
-        /// The markdown report to write (its `.jsonl` sidecar lands beside it).
-        #[arg(long)]
-        out: PathBuf,
-        /// Override the grounded turn's agent with a `command`-backend script (the test seam,
-        /// threaded down to each `rank-grounded` invocation).
-        #[arg(long, hide = true)]
-        agent_cmd: Option<String>,
     },
 }
 
@@ -157,8 +115,6 @@ pub(crate) enum DbAction {
 fn main() -> Result<()> {
     crucible_controller::install_crypto_provider();
     match Cli::parse().command {
-        #[cfg(feature = "autoresearch")]
-        Cmd::Triage { cfg, full } => dispatch_triage(cfg, full),
         Cmd::Autopilot { cfg, once } => dispatch_autopilot(cfg, once),
         Cmd::Db { action } => dispatch_db(action),
         Cmd::Openapi => {
@@ -182,15 +138,6 @@ fn main() -> Result<()> {
             crucible_controller::identity::oidc::claims_probe::run(&cfg, &mut std::io::stdout())
                 .await
         }),
-        #[cfg(feature = "autoresearch")]
-        Cmd::RankCompare {
-            cfg,
-            repo,
-            limit,
-            only_ranked,
-            out,
-            agent_cmd,
-        } => dispatch_rank_compare(cfg, repo, limit, only_ranked, out, agent_cmd),
     }
 }
 
@@ -249,76 +196,6 @@ async fn push_cluster_snapshot(
         "pushed {cluster}: {} pool(s), kueue={}",
         snapshot.pools.len(),
         snapshot.kueue.as_ref().map_or(0, |k| k.len())
-    );
-    Ok(())
-}
-
-/// `crucible-controller triage`: open the ledger, triage every watched repo (fetch changed issues,
-/// rank by judge-tier, upsert), and print a summary table.
-#[cfg(feature = "autoresearch")]
-fn dispatch_triage(cfg: crucible_controller::ControllerCfg, full: bool) -> Result<()> {
-    if cfg.repos.is_empty() {
-        anyhow::bail!(
-            "crucible-controller triage needs at least one watched repo: pass --repo owner/repo \
-             (repeatable) or set CONTROLLER_WATCHED_REPOS"
-        );
-    }
-    let rt = cli_runtime()?;
-    let summaries = rt.block_on(async {
-        let db = cfg.open_db().await?;
-        let mut summaries = Vec::with_capacity(cfg.repos.len());
-        for repo in &cfg.repos {
-            summaries.push(crucible_controller::triage_repo(&db, repo, full).await?);
-        }
-        Ok::<Vec<crucible_controller::TriageSummary>, anyhow::Error>(summaries)
-    })?;
-
-    println!(
-        "{:<30} {:>5} {:>9} {:>8} {:>9} {:>8}",
-        "repo", "new", "changed", "parked", "skipped", "retired"
-    );
-    for s in &summaries {
-        println!(
-            "{:<30} {:>5} {:>9} {:>8} {:>9} {:>8}",
-            s.repo, s.new, s.changed, s.parked, s.skipped_closed, s.retired
-        );
-    }
-    Ok(())
-}
-
-/// `crucible-controller rank-compare`: open the ledger, run the grounded ranker against each
-/// already-ranked issue in `repo`, and emit the comparison report + JSONL.
-#[cfg(feature = "autoresearch")]
-fn dispatch_rank_compare(
-    cfg: crucible_controller::ControllerCfg,
-    repo: String,
-    limit: usize,
-    only_ranked: bool,
-    out: PathBuf,
-    agent_cmd: Option<String>,
-) -> Result<()> {
-    let rt = cli_runtime()?;
-    let summary = rt.block_on(async {
-        let db = cfg.open_db().await?;
-        crucible_controller::issues::compare::run_compare(
-            &db,
-            &cfg,
-            &crucible_controller::issues::compare::CompareOpts {
-                repo,
-                limit,
-                only_ranked,
-                out,
-                agent_cmd,
-            },
-        )
-        .await
-    })?;
-    println!(
-        "crucible-controller rank-compare: {} compared ({} new this run), {} agree — report at {}",
-        summary.total,
-        summary.newly_compared,
-        summary.agreements,
-        summary.report_path.display()
     );
     Ok(())
 }
@@ -572,23 +449,6 @@ async fn run_autopilot_daemon(mut cfg: crucible_controller::ControllerCfg) -> Re
         .context("opening the controller ledger")?
         .with_metrics(metrics.clone());
 
-    #[cfg(feature = "autoresearch")]
-    if cfg.autoresearch_enabled() {
-        // The autopilot flag: one instance shared between the HTTP surface (POST flips it) and the
-        // reconcile wiring (reads the AtomicBool cache per pass). Loaded once, cloned for serve().
-        let autopilot = crucible_controller::AutopilotFlag::load(db.pool())
-            .await
-            .context("loading the autopilot flag")?;
-        cfg.autopilot = Some(autopilot.clone());
-        // A flip written through any replica reaches this process's AtomicBool within the poll
-        // interval; the task dies with the process.
-        tokio::spawn(
-            autopilot
-                .clone()
-                .refresh_loop(std::time::Duration::from_secs(5)),
-        );
-    }
-
     // The runtime override store (Lane O2): defaults from the parsed cfg, live overrides from a
     // watched ConfigMap. Create-if-missing + an initial load so the first reconcile sees any
     // standing overrides, then thread the handle onto cfg (every clone shares the one cache) and
@@ -672,17 +532,6 @@ async fn run_autopilot_daemon(mut cfg: crucible_controller::ControllerCfg) -> Re
         tokio::spawn(async move {
             contracts.check_all(targets).await;
         });
-    }
-    #[cfg(feature = "autoresearch")]
-    if cfg.autoresearch_enabled() {
-        // The build backend, when `--build-backends` is set with creds: routes a declared build to the
-        // forge cluster/github dispatcher. Off ⇒ the not-installed stub parks a `[build]` pack with a
-        // clear reason rather than dispatching a build no one configured creds for.
-        if let Some(backend) = crucible_controller::builds::lifecycle::forge_backend_from_cfg(&cfg)
-        {
-            tracing::info!("autopilot: build backends installed (cluster + github-actions)");
-            cfg.runtime.builds = std::sync::Arc::new(backend);
-        }
     }
 
     // The discovery cadence re-reads the effective config each tick, so an override to
@@ -961,15 +810,6 @@ async fn run_autopilot_daemon(mut cfg: crucible_controller::ControllerCfg) -> Re
                 "autopilot: pack agent backfill failed; unstamped packs cannot launch"
             ),
         }
-        #[cfg(feature = "autoresearch")]
-        if cfg.autoresearch_enabled() {
-            // Seed the runtime repo watch-set (Lane O3) from the boot-time env config: idempotent,
-            // and never un-watches or overwrites a row an admin already added/paused/unwatched.
-            // Discovery itself never reads `cfg.repos` again after this — see `Db::watched_repos`.
-            crucible_controller::issues::repo_watch::seed_watched_repos(db.pool(), &cfg.repos)
-                .await
-                .context("seeding the watched-repo set from CONTROLLER_WATCHED_REPOS")?;
-        }
         // Recover the dispatch location of runs written before `runs.cluster` existed, so the live
         // relay stops asking the hub about pods that only ever existed on a spoke. Needs the
         // cluster registry above to ask each spoke for its namespace, so it runs here rather than
@@ -1015,19 +855,6 @@ async fn run_autopilot_daemon(mut cfg: crucible_controller::ControllerCfg) -> Re
             cfg.effective().failed_pod_keep,
         )
         .await;
-        #[cfg(feature = "autoresearch")]
-        if cfg.autoresearch_enabled() {
-            // Re-adopt in-flight builds by listing Jobs/runs (never from memory): a build whose
-            // Job/run vanished during downtime resolves from the registry in one pass instead of
-            // waiting out its full timeout. Best-effort — a failed sweep only delays that
-            // resolution to the next poll.
-            if let Err(e) = crucible_controller::builds::lifecycle::adopt_builds(&db, &cfg).await {
-                tracing::warn!(
-                    error = %format!("{e:#}"),
-                    "autopilot: build startup adoption failed, the next reconcile poll retries"
-                );
-            }
-        }
         // Settle the local-mode runs a restart orphaned before anything re-drives them: the
         // supervisor died with the last process, so their launches would sit at `running` forever.
         if let Err(e) = crucible_controller::runs::local_run::adopt_orphans(&db, &cfg).await {
@@ -1041,25 +868,6 @@ async fn run_autopilot_daemon(mut cfg: crucible_controller::ControllerCfg) -> Re
             count = keys.len(),
             "autopilot: non-terminal issues re-enqueued at startup"
         );
-        #[cfg(feature = "autoresearch")]
-        if cfg.autoresearch_enabled() {
-            // Backfill `upstream_updated_at` for rows ingested before the column existed, so the
-            // rank horizon can gate on it. Spawned (a rate-limited GitHub must not stall boot) and
-            // repeated by the discovery cycle while NULL rows remain, so a failure here only delays
-            // the stamp.
-            let backfill_db = db.clone();
-            tokio::spawn(async move {
-                if let Err(e) =
-                    crucible_controller::issues::triage::backfill_upstream_updated_at(&backfill_db)
-                        .await
-                {
-                    tracing::warn!(
-                        error = %format!("{e:#}"),
-                        "autopilot: upstream_updated_at backfill failed, the next discovery cycle retries"
-                    );
-                }
-            });
-        }
         // The image catalog watcher: sweeps the configured repositories on an interval and on
         // `POST /api/images/refresh`; off when no repository is configured.
         if !cfg.image_catalog_repos.is_empty() {
@@ -1133,177 +941,4 @@ fn controller_api_addr() -> std::net::SocketAddr {
 const CONTROLLER_API_PORT: u16 = 8870;
 
 #[cfg(test)]
-mod tests {
-    #[cfg(feature = "autoresearch")]
-    use crate::Cli;
-    #[cfg(feature = "autoresearch")]
-    use crate::dispatch_triage;
-    #[cfg(feature = "autoresearch")]
-    use clap::Parser;
-    #[cfg(feature = "autoresearch")]
-    use std::fs;
-    #[cfg(feature = "autoresearch")]
-    use std::path::PathBuf;
-
-    /// Serializes the tests below that point the process-global `GITHUB_API_URL` at a local
-    /// listener — two such tests would otherwise race on the one environ.
-    #[cfg(feature = "autoresearch")]
-    fn github_env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    #[cfg(feature = "autoresearch")]
-    fn tempdir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "crucible-controller-bin-test-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or_default()
-        ));
-        fs::create_dir_all(&dir).expect("mkdir tmp");
-        dir
-    }
-
-    #[cfg(feature = "autoresearch")]
-    fn controller_cfg_from(argv: &[&str]) -> crucible_controller::ControllerCfg {
-        #[derive(clap::Parser)]
-        struct Harness {
-            #[command(flatten)]
-            cfg: crucible_controller::ControllerCfg,
-        }
-        Harness::parse_from(argv).cfg
-    }
-
-    /// A unique ledger URL on the test server, so tests never write into the `DATABASE_URL`
-    /// database itself (that's the sqlx-prepare schema database).
-    #[cfg(feature = "autoresearch")]
-    fn test_ledger_url(name: &str) -> String {
-        let base =
-            std::env::var("DATABASE_URL").expect("DATABASE_URL must point at the test server");
-        crucible_controller::sibling_db_url(
-            &base,
-            &format!("crucible_bin_{name}_{}", std::process::id()),
-        )
-        .expect("deriving a test ledger URL")
-    }
-
-    /// `crucible-controller triage --full` parses to `Cmd::Triage { full: true, .. }` (the
-    /// backfill/repair flag threaded from clap into [`dispatch_triage`]); omitting it defaults to
-    /// `false` — a normal sweep never accidentally pays for a full resync.
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn triage_full_flag_parses_and_defaults_to_false() {
-        let cli = Cli::parse_from([
-            "crucible-controller",
-            "triage",
-            "--repo",
-            "owner/repo",
-            "--full",
-        ]);
-        match cli.command {
-            crate::Cmd::Triage { full, .. } => assert!(full),
-            _ => panic!("expected Cmd::Triage"),
-        }
-
-        let cli = Cli::parse_from(["crucible-controller", "triage", "--repo", "owner/repo"]);
-        match cli.command {
-            crate::Cmd::Triage { full, .. } => {
-                assert!(!full, "--full must default to false")
-            }
-            _ => panic!("expected Cmd::Triage"),
-        }
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn dispatch_triage_requires_at_least_one_watched_repo() {
-        let dir = tempdir("triage-no-repos");
-        let cfg = controller_cfg_from(&["ctl", "--state-dir", &dir.to_string_lossy()]);
-        let err = dispatch_triage(cfg, false)
-            .expect_err("no --repo must be an error, not a silent no-op");
-        assert!(err.to_string().contains("watched repo"));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A one-shot listener standing in for api.github.com: drains the request headers and answers
-    /// `200 OK` with `body`.
-    #[cfg(feature = "autoresearch")]
-    fn stub_github(body: &'static str) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
-        use std::io::{Read as _, Write as _};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let addr = listener.local_addr().expect("local addr");
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            let mut buf = [0u8; 4096];
-            let mut read = 0;
-            while !buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = stream.read(&mut buf[read..]).expect("read request");
-                if n == 0 {
-                    break;
-                }
-                read += n;
-            }
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            stream.write_all(resp.as_bytes()).expect("write response");
-        });
-        (addr, server)
-    }
-
-    /// `crucible-controller triage` end to end against a real listener standing in for
-    /// api.github.com: fetch, upsert, and confirm the row lands in the ledger this CLI path opens —
-    /// with no tier (triage is pure discovery, tiering is the ranker's job alone at reconcile time).
-    #[cfg(feature = "autoresearch")]
-    #[test]
-    fn dispatch_triage_fetches_and_upserts_into_the_ledger() {
-        let _guard = github_env_lock();
-
-        let dir = tempdir("triage-e2e");
-        let (addr, server) = stub_github(
-            r#"[{"number": 9, "title": "panic on empty header", "body": "steps to reproduce: send an empty header", "labels": [{"name": "bug"}], "html_url": "https://github.com/owner/repo/issues/9", "updated_at": "2026-07-01T00:00:00Z", "state": "open"}]"#,
-        );
-
-        unsafe {
-            std::env::set_var("GITHUB_API_URL", format!("http://{addr}"));
-        }
-        let db_url = test_ledger_url("triage_e2e");
-        let cfg = controller_cfg_from(&[
-            "ctl",
-            "--state-dir",
-            &dir.to_string_lossy(),
-            "--repo",
-            "owner/repo",
-            "--db",
-            &db_url,
-        ]);
-        dispatch_triage(cfg, false).expect("triage ok");
-        unsafe {
-            std::env::remove_var("GITHUB_API_URL");
-        }
-        server.join().expect("server thread");
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        let issue = rt
-            .block_on(async {
-                let db = crucible_controller::Db::open(&db_url).await?;
-                crucible_controller::issues::store::get_issue(db.pool(), "owner/repo#9").await
-            })
-            .expect("db query ok")
-            .expect("issue tracked");
-        assert!(
-            issue.tier.is_none(),
-            "triage is pure discovery: no tier guess"
-        );
-        assert_eq!(issue.status, crucible_controller::Status::New);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-}
+mod tests {}

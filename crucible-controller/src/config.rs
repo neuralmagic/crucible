@@ -524,11 +524,6 @@ pub struct ControllerCfg {
     /// release namespace via the downward API.
     #[arg(long = "overrides-namespace", env = "CONTROLLER_OVERRIDES_NAMESPACE")]
     pub overrides_namespace: Option<String>,
-    /// The runtime autopilot flag, loaded from its ledger row after parsing. `None` in tests
-    /// (treated as enabled). Set by the daemon before handing the cfg to the reconcile wiring.
-    #[cfg(feature = "autoresearch")]
-    #[arg(skip)]
-    pub autopilot: Option<crate::daemon::autopilot_flag::AutopilotFlag>,
     /// Run the autoresearch lane: GitHub discovery, ranking, scoping, the approval gate, builds and
     /// scored loop runs, with their routes. Off, the controller runs playbooks only. Needs a build
     /// with the `autoresearch` feature.
@@ -1068,13 +1063,6 @@ impl ControllerCfg {
             .unwrap_or_else(|| self.pod_namespace.clone())
     }
 
-    /// The `POST /api/repos` org whitelist + env-seeded-repo exemption built off this parsed
-    /// config — see [`crate::issues::repo_ref::RepoWhitelist`].
-    #[cfg(feature = "autoresearch")]
-    pub fn repo_whitelist(&self) -> crate::issues::repo_ref::RepoWhitelist {
-        crate::issues::repo_ref::RepoWhitelist::new(self.allowed_orgs.clone(), self.repos.clone())
-    }
-
     /// The Postgres ledger URL (`--db` / `DATABASE_URL`).
     pub fn db_url(&self) -> &str {
         &self.db
@@ -1110,17 +1098,9 @@ impl ControllerCfg {
         self.scratch_dir.as_deref().unwrap_or(&self.state_dir)
     }
 
-    /// Whether machine-initiated spend is allowed: `true` when the autopilot flag is absent
-    /// (tests, no flag loaded) or explicitly enabled; `false` when an admin disabled it via
-    /// `POST /api/autopilot`.
-    #[cfg(feature = "autoresearch")]
-    pub(crate) fn autopilot_enabled(&self) -> bool {
-        self.autopilot.as_ref().is_none_or(|f| f.is_enabled())
-    }
-
     /// Whether the autoresearch lane runs: built with the feature and switched on.
     pub fn autoresearch_enabled(&self) -> bool {
-        cfg!(feature = "autoresearch") && self.autoresearch
+        false && self.autoresearch
     }
 
     /// Whether `DATABASE_URL` asks the daemon to run its own Postgres.
@@ -1140,7 +1120,7 @@ impl ControllerCfg {
 
     /// Refuse `CONTROLLER_AUTORESEARCH=true` on a build without the feature.
     pub fn validate_autoresearch(&self) -> Result<()> {
-        if self.autoresearch && !cfg!(feature = "autoresearch") {
+        if self.autoresearch && !false {
             bail!(
                 "CONTROLLER_AUTORESEARCH is on, but this crucible-controller was built without the autoresearch feature"
             );
@@ -1687,10 +1667,10 @@ mod tests {
         c.validate_autoresearch()
             .expect("off validates on every build");
         let c = crate::testing::cfg_from_args(["ctl", "--autoresearch"]);
-        assert_eq!(c.autoresearch_enabled(), cfg!(feature = "autoresearch"));
+        assert_eq!(c.autoresearch_enabled(), false);
         assert_eq!(
             c.validate_autoresearch().is_ok(),
-            cfg!(feature = "autoresearch"),
+            false,
             "switching the lane on needs a build that carries it"
         );
     }

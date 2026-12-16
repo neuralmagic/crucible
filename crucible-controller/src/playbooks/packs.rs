@@ -168,24 +168,6 @@ pub(crate) async fn store_pack(pool: &PgPool, key: &str, pack: &Deliverable) -> 
         .await
 }
 
-/// Store a pod-delivered pack tarball as `key`'s durable pack. The tarball is read as a pack
-/// first, so a hostile, non-pack, or over-budget blob is refused before anything is stored.
-#[cfg(feature = "autoresearch")]
-pub(crate) async fn store_pack_tarball(
-    pool: &PgPool,
-    key: &str,
-    tar_gz: &[u8],
-) -> Result<StoredPack> {
-    let tar_gz = tar_gz.to_vec();
-    let pack = tokio::task::spawn_blocking(move || {
-        Deliverable::new(crucible_contract::pack_tree::read_tar_gz(&tar_gz)?)
-    })
-    .await
-    .context("joining the pack read worker")?
-    .context("reading the pack tarball")?;
-    store_pack(pool, key, &pack).await
-}
-
 /// Store the pack in a local directory as `key`'s durable pack, refused when it is not a pack or
 /// is over the delivery budget.
 pub async fn store_pack_tree(pool: &PgPool, key: &str, dir: &Path) -> Result<StoredPack> {
@@ -301,66 +283,6 @@ pub(crate) async fn steer_md(pool: &PgPool, key: &str, pack_dir: &Path) -> Resul
 /// The pack-relative path a run reads steering from.
 pub(crate) const STEER_MD: &str = "STEER.md";
 
-/// Write the pack a scope of `key` froze into a scratch tree: the stored tree `frozen` names, or
-/// `key`'s stored pack for a scope that recorded none. `None` when that is no pack.
-#[cfg(feature = "autoresearch")]
-pub(crate) async fn materialize_frozen(
-    pool: &PgPool,
-    key: &str,
-    frozen: Option<&TreeDigest>,
-) -> Result<Option<MaterializedPack>> {
-    let Some(digest) = frozen else {
-        return materialize_pack(pool, key).await;
-    };
-    let tree = crate::playbooks::pack_trees::get_tree(pool, digest)
-        .await?
-        .with_context(|| format!("the pack tree {digest} {key} froze is not stored"))?;
-    tokio::task::spawn_blocking(move || materialize_tree(&tree))
-        .await
-        .context("joining the pack materialization worker")?
-        .with_context(|| format!("writing the frozen pack for {key}"))
-        .map(Some)
-}
-
-/// [`materialize_frozen`], falling back to an empty scratch tree when no pack is stored — the
-/// pre-tarball semantics of a missing `packs/<key>/` dir (`plan_builds` sees no manifest; a real
-/// `deploy render` fails loudly at dispatch).
-#[cfg(feature = "autoresearch")]
-pub(crate) async fn materialize_pack_or_empty(
-    pool: &PgPool,
-    key: &str,
-    frozen: Option<&TreeDigest>,
-) -> Result<MaterializedPack> {
-    if let Some(pack) = materialize_frozen(pool, key, frozen).await? {
-        return Ok(pack);
-    }
-    materialize_tree(&PackTree::default())
-}
-
-/// Read one file (by pack-relative path) of `key`'s stored pack. `None` when no pack is stored or
-/// the file isn't in it.
-#[cfg(feature = "autoresearch")]
-pub(crate) async fn read_pack_file(pool: &PgPool, key: &str, name: &str) -> Result<Option<String>> {
-    use crate::playbooks::pack_trees::PackRef;
-    let slug = crate::model::sanitize_key(key);
-    let bytes = match crate::runs::blob_store::pack_ref(pool, &slug).await? {
-        None => return Ok(None),
-        Some(PackRef::Tree(digest)) => {
-            crate::playbooks::pack_trees::read_file(pool, &digest, name).await?
-        }
-        Some(legacy) => {
-            let tree = crate::playbooks::pack_trees::load(pool, legacy).await?;
-            name.parse::<crucible_contract::pack_tree::PackFilePath>()
-                .ok()
-                .and_then(|path| tree.into_files().remove(&path))
-        }
-    };
-    bytes
-        .map(String::from_utf8)
-        .transpose()
-        .with_context(|| format!("{name} in the stored pack for {key} is not text"))
-}
-
 /// Why a pack tree could not be read back as text files.
 #[derive(Debug, thiserror::Error)]
 pub enum ReadTreeError {
@@ -451,46 +373,6 @@ mod tests {
             .expect("store");
         assert_eq!(stored.tree, tree.digest());
         assert_eq!(stored_row().await, expected);
-
-        #[cfg(feature = "autoresearch")]
-        {
-            sqlx::query("DELETE FROM pack_tarballs")
-                .execute(&pool)
-                .await
-                .expect("clear");
-            let legacy = tar_pack_tree(dir.path()).expect("legacy tar");
-            assert_ne!(legacy, tarball, "a different encoding of the same tree");
-            store_pack_tarball(&pool, "owner/repo#7", &legacy)
-                .await
-                .expect("store");
-            assert_eq!(stored_row().await, expected);
-        }
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn missing_pack_is_none_and_or_empty_gives_a_bare_tree(pool: sqlx::PgPool) {
-        assert!(
-            materialize_pack(&pool, "owner/repo#404")
-                .await
-                .expect("materialize")
-                .is_none()
-        );
-        let pack = materialize_pack_or_empty(&pool, "owner/repo#404", None)
-            .await
-            .expect("or_empty");
-        assert!(pack.path().is_dir());
-        assert_eq!(
-            std::fs::read_dir(pack.path()).expect("read").count(),
-            0,
-            "empty tree"
-        );
-        assert!(
-            read_pack_file(&pool, "owner/repo#404", "SCOPE.md")
-                .await
-                .expect("read")
-                .is_none()
-        );
     }
 
     /// Steering rows never enter the materialized tree; they are appended onto the pack's own
@@ -552,125 +434,6 @@ mod tests {
             [b"frozen guidance\n".as_slice(), &second].concat(),
             first,
             "a pack without STEER.md receives the rows alone"
-        );
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn a_traversal_tarball_is_refused_before_it_is_stored(pool: sqlx::PgPool) {
-        use std::io::Write as _;
-        // `tar::Builder::append_data` itself refuses `..` paths, so the hostile archive is
-        // crafted at the raw-header level — what a malicious pod could emit.
-        let path = "../escape.txt";
-        let mut header = tar::Header::new_gnu();
-        let name = &mut header.as_gnu_mut().expect("gnu header").name;
-        name[..path.len()].copy_from_slice(path.as_bytes());
-        header.set_size(4);
-        header.set_mode(0o644);
-        header.set_cksum();
-        let mut builder = tar::Builder::new(Vec::new());
-        builder.append(&header, "evil".as_bytes()).unwrap();
-        let tar_bytes = builder.into_inner().unwrap();
-        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        enc.write_all(&tar_bytes).unwrap();
-        let evil = enc.finish().unwrap();
-
-        let err = store_pack_tarball(&pool, "owner/repo#7", &evil)
-            .await
-            .expect_err("traversal refused");
-        assert!(format!("{err:#}").contains("escapes"), "{err:#}");
-        assert!(
-            crate::runs::blob_store::get_pack(&pool, "owner_repo_7")
-                .await
-                .expect("get")
-                .is_none(),
-            "nothing was stored"
-        );
-    }
-
-    /// Bytes gzip cannot shrink, so a tree of them delivers about its own size.
-    #[cfg(feature = "autoresearch")]
-    fn incompressible(len: usize) -> Vec<u8> {
-        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
-        (0..len)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                x as u8
-            })
-            .collect()
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn an_oversize_pack_is_refused_before_it_is_stored(pool: sqlx::PgPool) {
-        let budget = crucible_contract::pack_tree::DELIVERY_BUDGET_BYTES;
-        let over_budget = PackTree::from_pairs(&[("blob", &incompressible(budget + 4096))])
-            .expect("tree")
-            .tarball()
-            .expect("tarball");
-        let expansion = crucible_contract::pack_tree::MAX_EXPANDED_BYTES as usize;
-        let bomb = PackTree::from_pairs(&[("zeros", &vec![0u8; expansion + 1])])
-            .expect("tree")
-            .tarball()
-            .expect("tarball");
-        assert!(bomb.len() < budget, "{} gzipped bytes", bomb.len());
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("blob"), incompressible(budget + 4096)).expect("write");
-
-        let refusals = [
-            store_pack_tarball(&pool, "owner/repo#7", &over_budget)
-                .await
-                .expect_err("over budget"),
-            store_pack_tarball(&pool, "owner/repo#7", &bomb)
-                .await
-                .expect_err("expands too far"),
-            store_pack_tree(&pool, "owner/repo#7", dir.path())
-                .await
-                .expect_err("over budget on disk"),
-        ];
-
-        for (err, says) in
-            refusals
-                .iter()
-                .zip(["delivery budget", "expands past", "delivery budget"])
-        {
-            assert!(format!("{err:#}").contains(says), "{err:#}");
-        }
-        let stored: i64 = sqlx::query_scalar(
-            "SELECT (SELECT count(*) FROM pack_tarballs) + (SELECT count(*) FROM pack_trees)",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("count");
-        assert_eq!(stored, 0, "nothing was stored");
-    }
-
-    #[cfg(feature = "autoresearch")]
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn read_pack_file_scans_the_tarball_in_memory(pool: sqlx::PgPool) {
-        let tree = sample_tree();
-        store_pack_tree(&pool, "owner/repo#7", tree.path())
-            .await
-            .expect("store");
-        assert_eq!(
-            read_pack_file(&pool, "owner/repo#7", "SCOPE.md")
-                .await
-                .expect("read"),
-            Some("identity: v1:beef\n".to_string())
-        );
-        assert_eq!(
-            read_pack_file(&pool, "owner/repo#7", "gates/judge.py")
-                .await
-                .expect("read"),
-            Some("print(1)\n".to_string())
-        );
-        assert!(
-            read_pack_file(&pool, "owner/repo#7", "absent.md")
-                .await
-                .expect("read")
-                .is_none()
         );
     }
 

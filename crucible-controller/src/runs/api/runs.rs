@@ -587,30 +587,6 @@ pub(crate) async fn attach_run(
     crate::runs::rex::tmux_attach_response(&state, &caller, &headers, &run_id, ws).await
 }
 
-/// `GET /api/turns/{pod_name}/live` — a read-only SSE relay of a *running* turn pod's lifecycle +
-/// logs (`crate::runs::turn_live`). Event types: `phase` (pod phase, on connect and change), `progress`
-/// (a `CRUCIBLE_SCOPE_PROGRESS` round-boundary beat, JSON), `log` (a capped raw log line), and a
-/// terminal `end` (turn-not-running / pod-gone / completed: <phase> / timeout / error: …). An
-/// unknown pod name is a 404; a known non-running turn gets an immediate `end{turn-not-running}`.
-#[utoipa::path(
-    get,
-    path = "/api/turns/{pod_name}/live",
-    params(
-        ("pod_name" = String, Path, description = "The turn pod's k8s object name (the work-pod ledger key)")
-    ),
-    responses(
-        (status = 200, description = "SSE stream of live turn events (phase/progress/log/end)", content_type = "text/event-stream"),
-        (status = 404, description = "Turn not found", body = ErrorBody)
-    )
-)]
-#[cfg(feature = "autoresearch")]
-pub(crate) async fn live_turn(
-    State(state): State<ApiState>,
-    Path(pod_name): Path<String>,
-) -> Response {
-    crate::runs::turn_live::live_response(&state, &pod_name).await
-}
-
 /// `GET /api/runs` — the runs leaderboard: filter by `status`/`repo`/`dispatch_target`, sort by
 /// `best_score`/`cost`/`created` (+ `dir`), page with `limit`/`offset`.
 #[utoipa::path(

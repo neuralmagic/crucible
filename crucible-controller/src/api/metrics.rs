@@ -63,9 +63,6 @@ pub(crate) async fn gauge_state(
         *workpods.entry((row.kind, row.state.as_str())).or_insert(0) += 1;
     }
     let approvals_pending = i64::try_from(awaiting.len()).unwrap_or(i64::MAX);
-    #[cfg(feature = "autoresearch")]
-    let builds = build_gauges(db).await?;
-    #[cfg(not(feature = "autoresearch"))]
     let builds = std::collections::BTreeMap::new();
     Ok(crate::metrics::GaugeState {
         daily_spend_usd,
@@ -81,30 +78,4 @@ pub(crate) fn router(state: crate::api::state::ApiState) -> axum::Router {
     axum::Router::new()
         .route("/metrics", axum::routing::get(metrics_handler))
         .with_state(state)
-}
-
-/// Build pods by backend and state, for the build gauges.
-#[cfg(feature = "autoresearch")]
-async fn build_gauges(
-    db: &crate::client::Db,
-) -> anyhow::Result<std::collections::BTreeMap<(&'static str, &'static str), i64>> {
-    let build_rows = crate::builds::store::builds_in_states(
-        db.pool(),
-        &[
-            crate::builds::model::BuildState::Pending,
-            crate::builds::model::BuildState::Dispatched,
-            crate::builds::model::BuildState::Succeeded,
-            crate::builds::model::BuildState::Failed,
-            crate::builds::model::BuildState::TimedOut,
-        ],
-    )
-    .await?;
-    let mut builds: std::collections::BTreeMap<(&'static str, &'static str), i64> =
-        std::collections::BTreeMap::new();
-    for row in build_rows {
-        *builds
-            .entry((row.backend.as_str(), row.state.as_str()))
-            .or_insert(0) += 1;
-    }
-    Ok(builds)
 }
