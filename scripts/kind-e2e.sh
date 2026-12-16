@@ -130,7 +130,6 @@ WORK="$TOP"
 ARTIFACTS="${ARTIFACT_DIR:-$TOP/artifacts}"
 OWN_PG=""
 PG=""
-BUILD_PIDS=()
 CREATE_PIDS=()
 SHARD_PIDS=()
 CONTROLLER_PID=""
@@ -207,7 +206,7 @@ halt() {
 
 cleanup() {
     local rc=$? p shard
-    for p in ${BUILD_PIDS[@]+"${BUILD_PIDS[@]}"} ${SHARD_PIDS[@]+"${SHARD_PIDS[@]}"}; do kill "$p" 2>/dev/null || true; done
+    for p in ${SHARD_PIDS[@]+"${SHARD_PIDS[@]}"}; do kill "$p" 2>/dev/null || true; done
     for p in ${CREATE_PIDS[@]+"${CREATE_PIDS[@]}"}; do wait "$p" 2>/dev/null || true; done
     if [ "$rc" -ne 0 ]; then
         mkdir -p "$ARTIFACTS"
@@ -906,18 +905,11 @@ NODE_ARCH=$(docker info -f '{{.Architecture}}')
 case "$NODE_ARCH" in x86_64 | amd64) NODE_ARCH=amd64 ;; aarch64 | arm64) NODE_ARCH=arm64 ;; esac
 
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
-    log "building the controller, crux, buildit, and crucible for the host, beside both with the autoresearch lane"
-    (cd "$ROOT" && SQLX_OFFLINE=true cargo build --locked -q -p crucible -p crucible-controller -p crux -p buildit --bins) &
-    BUILD_PIDS+=($!)
-    (cd "$ROOT" && SQLX_OFFLINE=true cargo build --locked -q -p crucible --features autoresearch \
-        --bin crucible --target-dir "$ROOT/target/autoresearch")
-    (cd "$ROOT" && SQLX_OFFLINE=true cargo build --locked -q -p crucible-controller --features autoresearch \
-        --bin crucible-controller --target-dir "$ROOT/target/autoresearch") &
-    BUILD_PIDS+=($!)
+    log "building the controller, crux, buildit, and crucible for the host with the autoresearch lane"
+    (cd "$ROOT" && SQLX_OFFLINE=true cargo build --locked -q -p crucible -p crucible-controller -p crux -p buildit \
+        --bins --features crucible/autoresearch,crucible-controller/autoresearch)
 fi
 BIN="$ROOT/target/debug"
-AUTORESEARCH_CONTROLLER="$ROOT/target/autoresearch/debug/crucible-controller"
-AUTORESEARCH_ENGINE="$ROOT/target/autoresearch/debug/crucible"
 CONTROLLER_BIN="$BIN/crucible-controller"
 
 mkdir -p "$TOP/image"
@@ -927,7 +919,7 @@ if [ -n "${CRUCIBLE_LINUX_BIN:-}" ]; then
     cp "$CRUCIBLE_LINUX_BIN" "$TOP/image/crucible"
     LOOP_BASE="${LOOP_BASE:-ubuntu:24.04}"
 elif [ "$(uname -s)" = Linux ] && [ "$HOST_ARCH" = "$NODE_ARCH" ]; then
-    strip -o "$TOP/image/crucible" "$AUTORESEARCH_ENGINE"
+    strip -o "$TOP/image/crucible" "$BIN/crucible"
     if [ -z "${LOOP_BASE:-}" ] && [ -r /etc/os-release ]; then
         # Read the distribution without sourcing: /etc/os-release sets ID, which this script uses
         # for the run-scoped cluster and registry names.
@@ -949,7 +941,7 @@ else
         rust:1-bookworm sh -c 'export RUSTUP_TOOLCHAIN=$(ls /usr/local/rustup/toolchains | head -n1) && cargo build --locked -q -p crucible --features autoresearch --bin crucible && cp /ctarget/debug/crucible /out/ && strip /out/crucible'
     LOOP_BASE="${LOOP_BASE:-debian:bookworm-slim}"
 fi
-CONTRACT_VERSION=$("$AUTORESEARCH_ENGINE" --contract-version)
+CONTRACT_VERSION=$("$BIN/crucible" --contract-version)
 cp "$ROOT/tools/fake-agent.py" "$TOP/image/fake-agent.py"
 cp "$FIX/openshell-gateway" "$FIX/openshell" "$TOP/image/"
 mkdir -p "$TOP/image/python"
@@ -1030,10 +1022,6 @@ sed -e "s|@LOOP_IMAGE@|$LOOP_IMAGE|g" -e "s|@NODE_ARCH@|$NODE_ARCH|g" "$FIX/prof
 sed -e "s|@LOOP_IMAGE@|$MISMATCH_IMAGE|g" -e "s|@NODE_ARCH@|$NODE_ARCH|g" "$FIX/profile.toml.in" >"$TOP/profile-mismatch.toml"
 awk '{ print } /^\[cluster\]$/ { print "state_pvc = \"crucible-e2e-state\"" }' "$TOP/profile.toml" >"$TOP/profile-state.toml"
 
-for p in ${BUILD_PIDS[@]+"${BUILD_PIDS[@]}"}; do
-    wait "$p" || fail "a controller build failed"
-done
-BUILD_PIDS=()
 wait_for 60 postgres docker exec "$PG" pg_isready -h 127.0.0.1 -U postgres -d crucible
 PG_PORT=$(docker port "$PG" 5432/tcp | head -n1 | cut -d: -f2)
 

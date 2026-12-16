@@ -604,7 +604,6 @@ pass "[X] a schedule authorized before its playbook was deleted is refused with 
 
 # ---- scenario Q ----------------------------------------------------------------------------
 stop_controller
-CONTROLLER_BIN="$AUTORESEARCH_CONTROLLER"
 CONTROLLER_ENV=(CONTROLLER_AUTORESEARCH=true CONTROLLER_DAILY_COST_CEILING_USD=0)
 start_controller
 log "[Q] launching a direct autoresearch pack while a zero daily ceiling holds its run"
@@ -765,7 +764,7 @@ TOML
 
 # scope_marker <dir>: the pack marker payload a surviving scope of the dir emits.
 scope_marker() {
-    "$AUTORESEARCH_ENGINE" scope --pack "$1" --json --marker >"$1.out" 2>"$1.err" ||
+    "$BIN/crucible" scope --pack "$1" --json --marker >"$1.out" 2>"$1.err" ||
         fail "[V] the scope of $1 did not survive: $(grep CRUCIBLE_SCOPE_REPORT "$1.out")"
     sed -n 's/^CRUCIBLE_SCOPE_PACK: //p' "$1.out"
 }
