@@ -125,28 +125,6 @@ pub(crate) async fn set_work_pod_state(
     Ok(())
 }
 
-/// Delete every QUEUED work pod of an issue — the park purge. A park rejects the future spend those
-/// rows represent, so they must never later promote into a paid turn. A queued row never created a
-/// pod (only a spawn does), so there is nothing on the cluster to GC and no cost to unwind: the row
-/// is deleted outright rather than marked terminal, which also keeps it out of the daily-turn budget
-/// count (a purged row never ran). No ledger entry (a park moves no money). Returns how many rows it
-/// deleted (for the debug log / test).
-#[tracing::instrument(name = "db.purge_queued_work_pods", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", issue_key = %issue_key), err)]
-pub(crate) async fn purge_queued_work_pods(
-    ex: impl PgExecutor<'_>,
-    issue_key: &str,
-) -> Result<u64> {
-    let affected = sqlx::query!(
-        "DELETE FROM work_pods WHERE issue_key = $1 AND state = 'queued'",
-        issue_key,
-    )
-    .execute(ex)
-    .await
-    .context("purge_queued_work_pods")?
-    .rows_affected();
-    Ok(affected)
-}
-
 /// Every work pod in one of `states` — startup re-adoption (`running`) and orphan/GC sweeps
 /// (`succeeded`/`failed` uncollected) both read this. `states` is an internal whitelist of
 /// [`WorkPodState`] spellings, never caller input, so interpolating it into the `IN (…)` is safe.
@@ -191,7 +169,7 @@ pub(crate) async fn terminal_runs_with_running_pods(
          ORDER BY w.created_at ASC",
     )
     .bind(issue_key)
-    .bind(crate::runs::workpod::WorkKind::Run.label_value())
+    .bind(crate::runs::workpod::RUN_KIND)
     .bind(WorkPodState::Running.as_str())
     .fetch_all(ex)
     .await

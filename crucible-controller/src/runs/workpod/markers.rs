@@ -1,9 +1,5 @@
 use std::time::Duration;
 
-/// The label key every controller-owned work pod carries (`crucible.io/work-kind`), value the
-/// [`WorkKind::label_value`] — the selector a sweep reconciles `work_pods` rows against, and the
-/// same key `crucible deploy render-turn` stamps on a turn pod. A loop-run pod (`deploy render`,
-/// which knows nothing of work kinds) gets it stamped on by [`stamp_run_pod`].
 pub(crate) const WORK_KIND_LABEL: &str = "crucible.io/work-kind";
 
 /// The fragment identifying the loop-run wrapper's session delimiter line

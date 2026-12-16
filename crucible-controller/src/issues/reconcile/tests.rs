@@ -1080,10 +1080,10 @@ async fn ingest_completion_parks_loud_when_a_terminal_pod_has_no_session(
         db.pool(),
         &crate::runs::workpod::NewWorkPod {
             pod_name: "crucible-run-41".into(),
-            kind: crate::runs::workpod::WorkKind::Run.label_value().into(),
+            kind: crate::runs::workpod::RUN_KIND.into(),
             issue_key: Some("owner/repo#41".into()),
             state: crate::runs::workpod::WorkPodState::Running,
-            cost_tag: crate::runs::workpod::WorkKind::Run.cost_tag().into(),
+            cost_tag: crate::runs::workpod::RUN_KIND.into(),
             cluster: "hub".to_string(),
         },
     )
@@ -1154,10 +1154,10 @@ async fn disappeared_prestart_pod_is_infrastructure_failure_not_finished(
         db.pool(),
         &crate::runs::workpod::NewWorkPod {
             pod_name: "crucible-run-404".into(),
-            kind: crate::runs::workpod::WorkKind::Run.label_value().into(),
+            kind: crate::runs::workpod::RUN_KIND.into(),
             issue_key: Some("owner/repo#404".into()),
             state: crate::runs::workpod::WorkPodState::Running,
-            cost_tag: crate::runs::workpod::WorkKind::Run.cost_tag().into(),
+            cost_tag: crate::runs::workpod::RUN_KIND.into(),
             cluster: "hub".into(),
         },
     )
@@ -1205,10 +1205,10 @@ async fn ingest_completion_parks_with_the_rc_when_the_loop_died_before_publishin
         db.pool(),
         &crate::runs::workpod::NewWorkPod {
             pod_name: "crucible-run-51".into(),
-            kind: crate::runs::workpod::WorkKind::Run.label_value().into(),
+            kind: crate::runs::workpod::RUN_KIND.into(),
             issue_key: Some("owner/repo#51".into()),
             state: crate::runs::workpod::WorkPodState::Running,
-            cost_tag: crate::runs::workpod::WorkKind::Run.cost_tag().into(),
+            cost_tag: crate::runs::workpod::RUN_KIND.into(),
             cluster: "hub".to_string(),
         },
     )
@@ -2849,10 +2849,10 @@ async fn insert_running_run_pod(
         db.pool(),
         &crate::runs::workpod::NewWorkPod {
             pod_name: pod.into(),
-            kind: crate::runs::workpod::WorkKind::Run.label_value().into(),
+            kind: crate::runs::workpod::RUN_KIND.into(),
             issue_key: Some(key.into()),
             state: crate::runs::workpod::WorkPodState::Running,
-            cost_tag: crate::runs::workpod::WorkKind::Run.cost_tag().into(),
+            cost_tag: crate::runs::workpod::RUN_KIND.into(),
             cluster: cluster.into(),
         },
     )

@@ -173,9 +173,6 @@ pub enum ParkReason {
         engine_version: String,
         controller_version: String,
     },
-    /// A launch needs a render option the linked engine does not define. Deterministic, like a
-    /// version mismatch, but a matching engine version is no cure: the pin has to move forward.
-    UnsupportedTurnOption { option: String },
     /// The pack's sandbox image failed the capability preflight at dispatch. Deterministic until
     /// the pack, its image, or the dispatch default changes.
     ImagePreflightRefused { image: String, detail: String },
@@ -304,9 +301,6 @@ impl std::fmt::Display for ParkReason {
                 write!(f, "pack {digest} is unconvertible: {reason}")
             }
             Self::PlanRefused { detail } => write!(f, "plan refused: {detail}"),
-            Self::UnsupportedTurnOption { option } => {
-                write!(f, "unsupported turn option: {option}")
-            }
             Self::ImagePreflightRefused { image, detail } => {
                 write!(f, "image preflight refused {image}: {detail}")
             }
@@ -359,11 +353,6 @@ impl ParkReason {
         if let Some(detail) = s.strip_prefix("plan refused: ") {
             return Self::PlanRefused {
                 detail: detail.to_string(),
-            };
-        }
-        if let Some(option) = s.strip_prefix("unsupported turn option: ") {
-            return Self::UnsupportedTurnOption {
-                option: option.to_string(),
             };
         }
         if let Some(rest) = s.strip_prefix("image preflight refused ")

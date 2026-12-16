@@ -945,14 +945,9 @@ mod tests {
         )
         .await
         .unwrap();
-        crate::issues::transitions::park_and_purge(
-            &pool,
-            key,
-            "stuck",
-            crate::model::ParkedBy::Human,
-        )
-        .await
-        .unwrap();
+        crate::issues::transitions::force_park(&pool, key, "stuck", crate::model::ParkedBy::Human)
+            .await
+            .unwrap();
         let store = Arc::new(crate::daemon::overrides::OverrideStore::new(
             db.pool().clone(),
         ));

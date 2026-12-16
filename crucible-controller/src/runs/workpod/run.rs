@@ -17,8 +17,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------------------------
-// WorkKind::Run — the full autoresearch loop pod, folded onto the primitive. Rendered from the pack
-// manifest exactly as before, but dispatched + tracked + GC'd through `work_pods`. Its collection is
+// The run pod. Rendered from the pack manifest, dispatched + tracked + GC'd through `work_pods`. Its
+// collection is
 // out-of-band: the shared pod watch drives the `session.jsonl` ingest, so the dispatch here only ever
 // CREATEs the pod (never blocks a reconcile for the run's multi-hour life).
 // ---------------------------------------------------------------------------------------------
@@ -373,7 +373,7 @@ pub fn stamp_run_pod(
         .get_or_insert_with(Default::default)
         .insert(
             WORK_KIND_LABEL.to_string(),
-            WorkKind::Run.label_value().to_string(),
+            crate::runs::workpod::RUN_KIND.to_string(),
         );
     pod.metadata
         .annotations
@@ -541,7 +541,7 @@ pub struct LaunchSecrets {
 /// Record the refusal against the run's metrics and hand back the admission it resolves to.
 fn secrets_refused(db: &Db, reason: String) -> RunAdmission {
     if let Some(m) = db.metrics() {
-        m.record_turn(WorkKind::Run.label_value(), "secrets-refused");
+        m.record_turn(crate::runs::workpod::RUN_KIND, "secrets-refused");
     }
     RunAdmission::SecretsRefused { reason }
 }
@@ -591,7 +591,7 @@ pub(crate) async fn dispatch_run(
         u32::try_from(crate::runs::store::count_running(db.pool()).await?).unwrap_or(u32::MAX);
     if active >= eff.max_concurrent_pods {
         if let Some(m) = db.metrics() {
-            m.record_turn(WorkKind::Run.label_value(), "capped");
+            m.record_turn(crate::runs::workpod::RUN_KIND, "capped");
         }
         return Ok(RunAdmission::Capped);
     }
@@ -617,7 +617,7 @@ pub(crate) async fn dispatch_run(
             .collect();
     if let Err(failure) = cfg
         .runtime
-        .admit_contract(WorkKind::Run.into(), &targets)
+        .admit_contract(crate::runs::contract::RequestKind::Run, &targets)
         .await
     {
         let rejection = failure.into_rejection()?;
@@ -772,10 +772,10 @@ pub(crate) async fn dispatch_run(
                 location: &location,
                 work_pod: Some(&NewWorkPod {
                     pod_name: pod_name.clone(),
-                    kind: WorkKind::Run.label_value().to_string(),
+                    kind: crate::runs::workpod::RUN_KIND.to_string(),
                     issue_key: Some(issue_key.to_string()),
                     state: WorkPodState::Running,
-                    cost_tag: WorkKind::Run.cost_tag().to_string(),
+                    cost_tag: crate::runs::workpod::RUN_KIND.to_string(),
                     cluster: cluster.clone(),
                 }),
                 stamp_dispatcher: cfg.issues_run_tokens(),
@@ -1065,7 +1065,7 @@ pub(crate) async fn dispatch_run(
     match created {
         Ok(()) => {
             if let Some(m) = db.metrics() {
-                m.record_turn(WorkKind::Run.label_value(), "launched");
+                m.record_turn(crate::runs::workpod::RUN_KIND, "launched");
             }
             Ok(RunAdmission::Launched {
                 pod_name,
@@ -1117,7 +1117,7 @@ pub(crate) async fn dispatch_run(
             )
             .await;
             if let Some(m) = db.metrics() {
-                m.record_turn(WorkKind::Run.label_value(), "failed");
+                m.record_turn(crate::runs::workpod::RUN_KIND, "failed");
             }
             Err(released.context("dispatching the loop run"))
         }

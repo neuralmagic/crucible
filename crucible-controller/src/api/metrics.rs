@@ -47,7 +47,6 @@ pub(crate) async fn gauge_state(
         crate::runs::work_pods::work_pods_in_states(
             db.pool(),
             &[
-                crate::runs::workpod::WorkPodState::Queued,
                 crate::runs::workpod::WorkPodState::Running,
                 crate::runs::workpod::WorkPodState::Succeeded,
                 crate::runs::workpod::WorkPodState::Failed,

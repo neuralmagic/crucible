@@ -1,33 +1,15 @@
-//! The WorkPod dispatch primitive: the controller never runs an agent turn in-process. It
-//! dispatches a **controller-owned work pod** per unit of paid agent work — NON-BLOCKING: it creates
-//! the pod and returns, so the single serial queue worker never parks on a 5-120 minute turn and the
-//! per-kind concurrency cap can actually fan out. Collection is out-of-band: the shared pod-completion
-//! watch re-drives the issue on the pod's terminal edge, and the reconcile adopt-first pre-pass scrapes
-//! the result, folds it into the ledger (single-booking CAS), and GCs the pod. A hung pod that never
-//! terminates is reaped by [`sweep_timed_out_turns`]. Grounded ranking, scope proposal, and loop runs
-//! all fold onto this one primitive.
+//! The WorkPod dispatch primitive: the controller dispatches a **controller-owned run pod** per
+//! launch, NON-BLOCKING: it creates the pod and returns, so the serial queue worker never parks on
+//! a run. Collection is out-of-band: the shared pod-completion watch re-drives the launch on the
+//! pod's terminal edge, the completion edge ingests its session, and the sweep GCs the pod.
 //!
-//! The pieces here split by testability, deliberately:
-//!   * The **pure core** — [`WorkKind`]/[`WorkPodState`] vocabulary, the turn render options
-//!     [`WorkPodSpec::turn_opts`], label/ownerRef [`stamp_pod`], the [`admit`] cap/budget
-//!     accounting, the [`parse_verdict_logs`] marker scrape, and the GC decision — is deterministic
-//!     and unit-tested below.
-//!   * The **cluster boundary** is the [`PodDispatcher`] trait: production is [`KubePodDispatcher`]
-//!     (create/watch/logs/delete over the kube API), a test installs a fake. The orchestration
-//!     [`dispatch_grounded_rank`] drives the pure core against whatever dispatcher it's handed, so
-//!     the accounting + state-machine + fallback logic is exercised without a cluster — the same
-//!     boundary discipline the [`PodDispatcher`] draws for every work kind.
+//! The run pod is rendered in-process through the linked `crucible` library
+//! (`deploy::render_yaml`), so the engine's renderer stays the single source of truth for its shape.
 //!
-//! Both the turn pod and the loop pod are rendered in-process through the linked `crucible`
-//! library (`deploy::render_turn`, `deploy::render_yaml`), so the engine's renderers stay the single
-//! source of truth for the pod shape.
-//!
-//! [`markers`] holds the marker/timeout constants, [`core`] the pure vocabulary + admission + pod
-//! spec described above, [`scrape`] the log/marker scraping, [`dispatcher`] the [`PodDispatcher`]
-//! trait boundary, [`run`] the `WorkKind::Run` section (the full autoresearch loop pod folded onto
-//! the primitive), [`kube_dispatcher`] the [`KubePodDispatcher`], [`sweep`] the failed/timed-out
-//! pod GC, [`gateway`] an isolated run's gateway pod, and [`drain`] the collect-tail
-//! re-drive of queued rows.
+//! [`markers`] holds the marker/timeout constants, [`core`] the pod vocabulary and stamping,
+//! [`scrape`] the log scraping, [`dispatcher`] the [`PodDispatcher`] trait boundary, [`run`] the run
+//! pod's render and dispatch, [`kube_dispatcher`] the [`KubePodDispatcher`], [`sweep`] the failed
+//! pod GC, and [`gateway`] an isolated run's gateway pod.
 
 pub(crate) mod agent_servers;
 pub mod buildit;
@@ -78,7 +60,8 @@ pub(crate) use scrape::*;
 pub(crate) use sweep::*;
 
 pub(crate) use buildit::BuilditSweep;
-pub use core::{WorkKind, WorkPodState};
+pub(crate) use core::RUN_KIND;
+pub use core::WorkPodState;
 pub use dispatcher::{PodDispatcher, TerminalState, TurnPhase};
 pub(crate) use environments::EnvironmentSweep;
 pub(crate) use gateway::GatewaySweep;

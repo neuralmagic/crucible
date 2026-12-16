@@ -1,98 +1,13 @@
-use crate::runs::contract::RequestKind;
-use crate::wire_enum::{ParseError, wire_enum};
+use crate::wire_enum::wire_enum;
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 
-/// What a dispatched work pod does. `AgentTurn` is one bounded turn (dispatched non-blocking,
-/// collected out-of-band on its completion edge — see the module doc); `Run` is a full autoresearch
-/// loop pod (hours-long, watched out-of-band by the shared pod watch, its result the published
-/// `session.jsonl`). A buildah build kind slots in later without reshaping callers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkKind {
-    /// One bounded, paid agent turn (a sandboxed `claude` invocation) — see [`TurnKind`].
-    AgentTurn(TurnKind),
-    /// A full autoresearch loop run for a scoped issue: rendered from the pack manifest, dispatched,
-    /// tracked, and GC'd through this primitive, but collected out-of-band. The shared pod-completion
-    /// watch drives its `session.jsonl` ingest (where its cost books, once, never here).
-    Run,
-}
+pub(crate) const RUN_KIND: &str = "run";
 
-/// The kinds of one-shot agent turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TurnKind {
-    /// A code-grounded triage-ranking turn (`crucible rank-grounded`).
-    GroundedRank,
-    /// A scope-propose turn (`crucible scope --propose --json`).
-    Scope,
-}
-
-impl WorkKind {
-    /// The `crucible.io/work-kind` label value the pod carries and the `work_pods.kind` column stores
-    /// — the string a sweep reconciles labels ↔ rows on.
-    pub(crate) fn label_value(self) -> &'static str {
-        match self {
-            WorkKind::AgentTurn(t) => t.label_value(),
-            WorkKind::Run => "run",
-        }
-    }
-
-    /// The ledger `kind` this work's cost books under. For [`WorkKind::Run`] this is only the tag
-    /// stamped on the `work_pods` row for the audit view — the run's actual `run` ledger row is
-    /// booked exactly once by the session ingest, never by this primitive.
-    pub(crate) fn cost_tag(self) -> &'static str {
-        match self {
-            WorkKind::AgentTurn(t) => t.cost_tag(),
-            WorkKind::Run => "run",
-        }
-    }
-
-    /// Parse a `work-kind` label value back to the strong kind; unknown is a corruption error.
-    /// Not a [`wire_enum!`]: `AgentTurn` nests [`TurnKind`] and the two label vocabularies
-    /// (`label_value` vs the differently-spelled `cost_tag`) aren't a single bijection.
-    pub(crate) fn parse_label(s: &str) -> Result<Self, ParseError> {
-        match s {
-            "grounded-rank" => Ok(WorkKind::AgentTurn(TurnKind::GroundedRank)),
-            "scope" => Ok(WorkKind::AgentTurn(TurnKind::Scope)),
-            "run" => Ok(WorkKind::Run),
-            other => Err(ParseError::Unknown {
-                noun: "work-kind",
-                value: other.to_string(),
-            }),
-        }
-    }
-}
-
-impl From<WorkKind> for RequestKind {
-    fn from(kind: WorkKind) -> Self {
-        match kind {
-            WorkKind::AgentTurn(TurnKind::GroundedRank) => Self::GroundedRank,
-            WorkKind::AgentTurn(TurnKind::Scope) => Self::Scope,
-            WorkKind::Run => Self::Run,
-        }
-    }
-}
-
-impl TurnKind {
-    fn label_value(self) -> &'static str {
-        match self {
-            TurnKind::GroundedRank => "grounded-rank",
-            TurnKind::Scope => "scope",
-        }
-    }
-    fn cost_tag(self) -> &'static str {
-        match self {
-            TurnKind::GroundedRank => "rank-grounded",
-            TurnKind::Scope => "scope",
-        }
-    }
-}
-
-/// A work pod's lifecycle: `queued` (admitted to backpressure, no pod yet) → `running` (pod created,
-/// watched) → `succeeded`/`failed` (terminal phase observed) → `collected` (result read, succeeded
+/// A work pod's lifecycle: `running` (pod created, watched) → `succeeded`/`failed` (terminal phase observed) → `collected` (result read, succeeded
 /// pod deleted) / `swept` (failed pod's retention elapsed, deleted; or an orphan cleaned).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIter)]
 pub enum WorkPodState {
-    Queued,
     Running,
     Succeeded,
     Failed,
@@ -101,7 +16,6 @@ pub enum WorkPodState {
 }
 
 wire_enum!(WorkPodState, "work-pod state", both, {
-    WorkPodState::Queued => "queued",
     WorkPodState::Running => "running",
     WorkPodState::Succeeded => "succeeded",
     WorkPodState::Failed => "failed",
@@ -131,8 +45,6 @@ pub struct WorkPodRow {
     pub(crate) terminal_at: Option<String>,
     /// The cluster this pod runs on (`hub` = the controller's own cluster).
     pub(crate) cluster: String,
-    /// The UID the API server returned when it created the pod. `None` for a queued row, a pod
-    /// that never reached create, and every row written before grants shipped.
     pub(crate) pod_uid: Option<String>,
 }
 

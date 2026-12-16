@@ -26,23 +26,8 @@ fn materialized(dir: impl AsRef<Path>) -> crate::playbooks::packs::MaterializedP
 }
 
 #[test]
-fn work_kind_label_and_cost_tag_round_trip() {
-    let k = WorkKind::AgentTurn(TurnKind::GroundedRank);
-    assert_eq!(k.label_value(), "grounded-rank");
-    assert_eq!(k.cost_tag(), "rank-grounded");
-    assert_eq!(WorkKind::parse_label("grounded-rank").unwrap(), k);
-    assert!(WorkKind::parse_label("bogus").is_err());
-
-    // The loop-run kind: label + cost tag both `run`, round-tripping through the label.
-    assert_eq!(WorkKind::Run.label_value(), "run");
-    assert_eq!(WorkKind::Run.cost_tag(), "run");
-    assert_eq!(WorkKind::parse_label("run").unwrap(), WorkKind::Run);
-}
-
-#[test]
 fn work_pod_state_round_trips_and_flags_terminal() {
     for s in [
-        WorkPodState::Queued,
         WorkPodState::Running,
         WorkPodState::Succeeded,
         WorkPodState::Failed,
@@ -380,87 +365,6 @@ async fn the_dispatch_cluster_prefers_the_pin_then_the_contract_then_the_default
     );
     Ok(())
 }
-
-// --- level-triggered adoption + race-safe collection ----------------------------------------
-
-/// Seed a `running` turn row — the fixture for a turn whose in-band collector died on a restart,
-/// or that a level-triggered re-drive races.
-async fn seed_running_turn(db: &Db, kind: WorkKind, issue_key: &str, pod_name: &str) -> Result<()> {
-    crate::runs::work_pods::insert_work_pod(
-        db.pool(),
-        &NewWorkPod {
-            pod_name: pod_name.to_string(),
-            kind: kind.label_value().to_string(),
-            issue_key: Some(issue_key.to_string()),
-            state: WorkPodState::Running,
-            cost_tag: kind.cost_tag().to_string(),
-            cluster: "hub".to_string(),
-        },
-    )
-    .await
-}
-
-/// Slice 2 startup coverage, kind-agnostic: a `running` turn is LEFT for adoption at startup,
-/// never mis-parsed. The old pass scraped `CRUCIBLE_VERDICT:` (which a scope turn never prints)
-/// and wrongly marked it failed, dropping the pack; the new pass delegates to the one collection
-/// tail regardless of kind.
-async fn conformance_startup_leaves_a_running_turn_for_adoption(
-    db: &Db,
-    kind: WorkKind,
-    pod_name: &str,
-) -> Result<()> {
-    seed_running_turn(db, kind, "owner/repo#9", pod_name).await?;
-
-    let deleted = Arc::new(Mutex::new(Vec::new()));
-    // A dispatcher that reports the pod terminal + logs empty — the OLD pass would have peeked,
-    // failed to parse a verdict, and marked the row failed. The new pass must not touch it.
-    let dispatcher = FakeDispatcher {
-        phase: TurnPhase::Failed,
-        message: None,
-        logs: String::new(),
-        created: Arc::new(Mutex::new(Vec::new())),
-        deleted: deleted.clone(),
-    };
-    reconcile_on_startup(db, &dispatcher, "autoresearch", 20).await;
-
-    assert_eq!(
-        crate::runs::work_pods::get_work_pod(db.pool(), pod_name)
-            .await?
-            .unwrap()
-            .state,
-        WorkPodState::Running,
-        "startup leaves a running turn for the adoption path, never mis-marks it"
-    );
-    assert!(
-        deleted.lock().expect("lock").is_empty(),
-        "a running turn's pod is never swept at startup"
-    );
-    Ok(())
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn startup_leaves_a_running_grounded_turn_for_adoption(pool: sqlx::PgPool) -> Result<()> {
-    let db = Db::new(pool);
-    conformance_startup_leaves_a_running_turn_for_adoption(
-        &db,
-        WorkKind::AgentTurn(TurnKind::GroundedRank),
-        "crucible-turn-live",
-    )
-    .await
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn startup_leaves_a_running_scope_turn_for_adoption(pool: sqlx::PgPool) -> Result<()> {
-    let db = Db::new(pool);
-    conformance_startup_leaves_a_running_turn_for_adoption(
-        &db,
-        WorkKind::AgentTurn(TurnKind::Scope),
-        "crucible-scope-live",
-    )
-    .await
-}
-
-// --- WorkKind::Run --------------------------------------------------------------------------
 
 #[test]
 fn run_pod_name_is_dns_safe_and_bounded() {
@@ -1644,10 +1548,10 @@ async fn collect_run_pod_marks_collected_and_gcs_the_pod(pool: sqlx::PgPool) -> 
         db.pool(),
         &NewWorkPod {
             pod_name: "crucible-run-x".to_string(),
-            kind: WorkKind::Run.label_value().to_string(),
+            kind: crate::runs::workpod::RUN_KIND.to_string(),
             issue_key: Some("owner/repo#7".to_string()),
             state: WorkPodState::Running,
-            cost_tag: WorkKind::Run.cost_tag().to_string(),
+            cost_tag: crate::runs::workpod::RUN_KIND.to_string(),
             cluster: "hub".to_string(),
         },
     )
@@ -1708,10 +1612,10 @@ async fn collect_run_pod_notes_an_errored_run_as_errored(pool: sqlx::PgPool) -> 
         db.pool(),
         &NewWorkPod {
             pod_name: "crucible-run-err".to_string(),
-            kind: WorkKind::Run.label_value().to_string(),
+            kind: crate::runs::workpod::RUN_KIND.to_string(),
             issue_key: Some("owner/repo#9".to_string()),
             state: WorkPodState::Running,
-            cost_tag: WorkKind::Run.cost_tag().to_string(),
+            cost_tag: crate::runs::workpod::RUN_KIND.to_string(),
             cluster: "hub".to_string(),
         },
     )
@@ -1756,10 +1660,10 @@ async fn startup_sweep_fails_a_dead_run_and_sweeps_a_retained_one(
         db.pool(),
         &NewWorkPod {
             pod_name: "crucible-run-dead".to_string(),
-            kind: WorkKind::Run.label_value().to_string(),
+            kind: crate::runs::workpod::RUN_KIND.to_string(),
             issue_key: Some("owner/repo#1".to_string()),
             state: WorkPodState::Running,
-            cost_tag: WorkKind::Run.cost_tag().to_string(),
+            cost_tag: crate::runs::workpod::RUN_KIND.to_string(),
             cluster: "hub".to_string(),
         },
     )
@@ -1769,10 +1673,10 @@ async fn startup_sweep_fails_a_dead_run_and_sweeps_a_retained_one(
         db.pool(),
         &NewWorkPod {
             pod_name: "crucible-run-old".to_string(),
-            kind: WorkKind::Run.label_value().to_string(),
+            kind: crate::runs::workpod::RUN_KIND.to_string(),
             issue_key: Some("owner/repo#2".to_string()),
             state: WorkPodState::Failed,
-            cost_tag: WorkKind::Run.cost_tag().to_string(),
+            cost_tag: crate::runs::workpod::RUN_KIND.to_string(),
             cluster: "hub".to_string(),
         },
     )
@@ -1833,12 +1737,10 @@ async fn seed_terminal_pod(
         db.pool(),
         &NewWorkPod {
             pod_name: name.to_string(),
-            kind: WorkKind::AgentTurn(TurnKind::GroundedRank)
-                .label_value()
-                .to_string(),
+            kind: crate::runs::workpod::RUN_KIND.to_string(),
             issue_key: Some(format!("owner/repo#{name}")),
             state,
-            cost_tag: "rank-grounded".to_string(),
+            cost_tag: crate::runs::workpod::RUN_KIND.to_string(),
             cluster: "hub".to_string(),
         },
     )
@@ -1983,119 +1885,6 @@ async fn time_sweep_still_fires_under_the_count_cap(pool: sqlx::PgPool) -> Resul
             .state,
         WorkPodState::Failed,
         "a fresh failure under both limits stays retained"
-    );
-    Ok(())
-}
-
-// --- non-blocking fan-out + out-of-band timeout sweep ---------------------------------------
-
-// --- queue drain: collection re-drives the backlog, park purges it -----------------------------
-
-/// Seed a `queued` work-pod row backdated to `created_at`, so the FIFO drain order is deterministic.
-async fn seed_queued_turn_at(
-    db: &Db,
-    kind: WorkKind,
-    issue_key: &str,
-    pod_name: &str,
-    created_at: &str,
-) -> Result<()> {
-    crate::runs::work_pods::insert_work_pod(
-        db.pool(),
-        &NewWorkPod {
-            pod_name: pod_name.to_string(),
-            kind: kind.label_value().to_string(),
-            issue_key: Some(issue_key.to_string()),
-            state: WorkPodState::Queued,
-            cost_tag: kind.cost_tag().to_string(),
-            cluster: "hub".to_string(),
-        },
-    )
-    .await?;
-    sqlx::query("UPDATE work_pods SET created_at = $1 WHERE pod_name = $2")
-        .bind(created_at)
-        .bind(pod_name)
-        .execute(db.pool())
-        .await?;
-    Ok(())
-}
-
-/// Track an issue and force its status (a runtime string, kept out of the query cache) — a `parked`
-/// row here simulates a queued turn whose issue parked before the park-purge existed (a stale row).
-async fn seed_issue_status(db: &Db, key: &str, status: &str) -> Result<()> {
-    crate::issues::store::upsert_issue(
-        db.pool(),
-        &crate::issues::model::NewIssue {
-            key: key.to_string(),
-            repo: "owner/repo".to_string(),
-            priority: 0,
-            evidence_url: None,
-            title: None,
-            author: None,
-            body: None,
-            labels: Vec::new(),
-            upstream_updated_at: None,
-        },
-    )
-    .await?;
-    sqlx::query("UPDATE issues SET status = $1 WHERE key = $2")
-        .bind(status)
-        .bind(key)
-        .execute(db.pool())
-        .await?;
-    Ok(())
-}
-
-/// Parking an issue purges its queued work pods (future spend the park rejects), leaving any
-/// RUNNING pod for that issue untouched — both park verbs (`park_issue` and the CAS `park`).
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn park_purges_queued_rows(pool: sqlx::PgPool) -> Result<()> {
-    let db = Db::new(pool);
-    let kind = WorkKind::AgentTurn(TurnKind::GroundedRank);
-
-    // Machine park: a queued row for the issue is swept; a running row for it survives.
-    seed_issue_status(&db, "owner/repo#1", "new").await?;
-    seed_queued_turn_at(&db, kind, "owner/repo#1", "q-1", "2026-07-05T01:00:00Z").await?;
-    seed_running_turn(&db, kind, "owner/repo#1", "run-1").await?;
-    crate::issues::transitions::park_and_purge(
-        db.pool(),
-        "owner/repo#1",
-        "no repro",
-        crate::model::ParkedBy::Machine,
-    )
-    .await?;
-    assert!(
-        crate::runs::work_pods::get_work_pod(db.pool(), "q-1")
-            .await?
-            .is_none(),
-        "the queued row is deleted on park"
-    );
-    assert_eq!(
-        crate::runs::work_pods::get_work_pod(db.pool(), "run-1")
-            .await?
-            .expect("row")
-            .state,
-        WorkPodState::Running,
-        "a running turn is NOT purged (only queued spend is rejected)"
-    );
-
-    // CAS park (only the winner purges): a queued row for a `new` issue is swept.
-    seed_issue_status(&db, "owner/repo#2", "new").await?;
-    seed_queued_turn_at(&db, kind, "owner/repo#2", "q-2", "2026-07-05T01:00:00Z").await?;
-    let won = crate::issues::transitions::park(
-        db.pool(),
-        db.events(),
-        "owner/repo#2",
-        crate::model::Status::New,
-        &crate::model::ParkReason::Legacy("dead proposal".to_string()),
-        crate::model::ParkedBy::Machine,
-    )
-    .await?;
-    assert!(won, "the CAS park won");
-    assert!(
-        crate::runs::work_pods::get_work_pod(db.pool(), "q-2")
-            .await?
-            .is_none(),
-        "the CAS park deleted the queued row"
     );
     Ok(())
 }
@@ -4357,10 +4146,10 @@ async fn insert_run_pod(db: &Db, pod: &str, state: WorkPodState) -> Result<()> {
         db.pool(),
         &NewWorkPod {
             pod_name: pod.to_string(),
-            kind: WorkKind::Run.label_value().to_string(),
+            kind: crate::runs::workpod::RUN_KIND.to_string(),
             issue_key: Some("owner/repo#7".to_string()),
             state,
-            cost_tag: WorkKind::Run.cost_tag().to_string(),
+            cost_tag: crate::runs::workpod::RUN_KIND.to_string(),
             cluster: "hub".to_string(),
         },
     )
@@ -4973,10 +4762,10 @@ async fn insert_workload_run(db: &Db, run: &str, state: WorkPodState) -> Result<
         db.pool(),
         &NewWorkPod {
             pod_name: format!("crucible-run-{run}"),
-            kind: WorkKind::Run.label_value().into(),
+            kind: crate::runs::workpod::RUN_KIND.into(),
             issue_key: Some("owner/repo#8".into()),
             state,
-            cost_tag: WorkKind::Run.cost_tag().into(),
+            cost_tag: crate::runs::workpod::RUN_KIND.into(),
             cluster: "wharf".into(),
         },
     )
@@ -5094,5 +4883,53 @@ async fn kueue_workload_teardown_continues_after_a_namespace_refuses_access() ->
     .unwrap_err();
     assert!(error.to_string().contains("team-a"));
     api.assert_deleted(&["ended"]);
+    Ok(())
+}
+
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_turn_row_left_running_is_closed_and_then_swept(pool: sqlx::PgPool) -> Result<()> {
+    let db = Db::new(pool);
+    for (pod, state) in [
+        ("crucible-turn-live", "running"),
+        ("crucible-turn-queued", "queued"),
+    ] {
+        sqlx::query(
+            "INSERT INTO work_pods (pod_name, kind, issue_key, state, cost_tag, created_at, updated_at) \
+             VALUES ($1, 'scope', 'owner/repo#9', $2, 'scope', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(pod)
+        .bind(state)
+        .execute(db.pool())
+        .await?;
+    }
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/0103_retire_turn_work_pods.sql"
+    ))
+    .execute(db.pool())
+    .await?;
+    for pod in ["crucible-turn-live", "crucible-turn-queued"] {
+        let row = crate::runs::work_pods::get_work_pod(db.pool(), pod)
+            .await?
+            .expect("row");
+        assert_eq!(row.state, WorkPodState::Failed, "{pod}");
+        assert!(row.terminal_at.is_some(), "{pod}");
+    }
+
+    sqlx::query("UPDATE work_pods SET terminal_at = '2000-01-01T00:00:00Z'")
+        .execute(db.pool())
+        .await?;
+    let (dispatcher, deleted) = fake_deleting_dispatcher();
+    reconcile_on_startup(&db, &dispatcher, "autoresearch", 20).await;
+    for pod in ["crucible-turn-live", "crucible-turn-queued"] {
+        assert_eq!(
+            crate::runs::work_pods::get_work_pod(db.pool(), pod)
+                .await?
+                .expect("row")
+                .state,
+            WorkPodState::Swept,
+            "{pod}"
+        );
+    }
+    assert_eq!(deleted.lock().expect("lock").len(), 2);
     Ok(())
 }

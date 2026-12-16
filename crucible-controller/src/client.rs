@@ -634,6 +634,10 @@ mod tests {
                 "0102_dispatch_defaults_one_class.sql",
                 "c542474c8d489c4f3bcff3de3865fcc11f1ff33d08ead3aa7ef19fdd32ebcf35",
             ),
+            (
+                "0103_retire_turn_work_pods.sql",
+                "dc0f1968f534b9484600bd52cc33348083eaee728180219a8ee6f2cbd6646992",
+            ),
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
         for (name, want) in pinned {
@@ -814,7 +818,7 @@ mod tests {
     async fn park_sets_reason_and_authority(pool: PgPool) -> Result<()> {
         let db = Db::new(pool);
         crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#1")).await?;
-        crate::issues::transitions::park_and_purge(
+        crate::issues::transitions::force_park(
             db.pool(),
             "owner/repo#1",
             "no repro",

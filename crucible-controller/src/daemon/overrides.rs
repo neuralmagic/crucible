@@ -229,7 +229,6 @@ async fn apply_park(db: &Db, key: &str, reason: Option<&str>, actor: Option<&str
     let now = crate::clock::now_rfc3339();
     let mut tx = db.pool().begin().await?;
     crate::issues::store::park_issue(&mut *tx, key, reason, ParkedBy::Human, &now).await?;
-    let purged = crate::runs::work_pods::purge_queued_work_pods(&mut *tx, key).await?;
     let ev = Event::now(
         key,
         issue.status.as_str(),
@@ -241,9 +240,6 @@ async fn apply_park(db: &Db, key: &str, reason: Option<&str>, actor: Option<&str
     crate::event_log::insert(&mut *tx, &ev).await?;
     tx.commit().await?;
     db.events().publish(&ev);
-    if purged > 0 {
-        tracing::debug!(issue_key = %key, purged, "park deleted queued work pods");
-    }
     Ok(())
 }
 
@@ -447,7 +443,7 @@ mod tests {
             "unparking an issue that is not parked dispatches nothing"
         );
 
-        crate::issues::transitions::park_and_purge(
+        crate::issues::transitions::force_park(
             db.pool(),
             "owner/repo#1",
             "sticky",
@@ -476,13 +472,8 @@ mod tests {
             "a park causes no dispatch, so it records nobody"
         );
 
-        crate::issues::transitions::park_and_purge(
-            db.pool(),
-            "owner/repo#1",
-            "again",
-            ParkedBy::Human,
-        )
-        .await?;
+        crate::issues::transitions::force_park(db.pool(), "owner/repo#1", "again", ParkedBy::Human)
+            .await?;
         store
             .stash(unpark("system:serviceaccount:ops:release-bot"))
             .await?;
@@ -501,7 +492,7 @@ mod tests {
     async fn without_the_issuer_an_override_records_nobody(pool: PgPool) -> Result<()> {
         let (db, _d) = db_with(pool);
         crate::issues::store::upsert_issue(db.pool(), &issue("owner/repo#1")).await?;
-        crate::issues::transitions::park_and_purge(
+        crate::issues::transitions::force_park(
             db.pool(),
             "owner/repo#1",
             "sticky",
@@ -593,7 +584,7 @@ mod tests {
     async fn unpark_override_returns_a_human_park_to_new(pool: PgPool) -> Result<()> {
         let (db, _d) = db_with(pool);
         crate::issues::store::upsert_issue(db.pool(), &issue("owner/repo#1")).await?;
-        crate::issues::transitions::park_and_purge(
+        crate::issues::transitions::force_park(
             db.pool(),
             "owner/repo#1",
             "sticky",
@@ -636,7 +627,7 @@ mod tests {
             Status::AwaitingApproval,
         )
         .await?;
-        crate::issues::transitions::park_and_purge(
+        crate::issues::transitions::force_park(
             db.pool(),
             "owner/repo#1",
             "dispatching the loop run",
@@ -644,7 +635,7 @@ mod tests {
         )
         .await?;
         // A re-park while already parked must not overwrite the original stamp.
-        crate::issues::transitions::park_and_purge(
+        crate::issues::transitions::force_park(
             db.pool(),
             "owner/repo#1",
             "parked again",
@@ -713,7 +704,7 @@ mod tests {
         );
 
         // Legacy shape: force the stamp NULL under an active park, as pre-migration rows have.
-        crate::issues::transitions::park_and_purge(
+        crate::issues::transitions::force_park(
             db.pool(),
             "owner/repo#1",
             "old park",

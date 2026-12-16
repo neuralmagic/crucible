@@ -21,12 +21,10 @@ pub enum Unsupported {
     KueueWaits,
 }
 
-/// The cluster boundary every work kind is dispatched over: create a pod, wait for it to go terminal,
+/// The cluster boundary a run pod is dispatched over: create a pod, wait for it to go terminal,
 /// read its logs, delete it. Async end to end — every call is awaited on the daemon's runtime (the
-/// trait is `dyn`, so `async_trait` boxes the futures). Dispatch of an [`WorkKind::AgentTurn`] now
-/// drives only `create` (non-blocking); the out-of-band COLLECTION (the adopt path + the timeout
-/// sweep) drives `await_terminal`/`logs`/`delete`. A [`WorkKind::Run`] likewise only `create`s at
-/// launch (collected out-of-band by the run completion edge) and `delete`s on collection. Production is
+/// trait is `dyn`, so `async_trait` boxes the futures). A run only `create`s at launch (collected
+/// out-of-band by the run completion edge) and `delete`s on collection. Production is
 /// [`KubePodDispatcher`]; a test installs a fake so the accounting + state machine run without a cluster.
 #[async_trait::async_trait]
 pub trait PodDispatcher: Send + Sync {

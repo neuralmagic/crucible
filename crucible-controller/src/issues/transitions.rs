@@ -35,9 +35,6 @@ pub async fn transition(
     Ok(true)
 }
 
-/// Claim `from` → `parked` inside `tx` and, only if the claim won, insert the event row and
-/// purge the issue's queued work pods. Returns the event (for the caller to publish after commit)
-/// and the purge count, or `None` when the CAS lost.
 async fn claim_park_event<'a>(
     tx: &mut sqlx::PgConnection,
     key: &'a str,
@@ -45,7 +42,7 @@ async fn claim_park_event<'a>(
     rendered: &'a str,
     parked_by: ParkedBy,
     now: &str,
-) -> Result<Option<(Event<'a>, u64)>> {
+) -> Result<Option<Event<'a>>> {
     let won =
         crate::issues::store::claim_park(&mut *tx, key, from, rendered, parked_by, now).await?;
     if !won {
@@ -59,14 +56,11 @@ async fn claim_park_event<'a>(
         None,
     );
     event_log::insert(&mut *tx, &ev).await?;
-    // Only the CAS winner purges: the queued rows represent future spend this park rejects.
-    let purged = crate::runs::work_pods::purge_queued_work_pods(&mut *tx, key).await?;
-    Ok(Some((ev, purged)))
+    Ok(Some(ev))
 }
 
 /// Claim `from` → `parked` with a reason + authority in one UPDATE and, only if the claim won,
-/// insert the event row and purge the issue's queued work pods (future spend a park rejects) —
-/// all in one transaction. `reason` is a [`ParkReason`] (not a bare string) so a call site can
+/// insert the event row, in one transaction. `reason` is a [`ParkReason`] (not a bare string) so a call site can
 /// never park with a reason downstream logic can't recognize — [`ParkReason::Display`] is the one
 /// place this renders.
 #[tracing::instrument(name = "db.park", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", key = %key), err)]
@@ -81,21 +75,16 @@ pub async fn park(
     let rendered = reason.to_string();
     let now = crate::clock::now_rfc3339();
     let mut tx = pool.begin().await?;
-    let Some((ev, purged)) =
-        claim_park_event(&mut tx, key, from, &rendered, parked_by, &now).await?
-    else {
+    let Some(ev) = claim_park_event(&mut tx, key, from, &rendered, parked_by, &now).await? else {
         return Ok(false);
     };
     tx.commit().await?;
     events.publish(&ev);
-    if purged > 0 {
-        tracing::debug!(issue_key = %key, purged, "park deleted queued work pods");
-    }
     Ok(true)
 }
 
 /// Terminalize a failed run and the run pod that supplied the failure evidence, and park the issue
-/// when this run is the live run of a `running` issue. The issue, event, queued-work purge, run
+/// when this run is the live run of a `running` issue. The issue, event, run
 /// status, and optional work-pod status are one state transition; observers cannot see a parked
 /// issue whose run still appears live. An issue already off `running` (a human park) keeps its
 /// status while its run and pod still close. Returns whether the issue parked.
@@ -141,13 +130,10 @@ pub(crate) async fn park_failed_run(
         .await?;
     }
     tx.commit().await?;
-    let Some((ev, purged)) = parked else {
+    let Some(ev) = parked else {
         return Ok(false);
     };
     events.publish(&ev);
-    if purged > 0 {
-        tracing::debug!(issue_key = %key, purged, "park deleted queued work pods");
-    }
     Ok(true)
 }
 
@@ -181,24 +167,19 @@ pub async fn unpark(
     Ok(true)
 }
 
-/// Park an issue unconditionally (no CAS, no event) and purge its queued work pods. Stamps
+/// Park an issue unconditionally (no CAS, no event). Stamps
 /// `updated_at`. The unconditional park verb used by crash-recovery and admin paths that already
 /// know the issue isn't `parked` — distinct from [`park`], which CASes off a known `from` and
 /// logs the transition.
-#[tracing::instrument(name = "db.park_and_purge", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", key = %key), err)]
-pub async fn park_and_purge(
+#[tracing::instrument(name = "db.force_park", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", key = %key), err)]
+pub async fn force_park(
     ex: impl sqlx::PgExecutor<'_> + Copy,
     key: &str,
     reason: &str,
     parked_by: ParkedBy,
 ) -> Result<()> {
     let now = crate::clock::now_rfc3339();
-    crate::issues::store::park_issue(ex, key, reason, parked_by, &now).await?;
-    let purged = crate::runs::work_pods::purge_queued_work_pods(ex, key).await?;
-    if purged > 0 {
-        tracing::debug!(issue_key = %key, purged, "park deleted queued work pods");
-    }
-    Ok(())
+    crate::issues::store::park_issue(ex, key, reason, parked_by, &now).await
 }
 
 /// Record a refusal on `issue_key`'s ledger and park the issue. The event carries the rejection

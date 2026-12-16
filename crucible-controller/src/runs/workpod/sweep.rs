@@ -123,7 +123,7 @@ pub(crate) async fn sweep_failed_pod_overflow(
 
 /// The issues behind `running` run pod rows, each once, in row order.
 pub(crate) fn run_pod_resync_keys(rows: &[WorkPodRow]) -> Vec<String> {
-    let run = WorkKind::Run.label_value();
+    let run = crate::runs::workpod::RUN_KIND;
     let mut seen = std::collections::BTreeSet::new();
     rows.iter()
         .filter(|row| row.state == WorkPodState::Running && row.kind == run)
@@ -200,13 +200,9 @@ pub(crate) fn parse_ts(s: &str) -> Result<std::time::SystemTime> {
     Ok(std::time::UNIX_EPOCH + Duration::from_secs(ts.as_second().max(0) as u64))
 }
 
-/// Reconcile the WorkPod ledger against the cluster at controller startup, so a restart wastes no
-/// paid turn and leaks no pod. The passes over the `work_pods` rows:
-///   * a `running` TURN row is left for the level-triggered adoption path — re-driving the issue
-///     (the completion watch's initial list + the non-terminal re-enqueue) collects it on the one
-///     shared tail (verdict or scope-report, cost booked once by the CAS, a vanished pod recorded as
-///     a lost turn). See [`reconcile_turn_on_startup`].
-///   * a `running` RUN row whose pod is observed FAILED → converge onto the failed-pod policy (its
+/// Reconcile the WorkPod ledger against the cluster at controller startup, so a restart leaks no
+/// pod. The passes over the `work_pods` rows:
+///   * a `running` row whose pod is observed FAILED → converge onto the failed-pod policy (its
 ///     `session.jsonl` completion is the out-of-band edge; see [`reconcile_run_on_startup`]).
 ///   * a `succeeded`/`failed` row past its retention → sweep the pod + close the row.
 ///
@@ -246,7 +242,7 @@ pub async fn reconcile_on_startup(
         else {
             continue;
         };
-        if let Err(e) = reconcile_one_on_startup(db, dispatcher, &ns, &row, &now).await {
+        if let Err(e) = reconcile_run_on_startup(db, dispatcher, &ns, &row, &now).await {
             tracing::warn!(
                 pod_name = %row.pod_name,
                 error = format!("{e:#}"),
@@ -255,57 +251,6 @@ pub async fn reconcile_on_startup(
         }
     }
     sweep_failed_pod_overflow(db, dispatcher, namespace, failed_pod_keep).await;
-}
-
-async fn reconcile_one_on_startup(
-    db: &Db,
-    dispatcher: &dyn PodDispatcher,
-    namespace: &str,
-    row: &WorkPodRow,
-    now: &str,
-) -> Result<()> {
-    // Collection is per-kind: a turn is watched + ingested in-band here (its verdict rides its logs),
-    // a run is watched out-of-band (the shared pod watch + the reconcile completion edge ingest its
-    // `session.jsonl`), so its startup pass only converges a dead pod onto the GC policy.
-    match WorkKind::parse_label(&row.kind)? {
-        WorkKind::AgentTurn(_) => {
-            reconcile_turn_on_startup(db, dispatcher, namespace, row, now).await
-        }
-        WorkKind::Run => reconcile_run_on_startup(db, dispatcher, namespace, row, now).await,
-    }
-}
-
-/// The turn kind's startup pass. A `running` turn is re-adopted OUT-OF-BAND now, exactly like a run:
-/// the pod-completion watch's initial list (turn pods carry the managed-by selector, so a terminal
-/// one is emitted at startup) plus the startup non-terminal re-enqueue both re-drive the issue
-/// through reconcile, where [`dispatch_grounded_rank`]/[`dispatch_scope`] ADOPT the existing pod and
-/// collect it on the single shared tail — verdict AND scope-report, both kinds, cost booked exactly
-/// once by the CAS. So this pass does not scrape verdicts itself (a scope turn's logs carry a
-/// `CRUCIBLE_SCOPE_REPORT:` marker, not `CRUCIBLE_VERDICT:`, so a verdict scrape here would
-/// mis-mark it failed + drop the pack). It only converges a RETAINED terminal turn onto the
-/// GC policy — a still-`running` row is left for adoption (a vanished pod surfaces there as a lost
-/// turn, so it never hangs).
-async fn reconcile_turn_on_startup(
-    db: &Db,
-    dispatcher: &dyn PodDispatcher,
-    namespace: &str,
-    row: &WorkPodRow,
-    now: &str,
-) -> Result<()> {
-    match row.state {
-        // Left for the level-triggered adoption path (the one collection tail): re-driving the issue
-        // through reconcile collects it, so a second parse here would only fight the CAS.
-        WorkPodState::Running => {}
-        WorkPodState::Succeeded | WorkPodState::Failed
-            if failed_pod_should_sweep(row.terminal_at.as_deref(), now, FAILED_POD_RETENTION) =>
-        {
-            sweep_retained_pod(db, dispatcher, namespace, row).await?;
-        }
-        // A terminal pod still inside its retention window, or a queued/collected/swept row, needs
-        // no cluster reconciliation.
-        _ => {}
-    }
-    Ok(())
 }
 
 /// The run kind's startup pass. A run is re-adopted out-of-band: the issue-row re-enqueue + the

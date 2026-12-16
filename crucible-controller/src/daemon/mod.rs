@@ -95,7 +95,7 @@ pub async fn assemble(
     let park: ParkFn = Arc::new(move |key: IssueKey, reason: String| {
         let db = park_db.clone();
         tokio::spawn(async move {
-            if let Err(e) = crate::issues::transitions::park_and_purge(
+            if let Err(e) = crate::issues::transitions::force_park(
                 db.pool(),
                 &key.0,
                 &reason,
