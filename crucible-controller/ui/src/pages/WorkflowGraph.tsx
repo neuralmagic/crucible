@@ -41,7 +41,7 @@ import {
   LINK_STRIP,
   PILL_NOTE_CHAR,
   type LaidOutEdge,
-  type LaidOutLoop,
+  type LaidOutRegion,
   type LaidOutNode,
   type LayoutDirection,
   type PillOptions,
@@ -335,7 +335,7 @@ function TaskCard({ id }: NodeProps) {
               laid.isResult ? 'font-semibold text-ink' : advisory ? 'text-ink-2' : 'text-ink'
             )}
           >
-            {node.name}
+            {laid.label}
           </span>
           {spread !== null && (
             <span data-count={node.name} className="shrink-0 font-mono text-label text-ink-2">
@@ -531,7 +531,7 @@ function TaskPill({ laid }: { laid: LaidOutNode }) {
             laid.isResult ? 'font-semibold text-ink' : advisory ? 'text-ink-2' : 'text-ink'
           )}
         >
-          {node.name}
+          {laid.label}
         </span>
         {ran !== null && (
           <span title={ran} className="max-w-[45%] shrink-0 truncate text-label text-ink-2">
@@ -688,11 +688,21 @@ function PlanEdge({ id }: EdgeProps) {
   );
 }
 
-/// Each revise loop outlined round its cards, labelled with its bound, so the loop reads as one
-/// unit. Drawn over the canvas, so it is an outline only and never takes the pointer.
-function ReviseLoops({ loops, width, height }: { loops: LaidOutLoop[]; width: number; height: number }) {
+const REGION_DASH: Record<LaidOutRegion['kind'], string | undefined> = {
+  block: undefined,
+  catch: '1 3',
+  ensure: '1 3',
+  revise: '4 3',
+};
+
+/// Each block, its catch and ensure lists, and each revise loop, outlined round its cards and
+/// labelled, so each reads as one unit. Drawn over the canvas, so an outline only, and it never
+/// takes the pointer.
+function Regions({ regions, width, height }: { regions: LaidOutRegion[]; width: number; height: number }) {
   const view = useGraphView();
-  if (loops.length === 0) return null;
+  if (regions.length === 0) return null;
+  const fade = (region: LaidOutRegion) =>
+    view.lit !== null && !region.members.some((m) => view.lit?.has(m)) ? 0.15 : 1;
   return (
     <ViewportPortal>
       <svg
@@ -701,29 +711,32 @@ function ReviseLoops({ loops, width, height }: { loops: LaidOutLoop[]; width: nu
         height={height}
         aria-hidden
       >
-        {loops.map((loop) => (
+        {regions.map((region) => (
           <path
-            key={loop.reviewer}
-            data-revise-loop={loop.reviewer}
-            d={loop.path}
+            key={region.id}
+            data-region={region.id}
+            d={region.path}
             fill="none"
             style={{
-              stroke: 'var(--ink-3)',
+              stroke: region.kind === 'block' ? 'var(--ink-2)' : 'var(--ink-3)',
               strokeWidth: 1,
-              strokeDasharray: '4 3',
-              opacity: view.lit !== null && !loop.members.some((m) => view.lit?.has(m)) ? 0.15 : 1,
+              strokeDasharray: REGION_DASH[region.kind],
+              opacity: fade(region),
             }}
           />
         ))}
       </svg>
-      {loops.map((loop) => (
+      {regions.map((region) => (
         <span
-          key={loop.reviewer}
-          data-revise-label={loop.reviewer}
+          key={region.id}
+          data-region-label={region.id}
           className="pointer-events-none absolute bg-paper px-1 font-mono text-label tracking-label text-ink-2 uppercase"
-          style={{ transform: `translate(0, -50%) translate(${loop.labelX}px, ${loop.labelY}px)` }}
+          style={{
+            transform: `translate(0, -50%) translate(${region.labelX}px, ${region.labelY}px)`,
+            opacity: fade(region),
+          }}
         >
-          revise ≤{loop.maxRounds}
+          {region.label}
         </span>
       ))}
     </ViewportPortal>
@@ -864,7 +877,8 @@ function GraphCanvas({
     return { trailing };
   }, [graph, runtime, links]);
   const layout = useMemo(
-    () => layoutWorkflow(graph, direction, { pills }),
+    // A run's graph draws each block execution as its own card, so only a plan's is outlined.
+    () => layoutWorkflow(graph, direction, { pills, regions: pills === null }),
     [graph, direction, pills]
   );
   const [traced, setTraced] = useState<string | null>(null);
@@ -1118,7 +1132,7 @@ function GraphCanvas({
                         </svg>
                       </ControlButton>
                     </Controls>
-                    <ReviseLoops loops={layout.loops} width={layout.width} height={layout.height} />
+                    <Regions regions={layout.regions} width={layout.width} height={layout.height} />
                     {full && layout.nodes.length >= MINIMAP_FROM && <MiniMap pannable zoomable />}
                   </ReactFlow>
                 </GraphViewContext.Provider>

@@ -10,7 +10,7 @@ import {
   INSTANCE_INDENT,
   isPill,
   LAYER_GAP,
-  LOOP_PAD,
+  REGION_PAD,
   layoutWorkflow,
   mappedFrom,
   NODE_H,
@@ -1000,7 +1000,7 @@ it('labels a compound dependency with its full operation', () => {
 });
 
 /// root feeds two drafts and a side task in one layer, and judge reads all three but sends back
-/// only the drafts. Ordered on their own, side falls between the drafts, inside any box drawn
+/// only the drafts. Ordered on their own, side falls between the drafts, inside any outline drawn
 /// round them.
 describe('revise loops', () => {
   const doc: WorkflowGraphDoc = {
@@ -1024,35 +1024,128 @@ describe('revise loops', () => {
       edge('judge', 'sink'),
     ],
   };
-  const corners = (path: string) => [...path.matchAll(/(-?[\d.]+) (-?[\d.]+)/g)].map((m) => [Number(m[1]), Number(m[2])]);
 
   for (const direction of ['LR', 'TD'] as const) {
     it(`outlines the loop and nothing else (${direction})`, () => {
       const layout = layoutWorkflow(doc, direction);
-      expect(layout.loops).toHaveLength(1);
-      const [loop] = layout.loops;
-      if (loop === undefined) throw new Error('loop missing');
-      expect(loop.members).toEqual(['draft-a', 'draft-b', 'judge']);
-      expect(loop.maxRounds).toBe(3);
-      const points = corners(loop.path);
-      const xs = points.map(([x]) => x ?? 0);
-      const ys = points.map(([, y]) => y ?? 0);
-      const box = { left: Math.min(...xs), right: Math.max(...xs), top: Math.min(...ys), bottom: Math.max(...ys) };
-      for (const node of layout.nodes) {
-        const within =
-          node.x >= box.left && node.x + node.width <= box.right && node.y >= box.top && node.y + node.height <= box.bottom;
-        const clear =
-          node.x + node.width + LOOP_PAD <= box.left ||
-          node.x >= box.right + LOOP_PAD ||
-          node.y + node.height + LOOP_PAD <= box.top ||
-          node.y >= box.bottom + LOOP_PAD;
-        if (loop.members.includes(node.node.name)) expect(within, node.node.name).toBe(true);
-        else expect(clear, node.node.name).toBe(true);
-      }
+      expect(layout.regions.map((r) => [r.kind, r.label])).toEqual([['revise', 'revise ≤3']]);
+      expectOutlined(layout, 'judge#revise', ['draft-a', 'draft-b', 'judge']);
     });
   }
 
-  it('draws no loop for a graph without reviewers', () => {
-    expect(layoutWorkflow({ ...doc, nodes: doc.nodes.map((n) => ({ ...n, revise: null })) }).loops).toEqual([]);
+  it('draws no outline for a graph without reviewers or blocks', () => {
+    expect(layoutWorkflow({ ...doc, nodes: doc.nodes.map((n) => ({ ...n, revise: null })) }).regions).toEqual([]);
+  });
+});
+
+/// The region's outline holds exactly its members and keeps every other card a pad clear.
+function expectOutlined(layout: ReturnType<typeof layoutWorkflow>, id: string, members: string[]) {
+  const region = layout.regions.find((r) => r.id === id);
+  if (region === undefined) throw new Error(`${id} missing`);
+  expect([...region.members].sort()).toEqual([...members].sort());
+  const points = [...region.path.matchAll(/(-?[\d.]+) (-?[\d.]+)/g)].map((m) => [Number(m[1]), Number(m[2])]);
+  const xs = points.map(([x]) => x ?? 0);
+  const ys = points.map(([, y]) => y ?? 0);
+  const box = { left: Math.min(...xs), right: Math.max(...xs), top: Math.min(...ys), bottom: Math.max(...ys) };
+  for (const node of layout.nodes) {
+    const within =
+      node.x >= box.left && node.x + node.width <= box.right && node.y >= box.top && node.y + node.height <= box.bottom;
+    const clear =
+      node.x + node.width + REGION_PAD <= box.left ||
+      node.x >= box.right + REGION_PAD ||
+      node.y + node.height + REGION_PAD <= box.top ||
+      node.y >= box.bottom + REGION_PAD;
+    if (members.includes(node.node.name)) expect(within, `${id} holds ${node.node.name}`).toBe(true);
+    else expect(clear, `${id} keeps ${node.node.name} out`).toBe(true);
+  }
+}
+
+/// before → trial { draft-a, note, draft-b → judge, which sends back both drafts but not note;
+/// ensure: teardown } → after, with a side task beside the block. Ordered on their own, note falls
+/// between the drafts. The block is no card: before feeds its body, teardown feeds after, and the
+/// body leads into teardown.
+describe('blocks', () => {
+  const inTrial = (name: string, overrides: Partial<WorkflowGraphNode> = {}) =>
+    task(`trial/${name}`, { parent: 'trial', section: 'task', ...overrides });
+  const doc: WorkflowGraphDoc = {
+    workflow_type: 'playbook',
+    result: null,
+    nodes: [
+      task('before'),
+      task('side'),
+      task('trial', { kind: 'block', block: { result: null, again: null, rounds: null, duration: null } }),
+      inTrial('draft-a'),
+      inTrial('note'),
+      inTrial('draft-b'),
+      inTrial('judge', { revise: { tasks: ['trial/draft-a', 'trial/draft-b'], max_rounds: 2 } }),
+      inTrial('teardown', { section: 'ensure' }),
+      task('after'),
+    ],
+    edges: [
+      edge('before', 'trial'),
+      edge('before', 'side'),
+      edge('trial/draft-a', 'trial/judge'),
+      edge('trial/note', 'trial/judge', { condition: 'trial/note.ready' }),
+      edge('trial/draft-b', 'trial/judge'),
+      edge('trial', 'after'),
+      edge('side', 'after'),
+    ],
+  };
+  const box = (layout: ReturnType<typeof layoutWorkflow>, id: string) => {
+    const path = layout.regions.find((r) => r.id === id)?.path ?? '';
+    const points = [...path.matchAll(/(-?[\d.]+) (-?[\d.]+)/g)].map((m) => [Number(m[1]), Number(m[2])]);
+    const xs = points.map(([x]) => x ?? 0);
+    const ys = points.map(([, y]) => y ?? 0);
+    return { left: Math.min(...xs), right: Math.max(...xs), top: Math.min(...ys), bottom: Math.max(...ys) };
+  };
+
+  it('draws a block as its tasks, wired through it', () => {
+    const layout = layoutWorkflow(doc);
+    expect(layout.nodes.map((n) => n.node.name)).not.toContain('trial');
+    const wired = layout.edges.map((e) => `${e.from}>${e.to}`);
+    expect(wired).toEqual(
+      expect.arrayContaining([
+        'before>trial/draft-a',
+        'before>trial/note',
+        'before>trial/draft-b',
+        'trial/teardown>after',
+        'trial/judge>trial/teardown',
+      ])
+    );
+    expect(layout.edges.find((e) => e.to === 'trial/teardown')?.required).toBe(false);
+    expect(layout.edges.find((e) => e.from === 'trial/note')?.reads).toBe('note.ready');
+  });
+
+  for (const direction of ['LR', 'TD'] as const) {
+    it(`nests the ensure list and the revise loop inside the block's outline (${direction})`, () => {
+      const layout = layoutWorkflow(doc, direction);
+      expect(layout.regions.map((r) => [r.kind, r.label])).toEqual([
+        ['block', 'trial'],
+        ['ensure', 'ensure'],
+        ['revise', 'revise ≤2'],
+      ]);
+      expectOutlined(layout, 'trial', ['trial/draft-a', 'trial/note', 'trial/draft-b', 'trial/judge', 'trial/teardown']);
+      expectOutlined(layout, 'trial#ensure', ['trial/teardown']);
+      expectOutlined(layout, 'trial/judge#revise', ['trial/draft-a', 'trial/draft-b', 'trial/judge']);
+      const [outer, loop] = [box(layout, 'trial'), box(layout, 'trial/judge#revise')];
+      expect(loop.left - outer.left).toBeGreaterThanOrEqual(REGION_PAD);
+      expect(loop.top - outer.top).toBeGreaterThanOrEqual(REGION_PAD);
+    });
+  }
+
+  const label = (layout: ReturnType<typeof layoutWorkflow>, name: string) =>
+    layout.nodes.find((n) => n.node.name === name)?.label;
+
+  it('names a card in a block by its own name', () => {
+    expect(label(layoutWorkflow(doc), 'trial/draft-a')).toBe('draft-a');
+    expect(label(layoutWorkflow(doc), 'before')).toBe('before');
+  });
+
+  /// A run's graph draws each block execution as its own card, its tasks by their full paths.
+  it('leaves blocks as cards when not outlining', () => {
+    const layout = layoutWorkflow(doc, 'LR', { regions: false });
+    expect(layout.regions).toEqual([]);
+    expect(layout.nodes.map((n) => n.node.name)).toContain('trial');
+    expect(label(layout, 'trial/draft-a')).toBe('trial/draft-a');
   });
 });

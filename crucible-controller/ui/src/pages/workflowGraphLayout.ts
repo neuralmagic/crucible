@@ -12,6 +12,8 @@ export type LayoutDirection = 'LR' | 'TD';
 
 export interface LaidOutNode {
   node: WorkflowGraphNode;
+  /// What its card calls it: inside a block's outline, its own name rather than its path.
+  label: string;
   /// Longest path from a root: the column left to right, or the row top down.
   layer: number;
   /// Position within the layer.
@@ -54,14 +56,19 @@ export interface LaidOutEdge {
   spine: boolean;
 }
 
-/// A reviewer's revise loop: the tasks a failing verdict runs again and the reviewer, outlined as
-/// one region so the loop reads as a unit rather than as a back-edge.
-export interface LaidOutLoop {
-  reviewer: string;
-  maxRounds: number;
-  /// Reviewer last; the body in the order the reviewer names it.
+/// What an outline holds: a block's tasks, one of its `catch` or `ensure` lists, or a reviewer and
+/// what it sends back.
+export type RegionKind = 'block' | 'catch' | 'ensure' | 'revise';
+
+/// A group of tasks drawn as one outlined region. Regions nest as the plan does: a block's lists
+/// sit inside it and a revise loop inside the list that holds it.
+export interface LaidOutRegion {
+  id: string;
+  kind: RegionKind;
+  label: string;
+  /// The cards inside, nested regions' included.
   members: string[];
-  /// The outline: one band per layer the loop spans, stepping in the gutters between them.
+  /// The outline: one band per layer the region spans, stepping in the gutters between them.
   path: string;
   /// Where the label sits, on the outline at the start of its first band.
   labelX: number;
@@ -71,7 +78,7 @@ export interface LaidOutLoop {
 export interface WorkflowLayout {
   nodes: LaidOutNode[];
   edges: LaidOutEdge[];
-  loops: LaidOutLoop[];
+  regions: LaidOutRegion[];
   width: number;
   height: number;
   /// Every task each task transitively depends on, including itself.
@@ -104,11 +111,10 @@ const ROW_GAP = 12;
 const PAD = 10;
 const BEND_GUTTER = 14;
 const BEND_GAP = 12;
-/// How far a loop's outline stands off its cards; a card outside the loop keeps a row gap past it.
-export const LOOP_PAD = 10;
-/// Room above a loop's first card for the label that straddles its outline.
-const LOOP_LABEL = 6;
-const LOOP_GAP = ROW_GAP + 2 * LOOP_PAD;
+/// How far each outline stands off what it holds; a card outside it keeps a row gap past it.
+export const REGION_PAD = 10;
+/// Room above a region's first card for the label that straddles its outline.
+const REGION_LABEL = 6;
 /// An instance row: its height, its width top down, how far it is indented under its deck left to
 /// right, and the gap between rows.
 export const INSTANCE_H = 24;
@@ -365,6 +371,119 @@ export function edgeWhen(edge: WorkflowGraphEdge): string | null {
   return when === null ? null : `${when.question}: ${when.labels.join('|')}`;
 }
 
+/// A task inside a block is drawn inside its block's outline, so its card names it by its own
+/// name, not the block's path to it.
+function shownName(node: WorkflowGraphNode): string {
+  const parent = node.parent ?? null;
+  return parent !== null && node.name.startsWith(`${parent}/`) ? node.name.slice(parent.length + 1) : node.name;
+}
+
+function blockTitle(node: WorkflowGraphNode): string {
+  const parts = [shownName(node)];
+  if (node.block?.again) parts.push(node.block.rounds ? `loop ≤${node.block.rounds}` : 'loop');
+  else if (node.fanout) parts.push(`each ${node.fanout.over_task}.${node.fanout.over_field}`);
+  else if (node.given?.repeat != null) parts.push(`repeat ×${node.given.repeat}`);
+  else if (node.given && node.given.items.length > 0) parts.push(`×${node.given.items.length}`);
+  return parts.join(' · ');
+}
+
+interface Region {
+  id: string;
+  kind: RegionKind;
+  label: string;
+}
+
+/// A block is not a card: its tasks are drawn in its place, inside its outline. An edge into a
+/// block lands on each task its body starts with, an edge out of it leaves from each task it ends
+/// with (its `ensure` list's, when it has one), and its body leads into its `catch` and `ensure`
+/// lists by an advisory edge, since they run on however the body settles. Each card gets the
+/// chain of regions it sits in, outermost first.
+function unfoldBlocks(graph: WorkflowGraphDoc): {
+  graph: WorkflowGraphDoc;
+  regions: Region[];
+  chains: Map<string, string[]>;
+} {
+  const byName = new Map(graph.nodes.map((n) => [n.name, n]));
+  const isBlock = (name: string) => byName.get(name)?.kind === 'block';
+  if (!graph.nodes.some((n) => n.kind === 'block' || n.revise != null)) {
+    return { graph, regions: [], chains: new Map() };
+  }
+  const listOf = (block: string, section: string) =>
+    graph.nodes.filter((n) => n.parent === block && (n.section ?? 'task') === section).map((n) => n.name);
+  const within = (list: string[]) => {
+    const inside = new Set(list);
+    return graph.edges.filter((e) => inside.has(e.from) && inside.has(e.to));
+  };
+  const expand = (names: string[], into: (block: string) => string[]): string[] =>
+    names.flatMap((name) => (isBlock(name) ? into(name) : [name]));
+  const startsOf = (list: string[]): string[] => {
+    const fed = new Set(within(list).map((e) => e.to));
+    return list.filter((name) => !fed.has(name));
+  };
+  const endsOf = (list: string[]): string[] => {
+    const feeding = new Set(within(list).map((e) => e.from));
+    return list.filter((name) => !feeding.has(name));
+  };
+  const entries = (block: string): string[] => expand(startsOf(listOf(block, 'task')), entries);
+  const exits = (block: string): string[] => {
+    const ensure = listOf(block, 'ensure');
+    const last = ensure.length > 0 ? endsOf(ensure) : [...endsOf(listOf(block, 'task')), ...endsOf(listOf(block, 'catch'))];
+    return expand(last, exits);
+  };
+
+  // A condition names tasks by path; within the block that holds its task, by their cards' names.
+  const local = (edge: WorkflowGraphEdge): WorkflowGraphEdge => {
+    const parent = byName.get(edge.to)?.parent ?? null;
+    return parent === null || !edge.condition
+      ? edge
+      : { ...edge, condition: edge.condition.replaceAll(`${parent}/`, '') };
+  };
+  const edges: WorkflowGraphEdge[] = [];
+  for (const edge of graph.edges) {
+    const froms = isBlock(edge.from) ? exits(edge.from) : [edge.from];
+    const tos = isBlock(edge.to) ? entries(edge.to) : [edge.to];
+    for (const from of froms) for (const to of tos) edges.push(local({ ...edge, from, to }));
+  }
+  const regions: Region[] = [];
+  for (const block of graph.nodes.filter((n) => n.kind === 'block')) {
+    regions.push({ id: block.name, kind: 'block', label: blockTitle(block) });
+    const body = expand(endsOf(listOf(block.name, 'task')), exits);
+    for (const section of ['catch', 'ensure'] as const) {
+      const list = listOf(block.name, section);
+      if (list.length === 0) continue;
+      regions.push({ id: `${block.name}#${section}`, kind: section, label: section });
+      for (const from of body) {
+        for (const to of expand(startsOf(list), entries)) {
+          edges.push({ from, to, join: 'all', required: false, when: null, aligned: false, keyed: [] });
+        }
+      }
+    }
+  }
+
+  const containers = (name: string): string[] => {
+    const node = byName.get(name);
+    const parent = node?.parent ?? null;
+    if (node === undefined || parent === null || !byName.has(parent)) return [];
+    const section = node.section ?? 'task';
+    return [...containers(parent), parent, ...(section === 'task' ? [] : [`${parent}#${section}`])];
+  };
+  const chains = new Map<string, string[]>();
+  for (const node of graph.nodes) if (node.kind !== 'block') chains.set(node.name, containers(node.name));
+  for (const reviewer of graph.nodes.filter((n) => n.revise != null)) {
+    const id = `${reviewer.name}#revise`;
+    regions.push({ id, kind: 'revise', label: `revise ≤${reviewer.revise?.max_rounds ?? 0}` });
+    for (const name of [...(reviewer.revise?.tasks ?? []), reviewer.name]) {
+      const chain = chains.get(name);
+      if (chain !== undefined && !chain.some((region) => region.endsWith('#revise'))) chain.push(id);
+    }
+  }
+  return {
+    graph: { ...graph, nodes: graph.nodes.filter((n) => n.kind !== 'block'), edges },
+    regions,
+    chains,
+  };
+}
+
 /// Plain command tasks drawn as pills, and the characters each one trails its name with (its
 /// figures, its link), by task name.
 export interface PillOptions {
@@ -403,10 +522,13 @@ function labelGap(edge: WorkflowGraphEdge, direction: LayoutDirection): number {
 /// as wide as the labels drawn in it. The layout is worked out along and across the layers and
 /// only turned into x and y at the end, so the two directions are the same picture transposed.
 export function layoutWorkflow(
-  graph: WorkflowGraphDoc,
+  source: WorkflowGraphDoc,
   direction: LayoutDirection = 'LR',
-  { pills = null }: { pills?: PillOptions | null } = {}
+  { pills = null, regions: outlined = true }: { pills?: PillOptions | null; regions?: boolean } = {}
 ): WorkflowLayout {
+  const { graph, regions: declared, chains: regionChains } = outlined
+    ? unfoldBlocks(source)
+    : { graph: source, regions: [], chains: new Map<string, string[]>() };
   const known = new Set(graph.nodes.map((n) => n.name));
   const edges = graph.edges.filter((e) => known.has(e.from) && known.has(e.to));
   const deckOf = (name: string): string | null => {
@@ -529,24 +651,21 @@ export function layoutWorkflow(
     while (grouped.length <= layer) grouped.push([]);
     grouped[layer]?.push(cell);
   }
-  const loopOf = new Map<string, string>();
-  const revisers = graph.nodes.filter((n) => n.revise != null && known.has(n.name));
-  for (const reviewer of revisers) {
-    for (const name of [...(reviewer.revise?.tasks ?? []), reviewer.name]) {
-      if (known.has(name) && !loopOf.has(headOf(name))) loopOf.set(headOf(name), reviewer.name);
-    }
-  }
+  const chainOf = (cell: string): string[] => regionChains.get(cell) ?? [];
   const ordered = orderLayers(grouped, cellParents, cellChildren, segments);
-  // A loop's cards sit together in each layer, where its first card fell, so its outline holds
-  // nothing else.
-  const layers = ordered.layers.map((layer) =>
-    layer.flatMap((cell, index) => {
-      const loop = loopOf.get(cell);
-      if (loop === undefined) return [cell];
-      const first = layer.findIndex((other) => loopOf.get(other) === loop);
-      return first === index ? layer.filter((other) => loopOf.get(other) === loop) : [];
-    })
-  );
+  // A region's cards sit together in each layer, where its first card fell, and so on down the
+  // regions inside it, so each outline holds nothing else.
+  const arrange = (cells: string[], depth: number): string[] => {
+    const placed = new Set<string>();
+    return cells.flatMap((cell) => {
+      const region = chainOf(cell)[depth];
+      if (region === undefined) return [cell];
+      if (placed.has(region)) return [];
+      placed.add(region);
+      return arrange(cells.filter((other) => chainOf(other)[depth] === region), depth + 1);
+    });
+  };
+  const layers = ordered.layers.map((layer) => arrange(layer, 0));
   const crossings = countCrossings(layers, segments);
 
   const alongSize = direction === 'LR' ? NODE_W : NODE_H;
@@ -558,12 +677,13 @@ export function layoutWorkflow(
   const instanceInset = direction === 'LR' ? INSTANCE_INDENT : (NODE_H - INSTANCE_H) / 2;
 
   const byName = new Map(graph.nodes.map((n) => [n.name, n]));
+  const labelOf = (node: WorkflowGraphNode): string => (outlined ? shownName(node) : node.name);
   const sizeOf = (name: string): Along => {
     const node = byName.get(name);
     if (node === undefined || pills === null || !isPill(node, pills)) {
       return [alongSize, acrossSize];
     }
-    const width = pillWidth(name, pills.trailing.get(name) ?? 0);
+    const width = pillWidth(labelOf(node), pills.trailing.get(name) ?? 0);
     return direction === 'LR' ? [width, PILL_H] : [PILL_H, width];
   };
   const extentOf = (head: string): number =>
@@ -591,8 +711,12 @@ export function layoutWorkflow(
           .map((e) => (topOf.get(headOf(e.from)) ?? 0) + middleOffset(e.from) - middleOffset(e.to))
       )
     );
-    const gapAfter = (i: number): number =>
-      loopOf.get(cards[i] ?? '') === loopOf.get(cards[i + 1] ?? '') ? ROW_GAP : LOOP_GAP;
+    const gapAfter = (i: number): number => {
+      const [a, b] = [chainOf(cards[i] ?? ''), chainOf(cards[i + 1] ?? '')];
+      let shared = 0;
+      while (shared < a.length && a[shared] === b[shared]) shared += 1;
+      return ROW_GAP + REGION_PAD * (a.length + b.length - 2 * shared);
+    };
     let cursor: number | null = null;
     const tops = cards.map((card, i) => {
       const want = wanted[i] ?? null;
@@ -618,7 +742,8 @@ export function layoutWorkflow(
       bottom: Math.max(...cards.map((card) => (topOf.get(card) ?? 0) + extentOf(card))),
     };
   });
-  const margin = (card: string): number => (loopOf.has(card) ? LOOP_PAD + LOOP_LABEL : 0);
+  const margin = (card: string): number =>
+    chainOf(card).length === 0 ? 0 : REGION_PAD * chainOf(card).length + REGION_LABEL;
   const lowest = Math.min(0, ...[...topOf].map(([card, top]) => top - margin(card)));
   for (const [card, top] of topOf) topOf.set(card, top - lowest + PAD);
   const bottomOf = (layer: string[]): number =>
@@ -626,7 +751,7 @@ export function layoutWorkflow(
       PAD,
       ...layer
         .filter((c) => byName.has(c))
-        .map((c) => (topOf.get(c) ?? PAD) + extentOf(c) + (loopOf.has(c) ? LOOP_PAD : 0))
+        .map((c) => (topOf.get(c) ?? PAD) + extentOf(c) + REGION_PAD * chainOf(c).length)
     );
 
   // Bends live in a lane past the cards of their own layer, so a layer-skipping edge routes
@@ -646,6 +771,23 @@ export function layoutWorkflow(
     if (gap < 0 || gap >= gaps.length) continue;
     gaps[gap] = Math.max(gaps[gap] ?? LAYER_GAP, labelGap(edge, direction));
   }
+  // How far each region's outline stands off its first and last layers: one pad for itself and
+  // one for each region nested inside it. A gutter holds the outlines that end before it and those
+  // that start after it, a row gap apart.
+  const spanned = declared.flatMap((region) => {
+    const cards = heads
+      .map((n) => n.name)
+      .filter((name) => chainOf(name).includes(region.id));
+    if (cards.length === 0) return [];
+    const depthBelow = Math.max(...cards.map((c) => chainOf(c).length - 1 - chainOf(c).indexOf(region.id)));
+    const at = cards.map((c) => layerIndex.get(c) ?? 0);
+    return [{ ...region, cards, reach: REGION_PAD * (1 + depthBelow), first: Math.min(...at), last: Math.max(...at) }];
+  });
+  gaps.forEach((gap, g) => {
+    const ends = Math.max(0, ...spanned.filter((r) => r.last === g).map((r) => r.reach));
+    const starts = Math.max(0, ...spanned.filter((r) => r.first === g + 1).map((r) => r.reach));
+    if (ends + starts > 0) gaps[g] = Math.max(gap, ends + starts + ROW_GAP);
+  });
   // A layer is as deep as its deepest card; a shallower one is centred in it.
   const depths = layers.map((layer) =>
     Math.max(PILL_H, ...layer.filter((c) => byName.has(c)).map((c) => sizeOf(c)[0]))
@@ -671,6 +813,7 @@ export function layoutWorkflow(
     const [width, height] = toXY(direction, size);
     return {
       node,
+      label: labelOf(node),
       layer,
       order,
       x,
@@ -800,22 +943,19 @@ export function layoutWorkflow(
     });
   });
 
-  const loops: LaidOutLoop[] = revisers.flatMap((reviewer) => {
-    const cards = [...loopOf].filter(([, loop]) => loop === reviewer.name).map(([card]) => card);
+  const regions: LaidOutRegion[] = spanned.map((region) => {
     const spans = new Map<number, [number, number]>();
-    for (const card of cards) {
+    for (const card of region.cards) {
       const layer = layerIndex.get(card) ?? 0;
       const top = topOf.get(card) ?? PAD;
+      const pad = REGION_PAD * (chainOf(card).length - chainOf(card).indexOf(region.id));
       const [lo, hi] = spans.get(layer) ?? [Infinity, -Infinity];
-      spans.set(layer, [Math.min(lo, top - LOOP_PAD), Math.max(hi, top + extentOf(card) + LOOP_PAD)]);
+      spans.set(layer, [Math.min(lo, top - pad), Math.max(hi, top + extentOf(card) + pad)]);
     }
     const held = [...spans.keys()].sort((a, b) => a - b);
-    const first = held[0];
-    const last = held[held.length - 1];
-    if (first === undefined || last === undefined) return [];
-    // A layer the loop skips takes the band its neighbours share.
+    // A layer the region skips takes the band its neighbours share.
     const bands: { from: number; to: number; lo: number; hi: number }[] = [];
-    for (let layer = first; layer <= last; layer += 1) {
+    for (let layer = region.first; layer <= region.last; layer += 1) {
       const before = bands[bands.length - 1];
       let span = spans.get(layer);
       if (span === undefined) {
@@ -828,8 +968,8 @@ export function layoutWorkflow(
       const start = alongAt[layer] ?? PAD;
       const end = start + (depths[layer] ?? alongSize);
       bands.push({
-        from: layer === first ? start - LOOP_PAD : start - (gaps[layer - 1] ?? LAYER_GAP) / 2,
-        to: layer === last ? end + LOOP_PAD : end + (gaps[layer] ?? LAYER_GAP) / 2,
+        from: layer === region.first ? start - region.reach : start - (gaps[layer - 1] ?? LAYER_GAP) / 2,
+        to: layer === region.last ? end + region.reach : end + (gaps[layer] ?? LAYER_GAP) / 2,
         lo: span[0],
         hi: span[1],
       });
@@ -846,17 +986,16 @@ export function layoutWorkflow(
         })
         .join(' ') + ' Z';
     const head = bands[0];
-    const [labelX, labelY] = toXY(direction, [(head?.from ?? 0) + LOOP_PAD, head?.lo ?? 0]);
-    return [
-      {
-        reviewer: reviewer.name,
-        maxRounds: reviewer.revise?.max_rounds ?? 0,
-        members: [...(reviewer.revise?.tasks ?? []), reviewer.name].filter((n) => known.has(n)),
-        path,
-        labelX,
-        labelY,
-      },
-    ];
+    const [labelX, labelY] = toXY(direction, [(head?.from ?? 0) + REGION_PAD, head?.lo ?? 0]);
+    return {
+      id: region.id,
+      kind: region.kind,
+      label: region.label,
+      members: region.cards,
+      path,
+      labelX,
+      labelY,
+    };
   });
 
   // Tracing an instance lights its deck: the row is the deck dealt out.
@@ -870,7 +1009,7 @@ export function layoutWorkflow(
   return {
     nodes,
     edges: laidEdges,
-    loops,
+    regions,
     width,
     height,
     ancestry: ancestryOf(graph.nodes, lineage),
