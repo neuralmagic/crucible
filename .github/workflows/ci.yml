@@ -27,6 +27,7 @@ env:
   # force HTTP/1.1 to dodge that class, and retry the other transient blips.
   CARGO_HTTP_MULTIPLEXING: "false"
   CARGO_NET_RETRY: "10"
+  CRUCIBLE_GIT_SHA: "0000000000000000000000000000000000000000"
 
 jobs:
   # Picks the jobs a change needs, and the packages they build, from the paths it touches
