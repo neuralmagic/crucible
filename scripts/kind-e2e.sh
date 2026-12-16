@@ -904,6 +904,17 @@ fi
 NODE_ARCH=$(docker info -f '{{.Architecture}}')
 case "$NODE_ARCH" in x86_64 | amd64) NODE_ARCH=amd64 ;; aarch64 | arm64) NODE_ARCH=arm64 ;; esac
 
+for i in "${!CREATE_PIDS[@]}"; do
+    shard=${SHARDS[$i]}
+    if ! wait "${CREATE_PIDS[$i]}"; then
+        mkdir -p "$ARTIFACTS"
+        cp "$TOP/$shard/kind-create.log" "$ARTIFACTS/kind-create-$shard.log"
+        kind export logs --name "$(cluster_name "$shard")" "$ARTIFACTS/kind-$shard" >/dev/null 2>&1 || true
+        fail "creating the kind cluster for $shard failed: $(tail -n 40 "$TOP/$shard/kind-create.log")"
+    fi
+done
+CREATE_PIDS=()
+
 if [ "${SKIP_BUILD:-0}" != 1 ]; then
     log "building the controller, crux, buildit, and crucible for the host with the autoresearch lane"
     (cd "$ROOT" && SQLX_OFFLINE=true cargo build --locked -q -p crucible -p crucible-controller -p crux -p buildit \
@@ -970,17 +981,6 @@ if has_shard kueue || has_shard kueuetunnel; then
     mv "$TOP/kueue-image/python/crucible_kueue" "$TOP/image-kueue/python/crucible_kueue"
     rmdir "$TOP/kueue-image/python"
 fi
-
-for i in "${!CREATE_PIDS[@]}"; do
-    shard=${SHARDS[$i]}
-    if ! wait "${CREATE_PIDS[$i]}"; then
-        mkdir -p "$ARTIFACTS"
-        cp "$TOP/$shard/kind-create.log" "$ARTIFACTS/kind-create-$shard.log"
-        kind export logs --name "$(cluster_name "$shard")" "$ARTIFACTS/kind-$shard" >/dev/null 2>&1 || true
-        fail "creating the kind cluster for $shard failed: $(tail -n 40 "$TOP/$shard/kind-create.log")"
-    fi
-done
-CREATE_PIDS=()
 
 log "starting registry $REG on localhost:$REGPORT"
 docker run -d -q --name "$REG" --network kind -p "127.0.0.1:$REGPORT:5000" registry:2 >/dev/null
