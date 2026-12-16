@@ -87,6 +87,17 @@ pub(crate) fn run<'p>(
                 Err((TaskResult::blocked(&reason), reason.event()))
             } else if let Some((event, note)) = not_taken(t, &view, &BTreeSet::new()) {
                 Err((TaskResult::undispatched(TaskStatus::NotTaken, note), event))
+            } else if t.name == reviewer.name
+                && !rows.is_empty()
+                && rows
+                    .iter()
+                    .all(|row| row.result.status == TaskStatus::NotTaken)
+            {
+                let note = "nothing it revises was taken".to_owned();
+                Err((
+                    TaskResult::undispatched(TaskStatus::NotTaken, note),
+                    TaskEvent::BranchNotTaken,
+                ))
             } else if !dependencies_allow(t, &view, &BTreeSet::new()) {
                 let reason = BlockedReason::DependencyDidNotPass;
                 Err((TaskResult::blocked(&reason), reason.event()))

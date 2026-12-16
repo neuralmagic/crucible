@@ -453,6 +453,30 @@ fn a_nested_capture_directory_is_one_component_and_is_dropped_on_a_skip() {
 }
 
 #[test]
+fn a_settled_reviewer_is_not_taken_with_the_work_it_revises() {
+    let plan = plan_of(
+        10.0,
+        json!([
+            emitting(command("probe", &[]), json!({"go": "boolean"})),
+            with(
+                command("draft", &["probe"]),
+                json!({"when": {"task": "probe", "field": "go"}}),
+            ),
+            with(
+                command("check", &["draft"]),
+                json!({"join": "settled", "revise": {"task": "draft", "max_rounds": 2}}),
+            ),
+        ]),
+    );
+    let mut r = ScriptRunner::new();
+    r.outputs.insert("probe".into(), json!({"go": false}));
+    let ran = run(&plan, ExecCfg::default(), &mut r);
+    assert_eq!(ran.status("draft"), Some(TaskStatus::NotTaken));
+    assert_eq!(ran.status("check"), Some(TaskStatus::NotTaken));
+    assert!(ran.out.valid);
+}
+
+#[test]
 fn a_human_route_inside_a_block_opens_its_request_under_its_path() {
     let plan = valid(
         vec![Task {
