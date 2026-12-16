@@ -105,6 +105,16 @@ impl Git {
 
     /// Run git and return what it wrote to stdout. A failure carries what it wrote to stderr.
     pub fn read(self) -> Result<String, GitError> {
+        let out = self.capture()?;
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Run git and return its stdout bytes, for output a patch may carry unedited.
+    pub fn read_bytes(self) -> Result<Vec<u8>, GitError> {
+        Ok(self.capture()?.stdout)
+    }
+
+    fn capture(self) -> Result<std::process::Output, GitError> {
         let subcommand = self.subcommand();
         let out = self
             .expression()
@@ -119,7 +129,7 @@ impl Git {
                 stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
             });
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(out)
     }
 
     /// Run git with its output on this process's stdout and stderr. A failure carries the exit
