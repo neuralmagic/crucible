@@ -276,12 +276,7 @@ async fn wait_for_status(db: &Db, key: &str, want: Status) {
             let issue = crucible_controller::issues::store::get_issue(db.pool(), key)
                 .await
                 .expect("get_issue");
-            let scope = crucible_controller::issues::store::latest_scope_for_issue(db.pool(), key)
-                .await
-                .expect("latest_scope");
-            panic!(
-                "timed out waiting for {key} to reach {want:?}\n  issue: {issue:?}\n  scope: {scope:?}"
-            );
+            panic!("timed out waiting for {key} to reach {want:?}\n  issue: {issue:?}");
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

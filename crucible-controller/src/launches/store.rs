@@ -662,20 +662,14 @@ pub struct ExposureRefused {
     message: String,
 }
 
-/// The exposure a run of `issue_key` executes under: the launch's ([`launch_exposure`]), else the
-/// frozen scope pack's. `None` is absent-legacy or an issue with neither a launch nor a scope.
 pub async fn exposure_for_issue(
     pool: &PgPool,
     issue_key: &str,
 ) -> Result<Result<Option<Exposure>, ExposureRefused>> {
-    if let Some(launch) = get_playbook_launch(pool, issue_key).await? {
-        return launch_exposure(pool, issue_key, &launch).await;
+    match get_playbook_launch(pool, issue_key).await? {
+        Some(launch) => launch_exposure(pool, issue_key, &launch).await,
+        None => Ok(Ok(None)),
     }
-    Ok(Ok(crate::issues::store::latest_scope_for_issue(
-        pool, issue_key,
-    )
-    .await?
-    .and_then(|s| s.exposure)))
 }
 
 /// The revision registered launch `issue_key` runs: the pack its `pack_tarballs` row froze, with

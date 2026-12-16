@@ -224,48 +224,6 @@ pub struct NewIssue {
     pub upstream_updated_at: Option<String>,
 }
 
-/// One `scopes` row: the frozen pack an issue produced, its check outcome, and the approval-gate
-/// state. `approved_at` being set is the approval signal reconcile waits on
-/// before it launches a run; the approval watch is what sets it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Scope {
-    pub id: i64,
-    pub(crate) issue: String,
-    pub pack_digest: Option<String>,
-    pub(crate) check_outcome: Option<String>,
-    pub(crate) stale: bool,
-    pub approval_pr: Option<String>,
-    pub approved_by: Option<String>,
-    pub(crate) approved_at: Option<String>,
-    /// The upstream issue's content hash captured the first time a approval reconcile saw this scope.
-    /// A later reconcile reading a different hash knows the goal drifted
-    /// after freeze — the staleness signal. `None` until the first observation baselines it.
-    pub(crate) frozen_issue_hash: Option<String>,
-    /// The id of the single "upstream changed" comment posted on the approval PR, so a refresh
-    /// edits it in place rather than spamming a new comment each poll. `None` until one is posted.
-    pub(crate) stale_comment_id: Option<String>,
-    /// What a run of this pack may write and reach, extracted when the pack froze. `None` is
-    /// absent-legacy: no enforcement reads it.
-    pub exposure: Option<crate::playbooks::exposure::Exposure>,
-    pub exposure_digest: Option<String>,
-    /// The exposure digest the recorded approval bound to. Differs from `exposure_digest` only if
-    /// the pack was re-frozen after the approval landed.
-    pub approved_exposure_digest: Option<String>,
-    /// The stored pack tree this scope froze. `None` for a scope frozen before scopes recorded
-    /// one, whose pack is the issue's stored pack.
-    pub tree_digest: Option<crucible_contract::pack_tree::TreeDigest>,
-}
-
-impl Scope {}
-
-/// A surviving pack to record after a scope proposal passed check + selftest ([`crate::issues::reconcile`]).
-#[derive(Debug, Clone)]
-pub struct NewScope {
-    pub issue: String,
-    pub pack_digest: Option<String>,
-    pub check_outcome: Option<String>,
-}
-
 /// `owner/repo#N` -> `(owner/repo, N)`, the `scope.rs` `parse_issue` sibling for a key already
 /// known to be well-formed (every issue in the DB entered through triage's own upsert).
 pub(crate) fn split_issue_key(key: &str) -> Result<(String, u64)> {

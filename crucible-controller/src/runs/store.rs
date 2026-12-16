@@ -22,7 +22,7 @@ pub async fn contract_parked(ex: impl PgExecutor<'_>) -> Result<Vec<(String, Str
 
 /// The `runs` column list, in decode order. Every `runs` read that yields a [`Run`] builds its
 /// SELECT from this so a new column is a one-line edit here.
-pub(crate) const RUN_COLS: &str = "run_id, name, scope, issue, identity_digest, status, pod, session_uri, cost_usd, created_at, dispatch, cluster, namespace, image_ref, image_digest, capability_digest, image_override";
+pub(crate) const RUN_COLS: &str = "run_id, name, issue, identity_digest, status, pod, session_uri, cost_usd, created_at, dispatch, cluster, namespace, image_ref, image_digest, capability_digest, image_override";
 
 /// Record the image provenance the preflight resolved for a run. Written once, at dispatch.
 #[tracing::instrument(name = "db.set_run_image", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", run_id = %run_id), err)]
@@ -82,9 +82,6 @@ pub(crate) async fn list_runs_page(ex: impl PgExecutor<'_>, q: &RunQuery) -> Res
         WHERE ($1 IS NULL OR r.status = $2)
           AND ($3 IS NULL OR i.repo = $4)
           AND ($8 IS NULL OR r.cluster = $9)
-          -- `autoresearch` is every run that is NOT a playbook launch, not merely the scoped
-          -- ones: a goal run or an adopted run carries no scope row and still belongs on the
-          -- autoresearch surfaces. Anchoring it to `scope IS NOT NULL` hid them.
           AND ($7::text IS NULL
                OR ($7 = 'autoresearch' AND pl.key IS NULL)
                OR ($7 = 'playbook' AND pl.key IS NOT NULL))
@@ -367,7 +364,7 @@ pub(crate) async fn set_run_status(
     Ok(())
 }
 
-/// The live (`running`) run behind an issue — run id, scope, evidence pointer, pod — for the
+/// The live (`running`) run behind an issue — run id, evidence pointer, pod — for the
 /// pod-completion edge to ingest against. Newest by insertion order (`rowid`); `None`
 /// when the issue has no run recorded as `running`.
 #[tracing::instrument(name = "db.running_run_for_issue", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", issue = %issue), err)]
@@ -377,7 +374,7 @@ pub(crate) async fn running_run_for_issue(
 ) -> Result<Option<crate::runs::model::RunningRun>> {
     let row = sqlx::query!(
         r#"
-        SELECT r.run_id AS "run_id!", r.scope, r.session_uri, r.pod
+        SELECT r.run_id AS "run_id!", r.session_uri, r.pod
         FROM runs r
         WHERE r.issue = $1 AND r.status = 'running'
         ORDER BY r.seq DESC LIMIT 1
@@ -389,7 +386,6 @@ pub(crate) async fn running_run_for_issue(
     .context("running_run_for_issue")?;
     Ok(row.map(|r| crate::runs::model::RunningRun {
         run_id: r.run_id,
-        scope: r.scope,
         session_uri: r.session_uri,
         pod: r.pod,
     }))
@@ -594,7 +590,6 @@ mod tests {
         Ok(())
     }
 
-    /// A launch's runs and a scope's runs read in recorded order too, whatever their ids say.
     #[sqlx::test(migrator = "crate::MIGRATOR")]
     async fn per_launch_reads_follow_the_recorded_order(pool: PgPool) -> anyhow::Result<()> {
         sqlx::query(

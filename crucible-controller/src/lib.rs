@@ -56,7 +56,7 @@ pub use daemon::overrides::{OverrideStore, QueueOverrideSink};
 pub use daemon::overrides_store::{ConfigStore, KubeConfigMapApi};
 pub use daemon::queue::{IssueKey, Override, QueueConfig, WorkQueue};
 pub use event_log::Event;
-pub use issues::model::{NewIssue, NewScope};
+pub use issues::model::NewIssue;
 pub use metrics::Metrics;
 pub use model::{ParkedBy, Status};
 pub use runs::model::{NewRun, Run};

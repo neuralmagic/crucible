@@ -34,13 +34,12 @@ impl std::fmt::Display for TaskName {
 }
 
 /// The live run behind a `running` issue, everything the pod-completion edge needs to fold its
-/// outcome in ([`crate::runs::completion::complete_run`]): the run id, its scope (for the FK), the
+/// outcome in ([`crate::runs::completion::complete_run`]): the run id, the
 /// evidence pointer the run published (a local path or S3 URI, if the launcher recorded one), and
 /// its pod name.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunningRun {
     pub(crate) run_id: String,
-    pub(crate) scope: Option<i64>,
     pub(crate) session_uri: Option<String>,
     pub(crate) pod: Option<String>,
 }
@@ -149,7 +148,6 @@ pub struct Run {
     /// Which cluster and namespace it ran on. Written once at dispatch, beside `dispatch`.
     #[sqlx(flatten)]
     pub location: RunLocation,
-    pub(crate) scope: Option<i64>,
     pub(crate) issue: Option<String>,
     pub identity_digest: Option<String>,
     pub status: String,
@@ -236,7 +234,6 @@ pub struct RunQuery {
     pub(crate) status: Option<String>,
     pub(crate) repo: Option<String>,
     pub(crate) dispatch_target: Option<String>,
-    /// `autoresearch` keeps only scoped runs, `playbook` only launch-keyed ones; absent means both.
     pub(crate) kind: Option<RunKindFilter>,
     pub(crate) sort: RunSort,
     pub(crate) dir: SortDir,
@@ -255,8 +252,7 @@ wire_enum!(RunKindFilter, "run kind", both, {
     RunKindFilter::Playbook => "playbook",
 });
 
-/// One leaderboard row: a `runs` row joined out to the issue key + repo it belongs to (via
-/// `runs.scope → scopes.issue → issues.repo`).
+/// One leaderboard row: a `runs` row joined out to the issue key + repo it belongs to.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunRow {
     pub(crate) run_id: String,

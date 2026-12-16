@@ -1,6 +1,6 @@
 //! Raw SQL over the issue, scope, comment and adoption tables.
 
-use crate::issues::model::{InputKind, Issue, NewIssue, NewScope, Scope};
+use crate::issues::model::{InputKind, Issue, NewIssue};
 
 use crate::model::{ParkedBy, Status};
 
@@ -264,41 +264,6 @@ pub(crate) struct DispatchRouting {
     pub(crate) contract: Option<String>,
 }
 
-/// The `scopes` column list, in decode order. Every `scopes` read builds its SELECT from this so a
-/// new column is a one-line edit here plus [`decode_scope`].
-const SCOPE_COLS: &str = "id, issue, pack_digest, check_outcome, stale, approval_pr, approved_by, \
-     approved_at, frozen_issue_hash, stale_comment_id, exposure, exposure_digest, \
-     approved_exposure_digest, tree_digest";
-
-/// Decode one `scopes` row. Shared by every `scopes` read; these use `sqlx::query` (not the
-/// `query!` macro), so a new column needs no `.sqlx` cache entry, at the cost of compile-time
-/// column checks on these static reads.
-fn decode_scope(r: &sqlx::postgres::PgRow) -> Result<Scope> {
-    Ok(Scope {
-        id: r.try_get("id")?,
-        issue: r.try_get("issue")?,
-        pack_digest: r.try_get("pack_digest")?,
-        check_outcome: r.try_get("check_outcome")?,
-        stale: r.try_get("stale")?,
-        approval_pr: r.try_get("approval_pr")?,
-        approved_by: r.try_get("approved_by")?,
-        approved_at: r.try_get("approved_at")?,
-        frozen_issue_hash: r.try_get("frozen_issue_hash")?,
-        stale_comment_id: r.try_get("stale_comment_id")?,
-        exposure: r
-            .try_get::<Option<serde_json::Value>, _>("exposure")?
-            .map(crate::playbooks::exposure::Exposure::from_value)
-            .transpose()?,
-        exposure_digest: r.try_get("exposure_digest")?,
-        approved_exposure_digest: r.try_get("approved_exposure_digest")?,
-        tree_digest: r
-            .try_get::<Option<String>, _>("tree_digest")?
-            .map(|d| d.parse())
-            .transpose()
-            .map_err(anyhow::Error::msg)?,
-    })
-}
-
 /// Every non-terminal issue key (`status <> 'done'`), for the daemon's startup re-enqueue.
 #[tracing::instrument(name = "db.non_terminal_keys", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
 pub async fn non_terminal_keys(ex: impl PgExecutor<'_>) -> Result<Vec<String>> {
@@ -338,40 +303,6 @@ pub(crate) async fn claim_park(
     .await
     .context("claim_park")?;
     Ok(res.rows_affected() == 1)
-}
-
-/// Insert a surviving pack's `scopes` row and return its autoincrement id (the run row references
-/// it, closing the issue → scope → run provenance chain).
-#[tracing::instrument(name = "db.insert_scope", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", issue = %s.issue), err)]
-pub async fn insert_scope(ex: impl PgExecutor<'_>, s: &NewScope) -> Result<i64> {
-    let row = sqlx::query!(
-        r#"INSERT INTO scopes (issue, pack_digest, check_outcome) VALUES ($1, $2, $3)
-           RETURNING id AS "id!""#,
-        s.issue,
-        s.pack_digest,
-        s.check_outcome,
-    )
-    .fetch_one(ex)
-    .await
-    .context("insert_scope")?;
-    Ok(row.id)
-}
-
-/// The most recent `scopes` row for an issue (the pack currently at the approval), or `None` if the
-/// issue was never scoped.
-#[tracing::instrument(name = "db.latest_scope_for_issue", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", issue = %issue), err)]
-pub async fn latest_scope_for_issue(ex: impl PgExecutor<'_>, issue: &str) -> Result<Option<Scope>> {
-    let sql = const_format::formatcp!(
-        "SELECT {SCOPE_COLS} FROM scopes WHERE issue = $1 ORDER BY id DESC LIMIT 1"
-    );
-    sqlx::query(sql)
-        .bind(issue)
-        .fetch_optional(ex)
-        .await
-        .context("latest_scope_for_issue")?
-        .as_ref()
-        .map(decode_scope)
-        .transpose()
 }
 
 /// Unpark an issue (human override or machine stale-revival): `parked` → its pre-park status

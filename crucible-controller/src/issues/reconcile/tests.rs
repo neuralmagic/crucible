@@ -2,7 +2,7 @@
 
 use crate::Db;
 use crate::config::Profile;
-use crate::issues::model::{NewIssue, NewScope};
+use crate::issues::model::NewIssue;
 use crate::issues::reconcile::*;
 use crate::model::{ParkReason, ParkedBy};
 use crate::runs::completion::*;
@@ -245,16 +245,6 @@ async fn awaiting_without_approval_is_a_noop_approval_wait(pool: PgPool) -> Resu
         )
         .await?
     );
-    crate::issues::store::insert_scope(
-        db.pool(),
-        &NewScope {
-            issue: "owner/repo#5".into(),
-            pack_digest: Some("v1:abc".into()),
-            check_outcome: Some("PASS".into()),
-        },
-    )
-    .await?;
-
     reconcile(&db, &cfg, "owner/repo#5").await?;
     assert_eq!(
         crate::issues::store::get_issue(db.pool(), "owner/repo#5")
@@ -2765,12 +2755,6 @@ async fn a_finished_spoke_pod_of_a_human_parked_playbook_run_is_collected_by_the
     )
     .await?;
     human_park(&db, key, "A/B moved to pirate").await?;
-    assert!(
-        crate::issues::store::latest_scope_for_issue(db.pool(), key)
-            .await?
-            .is_none(),
-        "a playbook launch has no scope row"
-    );
 
     let session = [
         r#"{"v":1,"kind":"budget","spent":0.28,"elapsed_secs":53}"#,
