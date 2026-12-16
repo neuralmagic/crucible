@@ -23,7 +23,7 @@ const SETTLE_POLL: Duration = Duration::from_millis(250);
 async fn settled_session(db: &Db, run_id: &str) -> Option<String> {
     let deadline = tokio::time::Instant::now() + SETTLE_WAIT;
     loop {
-        match crate::runs::blob_store::get_run_session(db.pool(), run_id).await {
+        match crate::runs::blob_store::get_run_session(db.blobs(), run_id).await {
             Ok(Some(session))
                 if crate::runs::ingest::validate_terminal_session(&session).is_ok() =>
             {

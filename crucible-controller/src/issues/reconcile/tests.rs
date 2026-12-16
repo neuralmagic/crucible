@@ -8517,7 +8517,8 @@ async fn a_cancel_parks_the_launch_deletes_its_pod_and_marks_the_run_cancelled(
         "{\"v\":1,\"kind\":\"budget\",\"spent\":0.5,\"elapsed_secs\":10.0}\n",
         "{\"v\":1,\"kind\":\"shutdown\",\"outcome\":\"stopped\",\"reason\":\"stop signal received\"}\n",
     );
-    crate::runs::blob_store::put_run_session(db.pool(), "run-cancel-1", settled.as_bytes()).await?;
+    crate::runs::blob_store::put_run_session(db.blobs(), "run-cancel-1", settled.as_bytes())
+        .await?;
     let dispatcher = std::sync::Arc::new(ClusterRunPodDispatcher {
         logs: "gateway_boot: ok\nsetup: cloning vllm\n".to_string(),
         ..ClusterRunPodDispatcher::on("pirate", crate::runs::workpod::TurnPhase::TimedOut)
@@ -8583,7 +8584,7 @@ async fn a_cancel_parks_the_launch_deletes_its_pod_and_marks_the_run_cancelled(
         "the session's settled rows are adopted"
     );
     crate::runs::blob_store::put_run_bundle(
-        db.pool(),
+        db.blobs(),
         "run-cancel-1",
         crucible_contract::ArtifactKind::RunCommits,
         Vec::new(),
