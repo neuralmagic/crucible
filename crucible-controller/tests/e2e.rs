@@ -227,7 +227,6 @@ fn test_cfg(state_dir: &Path) -> ControllerCfg {
         overrides_namespace: None,
         overrides: None,
         github_app: None,
-        pr_repo_map: Vec::new(),
         registry_authfile: None,
         image_catalog_repos: Vec::new(),
         image_catalog_interval_secs: 600,
@@ -339,11 +338,18 @@ async fn kube_dispatcher_creates_a_stamped_run_pod_live() -> Result<()> {
                 &pack_out,
                 &profile,
                 &cm_name_for_render,
-                &crucible_controller::RunRenderOpts::Loop {
-                    iterations: 6,
-                    max_cost: 25.0,
-                    pr_repo: None,
+                &crucible_controller::RunRenderOpts {
+                    params: Vec::new(),
+                    bounds: crucible_controller::model::LaunchBounds {
+                        max_cost: 25.0,
+                        max_time: crucible_controller::model::MaxTime::parse("1h")
+                            .expect("duration"),
+                        max_queue: None,
+                    },
                     agent: crucible_controller::playbooks::providers::AgentSelection::default(),
+                    rerun: None,
+                    variant: None,
+                    interactive_mux: None,
                 },
                 Default::default(),
                 Some(std::sync::Arc::new(crucible::deploy::RegistryDigests)),

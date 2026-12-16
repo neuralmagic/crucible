@@ -294,6 +294,21 @@ impl PodDispatcher for FakeDispatcher {
     }
 }
 
+fn playbook_opts(agent: AgentSelection) -> RunRenderOpts {
+    RunRenderOpts {
+        params: Vec::new(),
+        bounds: crate::model::LaunchBounds {
+            max_cost: 25.0,
+            max_time: crate::model::MaxTime::parse("1h").expect("duration"),
+            max_queue: None,
+        },
+        agent,
+        rerun: None,
+        variant: None,
+        interactive_mux: None,
+    }
+}
+
 fn pod_cfg(profile: &Path) -> ControllerCfg {
     crate::testing::cfg_from_args([
         "ctl",
@@ -825,7 +840,7 @@ async fn a_pack_sandbox_image_without_the_label_still_launches_the_run(
         &materialized(&pack),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+        playbook_opts(AgentSelection::default()),
         None,
     )
     .await;
@@ -873,7 +888,7 @@ async fn dispatch_run_creates_and_stamps_both_docs_and_owner_refs_the_cm(
         &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+        playbook_opts(AgentSelection::default()),
         None,
     )
     .await?;
@@ -964,7 +979,7 @@ async fn dispatch_delivers_the_stored_tree_with_steering_beside_it(
             &pack,
             &no_builds,
             None,
-            RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+            playbook_opts(AgentSelection::default()),
             None,
         )
         .await
@@ -1092,7 +1107,7 @@ async fn dispatch_run_launches_tracks_and_returns_the_stamped_pod(
         &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+        playbook_opts(AgentSelection::default()),
         None,
     )
     .await?;
@@ -1172,248 +1187,6 @@ fn only_wrapper(pods: &Arc<Mutex<Vec<Pod>>>) -> String {
     crate::testing::fixtures::wrapper_of(&pods[0])
 }
 
-/// The value of `name` on each main container of the one pod `recorder` created.
-fn only_pod_env(pods: &Arc<Mutex<Vec<Pod>>>, name: &str) -> Vec<Option<String>> {
-    let pods = pods.lock().expect("lock");
-    assert_eq!(pods.len(), 1, "one pod created");
-    pods[0]
-        .spec
-        .as_ref()
-        .expect("the rendered pod carries a spec")
-        .containers
-        .iter()
-        .map(|c| {
-            c.env
-                .iter()
-                .flatten()
-                .find(|v| v.name == name)
-                .and_then(|v| v.value.clone())
-        })
-        .collect()
-}
-
-/// The engine resolves its `tracker-comment` default target from `$CRUCIBLE_ITEM`. An issue-driven
-/// run exports the item it is parameterized by; a playbook launch has no upstream item, exports
-/// none, and the engine then refuses every tracker write.
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn a_loop_run_exports_its_item_and_a_playbook_launch_exports_none(
-    pool: sqlx::PgPool,
-) -> Result<()> {
-    let _g = crate::ENV_LOCK.lock().await;
-    let tmp = tempfile::tempdir()?;
-    let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
-
-    let db = Db::new(pool);
-    let cfg = pod_cfg(&profile);
-    let (dispatcher, pods) = WrapperRecorder::new();
-    let out = dispatch_run(
-        &db,
-        &cfg,
-        dispatcher,
-        &dispatching(&db, "owner/repo#7", "owner_repo_7-42").await,
-        &materialized(crate::testing::fixtures::write_loop_pack(
-            &tmp.path().join("loop"),
-        )),
-        &BTreeMap::new(),
-        None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
-        None,
-    )
-    .await?;
-    assert!(
-        matches!(out, RunAdmission::Launched { .. }),
-        "expected a launch, got {out:?}"
-    );
-    let item = only_pod_env(&pods, crate::runs::engine::ITEM_ENV);
-    assert!(!item.is_empty());
-    assert!(
-        item.iter().all(|v| v.as_deref() == Some("owner/repo#7")),
-        "every main container carries the run's item: {item:?}"
-    );
-
-    let (dispatcher, pods) = WrapperRecorder::new();
-    let out = dispatch_run(
-        &db,
-        &cfg,
-        dispatcher,
-        &dispatching(
-            &db,
-            "playbook:survey:0199c0de-7c2c-71a5-8000-1",
-            "playbook_survey_0199c0de-42",
-        )
-        .await,
-        &materialized(crate::testing::fixtures::write_playbook_pack(
-            &tmp.path().join("playbook"),
-            crate::testing::fixtures::WORKFLOW_TOPIC_DEPTH,
-        )),
-        &BTreeMap::new(),
-        None,
-        RunRenderOpts::Playbook {
-            params: vec![
-                ("depth".to_string(), "--deep".to_string()),
-                ("topic".to_string(), "attention sinks".to_string()),
-            ],
-            bounds: crate::model::LaunchBounds {
-                max_cost: 3.5,
-                max_time: crate::model::MaxTime::parse("30m").expect("duration"),
-                max_queue: None,
-            },
-            agent: AgentSelection::default(),
-            rerun: None,
-            variant: None,
-            interactive_mux: None,
-        },
-        None,
-    )
-    .await?;
-    assert!(
-        matches!(out, RunAdmission::Launched { .. }),
-        "expected a launch, got {out:?}"
-    );
-    assert!(
-        only_pod_env(&pods, crate::runs::engine::ITEM_ENV)
-            .iter()
-            .all(Option::is_none),
-        "a launch with no upstream item addresses no tracker item"
-    );
-    Ok(())
-}
-
-/// The dispatch forwards the controller's run-iteration + budget knobs to the render, so the
-/// rendered loop pod runs a real multi-turn budget instead of the stale `iters_total=1`,
-/// `max_cost=0.0` that cut the first dispatched run off after one empty turn.
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn dispatch_run_forwards_iteration_and_budget_knobs(pool: sqlx::PgPool) -> Result<()> {
-    let _g = crate::ENV_LOCK.lock().await;
-    let tmp = tempfile::tempdir()?;
-    let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
-
-    let db = Db::new(pool);
-    // pod_cfg leaves the run knobs at their defaults (6 iterations, $25 budget).
-    let cfg = pod_cfg(&profile);
-    let (dispatcher, pods) = WrapperRecorder::new();
-
-    let out = dispatch_run(
-        &db,
-        &cfg,
-        dispatcher,
-        &dispatching(&db, "owner/repo#7", "owner_repo_7-42").await,
-        &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
-        &BTreeMap::new(),
-        None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
-        None,
-    )
-    .await?;
-    assert!(
-        matches!(out, RunAdmission::Launched { .. }),
-        "expected a launch, got {out:?}"
-    );
-
-    let wrapper = only_wrapper(&pods);
-    assert!(
-        wrapper.contains("--iterations=6"),
-        "the run gets the controller's iteration budget, not the stale default of 1: {wrapper}"
-    );
-    assert!(
-        wrapper.contains("--max-cost=25"),
-        "the run gets a real cost budget, not the stale 0 that cut the turn off: {wrapper}"
-    );
-    Ok(())
-}
-
-/// The dispatch resolves the issue's stored repo against the controller's
-/// `pr_repo_map` and forwards the mapped fork as `--pr-repo`, so a kept candidate opens its draft PR
-/// against that fork. An unmapped repo forwards no flag (the loop then opens no PR unless its pack
-/// carries a `[publish] pr_repo`).
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn dispatch_run_forwards_the_mapped_pr_repo(pool: sqlx::PgPool) -> Result<()> {
-    let _g = crate::ENV_LOCK.lock().await;
-    let tmp = tempfile::tempdir()?;
-    let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
-
-    let db = Db::new(pool);
-    let mut cfg = pod_cfg(&profile);
-    cfg.pr_repo_map = vec!["owner/repo=wren/repo-fork".to_string()];
-    let (dispatcher, pods) = WrapperRecorder::new();
-
-    let out = dispatch_run(
-        &db,
-        &cfg,
-        dispatcher,
-        &dispatching(&db, "owner/repo#7", "owner_repo_7-42").await,
-        &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
-        &BTreeMap::new(),
-        None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
-        None,
-    )
-    .await?;
-    assert!(matches!(out, RunAdmission::Launched { .. }), "got {out:?}");
-
-    let wrapper = only_wrapper(&pods);
-    assert!(
-        wrapper.contains("--pr-repo=wren/repo-fork"),
-        "the mapped fork is forwarded as --pr-repo: {wrapper}"
-    );
-    Ok(())
-}
-
-/// Adopted scenarios have opaque keys, so publication must resolve from the stored repo rather
-/// than trying to parse `owner/repo` out of the key.
-#[test]
-fn scenario_run_resolves_the_mapped_pr_repo_from_its_repo() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
-    let mut cfg = pod_cfg(&profile);
-    cfg.pr_repo_map = vec!["neuralmagic/crucible=wren/crucible".to_string()];
-
-    assert_eq!(
-        RunRenderOpts::for_loop(&cfg, "neuralmagic/crucible", AgentSelection::default()),
-        RunRenderOpts::Loop {
-            iterations: cfg.effective().run_iterations,
-            max_cost: cfg.effective().run_max_cost,
-            pr_repo: Some("wren/crucible".to_string()),
-            agent: AgentSelection::default(),
-        }
-    );
-    Ok(())
-}
-
-/// A repo with no `pr_repo_map` entry forwards NO `--pr-repo`, so the render leaves publishing to the
-/// pack's own `[publish] pr_repo` (or opens nothing) rather than being handed a bad flag.
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn dispatch_run_omits_pr_repo_when_unmapped(pool: sqlx::PgPool) -> Result<()> {
-    let _g = crate::ENV_LOCK.lock().await;
-    let tmp = tempfile::tempdir()?;
-    let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
-
-    let db = Db::new(pool);
-    let cfg = pod_cfg(&profile); // no pr_repo_map
-    let (dispatcher, pods) = WrapperRecorder::new();
-
-    let out = dispatch_run(
-        &db,
-        &cfg,
-        dispatcher,
-        &dispatching(&db, "owner/repo#7", "owner_repo_7-42").await,
-        &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
-        &BTreeMap::new(),
-        None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
-        None,
-    )
-    .await?;
-    assert!(matches!(out, RunAdmission::Launched { .. }), "got {out:?}");
-
-    let wrapper = only_wrapper(&pods);
-    assert!(
-        !wrapper.contains("--pr-repo"),
-        "no fork mapping -> no --pr-repo flag: {wrapper}"
-    );
-    Ok(())
-}
-
 /// The compatibility promise, asserted rather than eyeballed: with no provider registered,
 /// resolution answers nothing, the loop wrapper carries neither `--harness` nor `--model`, and the
 /// rendered pod is the one the controller rendered before the registry existed.
@@ -1436,15 +1209,10 @@ async fn an_empty_registry_renders_the_pod_it_always_did(pool: sqlx::PgPool) -> 
         &pack,
         &profile,
         "crucible-run-x",
-        &RunRenderOpts::Loop {
-            iterations: cfg.effective().run_iterations,
-            max_cost: cfg.effective().run_max_cost,
-            pr_repo: cfg.pr_repo_for("owner/repo"),
-            agent: AgentSelection {
-                harness: None,
-                model: None,
-            },
-        },
+        &playbook_opts(AgentSelection {
+            harness: None,
+            model: None,
+        }),
         Default::default(),
         None,
         false,
@@ -1454,11 +1222,7 @@ async fn an_empty_registry_renders_the_pod_it_always_did(pool: sqlx::PgPool) -> 
         &pack,
         &profile,
         "crucible-run-x",
-        &RunRenderOpts::for_loop(
-            &cfg,
-            "owner/repo",
-            AgentSelection::from_resolved(resolved.as_ref()),
-        ),
+        &playbook_opts(AgentSelection::from_resolved(resolved.as_ref())),
         Default::default(),
         None,
         false,
@@ -1479,11 +1243,7 @@ async fn an_empty_registry_renders_the_pod_it_always_did(pool: sqlx::PgPool) -> 
         &materialized(&pack),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::for_loop(
-            &cfg,
-            "owner/repo",
-            AgentSelection::from_resolved(resolved.as_ref()),
-        ),
+        playbook_opts(AgentSelection::from_resolved(resolved.as_ref())),
         None,
     )
     .await?;
@@ -1491,76 +1251,6 @@ async fn an_empty_registry_renders_the_pod_it_always_did(pool: sqlx::PgPool) -> 
     let wrapper = only_wrapper(&pods);
     assert!(!wrapper.contains("--harness"), "{wrapper}");
     assert!(!wrapper.contains("--model"), "{wrapper}");
-    Ok(())
-}
-
-/// The other half of the promise: once a platform default names a provider, the pair it resolves
-/// to reaches the loop wrapper as the flags the engine parses.
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn a_resolved_provider_reaches_the_loop_wrapper(pool: sqlx::PgPool) -> Result<()> {
-    let _g = crate::ENV_LOCK.lock().await;
-    let tmp = tempfile::tempdir()?;
-    let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
-    let cfg = pod_cfg(&profile);
-
-    crate::playbooks::providers::upsert(
-        &pool,
-        &crate::playbooks::providers::NewProvider {
-            model_limits: Default::default(),
-            model_prices: Default::default(),
-            owner: crate::authz::model::Principal::platform(),
-            id: "openai-plat",
-            display_name: "OpenAI",
-            kind: crate::playbooks::providers::ProviderKind::OpenAi,
-            models: &[],
-            default_model: None,
-            secret: None,
-            endpoint: None,
-            harness: None,
-            enabled: true,
-            created_by: "alice",
-            price: None,
-        },
-    )
-    .await?;
-    crate::playbooks::providers::set_default(
-        &pool,
-        &crate::playbooks::providers::DispatchDefault {
-            scope_kind: crate::playbooks::providers::DefaultScope::Platform,
-            scope_ref: String::new(),
-            role: crate::playbooks::providers::ModelRole::Agent,
-            provider_id: "openai-plat".to_string(),
-            model: None,
-            fallback_provider_id: None,
-            fallback_model: None,
-        },
-    )
-    .await?;
-    let resolved =
-        crate::playbooks::providers::resolve_dispatch(&pool, None, Some("owner/repo")).await?;
-
-    let db = Db::new(pool);
-    let (dispatcher, pods) = WrapperRecorder::new();
-    let out = dispatch_run(
-        &db,
-        &cfg,
-        dispatcher,
-        &dispatching(&db, "owner/repo#7", "owner_repo_7-42").await,
-        &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
-        &BTreeMap::new(),
-        None,
-        RunRenderOpts::for_loop(
-            &cfg,
-            "owner/repo",
-            AgentSelection::from_resolved(resolved.as_ref()),
-        ),
-        None,
-    )
-    .await?;
-    assert!(matches!(out, RunAdmission::Launched { .. }), "got {out:?}");
-    let wrapper = only_wrapper(&pods);
-    assert!(wrapper.contains("--harness=codex"), "{wrapper}");
-    assert!(wrapper.contains("--model=gpt-5.6-luna"), "{wrapper}");
     Ok(())
 }
 
@@ -1616,7 +1306,7 @@ async fn a_resolved_provider_reaches_the_playbook_wrapper(pool: sqlx::PgPool) ->
         )),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::Playbook {
+        RunRenderOpts {
             params: vec![("topic".to_string(), "attention sinks".to_string())],
             bounds: crate::model::LaunchBounds {
                 max_cost: 3.5,
@@ -1671,7 +1361,7 @@ async fn dispatch_run_caps_at_the_concurrency_limit(pool: sqlx::PgPool) -> Resul
         &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+        playbook_opts(AgentSelection::default()),
         None,
     )
     .await?;
@@ -1737,7 +1427,7 @@ async fn dispatch_run_honors_a_runtime_override_tightening_the_cap(
         &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+        playbook_opts(AgentSelection::default()),
         None,
     )
     .await?;
@@ -1752,8 +1442,7 @@ async fn dispatch_run_honors_a_runtime_override_tightening_the_cap(
 
 /// The playbook render contract: the stored launch row's values reach the render as repeated
 /// `--param name=value` (one argument each, so a value opening with a dash can never read as a
-/// flag) alongside the launcher's ceilings. No `--iterations`: a playbook runs its graph once, not
-/// a scored multi-turn loop. No `--pr-repo`: nothing links a PR back to a launch key.
+/// flag) alongside the launcher's ceilings.
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn dispatch_run_renders_a_playbook_launch_from_its_stored_row(
     pool: sqlx::PgPool,
@@ -1763,9 +1452,7 @@ async fn dispatch_run_renders_a_playbook_launch_from_its_stored_row(
     let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
 
     let db = Db::new(pool);
-    let mut cfg = pod_cfg(&profile);
-    // Mapped, to prove a playbook takes no `--pr-repo` even when the map would answer.
-    cfg.pr_repo_map = vec!["survey=wren/repo-fork".to_string()];
+    let cfg = pod_cfg(&profile);
     let (dispatcher, pods) = WrapperRecorder::new();
 
     let out = dispatch_run(
@@ -1784,7 +1471,7 @@ async fn dispatch_run_renders_a_playbook_launch_from_its_stored_row(
         )),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::Playbook {
+        RunRenderOpts {
             params: vec![
                 ("depth".to_string(), "--deep".to_string()),
                 ("topic".to_string(), "attention sinks".to_string()),
@@ -1819,14 +1506,6 @@ async fn dispatch_run_renders_a_playbook_launch_from_its_stored_row(
     );
     assert!(wrapper.contains("--max-cost 3.5"), "{wrapper}");
     assert!(wrapper.contains("--max-time 1800s"), "{wrapper}");
-    assert!(
-        !wrapper.contains("--iterations"),
-        "a playbook runs its graph once: {wrapper}"
-    );
-    assert!(
-        !wrapper.contains("--pr-repo"),
-        "a launch has nothing to link a PR back to: {wrapper}"
-    );
     Ok(())
 }
 
@@ -1873,7 +1552,7 @@ async fn dispatch_run_mints_the_run_token_into_its_secret(pool: sqlx::PgPool) ->
         )),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::Playbook {
+        RunRenderOpts {
             params: vec![("topic".to_string(), "t".to_string())],
             bounds: crate::model::LaunchBounds {
                 max_cost: 3.5,
@@ -2566,7 +2245,7 @@ async fn a_dispatch_with_bindings_records_the_created_pods_uid(pool: sqlx::PgPoo
         &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+        playbook_opts(AgentSelection::default()),
         Some(&repo_secrets(crate::authz::model::Principals::new(
             Some("alice"),
             &[],
@@ -2628,7 +2307,7 @@ async fn a_redeemed_agent_visible_controller_key_refuses_the_dispatch(
         &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+        playbook_opts(AgentSelection::default()),
         Some(&secrets),
     )
     .await
@@ -2671,7 +2350,7 @@ async fn the_pod_spec_carries_a_secret_reference_and_no_value(pool: sqlx::PgPool
         &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+        playbook_opts(AgentSelection::default()),
         Some(&repo_secrets(crate::authz::model::Principals::new(
             Some("alice"),
             &[],
@@ -2834,7 +2513,7 @@ async fn the_resolved_providers_key_is_delivered_with_the_scopes_bindings(
         &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+        playbook_opts(AgentSelection::default()),
         Some(&secrets),
     )
     .await?;
@@ -3017,11 +2696,7 @@ async fn a_custom_provider_delivers_its_endpoint_and_price_beside_its_key(
         &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::for_loop(
-            &cfg,
-            "owner/repo",
-            AgentSelection::from_resolved(resolved.as_ref()),
-        ),
+        playbook_opts(AgentSelection::from_resolved(resolved.as_ref())),
         Some(&secrets),
     )
     .await?;
@@ -3172,7 +2847,7 @@ async fn a_provider_key_the_dispatch_cannot_resolve_refuses_the_run(
             &materialized(&pack),
             &BTreeMap::new(),
             None,
-            RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+            playbook_opts(AgentSelection::default()),
             Some(&secrets),
         )
         .await?;
@@ -3282,7 +2957,7 @@ async fn an_already_exists_create_fails_the_dispatch(pool: sqlx::PgPool) -> Resu
         &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+        playbook_opts(AgentSelection::default()),
         Some(&repo_secrets(crate::authz::model::Principals::new(
             Some("alice"),
             &[],
@@ -3342,7 +3017,7 @@ async fn a_launcher_who_does_not_own_a_bound_secret_is_refused_before_anything_i
         &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+        playbook_opts(AgentSelection::default()),
         Some(&repo_secrets(crate::authz::model::Principals::new(
             Some("bob"),
             &["/groups/team-y".to_string()],
@@ -3384,7 +3059,7 @@ async fn a_run_pod_carries_its_id_and_its_display_name(pool: sqlx::PgPool) -> Re
         &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+        playbook_opts(AgentSelection::default()),
         None,
     )
     .await?;
@@ -3540,7 +3215,7 @@ async fn dispatch_with_kueue(db: &Db, tmp: &Path, issuer: Option<&str>) -> Vec<K
         &materialized(crate::testing::fixtures::write_loop_pack(tmp)),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+        playbook_opts(AgentSelection::default()),
         None,
     )
     .await
@@ -3758,7 +3433,7 @@ async fn dispatch_bringing_registries(
         &materialized(pack),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+        playbook_opts(AgentSelection::default()),
         Some(&secrets),
     )
     .await
@@ -4180,7 +3855,7 @@ async fn dispatch_isolated(
         &materialized(crate::testing::fixtures::write_loop_pack(tmp)),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+        playbook_opts(AgentSelection::default()),
         None,
     )
     .await
@@ -4463,7 +4138,7 @@ async fn a_playbook_runs_gateway_certificates_cover_its_max_time_and_max_queue(
             )),
             &BTreeMap::new(),
             None,
-            RunRenderOpts::Playbook {
+            RunRenderOpts {
                 params: vec![
                     ("depth".to_string(), "--deep".to_string()),
                     ("topic".to_string(), "attention sinks".to_string()),
@@ -4975,7 +4650,7 @@ async fn an_isolated_dispatch_to_a_push_only_cluster_is_refused_before_anything_
         &materialized(crate::testing::fixtures::write_loop_pack(tmp.path())),
         &BTreeMap::new(),
         None,
-        RunRenderOpts::for_loop(&cfg, "owner/repo", AgentSelection::default()),
+        playbook_opts(AgentSelection::default()),
         None,
     )
     .await;

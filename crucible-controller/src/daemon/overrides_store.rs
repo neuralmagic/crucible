@@ -70,20 +70,16 @@ pub enum Knob {
     MaxConcurrentPods,
     DailyCostCeiling,
     FailedPodKeep,
-    RunIterations,
-    RunMaxCost,
     AllowDraftHeadSchedules,
 }
 
 impl Knob {
     /// Every knob, for iterating the API view + the override-active gauge.
-    pub(crate) const ALL: [Knob; 7] = [
+    pub(crate) const ALL: [Knob; 5] = [
         Knob::DiscoverySecs,
         Knob::MaxConcurrentPods,
         Knob::DailyCostCeiling,
         Knob::FailedPodKeep,
-        Knob::RunIterations,
-        Knob::RunMaxCost,
         Knob::AllowDraftHeadSchedules,
     ];
 
@@ -95,8 +91,6 @@ impl Knob {
             Knob::MaxConcurrentPods => "max_concurrent_pods",
             Knob::DailyCostCeiling => "daily_cost_ceiling",
             Knob::FailedPodKeep => "failed_pod_keep",
-            Knob::RunIterations => "run_iterations",
-            Knob::RunMaxCost => "run_max_cost",
             Knob::AllowDraftHeadSchedules => "allow_draft_head_schedules",
         }
     }
@@ -109,8 +103,6 @@ impl Knob {
             Knob::MaxConcurrentPods => "CONTROLLER_MAX_CONCURRENT_PODS",
             Knob::DailyCostCeiling => "CONTROLLER_DAILY_COST_CEILING_USD",
             Knob::FailedPodKeep => "CONTROLLER_FAILED_POD_KEEP",
-            Knob::RunIterations => "CONTROLLER_RUN_ITERATIONS",
-            Knob::RunMaxCost => "CONTROLLER_RUN_MAX_COST_USD",
             Knob::AllowDraftHeadSchedules => "CONTROLLER_ALLOW_DRAFT_HEAD_SCHEDULES",
         }
     }
@@ -126,10 +118,6 @@ impl Knob {
             Knob::FailedPodKeep => {
                 "Max retained failed work pods kept for debugging (newest first); the rest are \
                  swept immediately. 0 keeps none."
-            }
-            Knob::RunIterations => "Agent iterations a controller-dispatched loop run gets (>= 1).",
-            Knob::RunMaxCost => {
-                "Per-run cost ceiling in USD for a controller-dispatched loop run (0 = unlimited)."
             }
             Knob::AllowDraftHeadSchedules => {
                 "Allow recurring schedules to follow mutable draft heads. Development escape hatch; off by default."
@@ -149,8 +137,6 @@ pub struct OverrideSet {
     pub(crate) max_concurrent_pods: Option<u32>,
     pub(crate) daily_cost_ceiling: Option<f64>,
     pub(crate) failed_pod_keep: Option<u32>,
-    pub(crate) run_iterations: Option<u32>,
-    pub(crate) run_max_cost: Option<f64>,
     pub(crate) allow_draft_head_schedules: Option<bool>,
 }
 
@@ -166,6 +152,8 @@ const RETIRED_KEYS: &[&str] = &[
     "prescope_grounded",
     "rank_horizon_days",
     "allowed_tiers",
+    "run_iterations",
+    "run_max_cost",
 ];
 
 impl OverrideSet {
@@ -186,8 +174,6 @@ impl OverrideSet {
             Knob::MaxConcurrentPods => self.max_concurrent_pods.is_some(),
             Knob::DailyCostCeiling => self.daily_cost_ceiling.is_some(),
             Knob::FailedPodKeep => self.failed_pod_keep.is_some(),
-            Knob::RunIterations => self.run_iterations.is_some(),
-            Knob::RunMaxCost => self.run_max_cost.is_some(),
             Knob::AllowDraftHeadSchedules => self.allow_draft_head_schedules.is_some(),
         }
     }
@@ -224,15 +210,6 @@ impl OverrideSet {
             errs.push("discovery_secs must be >= 1 (0 would busy-loop discovery)".to_string());
         }
         finite_nonneg(&mut errs, "daily_cost_ceiling", self.daily_cost_ceiling);
-        finite_nonneg(&mut errs, "run_max_cost", self.run_max_cost);
-        if let Some(i) = self.run_iterations
-            && !(1..=1000).contains(&i)
-        {
-            errs.push(format!(
-                "run_iterations must be within 1..=1000 (0 would cut the run off immediately) \
-                     (got {i})"
-            ));
-        }
         if let Some(p) = self.max_concurrent_pods
             && p > 100
         {
@@ -256,8 +233,6 @@ pub struct BaseConfig {
     pub(crate) max_concurrent_pods: u32,
     pub(crate) daily_cost_ceiling: f64,
     pub(crate) failed_pod_keep: u32,
-    pub(crate) run_iterations: u32,
-    pub(crate) run_max_cost: f64,
     pub(crate) allow_draft_head_schedules: bool,
 }
 
@@ -270,8 +245,6 @@ pub struct EffectiveConfig {
     pub(crate) max_concurrent_pods: u32,
     pub(crate) daily_cost_ceiling: f64,
     pub failed_pod_keep: u32,
-    pub(crate) run_iterations: u32,
-    pub(crate) run_max_cost: f64,
     pub(crate) allow_draft_head_schedules: bool,
 }
 
@@ -283,8 +256,6 @@ impl EffectiveConfig {
             max_concurrent_pods: ov.max_concurrent_pods.unwrap_or(base.max_concurrent_pods),
             daily_cost_ceiling: ov.daily_cost_ceiling.unwrap_or(base.daily_cost_ceiling),
             failed_pod_keep: ov.failed_pod_keep.unwrap_or(base.failed_pod_keep),
-            run_iterations: ov.run_iterations.unwrap_or(base.run_iterations),
-            run_max_cost: ov.run_max_cost.unwrap_or(base.run_max_cost),
             allow_draft_head_schedules: ov
                 .allow_draft_head_schedules
                 .unwrap_or(base.allow_draft_head_schedules),
@@ -304,8 +275,6 @@ impl EffectiveConfig {
             Knob::MaxConcurrentPods => Value::from(self.max_concurrent_pods),
             Knob::DailyCostCeiling => Value::from(self.daily_cost_ceiling),
             Knob::FailedPodKeep => Value::from(self.failed_pod_keep),
-            Knob::RunIterations => Value::from(self.run_iterations),
-            Knob::RunMaxCost => Value::from(self.run_max_cost),
             Knob::AllowDraftHeadSchedules => Value::from(self.allow_draft_head_schedules),
         }
     }
@@ -920,30 +889,6 @@ mod tests {
         assert_eq!(eff.max_concurrent_pods, 2);
         assert_eq!(eff.daily_cost_ceiling, 50.0);
         assert_eq!(eff.failed_pod_keep, 20);
-        assert_eq!(eff.run_iterations, 6);
-        assert_eq!(eff.run_max_cost, 25.0);
-    }
-
-    #[tokio::test]
-    async fn run_iteration_and_budget_knobs_override_and_reject_bad_values() {
-        let fake = Arc::new(FakeCm::with(
-            r#"{"run_iterations": 10, "run_max_cost": 40.0}"#,
-        ));
-        let store = store_with(fake.clone());
-        assert_eq!(store.reload_once().await, ReloadOutcome::Ok);
-        assert_eq!(store.effective().run_iterations, 10);
-        assert_eq!(store.effective().run_max_cost, 40.0);
-        assert_eq!(store.source_of(Knob::RunIterations), Source::Override);
-        assert_eq!(store.source_of(Knob::RunMaxCost), Source::Override);
-
-        // 0 iterations would cut the run off immediately (the very bug we're fixing); a negative
-        // budget is nonsense — both keep last-good.
-        for bad in [r#"{"run_iterations": 0}"#, r#"{"run_max_cost": -1.0}"#] {
-            fake.set_payload(bad);
-            assert_eq!(store.reload_once().await, ReloadOutcome::Invalid, "{bad}");
-            assert_eq!(store.effective().run_iterations, 10, "kept last-good");
-            assert_eq!(store.effective().run_max_cost, 40.0, "kept last-good");
-        }
     }
 
     #[tokio::test]
@@ -990,8 +935,7 @@ mod tests {
         assert_eq!(eff.failed_pod_keep, 3);
         assert_eq!(store.source_of(Knob::FailedPodKeep), Source::Override);
         // untouched + never env-set: the default value, source default
-        assert_eq!(eff.run_iterations, 6);
-        assert_eq!(store.source_of(Knob::RunIterations), Source::Default);
+        assert_eq!(eff.daily_cost_ceiling, 50.0);
         assert_eq!(store.source_of(Knob::DailyCostCeiling), Source::Default);
     }
 

@@ -217,7 +217,7 @@ async fn start(db: &Db, cfg: &ControllerCfg, issue: &Issue) -> Result<()> {
         inference,
         exposure,
     });
-    let opts = crate::runs::workpod::RunRenderOpts::Playbook {
+    let opts = crate::runs::workpod::RunRenderOpts {
         params: launch.params,
         bounds: launch.bounds,
         agent,

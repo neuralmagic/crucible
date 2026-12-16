@@ -68,16 +68,6 @@ pub struct Profile {
     /// retunable-without-restart is a follow-up.
     #[arg(long, env = "CONTROLLER_BUILD_POD_CAP", default_value_t = default_build_pod_cap())]
     pub(crate) build_pod_cap: u32,
-    /// Agent iterations a controller-dispatched loop run gets (`crucible deploy render --iterations`).
-    /// The pre-controller default of 1 is a stale assumption — it cut the first dispatched run off
-    /// after a single turn (`iters_total=1`, no code diff), so a real run needs a multi-turn budget.
-    #[arg(long = "run-iterations", env = "CONTROLLER_RUN_ITERATIONS", default_value_t = default_run_iterations())]
-    pub(crate) run_iterations: u32,
-    /// Per-run cost ceiling in USD for a controller-dispatched loop run (`--max-cost`). The stale
-    /// default of `0` (unlimited) rendered as `max_cost=0.0` and cut the agent's turn immediately; a
-    /// real budget lets it actually attempt a solve. 0 = unlimited.
-    #[arg(long = "run-max-cost", env = "CONTROLLER_RUN_MAX_COST_USD", default_value_t = default_run_max_cost())]
-    pub(crate) run_max_cost: f64,
 }
 
 fn default_discovery_secs() -> u64 {
@@ -95,14 +85,8 @@ fn default_failed_pod_keep() -> u32 {
 fn default_build_pod_cap() -> u32 {
     2
 }
-fn default_run_iterations() -> u32 {
-    6
-}
-fn default_run_max_cost() -> f64 {
-    25.0
-}
 fn default_playbook_max_cost_cap() -> f64 {
-    default_run_max_cost()
+    25.0
 }
 
 /// Consecutive failed firings after which a playbook schedule disables itself.
@@ -175,8 +159,6 @@ impl Default for Profile {
             daily_cost_ceiling: default_daily_cost_ceiling(),
             failed_pod_keep: default_failed_pod_keep(),
             build_pod_cap: default_build_pod_cap(),
-            run_iterations: default_run_iterations(),
-            run_max_cost: default_run_max_cost(),
         }
     }
 }
@@ -365,18 +347,6 @@ pub struct ControllerCfg {
     /// (an `Arc` inside), so every `cfg.clone()` shares the one token cache.
     #[arg(skip)]
     pub github_app: Option<crate::secrets::github_app::GithubAppTokenSource>,
-    /// Publish-on-keep fork map: `owner/repo=fork_owner/fork_repo` entries, repeatable or
-    /// comma-separated (e.g. `neuralmagic/relay-testbed=wren/relay-testbed`). When a dispatched
-    /// loop run keeps a candidate, its kept commits open a DRAFT PR against the mapped FORK, never
-    /// upstream. A watched repo with no mapping opens no PR (its S3 record still lands). A pack's own
-    /// `[publish] pr_repo` overrides its entry here. The push PAT rides the loop profile's secret env
-    /// (`AUTORESEARCH_PR_TOKEN`) — this map only picks the target repo.
-    #[arg(
-        long = "pr-repo-map",
-        env = "CONTROLLER_PR_REPO_MAP",
-        value_delimiter = ','
-    )]
-    pub pr_repo_map: Vec<String>,
     /// Path to the registry authfile (a Docker `config.json`) the contract check reads dispatch
     /// image labels with. `image.pullSecrets` is the kubelet's, not this process's, so a private
     /// loop image needs the same credential mounted here or the label read 401s. Unset falls back
@@ -762,17 +732,6 @@ impl ControllerCfg {
         )
     }
 
-    /// Resolve the publish-on-keep fork for a watched repo (`owner/repo`) from [`Self::pr_repo_map`]:
-    /// the first `from=to` entry whose left side equals `repo`, with a non-empty right side. `None` =
-    /// no mapping, so a dispatched run of that repo opens no PR unless its pack names a `[publish]
-    /// pr_repo`. A malformed entry (no `=`, blank side) is skipped rather than failing the lookup.
-    pub(crate) fn pr_repo_for(&self, repo: &str) -> Option<String> {
-        self.pr_repo_map.iter().find_map(|entry| {
-            let (from, to) = entry.split_once('=')?;
-            (from.trim() == repo && !to.trim().is_empty()).then(|| to.trim().to_string())
-        })
-    }
-
     /// The overridable knobs as this configuration resolved them: the defaults layer the override
     /// store snapshots once when it is built.
     pub fn base_config(&self) -> crate::daemon::overrides_store::BaseConfig {
@@ -781,8 +740,6 @@ impl ControllerCfg {
             max_concurrent_pods: self.profile.max_concurrent_pods,
             daily_cost_ceiling: self.profile.daily_cost_ceiling,
             failed_pod_keep: self.profile.failed_pod_keep,
-            run_iterations: self.profile.run_iterations,
-            run_max_cost: self.profile.run_max_cost,
             allow_draft_head_schedules: false,
         }
     }
@@ -1216,28 +1173,6 @@ mod tests {
         assert_eq!(h2.db_url(), "postgres://db.example/ledger");
     }
 
-    #[test]
-    fn pr_repo_map_resolves_forks_and_ignores_unmapped() {
-        let c = crate::testing::cfg_from_args([
-            "ctl",
-            "--pr-repo-map",
-            "neuralmagic/relay-testbed=wren/relay-testbed,llm-d/llm-d-router=wren/llm-d-router",
-        ]);
-        assert_eq!(
-            c.pr_repo_for("neuralmagic/relay-testbed").as_deref(),
-            Some("wren/relay-testbed")
-        );
-        assert_eq!(
-            c.pr_repo_for("llm-d/llm-d-router").as_deref(),
-            Some("wren/llm-d-router")
-        );
-        // An unmapped repo has no fork (the loop opens no PR unless its pack names one).
-        assert_eq!(c.pr_repo_for("neuralmagic/other").as_deref(), None);
-        // No map at all is the default (env-less deploy): every lookup is None.
-        let empty = crate::testing::cfg_from_args(["ctl"]);
-        assert_eq!(empty.pr_repo_for("neuralmagic/relay-testbed"), None);
-    }
-
     /// Both accepted entry shapes normalize to the same compact JSON string, because that exact
     /// string is what lands in the loop pod's `BROKER_CODEGEN_TOOLS_OVERLAY` AND in the scope
     /// agent's goal framing — a difference between the two would let the pack and the broker
@@ -1440,38 +1375,6 @@ mod tests {
         crate::testing::cfg_from_args(["ctl"])
             .validate_calls_github(None)
             .expect("no token source dispatches nothing");
-    }
-
-    #[test]
-    fn run_iteration_and_budget_knobs_default_and_read_env_vars() {
-        let _g = crate::ENV_LOCK.blocking_lock();
-
-        let p = Profile::default();
-        assert_eq!(
-            p.run_iterations, 6,
-            "a dispatched run gets a multi-turn budget"
-        );
-        assert_eq!(p.run_max_cost, 25.0);
-
-        let c = crate::testing::cfg_from_args(["ctl"]).profile;
-        assert_eq!(c.run_iterations, 6);
-        assert_eq!(c.run_max_cost, 25.0);
-
-        unsafe {
-            std::env::set_var("CONTROLLER_RUN_ITERATIONS", "9");
-        }
-        unsafe {
-            std::env::set_var("CONTROLLER_RUN_MAX_COST_USD", "40");
-        }
-        let c = crate::testing::cfg_from_args(["ctl"]).profile;
-        assert_eq!(c.run_iterations, 9);
-        assert_eq!(c.run_max_cost, 40.0);
-        unsafe {
-            std::env::remove_var("CONTROLLER_RUN_ITERATIONS");
-        }
-        unsafe {
-            std::env::remove_var("CONTROLLER_RUN_MAX_COST_USD");
-        }
     }
 
     fn env_of<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {

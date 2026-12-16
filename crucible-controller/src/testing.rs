@@ -105,7 +105,6 @@ pub(crate) fn cfg_with(state_dir: &std::path::Path) -> crate::config::Controller
         overrides_namespace: None,
         overrides: None,
         github_app: None,
-        pr_repo_map: Vec::new(),
         registry_authfile: None,
         image_catalog_repos: Vec::new(),
         image_catalog_interval_secs: 600,

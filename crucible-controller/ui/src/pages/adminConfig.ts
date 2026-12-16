@@ -23,8 +23,6 @@ export const KNOB_KINDS: Record<KnobKey, KnobKind> = {
   discovery_secs: 'int',
   max_concurrent_pods: 'int',
   daily_cost_ceiling: 'float',
-  run_iterations: 'int',
-  run_max_cost: 'float',
   failed_pod_keep: 'int',
   allow_draft_head_schedules: 'bool',
 };
@@ -61,8 +59,6 @@ export function currentOverrideSet(knobs: ConfigKnob[]): OverrideSet {
     discovery_secs: num('discovery_secs'),
     max_concurrent_pods: num('max_concurrent_pods'),
     daily_cost_ceiling: num('daily_cost_ceiling'),
-    run_iterations: num('run_iterations'),
-    run_max_cost: num('run_max_cost'),
     failed_pod_keep: num('failed_pod_keep'),
     allow_draft_head_schedules: bool('allow_draft_head_schedules'),
   };
@@ -80,8 +76,6 @@ export function withKnobValue(base: OverrideSet, key: KnobKey, value: KnobValue)
     case 'discovery_secs': next.discovery_secs = asNum; break;
     case 'max_concurrent_pods': next.max_concurrent_pods = asNum; break;
     case 'daily_cost_ceiling': next.daily_cost_ceiling = asNum; break;
-    case 'run_iterations': next.run_iterations = asNum; break;
-    case 'run_max_cost': next.run_max_cost = asNum; break;
     case 'failed_pod_keep': next.failed_pod_keep = asNum; break;
     case 'allow_draft_head_schedules': next.allow_draft_head_schedules = asBool; break;
     default: {

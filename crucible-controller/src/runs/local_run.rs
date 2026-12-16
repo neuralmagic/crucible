@@ -162,9 +162,8 @@ const HOST_ENV: [&str; 6] = [
 /// only credentials handed over as environment are the ones an operator named in `allowlist`;
 /// everything else the controller's own environment holds stays with the controller.
 ///
-/// `item` comes from the launch, never from the inherited set: the engine reads
-/// [`crate::runs::engine::ITEM_ENV`] as the tracker item a run may comment on, and a value the controller
-/// happens to hold addresses somebody else's.
+/// The engine reads [`crate::runs::engine::ITEM_ENV`] as the tracker item a run may comment on, and a
+/// value the controller happens to hold addresses somebody else's, so it never passes through.
 ///
 /// An allowlisted value reaches the agent, so the pack has to disclose it, exactly as a bound
 /// agent-visible secret must on the pod path. `disclosed` of `None` is a revision that stored no
@@ -172,7 +171,6 @@ const HOST_ENV: [&str; 6] = [
 fn run_env(
     inherited: impl Iterator<Item = (String, String)>,
     allowlist: &[String],
-    item: Option<&str>,
     disclosed: Option<&crate::playbooks::exposure::Exposure>,
 ) -> Result<Vec<(String, String)>, UndisclosedGrant> {
     let mut env = Vec::new();
@@ -194,7 +192,6 @@ fn run_env(
             env.push((name, value));
         }
     }
-    env.extend(item.map(|i| (crate::runs::engine::ITEM_ENV.to_string(), i.to_string())));
     Ok(env)
 }
 
@@ -217,27 +214,19 @@ fn run_argv(manifest: &Path, opts: &RunRenderOpts) -> Vec<String> {
         "--manifest".to_string(),
         manifest.to_string_lossy().to_string(),
     ];
-    if let RunRenderOpts::Playbook {
-        params,
-        bounds,
-        variant,
-        ..
-    } = opts
-    {
-        argv.push("--max-cost".to_string());
-        argv.push(format!("{}", bounds.max_cost));
-        argv.push("--max-time".to_string());
-        argv.push(bounds.max_time.as_str().to_string());
-        if let Some(variant) = variant {
-            argv.push("--variant".to_string());
-            argv.push(variant.to_string());
-        }
-        for (name, value) in params {
-            argv.push("--param".to_string());
-            argv.push(format!("{name}={value}"));
-        }
+    argv.push("--max-cost".to_string());
+    argv.push(format!("{}", opts.bounds.max_cost));
+    argv.push("--max-time".to_string());
+    argv.push(opts.bounds.max_time.as_str().to_string());
+    if let Some(variant) = &opts.variant {
+        argv.push("--variant".to_string());
+        argv.push(variant.to_string());
     }
-    let agent = opts.agent();
+    for (name, value) in &opts.params {
+        argv.push("--param".to_string());
+        argv.push(format!("{name}={value}"));
+    }
+    let agent = &opts.agent;
     if let Some(harness) = agent
         .harness
         .and_then(|h| clap::ValueEnum::to_possible_value(&h))
@@ -290,10 +279,7 @@ pub(crate) async fn start(
 
     let bin = crate::runs::engine::resolve_bin();
     let mut argv = run_argv(&pack.join("crucible.toml"), &opts);
-    if let RunRenderOpts::Playbook {
-        rerun: Some(rerun), ..
-    } = &opts
-    {
+    if let Some(rerun) = &opts.rerun {
         let parent = dir.join("parent");
         crate::runs::rerun::materialize_parent(db, cfg.scratch_root(), &rerun.run, &parent)
             .await
@@ -305,17 +291,11 @@ pub(crate) async fn start(
             argv.push(task.clone());
         }
     }
-    let deadline = match &opts {
-        RunRenderOpts::Playbook { bounds, .. } => {
-            Duration::from_secs(bounds.max_time.secs()) + CEILING_SLACK
-        }
-        RunRenderOpts::Loop { .. } => CEILING_SLACK,
-    };
+    let deadline = Duration::from_secs(opts.bounds.max_time.secs()) + CEILING_SLACK;
     let exposure = crate::launches::store::exposure_for_issue(db.pool(), issue_key).await??;
     let mut env = run_env(
         std::env::vars(),
         &cfg.local_secret_allowlist,
-        opts.tracker_item(issue_key),
         exposure.as_ref(),
     )
     .with_context(|| format!("preparing the local environment for {issue_key}"))?;
@@ -667,7 +647,6 @@ mod tests {
         let env = run_env(
             inherited,
             &["GH_TOKEN".to_string()],
-            None,
             Some(&disclosing("GH_TOKEN")),
         )
         .expect("a disclosed allowlisted value is handed over");
@@ -697,7 +676,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()));
-        let env = run_env(inherited, &[], None, None).expect("no allowlisted value");
+        let env = run_env(inherited, &[], None).expect("no allowlisted value");
         let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
             names,
@@ -738,13 +717,13 @@ mod tests {
         };
         let allowlist = ["GH_TOKEN".to_string()];
         assert_eq!(
-            run_env(inherited(), &allowlist, None, Some(&disclosing("OTHER"))),
+            run_env(inherited(), &allowlist, Some(&disclosing("OTHER"))),
             Err(UndisclosedGrant {
                 name: "GH_TOKEN".to_string()
             })
         );
         assert_eq!(
-            run_env(inherited(), &allowlist, None, None),
+            run_env(inherited(), &allowlist, None),
             Err(UndisclosedGrant {
                 name: "GH_TOKEN".to_string()
             }),
@@ -754,7 +733,7 @@ mod tests {
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()));
         assert_eq!(
-            run_env(absent, &allowlist, None, None).expect("nothing to hand over"),
+            run_env(absent, &allowlist, None).expect("nothing to hand over"),
             vec![("PATH".to_string(), "/usr/bin".to_string())],
             "an allowlisted name the controller does not hold grants nothing"
         );
@@ -765,7 +744,7 @@ mod tests {
         let inherited = [("PATH", "/usr/bin"), ("GH_TOKEN", "ghp_live")]
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()));
-        let env = run_env(inherited, &[], None, None).expect("nothing allowlisted");
+        let env = run_env(inherited, &[], None).expect("nothing allowlisted");
         assert_eq!(env, vec![("PATH".to_string(), "/usr/bin".to_string())]);
     }
 
@@ -784,58 +763,18 @@ mod tests {
         }
     }
 
-    /// The engine's `tracker-comment` default target: the launch's own item, and never one the
-    /// controller's environment happened to carry.
     #[test]
-    fn the_launchs_item_replaces_whatever_the_controller_environment_held() {
-        let inherited = || {
-            [
-                ("PATH", "/usr/bin"),
-                (crate::runs::engine::ITEM_ENV, "owner/repo#1"),
-            ]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-        };
+    fn the_controller_environments_item_never_reaches_a_run() {
+        let inherited = [
+            ("PATH", "/usr/bin"),
+            (crate::runs::engine::ITEM_ENV, "owner/repo#1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()));
         assert_eq!(
-            run_env(inherited(), &[], Some("owner/repo#9"), None).expect("no allowlist"),
-            vec![
-                ("PATH".to_string(), "/usr/bin".to_string()),
-                (
-                    crate::runs::engine::ITEM_ENV.to_string(),
-                    "owner/repo#9".to_string()
-                ),
-            ]
-        );
-        assert_eq!(
-            run_env(inherited(), &[], None, None).expect("no allowlist"),
+            run_env(inherited, &[], None).expect("no allowlist"),
             vec![("PATH".to_string(), "/usr/bin".to_string())],
-            "a launch with no upstream item exports none"
         );
-    }
-
-    /// A playbook launch is parameterized by its own params, not by an upstream tracker item.
-    #[test]
-    fn a_playbook_launch_names_no_tracker_item() {
-        let playbook = RunRenderOpts::Playbook {
-            params: Vec::new(),
-            bounds: crate::model::LaunchBounds {
-                max_cost: 1.0,
-                max_time: MaxTime::parse("30m").expect("duration"),
-                max_queue: None,
-            },
-            agent: crate::playbooks::providers::AgentSelection::default(),
-            rerun: None,
-            variant: None,
-            interactive_mux: None,
-        };
-        assert_eq!(playbook.tracker_item("playbook:fences:0199"), None);
-        let looped = RunRenderOpts::Loop {
-            iterations: 1,
-            max_cost: 1.0,
-            pr_repo: None,
-            agent: crate::playbooks::providers::AgentSelection::default(),
-        };
-        assert_eq!(looped.tracker_item("owner/repo#3"), Some("owner/repo#3"));
     }
 
     use crate::model::MaxTime;
@@ -843,7 +782,7 @@ mod tests {
 
     #[test]
     fn the_argv_is_the_pod_paths_flags_against_a_local_manifest() {
-        let opts = RunRenderOpts::Playbook {
+        let opts = RunRenderOpts {
             params: vec![
                 ("repo".to_string(), "owner/pack".to_string()),
                 ("depth".to_string(), "-deep".to_string()),
@@ -880,7 +819,7 @@ mod tests {
     /// A launch's manifest variant reaches `plan run` ahead of its params.
     #[test]
     fn a_variant_reaches_the_local_argv() {
-        let opts = RunRenderOpts::Playbook {
+        let opts = RunRenderOpts {
             params: vec![("topic".to_string(), "t".to_string())],
             bounds: crate::model::LaunchBounds {
                 max_cost: 4.5,
@@ -906,7 +845,7 @@ mod tests {
     /// the way its `--harness` value enum reads them.
     #[test]
     fn a_resolved_provider_reaches_the_local_argv() {
-        let opts = RunRenderOpts::Playbook {
+        let opts = RunRenderOpts {
             params: vec![],
             bounds: crate::model::LaunchBounds {
                 max_cost: 4.5,

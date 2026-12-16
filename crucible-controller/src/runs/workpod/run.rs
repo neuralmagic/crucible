@@ -81,9 +81,6 @@ impl RunPodRender {
             crucible_contract::ENV_RUN_DISPLAY_NAME,
             self.name.as_str(),
         );
-        if let Some(item) = self.opts.tracker_item(&self.issue_key) {
-            set_container_env(&mut pod, crate::runs::engine::ITEM_ENV, item);
-        }
         if let Some(url) = self.public_url.as_deref() {
             set_container_env(
                 &mut pod,
@@ -113,77 +110,28 @@ pub fn run_pod_name(run_id: &str) -> String {
     format!("{prefix}{sani}")
 }
 
-/// What a run pod is launched with, beyond the pack itself. Grouped rather than passed as five
-/// adjacent scalars: the loop's knobs and a playbook's are different sets, and the enum is what
-/// keeps a playbook from silently inheriting the loop's `--iterations`.
+/// What a run pod is launched with, beyond the pack itself: the values and ceilings come off the
+/// stored launch row rather than the controller's config.
 #[derive(Debug, Clone, PartialEq)]
-pub enum RunRenderOpts {
-    /// The scored autoresearch loop: the controller's iteration + budget knobs, and the fork a
-    /// kept candidate opens its draft PR against.
-    Loop {
-        iterations: u32,
-        max_cost: f64,
-        pr_repo: Option<String>,
-        agent: AgentSelection,
-    },
-    /// One launch of a playbook pack: the graph runs once, so no iteration budget, and the values
-    /// and ceilings come off the stored launch row rather than the controller's config.
-    Playbook {
-        params: Vec<(String, String)>,
-        bounds: crate::model::LaunchBounds,
-        agent: AgentSelection,
-        /// The finished run this launch reruns.
-        rerun: Option<crate::launches::model::RerunOf>,
-        /// The manifest variant the run reads.
-        variant: Option<crucible::manifest::variant::VariantName>,
-        interactive_mux: Option<crucible::deploy::InteractiveMux>,
-    },
+pub struct RunRenderOpts {
+    pub params: Vec<(String, String)>,
+    pub bounds: crate::model::LaunchBounds,
+    pub agent: AgentSelection,
+    /// The finished run this launch reruns.
+    pub rerun: Option<crate::launches::model::RerunOf>,
+    /// The manifest variant the run reads.
+    pub variant: Option<crucible::manifest::variant::VariantName>,
+    pub interactive_mux: Option<crucible::deploy::InteractiveMux>,
 }
 
 impl RunRenderOpts {
-    /// The loop knobs for one issue: the controller's effective iteration + budget knobs, and the
-    /// fork its stored repo opens its kept-commits draft PR against, from `pr_repo_map`. The caller
-    /// passes the repo explicitly because adopted scenarios have opaque `scenario:{uuid}` keys;
-    /// deriving a repo from an issue key works only for GitHub issues. An unmapped repo renders no
-    /// `--pr-repo`, so the loop opens a PR only if the pack's own `[publish] pr_repo` names one.
-    /// Never upstream.
-    pub fn for_loop(cfg: &ControllerCfg, repo: &str, agent: AgentSelection) -> Self {
-        let eff = cfg.effective();
-        RunRenderOpts::Loop {
-            iterations: eff.run_iterations,
-            max_cost: eff.run_max_cost,
-            pr_repo: cfg.pr_repo_for(repo),
-            agent,
-        }
-    }
-
     /// The longest the run can live in seconds: its `max_time` plus its `max_queue`. None when
     /// either is unbounded, since time queued extends the run's deadline without limit.
     pub(crate) fn lifetime_secs(&self) -> Option<u64> {
-        match self {
-            RunRenderOpts::Loop { .. } => None,
-            RunRenderOpts::Playbook { bounds, .. } => bounds
-                .max_queue
-                .as_ref()
-                .map(|max_queue| bounds.max_time.secs().saturating_add(max_queue.secs())),
-        }
-    }
-
-    /// The harness + model this run renders with, whichever kind it is.
-    pub(crate) fn agent(&self) -> &AgentSelection {
-        match self {
-            RunRenderOpts::Loop { agent, .. } | RunRenderOpts::Playbook { agent, .. } => agent,
-        }
-    }
-
-    /// The tracker item this run is parameterized by, exported as
-    /// [`crate::runs::engine::ITEM_ENV`]. A playbook launch has no upstream item, so the engine's
-    /// `tracker-comment` default resolves to nothing and refuses every write of that kind.
-    pub(crate) fn tracker_item<'a>(&self, issue_key: &'a str) -> Option<&'a str> {
-        match self {
-            RunRenderOpts::Loop { .. } => Some(issue_key),
-            RunRenderOpts::Playbook { .. } => None,
-        }
+        self.bounds
+            .max_queue
+            .as_ref()
+            .map(|max_queue| self.bounds.max_time.secs().saturating_add(max_queue.secs()))
     }
 
     /// The engine's render options for this run: what `crucible deploy render --pack` would parse
@@ -196,62 +144,34 @@ impl RunRenderOpts {
         inputs: RunInputs,
         digests: Option<Arc<dyn DigestResolver>>,
     ) -> Result<RenderOpts> {
-        let pack = Some(PackDelivery {
-            configmap_name: format!("{pod_name}-pack"),
-            run_name: pod_name.to_string(),
-            inputs,
-        });
-        let agent = self.agent();
-        let cluster = cluster.map(str::to_string);
-        Ok(match self {
-            RunRenderOpts::Loop {
-                iterations,
-                max_cost,
-                pr_repo,
-                ..
-            } => RenderOpts {
-                iterations: *iterations,
-                max_cost: *max_cost,
-                digests,
-                pr_repo: pr_repo.clone().filter(|r| !r.is_empty()),
-                pack,
-                harness: agent.harness,
-                model: agent.model.clone(),
-                cluster,
-                ..RenderOpts::default()
-            },
-            RunRenderOpts::Playbook {
-                params,
-                bounds,
-                rerun,
-                variant,
-                interactive_mux,
-                ..
-            } => RenderOpts {
-                max_cost: bounds.max_cost,
-                digests,
-                pack,
-                playbook: Some(PlaybookLaunch {
-                    max_time: bounds.max_time.engine()?,
-                    max_cost: bounds.max_cost,
-                    params: params.iter().cloned().collect(),
-                    rerun: rerun.as_ref().map(|r| crucible::deploy::RerunLaunch {
-                        parent: r.run.clone(),
-                        from: r.from.clone(),
-                    }),
-                    variant: variant.clone(),
-                    interactive_mux: *interactive_mux,
+        Ok(RenderOpts {
+            max_cost: self.bounds.max_cost,
+            digests,
+            pack: Some(PackDelivery {
+                configmap_name: format!("{pod_name}-pack"),
+                run_name: pod_name.to_string(),
+                inputs,
+            }),
+            playbook: Some(PlaybookLaunch {
+                max_time: self.bounds.max_time.engine()?,
+                max_cost: self.bounds.max_cost,
+                params: self.params.iter().cloned().collect(),
+                rerun: self.rerun.as_ref().map(|r| crucible::deploy::RerunLaunch {
+                    parent: r.run.clone(),
+                    from: r.from.clone(),
                 }),
-                harness: agent.harness,
-                model: agent.model.clone(),
-                cluster,
-                ..RenderOpts::default()
-            },
+                variant: self.variant.clone(),
+                interactive_mux: self.interactive_mux,
+            }),
+            harness: self.agent.harness,
+            model: self.agent.model.clone(),
+            cluster: cluster.map(str::to_string),
+            ..RenderOpts::default()
         })
     }
 }
 
-/// Render one loop-run pod through the linked engine (`crucible::deploy::render_yaml` with pack
+/// Render one run pod through the linked engine (`crucible::deploy::render_yaml` with pack
 /// delivery, the library form of `crucible deploy render --pack`), returning the parsed, unstamped
 /// [`Pod`] AND the pack [`ConfigMap`] the pod mounts (the pack lives only on the controller PVC,
 /// never baked into the loop image). Blocking (pack + profile reads, image pinning), so the caller
@@ -972,12 +892,7 @@ pub(crate) async fn dispatch_run(
                 );
             }
         }
-        let reads_run = match &opts {
-            RunRenderOpts::Playbook {
-                rerun: Some(rerun), ..
-            } => Some(rerun.run.as_str()),
-            _ => None,
-        };
+        let reads_run = opts.rerun.as_ref().map(|rerun| rerun.run.as_str());
         let lifetime = crate::runs::completion::run_pod_deadline(db, cfg, issue_key, Default::default()).await?;
         let token = crate::runs::pod_token::mint(
             db.pool(),

@@ -25,8 +25,6 @@ const EMPTY: OverrideSet = {
   discovery_secs: null,
   max_concurrent_pods: null,
   daily_cost_ceiling: null,
-  run_iterations: null,
-  run_max_cost: null,
   failed_pod_keep: null,
 };
 
@@ -95,7 +93,6 @@ describe('withKnobValue', () => {
       ['daily_cost_ceiling', 0.25],
       ['allow_draft_head_schedules', true],
       ['failed_pod_keep', 7],
-      ['run_max_cost', 12.5],
     ];
     for (const [key, value] of cases) {
       expect(withKnobValue(EMPTY, key, value)[key]).toEqual(value);
