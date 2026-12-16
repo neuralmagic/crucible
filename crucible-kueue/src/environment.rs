@@ -3,6 +3,7 @@
 //! never leaves the server; the host's Kueue, not the guest, holds guest pods to quota.
 
 use crate::caller::{Caller, EnvironmentName, Guest, Namespace, OwnerKind, QueueName};
+use crate::config::GuestApi;
 use crate::environment::crd::{
     LLMWorkloadEnvironment, LlmWorkloadEnvironmentMode, LlmWorkloadEnvironmentSpec,
 };
@@ -41,6 +42,13 @@ pub enum EnvError {
     NotReady { name: String, reason: String },
     #[error("environment {name} published no usable kubeconfig: {reason}")]
     Kubeconfig { name: String, reason: String },
+    #[error("reading Secret {secret}, environment {name}'s kubeconfig, failed: {source}")]
+    Secret {
+        name: String,
+        secret: String,
+        #[source]
+        source: kube::Error,
+    },
     #[error("environment {name}'s guest API did not answer: {source}")]
     Guest {
         name: String,
@@ -83,7 +91,10 @@ impl EnvError {
     pub fn retryable(&self) -> bool {
         matches!(
             self,
-            Self::NotReady { .. } | Self::Guest { .. } | Self::UnknownKind { .. }
+            Self::NotReady { .. }
+                | Self::Secret { .. }
+                | Self::Guest { .. }
+                | Self::UnknownKind { .. }
         )
     }
 }
@@ -219,7 +230,53 @@ pub fn inline_kubeconfig(obj: &LLMWorkloadEnvironment) -> Result<Vec<u8>, EnvErr
         .map_err(|e| bad(format!("not base64: {e}")))
 }
 
-pub async fn guest(obj: &LLMWorkloadEnvironment, kubeconfig: Vec<u8>) -> Result<Guest, EnvError> {
+/// The guest's administrator kubeconfig: from the Secret the status names, else the status itself.
+pub async fn kubeconfig(
+    client: &kube::Client,
+    obj: &LLMWorkloadEnvironment,
+) -> Result<Vec<u8>, EnvError> {
+    let Some(secret) = kubeconfig_secret(obj) else {
+        return inline_kubeconfig(obj);
+    };
+    let namespace = obj.namespace().unwrap_or_default();
+    let found = Api::<k8s_openapi::api::core::v1::Secret>::namespaced(client.clone(), &namespace)
+        .get(secret)
+        .await
+        .map_err(|source| EnvError::Secret {
+            name: obj.name_any(),
+            secret: secret.to_string(),
+            source,
+        })?;
+    found
+        .data
+        .and_then(|mut d| d.remove(KUBECONFIG_KEY))
+        .map(|bytes| bytes.0)
+        .ok_or_else(|| EnvError::Kubeconfig {
+            name: obj.name_any(),
+            reason: format!("Secret {secret} has no {KUBECONFIG_KEY} key"),
+        })
+}
+
+/// The guest `obj` serves, reached as `api` says, with the credential `client` reads.
+pub async fn enter(
+    client: &kube::Client,
+    obj: &LLMWorkloadEnvironment,
+    api: GuestApi,
+) -> Result<Guest, EnvError> {
+    if let Some(reason) = Reported::of(obj).not_ready() {
+        return Err(EnvError::NotReady {
+            name: obj.name_any(),
+            reason,
+        });
+    }
+    guest(obj, kubeconfig(client, obj).await?, api).await
+}
+
+pub async fn guest(
+    obj: &LLMWorkloadEnvironment,
+    kubeconfig: Vec<u8>,
+    api: GuestApi,
+) -> Result<Guest, EnvError> {
     let reported = Reported::of(obj);
     let name = reported.name.clone();
     if let Some(reason) = reported.not_ready() {
@@ -242,11 +299,13 @@ pub async fn guest(obj: &LLMWorkloadEnvironment, kubeconfig: Vec<u8>) -> Result<
         kube::Config::from_custom_kubeconfig(kubeconfig, &KubeConfigOptions::default())
             .await
             .map_err(|e| bad(e.to_string()))?;
-    let service = format!("{name}.{backing}");
-    config.cluster_url = format!("https://{service}.svc:{GUEST_PORT}")
-        .parse()
-        .map_err(|e: http::uri::InvalidUri| bad(e.to_string()))?;
-    config.tls_server_name = Some(service);
+    if api == GuestApi::Service {
+        let service = format!("{name}.{backing}");
+        config.cluster_url = format!("https://{service}.svc:{GUEST_PORT}")
+            .parse()
+            .map_err(|e: http::uri::InvalidUri| bad(e.to_string()))?;
+        config.tls_server_name = Some(service);
+    }
     let client = kube::Client::try_from(config).map_err(|source| EnvError::Guest {
         name: name.clone(),
         source,
@@ -254,6 +313,7 @@ pub async fn guest(obj: &LLMWorkloadEnvironment, kubeconfig: Vec<u8>) -> Result<
     let queue = QueueName::parse(OPERATOR_QUEUE).map_err(|e| bad(e.to_string()))?;
     Ok(Guest {
         environment: name,
+        uid: obj.metadata.uid.clone().unwrap_or_default(),
         client,
         home,
         backing,
@@ -492,7 +552,9 @@ mod tests {
             "kubeconfig": base64::engine::general_purpose::STANDARD.encode(kubeconfig),
         }));
         assert_eq!(kubeconfig_secret(&obj), None);
-        let guest = guest(&obj, inline_kubeconfig(&obj).unwrap()).await.unwrap();
+        let guest = guest(&obj, inline_kubeconfig(&obj).unwrap(), GuestApi::Service)
+            .await
+            .unwrap();
         assert_eq!(guest.backing.as_str(), "env-rp");
         assert_eq!(guest.queue.as_str(), OPERATOR_QUEUE);
         assert!(!format!("{guest:?}").contains("abc"));
@@ -500,7 +562,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_guest_is_not_reached_before_the_operator_reports_it_ready() {
-        let err = guest(&lwe(json!({})), Vec::new()).await.unwrap_err();
+        let err = guest(&lwe(json!({})), Vec::new(), GuestApi::Service)
+            .await
+            .unwrap_err();
         assert!(matches!(err, EnvError::NotReady { .. }), "{err}");
     }
 

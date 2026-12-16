@@ -56,6 +56,17 @@ pub struct Config {
     pub cluster_hardware: Vec<crate::hardware::ClusterAccelerator>,
     pub storage_class_details: Vec<crate::hardware::StorageClassInfo>,
     pub max_environments_per_run: usize,
+    pub guest_api: GuestApi,
+}
+
+/// Where this server reaches an environment's guest API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GuestApi {
+    /// The guest's Service in its backing namespace, as a server in the cluster does.
+    #[default]
+    Service,
+    /// The server the guest's kubeconfig names, for a server outside the cluster.
+    Kubeconfig,
 }
 
 pub const DEFAULT_MAX_ENVIRONMENTS_PER_RUN: usize = 4;
@@ -183,6 +194,7 @@ impl Default for Config {
             cluster_hardware: Vec::new(),
             storage_class_details: Vec::new(),
             max_environments_per_run: DEFAULT_MAX_ENVIRONMENTS_PER_RUN,
+            guest_api: GuestApi::Service,
         }
     }
 }

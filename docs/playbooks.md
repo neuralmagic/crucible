@@ -374,9 +374,12 @@ asyncio.run(main())
 `run` submits a Job, waits for it to finish and answers its log; it raises when the Job fails.
 With `results` naming a directory in the Job's containers, `results` then writes the files the
 Job left there into a directory of the task's workspace and answers their paths, whether the Job
-passed or failed. Declare them in the task's `emits_files` to make them its output. They are
-deleted with the Job's pods, and a server collects only so many bytes from a pod
-(`whoami`'s `results_max_bytes`); push anything larger to a registry.
+passed or failed. Declare them in the task's `emits_files` to make them its output; a run's
+declared files total at most 256 MiB, and a capture past that fails, so declare only what later
+tasks need and leave the rest on the server. The server
+keeps them until the Job is deleted, so fetch them before `workload_delete` or the Job's
+`finished_retention_seconds`. Every file comes back whole; a pod whose files total more than
+the server takes (`whoami`'s `results_max_bytes`) is refused as a whole, and `results` raises.
 `serving` submits a Job, Deployment, StatefulSet or LeaderWorkerSet with that port exposed, waits
 until it is ready, and deletes it and its Service on the way out. `follow_logs` yields a
 workload's log lines as they are written. Under them are the server's own tools as methods
@@ -728,7 +731,7 @@ values. Check `status` and `value_present` before treating a value as a successf
 typed result. Empty folds are identified by `empty_fold`.
 
 Selected fields are limited to 1 MiB each, total staged JSON to 16 MiB, and the index
-to 1 MiB. Larger data belongs in `emits_files`. Agents receive the index location and
+to 1 MiB. Larger data belongs in `emits_files`, whose files total at most 256 MiB per run. Agents receive the index location and
 bounded inline values; the full selected values remain available through files.
 
 All supported source editions execute through runtime IR v2. Older serialized v1

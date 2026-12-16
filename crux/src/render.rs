@@ -1367,7 +1367,11 @@ pub fn playbook_runs(list: &[dto::PlaybookRun]) -> String {
                 r.playbook.clone(),
                 r.status.clone(),
                 r.runs.to_string(),
-                format!("{}/{}", usd(r.cost_usd), format_args!("${:.2}", r.max_cost)),
+                format!(
+                    "{}/{}",
+                    usd(r.cost_usd),
+                    format_args!("${:.2}", r.bounds.max_cost)
+                ),
                 agent_pin(r.agent_provider.as_deref(), r.agent_model.as_deref()),
                 or_dash(r.created_by.as_deref()),
                 truncate(why.as_deref().unwrap_or("-"), TITLE_MAX),
@@ -1609,8 +1613,8 @@ pub fn launched(ack: &dto::LaunchAck, run_url: &str) -> String {
         "launched {} as {}\n  cap {} / {}\n",
         ack.playbook,
         ack.key,
-        format_args!("${:.2}", ack.max_cost),
-        ack.max_time
+        format_args!("${:.2}", ack.bounds.max_cost),
+        ack.bounds.max_time
     );
     if let Some(actor) = &ack.actor {
         out.push_str(&format!("  as {actor}\n"));

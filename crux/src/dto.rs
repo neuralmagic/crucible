@@ -1285,6 +1285,21 @@ pub struct StaleBase {
     pub saved_at: String,
 }
 
+/// Per-run cost and wall-clock ceilings flattened onto launch request and response DTOs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LaunchBounds {
+    #[serde(default, deserialize_with = "de_f64")]
+    pub max_cost: f64,
+    #[serde(default)]
+    pub max_time: String,
+}
+
+fn de_f64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    serde_json::Number::deserialize(d)?
+        .as_f64()
+        .ok_or_else(|| serde::de::Error::custom("expected a finite number"))
+}
+
 /// The admin ceilings a launch's `--max-cost` and `--max-time` are bounded by.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PlaybookCaps {
@@ -1674,8 +1689,8 @@ pub struct PlaybookRun {
     pub runs: i64,
     #[serde(default)]
     pub cost_usd: Option<f64>,
-    #[serde(default)]
-    pub max_cost: f64,
+    #[serde(flatten)]
+    pub bounds: LaunchBounds,
     #[serde(default)]
     pub created_by: Option<String>,
     /// Why the launch is parked, when it is.
@@ -1699,8 +1714,6 @@ pub struct PlaybookRun {
     /// The draft save a test-fire froze; absent for a registered playbook's launch.
     #[serde(default)]
     pub draft_version: Option<i64>,
-    #[serde(default)]
-    pub max_time: String,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
@@ -1743,10 +1756,8 @@ pub struct LaunchRecord {
     pub current_schema_digest: Option<String>,
     #[serde(default)]
     pub schema_drifted: bool,
-    #[serde(default)]
-    pub max_cost: f64,
-    #[serde(default)]
-    pub max_time: String,
+    #[serde(flatten)]
+    pub bounds: LaunchBounds,
     #[serde(default)]
     pub origin: String,
     #[serde(default)]
@@ -1879,10 +1890,8 @@ pub struct Schedule {
     pub params: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     pub schema_digest: String,
-    #[serde(default)]
-    pub max_cost: f64,
-    #[serde(default)]
-    pub max_time: String,
+    #[serde(flatten)]
+    pub bounds: LaunchBounds,
     #[serde(default)]
     pub advance_dedupe: bool,
     /// The recurring-input cursor, when it declares one.
@@ -1920,8 +1929,8 @@ impl Schedule {
             "playbook": self.playbook,
             "target_kind": self.target_kind,
             "params": params,
-            "max_cost": self.max_cost,
-            "max_time": self.max_time,
+            "max_cost": self.bounds.max_cost,
+            "max_time": self.bounds.max_time,
             "cron_expr": self.cron_expr,
             "tz": self.tz,
             "schema_digest": (!self.schema_digest.is_empty()).then_some(&self.schema_digest),
@@ -2012,10 +2021,8 @@ pub struct Webhook {
     /// The fixed values every launch carries.
     #[serde(default)]
     pub params: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
-    pub max_cost: f64,
-    #[serde(default)]
-    pub max_time: String,
+    #[serde(flatten)]
+    pub bounds: LaunchBounds,
     #[serde(default)]
     pub dispatch_target: Option<String>,
     /// The header an `hmac_sha256` webhook reads the signature from.
@@ -2048,8 +2055,8 @@ pub struct WebhookBody {
     pub params: std::collections::BTreeMap<String, String>,
     pub max_launches_per_hour: i32,
     pub retention_days: i32,
-    pub max_cost: f64,
-    pub max_time: String,
+    #[serde(flatten)]
+    pub bounds: LaunchBounds,
     pub dispatch_target: Option<String>,
 }
 
@@ -2137,10 +2144,8 @@ pub struct LaunchAck {
     pub key: String,
     #[serde(default)]
     pub playbook: String,
-    #[serde(default)]
-    pub max_cost: f64,
-    #[serde(default)]
-    pub max_time: String,
+    #[serde(flatten)]
+    pub bounds: LaunchBounds,
     #[serde(default)]
     pub actor: Option<String>,
     #[serde(default)]

@@ -113,6 +113,7 @@ async fn reconcile_step(db: &Db, cfg: &ControllerCfg, key: &str) -> Result<()> {
     match crate::runs::completion::ingest_completion(db, cfg, key).await {
         Ok(true) => return Ok(()),
         Ok(false) => {}
+        Err(e) if e.is::<crate::runs::blob_store::objects::StorageUnavailable>() => return Err(e),
         Err(e) => {
             tracing::warn!(issue_key = %key, error = format!("{e:#}"), "ingest: completion check failed")
         }

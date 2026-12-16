@@ -1,0 +1,30 @@
+name: sccache over OIDC
+description: "The shared S3 sccache for a hosted runner, through the crucible-sccache-ci role. Needs `id-token: write`."
+runs:
+  using: composite
+  steps:
+    - id: aws
+      continue-on-error: true
+      uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+      with:
+        role-to-assume: arn:aws:iam::783952637884:role/crucible-sccache-ci
+        aws-region: us-east-1
+
+    - if: steps.aws.outcome == 'success'
+      uses: taiki-e/install-action@9e1e5806d4a4822de933115878265be9aaa786d9 # v2.82.2
+      with:
+        tool: sccache
+
+    - if: steps.aws.outcome == 'success'
+      shell: bash
+      run: |
+        {
+          echo "SCCACHE_BUCKET=llm-d-sccache-783952637884"
+          echo "SCCACHE_REGION=us-east-1"
+          echo "SCCACHE_S3_KEY_PREFIX=crucible"
+          echo "RUSTC_WRAPPER=sccache"
+        } >> "$GITHUB_ENV"
+
+    - if: steps.aws.outcome != 'success'
+      shell: bash
+      run: echo "::warning::crucible-sccache-ci could not be assumed; building without sccache"

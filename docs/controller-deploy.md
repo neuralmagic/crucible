@@ -24,7 +24,8 @@ describes the secrets registry. To try the controller on a laptop first, see
 | Scratch space | `CONTROLLER_SCRATCH_DIR` | Repository checkouts and the flow cache. The controller can create them again. An `emptyDir` is sufficient. |
 | A public URL | `CONTROLLER_PUBLIC_URL` | The base URL for the UI, the MCP handoff, and emitted links. |
 
-All durable state is in Postgres. You can replace the controller pod at any time.
+All durable state is in Postgres, except run evidence when you set an evidence bucket (below).
+You can replace the controller pod at any time.
 
 ## Running it
 
@@ -55,6 +56,81 @@ The admission caps limit what the daemon can spend without a person:
 
 You can disable autopilot at run time on the admin page. This pauses only the spend that the
 daemon starts.
+
+## Run evidence storage
+
+Each run's evidence (session log, captured files, git memory, engine log, and scope packs and
+transcripts) is stored as gzipped chunks in Postgres by default. A captured-files tar can reach
+256 MiB, so a busy deployment should put these payloads in an S3-compatible bucket instead:
+
+| Variable | Notes |
+| --- | --- |
+| `CONTROLLER_EVIDENCE_BUCKET` | `s3://bucket[/prefix]`. Unset keeps payloads in Postgres. |
+| `AWS_ENDPOINT_URL` | For Ceph RGW, SeaweedFS, MinIO, and other S3-compatible servers. Setting it switches to path-style addressing. |
+| `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Or any other source in the standard AWS credential chain, such as IRSA. |
+
+The controller needs `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, and
+`s3:AbortMultipartUpload` on `<prefix>/artifacts/*`, and `s3:ListBucket` on the bucket for its
+startup check. It refuses to start if the bucket is unreachable, except
+[when it is its own issuer](#aws-without-irsa).
+
+### AWS with IRSA
+
+On EKS, or OpenShift on AWS with STS, the controller needs no access keys. Annotate its service
+account with an IAM role that holds the permissions above:
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: crucible-controller
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::<account>:role/<role>
+```
+
+The role's trust policy must allow `sts:AssumeRoleWithWebIdentity` from the cluster's OIDC
+provider, with `sub` equal to `system:serviceaccount:<namespace>:crucible-controller` and `aud`
+equal to `sts.amazonaws.com`.
+
+The cluster's pod identity webhook sets `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE` on new
+pods, so restart the controller after annotating. Set `CONTROLLER_EVIDENCE_BUCKET`, and
+`AWS_REGION` if the webhook does not. Leave `AWS_ENDPOINT_URL` and the access key variables unset:
+access keys win over the role, and `AWS_ENDPOINT_URL` also redirects the STS call.
+
+### AWS without IRSA
+
+IRSA needs a cluster whose service account issuer AWS can reach. On any other cluster the
+controller can be the issuer: it signs a five-minute token and trades it for the role, so there are
+still no access keys.
+
+| Variable | Notes |
+| --- | --- |
+| `CONTROLLER_AWS_ROLE_ARN` | The IAM role to assume. |
+| `CONTROLLER_EXTERNAL_URL` | The controller's public `https` origin. The issuer is `<origin>/aws`. |
+| `CONTROLLER_AGENT_SIGNING_KEY_FILE` | Signs the AWS token. The agent token issuer uses the same key, but does not have to be on. See [Agent tokens](#agent-tokens). |
+| `AWS_REGION` | The bucket's region. |
+
+Expose `/aws` on the public origin, and check that
+`<origin>/aws/.well-known/openid-configuration` loads from the internet. In AWS, create an IAM OIDC
+provider for `<origin>/aws` with client ID `sts.amazonaws.com`. The role's trust policy must allow
+`sts:AssumeRoleWithWebIdentity` from that provider, with `aud` equal to `sts.amazonaws.com` and
+`sub` equal to `crucible-controller`.
+
+AWS reads the signing keys from the controller itself, so the bucket check runs after startup here.
+The controller starts even if the bucket is unreachable, logs `evidence bucket check failed` and
+retries every 15 seconds. Look for `evidence bucket reachable` after a rollout.
+
+Roll out the image and the role first, and set `CONTROLLER_EVIDENCE_BUCKET` in a second rollout. The
+first one publishes the keys AWS needs, and leaves no replica that cannot read the bucket.
+
+Postgres keeps one metadata row per payload (owner, kind, digest, size, object key), and every
+read checks the size and sha256 digest. Payloads stored before the bucket was set are still
+read from Postgres. When one is rewritten, the new copy goes to the bucket and the old chunks
+are deleted. If you remove the bucket setting later, payloads already in the bucket can no
+longer be read.
+
+Add a lifecycle rule that aborts incomplete multipart uploads after a day. An upload aborts
+itself when it fails, but not if the controller is killed mid-upload.
 
 ## The autoresearch lane
 
@@ -519,7 +595,9 @@ needs no credential (`http://host.openshell.internal:8853/git/<owner>/<repo>.git
 
 The credential goes only as far as the run's `[outputs.draft-pr]` bound allows, a personal access
 token included, however much more its owner could reach: reads of a bound or
-public repository; pushes, and opening a pull request (spending the bound's count), on a bound one;
+public repository; pushes, git data writes (blobs, trees, commits and branch refs, which GitHub
+signs when the token is a GitHub App's), and opening a pull request (spending the bound's count),
+on a bound one;
 labels, reviewers and edits on pull requests the run opened. GraphQL is parsed and scoped field by
 field the same way. A task's request carrying a credential of its own, such as the engine's own
 clone or publish push, is relayed with it untouched, and one carrying none that the bound does not

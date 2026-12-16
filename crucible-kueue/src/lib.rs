@@ -36,6 +36,9 @@ use std::sync::Arc;
 
 pub const MCP_PATH: &str = "/mcp";
 
+/// How often the results store drops the files of Jobs that are gone.
+const SWEEP_PERIOD: std::time::Duration = std::time::Duration::from_secs(300);
+
 pub fn install_tls_provider() {
     crucible_crypto::jwt::install_default();
 }
@@ -110,12 +113,43 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
             kinds.clone(),
             namespaces.clone(),
         )),
-        reviewer,
+        reviewer: reviewer.clone(),
     })
     .layer(axum::middleware::from_fn_with_state(
         auth.clone(),
         auth::authenticate,
     ));
+    let collecting = cfg.results.clone().map(|collector| {
+        tokio::spawn(collector.store.clone().sweep_every(
+            client.clone(),
+            cfg.guest_api,
+            SWEEP_PERIOD,
+            collector.abandoned_after(),
+        ));
+        let uploads = results::upload::router(Arc::new(results::upload::Uploads {
+            client: client.clone(),
+            namespaces: namespaces.clone(),
+            store: collector.store.clone(),
+            audience: collector.upload_url(),
+            max_bytes: collector.max_bytes,
+            guest_api: cfg.guest_api,
+        }));
+        let downloads = server::results::download_router(server::results::Downloads {
+            mcp: Arc::new(server::KueueMcp::new(
+                client.clone(),
+                kueue,
+                cfg.clone(),
+                kinds.clone(),
+                namespaces.clone(),
+            )),
+            reviewer: reviewer.clone(),
+        })
+        .layer(axum::middleware::from_fn_with_state(
+            auth.clone(),
+            auth::authenticate,
+        ));
+        uploads.merge(downloads)
+    });
     let app = mcp_router(
         move || {
             Ok(server::KueueMcp::new(
@@ -137,5 +171,8 @@ pub fn router(client: kube::Client, options: Options) -> axum::Router {
     .route("/healthz", axum::routing::get(|| async { "ok" }));
     #[cfg(feature = "environments")]
     let app = app.merge(proxy_router);
-    app
+    match collecting {
+        Some(routes) => app.merge(routes),
+        None => app,
+    }
 }

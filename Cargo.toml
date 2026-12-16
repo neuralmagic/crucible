@@ -4,6 +4,7 @@ members = [
     "crucible-runner",
     "crucible-contract",
     "crucible-crypto",
+    "crucible-objects",
     "crucible-view",
     "crucible-vcs",
     "crucible-harness",
@@ -87,4 +88,8 @@ debug = "line-tables-only"
 split-debuginfo = "off"
 
 [profile.release]
+opt-level = 2
+
+[profile.model]
+inherits = "test"
 opt-level = 2

@@ -142,8 +142,7 @@ pub enum RunRenderOpts {
     /// and ceilings come off the stored launch row rather than the controller's config.
     Playbook {
         params: Vec<(String, String)>,
-        max_cost: f64,
-        max_time: crate::model::MaxTime,
+        bounds: crate::model::LaunchBounds,
         agent: AgentSelection,
         /// The finished run this launch reruns.
         rerun: Option<crate::launches::model::RerunOf>,
@@ -174,7 +173,7 @@ impl RunRenderOpts {
     pub(crate) fn max_time_secs(&self) -> Option<u64> {
         match self {
             RunRenderOpts::Loop { .. } => None,
-            RunRenderOpts::Playbook { max_time, .. } => Some(max_time.secs()),
+            RunRenderOpts::Playbook { bounds, .. } => Some(bounds.max_time.secs()),
         }
     }
 
@@ -231,19 +230,18 @@ impl RunRenderOpts {
             },
             RunRenderOpts::Playbook {
                 params,
-                max_cost,
-                max_time,
+                bounds,
                 rerun,
                 variant,
                 interactive_mux,
                 ..
             } => RenderOpts {
-                max_cost: *max_cost,
+                max_cost: bounds.max_cost,
                 digests,
                 pack,
                 playbook: Some(PlaybookLaunch {
-                    max_time: max_time.engine()?,
-                    max_cost: *max_cost,
+                    max_time: bounds.max_time.engine()?,
+                    max_cost: bounds.max_cost,
                     params: params.iter().cloned().collect(),
                     rerun: rerun.as_ref().map(|r| crucible::deploy::RerunLaunch {
                         parent: r.run.clone(),
@@ -1846,13 +1844,13 @@ pub(crate) fn manifest_from_message(message: Option<&str>) -> Vec<ArtifactRef> {
 pub(crate) async fn apply_turn_artifacts(
     report: &mut engine::Scraped,
     manifest: &[ArtifactRef],
-    pool: &sqlx::PgPool,
+    blobs: &crate::runs::blob_store::BlobStore,
     pod: &str,
 ) -> Result<(), String> {
     let survived = report.survived();
     for art in manifest {
         match art.kind {
-            ArtifactKind::ScopePack => match resolve_turn_artifact(pool, pod, art).await {
+            ArtifactKind::ScopePack => match resolve_turn_artifact(blobs, pod, art).await {
                 Ok(bytes) => {
                     report.pack_tgz = Some(bytes);
                     report.pack_error = None;
@@ -1866,7 +1864,7 @@ pub(crate) async fn apply_turn_artifacts(
                     }
                 }
             },
-            ArtifactKind::ScopeTranscript => match resolve_turn_artifact(pool, pod, art).await {
+            ArtifactKind::ScopeTranscript => match resolve_turn_artifact(blobs, pod, art).await {
                 Ok(bytes) => report.transcript_gz = Some(bytes),
                 Err(problem) => {
                     tracing::warn!(
@@ -1887,12 +1885,17 @@ pub(crate) async fn apply_turn_artifacts(
     Ok(())
 }
 
+#[cfg(feature = "autoresearch")]
+const TURN_READ_RETRIES: u32 = 12;
+#[cfg(feature = "autoresearch")]
+const TURN_READ_DELAY: Duration = Duration::from_secs(10);
+
 /// Resolve one manifest entry to the bytes the turn uploaded, validating the content digest. `Err` when the
 /// pod marked it undelivered, no artifact is stored, or the stored digest doesn't match the
 /// manifest.
 #[cfg(feature = "autoresearch")]
 async fn resolve_turn_artifact(
-    pool: &sqlx::PgPool,
+    blobs: &crate::runs::blob_store::BlobStore,
     pod: &str,
     art: &ArtifactRef,
 ) -> Result<Vec<u8>, String> {
@@ -1905,8 +1908,27 @@ async fn resolve_turn_artifact(
     let owner = crate::runs::blob_store::ArtifactOwner::PodEvidence {
         pod: pod.to_string(),
     };
-    let payload = crate::runs::blob_store::get_artifact(pool, &owner, art.kind.as_str())
-        .await
+    let mut attempt = 0;
+    let read = loop {
+        let read = crate::runs::blob_store::get_artifact(blobs, &owner, art.kind.as_str()).await;
+        match &read {
+            Err(e)
+                if e.is::<crate::runs::blob_store::objects::StorageUnavailable>()
+                    && attempt < TURN_READ_RETRIES =>
+            {
+                attempt += 1;
+                tracing::warn!(
+                    pod,
+                    attempt,
+                    error = format!("{e:#}"),
+                    "reading a turn's upload, retrying"
+                );
+                tokio::time::sleep(TURN_READ_DELAY).await;
+            }
+            _ => break read,
+        }
+    };
+    let payload = read
         .map_err(|e| format!("reading the uploaded {}: {e:#}", art.kind))?
         .ok_or_else(|| format!("the turn uploaded no {}", art.kind))?;
     let digest = content_digest(&payload.data);

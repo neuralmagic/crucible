@@ -4,7 +4,7 @@
 //! CRUCIBLE_CI_GITLAB_HOST=https://gitlab.example.com \
 //! CRUCIBLE_CI_GITLAB_PROJECT=group/project \
 //! CRUCIBLE_CI_GITLAB_TOKEN=$(glab config get token --host gitlab.example.com) \
-//!   cargo test -p crucible-ci --test gitlab_live -- --ignored --nocapture
+//!   cargo test -p crucible-ci --test it gitlab_live:: -- --ignored --nocapture
 //! ```
 //!
 //! The test watches the commit of the project's latest pipeline, so it needs no fixed commit.

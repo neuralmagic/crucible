@@ -857,8 +857,10 @@ mod tests {
                     title: draft,
                     params: &params,
                     schema_digest: "sha256:schema",
-                    max_cost: 1.0,
-                    max_time: &max_time,
+                    bounds: &crate::model::LaunchBounds {
+                        max_cost: 1.0,
+                        max_time: max_time.clone(),
+                    },
                     advance_dedupe: false,
                     dedupe_schedule: None,
                     origin: crate::model::LaunchOrigin::Draft,
@@ -1200,7 +1202,7 @@ mod tests {
                 .expect("child");
         running(&pool, &child, &target_run, "finished").await;
         crate::runs::blob_store::put_run_session(
-            &pool,
+            &crate::runs::blob_store::BlobStore::new(pool.clone()),
             &target_run,
             concat!(
                 r#"{"v":1,"kind":"plan_admitted","plan_version":1,"budget_usd":1.0,"tasks":[{"name":"hello","kind":"command","required":true}]}"#,
@@ -1396,9 +1398,13 @@ mod tests {
 
     async fn finished_with(pool: &PgPool, key: &str, run: &str, session: &str) {
         running(pool, key, run, "finished").await;
-        crate::runs::blob_store::put_run_session(pool, run, session.as_bytes())
-            .await
-            .expect("session");
+        crate::runs::blob_store::put_run_session(
+            &crate::runs::blob_store::BlobStore::new(pool.clone()),
+            run,
+            session.as_bytes(),
+        )
+        .await
+        .expect("session");
     }
 
     const PLANNED_HELLO: &str = r#"{"v":1,"kind":"plan_admitted","plan_version":1,"budget_usd":1.0,"tasks":[{"name":"hello","kind":"command","required":true}]}"#;
@@ -1697,8 +1703,10 @@ mod tests {
                 title: "grand",
                 params: &params,
                 schema_digest: "sha256:schema",
-                max_cost: 1.0,
-                max_time: &max_time,
+                bounds: &crate::model::LaunchBounds {
+                    max_cost: 1.0,
+                    max_time: max_time.clone(),
+                },
                 advance_dedupe: false,
                 dedupe_schedule: None,
                 origin: crate::model::LaunchOrigin::Draft,

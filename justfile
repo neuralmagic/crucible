@@ -132,6 +132,19 @@ traces:
     fi
     echo "http://localhost:16686"
 
+# A throwaway SeaweedFS S3 gateway for the controller's object-storage tests.
+dev-s3:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! docker inspect crucible-test-seaweedfs >/dev/null 2>&1; then
+        docker run -d --name crucible-test-seaweedfs -p 58333:8333 \
+            chrislusf/seaweedfs:4.00 server -s3 -s3.port=8333 -dir=/data -master.volumeSizeLimitMB=64 >/dev/null
+        echo "created crucible-test-seaweedfs"
+    else
+        docker start crucible-test-seaweedfs >/dev/null
+    fi
+    echo "CRUCIBLE_TEST_S3_ENDPOINT=http://127.0.0.1:58333"
+
 # See docs/controller-local.md.
 # Run the controller on this machine: embedded Postgres, no auth, no Vault, no cluster.
 controller-local port="8870" user=env_var("USER"):
@@ -418,7 +431,7 @@ example-blocks:
 # pack compiled in both variants.
 optimize-loop-test:
     python3 -m unittest discover -s examples/optimize-loop/verify
-    SQLX_OFFLINE=true cargo test -q -p crucible --test optimize_loop_example
+    SQLX_OFFLINE=true cargo test -q -p crucible --test it optimize_loop_example::
 
 # examples/optimize-loop on <name> through the kueue e2e's harness: the agent builds, benchmarks
 # on Kueue and iterates, and the pack's verify task checks its report against the evidence. params
@@ -436,8 +449,8 @@ optimize-loop context ctl_ns gpu="false" rounds="3" min_speedup="5":
 # examples/vllm-build-bench's replay and informer against real git checkouts and a C++ compiler,
 # and the pack compiled to its step chain.
 vllm-build-bench-test:
-    cargo test -q -p buildit --test vllm_build_bench
-    SQLX_OFFLINE=true cargo test -q -p crucible --test vllm_build_bench_example
+    cargo test -q -p buildit --test it vllm_build_bench::
+    SQLX_OFFLINE=true cargo test -q -p crucible --test it vllm_build_bench_example::
 
 # Spoke smoketest (hub-spoke delegated jobs): submit a CPU-only sentinel Job to <cluster> through
 # the full production submit/stream/parse path and print the typed result JSON. `cluster` is a
@@ -647,7 +660,7 @@ desktop-linux version="0.0.0":
         && (cd crucible-desktop && cargo build --release --locked) \
         && sh crucible-desktop/linux-bundle.sh'
 
-# Prepare a cluster for the gateway isolation e2e (crucible-controller/tests/kueue_gateway_e2e.rs): the
+# Prepare a cluster for the gateway isolation e2e (crucible-controller/tests/it/kueue_gateway_e2e.rs): the
 # profile's loop and sandbox namespaces, its pull secret copied from `pull_from`, the loop and
 # sandbox service accounts (the sandbox one bound to `scc_role`, the ClusterRole granting the
 # sandbox SCC), and the gateway RBAC the profile renders.

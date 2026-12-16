@@ -50,7 +50,7 @@ async fn plan_refusal(
     let checked = crate::playbooks::registry::check_tree_runnable(
         tree,
         launch.params.iter().cloned().collect(),
-        launch.max_time.clone(),
+        launch.bounds.max_time.clone(),
         launch.variant.clone(),
     )
     .await?;
@@ -226,8 +226,7 @@ async fn start(db: &Db, cfg: &ControllerCfg, issue: &Issue) -> Result<()> {
     });
     let opts = crate::runs::workpod::RunRenderOpts::Playbook {
         params: launch.params,
-        max_cost: launch.max_cost,
-        max_time: launch.max_time,
+        bounds: launch.bounds,
         agent,
         rerun: launch.rerun,
         variant: launch.variant,

@@ -89,8 +89,8 @@ impl WebhookForm {
             dedupe: TextEdit::new(hook.dedupe.as_deref().unwrap_or_default()),
             per_hour: TextEdit::new(hook.max_launches_per_hour.to_string()),
             retention: TextEdit::new(hook.retention_days.to_string()),
-            cost: TextEdit::new(format!("{}", hook.max_cost)),
-            time: TextEdit::new(&hook.max_time),
+            cost: TextEdit::new(format!("{}", hook.bounds.max_cost)),
+            time: TextEdit::new(&hook.bounds.max_time),
             target: TextEdit::new(hook.dispatch_target.as_deref().unwrap_or_default()),
             stored: (hook.derive.clone(), hook.params.clone()),
             ..WebhookForm::new(&hook.playbook)
@@ -218,8 +218,10 @@ impl WebhookForm {
             params,
             max_launches_per_hour: whole(&self.per_hour, "Launches per hour", 1)?,
             retention_days: whole(&self.retention, "Retention days", 1)?,
-            max_cost,
-            max_time: max_time.to_string(),
+            bounds: crux::dto::LaunchBounds {
+                max_cost,
+                max_time: max_time.to_string(),
+            },
             dispatch_target: (!target.is_empty()).then(|| target.to_string()),
         })
     }
@@ -323,12 +325,12 @@ mod tests {
             (
                 body.max_launches_per_hour,
                 body.retention_days,
-                body.max_cost
+                body.bounds.max_cost
             ),
             (10, 14, 5.0)
         );
         assert_eq!(
-            (body.max_time.as_str(), body.dispatch_target),
+            (body.bounds.max_time.as_str(), body.dispatch_target),
             ("30m", None)
         );
 
@@ -368,8 +370,10 @@ mod tests {
             verifier: "path_token".into(),
             max_launches_per_hour: 3,
             retention_days: 7,
-            max_cost: 3.0,
-            max_time: "25m".into(),
+            bounds: crux::dto::LaunchBounds {
+                max_cost: 3.0,
+                max_time: "25m".into(),
+            },
             dispatch_target: Some("waldorf".into()),
             filter: Some("headers[\"x-github-event\"] == \"issues\"".into()),
             dedupe: Some("string(body.issue.id)".into()),
@@ -403,7 +407,7 @@ mod tests {
             (
                 body.max_launches_per_hour,
                 body.retention_days,
-                body.max_cost
+                body.bounds.max_cost
             ),
             (3, 7, 3.0)
         );

@@ -5,7 +5,6 @@ use crate::environment::crd::LLMWorkloadEnvironment;
 use crate::environment::{self, EnvError};
 use crate::kueue::{self, KubeError, LocalQueue};
 use crate::server::{Access, KueueMcp, ToolError, api_rejection_kind, controls, identity};
-use k8s_openapi::api::core::v1::Secret;
 use kube::api::{Api, DeleteParams, ListParams, PostParams};
 use kube::{Resource, ResourceExt};
 use rmcp::handler::server::tool::Extension;
@@ -75,7 +74,8 @@ impl KueueMcp {
             Access::Read => self.environment_object(&c, name).await?,
             Access::Write => self.owned_environment(&c, name).await?,
         };
-        let guest = environment::guest(&obj, self.kubeconfig(&obj).await?).await?;
+        let guest =
+            environment::guest(&obj, self.kubeconfig(&obj).await?, self.config.guest_api).await?;
         if access == Access::Write {
             if !self.admits(guest.backing.as_str()).await? {
                 return Err(EnvError::NotReady {
@@ -146,25 +146,7 @@ impl KueueMcp {
     }
 
     async fn kubeconfig(&self, obj: &LLMWorkloadEnvironment) -> Result<Vec<u8>, ToolError> {
-        let Some(secret) = environment::kubeconfig_secret(obj) else {
-            return Ok(environment::inline_kubeconfig(obj)?);
-        };
-        let namespace = obj.namespace().unwrap_or_default();
-        let found = Api::<Secret>::namespaced(self.client.clone(), &namespace)
-            .get(secret)
-            .await
-            .map_err(|source| KubeError::api("get", format!("Secret {secret}"), source))?;
-        found
-            .data
-            .and_then(|mut d| d.remove(environment::KUBECONFIG_KEY))
-            .map(|bytes| bytes.0)
-            .ok_or_else(|| {
-                EnvError::Kubeconfig {
-                    name: obj.name_any(),
-                    reason: format!("Secret {secret} has no {} key", environment::KUBECONFIG_KEY),
-                }
-                .into()
-            })
+        Ok(environment::kubeconfig(&self.client, obj).await?)
     }
 
     async fn room_for(
@@ -306,11 +288,12 @@ impl KueueMcp {
                     "namespace {backing} has no LocalQueue {}, so this cluster's Kueue would not admit the environment's pods; the LLMWorkloadEnvironment operator's Kueue integration must be on",
                     environment::OPERATOR_QUEUE
                 ));
-            } else if let Err(e) = environment::guest(&obj, self.kubeconfig(&obj).await?)
-                .await?
-                .client
-                .apiserver_version()
-                .await
+            } else if let Err(e) =
+                environment::guest(&obj, self.kubeconfig(&obj).await?, self.config.guest_api)
+                    .await?
+                    .client
+                    .apiserver_version()
+                    .await
             {
                 problems.push(format!("the guest API did not answer: {e}"));
             }
@@ -359,6 +342,14 @@ impl KueueMcp {
                 )
             })?;
         tracing::info!(environment = %args.name, namespace = %c.namespace, "environment deleted");
+        if let Some(collector) = &self.config.results
+            && let Err(error) = collector
+                .store
+                .forget_environment(c.namespace.as_str(), &object)
+                .await
+        {
+            tracing::warn!(environment = %args.name, namespace = %c.namespace, %error, "removing a deleted environment's results failed");
+        }
         Ok(json!({"name": args.name, "deleted": true}))
     }
 }

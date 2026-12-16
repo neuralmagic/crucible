@@ -351,7 +351,7 @@ it. So:
   product without RBAC on nodes. It returns each flavor's node labels and taints, and for the
   nodes those select, how many there are and how many are schedulable per GPU product, and
   their accelerator capacity. Node names are not returned. Tests hold the guarantee
-  (`crucible-kueue/tests/http_auth.rs`, and `cluster_e2e.rs` against a cluster).
+  (`crucible-kueue/tests/it/http_auth.rs`, and `cluster_e2e.rs` against a cluster).
 
 The issuer never decides what a person may do. It decides only who the person is on each
 cluster (section 5).
@@ -1555,7 +1555,7 @@ reach the API server first; the check comes before the server reads or writes an
 own account. `Identity::act_in` (`crucible-kueue/src/caller.rs`) makes this check and is the only way to
 get a `Caller`, the type every tool acts with, so a tool cannot skip it. A test calls every tool
 the router lists in an unserved namespace and expects `not_found`
-(`crucible-kueue/tests/http_auth.rs`). The usable list is also cut to the claim. A server with no `--namespace` that cannot list LocalQueues
+(`crucible-kueue/tests/it/http_auth.rs`). The usable list is also cut to the claim. A server with no `--namespace` that cannot list LocalQueues
 cluster-wide serves nothing. It never passes on the API server message about the server's own
 account.
 
@@ -2132,6 +2132,7 @@ tokens, the controller does not read them.
 | `[kueue] run_pull_secrets` | `false` | `true` takes the pull secrets a pack brings: the controller writes each run's into `[kueue] namespace`, and the server copies one beside each workload that pulls with it ([7.6](#76-pull-secrets)). Profile load refuses it where that namespace is also the loop, rig or a `sandbox_readers` account's. |
 | `[kueue] people` | `false` | `true` serves people's MCP clients too: each cluster's server is a people resource, and the render adds `--person-issuer` with the controller's agent issuer. |
 | `[kueue] people_urls` | each cluster's Service URL | `{ <cluster> = "<url>" }`: where people reach the server on a cluster (a route, a port-forward). A person's token names its cluster by this URL, so `people` on several clusters needs one per cluster; profile load refuses two clusters at one URL. The render serves it as another `--resource` and `--allowed-host`. |
+| `[kueue] results_gib`, `results_storage_class` | `100`, the cluster's | The size and StorageClass of the server's claim `crucible-kueue-results`, which keeps the files Jobs upload from their results directories until the Jobs are deleted. |
 | `[buildit] clusters` or `cluster` | `["hub"]` | The clusters whose runs get `buildit`. |
 | `[buildit] namespace` | `crucible-builds` | Where builder pods run. Profile load refuses the loop, rig, sandbox, crucible-kueue and workload namespaces. |
 | `[buildit] egress` | TCP 443 to `0.0.0.0/0` and `::/0` | `[{ cidr, ports = [443], except = [] }, ...]`: where builder pods may connect besides DNS (section 8.4). |
@@ -2647,10 +2648,10 @@ These tests are `#[ignore]` and need a cluster. Their headers list the environme
 
 | Test | What it proves |
 | --- | --- |
-| `crucible-controller/tests/kueue_oidc_e2e.rs` | A real JWT-SVID becomes an agent token at the controller, and the token drives `crucible-kueue` with RBAC as `kube_user` |
-| `crucible-controller/tests/kueue_gateway_e2e.rs` | The controller starts a real gateway pod; a supervisor it creates gets a gateway-keyed SPIFFE ID; the token works; `teardown` removes everything. Prepare with `just gateway-e2e-setup` |
-| `crucible-kueue/tests/cluster_e2e.rs` | The server against a real Kueue |
-| `buildit/tests/oidc_e2e.rs` | `buildit` with real tokens |
+| `crucible-controller/tests/it/kueue_oidc_e2e.rs` | A real JWT-SVID becomes an agent token at the controller, and the token drives `crucible-kueue` with RBAC as `kube_user` |
+| `crucible-controller/tests/it/kueue_gateway_e2e.rs` | The controller starts a real gateway pod; a supervisor it creates gets a gateway-keyed SPIFFE ID; the token works; `teardown` removes everything. Prepare with `just gateway-e2e-setup` |
+| `crucible-kueue/tests/it/cluster_e2e.rs` | The server against a real Kueue |
+| `buildit/tests/it/oidc_e2e.rs` | `buildit` with real tokens |
 
 ### 12.4 The full e2e harness
 

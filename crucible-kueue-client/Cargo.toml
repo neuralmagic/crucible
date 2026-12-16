@@ -7,13 +7,16 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-base64 = "0.23"
 crucible-contract = { path = "../crucible-contract" }
+flate2 = "1"
+hex = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+sha2 = "0.10"
+tar = "0.4"
 thiserror.workspace = true
-tokio = { version = "1", features = ["fs", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "rt", "time"] }
 
 [features]
 # Serves crucible-kueue's `environments` feature from the `serve` example and the tests.
@@ -21,8 +24,11 @@ environments = ["crucible-kueue/environments"]
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.23"
 crucible-kueue = { path = "../crucible-kueue" }
 crucible-mcp-auth = { path = "../crucible-mcp-auth", features = ["e2e"] }
+http = "1"
 kube = { workspace = true, features = ["client", "openssl-tls"] }
 tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }

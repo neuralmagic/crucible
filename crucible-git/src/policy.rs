@@ -7,6 +7,8 @@
 //! | api.github.com            | GET a bound or public repo; a few account-free GETs              |
 //! |                           | POST pulls on a bound repo (spends the draft-pr count); labels,   |
 //! |                           | reviewers and PATCH on pull requests the run opened               |
+//! |                           | git data writes (blobs, trees, commits, branch refs) on a bound   |
+//! |                           | repo: what a push may do, as commits GitHub signs for the App     |
 //! | api.github.com /graphql   | queries of a bound or public `repository`, `viewer`'s own login,  |
 //! |                           | `rateLimit`, and `node(s)` the run opened; `createPullRequest` on |
 //! |                           | a bound repo (spends the count); label, reviewer and update       |
@@ -267,6 +269,8 @@ async fn api(
             Some(refused) => refused,
             None => writable(allow, &repo).await,
         },
+        (Method::POST, ["git", "blobs" | "trees" | "commits" | "refs"])
+        | (Method::PATCH, ["git", "refs", "heads", ..]) => writable(allow, &repo).await,
         _ => deny(format!("crucible-git does not forward {method} {bare}")),
     }
 }
@@ -495,4 +499,77 @@ async fn node_id(state: &State, gh: &GitHub, repo: &str) -> anyhow::Result<Strin
         m.insert(repo.to_string(), id.clone());
     }
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crucible_contract::git::Bounds;
+    use crucible_contract::outputs::{
+        BoundSource, OUTPUTS_WIRE_VERSION, OutputKind, ResolvedOutput, ResolvedOutputs,
+        ResolvedTarget,
+    };
+
+    async fn verdict(method: Method, path: &str) -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("crucible-git-policy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{}.json", path.replace('/', "_")));
+        let bounds = Bounds {
+            outputs: ResolvedOutputs {
+                version: OUTPUTS_WIRE_VERSION,
+                outputs: vec![ResolvedOutput {
+                    kind: OutputKind::DraftPr,
+                    count: 1,
+                    target: Some(ResolvedTarget::Fixed {
+                        fixed: "o/bound".into(),
+                    }),
+                    source: BoundSource::Manifest,
+                }],
+            },
+            params: Default::default(),
+        };
+        std::fs::write(&file, serde_json::to_vec(&bounds).unwrap()).unwrap();
+        let gh = GitHub::new(None, url::Url::parse("https://api.github.com").unwrap()).unwrap();
+        match api(
+            &State::default(),
+            &gh,
+            &Allow::new(file),
+            &method,
+            path,
+            None,
+        )
+        .await
+        {
+            Verdict::Allow { scope } if scope == crate::SCOPE_WRITE => Ok(()),
+            Verdict::Allow { .. } => Err("lent read scope".into()),
+            Verdict::Deny(_, why) => Err(why),
+        }
+    }
+
+    #[tokio::test]
+    async fn git_data_writes_reach_only_the_bound_repo_and_its_branches() {
+        for path in ["blobs", "trees", "commits", "refs"] {
+            verdict(Method::POST, &format!("/repos/o/bound/git/{path}"))
+                .await
+                .unwrap();
+            assert!(
+                verdict(Method::POST, &format!("/repos/o/other/git/{path}"))
+                    .await
+                    .is_err()
+            );
+        }
+        verdict(Method::PATCH, "/repos/o/bound/git/refs/heads/recipe-port/x")
+            .await
+            .unwrap();
+        assert!(
+            verdict(Method::PATCH, "/repos/o/bound/git/refs/tags/v1")
+                .await
+                .is_err()
+        );
+        assert!(
+            verdict(Method::DELETE, "/repos/o/bound/git/refs/heads/main")
+                .await
+                .is_err()
+        );
+    }
 }

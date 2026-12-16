@@ -8,6 +8,7 @@
 //! session for the controller to scrape from the pod log, and a turn's manifest marks the artifact
 //! undelivered.
 
+use crate::controller::{RunEndpoint, non_empty_env};
 use crate::paths::Paths;
 use crate::plan::rerun::GIT_MEMORY_DIR;
 use crucible_contract::ArtifactKind;
@@ -58,7 +59,13 @@ impl Upload {
     /// A run pod's upload, present only when the controller injected its URL, the pod token, and
     /// the run's id. Anything less is a pod with nowhere to upload to.
     fn run_from_env() -> Option<Self> {
-        Self::from_env(Target::Run(non_empty_env(crucible_contract::ENV_RUN_NAME)?))
+        let ep = RunEndpoint::from_env()?;
+        Some(Upload {
+            base: ep.base().to_string(),
+            target: Target::Run(ep.run().to_string()),
+            token: ep.token().to_string(),
+            waits: &RETRY_WAITS,
+        })
     }
 
     /// A scope turn pod's upload, keyed by the pod's own name.
@@ -69,6 +76,7 @@ impl Upload {
         )?))
     }
 
+    #[cfg(feature = "autoresearch")]
     fn from_env(target: Target) -> Option<Self> {
         Some(Upload {
             base: non_empty_env(crucible_contract::ENV_CONTROLLER_URL)?
@@ -93,10 +101,6 @@ impl Upload {
             kind.as_str()
         )
     }
-}
-
-fn non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|s| !s.is_empty())
 }
 
 /// Upload the finished run's evidence when the pod carries a controller and a run token: the

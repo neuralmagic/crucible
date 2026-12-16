@@ -1763,10 +1763,7 @@ version = "0.10.0"
 dependencies = [
  "allocative",
  "anyhow",
- "aws-config",
  "aws-sdk-s3",
- "aws-smithy-runtime-api",
- "aws-smithy-types",
  "base64 0.23.1",
  "clap",
  "crucible-broker",
@@ -1783,7 +1780,6 @@ dependencies = [
  "fs_extra",
  "git2",
  "glob",
- "http-body-util",
  "jiff",
  "k8s-openapi",
  "minijinja",
@@ -1906,6 +1902,7 @@ version = "0.10.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "aws-config",
  "axum",
  "base64 0.23.1",
  "cedar-policy",
@@ -1920,6 +1917,7 @@ dependencies = [
  "crucible-crypto",
  "crucible-kueue",
  "crucible-mcp-auth",
+ "crucible-objects",
  "crucible-vcs",
  "crux",
  "ctrlc",
@@ -1990,9 +1988,18 @@ dependencies = [
 name = "crucible-crypto"
 version = "0.10.0"
 dependencies = [
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-sts",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
  "base64 0.23.1",
+ "bytes",
  "foreign-types 0.3.2",
+ "futures-util",
  "http",
+ "http-body",
+ "http-body-util",
  "hyper-util",
  "jsonwebtoken",
  "openssl",
@@ -2086,11 +2093,13 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.23.1",
+ "bytes",
  "clap",
  "crucible-crypto",
  "crucible-kueue-client",
  "crucible-mcp-auth",
  "crucible-mcp-skills",
+ "crucible-objects",
  "flate2",
  "futures-util",
  "hex",
@@ -2111,6 +2120,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-openssl",
+ "tokio-util",
  "toml 0.8.23",
  "tower",
  "tracing",
@@ -2127,13 +2137,19 @@ dependencies = [
  "crucible-contract",
  "crucible-kueue",
  "crucible-mcp-auth",
+ "flate2",
+ "hex",
+ "http",
  "kube",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tower",
 ]
 
 [[package]]
@@ -2189,6 +2205,22 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "crucible-objects"
+version = "0.10.0"
+dependencies = [
+ "anyhow",
+ "aws-config",
+ "aws-sdk-s3",
+ "bytes",
+ "crucible-crypto",
+ "futures-util",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

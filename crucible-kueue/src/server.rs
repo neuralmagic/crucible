@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "environments")]
 mod environments;
-mod results;
+pub mod results;
 
 const MAX_WORKLOADS_SHOWN: usize = 20;
 /// How long a submit waits for a deleted workload's pull Secret to be collected.
@@ -172,6 +172,18 @@ pub enum ToolError {
     Environment(#[from] crate::environment::EnvError),
     #[error("expose is not served in an environment; reach the workload from inside the guest")]
     GuestExpose,
+    #[error("the address of this server's results URL, {host}, could not be found: {source}")]
+    ResultsAddress {
+        host: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("the results store failed {what}: {source}")]
+    ResultsStore {
+        what: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[cfg(feature = "environments")]
     #[error("this cluster serves no LLMWorkloadEnvironment, so it has no environments")]
     NoEnvironments,
@@ -226,12 +238,16 @@ impl ToolError {
             Self::NamespaceRequired { .. } | Self::GuestExpose | Self::GuestQueue { .. } => {
                 "refused"
             }
+            Self::ResultsStore { .. } | Self::ResultsAddress { .. } => "error",
             #[cfg(feature = "environments")]
             Self::NoEnvironments => "refused",
             #[cfg(not(feature = "environments"))]
             Self::EnvironmentsDisabled => "refused",
             #[cfg(feature = "environments")]
-            Self::Environment(crate::environment::EnvError::Guest { .. }) => "error",
+            Self::Environment(
+                crate::environment::EnvError::Guest { .. }
+                | crate::environment::EnvError::Secret { .. },
+            ) => "error",
             #[cfg(feature = "environments")]
             Self::Environment(_) => "refused",
             Self::Kube(e) if e.is_not_found() => "not_found",
@@ -1278,9 +1294,15 @@ impl KueueMcp {
         let lq = self.local_queue(caller, queue).await?;
         let queue = QueueName::parse(queue)?;
         let results = results.map(ResultsDir::parse).transpose()?;
+        let target = match (&results, &caller.guest, &self.config.results) {
+            (Some(_), Some(guest), Some(collector)) => {
+                Some(self.guest_target(collector, guest).await?)
+            }
+            _ => None,
+        };
         let normalized = manifest::normalize(manifest, caller, &queue, &self.config)?
             .cancel_with_run(cancel_with_run, caller, &self.config)?
-            .collecting(results.as_ref(), &self.config)?
+            .collecting(results.as_ref(), target.as_ref(), &self.config)?
             .exposing(expose)?
             .tunneling(caller, &self.config)?;
         let cq = self.cluster_queue(&lq).await?;
@@ -2993,7 +3015,7 @@ impl KueueMcp {
     }
 
     #[tool(
-        description = "The files a Job planned with results left in its results directory, from its newest pod: their paths and sizes, and, for the paths named or with all, their contents within a byte budget (16 KiB by default). state is collected, pending (the Job's containers have not exited), withheld (too many bytes or files to collect) or failed. A file that is not UTF-8 text comes back as base64. The files last as long as the pod: read them before finished_retention_seconds passes or the Job is stopped or deleted.",
+        description = "The files a Job planned with results left in its results directory, from its newest pod: their paths and sizes, and, for the paths named or with all, their contents within a byte budget (16 KiB by default, at most 16 MiB; files past it are named in omitted). state is collected, pending (the Job's containers have not exited), refused (the files are over the server's limit) or failed. A file that is not UTF-8 text comes back as base64. download names where the whole archive streams from; the client library's results() writes every file to a directory. The server keeps the files until the Job is deleted, by workload_delete or after finished_retention_seconds.",
         annotations(
             title = "Workload results",
             read_only_hint = true,
@@ -3179,6 +3201,7 @@ impl KueueMcp {
                     .await
                     .map_err(|source| KubeError::api("delete", format!("{} {}", r.kind.kind(), r.name), source))?;
                 tracing::info!(kind = r.kind.kind(), name = %r.name, namespace = %c.namespace, "workload deleted");
+                self.forget_results(&c, r.kind, &obj).await;
                 Ok(json!({"kind": r.kind, "name": r.name, "deleted": true}))
             }
             .await)
@@ -3190,6 +3213,24 @@ impl KueueMcp {
 const MAX_PAGED_LOG_OFFSET: usize = 64 * 1024 * 1024;
 
 impl KueueMcp {
+    /// Removes a deleted Job's stored results; the store's sweep catches any this misses.
+    async fn forget_results(&self, c: &Caller, kind: WorkloadKind, obj: &DynamicObject) {
+        let Some(collector) = &self.config.results else {
+            return;
+        };
+        if kind != WorkloadKind::Job {
+            return;
+        }
+        let name = obj.metadata.name.as_deref().unwrap_or_default();
+        let uid = obj.metadata.uid.as_deref().unwrap_or_default();
+        let Ok(key) = results::results_key(c, name, uid) else {
+            return;
+        };
+        if let Err(error) = collector.store.forget(&key).await {
+            tracing::warn!(namespace = %c.namespace, job = name, %error, "removing a deleted Job's results failed");
+        }
+    }
+
     async fn log_page(
         &self,
         api: &Api<Pod>,
@@ -3453,7 +3494,7 @@ pub fn instructions(cfg: &Config, kinds: &[WorkloadKind]) -> String {
     };
     let results = match &cfg.results {
         Some(collector) => format!(
-            "To get files out of a Job, plan and submit it with results naming the directory it writes them to, then call workload_results once it has finished, passed or failed: it lists the files and returns the ones asked for. One pod's files may total {} bytes; they are deleted with the pod.",
+            "To get files out of a Job, plan and submit it with results naming the directory it writes them to, then call workload_results once it has finished, passed or failed: it lists the files and returns the ones asked for, and the client library's results() downloads them all. One pod's files may total {} bytes; the server keeps them until the Job is deleted.",
             collector.max_bytes
         ),
         None => "This server collects no files from a workload; what it prints to its log is what comes back.".to_string(),
@@ -4387,10 +4428,10 @@ mod tests {
             );
         }
         let collecting = Config {
-            results: Some(crate::collector::Collector {
-                image: "quay.io/example/crucible-kueue:1".into(),
-                max_bytes: 4096,
-            }),
+            results: Some(crate::collector::Collector::for_test(
+                "quay.io/example/crucible-kueue:1",
+                4096,
+            )),
             ..Config::default()
         };
         let collecting = instructions(&collecting, &WorkloadKind::ALL);
@@ -4813,6 +4854,7 @@ mod tests {
                 );
                 let guest = crate::caller::Guest {
                     environment: "kserve".into(),
+                    uid: "env-uid".into(),
                     client: recording_cluster(guest_seen.clone(), guest),
                     home: Namespace::parse("team-a").unwrap(),
                     backing: Namespace::parse("env-kserve").unwrap(),
@@ -4876,6 +4918,7 @@ mod tests {
         );
         let guest = crate::caller::Guest {
             environment: "kserve".into(),
+            uid: "env-uid".into(),
             client,
             home: Namespace::parse("team-a").unwrap(),
             backing: Namespace::parse("env-kserve").unwrap(),

@@ -3,7 +3,7 @@
 //!
 //! Run with:
 //!   CRUCIBLE_KUEUE_E2E_CONTEXT=<kube context> CRUCIBLE_KUEUE_E2E_NAMESPACE=<ns> \
-//!   CRUCIBLE_KUEUE_E2E_QUEUE=<local queue> cargo test --test cluster_e2e -- --ignored --nocapture
+//!   CRUCIBLE_KUEUE_E2E_QUEUE=<local queue> cargo test --test it cluster_e2e:: -- --ignored --nocapture
 //!   CRUCIBLE_KUEUE_E2E_KUBE_USER=<person's user, in tenant mode only>
 //!   CRUCIBLE_KUEUE_E2E_KUBE_GROUPS=<comma-separated groups of that user, optional>
 //!   CRUCIBLE_KUEUE_E2E_MODE=crucible|tenant (default crucible)
@@ -17,10 +17,14 @@
 //! LocalQueue and the workload verbs the tests exercise in the namespace, and the context's identity
 //! needs `create` on subjectaccessreviews. The pull secret test also has it create, read and
 //! delete Secrets in the namespace, which stands in for the server's source namespace.
-//! The results test also needs CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE=<an image of this checkout's
-//! crucible-kueue the cluster can pull>, which it runs as the collector.
+//! The results tests also need CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE=<an image of this checkout's
+//! crucible-kueue the cluster can pull>, which they run as the collector, and the collector must
+//! reach the test's server: CRUCIBLE_KUEUE_E2E_RESULTS_BIND=<local address to serve on> and
+//! CRUCIBLE_KUEUE_E2E_RESULTS_URL=<the URL the cluster's pods reach that address at>, with the
+//! context's identity able to create tokenreviews.
 //! The environment test needs the LLMWorkloadEnvironment operator with its Kueue integration on,
-//! and the e2e user able to create, update and delete llmworkloadenvironments in the namespace.
+//! and the e2e user able to create, update and delete llmworkloadenvironments in the namespace;
+//! with the results variables set it also collects a guest Job's files.
 //! The server reaches a guest at its in-cluster Service, so from outside the cluster set
 //! HTTPS_PROXY to a CONNECT proxy inside it (NO_PROXY the host API) and add
 //! `--features kube/http-proxy`.
@@ -168,6 +172,15 @@ async fn serve_with(
     config: crucible_kueue::config::Config,
     callers: crucible_mcp_auth::principal::Callers,
 ) -> String {
+    serve_bound(env, config, callers, "127.0.0.1:0").await
+}
+
+async fn serve_bound(
+    env: &Env,
+    config: crucible_kueue::config::Config,
+    callers: crucible_mcp_auth::principal::Callers,
+    bind: &str,
+) -> String {
     let jwks = JwksServer::start(vec![testing::jwk("a")]).await;
     let mut rs = testing::config(jwks.url.clone());
     rs.issuers[0].callers = callers;
@@ -203,7 +216,7 @@ async fn serve_with(
             hooks: Vec::new(),
         },
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await });
     format!("http://{addr}{}", crucible_kueue::MCP_PATH)
@@ -2021,18 +2034,31 @@ async fn a_person_token_claiming_a_crucible_identity_is_refused() {
     );
 }
 
-/// The server on loopback collecting at most `max_bytes` from a pod with the image
-/// `CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE` names.
+/// The server collecting at most `max_bytes` from a pod with the image
+/// `CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE` names, on the address pods reach it at.
 async fn serve_collecting(env: &Env, max_bytes: u64) -> String {
-    let image = std::env::var("CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE")
-        .expect("CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE must be set for the results e2e");
+    let var = |name: &str| {
+        std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set for the results e2e"))
+    };
+    let image = var("CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE");
+    let url = var("CRUCIBLE_KUEUE_E2E_RESULTS_URL").parse().unwrap();
+    let bind = var("CRUCIBLE_KUEUE_E2E_RESULTS_BIND");
     let mut config = env.config();
-    config.results = Some(crucible_kueue::collector::Collector { image, max_bytes });
+    config.results = Some(crucible_kueue::collector::Collector {
+        image,
+        max_bytes,
+        url,
+        ca: None,
+        upload_seconds: crucible_kueue::collector::DEFAULT_UPLOAD_SECONDS,
+        store: crucible_kueue::results::store::Store::local(
+            std::env::temp_dir().join(unique("e2e-results-store")),
+        ),
+    });
     let callers = match env.mode {
         Mode::Crucible => crucible_mcp_auth::principal::Callers::Runs,
         Mode::Tenant => crucible_mcp_auth::principal::Callers::People,
     };
-    serve_with(env, config, callers).await
+    serve_bound(env, config, callers, &bind).await
 }
 
 /// Plan and submit `manifest` collecting `results`, and return the plan.
@@ -2173,7 +2199,7 @@ async fn a_jobs_result_files_come_back_whether_it_passed_or_failed() {
     )
     .await;
     assert_eq!(all["truncated"], false, "{}", all["state"]);
-    assert_eq!(all["budget_bytes"], 1024 * 1024);
+    assert_eq!(all["budget_bytes"], 16 * 1024 * 1024);
     let trace = &all["contents"][1];
     assert_eq!(trace["path"], "runs/trace.bin");
     let bytes = base64::engine::general_purpose::STANDARD
@@ -2284,7 +2310,7 @@ async fn a_jobs_result_files_come_back_whether_it_passed_or_failed() {
 
 #[tokio::test]
 #[ignore = "needs a cluster with Kueue; see the module docs"]
-async fn files_over_the_servers_limit_are_listed_and_withheld() {
+async fn files_over_the_servers_limit_are_listed_and_refused() {
     let env = env();
     let run = unique("e2e-results-big");
     let url = serve_collecting(&env, 4096).await;
@@ -2308,7 +2334,7 @@ async fn files_over_the_servers_limit_are_listed_and_withheld() {
     )
     .await;
     assert_eq!(results["status"], "ok", "{results:#}");
-    assert_eq!(results["state"], "withheld", "{results:#}");
+    assert_eq!(results["state"], "refused", "{results:#}");
     assert_eq!(
         listed(&results),
         [("big.bin", 5000), ("small.txt", 6)],
@@ -2318,7 +2344,7 @@ async fn files_over_the_servers_limit_are_listed_and_withheld() {
         results["note"]
             .as_str()
             .unwrap()
-            .starts_with("its files total 5006 bytes, over the 4096 this server collects"),
+            .starts_with("the files total 5006 bytes, over the 4096 bytes this server takes"),
         "{results:#}"
     );
     assert!(results.get("contents").is_none(), "{results:#}");
@@ -2333,7 +2359,7 @@ async fn files_over_the_servers_limit_are_listed_and_withheld() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&refused, crucible_kueue_client::Error::NoResults { state, .. } if state == "withheld"),
+        matches!(&refused, crucible_kueue_client::Error::NoResults { state, .. } if state == "refused"),
         "{refused}"
     );
     assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
@@ -2352,7 +2378,11 @@ async fn files_over_the_servers_limit_are_listed_and_withheld() {
 async fn a_job_in_an_environment_runs_in_its_guest_and_queues_on_the_host() {
     let env = env();
     let run = unique("e2e");
-    let url = serve(&env).await;
+    let collecting = std::env::var("CRUCIBLE_KUEUE_E2E_RESULTS_IMAGE").is_ok();
+    let url = match collecting {
+        true => serve_collecting(&env, 1024 * 1024).await,
+        false => serve(&env).await,
+    };
     let agent = connect(&url, &submitter(&env, &run)).await.unwrap();
     let name = unique("env");
 
@@ -2468,6 +2498,155 @@ async fn a_job_in_an_environment_runs_in_its_guest_and_queues_on_the_host() {
     )
     .await;
     assert_eq!(deleted["status"], "ok", "{deleted:#}");
+    if collecting {
+        a_guest_jobs_files_come_back_through_its_environment(&env, &run, &url, &agent, &name).await;
+    }
     let gone = call(&agent, "environment_delete", json!({"name": name})).await;
     assert_eq!(gone["status"], "ok", "{gone:#}");
+}
+
+/// A Job in environment `environment` uploads its files with a token its guest issued, to the
+/// address the server's host resolves to, and they come back through the environment.
+#[cfg(feature = "environments")]
+async fn a_guest_jobs_files_come_back_through_its_environment(
+    env: &Env,
+    run: &str,
+    url: &str,
+    agent: &Client,
+    environment: &str,
+) {
+    let job = job(
+        "guest-results",
+        "mkdir -p /out/runs && printf from-the-guest > /out/runs/guest.txt",
+    );
+    let plan = call(
+        agent,
+        "workload_plan",
+        json!({"environment": environment, "manifest": job, "results": "/out"}),
+    )
+    .await;
+    assert_eq!(plan["status"], "ok", "{plan:#}");
+    let submitted = call(
+        agent,
+        "workload_submit",
+        json!({"environment": environment, "manifest": job, "results": "/out",
+               "plan_hash": plan["plan_hash"]}),
+    )
+    .await;
+    assert_eq!(submitted["status"], "ok", "{submitted:#}");
+    let results = poll_results(
+        agent,
+        json!({"environment": environment, "kind": "Job", "name": "guest-results", "all": true}),
+    )
+    .await;
+    assert_eq!(results["state"], "collected", "{results:#}");
+    assert_eq!(
+        results["contents"],
+        json!([{"path": "runs/guest.txt", "bytes": 14, "text": "from-the-guest"}]),
+        "{results:#}"
+    );
+    let task = crucible_kueue_client::Client::new(
+        url,
+        crucible_kueue_client::Token::Static(submitter(env, run)),
+    )
+    .unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    task.results(
+        "Job",
+        "guest-results",
+        dest.path(),
+        None,
+        Some(environment),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read(dest.path().join("runs/guest.txt")).unwrap(),
+        b"from-the-guest"
+    );
+    let deleted = call(
+        agent,
+        "workload_delete",
+        json!({"environment": environment, "kind": "Job", "name": "guest-results"}),
+    )
+    .await;
+    assert_eq!(deleted["status"], "ok", "{deleted:#}");
+}
+
+/// workload_results with `args`, called again while the files are pending, for up to five
+/// minutes.
+async fn poll_results(agent: &Client, args: Value) -> Value {
+    let start = Instant::now();
+    loop {
+        let results = call(agent, "workload_results", args.clone()).await;
+        assert_eq!(results["status"], "ok", "{results:#}");
+        if results["state"] != "pending" {
+            return results;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(300),
+            "the files were never uploaded: {results:#}"
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a cluster with Kueue; see the module docs"]
+async fn a_stopped_jobs_files_are_uploaded_as_its_pod_ends() {
+    let env = env();
+    let run = unique("e2e-results-stop");
+    let url = serve_collecting(&env, 1024 * 1024).await;
+    let agent = connect(&url, &submitter(&env, &run)).await.unwrap();
+    let name = unique("ck-e2e-results-stop");
+    submit_collecting(
+        &agent,
+        &env.queue,
+        &job(
+            &name,
+            "echo before-stop > /out/partial.txt && echo written; trap 'exit 143' TERM; sleep 3600 & wait",
+        ),
+        "/out",
+    )
+    .await;
+    wait_on_server(&agent, "Job", &name, "running", Duration::from_secs(180)).await;
+    let start = Instant::now();
+    while !call(
+        &agent,
+        "workload_logs",
+        json!({"kind": "Job", "name": name}),
+    )
+    .await
+    .to_string()
+    .contains("written")
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "{name} never wrote its file"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+
+    let stopped = call(
+        &agent,
+        "workload_stop",
+        json!({"kind": "Job", "name": name}),
+    )
+    .await;
+    assert_eq!(stopped["status"], "ok", "{stopped:#}");
+    let results = poll_results(&agent, json!({"kind": "Job", "name": name, "all": true})).await;
+    assert_eq!(results["state"], "collected", "{results:#}");
+    assert_eq!(
+        results["contents"],
+        json!([{"path": "partial.txt", "bytes": 12, "text": "before-stop\n"}]),
+        "{results:#}"
+    );
+    let deleted = call(
+        &agent,
+        "workload_delete",
+        json!({"kind": "Job", "name": name}),
+    )
+    .await;
+    assert_eq!(deleted["status"], "ok", "{deleted:#}");
 }
