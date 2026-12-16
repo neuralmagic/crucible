@@ -112,16 +112,6 @@ async fn seed(db: &Db) -> anyhow::Result<()> {
         None,
     )
     .await?;
-    crucible_controller::issues::transitions::transition(
-        db.pool(),
-        db.events(),
-        "llm-d/llm-d-router#102",
-        Status::New,
-        Status::AwaitingApproval,
-        Some("agent produced candidate"),
-        None,
-    )
-    .await?;
     for (n, reason) in [
         (103, "no upstream activity in 30 days"),
         (105, "unscopeable per ranker"),

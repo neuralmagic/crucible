@@ -6,11 +6,7 @@ use crate::wire_enum::wire_enum;
 // Kebab-case, matching the status vocabulary exactly.
 wire_enum!(Status, "issue status", both, {
     Status::New => "new",
-    Status::Scoped => "scoped",
-    Status::AwaitingApproval => "awaiting-approval",
-    Status::Building => "building",
     Status::Running => "running",
-    Status::PrOpen => "pr-open",
     Status::Parked => "parked",
     Status::Done => "done",
 });
@@ -66,16 +62,7 @@ pub(crate) fn truncate_chain(chain: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIter)]
 pub enum Status {
     New,
-    Scoped,
-    AwaitingApproval,
-    /// An approved pack whose image builds are in flight: the run is blocked until every
-    /// `[build.<name>]` the pack declares has a pinned digest. Success launches the run
-    /// (`building` → `running`); a failed/timed-out build parks it with the build-log pointer.
-    /// Between `awaiting-approval` and `running`, and only entered by a pack that declares builds
-    /// — a pack with none launches directly, exactly as before.
-    Building,
     Running,
-    PrOpen,
     Parked,
     Done,
 }

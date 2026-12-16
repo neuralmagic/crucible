@@ -638,6 +638,10 @@ mod tests {
                 "0103_retire_turn_work_pods.sql",
                 "dc0f1968f534b9484600bd52cc33348083eaee728180219a8ee6f2cbd6646992",
             ),
+            (
+                "0104_retire_issue_pipeline_statuses.sql",
+                "5996cd608d0940fb678bada2e04ed0c8def8b20855d9a21265c8e01bd70deecb",
+            ),
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
         for (name, want) in pinned {
@@ -740,8 +744,8 @@ mod tests {
             !crate::issues::store::claim_issue(
                 db.pool(),
                 "owner/repo#1",
-                Status::Scoped,
-                Status::Running
+                Status::Running,
+                Status::Done
             )
             .await?
         );
@@ -751,7 +755,7 @@ mod tests {
                 db.pool(),
                 "owner/repo#1",
                 Status::New,
-                Status::Scoped
+                Status::Running
             )
             .await?
         );
@@ -761,7 +765,7 @@ mod tests {
                 db.pool(),
                 "owner/repo#1",
                 Status::New,
-                Status::Scoped
+                Status::Running
             )
             .await?
         );
@@ -770,7 +774,7 @@ mod tests {
                 .await?
                 .unwrap()
                 .status,
-            Status::Scoped
+            Status::Running
         );
         Ok(())
     }
@@ -845,7 +849,7 @@ mod tests {
             db.events(),
             "owner/repo#1",
             Status::New,
-            Status::Scoped,
+            Status::Running,
             Some("check passed"),
             Some("s3://run/1"),
         )
@@ -857,7 +861,7 @@ mod tests {
             db.events(),
             "owner/repo#1",
             Status::New,
-            Status::Scoped,
+            Status::Running,
             None,
             None,
         )
@@ -872,7 +876,7 @@ mod tests {
         );
         let line: serde_json::Value = serde_json::from_str(body.lines().next().unwrap())?;
         assert_eq!(line["from"], "new");
-        assert_eq!(line["to"], "scoped");
+        assert_eq!(line["to"], "running");
         assert_eq!(line["reason"], "check passed");
         Ok(())
     }

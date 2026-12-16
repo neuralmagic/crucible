@@ -61,17 +61,9 @@ async fn reconcile_step(db: &Db, cfg: &ControllerCfg, key: &str) -> Result<()> {
         }
     }
     match issue.status {
-        // A playbook launch has no scope turn ahead of it: the pack is registered and pinned, and
-        // the validated POST that wrote its launch row is the authorization.
         Status::New if matches!(issue.kind, crate::issues::model::InputKind::Playbook { .. }) => {
             crate::runs::launch::launch(db, cfg, &issue).await
         }
-        Status::Running => Ok(()),
-        // `pr-open` waits on a human merge, `done` is terminal — record only, no action.
-        Status::PrOpen | Status::Done => Ok(()),
-        _ => {
-            tracing::debug!(issue_key = %key, status = %issue.status.as_str(), "autoresearch off, leaving the row");
-            Ok(())
-        }
+        Status::New | Status::Running | Status::Parked | Status::Done => Ok(()),
     }
 }

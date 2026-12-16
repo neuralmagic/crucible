@@ -610,21 +610,12 @@ mod tests {
         Ok(())
     }
 
-    /// Park/unpark round-trips the issue's pipeline position: a dispatch-failure park from
-    /// `awaiting-approval` must not demote the issue to `new` on unpark (live failure: an approved
-    /// pack was orphaned because unpark hard-coded `new`). The event line reports the real
-    /// transition.
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
     async fn unpark_restores_the_pre_park_status(pool: PgPool) -> Result<()> {
         let (db, _d) = db_with(pool);
         crate::issues::store::upsert_issue(db.pool(), &issue("owner/repo#1")).await?;
-        crate::issues::store::claim_issue(
-            db.pool(),
-            "owner/repo#1",
-            Status::New,
-            Status::AwaitingApproval,
-        )
-        .await?;
+        crate::issues::store::claim_issue(db.pool(), "owner/repo#1", Status::New, Status::Running)
+            .await?;
         crate::issues::transitions::force_park(
             db.pool(),
             "owner/repo#1",
@@ -656,16 +647,13 @@ mod tests {
             .expect("issue");
         assert_eq!(
             got.status,
-            Status::AwaitingApproval,
+            Status::Running,
             "unpark restores the pre-park status"
         );
         let events = db.events().read_for_key("owner/repo#1").await?;
         let last = events.last().expect("unpark event");
         assert_eq!(last.from, "parked");
-        assert_eq!(
-            last.to, "awaiting-approval",
-            "the event reports the real transition"
-        );
+        assert_eq!(last.to, "running", "the event reports the real transition");
         Ok(())
     }
 
@@ -675,14 +663,14 @@ mod tests {
     async fn claim_park_stamps_and_legacy_null_falls_back_to_new(pool: PgPool) -> Result<()> {
         let (db, _d) = db_with(pool);
         crate::issues::store::upsert_issue(db.pool(), &issue("owner/repo#1")).await?;
-        crate::issues::store::claim_issue(db.pool(), "owner/repo#1", Status::New, Status::Scoped)
+        crate::issues::store::claim_issue(db.pool(), "owner/repo#1", Status::New, Status::Running)
             .await?;
         assert!(
             crate::issues::transitions::park(
                 db.pool(),
                 db.events(),
                 "owner/repo#1",
-                Status::Scoped,
+                Status::Running,
                 &ParkReason::Legacy("proposal died".to_string()),
                 ParkedBy::Machine
             )
@@ -697,7 +685,7 @@ mod tests {
                 .await?
                 .expect("issue")
                 .status,
-            Status::Scoped,
+            Status::Running,
             "the CAS park verb round-trips too"
         );
 

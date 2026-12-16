@@ -45,9 +45,8 @@ async fn complete_run_moves_the_run_counter(pool: PgPool) -> Result<()> {
     )
     .await?;
     assert!(
-        crate::issues::store::claim_issue(db.pool(), "o/r#7", Status::New, Status::Scoped).await?
+        crate::issues::store::claim_issue(db.pool(), "o/r#7", Status::New, Status::Running).await?
     );
-    crate::issues::store::claim_issue(db.pool(), "o/r#7", Status::Scoped, Status::Running).await?;
 
     let log = [
         r#"{"v":1,"kind":"budget","spent":1.25,"elapsed_secs":640}"#,
@@ -177,11 +176,7 @@ async fn an_idle_tick_creates_no_span_but_an_ingest_still_traces(pool: PgPool) -
     )
     .await?;
     assert!(
-        crate::issues::store::claim_issue(db.pool(), "o/r#7", Status::New, Status::Scoped).await?
-    );
-    assert!(
-        crate::issues::store::claim_issue(db.pool(), "o/r#7", Status::Scoped, Status::Running)
-            .await?
+        crate::issues::store::claim_issue(db.pool(), "o/r#7", Status::New, Status::Running).await?
     );
     let log = [r#"{"v":1,"kind":"shutdown","outcome":"finished"}"#].join("\n");
 
@@ -229,32 +224,6 @@ fn sample_issue(key: &str) -> NewIssue {
         labels: Vec::new(),
         upstream_updated_at: None,
     }
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn awaiting_without_approval_is_a_noop_approval_wait(pool: PgPool) -> Result<()> {
-    let (db, dir) = db_with(pool);
-    let cfg = cfg_with(dir.path(), Profile::default());
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#5")).await?;
-    assert!(
-        crate::issues::store::claim_issue(
-            db.pool(),
-            "owner/repo#5",
-            Status::New,
-            Status::AwaitingApproval
-        )
-        .await?
-    );
-    reconcile(&db, &cfg, "owner/repo#5").await?;
-    assert_eq!(
-        crate::issues::store::get_issue(db.pool(), "owner/repo#5")
-            .await?
-            .unwrap()
-            .status,
-        Status::AwaitingApproval,
-        "no approval recorded: the approval stays shut"
-    );
-    Ok(())
 }
 
 /// An ERROR outcome parks (retryable, reason = the engine's own shutdown words) instead of
@@ -828,14 +797,6 @@ async fn a_playbook_issue_with_a_live_pod_run_completes_instead_of_self_healing(
             .status,
         Status::Running,
         "a live pod run is not a runless row"
-    );
-    assert!(
-        db.events()
-            .read_for_key(key)
-            .await?
-            .iter()
-            .all(|e| e.to != "awaiting-approval"),
-        "no self-heal fired"
     );
 
     let session = [
