@@ -480,6 +480,12 @@ jobs:
         if: needs.changes.outputs.controller == 'true'
         uses: ./.github/actions/postgres
 
+      - name: Build tests
+        run: cargo nextest run $DEFAULT_PACKAGES --locked --no-run
+
+      - name: Flush the build to disk
+        run: sync
+
       - name: Test (default features)
         run: |
           cargo nextest run $DEFAULT_PACKAGES --locked \
