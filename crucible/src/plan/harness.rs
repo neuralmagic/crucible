@@ -609,7 +609,7 @@ fn stream_turn(
         prompt,
         false,
         session,
-        cx.deadline,
+        cx.deadline.clone(),
         |line, stream, ev| {
             if !line.trim().is_empty() && stream == RawStream::Stderr {
                 if interactive {
@@ -642,7 +642,7 @@ fn stream_turn(
     drop(heartbeat);
     let cost = turn.cost_usd;
     if let Some(TurnFailure::DeadlineExceeded(deadline)) = turn.failure() {
-        return (cost, TurnStop::TimedOut(*deadline));
+        return (cost, TurnStop::TimedOut(deadline.clone()));
     }
     if let Some(failure) = turn.failure() {
         reported = false;
@@ -759,10 +759,10 @@ fn repaired(
         if notes.is_empty() || attempt.cost_usd >= budget_left {
             break;
         }
-        if let Some(deadline) = cx.deadline
-            && Instant::now() >= deadline.at
+        if let Some(deadline) = &cx.deadline
+            && Instant::now() >= deadline.at()
         {
-            attempt.outcome = AttemptOutcome::TimedOut(deadline);
+            attempt.outcome = AttemptOutcome::TimedOut(deadline.clone());
             break;
         }
         let previous = output.clone();

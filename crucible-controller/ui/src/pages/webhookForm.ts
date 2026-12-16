@@ -23,6 +23,8 @@ export interface WebhookFormState extends LaunchBounds {
   choices: Record<string, ParamChoice>;
   maxLaunchesPerHour: number;
   retentionDays: number;
+  /// Blank waits as long as admission takes.
+  maxQueue: string;
   dispatchTarget: string;
 }
 
@@ -45,6 +47,7 @@ export function initialState(specs: readonly ParamFieldSpec[]): WebhookFormState
     retentionDays: 14,
     maxCost: 5,
     maxTime: '30m',
+    maxQueue: '',
     dispatchTarget: '',
   };
 }

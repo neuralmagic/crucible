@@ -163,13 +163,20 @@ pub fn turn(
         }
     };
     let spent = CostMeter::default();
-    let at = deadline.map(|d| d.at);
     let outcome = handle.block_on(try_turn(
-        turn, p, prompt, json, session, at, &spent, &redactor, &mut sink,
+        turn,
+        p,
+        prompt,
+        json,
+        session,
+        deadline.clone(),
+        &spent,
+        &redactor,
+        &mut sink,
     ));
     if outcome.is_err()
         && let Some(deadline) = deadline
-        && Instant::now() >= deadline.at
+        && Instant::now() >= deadline.at()
     {
         return TurnOutcome::failed(spent.get(), TurnFailure::DeadlineExceeded(deadline));
     }
@@ -255,10 +262,13 @@ impl Drop for AbortOnDrop {
 /// children) unwind promptly. STOP stays the single source of truth the loop driver already owns;
 /// this only translates it into the token the async I/O `select!`s on. The returned guard aborts
 /// the task at turn end.
-fn spawn_stop_bridge(cancel: CancellationToken, deadline: Option<Instant>) -> AbortOnDrop {
+fn spawn_stop_bridge(
+    cancel: CancellationToken,
+    deadline: Option<crucible::deadline::Deadline>,
+) -> AbortOnDrop {
     AbortOnDrop(tokio::spawn(async move {
         while !crate::process::STOP.load(Ordering::SeqCst)
-            && deadline.is_none_or(|at| Instant::now() < at)
+            && deadline.as_ref().is_none_or(|d| Instant::now() < d.at())
         {
             if cancel.is_cancelled() {
                 return;
@@ -364,7 +374,7 @@ async fn try_turn(
     prompt: &str,
     json: bool,
     session: Option<&crate::agent::agent_session::SessionTurn>,
-    deadline: Option<Instant>,
+    deadline: Option<crucible::deadline::Deadline>,
     spent: &CostMeter,
     redactor: &Redactor,
     sink: &mut impl FnMut(&str, RawStream, Option<&AgentEvent>),

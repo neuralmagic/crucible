@@ -68,12 +68,19 @@ pub fn execute(
     let clock = Clock {
         started: Instant::now(),
         before: cfg.prior.map_or(Duration::ZERO, |prior| prior.elapsed),
+        queued: cfg.queued.cloned(),
     };
+    let run_ceiling = cfg
+        .wall_clock
+        .and_then(|ceiling| RunCeiling::after(clock.started, ceiling, clock.before))
+        .map(|ceiling| match &clock.queued {
+            Some(queued) => ceiling.excluding(queued.clone()),
+            None => ceiling,
+        });
     let mut ledger = RunLedger::new(
         plan.plan().budget.usd,
         clock,
-        cfg.wall_clock
-            .and_then(|ceiling| RunCeiling::after(clock.started, ceiling, clock.before)),
+        run_ceiling,
         cfg.ensure_grace,
         cfg.dispatch_ceiling.map_or(u64::MAX, NonZeroU64::get),
         cfg.files,
@@ -547,9 +554,9 @@ pub(crate) mod tests {
             self.dispatched.push(task.name.0.clone());
             let takes = self.takes.get(&task.name.0).copied().unwrap_or_default();
             let done = Instant::now() + takes;
-            match deadline.filter(|d| d.at < done) {
+            match deadline.filter(|d| d.at() < done) {
                 Some(deadline) => {
-                    std::thread::sleep(deadline.at.saturating_duration_since(Instant::now()));
+                    std::thread::sleep(deadline.at().saturating_duration_since(Instant::now()));
                     Attempt::timed_out(0.02, deadline)
                 }
                 None => {
@@ -701,6 +708,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_run_ceiling_falls_later_by_the_runs_queued_time_and_still_on_its_active_time() {
+        let plan = valid(
+            vec![
+                task("queued", &[], "any", true),
+                limited(task("long", &["queued"], "any", true), "10m"),
+            ],
+            10.0,
+        );
+        let mut r = Sleeper::new(&[
+            ("queued", Duration::from_millis(300)),
+            ("long", Duration::from_secs(30)),
+        ]);
+        let queued = crate::deadline::QueuedTime::default();
+        queued.report(Duration::from_millis(400), false);
+        let cfg = ExecCfg {
+            wall_clock: Some(Duration::from_millis(150)),
+            queued: Some(&queued),
+            ..ExecCfg::default()
+        };
+        let started = Instant::now();
+        let out = execute(&plan, &any_substrate(), cfg, &mut r, |_, _| {});
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(550), "{took:?}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        assert_eq!(out.results[&"queued".into()].status, TaskStatus::Pass);
+        let long = &out.results[&"long".into()];
+        assert_eq!(long.status, TaskStatus::Fail);
+        assert_eq!(
+            long.note.as_deref(),
+            Some("timed out: the run reached its 0.15s wall-clock ceiling")
+        );
+        assert_eq!(out.exit, PlanExit::TimeExceeded);
+    }
+
+    #[test]
     fn the_run_ceiling_ends_an_epilogue_in_flight_without_relabelling_a_completed_run() {
         let plan = valid(
             vec![
@@ -754,7 +796,7 @@ pub(crate) mod tests {
         let bounds: Vec<(&str, Option<Bound>)> = r
             .deadlines
             .iter()
-            .map(|(task, d)| (task.as_str(), d.map(|d| d.bound)))
+            .map(|(task, d)| (task.as_str(), d.as_ref().map(Deadline::bound)))
             .collect();
         let task_limit = |s: &str| Some(Bound::Task(s.parse().unwrap()));
         let run = Some(Bound::Run(Duration::from_secs(3600)));
@@ -772,7 +814,7 @@ pub(crate) mod tests {
             .deadlines
             .iter()
             .filter(|(task, _)| task == "flaky")
-            .filter_map(|(_, d)| d.map(|d| d.at))
+            .filter_map(|(_, d)| d.as_ref().map(Deadline::at))
             .collect();
         assert!(
             flaky[1] > flaky[0],
@@ -6529,7 +6571,7 @@ pub(crate) mod tests {
         ) -> Attempt {
             let deadline = lane.and_then(Lane::deadline);
             assert_eq!(
-                deadline.map(|d| d.bound),
+                deadline.map(|d| d.bound()),
                 task.timeout.map(Bound::Task),
                 "{} ran under the wrong deadline",
                 task.name
@@ -6555,7 +6597,7 @@ pub(crate) mod tests {
                 .map(|b| {
                     admission.run(b, |lane| {
                         assert_eq!(
-                            lane.deadline().map(|d| d.bound),
+                            lane.deadline().map(|d| d.bound()),
                             b.task.timeout.map(Bound::Task),
                             "{} ran under another item's deadline",
                             b.task.name
@@ -6656,9 +6698,9 @@ pub(crate) mod tests {
             || AttemptOutcome::Transport(TransportFailure::new(TransportCause::Other, "blip")),
             || AttemptOutcome::Pass(serde_json::json!({"score": "high"})),
             || {
-                AttemptOutcome::TimedOut(Deadline {
+                AttemptOutcome::TimedOut(Deadline::Task {
                     at: Instant::now(),
-                    bound: Bound::Task(own_limit()),
+                    limit: own_limit(),
                 })
             },
         ];
@@ -7891,10 +7933,11 @@ pub(crate) mod tests {
         );
         let deadline = r.deadlines[0]
             .1
+            .clone()
             .expect("the run ceiling bounds the attempt");
-        assert_eq!(deadline.bound, Bound::Run(Duration::from_secs(60)));
-        assert!(deadline.at >= before + Duration::from_secs(10));
-        assert!(deadline.at <= Instant::now() + Duration::from_secs(10));
+        assert_eq!(deadline.bound(), Bound::Run(Duration::from_secs(60)));
+        assert!(deadline.at() >= before + Duration::from_secs(10));
+        assert!(deadline.at() <= Instant::now() + Duration::from_secs(10));
     }
 
     #[test]

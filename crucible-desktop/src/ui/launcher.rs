@@ -32,6 +32,7 @@ enum Slot {
     Answer(usize),
     Cost,
     Time,
+    Queue,
     Model,
 }
 
@@ -45,6 +46,7 @@ fn edit(app: &mut App, slot: Slot) -> &mut TextEdit {
             },
             Slot::Cost => Some(&mut launcher.cost),
             Slot::Time => Some(&mut launcher.time),
+            Slot::Queue => Some(&mut launcher.queue),
             Slot::Model => Some(&mut launcher.runs_on.model),
         };
         if let Some(edit) = found {
@@ -851,7 +853,24 @@ fn ceilings(app: &App, p: &Paint) -> El {
         return el();
     };
     let (cap_cost, cap_time) = &launcher.caps;
-    row()
+    let queue = col()
+        .w_full()
+        .gap(6.0)
+        .child(label(
+            "Max queue",
+            "How long it may wait for cluster capacity before it fails. Waiting does not count against max time.",
+            false,
+            p,
+        ))
+        .child(
+            TextInput::new(&launcher.queue)
+                .placeholder("no limit")
+                .width(Some((INNER - 12.0) / 2.0))
+                .on_edit(|app: &mut App| edit(app, Slot::Queue))
+                .build(p.k)
+                .key("launch-queue"),
+        );
+    let ceilings = row()
         .w_full()
         .gap(12.0)
         .child(
@@ -922,7 +941,8 @@ fn ceilings(app: &App, p: &Paint) -> El {
                         p,
                     )
                 })),
-        )
+        );
+    col().w_full().gap(12.0).child(ceilings).child(queue)
 }
 
 /// A slider with the cap it stops at beside its end.

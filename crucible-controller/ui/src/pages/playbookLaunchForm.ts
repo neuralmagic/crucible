@@ -610,6 +610,12 @@ export function validateMaxTime(value: string, cap: string | null): string | nul
   return null;
 }
 
+/// The queue limit takes the same grammar as `max_time`, and no cap: blank waits as long as it takes.
+export function validateMaxQueue(value: string): string | null {
+  if (value.trim() === '') return null;
+  return parseMaxTime(value) === null ? 'max_queue takes a duration like 30m or 6h, or stays blank' : null;
+}
+
 /// What the form fires: one launch now, or a schedule that fires it repeatedly. The values and
 /// ceilings are the same document either way.
 export type LaunchMode = 'now' | 'schedule';
@@ -678,6 +684,8 @@ export function browserTimeZone(): string {
 
 /// A launch's frozen authorization, as form state.
 export interface RunSnapshot extends LaunchBounds {
+  /// Blank when the launch waited as long as it took.
+  maxQueue: string;
   values: Record<string, string>;
   agent: AgentPick;
 }

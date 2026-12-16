@@ -3123,6 +3123,7 @@ mod tests {
                 bounds: &crate::model::LaunchBounds {
                     max_cost: 1.0,
                     max_time: max_time.clone(),
+                    max_queue: None,
                 },
                 advance_dedupe: false,
                 dedupe_schedule: None,

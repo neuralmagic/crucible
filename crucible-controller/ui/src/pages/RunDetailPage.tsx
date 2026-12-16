@@ -65,6 +65,7 @@ import {
   type Candidate,
   type DecisionTone,
   type DiffFile,
+  queuedLabel,
   transportLossLabel,
 } from './runReport';
 import { runStatusColor } from './runStatus';
@@ -250,6 +251,11 @@ export function RunDetailPage() {
                 )}
                 {run.repo && <span>{run.repo}</span>}
               </>
+            )}
+            {queuedLabel(run.queued_secs, run.waiting_for_admission) && (
+              <span title="Time waiting for Kueue to admit the run's workloads; it does not count against max_time">
+                {queuedLabel(run.queued_secs, run.waiting_for_admission)}
+              </span>
             )}
             {run.dispatch === 'local' && <span>ran locally</span>}
             {run.dispatch !== 'local' && run.cluster !== 'hub' && (

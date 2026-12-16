@@ -47,6 +47,7 @@ import {
   runSnapshot,
   scheduleBody,
   validateCronExpr,
+  validateMaxQueue,
   validateMaxTime,
   validateParam,
   type LaunchMode,
@@ -112,6 +113,8 @@ export function PlaybookLaunchPage() {
   const [fieldErrors, setFieldErrors] = useState<ReadonlyMap<string, string>>(new Map());
   const [maxCost, setMaxCost] = useState(DEFAULT_MAX_COST);
   const [maxTime, setMaxTime] = useState(DEFAULT_MAX_TIME);
+  // Blank waits as long as admission takes, which is what the body omits the field for.
+  const [maxQueue, setMaxQueue] = useState('');
   // Blank means "the controller's default", which is what the body omits the field for.
   const [dispatchTarget, setDispatchTarget] = useState('');
   const [agent, setAgent] = useState<AgentPick>(NO_AGENT_PICK);
@@ -136,6 +139,7 @@ export function PlaybookLaunchPage() {
     if (snapshot === null) return;
     setMaxCost(clampCeiling(snapshot.maxCost, costCap));
     setMaxTime(snapshot.maxTime);
+    setMaxQueue(snapshot.maxQueue);
     setAgent(snapshot.agent);
   }, [parsed, snapshot, awaitingSnapshot, costCap]);
 
@@ -213,6 +217,8 @@ export function PlaybookLaunchPage() {
     if (maxCost <= 0) next.set('max_cost', 'max_cost must be a positive number of USD');
     const time = validateMaxTime(maxTime, timeCap);
     if (time !== null) next.set('max_time', time);
+    const queue = validateMaxQueue(maxQueue);
+    if (queue !== null) next.set('max_queue', queue);
     setCeilingErrors(next);
     return next.size === 0;
   };
@@ -233,6 +239,7 @@ export function PlaybookLaunchPage() {
       ...specs.map((s) => s.name),
       'max_cost',
       'max_time',
+      'max_queue',
       'cron_expr',
       'tz',
     ]);
@@ -240,7 +247,7 @@ export function PlaybookLaunchPage() {
     const ceilings = new Map<string, string>();
     const cron = new Map<string, string>();
     for (const [field, message] of rejection.fieldErrors) {
-      if (field === 'max_cost' || field === 'max_time') ceilings.set(field, message);
+      if (field === 'max_cost' || field === 'max_time' || field === 'max_queue') ceilings.set(field, message);
       else if (field === 'cron_expr' || field === 'tz') cron.set(field, message);
       else params.set(field, message);
     }
@@ -287,7 +294,7 @@ export function PlaybookLaunchPage() {
         body: launchBody(
           specs,
           values,
-          { maxCost, maxTime, schemaDigest: pack?.schema_digest ?? '', dispatchTarget, agent }
+          { maxCost, maxTime, maxQueue, schemaDigest: pack?.schema_digest ?? '', dispatchTarget, agent }
         ),
       });
       void navigate(`/issues/${encodeURIComponent(ack.key)}`);
@@ -305,10 +312,15 @@ export function PlaybookLaunchPage() {
       setCeilingErrors(new Map([['max_time', time]]));
       return;
     }
+    const queue = validateMaxQueue(maxQueue);
+    if (queue !== null) {
+      setCeilingErrors(new Map([['max_queue', queue]]));
+      return;
+    }
     try {
       const ack = await launch.mutateAsync({
         params: { path: { id } },
-        body: refreshBody({ maxCost, maxTime, schemaDigest: pack?.schema_digest ?? '', dispatchTarget, agent }),
+        body: refreshBody({ maxCost, maxTime, maxQueue, schemaDigest: pack?.schema_digest ?? '', dispatchTarget, agent }),
       });
       void navigate(`/issues/${encodeURIComponent(ack.key)}`);
     } catch (err: unknown) {
@@ -334,7 +346,7 @@ export function PlaybookLaunchPage() {
         body: scheduleBody(
           specs,
           values,
-          { maxCost, maxTime, schemaDigest: pack?.schema_digest ?? '', dispatchTarget, agent },
+          { maxCost, maxTime, maxQueue, schemaDigest: pack?.schema_digest ?? '', dispatchTarget, agent },
           recurrence
         ),
       });
@@ -479,6 +491,22 @@ export function PlaybookLaunchPage() {
               }}
               error={ceilingErrors.get('max_time') ?? null}
               hint={`Wall clock: 90s, 30m, 2h${timeCap === null ? '' : `. Capped at ${timeCap}.`}`}
+            />
+            <TextField
+              id="launch-max-queue"
+              label="Max queue"
+              mono
+              value={maxQueue}
+              placeholder="no limit"
+              onChange={(next) => {
+                setMaxQueue(next);
+                setCeilingErrors(new Map());
+              }}
+              onBlur={() => {
+                checkCeilings();
+              }}
+              error={ceilingErrors.get('max_queue') ?? null}
+              hint="How long it may wait for cluster capacity, which does not count against max time. Blank waits as long as it takes."
             />
           </FormGrid>
         </SectionBody>

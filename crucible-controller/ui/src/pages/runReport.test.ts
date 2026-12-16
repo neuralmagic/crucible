@@ -7,6 +7,7 @@ import {
   isBaseline,
   parseUnifiedDiff,
   runCreatedFromId,
+  queuedLabel,
   transportLossLabel,
   type Candidate,
 } from './runReport';
@@ -111,5 +112,14 @@ describe('transportLossLabel', () => {
     expect(transportLossLabel(undefined)).toBeNull();
     expect(transportLossLabel(1)).toBe('1 task lost to transport');
     expect(transportLossLabel(3)).toBe('3 tasks lost to transport');
+  });
+});
+
+describe('queuedLabel', () => {
+  it('is null for a run that never waited and says when it still waits', () => {
+    expect(queuedLabel(null, false)).toBeNull();
+    expect(queuedLabel(0, false)).toBeNull();
+    expect(queuedLabel(720, false)).toBe('queued 12m 0s for GPUs');
+    expect(queuedLabel(720, true)).toBe('waiting for GPUs, queued 12m 0s');
   });
 });

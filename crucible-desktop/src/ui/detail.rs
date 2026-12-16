@@ -105,7 +105,7 @@ fn live_pane<'a>(
         cap: launch.cap,
         tasks: detail.map_or(&[], |detail| &detail.fold.tasks),
         time: format!("at {}", launch.created),
-        time_note: Some(cap_note(&launch.max_time)),
+        time_note: Some(cap_note(&launch.max_time, launch.max_queue.as_deref())),
         meta: Some(live_meta(&launch.origin, launch.runs, &launch.landed_at)),
         streaming: detail.is_some_and(|detail| detail.streaming),
         problem: detail.and_then(|detail| detail.error.clone()).or_else(|| {
@@ -208,11 +208,15 @@ fn live_empty(launch: &LivePlaybook, detail: Option<&LiveDetail>) -> (&'static s
     )
 }
 
-fn cap_note(max_time: &str) -> String {
-    if max_time.is_empty() {
+fn cap_note(max_time: &str, max_queue: Option<&str>) -> String {
+    let cap = if max_time.is_empty() {
         "no cap".to_string()
     } else {
         format!("{max_time} cap")
+    };
+    match max_queue {
+        Some(queue) => format!("{cap} · queue ≤ {queue}"),
+        None => cap,
     }
 }
 

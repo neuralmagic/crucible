@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT playbook, params, schema_digest, max_cost, max_time, created_by, launcher_groups, created_at, draft_version, exposure, rerun_of, rerun_from, variant FROM playbook_launches WHERE key = $1",
+  "query": "SELECT playbook, params, schema_digest, max_cost, max_time, max_queue, created_by, launcher_groups, created_at, draft_version, exposure, rerun_of, rerun_from, variant FROM playbook_launches WHERE key = $1",
   "describe": {
     "columns": [
       {
@@ -60,6 +60,17 @@
       },
       {
         "ordinal": 5,
+        "name": "max_queue",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "playbook_launches",
+            "name": "max_queue"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
         "name": "created_by",
         "type_info": "Text",
         "origin": {
@@ -70,7 +81,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "launcher_groups",
         "type_info": "Jsonb",
         "origin": {
@@ -81,7 +92,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "created_at",
         "type_info": "Text",
         "origin": {
@@ -92,7 +103,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "draft_version",
         "type_info": "Int8",
         "origin": {
@@ -103,7 +114,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "exposure",
         "type_info": "Jsonb",
         "origin": {
@@ -114,7 +125,7 @@
         }
       },
       {
-        "ordinal": 10,
+        "ordinal": 11,
         "name": "rerun_of",
         "type_info": "Text",
         "origin": {
@@ -125,7 +136,7 @@
         }
       },
       {
-        "ordinal": 11,
+        "ordinal": 12,
         "name": "rerun_from",
         "type_info": "Jsonb",
         "origin": {
@@ -136,7 +147,7 @@
         }
       },
       {
-        "ordinal": 12,
+        "ordinal": 13,
         "name": "variant",
         "type_info": "Text",
         "origin": {
@@ -160,6 +171,7 @@
       false,
       true,
       true,
+      true,
       false,
       true,
       true,
@@ -168,5 +180,5 @@
       true
     ]
   },
-  "hash": "1492180e168511a75b21d8513fccea88c8c5d406802e9f21bbeb6b45ca71ca88"
+  "hash": "339ee1b72fb4c7715aad545b811a1ddadf4a964256f12caf4e7e6a5972c9a940"
 }

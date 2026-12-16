@@ -4,7 +4,7 @@ use k8s_openapi::NamespaceResourceScope;
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{ConfigMap, Pod, PodStatus, Secret, Service};
 use k8s_openapi::api::networking::v1::NetworkPolicy;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// The production cluster boundary: create/watch/logs/delete a work pod over the kube API,
@@ -314,6 +314,24 @@ impl PodDispatcher for KubePodDispatcher {
             }
         }
         Ok(discovery.runs)
+    }
+
+    async fn kueue_run_waits(
+        &self,
+        cluster: &str,
+        namespace: &str,
+    ) -> Result<BTreeMap<String, Vec<crucible_kueue::queue::Wait>>> {
+        let client = self
+            .clusters
+            .client(cluster)
+            .await
+            .context("connecting to the cluster to read Kueue workloads' waits")?;
+        let version = crucible_kueue::kueue::KueueVersion::discover(&client)
+            .await
+            .context("discovering the cluster's Kueue API version")?;
+        Ok(crucible_kueue::queue::RunWaits::default()
+            .of(&client, version, namespace)
+            .await?)
     }
 
     async fn delete_kueue_environments(

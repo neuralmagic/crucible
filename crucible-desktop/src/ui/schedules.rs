@@ -104,6 +104,9 @@ fn schedule_row(schedule: &crux::dto::Schedule, app: &App, now: i64, p: &Paint) 
     if !schedule.bounds.max_time.is_empty() {
         when.push(schedule.bounds.max_time.clone());
     }
+    if let Some(queue) = &schedule.bounds.max_queue {
+        when.push(format!("queue ≤ {queue}"));
+    }
     if let Some(owner) = &schedule.owner_principal {
         when.push(owner.clone());
     }

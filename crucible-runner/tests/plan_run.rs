@@ -444,7 +444,9 @@ fn the_run_uploads_its_record_under_its_own_token() {
             headers.contains("authorization: bearer crr_run_1_secret"),
             "{line}: {headers}"
         );
-        assert!(*bytes > 0, "{line} carried no body");
+        if line.starts_with("PUT ") {
+            assert!(*bytes > 0, "{line} carried no body");
+        }
     }
     assert!(
         !dir.path()

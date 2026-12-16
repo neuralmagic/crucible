@@ -157,6 +157,9 @@ pub enum ParkReason {
         deadline_secs: u64,
         last_observation: Option<String>,
     },
+    /// The run's workloads waited longer than its launch's `max_queue` for Kueue to admit them,
+    /// so the controller deleted its pod.
+    QueueWaitExceeded { run_id: String, max_queue: String },
     /// Session bytes were present, but did not contain a valid terminal shutdown event.
     TerminalSessionInvalid { run_id: String, detail: String },
     /// The run's own shutdown reported `outcome: "error"`; `engine_reason` rides verbatim (opaque
@@ -275,6 +278,10 @@ impl std::fmt::Display for ParkReason {
                     .as_deref()
                     .map(|detail| format!(" (last observed: {detail})"))
                     .unwrap_or_default()
+            ),
+            Self::QueueWaitExceeded { run_id, max_queue } => write!(
+                f,
+                "run {run_id} waited longer than max_queue {max_queue} for GPUs and was stopped"
             ),
             Self::TerminalSessionInvalid { run_id, detail } => {
                 write!(
@@ -514,12 +521,16 @@ impl MaxTime {
     /// Parse a duration string, mirroring the engine's grammar. `Err` carries the launcher-facing
     /// message.
     pub fn parse(raw: &str) -> Result<Self, String> {
+        Self::parse_as("max_time", raw)
+    }
+
+    fn parse_as(field: &str, raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         let split = trimmed
             .find(|c: char| c.is_ascii_alphabetic())
             .unwrap_or(trimmed.len());
         let (digits, unit) = trimmed.split_at(split);
-        let bad = || format!("max_time {raw:?} is not a duration (try `90s`, `30m`, `2h`)");
+        let bad = || format!("{field} {raw:?} is not a duration (try `90s`, `30m`, `2h`)");
         let n: u64 = digits.parse().map_err(|_| bad())?;
         let per_unit = match unit {
             "" | "s" | "sec" => 1,
@@ -529,7 +540,7 @@ impl MaxTime {
         };
         let secs = n.checked_mul(per_unit).ok_or_else(bad)?;
         if secs == 0 {
-            return Err("max_time must be greater than zero".to_string());
+            return Err(format!("{field} must be greater than zero"));
         }
         Ok(MaxTime {
             raw: trimmed.to_string(),
@@ -566,11 +577,38 @@ impl std::fmt::Display for MaxTime {
     }
 }
 
+/// How long one playbook run may wait for Kueue to admit its workloads, in [`MaxTime`]'s
+/// grammar. A launch without one waits for as long as it takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaxQueue(MaxTime);
+
+impl MaxQueue {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        MaxTime::parse_as("max_queue", raw).map(MaxQueue)
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub fn secs(&self) -> u64 {
+        self.0.secs()
+    }
+}
+
+impl std::fmt::Display for MaxQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Validated ceilings for one playbook run.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LaunchBounds {
     pub max_cost: f64,
     pub max_time: MaxTime,
+    /// How long the run may wait for Kueue to admit its workloads; `None` waits indefinitely.
+    pub max_queue: Option<MaxQueue>,
 }
 
 #[derive(
@@ -580,6 +618,8 @@ pub struct LaunchBoundsWire {
     #[serde(deserialize_with = "de_f64")]
     pub max_cost: f64,
     pub max_time: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_queue: Option<String>,
 }
 
 fn de_f64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
@@ -594,6 +634,7 @@ impl From<&LaunchBounds> for LaunchBoundsWire {
         Self {
             max_cost: bounds.max_cost,
             max_time: bounds.max_time.as_str().to_string(),
+            max_queue: bounds.max_queue.as_ref().map(|q| q.as_str().to_string()),
         }
     }
 }

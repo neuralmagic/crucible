@@ -1616,6 +1616,9 @@ pub fn launched(ack: &dto::LaunchAck, run_url: &str) -> String {
         format_args!("${:.2}", ack.bounds.max_cost),
         ack.bounds.max_time
     );
+    if let Some(max_queue) = &ack.bounds.max_queue {
+        out.push_str(&format!("  queue ≤ {max_queue}\n"));
+    }
     if let Some(actor) = &ack.actor {
         out.push_str(&format!("  as {actor}\n"));
     }
@@ -2068,12 +2071,13 @@ mod tests {
         let ack: dto::LaunchAck = serde_json::from_str(
             r#"{"key":"pb-9","playbook":"report","max_cost":10.0,"max_time":"30m",
                 "actor":"alice","dispatch_target":"wharf","provider":"plat-openai",
-                "model":"gpt-5.6-luna"}"#,
+                "model":"gpt-5.6-luna","max_queue":"6h"}"#,
         )
         .expect("wire shape");
         let out = launched(&ack, "https://crucible.example.com/playbook-runs/pb-9");
         assert!(out.contains("launched report as pb-9"), "{out}");
         assert!(out.contains("$10.00 / 30m"), "{out}");
+        assert!(out.contains("queue ≤ 6h"), "{out}");
         assert!(out.contains("dispatching to wharf"), "{out}");
         assert!(out.contains("agent plat-openai · gpt-5.6-luna"), "{out}");
         assert!(
@@ -2117,6 +2121,10 @@ mod tests {
         .expect("wire shape");
         let out = launched(&ack, "https://crucible.example.com/playbook-runs/pb-9");
         assert!(out.contains("exposure (none stored)"), "{out}");
+        assert!(
+            !out.contains("queue"),
+            "an unbounded wait prints nothing: {out}"
+        );
         assert!(out.contains("outputs undeclared"), "{out}");
     }
 

@@ -143,20 +143,29 @@ pub fn render(profile: &DeployProfile, opts: &RenderOpts, target: &KueueTarget) 
     if !profile.cluster.sandbox_readers.is_empty() {
         for namespace in &cfg.workload_namespaces {
             let name = "crucible-kueue-workloads-reaper";
-            let role = rbac::Role {
-                metadata: meta(name, Some(namespace.as_str())),
-                rules: Some(
-                    SERVED_KINDS
-                        .iter()
-                        .map(|(group, plural)| rbac::PolicyRule {
-                            api_groups: Some(vec![(*group).into()]),
-                            resources: Some(vec![(*plural).into()]),
-                            verbs: vec!["get".into(), "list".into(), "delete".into()],
-                            ..Default::default()
-                        })
-                        .collect(),
-                ),
-            };
+            let role =
+                rbac::Role {
+                    metadata: meta(name, Some(namespace.as_str())),
+                    rules: Some(
+                        SERVED_KINDS
+                            .iter()
+                            .map(|(group, plural)| rbac::PolicyRule {
+                                api_groups: Some(vec![(*group).into()]),
+                                resources: Some(vec![(*plural).into()]),
+                                verbs: vec!["get".into(), "list".into(), "delete".into()],
+                                ..Default::default()
+                            })
+                            .chain(QUEUE_READS.iter().map(|(group, plural, verbs)| {
+                                rbac::PolicyRule {
+                                    api_groups: Some(vec![(*group).into()]),
+                                    resources: Some(vec![(*plural).into()]),
+                                    verbs: verbs.iter().map(|v| (*v).into()).collect(),
+                                    ..Default::default()
+                                }
+                            }))
+                            .collect(),
+                    ),
+                };
             let binding = rbac::RoleBinding {
                 metadata: meta(name, Some(namespace.as_str())),
                 role_ref: rbac::RoleRef {
@@ -181,6 +190,29 @@ pub fn render(profile: &DeployProfile, opts: &RenderOpts, target: &KueueTarget) 
             push("workload reaper Role", yaml(&role))?;
             push("workload reaper RoleBinding", yaml(&binding))?;
         }
+        let readers = profile
+            .cluster
+            .sandbox_readers
+            .iter()
+            .map(|sa| rbac::Subject {
+                kind: "ServiceAccount".into(),
+                name: sa.name.to_string(),
+                namespace: Some(sa.namespace.to_string()),
+                ..Default::default()
+            })
+            .collect();
+        let role = rbac::ClusterRole {
+            metadata: meta(QUEUE_READER, None),
+            rules: Some(vec![rule(&[KUEUE_GROUP], &["workloads"], &["get", "list"])]),
+            ..Default::default()
+        };
+        let binding = rbac::ClusterRoleBinding {
+            metadata: meta(QUEUE_READER, None),
+            role_ref: role_ref("ClusterRole", QUEUE_READER),
+            subjects: Some(readers),
+        };
+        push("queue reader ClusterRole", yaml(&role))?;
+        push("queue reader ClusterRoleBinding", yaml(&binding))?;
     }
     if cfg.run_pull_secrets {
         let writers = &profile.cluster.sandbox_readers;
@@ -782,6 +814,17 @@ const SERVED_KINDS: &[(&str, &str)] = &[
     ("serving.kserve.io", "llminferenceservices"),
 ];
 
+/// What the controller reads in each workload namespace to count a run's time queued: the pods
+/// that own some of its Workloads, and the environments whose backing namespaces hold others.
+const QUEUE_READS: &[(&str, &str, &[&str])] = &[
+    ("", "pods", &["list"]),
+    (ENVIRONMENT_GROUP, ENVIRONMENTS, &["list"]),
+];
+
+/// The controller's read of Kueue Workloads in every namespace: an environment's backing
+/// namespace is created with it, so no namespaced grant can name it ahead of time.
+const QUEUE_READER: &str = "crucible-kueue-queue-reader";
+
 const CALLER_KIND_VERBS: &[&str] = &["create", "get", "list", "patch", "update", "delete"];
 
 /// The caller role bound to Group `crucible:runs` in `namespace`.
@@ -906,8 +949,10 @@ mod tests {
                     let rules = grant["rules"].as_array().unwrap();
                     assert_eq!(
                         rules.len(),
-                        crucible_kueue::manifest::WorkloadKind::ALL.len()
+                        crucible_kueue::manifest::WorkloadKind::ALL.len() + 2
                     );
+                    assert!(rules.contains(&serde_json::json!({"apiGroups": ["llm.redhat.com"], "resources": ["llmworkloadenvironments"], "verbs": ["list"]})));
+                    assert!(rules.contains(&serde_json::json!({"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]})));
                     for kind in crucible_kueue::manifest::WorkloadKind::ALL {
                         let resource = kind.api_resource();
                         let (group, plural) = (resource.group, resource.plural);
@@ -921,6 +966,24 @@ mod tests {
                 }
             }
         }
+        let reader = find(&rendered, "ClusterRole", "crucible-kueue-queue-reader");
+        assert_eq!(
+            reader["rules"],
+            serde_json::json!([{"apiGroups": ["kueue.x-k8s.io"], "resources": ["workloads"], "verbs": ["get", "list"]}])
+        );
+        assert_eq!(
+            find(
+                &rendered,
+                "ClusterRoleBinding",
+                "crucible-kueue-queue-reader"
+            )["subjects"],
+            serde_json::json!([{"kind":"ServiceAccount", "name":"controller", "namespace":"crucible"}])
+        );
+        assert!(
+            !docs(PROFILE)
+                .iter()
+                .any(|d| d["metadata"]["name"] == "crucible-kueue-queue-reader")
+        );
         assert!(
             render(
                 &profile(&configured),

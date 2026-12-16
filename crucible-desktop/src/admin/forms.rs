@@ -95,6 +95,7 @@ impl ScheduleForm {
         params: &serde_json::Value,
         max_cost: f64,
         max_time: &str,
+        max_queue: Option<&str>,
         digest: Option<&str>,
     ) -> Result<serde_json::Value, String> {
         if target.branch().is_some_and(|branch| branch != "main") {
@@ -129,6 +130,7 @@ impl ScheduleForm {
             ("params", serde_json::Value::Object(params)),
             ("max_cost", serde_json::json!(max_cost)),
             ("max_time", serde_json::json!(max_time)),
+            ("max_queue", serde_json::json!(max_queue)),
             ("cron_expr", serde_json::json!(cron.join(" "))),
             ("tz", serde_json::json!(tz)),
         ];
@@ -264,7 +266,14 @@ mod tests {
             id: "hello-world".to_string(),
             branch: "feature/reporting".to_string(),
         };
-        let refusal = form.body(&target, &serde_json::json!({}), 1.0, "30m", Some("digest"));
+        let refusal = form.body(
+            &target,
+            &serde_json::json!({}),
+            1.0,
+            "30m",
+            None,
+            Some("digest"),
+        );
         assert_eq!(
             refusal,
             Err(
@@ -277,6 +286,7 @@ mod tests {
                 &serde_json::json!({}),
                 1.0,
                 "30m",
+                None,
                 Some("digest")
             )
             .is_ok()

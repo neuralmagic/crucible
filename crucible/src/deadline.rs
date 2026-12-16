@@ -24,12 +24,68 @@ pub enum Bound {
     },
 }
 
-/// The run's wall-clock ceiling as the instant it falls.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How long a report that a workload is still waiting keeps counting after it was taken, so a
+/// controller that stops answering cannot hold the ceiling off for good.
+const WAITING_COUNTS_FOR: Duration = Duration::from_secs(120);
+
+/// The time a run has spent waiting for a scheduler to admit its workloads, as last reported.
+/// The run's wall-clock ceiling does not count it. Clones share one report.
+#[derive(Clone, Default)]
+pub struct QueuedTime(Arc<Mutex<Option<QueueReport>>>);
+
+#[derive(Clone, Copy)]
+struct QueueReport {
+    total: Duration,
+    waiting: bool,
+    taken: Instant,
+}
+
+impl QueuedTime {
+    /// Record the run's queued time `total` as of now, and whether a workload is still waiting.
+    pub fn report(&self, total: Duration, waiting: bool) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(QueueReport {
+            total,
+            waiting,
+            taken: Instant::now(),
+        });
+    }
+
+    /// The queued time as of now: the last report, plus the time since it while a workload was
+    /// still waiting.
+    pub fn total(&self) -> Duration {
+        match *self.0.lock().unwrap_or_else(PoisonError::into_inner) {
+            None => Duration::ZERO,
+            Some(report) if report.waiting => report
+                .total
+                .saturating_add(report.taken.elapsed().min(WAITING_COUNTS_FOR)),
+            Some(report) => report.total,
+        }
+    }
+}
+
+impl PartialEq for QueuedTime {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for QueuedTime {}
+
+impl std::fmt::Debug for QueuedTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("QueuedTime").field(&self.total()).finish()
+    }
+}
+
+/// The run's wall-clock ceiling. It counts active time only: the instant it falls moves later by
+/// whatever time the run spends queued.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunCeiling {
-    pub ends: Instant,
     pub ceiling: Duration,
     pub grace: Option<Duration>,
+    took_over: Instant,
+    spent: Duration,
+    queued: Option<QueuedTime>,
 }
 
 impl RunCeiling {
@@ -40,31 +96,81 @@ impl RunCeiling {
     /// The ceiling of a run that had already been going for `elapsed` when this process took it
     /// over at `at`.
     pub fn after(at: Instant, ceiling: Duration, elapsed: Duration) -> Option<Self> {
+        at.checked_add(ceiling.saturating_sub(elapsed))?;
         Some(RunCeiling {
-            ends: at.checked_add(ceiling.saturating_sub(elapsed))?,
             ceiling,
             grace: None,
+            took_over: at,
+            spent: elapsed,
+            queued: None,
         })
+    }
+
+    /// The same ceiling, falling later by `queued`, which counts the whole run's queued time,
+    /// before this process took it over too.
+    pub fn excluding(self, queued: QueuedTime) -> Self {
+        RunCeiling {
+            queued: Some(queued),
+            ..self
+        }
     }
 
     pub fn graced(self, grace: Duration) -> Option<Self> {
-        Some(RunCeiling {
-            ends: self.ends.checked_add(grace)?,
+        let graced = RunCeiling {
             grace: Some(grace),
             ..self
-        })
+        };
+        graced.falls()?;
+        Some(graced)
+    }
+
+    fn falls(&self) -> Option<Instant> {
+        let queued = self
+            .queued
+            .as_ref()
+            .map_or(Duration::ZERO, QueuedTime::total);
+        let allowed = self
+            .ceiling
+            .saturating_add(self.grace.unwrap_or_default())
+            .saturating_add(queued);
+        self.took_over
+            .checked_add(allowed.saturating_sub(self.spent))
+    }
+
+    /// The instant the ceiling falls, as of now. One that overflows falls at once.
+    pub fn ends(&self) -> Instant {
+        self.falls().unwrap_or(self.took_over)
     }
 
     pub fn reached(&self) -> bool {
-        Instant::now() >= self.ends
+        Instant::now() >= self.ends()
+    }
+
+    fn bound(&self) -> Bound {
+        match self.grace {
+            Some(grace) => Bound::Grace {
+                ceiling: self.ceiling,
+                grace,
+            },
+            None => Bound::Run(self.ceiling),
+        }
     }
 }
 
-/// The instant one attempt must be over by, and the limit that put it there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Deadline {
-    pub at: Instant,
-    pub bound: Bound,
+/// The instant one attempt must be over by, and the limit that puts it there. The run's ceiling
+/// moves later while the run is queued, so both are read as of now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Deadline {
+    Task {
+        at: Instant,
+        limit: TaskTimeout,
+    },
+    Run(RunCeiling),
+    Earlier {
+        at: Instant,
+        limit: TaskTimeout,
+        run: RunCeiling,
+    },
 }
 
 impl Deadline {
@@ -74,32 +180,51 @@ impl Deadline {
         timeout: Option<TaskTimeout>,
         run: Option<RunCeiling>,
     ) -> Option<Deadline> {
-        let own = timeout.and_then(|t| {
-            Some(Deadline {
-                at: now.checked_add(t.get())?,
-                bound: Bound::Task(t),
-            })
-        });
-        let run = run.map(|r| Deadline {
-            at: r.ends,
-            bound: match r.grace {
-                Some(grace) => Bound::Grace {
-                    ceiling: r.ceiling,
-                    grace,
-                },
-                None => Bound::Run(r.ceiling),
-            },
-        });
+        let own = timeout.and_then(|limit| Some((now.checked_add(limit.get())?, limit)));
         match (own, run) {
-            (Some(own), Some(run)) if own.at < run.at => Some(own),
-            (_, Some(run)) => Some(run),
-            (own, None) => own,
+            (Some((at, limit)), Some(run)) => Some(Deadline::Earlier { at, limit, run }),
+            (Some((at, limit)), None) => Some(Deadline::Task { at, limit }),
+            (None, Some(run)) => Some(Deadline::Run(run)),
+            (None, None) => None,
+        }
+    }
+
+    /// A deadline `limit` from `now` that nothing moves.
+    pub fn fixed(now: Instant, limit: Duration) -> Option<Deadline> {
+        RunCeiling::starting(now, limit).map(Deadline::Run)
+    }
+
+    pub fn at(&self) -> Instant {
+        self.current().0
+    }
+
+    /// The instant, when nothing can move it later.
+    pub fn fixed_at(&self) -> Option<Instant> {
+        let moves = |run: &RunCeiling| run.queued.is_some();
+        match self {
+            Deadline::Run(run) | Deadline::Earlier { run, .. } if moves(run) => None,
+            _ => Some(self.at()),
+        }
+    }
+
+    pub fn bound(&self) -> Bound {
+        self.current().1
+    }
+
+    fn current(&self) -> (Instant, Bound) {
+        match self {
+            Deadline::Task { at, limit } => (*at, Bound::Task(*limit)),
+            Deadline::Run(run) => (run.ends(), run.bound()),
+            Deadline::Earlier { at, limit, run } => match run.ends() {
+                ends if *at < ends => (*at, Bound::Task(*limit)),
+                ends => (ends, run.bound()),
+            },
         }
     }
 
     /// The note an attempt killed at this deadline settles with.
     pub fn note(&self) -> String {
-        match self.bound {
+        match self.bound() {
             Bound::Task(limit) => format!("timed out: the task ran past its {limit} limit"),
             Bound::Run(ceiling) => format!(
                 "timed out: the run reached its {} wall-clock ceiling",
@@ -201,7 +326,7 @@ impl Supervised {
             });
         };
         track(Live::Group(pid));
-        let watchdog = match Watchdog::arm(pid, deadline.at) {
+        let watchdog = match Watchdog::arm(pid, deadline.clone()) {
             Ok(watchdog) => watchdog,
             Err(e) => {
                 let mut unwatched = Supervised {
@@ -256,7 +381,7 @@ impl Supervised {
     }
 
     fn reap_inner(&mut self, fired: bool) -> io::Result<Reaped> {
-        let (Some(deadline), Some(Live::Group(pgid))) = (self.deadline, self.live) else {
+        let (Some(deadline), Some(Live::Group(pgid))) = (self.deadline.clone(), self.live) else {
             return Ok(Reaped {
                 status: self.child.wait()?,
                 killed_at: None,
@@ -268,12 +393,13 @@ impl Supervised {
                 break status;
             }
             let now = Instant::now();
-            if now >= deadline.at {
+            let at = deadline.at();
+            if now >= at {
                 kill_group(pgid);
                 killed = true;
                 break self.child.wait()?;
             }
-            std::thread::sleep((deadline.at - now).min(REAP_POLL));
+            std::thread::sleep((at - now).min(REAP_POLL));
         };
         Ok(Reaped {
             status,
@@ -290,7 +416,7 @@ struct Watchdog {
 }
 
 impl Watchdog {
-    fn arm(pgid: i32, at: Instant) -> io::Result<Self> {
+    fn arm(pgid: i32, deadline: Deadline) -> io::Result<Self> {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let watched = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
@@ -303,6 +429,7 @@ impl Watchdog {
                         return false;
                     }
                     let now = Instant::now();
+                    let at = deadline.at();
                     if now >= at {
                         kill_group(pgid);
                         return true;
@@ -342,7 +469,7 @@ impl Drop for Watchdog {
 
 #[cfg(test)]
 mod tests {
-    use crate::deadline::{Bound, Deadline, LIVE, Live, RunCeiling, Supervised};
+    use crate::deadline::{Bound, Deadline, LIVE, Live, QueuedTime, RunCeiling, Supervised};
     use crate::duration::TaskTimeout;
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -363,19 +490,19 @@ mod tests {
         let long_run = RunCeiling::starting(now, Duration::from_secs(3600));
         let short_run = RunCeiling::starting(now, Duration::from_secs(30));
 
-        let own = Deadline::for_attempt(now, Some(timeout("90s")), long_run).unwrap();
-        assert_eq!(own.bound, Bound::Task(timeout("90s")));
-        assert_eq!(own.at, now + Duration::from_secs(90));
+        let own = Deadline::for_attempt(now, Some(timeout("90s")), long_run.clone()).unwrap();
+        assert_eq!(own.bound(), Bound::Task(timeout("90s")));
+        assert_eq!(own.at(), now + Duration::from_secs(90));
 
         let run = Deadline::for_attempt(now, Some(timeout("90s")), short_run).unwrap();
-        assert_eq!(run.bound, Bound::Run(Duration::from_secs(30)));
-        assert_eq!(run.at, now + Duration::from_secs(30));
+        assert_eq!(run.bound(), Bound::Run(Duration::from_secs(30)));
+        assert_eq!(run.at(), now + Duration::from_secs(30));
 
         let undeclared = Deadline::for_attempt(now, None, long_run).unwrap();
-        assert_eq!(undeclared.bound, Bound::Run(Duration::from_secs(3600)));
+        assert_eq!(undeclared.bound(), Bound::Run(Duration::from_secs(3600)));
 
         let unbounded_run = Deadline::for_attempt(now, Some(timeout("90s")), None).unwrap();
-        assert_eq!(unbounded_run.bound, Bound::Task(timeout("90s")));
+        assert_eq!(unbounded_run.bound(), Bound::Task(timeout("90s")));
 
         assert_eq!(Deadline::for_attempt(now, None, None), None);
     }
@@ -386,10 +513,10 @@ mod tests {
         let resumed =
             RunCeiling::after(now, Duration::from_secs(90), Duration::from_secs(60)).unwrap();
         assert_eq!(resumed.ceiling, Duration::from_secs(90));
-        assert_eq!(resumed.ends, now + Duration::from_secs(30));
+        assert_eq!(resumed.ends(), now + Duration::from_secs(30));
         let spent =
             RunCeiling::after(now, Duration::from_secs(90), Duration::from_secs(120)).unwrap();
-        assert_eq!(spent.ends, now);
+        assert_eq!(spent.ends(), now);
         assert!(spent.reached());
         let note = Deadline::for_attempt(now, None, Some(resumed))
             .unwrap()
@@ -421,12 +548,12 @@ mod tests {
     fn a_graced_ceiling_ends_its_grace_later_and_names_both_limits() {
         let now = Instant::now();
         let run = RunCeiling::starting(now, Duration::from_secs(60)).unwrap();
-        let graced = run.graced(Duration::from_secs(30)).unwrap();
-        assert_eq!(graced.ends, now + Duration::from_secs(90));
+        let graced = run.clone().graced(Duration::from_secs(30)).unwrap();
+        assert_eq!(graced.ends(), now + Duration::from_secs(90));
         assert_eq!(graced.ceiling, Duration::from_secs(60));
-        let deadline = Deadline::for_attempt(now, None, Some(graced)).unwrap();
+        let deadline = Deadline::for_attempt(now, None, Some(graced.clone())).unwrap();
         assert_eq!(
-            deadline.bound,
+            deadline.bound(),
             Bound::Grace {
                 ceiling: Duration::from_secs(60),
                 grace: Duration::from_secs(30)
@@ -438,12 +565,16 @@ mod tests {
         );
         let own = Deadline::for_attempt(now, Some(timeout("70s")), Some(graced)).unwrap();
         assert_eq!(
-            own.bound,
+            own.bound(),
             Bound::Task(timeout("70s")),
             "a task limit still wins"
         );
-        let none = run.graced(Duration::ZERO).unwrap();
-        assert_eq!(none.ends, run.ends, "a zero grace ends with the ceiling");
+        let none = run.clone().graced(Duration::ZERO).unwrap();
+        assert_eq!(
+            none.ends(),
+            run.ends(),
+            "a zero grace ends with the ceiling"
+        );
     }
 
     /// The grandchild holds stdout open, so a kill that reached only the shell would leave the
@@ -457,7 +588,7 @@ mod tests {
             .arg("sleep 30 & echo $!; wait")
             .stdin(Stdio::null())
             .stdout(Stdio::piped());
-        let mut child = Supervised::spawn(&mut cmd, deadline).unwrap();
+        let mut child = Supervised::spawn(&mut cmd, deadline.clone()).unwrap();
         let mut out = String::new();
         child
             .child()
@@ -484,6 +615,34 @@ mod tests {
     }
 
     #[test]
+    fn time_the_run_spends_queued_moves_a_running_childs_deadline_later() {
+        let queued = QueuedTime::default();
+        let run = RunCeiling::starting(Instant::now(), Duration::from_millis(200))
+            .unwrap()
+            .excluding(queued.clone());
+        let deadline = Deadline::for_attempt(Instant::now(), None, Some(run));
+        let mut cmd = Command::new("sleep");
+        cmd.arg("1");
+        let child = Supervised::spawn(&mut cmd, deadline).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        queued.report(Duration::from_secs(5), false);
+        let reaped = child.wait().unwrap();
+        assert_eq!(reaped.killed_at, None);
+        assert!(reaped.status.success());
+    }
+
+    #[test]
+    fn a_report_that_a_workload_still_waits_keeps_counting_until_the_next() {
+        let queued = QueuedTime::default();
+        queued.report(Duration::from_secs(60), true);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(queued.total() >= Duration::from_millis(60_030));
+        queued.report(Duration::from_secs(61), false);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(queued.total(), Duration::from_secs(61));
+    }
+
+    #[test]
     fn a_child_that_finishes_in_time_is_not_killed() {
         let deadline = Deadline::for_attempt(Instant::now(), Some(timeout("30s")), None);
         let mut cmd = Command::new("sh");
@@ -505,7 +664,7 @@ mod tests {
         cmd.arg("-c")
             .arg("exec >&- 2>&-; sleep 30")
             .stdout(Stdio::piped());
-        let mut child = Supervised::spawn(&mut cmd, deadline).unwrap();
+        let mut child = Supervised::spawn(&mut cmd, deadline.clone()).unwrap();
         let mut out = String::new();
         let _ = child
             .child()

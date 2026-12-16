@@ -142,6 +142,21 @@ pub(crate) async fn get_run(
         crate::calls::store::children(state.db.pool(), &run_id),
     )?;
     let mut run = RunDto::from_parts(run, issue_key, repo, agent, transport_losses);
+    let queued = match run.status.as_str() {
+        "running" => {
+            crate::runs::queue::as_of(state.db.pool(), &run.run_id, jiff::Timestamp::now()).await?
+        }
+        _ => crate::runs::queue::recorded(state.db.pool(), &run.run_id)
+            .await?
+            .map(|q| crate::runs::queue::Queued {
+                waiting: false,
+                ..q
+            }),
+    };
+    if let Some(queued) = queued {
+        run.queued_secs = Some(queued.secs);
+        run.waiting_for_admission = queued.waiting;
+    }
     run.parent = parent.map(|p| RunParentDto {
         run: p.run,
         task: p.task,

@@ -175,7 +175,7 @@ pub(crate) fn adopted_label(rev: Option<&str>, tree: Option<&str>) -> String {
 /// it: `SELECT {COLUMNS}, s.cron_expr FROM playbook_standing_launches c JOIN playbook_schedules s
 /// USING (id)`.
 pub(crate) const COLUMNS: &str = "c.id, c.playbook, c.target_kind, c.adopted_repo, c.adopted_path, \
-    c.adopted_rev, c.adopted_tar_digest, c.adopted_tree_digest, c.adopted_variant, c.eligible_draft_version, c.params, c.schema_digest, c.max_cost, c.max_time, \
+    c.adopted_rev, c.adopted_tar_digest, c.adopted_tree_digest, c.adopted_variant, c.eligible_draft_version, c.params, c.schema_digest, c.max_cost, c.max_time, c.max_queue, \
     c.advance_dedupe, c.enabled, c.consecutive_failures, c.created_by, c.owner_principal, \
     c.owner_groups, c.dispatch_target, c.agent_provider, c.agent_model, c.created_at, \
     c.updated_at";
@@ -198,11 +198,12 @@ pub(crate) async fn insert(
             owner_groups, dispatch_target, agent_provider, agent_model,
             created_at, updated_at,
             adopted_repo, adopted_path, adopted_rev, adopted_tar_gz, adopted_tar_digest,
-            adopted_tar_bytes, adopted_params_schema, adopted_tree_digest, adopted_variant)
+            adopted_tar_bytes, adopted_params_schema, adopted_tree_digest, adopted_variant,
+            max_queue)
         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
                $15, $16, $17, $18, $18,
                p.repo, p.path, p.rev, p.tar_gz, p.tar_digest, p.tar_bytes, p.params_schema,
-               p.tree_digest, p.variant
+               p.tree_digest, p.variant, $19
         FROM (VALUES (1)) one
         LEFT JOIN playbooks p ON p.id = $3 AND $4 = 'adopted'
         "#,
@@ -225,6 +226,12 @@ pub(crate) async fn insert(
     .bind(new.agent_provider)
     .bind(new.agent_model)
     .bind(now)
+    .bind(
+        new.bounds
+            .max_queue
+            .as_ref()
+            .map(crate::model::MaxQueue::as_str),
+    )
     .execute(&mut **tx)
     .await
     .context("insert standing launch")?;
@@ -251,7 +258,7 @@ pub(crate) async fn replace(
             adopted_repo = p.repo, adopted_path = p.path, adopted_rev = p.rev,
             adopted_tar_gz = p.tar_gz, adopted_tar_digest = p.tar_digest,
             adopted_tar_bytes = p.tar_bytes, adopted_params_schema = p.params_schema,
-            adopted_tree_digest = p.tree_digest, adopted_variant = p.variant
+            adopted_tree_digest = p.tree_digest, adopted_variant = p.variant, max_queue = $18
         FROM (VALUES (1)) one
         LEFT JOIN playbooks p ON p.id = $2 AND $3 = 'adopted'
         WHERE c.id = $1
@@ -274,6 +281,12 @@ pub(crate) async fn replace(
     .bind(new.agent_provider)
     .bind(new.agent_model)
     .bind(now)
+    .bind(
+        new.bounds
+            .max_queue
+            .as_ref()
+            .map(crate::model::MaxQueue::as_str),
+    )
     .execute(&mut **tx)
     .await
     .context("replace standing launch")?;
@@ -447,9 +460,17 @@ pub(crate) async fn fire(
     }
     let max_time = MaxTime::parse(&core.bounds.max_time)
         .map_err(|e| format!("{noun} stored max_time: {e}"))?;
+    let max_queue = core
+        .bounds
+        .max_queue
+        .as_deref()
+        .map(crate::model::MaxQueue::parse)
+        .transpose()
+        .map_err(|e| format!("{noun} stored max_queue: {e}"))?;
     let bounds = crate::model::LaunchBounds {
         max_cost: core.bounds.max_cost,
         max_time,
+        max_queue,
     };
     let params = overlaid_params(core, schema, firing.overlay)?;
     let launch = NewPlaybookLaunch {
@@ -1289,6 +1310,14 @@ mod tests {
     }
 
     async fn standing_with(pool: &PgPool, params: serde_json::Value) {
+        standing_queued(pool, params, None).await;
+    }
+
+    async fn standing_queued(
+        pool: &PgPool,
+        params: serde_json::Value,
+        max_queue: Option<&crate::model::MaxQueue>,
+    ) {
         let max_time = MaxTime::parse("4h").expect("duration");
         let mut tx = pool.begin().await.expect("begin");
         standing::insert(
@@ -1306,6 +1335,7 @@ mod tests {
                 bounds: &crate::model::LaunchBounds {
                     max_cost: 25.0,
                     max_time: max_time.clone(),
+                    max_queue: max_queue.cloned(),
                 },
                 advance_dedupe: false,
                 enabled: true,
@@ -1383,6 +1413,23 @@ mod tests {
              param replaces the stored one"
         );
         assert!(trigger.failures().is_empty());
+    }
+
+    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+    async fn a_firing_launches_under_the_stored_max_queue(pool: PgPool) {
+        register(&pool).await;
+        let max_queue = crate::model::MaxQueue::parse("6h").expect("duration");
+        standing_queued(&pool, serde_json::json!({}), Some(&max_queue)).await;
+        let trigger = Scripted::new(Script::Take, serde_json::json!({"jira_key": "ACME-1"}));
+
+        let minted = run(&pool, &trigger).await;
+
+        assert_eq!(minted.len(), 1, "{:?}", trigger.failures());
+        let launch = crate::launches::store::get_playbook_launch(&pool, &minted[0])
+            .await
+            .expect("read")
+            .expect("launch row");
+        assert_eq!(launch.bounds.max_queue, Some(max_queue));
     }
 
     #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]

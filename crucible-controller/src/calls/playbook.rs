@@ -481,6 +481,7 @@ impl TargetBackend for PlaybookBackend {
         let bounds = crate::model::LaunchBoundsWire {
             max_cost,
             max_time: format!("{max_time}s"),
+            max_queue: None,
         };
         let params: BTreeMap<String, String> = spec
             .values

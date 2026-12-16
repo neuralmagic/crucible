@@ -235,6 +235,8 @@ pub struct Meta {
     pub labels: BTreeMap<String, String>,
     pub owner_references: Vec<OwnerRef>,
     pub creation_timestamp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deletion_timestamp: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

@@ -381,7 +381,7 @@ struct Cx<'a, D> {
 
 /// One attempt of one task: its number, its inputs, when it must be over by, what the run may
 /// still spend on it, and the lane it reports its spend through while it runs.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Job<'a> {
     pub attempt: u32,
     pub inputs: &'a BTreeMap<TaskName, Value>,

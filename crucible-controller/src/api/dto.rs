@@ -328,6 +328,11 @@ pub struct RunDto {
     pub capability_digest: Option<String>,
     /// True when the run launched on the unverified-image override rather than a match.
     pub image_override: bool,
+    /// Wall time the run spent with a workload waiting for Kueue to admit it, which does not
+    /// count against its `max_time`; null when nothing of it has been counted.
+    pub queued_secs: Option<u64>,
+    /// Whether a workload of the run was waiting for admission when last counted.
+    pub waiting_for_admission: bool,
     pub parent: Option<RunParentDto>,
     pub children: Vec<RunChildDto>,
 }
@@ -364,6 +369,8 @@ impl RunDto {
             dispatch: r.dispatch.as_str().to_string(),
             cluster: r.location.cluster,
             namespace: r.location.namespace,
+            queued_secs: None,
+            waiting_for_admission: false,
             parent: None,
             children: Vec::new(),
         }
@@ -1522,6 +1529,7 @@ mod tests {
             bounds: crate::model::LaunchBoundsWire {
                 max_cost: 3.5,
                 max_time: "30m".to_string(),
+                max_queue: Some("6h".to_string()),
             },
             advance_dedupe: false,
             dedupe_schedule: None,
@@ -1547,6 +1555,7 @@ mod tests {
         assert_eq!(v["schema_digest"], "sha256:form");
         assert_eq!(v["max_cost"], 3.5);
         assert_eq!(v["max_time"], "30m");
+        assert_eq!(v["max_queue"], "6h");
         assert_eq!(v["advance_dedupe"], false);
         assert_eq!(v["dispatch_target"], "hub");
         assert_eq!(v["actor"], "wren");
@@ -1573,6 +1582,7 @@ mod tests {
                 bounds: crate::model::LaunchBoundsWire {
                     max_cost: 3.5,
                     max_time: "30m".to_string(),
+                    max_queue: Some("6h".to_string()),
                 },
                 advance_dedupe: true,
                 origin: crate::model::LaunchOrigin::Deferred,
@@ -1587,6 +1597,8 @@ mod tests {
                 cost_usd: Some(1.25),
                 runs: 2,
                 transport_losses: 0,
+                queued_secs: 0,
+                waiting_for_admission: false,
                 created_by: Some("wren".to_string()),
                 created_at: "2026-08-22T00:00:00Z".to_string(),
             },
@@ -1606,6 +1618,7 @@ mod tests {
         );
         assert_eq!(v["max_cost"], 3.5);
         assert_eq!(v["max_time"], "30m");
+        assert_eq!(v["max_queue"], "6h");
         assert_eq!(v["advance_dedupe"], true);
         assert_eq!(v["origin"], "deferred");
         assert_eq!(v["status"], "done");
@@ -1628,6 +1641,7 @@ mod tests {
             bounds: crate::model::LaunchBoundsWire {
                 max_cost: 3.5,
                 max_time: "30m".to_string(),
+                max_queue: Some("6h".to_string()),
             },
             advance_dedupe: false,
             dedupe_schedule: None,
@@ -1650,6 +1664,7 @@ mod tests {
         assert_eq!(v["schema_digest"], "sha256:form");
         assert_eq!(v["max_cost"], 3.5);
         assert_eq!(v["max_time"], "30m");
+        assert_eq!(v["max_queue"], "6h");
         assert_eq!(v["advance_dedupe"], false);
         assert_eq!(v["fire_at"], "2026-08-23T14:00:00Z");
         assert_eq!(v["status"], "fired");

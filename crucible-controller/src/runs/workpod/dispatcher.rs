@@ -17,6 +17,8 @@ pub enum Unsupported {
     KueueWorkloadCleanup,
     #[error("this dispatcher cannot list run-bound Kueue workloads")]
     KueueWorkloadDiscovery,
+    #[error("this dispatcher cannot read Kueue workloads' waits")]
+    KueueWaits,
 }
 
 /// The cluster boundary every work kind is dispatched over: create a pod, wait for it to go terminal,
@@ -148,6 +150,15 @@ pub trait PodDispatcher: Send + Sync {
         _namespace: &str,
     ) -> Result<BTreeSet<String>> {
         Err(Unsupported::KueueWorkloadDiscovery.into())
+    }
+    /// Each run's workload waits in `namespace`, keyed by the run pod its workloads are
+    /// labelled with.
+    async fn kueue_run_waits(
+        &self,
+        _cluster: &str,
+        _namespace: &str,
+    ) -> Result<std::collections::BTreeMap<String, Vec<crucible_kueue::queue::Wait>>> {
+        Err(Unsupported::KueueWaits.into())
     }
     async fn delete_kueue_environments(
         &self,

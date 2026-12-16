@@ -75,6 +75,9 @@ pub(crate) fn launch_view(launch: Option<&PlaybookLaunch>, p: &Paint) -> El {
                 record.origin.clone()
             },
         );
+    if let Some(queue) = &record.bounds.max_queue {
+        how = how.item_mono("max queue", queue.clone());
+    }
     if let Some(version) = record.draft_version {
         how = how.item_mono("draft", format!("version {version}"));
     }
@@ -128,6 +131,20 @@ pub(crate) fn launch_view(launch: Option<&PlaybookLaunch>, p: &Paint) -> El {
             format!(
                 "{} task attempts lost to infrastructure",
                 record.transport_losses
+            ),
+        );
+    }
+    if record.queued_secs > 0 || record.waiting_for_admission {
+        dispatched = dispatched.item_mono(
+            "queued for GPUs",
+            format!(
+                "{}{}, not counted against max_time",
+                crate::ui::tasks::duration(record.queued_secs as f64),
+                if record.waiting_for_admission {
+                    ", still waiting"
+                } else {
+                    ""
+                }
             ),
         );
     }

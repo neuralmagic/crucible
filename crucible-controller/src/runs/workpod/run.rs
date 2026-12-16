@@ -169,11 +169,15 @@ impl RunRenderOpts {
         }
     }
 
-    /// The run's wall-clock ceiling in seconds, when it states one.
-    pub(crate) fn max_time_secs(&self) -> Option<u64> {
+    /// The longest the run can live in seconds: its `max_time` plus its `max_queue`. None when
+    /// either is unbounded, since time queued extends the run's deadline without limit.
+    pub(crate) fn lifetime_secs(&self) -> Option<u64> {
         match self {
             RunRenderOpts::Loop { .. } => None,
-            RunRenderOpts::Playbook { bounds, .. } => Some(bounds.max_time.secs()),
+            RunRenderOpts::Playbook { bounds, .. } => bounds
+                .max_queue
+                .as_ref()
+                .map(|max_queue| bounds.max_time.secs().saturating_add(max_queue.secs())),
         }
     }
 
@@ -986,7 +990,7 @@ pub(crate) async fn dispatch_run(
             } => Some(rerun.run.as_str()),
             _ => None,
         };
-        let lifetime = crate::runs::completion::run_pod_deadline(db, cfg, issue_key).await?;
+        let lifetime = crate::runs::completion::run_pod_deadline(db, cfg, issue_key, Default::default()).await?;
         let token = crate::runs::pod_token::mint(
             db.pool(),
             &crate::runs::pod_token::Subject::Run(run_id.to_string()),
@@ -1028,7 +1032,7 @@ pub(crate) async fn dispatch_run(
                     &cluster,
                     gateway_profile,
                     &pod_name,
-                    opts.max_time_secs(),
+                    opts.lifetime_secs(),
                 )
                 .await?;
                 delivery.merge(reserved.loop_delivery()).map_err(|e| {

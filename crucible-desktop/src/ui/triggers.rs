@@ -168,6 +168,9 @@ fn webhook_row(hook: &Webhook, open: bool, app: &App, now: i64, p: &Paint) -> El
     if !hook.bounds.max_time.is_empty() {
         caps.push(hook.bounds.max_time.clone());
     }
+    if let Some(queue) = &hook.bounds.max_queue {
+        caps.push(format!("queue ≤ {queue}"));
+    }
     if let Some(target) = &hook.dispatch_target {
         caps.push(target.clone());
     }

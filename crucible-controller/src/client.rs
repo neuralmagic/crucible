@@ -626,6 +626,10 @@ mod tests {
                 "0100_artifact_object_key.sql",
                 "154a978ea0947b7e0c0d8cecd93b9961c1ad0c951c8ae0fa0480e5fd158b51d9",
             ),
+            (
+                "0101_run_queue.sql",
+                "b9dfa47c3497aaf43a2667d041a8e0c9bbabe1ec7c3589511dd90e117582ec13",
+            ),
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
         for (name, want) in pinned {

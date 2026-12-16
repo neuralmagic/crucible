@@ -385,7 +385,17 @@ pub(crate) fn check_ceilings(
             ),
         ));
     }
-    Ok(crate::model::LaunchBounds { max_cost, max_time })
+    let max_queue = bounds
+        .max_queue
+        .as_deref()
+        .map(crate::model::MaxQueue::parse)
+        .transpose()
+        .map_err(|m| refuse("max_queue", m))?;
+    Ok(crate::model::LaunchBounds {
+        max_cost,
+        max_time,
+        max_queue,
+    })
 }
 
 /// Refuse a launch of `tree` the engine would refuse at startup: compiled with the launch's

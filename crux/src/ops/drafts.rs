@@ -527,6 +527,13 @@ pub struct DraftLaunch {
     #[arg(long)]
     #[schemars(description = "Wall-clock ceiling, e.g. `30m`, `2h`.")]
     pub max_time: String,
+    /// How long the run may wait for Kueue to admit it, e.g. 6h. Omit to wait as long as it takes.
+    #[arg(long)]
+    #[serde(default)]
+    #[schemars(
+        description = "How long the run may wait for Kueue to admit it, e.g. `6h`. The wait does not count\nagainst `max_time`. Omit to wait as long as it takes."
+    )]
+    pub max_queue: Option<String>,
     /// The schema digest these values were filled against (see `draft-preview`). A save that
     /// landed since is refused instead of launched.
     #[arg(long)]
@@ -583,6 +590,7 @@ impl Operation for DraftLaunch {
             "max_cost": self.max_cost,
             "max_time": self.max_time,
         });
+        put_trimmed(&mut body, "max_queue", self.max_queue.as_deref());
         put_trimmed(&mut body, "schema_digest", self.schema_digest.as_deref());
         put_trimmed(
             &mut body,
@@ -1260,6 +1268,7 @@ mod tests {
             params: BTreeMap::from([("repo".to_string(), "wren/packs".to_string())]),
             max_cost: 4.0,
             max_time: "30m".into(),
+            max_queue: None,
             schema_digest: Some(digest.to_string()),
             dispatch_target: None,
             provider: Some("plat-openai".into()),

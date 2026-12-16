@@ -1827,7 +1827,11 @@ mod tests {
         reqwest::blocking::get(format!("http://127.0.0.1:{port}/done")).expect("stop");
 
         let requests = receiver.join().expect("receiver");
-        let lines: Vec<&str> = requests.iter().map(|(l, _, _)| l.as_str()).collect();
+        let evidence: Vec<_> = requests
+            .iter()
+            .filter(|(l, _, _)| l.contains("/api/evidence/"))
+            .collect();
+        let lines: Vec<&str> = evidence.iter().map(|(l, _, _)| l.as_str()).collect();
         let commits = "PUT /api/evidence/runs/acme_x_7-1700/run-commits HTTP/1.1";
         let session = "PUT /api/evidence/runs/acme_x_7-1700/run-session HTTP/1.1";
         assert_eq!(
@@ -1835,11 +1839,13 @@ mod tests {
             [commits, session, commits, session],
             "each run uploads its git memory, then its session last"
         );
-        for (_, headers, body) in &requests {
+        for (_, headers, _) in &requests {
             assert!(
                 headers.contains("authorization: bearer crr_id_secret"),
                 "{headers}"
             );
+        }
+        for (_, _, body) in &evidence {
             assert_eq!(&body[..2], b"\x1f\x8b", "the body is gzip");
         }
         let sessions = requests

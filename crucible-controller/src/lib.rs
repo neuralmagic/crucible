@@ -121,6 +121,7 @@ pub(crate) fn human_router(
         guard: both.clone(),
     });
     let decisions = decisions::run_routes(state.db.clone());
+    let queue = runs::queue::api::run_routes(state.db.clone());
     let calls = calls::api::run_routes(state.clone());
     let draft_git = playbooks::api::git_http::router(state.clone(), both.clone());
     let router = api::router(state)
@@ -132,6 +133,7 @@ pub(crate) fn human_router(
         .merge(draft_git)
         .merge(evidence)
         .merge(decisions)
+        .merge(queue)
         .merge(calls)
         .merge(identity::oidc::routes::router(auth.routes));
     let router = match auth.issuer.filter(|i| i.people.is_some()) {

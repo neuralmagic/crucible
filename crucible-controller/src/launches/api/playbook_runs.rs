@@ -76,6 +76,11 @@ pub struct PlaybookRunDto {
     /// Task attempts across those runs that ended `transport`: lost to infrastructure, not to a
     /// verdict. Non-zero on a `done` launch means advisory tasks never ran.
     pub transport_losses: i64,
+    /// Wall time its runs spent waiting for Kueue to admit their workloads, which `max_time`
+    /// does not count.
+    pub queued_secs: i64,
+    /// Whether a running run of it had a workload waiting for admission when last counted.
+    pub waiting_for_admission: bool,
     pub created_by: Option<String>,
     pub created_at: String,
     pub called_by: Option<crate::calls::store::CalledBy>,
@@ -115,6 +120,8 @@ impl From<PlaybookRun> for PlaybookRunDto {
             cost_usd: r.cost_usd,
             runs: r.runs,
             transport_losses: r.transport_losses,
+            queued_secs: r.queued_secs,
+            waiting_for_admission: r.waiting_for_admission,
             created_by: r.created_by,
             created_at: r.created_at,
             called_by: None,

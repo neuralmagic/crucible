@@ -42,6 +42,11 @@ pub(crate) async fn insert_playbook_launch_with(
     let now = crate::clock::now_rfc3339();
     let tier = Tier::T1.as_str();
     let max_time = launch.bounds.max_time.as_str();
+    let max_queue = launch
+        .bounds
+        .max_queue
+        .as_ref()
+        .map(crate::model::MaxQueue::as_str);
     let origin = launch.origin.as_str();
     let rerun_of = launch.rerun.map(|r| r.run.as_str());
     let rerun_from = serde_json::json!(launch.rerun.map(|r| r.from.as_slice()).unwrap_or_default());
@@ -72,9 +77,10 @@ pub(crate) async fn insert_playbook_launch_with(
     sqlx::query!(
         "INSERT INTO playbook_launches (key, playbook, params, schema_digest, max_cost, max_time, \
          advance_dedupe, dedupe_schedule, origin, draft_version, created_by, launcher_groups, \
-         owner, created_at, exposure, exposure_digest, rerun_of, rerun_from, choice_snapshots) \
+         owner, created_at, exposure, exposure_digest, rerun_of, rerun_from, choice_snapshots, \
+         max_queue) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
-         $19)",
+         $19, $20)",
         key,
         launch.playbook,
         launch.params,
@@ -94,6 +100,7 @@ pub(crate) async fn insert_playbook_launch_with(
         rerun_of,
         rerun_from,
         choice_snapshots,
+        max_queue,
     )
     .execute(&mut **tx)
     .await
@@ -118,7 +125,7 @@ pub(crate) async fn get_playbook_launch(
     key: &str,
 ) -> Result<Option<PlaybookLaunch>> {
     let row = sqlx::query!(
-        "SELECT playbook, params, schema_digest, max_cost, max_time, created_by, \
+        "SELECT playbook, params, schema_digest, max_cost, max_time, max_queue, created_by, \
          launcher_groups, created_at, draft_version, exposure, rerun_of, rerun_from, variant \
          FROM playbook_launches WHERE key = $1",
         key,
@@ -131,6 +138,12 @@ pub(crate) async fn get_playbook_launch(
     };
     let max_time = crate::model::MaxTime::parse(&row.max_time)
         .map_err(|e| anyhow::anyhow!("stored max_time for {key}: {e}"))?;
+    let max_queue = row
+        .max_queue
+        .as_deref()
+        .map(crate::model::MaxQueue::parse)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("stored max_queue for {key}: {e}"))?;
     Ok(Some(PlaybookLaunch {
         playbook: row.playbook,
         params: decode_params(&row.params),
@@ -138,6 +151,7 @@ pub(crate) async fn get_playbook_launch(
         bounds: crate::model::LaunchBounds {
             max_cost: row.max_cost,
             max_time,
+            max_queue,
         },
         created_by: row.created_by,
         launcher_groups: decode_groups(row.launcher_groups.as_ref()),
@@ -237,7 +251,8 @@ pub(crate) async fn list_playbook_runs(
         SELECT page.key AS "key!", page.playbook AS "playbook!", p.description AS "description?",
                page.params AS "params!", page.schema_digest AS "schema_digest!",
                p.schema_digest AS "current_schema_digest?", page.max_cost AS "max_cost!",
-               page.max_time AS "max_time!", page.advance_dedupe AS "advance_dedupe!",
+               page.max_time AS "max_time!", page.max_queue AS "max_queue?",
+               page.advance_dedupe AS "advance_dedupe!",
                page.origin AS "origin!", page.draft_version AS "draft_version?",
                page.draft_ref AS "draft_ref?", page.commit_oid AS "commit_oid?",
                page.dedupe_schedule AS "dedupe_schedule?",
@@ -245,9 +260,10 @@ pub(crate) async fn list_playbook_runs(
                page.agent_provider AS "agent_provider?", page.agent_model AS "agent_model?",
                c.cost_usd AS "cost_usd?", c.runs AS "runs!: i64",
                c.transport_losses AS "transport_losses!: i64",
+               c.queued_secs AS "queued_secs!: i64", c.waiting AS "waiting_for_admission!: bool",
                page.created_by AS "created_by?", page.created_at AS "created_at!"
         FROM (
-            SELECT pl.key, pl.playbook, pl.params, pl.schema_digest, pl.max_cost, pl.max_time,
+            SELECT pl.key, pl.playbook, pl.params, pl.schema_digest, pl.max_cost, pl.max_time, pl.max_queue,
                    pl.advance_dedupe, pl.origin, pl.draft_version, pl.draft_ref, pl.commit_oid, pl.dedupe_schedule,
                    pl.created_by, pl.created_at,
                    i.status, i.parked_reason, i.agent_provider, i.agent_model
@@ -266,8 +282,11 @@ pub(crate) async fn list_playbook_runs(
             SELECT SUM(r.cost_usd) AS cost_usd, COUNT(*) AS runs,
                    COALESCE(SUM((SELECT COUNT(*) FROM run_task_results t
                                  WHERE t.run_id = r.run_id AND t.status = 'transport')), 0)::bigint
-                       AS transport_losses
+                       AS transport_losses,
+                   COALESCE(SUM(q.queued_secs), 0)::bigint AS queued_secs,
+                   COALESCE(BOOL_OR(r.status = 'running' AND q.waiting), false) AS waiting
             FROM runs r
+            LEFT JOIN run_queue q ON q.run_id = r.run_id
             WHERE r.issue = page.key
         ) c ON TRUE
         ORDER BY page.created_at DESC, page.key DESC
@@ -294,6 +313,7 @@ pub(crate) async fn list_playbook_runs(
                 bounds: crate::model::LaunchBoundsWire {
                     max_cost: r.max_cost,
                     max_time: r.max_time,
+                    max_queue: r.max_queue,
                 },
                 advance_dedupe: r.advance_dedupe,
                 origin: LaunchOrigin::parse(&r.origin)?,
@@ -308,6 +328,8 @@ pub(crate) async fn list_playbook_runs(
                 cost_usd: r.cost_usd,
                 runs: r.runs,
                 transport_losses: r.transport_losses,
+                queued_secs: r.queued_secs,
+                waiting_for_admission: r.waiting_for_admission,
                 created_by: r.created_by,
                 created_at: r.created_at,
             })
@@ -535,6 +557,11 @@ pub(crate) async fn adopt_draft_branch_launch(
     let now = crate::clock::now_rfc3339();
     let tier = Tier::T1.as_str();
     let max_time = launch.bounds.max_time.as_str();
+    let max_queue = launch
+        .bounds
+        .max_queue
+        .as_ref()
+        .map(crate::model::MaxQueue::as_str);
     let origin = launch.origin.as_str();
     let rerun_of = launch.rerun.map(|r| r.run.as_str());
     let rerun_from = serde_json::json!(launch.rerun.map(|r| r.from.as_slice()).unwrap_or_default());
@@ -569,9 +596,9 @@ pub(crate) async fn adopt_draft_branch_launch(
              (key, playbook, params, schema_digest, max_cost, max_time,
               advance_dedupe, dedupe_schedule, origin, draft_version, created_by, launcher_groups,
               owner, created_at, exposure, exposure_digest, rerun_of, rerun_from, choice_snapshots,
-              draft_ref, commit_oid)
+              draft_ref, commit_oid, max_queue)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-                 $19, $20, $21)",
+                 $19, $20, $21, $22)",
     )
     .bind(key)
     .bind(launch.playbook)
@@ -594,6 +621,7 @@ pub(crate) async fn adopt_draft_branch_launch(
     .bind(&choice_snapshots)
     .bind(branch)
     .bind(commit_oid)
+    .bind(max_queue)
     .execute(&mut *tx)
     .await
     .context("adopt_draft_branch_launch: insert launch")?;

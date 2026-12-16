@@ -18,6 +18,7 @@ import {
   runSnapshot,
   scheduleBody,
   validateCronExpr,
+  validateMaxQueue,
   validateMaxTime,
   trimmedParams,
   validateParam,
@@ -478,12 +479,13 @@ describe('launchBody', () => {
     const body = launchBody(
       specsOf(FIXTURE),
       { topic: '  attention  ', depth: 'deep', since: '', note: '' },
-      { maxCost: 4.5, maxTime: ' 30m ', schemaDigest: 'sha256:beef' }
+      { maxCost: 4.5, maxTime: ' 30m ', maxQueue: ' 6h ', schemaDigest: 'sha256:beef' }
     );
     expect(body).toEqual({
       params: { topic: 'attention', depth: 'deep' },
       max_cost: 4.5,
       max_time: '30m',
+      max_queue: '6h',
       schema_digest: 'sha256:beef',
     });
   });
@@ -496,6 +498,7 @@ describe('launchBody', () => {
     });
     expect('provider' in body).toBe(false);
     expect('model' in body).toBe(false);
+    expect('max_queue' in body, 'a blank queue limit waits as long as it takes').toBe(false);
   });
 
   it('pins the selected provider and model on launches and option refreshes', () => {
@@ -595,6 +598,12 @@ describe('ceilings', () => {
     expect(validateMaxTime('nope', '4h')).toBe('max_time takes a duration like 90s, 30m or 2h');
     expect(validateMaxTime('6h', null)).toBeNull();
   });
+
+  it('takes a queue limit in the same grammar, with no cap', () => {
+    expect(validateMaxQueue(' ')).toBeNull();
+    expect(validateMaxQueue('48h')).toBeNull();
+    expect(validateMaxQueue('soon')).toBe('max_queue takes a duration like 30m or 6h, or stays blank');
+  });
 });
 
 describe('validateCronExpr', () => {
@@ -623,6 +632,7 @@ describe('scheduleBody', () => {
       {
         maxCost: 4.5,
         maxTime: '30m',
+        maxQueue: '6h',
         schemaDigest: 'sha256:beef',
         dispatchTarget: 'wharf',
         agent: { provider: 'openai', model: 'chosen-model' },
@@ -634,6 +644,7 @@ describe('scheduleBody', () => {
       params: { topic: 'attention', depth: 'deep' },
       max_cost: 4.5,
       max_time: '30m',
+      max_queue: '6h',
       schema_digest: 'sha256:beef',
       dispatch_target: 'wharf',
       provider: 'openai',
@@ -698,7 +709,7 @@ describe('runSnapshot', () => {
         max_time: '2h',
       })
     ).toEqual({
-      values: { topic: 'attention', depth: 'deep' }, maxCost: 12, maxTime: '2h',
+      values: { topic: 'attention', depth: 'deep' }, maxCost: 12, maxTime: '2h', maxQueue: '',
       agent: { provider: '', model: '' },
     });
   });
@@ -716,6 +727,7 @@ describe('runSnapshot', () => {
       params: { topic: 'attention', depth: 'deep' },
       max_cost: 12,
       max_time: '2h',
+      max_queue: '6h',
       agent_provider: 'openai',
       agent_model: 'chosen-model',
     });
@@ -725,6 +737,7 @@ describe('runSnapshot', () => {
       launchBody(specsOf(FIXTURE), { ...values, topic: 'kv cache' }, {
         maxCost: snapshot.maxCost,
         maxTime: snapshot.maxTime,
+        maxQueue: snapshot.maxQueue,
         schemaDigest: 'sha256:beef',
         agent: snapshot.agent,
       })
@@ -732,6 +745,7 @@ describe('runSnapshot', () => {
       params: { topic: 'kv cache', depth: 'deep', since: '2026-01-01' },
       max_cost: 12,
       max_time: '2h',
+      max_queue: '6h',
       schema_digest: 'sha256:beef',
       provider: 'openai',
       model: 'chosen-model',

@@ -1057,6 +1057,7 @@ mod tests {
                     &crate::model::LaunchBounds {
                         max_cost: 3.5,
                         max_time: max_time.clone(),
+                        max_queue: None,
                     },
                     &spec,
                 ),
@@ -1176,6 +1177,7 @@ mod tests {
                     &crate::model::LaunchBounds {
                         max_cost: 3.5,
                         max_time: max_time.clone(),
+                        max_queue: None,
                     },
                     &spec,
                 ),
@@ -1223,6 +1225,7 @@ mod tests {
                     &crate::model::LaunchBounds {
                         max_cost: 3.5,
                         max_time: max_time.clone(),
+                        max_queue: None,
                     },
                     &spec,
                 ),
@@ -1291,6 +1294,7 @@ mod tests {
                     &crate::model::LaunchBounds {
                         max_cost: 3.5,
                         max_time: max_time.clone(),
+                        max_queue: None,
                     },
                     &spec,
                 ),
@@ -1350,6 +1354,7 @@ mod tests {
                     &crate::model::LaunchBounds {
                         max_cost: 3.5,
                         max_time: max_time.clone(),
+                        max_queue: None,
                     },
                     &spec,
                 ),
@@ -1415,6 +1420,7 @@ mod tests {
         let bounds = crate::model::LaunchBounds {
             max_cost: 3.5,
             max_time,
+            max_queue: None,
         };
         let new = adopted(PackRevision::Tree(&authorized), &params, &bounds, &spec);
         let store = ScheduleStore::new(Db::new(pool.clone()));
@@ -1479,6 +1485,7 @@ mod tests {
         let bounds = crate::model::LaunchBounds {
             max_cost: 3.5,
             max_time,
+            max_queue: None,
         };
         let new = adopted(PackRevision::Bytes("sha256:tar"), &params, &bounds, &spec);
         let converted = crate::playbooks::pack_trees::put_tree(
@@ -1525,6 +1532,7 @@ mod tests {
             bounds: &crate::model::LaunchBounds {
                 max_cost: 1.0,
                 max_time: max_time.clone(),
+                max_queue: None,
             },
             advance_dedupe: false,
             dedupe_schedule: None,
@@ -1593,6 +1601,7 @@ mod tests {
                 bounds: &crate::model::LaunchBounds {
                     max_cost: 3.5,
                     max_time: max_time.clone(),
+                    max_queue: None,
                 },
                 advance_dedupe: true,
                 enabled: true,
@@ -1675,6 +1684,7 @@ mod tests {
                         bounds: &crate::model::LaunchBounds {
                             max_cost: 1.0,
                             max_time: max_time.clone(),
+                            max_queue: None,
                         },
                         advance_dedupe: false,
                         enabled: true,
@@ -1741,6 +1751,7 @@ mod tests {
                         bounds: &crate::model::LaunchBounds {
                             max_cost: 1.0,
                             max_time: max_time.clone(),
+                            max_queue: None,
                         },
                         advance_dedupe: false,
                         enabled: true,
@@ -2011,6 +2022,7 @@ mod tests {
                 bounds: &crate::model::LaunchBounds {
                     max_cost: 3.5,
                     max_time: max_time.clone(),
+                    max_queue: None,
                 },
                 advance_dedupe: true,
                 enabled: true,
@@ -2076,6 +2088,7 @@ mod tests {
                         bounds: &crate::model::LaunchBounds {
                             max_cost: 3.5,
                             max_time: max_time.clone(),
+                            max_queue: None,
                         },
                         advance_dedupe: true,
                         enabled: true,
@@ -2315,6 +2328,7 @@ mod tests {
                     bounds: &crate::model::LaunchBounds {
                         max_cost: 3.5,
                         max_time: max_time.clone(),
+                        max_queue: None,
                     },
                     advance_dedupe: true,
                     dedupe_schedule: None,
@@ -2963,6 +2977,7 @@ mod tests {
                         bounds: &crate::model::LaunchBounds {
                             max_cost: 1.0,
                             max_time: max_time.clone(),
+                            max_queue: None,
                         },
                         advance_dedupe: false,
                         enabled: true,
@@ -3034,6 +3049,7 @@ mod tests {
         let bounds = crate::model::LaunchBounds {
             max_cost: 1.0,
             max_time,
+            max_queue: None,
         };
         let saved_onto = |target: &'static str| NewSchedule {
             standing: NewStanding {
@@ -3319,6 +3335,7 @@ mod tests {
                 bounds: &crate::model::LaunchBounds {
                     max_cost: 3.5,
                     max_time: max_time.clone(),
+                    max_queue: None,
                 },
                 advance_dedupe: true,
                 enabled: true,
@@ -3376,6 +3393,7 @@ mod tests {
                 bounds: &crate::model::LaunchBounds {
                     max_cost: 3.5,
                     max_time: max_time.clone(),
+                    max_queue: None,
                 },
                 advance_dedupe: true,
                 enabled: false,
@@ -3601,6 +3619,7 @@ mod tests {
                 bounds: &crate::model::LaunchBounds {
                     max_cost: 3.5,
                     max_time: max_time.clone(),
+                    max_queue: None,
                 },
                 advance_dedupe: true,
                 enabled: true,

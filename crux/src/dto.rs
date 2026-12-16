@@ -1292,6 +1292,9 @@ pub struct LaunchBounds {
     pub max_cost: f64,
     #[serde(default)]
     pub max_time: String,
+    /// How long the run may wait for Kueue admission; `None` waits indefinitely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_queue: Option<String>,
 }
 
 fn de_f64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
@@ -1775,6 +1778,10 @@ pub struct LaunchRecord {
     #[serde(default)]
     pub transport_losses: i64,
     #[serde(default)]
+    pub queued_secs: i64,
+    #[serde(default)]
+    pub waiting_for_admission: bool,
+    #[serde(default)]
     pub advance_dedupe: bool,
 }
 
@@ -1931,6 +1938,7 @@ impl Schedule {
             "params": params,
             "max_cost": self.bounds.max_cost,
             "max_time": self.bounds.max_time,
+            "max_queue": self.bounds.max_queue,
             "cron_expr": self.cron_expr,
             "tz": self.tz,
             "schema_digest": (!self.schema_digest.is_empty()).then_some(&self.schema_digest),
@@ -2311,7 +2319,8 @@ mod tests {
                 "next_due_at":null,"last_fired_at":null,"consecutive_failures":0,
                 "owner_principal":"team:infra","target_kind":"draft_head",
                 "params":{"repo":"owner/repo","limit":5,"dry":true},"schema_digest":"abc",
-                "max_cost":2.5,"max_time":"45m","advance_dedupe":false,"tz":"America/New_York",
+                "max_cost":2.5,"max_time":"45m","max_queue":"6h","advance_dedupe":false,
+                "tz":"America/New_York",
                 "dispatch_target":"wharf","agent_provider":"vertex","agent_model":"m",
                 "cursor":{"from":"result","param":"since","path":null}}"#,
         )
@@ -2321,7 +2330,8 @@ mod tests {
             serde_json::json!({
                 "owner": "team:infra", "playbook": "report", "target_kind": "draft_head",
                 "params": {"repo": "owner/repo", "limit": "5", "dry": "true"},
-                "max_cost": 2.5, "max_time": "45m", "cron_expr": "0 9 * * MON-FRI",
+                "max_cost": 2.5, "max_time": "45m", "max_queue": "6h",
+                "cron_expr": "0 9 * * MON-FRI",
                 "tz": "America/New_York", "schema_digest": "abc", "advance_dedupe": false,
                 "enabled": false, "dispatch_target": "wharf", "provider": "vertex", "model": "m",
                 "cursor": {"from": "result", "param": "since", "path": null},

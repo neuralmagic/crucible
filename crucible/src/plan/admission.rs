@@ -234,7 +234,7 @@ impl Lane<'_> {
     }
 
     pub fn deadline(&self) -> Option<Deadline> {
-        self.deadline
+        self.deadline.clone()
     }
 
     pub fn journal(&self, event: &SessionEvent) -> std::io::Result<()> {
@@ -324,7 +324,11 @@ impl<'j> Admission<'j> {
     }
 
     fn ceiling(&self, task: &TaskName) -> Option<RunCeiling> {
-        lane_ceiling(self.run_ceiling, self.grace, self.graced.contains(task))
+        lane_ceiling(
+            self.run_ceiling.clone(),
+            self.grace,
+            self.graced.contains(task),
+        )
     }
 
     fn append(&self, event: &SessionEvent, sync: bool) -> std::io::Result<()> {
@@ -347,7 +351,7 @@ impl<'j> Admission<'j> {
     fn admit(&self, lane: &BatchItem<'_>) -> Result<Lane<'_>, Refusal> {
         let task = lane.task;
         let ceiling = self.ceiling(&task.name);
-        if ceiling.is_some_and(|ceiling| ceiling.reached()) {
+        if ceiling.as_ref().is_some_and(RunCeiling::reached) {
             return Err(Refusal::WallClockCeiling);
         }
         let mut tally = self.tally();
@@ -525,7 +529,7 @@ pub(crate) fn lane_ceiling(
     graced: bool,
 ) -> Option<RunCeiling> {
     match graced {
-        true => run_ceiling.map(|ceiling| ceiling.graced(grace).unwrap_or(ceiling)),
+        true => run_ceiling.map(|ceiling| ceiling.clone().graced(grace).unwrap_or(ceiling)),
         false => run_ceiling,
     }
 }
@@ -691,7 +695,7 @@ mod tests {
     fn a_graced_lane_is_admitted_after_the_wall_clock_ceiling_until_its_grace_runs_out() {
         let fell = RunCeiling::after(Instant::now(), Duration::ZERO, Duration::ZERO);
         let graced = |grace| {
-            Admission::new(10.0, 0.0, fell, width(1))
+            Admission::new(10.0, 0.0, fell.clone(), width(1))
                 .graced(grace, BTreeSet::from([TaskName::from("cleanup")]))
         };
         let admission = graced(Duration::from_secs(60));
@@ -699,7 +703,7 @@ mod tests {
             .run(&one(&command("cleanup")), |lane| {
                 let deadline = lane.deadline().unwrap();
                 assert_eq!(
-                    deadline.bound,
+                    deadline.bound(),
                     Bound::Grace {
                         ceiling: Duration::ZERO,
                         grace: Duration::from_secs(60)
@@ -734,8 +738,8 @@ mod tests {
         let deadline = admission
             .run(&one(&limited), |lane| {
                 let deadline = lane.deadline().unwrap();
-                assert_eq!(deadline.bound, Bound::Task("1h".parse().unwrap()));
-                assert!(deadline.at >= before + Duration::from_secs(3600));
+                assert_eq!(deadline.bound(), Bound::Task("1h".parse().unwrap()));
+                assert!(deadline.at() >= before + Duration::from_secs(3600));
                 costing(0.0)
             })
             .map(|_| ());

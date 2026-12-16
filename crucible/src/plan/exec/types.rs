@@ -49,6 +49,8 @@ pub struct ExecCfg<'a> {
     /// How long the whole run may take. `None` means unbounded, which the scored loop
     /// tolerates because an operator is watching it; a playbook must supply one.
     pub wall_clock: Option<Duration>,
+    /// The run's queued time, which `wall_clock` does not count.
+    pub queued: Option<&'a crate::deadline::QueuedTime>,
     /// The launch series' earlier runs. `None` is a run in no series: a task that reads history
     /// receives an empty list.
     pub history: Option<&'a SeriesHistory>,
@@ -85,6 +87,7 @@ impl Default for ExecCfg<'_> {
         ExecCfg {
             transport_retries: 2,
             wall_clock: None,
+            queued: None,
             history: None,
             early_completion: false,
             prior: None,
@@ -187,17 +190,22 @@ pub fn blocks_of(plan: &ValidPlan) -> Blocks {
         .collect()
 }
 
-/// How long the run has been going: this process's own time plus whatever the process it took
-/// over from had already used.
-#[derive(Clone, Copy, Debug)]
+/// How long the run has been active: this process's own time plus whatever the process it took
+/// over from had already used, less the time the run spent queued.
+#[derive(Clone, Debug)]
 pub(crate) struct Clock {
     pub(crate) started: Instant,
     pub(crate) before: Duration,
+    pub(crate) queued: Option<crate::deadline::QueuedTime>,
 }
 
 impl Clock {
     pub(crate) fn elapsed(&self) -> Duration {
-        self.before + self.started.elapsed()
+        let queued = self
+            .queued
+            .as_ref()
+            .map_or(Duration::ZERO, crate::deadline::QueuedTime::total);
+        (self.before + self.started.elapsed()).saturating_sub(queued)
     }
 
     pub(crate) fn past(&self, limit: Option<Duration>) -> bool {

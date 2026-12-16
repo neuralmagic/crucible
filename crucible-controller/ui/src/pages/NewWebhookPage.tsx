@@ -305,6 +305,7 @@ function WebhookEditor({ playbookId, existing }: WebhookEditorProps) {
     'retention_days',
     'max_cost',
     'max_time',
+    'max_queue',
     ...specs.flatMap((s) => [s.name, `derive.${s.name}`]),
   ];
 
@@ -546,6 +547,18 @@ function WebhookEditor({ playbookId, existing }: WebhookEditorProps) {
                 update({ maxTime });
               }}
               error={errorOf('max_time')}
+            />
+            <TextField
+              id="max-queue"
+              label="Max queue per run"
+              mono
+              value={form.maxQueue}
+              placeholder="no limit"
+              onChange={(maxQueue) => {
+                update({ maxQueue });
+              }}
+              error={errorOf('max_queue')}
+              hint="How long a run may wait for cluster capacity. Blank waits as long as it takes."
             />
           </FormGrid>
         </SectionBody>

@@ -21,6 +21,7 @@ pub mod output;
 pub mod param;
 pub mod param_files;
 pub(crate) mod podman;
+pub mod queued;
 pub mod record;
 pub mod refusal;
 pub mod rerun;

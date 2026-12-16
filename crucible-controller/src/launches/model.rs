@@ -363,6 +363,10 @@ pub(crate) struct PlaybookRun {
     pub runs: i64,
     /// Task attempts across this launch's runs that ended `transport`.
     pub transport_losses: i64,
+    /// Wall time this launch's runs spent waiting for Kueue to admit their workloads.
+    pub queued_secs: i64,
+    /// Whether a running run of it had a workload waiting for admission when last counted.
+    pub waiting_for_admission: bool,
     pub created_by: Option<String>,
     pub created_at: String,
 }

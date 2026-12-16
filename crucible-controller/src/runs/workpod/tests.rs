@@ -3053,6 +3053,7 @@ async fn a_loop_run_exports_its_item_and_a_playbook_launch_exports_none(
             bounds: crate::model::LaunchBounds {
                 max_cost: 3.5,
                 max_time: crate::model::MaxTime::parse("30m").expect("duration"),
+                max_queue: None,
             },
             agent: AgentSelection::default(),
             rerun: None,
@@ -3429,6 +3430,7 @@ async fn a_resolved_provider_reaches_the_playbook_wrapper(pool: sqlx::PgPool) ->
             bounds: crate::model::LaunchBounds {
                 max_cost: 3.5,
                 max_time: crate::model::MaxTime::parse("30m").expect("duration"),
+                max_queue: None,
             },
             agent: AgentSelection::from_resolved(resolved.as_ref()),
             rerun: None,
@@ -3599,6 +3601,7 @@ async fn dispatch_run_renders_a_playbook_launch_from_its_stored_row(
             bounds: crate::model::LaunchBounds {
                 max_cost: 3.5,
                 max_time: crate::model::MaxTime::parse("30m").expect("duration"),
+                max_queue: None,
             },
             agent: AgentSelection::default(),
             rerun: None,
@@ -3684,6 +3687,7 @@ async fn dispatch_run_mints_the_run_token_into_its_secret(pool: sqlx::PgPool) ->
             bounds: crate::model::LaunchBounds {
                 max_cost: 3.5,
                 max_time: crate::model::MaxTime::parse("30m").expect("duration"),
+                max_queue: None,
             },
             agent: AgentSelection::default(),
             rerun: Some(crate::launches::model::RerunOf {
@@ -6842,6 +6846,103 @@ async fn an_isolated_dispatch_starts_the_runs_gateway_beside_its_sandboxes(
         gateway_env(crucible::openshell::gateway::SERVE_GATEWAY_ID_ENV).as_deref(),
         Some(names.gateway_id.as_str())
     );
+    Ok(())
+}
+
+/// An isolated playbook run's gateway certificates outlive its `max_time` plus `max_queue`, by at
+/// most the slack; with no `max_queue` its time queued is unbounded, so they get the fixed span.
+#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
+async fn a_playbook_runs_gateway_certificates_cover_its_max_time_and_max_queue(
+    pool: sqlx::PgPool,
+) -> Result<()> {
+    use crucible::deploy::render::gateway as render;
+    let _g = crate::ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir()?;
+    let db = Db::new(pool);
+    let profile = isolated_profile(tmp.path());
+    let cfg = pod_cfg(&profile, "img");
+    let max_time = crate::model::MaxTime::parse("30m").expect("duration");
+    let max_queue = crate::model::MaxQueue::parse("72h").expect("duration");
+    let day = jiff::SignedDuration::from_hours(24);
+    let secs = |s: u64| jiff::SignedDuration::from_secs(i64::try_from(s).expect("secs"));
+    let bounded = secs(max_time.secs()) + secs(max_queue.secs());
+    for (n, max_queue, earliest, latest) in [
+        (
+            1,
+            Some(max_queue.clone()),
+            bounded,
+            bounded
+                + jiff::SignedDuration::from_hours(
+                    24 * (crate::runs::workpod::gateway::VALIDITY_SLACK_DAYS + 1),
+                ),
+        ),
+        (2, None, day * 29, day * 30),
+    ] {
+        let dispatcher = Arc::new(GatewayDispatcher::default());
+        let dispatched_at = jiff::Timestamp::now();
+        let out = dispatch_run(
+            &db,
+            &cfg,
+            dispatcher.clone(),
+            &dispatching(
+                &db,
+                &format!("playbook:survey:0199c0de-7c2c-71a5-8000-{n}"),
+                &format!("playbook_survey_0199c0de-{n}"),
+            )
+            .await,
+            &materialized(crate::testing::fixtures::write_playbook_pack(
+                &tmp.path().join(format!("playbook-{n}")),
+                crate::testing::fixtures::WORKFLOW_TOPIC_DEPTH,
+            )),
+            &BTreeMap::new(),
+            None,
+            RunRenderOpts::Playbook {
+                params: vec![
+                    ("depth".to_string(), "--deep".to_string()),
+                    ("topic".to_string(), "attention sinks".to_string()),
+                ],
+                bounds: crate::model::LaunchBounds {
+                    max_cost: 3.5,
+                    max_time: max_time.clone(),
+                    max_queue,
+                },
+                agent: AgentSelection::default(),
+                rerun: None,
+                variant: None,
+                interactive_mux: None,
+            },
+            None,
+        )
+        .await?;
+        let RunAdmission::Launched { pod_name, .. } = out else {
+            panic!("expected a launch, got {out:?}");
+        };
+        let names = render::GatewayNames::for_run_pod(&pod_name);
+        let events = dispatcher.events();
+        let server = events
+            .iter()
+            .find_map(|e| match e {
+                GatewayEvent::Secret { secret, .. }
+                    if secret.metadata.name.as_deref() == Some(names.server_secret.as_str()) =>
+                {
+                    Some(secret.as_ref())
+                }
+                _ => None,
+            })
+            .expect("the server Secret");
+        let cert = openssl::x509::X509::from_pem(string_data(server, "tls.crt").as_bytes())?;
+        let at = |offset: jiff::SignedDuration| {
+            openssl::asn1::Asn1Time::from_unix((dispatched_at + offset).as_second())
+        };
+        let (earliest, latest) = (at(earliest)?, at(latest)?);
+        assert!(
+            cert.not_after() >= earliest.as_ref() && cert.not_after() <= latest.as_ref(),
+            "run {n}: the certificate expires {}, outside {}..{}",
+            cert.not_after(),
+            earliest.as_ref(),
+            latest.as_ref()
+        );
+    }
     Ok(())
 }
 

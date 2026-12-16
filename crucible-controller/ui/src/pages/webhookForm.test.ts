@@ -81,6 +81,8 @@ describe('createBody', () => {
       retention_days: 14,
       dispatch_target: null,
     });
+    expect('max_queue' in body, 'a blank queue limit waits as long as admission takes').toBe(false);
+    expect(createBody('p', 'd', { ...state, maxQueue: ' 6h ' }).max_queue).toBe('6h');
   });
 
   it('sends the header only for a signed verifier', () => {
@@ -132,6 +134,7 @@ describe('stateFromWebhook', () => {
       retention_days: 30,
       max_cost: 2,
       max_time: '10m',
+      max_queue: '2h',
       dispatch_target: 'hub',
     };
     const state = stateFromWebhook({ ...stateless(), ...stored }, SPECS);
@@ -143,6 +146,7 @@ describe('stateFromWebhook', () => {
       header: 'x-hub-signature-256',
       maxLaunchesPerHour: 5,
       retentionDays: 30,
+      maxQueue: '2h',
       dispatchTarget: 'hub',
     });
   });
@@ -171,6 +175,7 @@ function stateless(): WebhookDto {
     schema_digest: 'd',
     max_cost: 5,
     max_time: '30m',
+    max_queue: null,
     verifier: 'path_token',
     header: null,
     max_launches_per_hour: 10,

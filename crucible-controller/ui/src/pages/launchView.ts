@@ -219,6 +219,7 @@ export function rerunLaunchBody(
     ),
     max_cost: launch.max_cost,
     max_time: launch.max_time,
+    ...(typeof launch.max_queue === 'string' ? { max_queue: launch.max_queue } : {}),
     rerun: { of: runId, from: [...from] },
   };
 }
