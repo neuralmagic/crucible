@@ -39,11 +39,25 @@ pub fn static_config(
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+type TokenFuture = Pin<Box<dyn std::future::Future<Output = Result<String, BoxError>> + Send>>;
 
 pub async fn web_identity_config(
     role_arn: String,
     session_name: String,
     token: impl Fn() -> Result<String, BoxError> + Send + Sync + 'static,
+) -> aws_config::SdkConfig {
+    let token = std::sync::Arc::new(token);
+    web_identity_config_async(role_arn, session_name, move || {
+        let res = token();
+        Box::pin(async move { res })
+    })
+    .await
+}
+
+pub async fn web_identity_config_async(
+    role_arn: String,
+    session_name: String,
+    token: impl Fn() -> TokenFuture + Send + Sync + 'static,
 ) -> aws_config::SdkConfig {
     let base = aws_config::defaults(aws_config::BehaviorVersion::latest())
         .http_client(http_client())
@@ -65,7 +79,7 @@ struct WebIdentity {
     sts: aws_sdk_sts::Client,
     role_arn: String,
     session_name: String,
-    token: Box<dyn Fn() -> Result<String, BoxError> + Send + Sync>,
+    token: Box<dyn Fn() -> TokenFuture + Send + Sync>,
 }
 
 impl std::fmt::Debug for WebIdentity {
@@ -78,7 +92,9 @@ impl std::fmt::Debug for WebIdentity {
 
 impl WebIdentity {
     async fn assume(&self) -> Result<Credentials, CredentialsError> {
-        let token = (self.token)().map_err(CredentialsError::provider_error)?;
+        let token = (self.token)()
+            .await
+            .map_err(CredentialsError::provider_error)?;
         let credentials = self
             .sts
             .assume_role_with_web_identity()
