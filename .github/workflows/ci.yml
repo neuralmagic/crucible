@@ -118,16 +118,8 @@ jobs:
         with:
           tool: cargo-nextest
 
-      - name: Enable sccache + mold
-        if: runner.environment == 'self-hosted'
-        run: |
-          {
-            echo "SCCACHE_BUCKET=llm-d-sccache-783952637884"
-            echo "SCCACHE_REGION=us-east-1"
-            echo "SCCACHE_S3_KEY_PREFIX=crucible"
-            echo "RUSTC_WRAPPER=sccache"
-            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold"
-          } >> "$GITHUB_ENV"
+      - if: runner.environment == 'self-hosted'
+        uses: ./.github/actions/self-hosted-rust
 
       # The OIDC relying party's e2e suite (crucible-controller/src/identity/oidc/keycloak_e2e.rs)
       # drives the real browser flow — the rendered login form included — and presents real
@@ -293,16 +285,8 @@ jobs:
         with:
           tool: cargo-nextest
 
-      - name: Enable sccache + mold
-        if: runner.environment == 'self-hosted'
-        run: |
-          {
-            echo "SCCACHE_BUCKET=llm-d-sccache-783952637884"
-            echo "SCCACHE_REGION=us-east-1"
-            echo "SCCACHE_S3_KEY_PREFIX=crucible"
-            echo "RUSTC_WRAPPER=sccache"
-            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold"
-          } >> "$GITHUB_ENV"
+      - if: runner.environment == 'self-hosted'
+        uses: ./.github/actions/self-hosted-rust
 
       - name: Model tests
         env:
@@ -332,16 +316,8 @@ jobs:
           # The GH cache API round-trips from EC2 are slower than sccache's in-region S3.
           cache: ${{ runner.environment == 'github-hosted' }}
 
-      - name: Enable sccache + mold
-        if: runner.environment == 'self-hosted'
-        run: |
-          {
-            echo "SCCACHE_BUCKET=llm-d-sccache-783952637884"
-            echo "SCCACHE_REGION=us-east-1"
-            echo "SCCACHE_S3_KEY_PREFIX=crucible"
-            echo "RUSTC_WRAPPER=sccache"
-            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold"
-          } >> "$GITHUB_ENV"
+      - if: runner.environment == 'self-hosted'
+        uses: ./.github/actions/self-hosted-rust
 
       - name: Format
         run: cargo fmt --all --check
@@ -501,16 +477,8 @@ jobs:
         with:
           tool: cargo-nextest
 
-      - name: Enable sccache + mold
-        if: runner.environment == 'self-hosted'
-        run: |
-          {
-            echo "SCCACHE_BUCKET=llm-d-sccache-783952637884"
-            echo "SCCACHE_REGION=us-east-1"
-            echo "SCCACHE_S3_KEY_PREFIX=crucible"
-            echo "RUSTC_WRAPPER=sccache"
-            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold"
-          } >> "$GITHUB_ENV"
+      - if: runner.environment == 'self-hosted'
+        uses: ./.github/actions/self-hosted-rust
 
       - name: Start Postgres
         if: needs.changes.outputs.controller == 'true'
@@ -548,16 +516,8 @@ jobs:
           cache: ${{ runner.environment == 'github-hosted' }}
           cache-key: kind-ubuntu24
 
-      - name: Enable sccache + mold
-        if: runner.environment == 'self-hosted'
-        run: |
-          {
-            echo "SCCACHE_BUCKET=llm-d-sccache-783952637884"
-            echo "SCCACHE_REGION=us-east-1"
-            echo "SCCACHE_S3_KEY_PREFIX=crucible"
-            echo "RUSTC_WRAPPER=sccache"
-            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold"
-          } >> "$GITHUB_ENV"
+      - if: runner.environment == 'self-hosted'
+        uses: ./.github/actions/self-hosted-rust
 
       - name: Install kind and kubectl
         run: |
@@ -656,16 +616,8 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
         with:
           cache: ${{ runner.environment == 'github-hosted' }}
-      - name: Enable sccache + mold
-        if: runner.environment == 'self-hosted'
-        run: |
-          {
-            echo "SCCACHE_BUCKET=llm-d-sccache-783952637884"
-            echo "SCCACHE_REGION=us-east-1"
-            echo "SCCACHE_S3_KEY_PREFIX=crucible"
-            echo "RUSTC_WRAPPER=sccache"
-            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold"
-          } >> "$GITHUB_ENV"
+      - if: runner.environment == 'self-hosted'
+        uses: ./.github/actions/self-hosted-rust
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       # `bun run test` invokes vitest; bare `bun test` would invoke Bun's test runner.
       - name: Check, test, and build UI
