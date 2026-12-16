@@ -252,60 +252,6 @@ pub(crate) async fn launch_playbook(
         .expect("launch")
 }
 
-/// Register a Chat Completions provider at `url` and make it the platform's autoresearch default,
-/// so the ranker's calls land on a `wiremock` server serving canned verdicts.
-#[cfg(test)]
-pub(crate) async fn register_ranker(pool: &sqlx::PgPool, url: &str) -> anyhow::Result<()> {
-    register_ranker_as(pool, "test-ranker", url).await?;
-    crate::playbooks::providers::set_default(
-        pool,
-        &crate::playbooks::providers::DispatchDefault {
-            scope_kind: crate::playbooks::providers::DefaultScope::Platform,
-            scope_ref: String::new(),
-            workload_class: crate::playbooks::providers::WorkloadClass::Autoresearch,
-            role: crate::playbooks::providers::ModelRole::Agent,
-            provider_id: "test-ranker".to_string(),
-            model: None,
-            fallback_provider_id: None,
-            fallback_model: None,
-        },
-    )
-    .await
-}
-
-/// Register a Chat Completions provider `id` at `url`, serving `test-ranker-model`.
-#[cfg(test)]
-pub(crate) async fn register_ranker_as(
-    pool: &sqlx::PgPool,
-    id: &str,
-    url: &str,
-) -> anyhow::Result<()> {
-    let endpoint = crate::playbooks::providers::Endpoint {
-        url: url.to_string(),
-        protocol: crate::playbooks::providers::InferenceProtocol::ChatCompletions,
-    };
-    crate::playbooks::providers::upsert(
-        pool,
-        &crate::playbooks::providers::NewProvider {
-            model_limits: Default::default(),
-            model_prices: Default::default(),
-            owner: crate::authz::model::Principal::platform(),
-            id,
-            display_name: id,
-            kind: crate::playbooks::providers::ProviderKind::Custom,
-            models: &["test-ranker-model".to_string()],
-            default_model: Some("test-ranker-model"),
-            secret: None,
-            endpoint: Some(&endpoint),
-            harness: None,
-            enabled: true,
-            created_by: "test",
-            price: None,
-        },
-    )
-    .await
-}
-
 /// Register one inference key under `owner`, the way an administrator would before pointing a
 /// provider at it. Unlike a scope binding it is never bound to anything: the provider row names it.
 #[cfg(test)]

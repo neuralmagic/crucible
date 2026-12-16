@@ -470,7 +470,6 @@ export function PlaybookLaunchPage() {
             />
             <ProviderModelField
               idPrefix="launch"
-              workloadClass="playbook"
               value={agent}
               onChange={(next) => {
                 setAgent(next);

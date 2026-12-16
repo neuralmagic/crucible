@@ -91,7 +91,9 @@ enum Command {
     /// it; `provider-update` with `"enabled": false` retires one that work still names.
     ProviderDelete(ops::providers::ProviderDelete),
 
-    /// The provider each scope's unpinned dispatches take, per workload class, and its fallback.
+    #[command(
+        about = "The provider each scope's unpinned dispatches take, per role, and its fallback"
+    )]
     DispatchDefaults(ops::providers::DispatchDefaults),
 
     /// Set one dispatch default from a JSON body (`PUT /api/config/dispatch-defaults`). Admin only.
@@ -160,7 +162,7 @@ enum Command {
     /// The broker contract names this controller accepts.
     Contracts(ops::issues::Contracts),
 
-    #[command(about = "Pack imports waiting to be registered or discarded.")]
+    #[command(about = "Pack imports waiting to be registered or discarded")]
     Approvals(ops::issues::Approvals),
 
     /// Propose a playbook pack import: fetch, compile, and store the preview an admin registers.

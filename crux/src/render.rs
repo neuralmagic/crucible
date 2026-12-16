@@ -1350,7 +1350,7 @@ pub fn dispatch_defaults(list: &[dto::DispatchDefault]) -> String {
                     "" => d.scope_kind.clone(),
                     scope_ref => format!("{}:{scope_ref}", d.scope_kind),
                 },
-                d.workload_class.clone(),
+                d.role.clone(),
                 d.provider.clone(),
                 or_dash(d.model.as_deref()),
                 or_dash(d.fallback_provider.as_deref()),
@@ -1364,7 +1364,7 @@ pub fn dispatch_defaults(list: &[dto::DispatchDefault]) -> String {
         table(
             &[
                 "SCOPE",
-                "CLASS",
+                "ROLE",
                 "PROVIDER",
                 "MODEL",
                 "FALLBACK",

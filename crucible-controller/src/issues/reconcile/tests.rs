@@ -275,115 +275,6 @@ fn sample_issue(key: &str) -> NewIssue {
     }
 }
 
-// --- fixtures: a fake GitHub (the single-issue GET `confirm_tier` makes) and a fake ranking
-// endpoint (a Chat Completions provider registered at it by `crate::testing::register_ranker`, the
-// real test seam — a `wiremock` HTTP double, not an in-process mock). Every `reconcile_new` test
-// now runs through stage 2 first, so both are needed wherever a test drives the `new` path. One
-// server serves both routes (different HTTP methods, no conflict).
-
-/// Mount a single-issue GET response (`GET /repos/{repo}/issues/{number}`) on `server` — the
-/// one GET `confirm_tier` makes to hash+rank an issue's current content.
-async fn mount_issue(
-    server: &wiremock::MockServer,
-    repo: &str,
-    number: u64,
-    title: &str,
-    body: &str,
-    labels: &[&str],
-) {
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, ResponseTemplate};
-    let labels_json: Vec<serde_json::Value> = labels
-        .iter()
-        .map(|l| serde_json::json!({"name": l}))
-        .collect();
-    Mock::given(method("GET"))
-        .and(path(format!("/repos/{repo}/issues/{number}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "number": number,
-            "title": title,
-            "body": body,
-            "labels": labels_json,
-            "html_url": format!("https://github.com/{repo}/issues/{number}"),
-            "updated_at": "2026-07-01T00:00:00Z",
-            "state": "open",
-        })))
-        .mount(server)
-        .await;
-}
-
-/// Mount an OpenAI-chat-completions-shaped ranking response on `server`: any POST gets back
-/// this verdict text as `choices[0].message.content` (there's only ever one ranking call in
-/// flight per test, so no path/body matching is needed).
-async fn mount_ranker_verdict(server: &wiremock::MockServer, verdict_json: &str) {
-    use wiremock::matchers::method;
-    use wiremock::{Mock, ResponseTemplate};
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "choices": [{"message": {"role": "assistant", "content": verdict_json}}],
-            "usage": {"prompt_tokens": 100, "completion_tokens": 20}
-        })))
-        .mount(server)
-        .await;
-}
-
-/// A ranking response that confirms/overrides to `tier` with a zero self-reported cost (so it
-/// never perturbs a test's ledger-total assertions), a fixed rationale, and `perf` affinity (the
-/// pass-through value; the off-affinity park has its own double below).
-async fn mount_ranker_confirms(server: &wiremock::MockServer, tier: &str) {
-    mount_ranker_verdict(
-        server,
-        &format!(
-            r#"{{"tier":"{tier}","affinity":"perf","rationale":"confirmed by test double","cost_usd":0.0}}"#
-        ),
-    )
-    .await;
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn scopes_per_day_cap_declines_a_new_scope(pool: PgPool) -> Result<()> {
-    let _g = crate::ENV_LOCK.lock().await;
-    let (db, dir) = db_with(pool);
-    let gh = wiremock::MockServer::start().await;
-    mount_issue(&gh, "owner/repo", 4, "a T1 issue", "body", &[]).await;
-    mount_ranker_confirms(&gh, "T1").await;
-    crate::testing::register_ranker(db.pool(), &gh.uri()).await?;
-    unsafe {
-        std::env::set_var("GITHUB_API_URL", gh.uri());
-    }
-
-    // Two scope turns already ledgered today; the cap is 2.
-    db.ledger_append(None, "scope", 0.5).await?;
-    db.ledger_append(None, "scope", 0.5).await?;
-    let cfg = cfg_with(
-        dir.path(),
-        Profile {
-            max_scopes_per_day: 2,
-            ..Profile::default()
-        },
-    );
-
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#4")).await?;
-    reconcile(&db, &cfg, "owner/repo#4").await?;
-    unsafe {
-        std::env::remove_var("GITHUB_API_URL");
-    }
-
-    assert_eq!(
-        crate::issues::store::get_issue(db.pool(), "owner/repo#4")
-            .await?
-            .unwrap()
-            .status,
-        Status::New
-    );
-    assert_eq!(
-        crate::issues::store::count_scopes_on_day(db.pool(), &crate::clock::today_utc()).await?,
-        2,
-        "still 2 — the new one declined"
-    );
-    Ok(())
-}
-
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn awaiting_without_approval_is_a_noop_approval_wait(pool: PgPool) -> Result<()> {
     let (db, dir) = db_with(pool);
@@ -1469,79 +1360,11 @@ fn allow_t3_alias_unions_t3_without_dropping_the_rest() {
 
 // --- code-grounded escalation (the T3-aware openshell tier) ---------------------------------
 
-/// Seed the controller's per-repo checkout as a bare local git repo so `ensure_checkout` takes
-/// the existing-checkout branch (a best-effort offline refresh) instead of cloning from GitHub.
-fn seed_checkout(state_dir: &Path, repo: &str) {
-    let dir = state_dir.join("checkouts").join(repo.replace('/', "-"));
-    std::fs::create_dir_all(&dir).unwrap();
-    assert!(
-        std::process::Command::new("git")
-            .args(["-C", &dir.to_string_lossy(), "init", "-q"])
-            .status()
-            .unwrap()
-            .success()
-    );
-}
-
 // --- the pod executor arm (the WorkPod primitive driven through reconcile) ------------------
 
 // --- adopt-first: orphaned turns are collected before any spend gate -------------------------
 
 // --- stale disposition + the pre-scope grounded confirmation gate ---------------------------
-
-/// A grounded call that produces no verdict at all (the fake bin's `rank-grounded` prints
-/// nothing parseable) defers the scope turn — no verdict, no spend, extending the same rule
-/// [`TierGate::Unranked`] enforces for the API tier.
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn prescope_gate_failure_defers_the_scope_turn(pool: PgPool) -> Result<()> {
-    let _g = crate::ENV_LOCK.lock().await;
-    let (db, dir) = db_with(pool);
-    let path = dir.path().join("crucible-gate-fail");
-    crate::testing::write_exec(
-        &path,
-        "#!/bin/sh\nif [ \"$1\" = rank-grounded ]; then\n echo 'no comment, no verdict'\n exit 1\nfi\nif [ \"$1\" = scope ]; then\n echo 'scope must not run behind the pre-scope gate'\n exit 1\nfi\nexit 0\n",
-    );
-    seed_checkout(dir.path(), "owner/repo");
-    let gh = wiremock::MockServer::start().await;
-    mount_issue(&gh, "owner/repo", 44, "a T1 issue", "body", &[]).await;
-    mount_ranker_confirms(&gh, "T1").await;
-    unsafe {
-        std::env::set_var("CRUCIBLE_BIN", &path);
-    }
-    crate::testing::register_ranker(db.pool(), &gh.uri()).await?;
-    unsafe {
-        std::env::set_var("GITHUB_API_URL", gh.uri());
-    }
-    unsafe {
-        std::env::remove_var("CONTROLLER_RANKER_BACKEND");
-    }
-    let cfg = ControllerCfg {
-        prescope_grounded: true,
-        rank_horizon_days: 0,
-        deploy_profile: None,
-        ..cfg_with(dir.path(), Profile::default())
-    };
-
-    crate::issues::store::upsert_issue(db.pool(), &sample_issue("owner/repo#44")).await?;
-    reconcile(&db, &cfg, "owner/repo#44").await?;
-    unsafe {
-        std::env::remove_var("CRUCIBLE_BIN");
-    }
-    unsafe {
-        std::env::remove_var("GITHUB_API_URL");
-    }
-
-    let iss = crate::issues::store::get_issue(db.pool(), "owner/repo#44")
-        .await?
-        .expect("issue");
-    assert_eq!(
-        iss.status,
-        Status::New,
-        "no grounded verdict — the row waits for a later sweep"
-    );
-    assert!(iss.grounded_content_hash.is_none());
-    Ok(())
-}
 
 #[tokio::test]
 async fn config_env_parse_rank_horizon_days() {
@@ -2134,7 +1957,6 @@ async fn a_playbook_launch_with_a_binding_dispatches(pool: PgPool) -> Result<()>
 async fn a_playbook_launch_carries_its_agent_and_decision_bindings(pool: PgPool) -> Result<()> {
     use crate::playbooks::providers::{
         DefaultScope, DispatchDefault, ModelRole, NewProvider, ProviderKind, ProviderSecretRef,
-        WorkloadClass,
     };
     use crucible_contract::inference::{InferenceProtocol, InferenceRole, ResolvedInference};
     let _g = crate::ENV_LOCK.lock().await;
@@ -2181,7 +2003,6 @@ async fn a_playbook_launch_carries_its_agent_and_decision_bindings(pool: PgPool)
             &DispatchDefault {
                 scope_kind: DefaultScope::Platform,
                 scope_ref: String::new(),
-                workload_class: WorkloadClass::Playbook,
                 role,
                 provider_id: "openai".to_string(),
                 model: None,

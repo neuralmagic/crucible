@@ -1865,13 +1865,13 @@ impl Schedule {
     }
 }
 
-/// The provider a scope's unpinned dispatches of one workload class take.
+/// The provider a scope's unpinned dispatches take for one role.
 #[derive(Debug, Clone, Deserialize)]
 pub struct DispatchDefault {
     pub scope_kind: String,
     #[serde(default)]
     pub scope_ref: String,
-    pub workload_class: String,
+    pub role: String,
     pub provider: String,
     #[serde(default)]
     pub model: Option<String>,

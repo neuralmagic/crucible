@@ -630,6 +630,10 @@ mod tests {
                 "0101_run_queue.sql",
                 "b9dfa47c3497aaf43a2667d041a8e0c9bbabe1ec7c3589511dd90e117582ec13",
             ),
+            (
+                "0102_dispatch_defaults_one_class.sql",
+                "c542474c8d489c4f3bcff3de3865fcc11f1ff33d08ead3aa7ef19fdd32ebcf35",
+            ),
         ];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
         for (name, want) in pinned {

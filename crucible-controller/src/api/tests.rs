@@ -8517,7 +8517,6 @@ async fn config_providers_lists_enabled_providers_and_the_defaults(pool: PgPool)
         &crate::playbooks::providers::DispatchDefault {
             scope_kind: crate::playbooks::providers::DefaultScope::Platform,
             scope_ref: String::new(),
-            workload_class: crate::playbooks::providers::WorkloadClass::Autoresearch,
             role: crate::playbooks::providers::ModelRole::Agent,
             provider_id: "plat-openai".to_string(),
             model: Some("gpt-5.6-sol".to_string()),
@@ -8558,7 +8557,6 @@ async fn config_providers_lists_enabled_providers_and_the_defaults(pool: PgPool)
     let defaults = v["defaults"].as_array().expect("defaults");
     assert_eq!(defaults.len(), 1);
     assert_eq!(defaults[0]["scope_kind"], "platform");
-    assert_eq!(defaults[0]["workload_class"], "autoresearch");
     assert_eq!(defaults[0]["provider"], "plat-openai");
     assert_eq!(defaults[0]["model"], "gpt-5.6-sol");
     Ok(())
@@ -8932,15 +8930,12 @@ async fn a_non_admin_owns_what_they_register_and_changes_nothing_else(pool: PgPo
             "/api/config/dispatch-defaults",
             serde_json::json!({
                 "scope_kind": "platform",
-                "workload_class": "playbook",
                 "provider": "plat-openai",
             }),
         )?,
-        HttpRequest::delete(
-            "/api/config/dispatch-defaults?scope_kind=platform&workload_class=playbook",
-        )
-        .header("x-auth-request-user", "mallory")
-        .body(Body::empty())?,
+        HttpRequest::delete("/api/config/dispatch-defaults?scope_kind=platform")
+            .header("x-auth-request-user", "mallory")
+            .body(Body::empty())?,
     ];
     for req in requests {
         let (method, uri) = (req.method().clone(), req.uri().clone());
@@ -9179,7 +9174,6 @@ async fn an_admin_sets_and_clears_a_dispatch_default(pool: PgPool) -> Result<()>
             serde_json::json!({
                 "scope_kind": "domain",
                 "scope_ref": "org/vllm",
-                "workload_class": "autoresearch",
                 "provider": "plat-openai",
                 "model": "gpt-5.6-sol",
             }),
@@ -9190,23 +9184,18 @@ async fn an_admin_sets_and_clears_a_dispatch_default(pool: PgPool) -> Result<()>
     assert_eq!(v["scope_ref"], "org/vllm");
     assert_eq!(v["provider"], "plat-openai");
     assert_eq!(
-        crate::playbooks::providers::resolve_dispatch(
-            db.pool(),
-            None,
-            Some("org/vllm"),
-            crate::playbooks::providers::WorkloadClass::Autoresearch,
-        )
-        .await?
-        .expect("the default resolves")
-        .model,
+        crate::playbooks::providers::resolve_dispatch(db.pool(), None, Some("org/vllm"))
+            .await?
+            .expect("the default resolves")
+            .model,
         "gpt-5.6-sol"
     );
 
     for bad in [
-        serde_json::json!({"scope_kind": "domain", "workload_class": "playbook", "provider": "plat-openai"}),
-        serde_json::json!({"scope_kind": "platform", "scope_ref": "org/vllm", "workload_class": "playbook", "provider": "plat-openai"}),
-        serde_json::json!({"scope_kind": "platform", "workload_class": "playbook", "provider": "retired"}),
-        serde_json::json!({"scope_kind": "platform", "workload_class": "playbook", "provider": "never-registered"}),
+        serde_json::json!({"scope_kind": "domain", "provider": "plat-openai"}),
+        serde_json::json!({"scope_kind": "platform", "scope_ref": "org/vllm", "provider": "plat-openai"}),
+        serde_json::json!({"scope_kind": "platform", "provider": "retired"}),
+        serde_json::json!({"scope_kind": "platform", "provider": "never-registered"}),
     ] {
         let res = app
             .clone()
@@ -9229,7 +9218,7 @@ async fn an_admin_sets_and_clears_a_dispatch_default(pool: PgPool) -> Result<()>
         .clone()
         .oneshot(
             HttpRequest::delete(
-                "/api/config/dispatch-defaults?scope_kind=domain&scope_ref=org%2Fvllm&workload_class=autoresearch",
+                "/api/config/dispatch-defaults?scope_kind=domain&scope_ref=org%2Fvllm",
             )
             .header("x-auth-request-user", "wren")
             .body(Body::empty())?,
@@ -9245,7 +9234,7 @@ async fn an_admin_sets_and_clears_a_dispatch_default(pool: PgPool) -> Result<()>
     let res = app
         .oneshot(
             HttpRequest::delete(
-                "/api/config/dispatch-defaults?scope_kind=domain&scope_ref=org%2Fvllm&workload_class=autoresearch",
+                "/api/config/dispatch-defaults?scope_kind=domain&scope_ref=org%2Fvllm",
             )
             .header("x-auth-request-user", "wren")
             .body(Body::empty())?,
@@ -9289,7 +9278,6 @@ async fn an_admin_sets_a_dispatch_default_with_a_fallback(pool: PgPool) -> Resul
             "/api/config/dispatch-defaults",
             serde_json::json!({
                 "scope_kind": "platform",
-                "workload_class": "autoresearch",
                 "provider": "pricetag",
                 "fallback_provider": "vertex",
                 "fallback_model": "claude-sonnet-5",
@@ -9301,13 +9289,7 @@ async fn an_admin_sets_a_dispatch_default_with_a_fallback(pool: PgPool) -> Resul
     assert_eq!(v["provider"], "pricetag");
     assert_eq!(v["fallback_provider"], "vertex");
     assert_eq!(v["fallback_model"], "claude-sonnet-5");
-    let chain = crate::playbooks::providers::resolve_chain(
-        db.pool(),
-        None,
-        None,
-        crate::playbooks::providers::WorkloadClass::Autoresearch,
-    )
-    .await?;
+    let chain = crate::playbooks::providers::resolve_chain(db.pool(), None, None).await?;
     assert_eq!(
         chain
             .iter()
@@ -9317,11 +9299,11 @@ async fn an_admin_sets_a_dispatch_default_with_a_fallback(pool: PgPool) -> Resul
     );
 
     for bad in [
-        serde_json::json!({"scope_kind": "platform", "workload_class": "autoresearch", "provider": "pricetag", "fallback_provider": "retired"}),
-        serde_json::json!({"scope_kind": "platform", "workload_class": "autoresearch", "provider": "pricetag", "fallback_provider": "never-registered"}),
-        serde_json::json!({"scope_kind": "platform", "workload_class": "autoresearch", "provider": "pricetag", "fallback_model": "claude-sonnet-5"}),
-        serde_json::json!({"scope_kind": "platform", "workload_class": "autoresearch", "provider": "pricetag", "fallback_provider": "pricetag"}),
-        serde_json::json!({"scope_kind": "platform", "workload_class": "autoresearch", "provider": "pricetag", "fallback_provider": "vertex", "fallback_model": "bad model; rm"}),
+        serde_json::json!({"scope_kind": "platform", "provider": "pricetag", "fallback_provider": "retired"}),
+        serde_json::json!({"scope_kind": "platform", "provider": "pricetag", "fallback_provider": "never-registered"}),
+        serde_json::json!({"scope_kind": "platform", "provider": "pricetag", "fallback_model": "claude-sonnet-5"}),
+        serde_json::json!({"scope_kind": "platform", "provider": "pricetag", "fallback_provider": "pricetag"}),
+        serde_json::json!({"scope_kind": "platform", "provider": "pricetag", "fallback_provider": "vertex", "fallback_model": "bad model; rm"}),
     ] {
         let res = app
             .clone()
@@ -9341,7 +9323,6 @@ async fn an_admin_sets_a_dispatch_default_with_a_fallback(pool: PgPool) -> Resul
             "/api/config/dispatch-defaults",
             serde_json::json!({
                 "scope_kind": "platform",
-                "workload_class": "autoresearch",
                 "provider": "pricetag",
             }),
         )?)
@@ -9380,8 +9361,8 @@ async fn an_admin_sets_a_decision_default_beside_the_agent_one(pool: PgPool) -> 
     let put = |body: serde_json::Value| admin_json("PUT", "/api/config/dispatch-defaults", body);
 
     for body in [
-        serde_json::json!({"scope_kind": "platform", "workload_class": "playbook", "provider": "anthropic"}),
-        serde_json::json!({"scope_kind": "platform", "workload_class": "playbook", "role": "decision", "provider": "openai"}),
+        serde_json::json!({"scope_kind": "platform", "provider": "anthropic"}),
+        serde_json::json!({"scope_kind": "platform", "role": "decision", "provider": "openai"}),
     ] {
         let res = app.clone().oneshot(put(body.clone())?).await?;
         assert_eq!(res.status(), StatusCode::OK, "{body}");
@@ -9435,26 +9416,18 @@ async fn an_admin_sets_a_decision_default_beside_the_agent_one(pool: PgPool) -> 
             ),
         ]
     );
-    let decision = crate::playbooks::providers::resolve_decision(
-        db.pool(),
-        None,
-        crate::playbooks::providers::WorkloadClass::Playbook,
-    )
-    .await?
-    .expect("the decision default resolves");
+    let decision = crate::playbooks::providers::resolve_decision(db.pool(), None)
+        .await?
+        .expect("the decision default resolves");
     assert_eq!(decision.model, "gpt-6-luna");
 
     for (bad, why) in [
         (
-            serde_json::json!({"scope_kind": "platform", "workload_class": "playbook", "role": "decision", "provider": "anthropic"}),
+            serde_json::json!({"scope_kind": "platform", "role": "decision", "provider": "anthropic"}),
             "cannot serve the decision role",
         ),
         (
-            serde_json::json!({"scope_kind": "platform", "workload_class": "autoresearch", "role": "decision", "provider": "openai"}),
-            "runs no route task",
-        ),
-        (
-            serde_json::json!({"scope_kind": "platform", "workload_class": "playbook", "role": "decision", "provider": "openai", "fallback_provider": "anthropic"}),
+            serde_json::json!({"scope_kind": "platform", "role": "decision", "provider": "openai", "fallback_provider": "anthropic"}),
             "fallback_provider \"anthropic\" cannot serve the decision role",
         ),
     ] {
@@ -9470,10 +9443,7 @@ async fn an_admin_sets_a_decision_default_beside_the_agent_one(pool: PgPool) -> 
             .header("x-auth-request-user", "wren")
             .body(Body::empty())
     };
-    let res = app
-        .clone()
-        .oneshot(delete("scope_kind=platform&workload_class=playbook")?)
-        .await?;
+    let res = app.clone().oneshot(delete("scope_kind=platform")?).await?;
     assert_eq!(
         res.status(),
         StatusCode::NO_CONTENT,
@@ -9486,15 +9456,11 @@ async fn an_admin_sets_a_decision_default_beside_the_agent_one(pool: PgPool) -> 
     );
     let res = app
         .clone()
-        .oneshot(delete(
-            "scope_kind=platform&workload_class=playbook&role=decision",
-        )?)
+        .oneshot(delete("scope_kind=platform&role=decision")?)
         .await?;
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     let res = app
-        .oneshot(delete(
-            "scope_kind=platform&workload_class=playbook&role=judge",
-        )?)
+        .oneshot(delete("scope_kind=platform&role=judge")?)
         .await?;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     Ok(())

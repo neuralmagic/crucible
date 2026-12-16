@@ -34,8 +34,8 @@ Commands:
   provider-delete       Deregister a provider and every default naming it. Refused while issues or
                         schedules pin it; `provider-update` with `"enabled": false` retires one that
                         work still names
-  dispatch-defaults     The provider each scope's unpinned dispatches take, per workload class, and
-                        its fallback
+  dispatch-defaults     The provider each scope's unpinned dispatches take, per role, and its
+                        fallback
   dispatch-default-set  Set one dispatch default from a JSON body (`PUT
                         /api/config/dispatch-defaults`). Admin only
   webhook-check         Check a transform's CEL from a JSON body (`filter`, `dedupe`, `derive`) the
@@ -66,7 +66,7 @@ Commands:
                         it narrated
   run-file              One captured file's content, by the key `run-files` listed it under
   contracts             The broker contract names this controller accepts
-  approvals             Pack imports waiting to be registered or discarded.
+  approvals             Pack imports waiting to be registered or discarded
   playbook-import       Propose a playbook pack import: fetch, compile, and store the preview an
                         admin registers
   draft-files           A draft pack's files at one save, with the version a save must be based on
@@ -184,8 +184,8 @@ Commands:
   provider-delete       Deregister a provider and every default naming it. Refused while issues or
                         schedules pin it; `provider-update` with `"enabled": false` retires one that
                         work still names
-  dispatch-defaults     The provider each scope's unpinned dispatches take, per workload class, and
-                        its fallback
+  dispatch-defaults     The provider each scope's unpinned dispatches take, per role, and its
+                        fallback
   dispatch-default-set  Set one dispatch default from a JSON body (`PUT
                         /api/config/dispatch-defaults`). Admin only
   webhook-check         Check a transform's CEL from a JSON body (`filter`, `dedupe`, `derive`) the
@@ -216,7 +216,7 @@ Commands:
                         it narrated
   run-file              One captured file's content, by the key `run-files` listed it under
   contracts             The broker contract names this controller accepts
-  approvals             Pack imports waiting to be registered or discarded.
+  approvals             Pack imports waiting to be registered or discarded
   playbook-import       Propose a playbook pack import: fetch, compile, and store the preview an
                         admin registers
   draft-files           A draft pack's files at one save, with the version a save must be based on
@@ -1468,7 +1468,7 @@ Options:
                                as nobody [env: CONTROLLER_API_TOKEN]
   -h, --help                   Print help
 ==== crux dispatch-defaults --help ====
-The provider each scope's unpinned dispatches take, per workload class, and its fallback
+The provider each scope's unpinned dispatches take, per role, and its fallback
 
 Usage: crux dispatch-defaults [OPTIONS]
 
@@ -1498,7 +1498,7 @@ Options:
   -h, --help
           Print help
 ==== crux dispatch-defaults -h ====
-The provider each scope's unpinned dispatches take, per workload class, and its fallback
+The provider each scope's unpinned dispatches take, per role, and its fallback
 
 Usage: crux dispatch-defaults [OPTIONS]
 
@@ -2598,7 +2598,7 @@ Options:
                                as nobody [env: CONTROLLER_API_TOKEN]
   -h, --help                   Print help
 ==== crux approvals --help ====
-Pack imports waiting to be registered or discarded.
+Pack imports waiting to be registered or discarded
 
 Usage: crux approvals [OPTIONS]
 
@@ -2628,7 +2628,7 @@ Options:
   -h, --help
           Print help
 ==== crux approvals -h ====
-Pack imports waiting to be registered or discarded.
+Pack imports waiting to be registered or discarded
 
 Usage: crux approvals [OPTIONS]
 
@@ -4538,8 +4538,8 @@ Commands:
   provider-delete       Deregister a provider and every default naming it. Refused while issues or
                         schedules pin it; `provider-update` with `"enabled": false` retires one that
                         work still names
-  dispatch-defaults     The provider each scope's unpinned dispatches take, per workload class, and
-                        its fallback
+  dispatch-defaults     The provider each scope's unpinned dispatches take, per role, and its
+                        fallback
   dispatch-default-set  Set one dispatch default from a JSON body (`PUT
                         /api/config/dispatch-defaults`). Admin only
   webhook-check         Check a transform's CEL from a JSON body (`filter`, `dedupe`, `derive`) the
@@ -4570,7 +4570,7 @@ Commands:
                         it narrated
   run-file              One captured file's content, by the key `run-files` listed it under
   contracts             The broker contract names this controller accepts
-  approvals             Pack imports waiting to be registered or discarded.
+  approvals             Pack imports waiting to be registered or discarded
   playbook-import       Propose a playbook pack import: fetch, compile, and store the preview an
                         admin registers
   draft-files           A draft pack's files at one save, with the version a save must be based on
@@ -4662,8 +4662,8 @@ Commands:
   provider-delete       Deregister a provider and every default naming it. Refused while issues or
                         schedules pin it; `provider-update` with `"enabled": false` retires one that
                         work still names
-  dispatch-defaults     The provider each scope's unpinned dispatches take, per workload class, and
-                        its fallback
+  dispatch-defaults     The provider each scope's unpinned dispatches take, per role, and its
+                        fallback
   dispatch-default-set  Set one dispatch default from a JSON body (`PUT
                         /api/config/dispatch-defaults`). Admin only
   webhook-check         Check a transform's CEL from a JSON body (`filter`, `dedupe`, `derive`) the
@@ -4694,7 +4694,7 @@ Commands:
                         it narrated
   run-file              One captured file's content, by the key `run-files` listed it under
   contracts             The broker contract names this controller accepts
-  approvals             Pack imports waiting to be registered or discarded.
+  approvals             Pack imports waiting to be registered or discarded
   playbook-import       Propose a playbook pack import: fetch, compile, and store the preview an
                         admin registers
   draft-files           A draft pack's files at one save, with the version a save must be based on

@@ -818,7 +818,6 @@ function DraftStudio({ id }: { id: string }) {
                 />
                 <ProviderModelField
                   idPrefix="studio"
-                  workloadClass="playbook"
                   value={agent}
                   onChange={(next) => {
                     setAgent(next);

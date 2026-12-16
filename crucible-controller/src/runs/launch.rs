@@ -8,7 +8,6 @@ use crate::client::Db;
 use crate::config::{ControllerCfg, PlaybookExecutor};
 use crate::issues::model::Issue;
 use crate::model::{ParkReason, ParkedBy, Status};
-use crate::playbooks::providers::WorkloadClass;
 use crate::runs::claim::{PLAYBOOK_DISPATCH_FAILED, RunClaim, RunOrigin, RunPlacement};
 use crate::runs::model::{RunDispatch, RunLocation, new_run_id};
 use anyhow::{Context, Result};
@@ -177,9 +176,7 @@ async fn start(db: &Db, cfg: &ControllerCfg, issue: &Issue) -> Result<()> {
             )
         }
     };
-    let dispatch =
-        crate::playbooks::providers::resolve_for_issue(db.pool(), issue, WorkloadClass::Playbook)
-            .await?;
+    let dispatch = crate::playbooks::providers::resolve_for_issue(db.pool(), issue).await?;
     let image = match preflight_image(db, issue, pack_agent.as_ref(), dispatch.as_ref()).await? {
         Ok(image) => image,
         Err(reason) => {
@@ -196,12 +193,8 @@ async fn start(db: &Db, cfg: &ControllerCfg, issue: &Issue) -> Result<()> {
         }
     };
     let agent = crate::playbooks::providers::AgentSelection::from_resolved(dispatch.as_ref());
-    let decision = crate::playbooks::providers::resolve_decision(
-        db.pool(),
-        Some(&issue.repo),
-        WorkloadClass::Playbook,
-    )
-    .await?;
+    let decision =
+        crate::playbooks::providers::resolve_decision(db.pool(), Some(&issue.repo)).await?;
     let inference = dispatch
         .iter()
         .map(|d| d.inference())

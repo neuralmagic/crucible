@@ -7,7 +7,7 @@ use crate::api::state::*;
 
 use crate::playbooks::providers::{
     DefaultScope, DispatchDefault, Endpoint, InferenceProtocol, ModelProvider, ModelRole,
-    ProviderKind, ProviderSecretRef, WorkloadClass,
+    ProviderKind, ProviderSecretRef,
 };
 
 use axum::extract::{Path, Query, State};
@@ -60,13 +60,11 @@ dto! {
 }
 
 dto! {
-    /// Where a scope's dispatches of one workload class go for one role when the launch names
-    /// nothing.
+    /// Where a scope's dispatches go for one role when the launch names nothing.
     pub struct DispatchDefaultDto: From<d: DispatchDefault> {
         pub scope_kind: DefaultScope,
         /// The domain name, empty for the platform-wide row.
         pub scope_ref: String,
-        pub workload_class: WorkloadClass,
         pub role: ModelRole,
         pub provider: String = d.provider_id,
         /// Null takes the provider's own default model.
@@ -1143,18 +1141,16 @@ fn in_use_body(id: &str, usage: &crate::playbooks::providers::ProviderUsage) -> 
 
 // --- the defaults a launch inherits (admin) ----------------------------------
 
-/// Point one scope's dispatches of one workload class at a provider for one role.
+/// Point one scope's dispatches at a provider for one role.
 #[derive(Debug, Deserialize, ToSchema)]
 pub(crate) struct DispatchDefaultBody {
     scope_kind: DefaultScope,
     /// The domain name a `domain` default covers. Absent, or empty, for the platform-wide row.
     #[serde(default)]
     scope_ref: Option<String>,
-    workload_class: WorkloadClass,
     /// What the default chooses a model for. Absent is the agent.
     #[serde(default = "agent_role")]
     role: ModelRole,
-    /// The registered provider id every unpinned dispatch of this class takes.
     provider: String,
     /// Absent takes the provider's own default model.
     #[serde(default)]
@@ -1179,21 +1175,9 @@ pub(crate) struct DispatchDefaultQuery {
     scope_kind: String,
     #[serde(default)]
     scope_ref: Option<String>,
-    workload_class: String,
     /// Absent is the agent.
     #[serde(default)]
     role: Option<String>,
-}
-
-/// Whether `class` dispatches anything that asks a model for `role`. An autoresearch loop runs no
-/// route task, so a decision default there would be a choice nothing ever reads.
-fn require_role_for_class(class: WorkloadClass, role: ModelRole) -> Result<(), String> {
-    match (class, role) {
-        (WorkloadClass::Autoresearch, ModelRole::Decision) => Err(
-            "an autoresearch loop runs no route task, so it takes no decision default".to_string(),
-        ),
-        (_, ModelRole::Agent) | (WorkloadClass::Playbook, ModelRole::Decision) => Ok(()),
-    }
 }
 
 /// The scope half of a default, checked: a domain default names a domain, and the platform row's
@@ -1301,9 +1285,6 @@ pub(crate) async fn put_dispatch_default(
         Ok(scope_ref) => scope_ref,
         Err(msg) => return unprocessable(msg),
     };
-    if let Err(msg) = require_role_for_class(body.workload_class, body.role) {
-        return unprocessable(msg);
-    }
     let (provider_id, model) =
         match default_target(&state, "", body.role, &body.provider, body.model.as_deref()).await {
             Ok(Ok(target)) => target,
@@ -1349,7 +1330,6 @@ pub(crate) async fn put_dispatch_default(
     let row = DispatchDefault {
         scope_kind: body.scope_kind,
         scope_ref,
-        workload_class: body.workload_class,
         role: body.role,
         provider_id,
         model,
@@ -1366,10 +1346,9 @@ pub(crate) async fn put_dispatch_default(
                 "config",
                 "config",
                 Some(&format!(
-                    "{} {} dispatches of {:?} now default their {} to provider {}{}",
+                    "{} {} dispatches now default their {} to provider {}{}",
                     row.scope_kind.as_str(),
                     row.scope_ref,
-                    row.workload_class.as_str(),
                     row.role.as_str(),
                     row.provider_id,
                     row.fallback_provider_id
@@ -1392,9 +1371,9 @@ pub(crate) async fn put_dispatch_default(
     params(DispatchDefaultQuery),
     responses(
         (status = 204, description = "Cleared; the scope inherits again"),
-        (status = 400, description = "The scope kind or workload class did not parse", body = ErrorBody),
+        (status = 400, description = "The scope kind or role did not parse", body = ErrorBody),
         (status = 403, description = "Caller is not an admin", body = ErrorBody),
-        (status = 404, description = "That scope had no default for that class and role", body = ErrorBody),
+        (status = 404, description = "That scope had no default for that role", body = ErrorBody),
         (status = 422, description = "The scope reference was refused", body = ErrorBody)
     )
 )]
@@ -1408,10 +1387,6 @@ pub(crate) async fn delete_dispatch_default(
         Ok(scope_kind) => scope_kind,
         Err(e) => return bad_request(e.to_string()),
     };
-    let class = match WorkloadClass::parse(&q.workload_class) {
-        Ok(class) => class,
-        Err(e) => return bad_request(e.to_string()),
-    };
     let role = match q.role.as_deref().map(ModelRole::parse).transpose() {
         Ok(role) => role.unwrap_or(ModelRole::Agent),
         Err(e) => return bad_request(e.to_string()),
@@ -1420,21 +1395,14 @@ pub(crate) async fn delete_dispatch_default(
         Ok(scope_ref) => scope_ref,
         Err(msg) => return unprocessable(msg),
     };
-    match crate::playbooks::providers::clear_default(
-        state.db.pool(),
-        scope_kind,
-        &scope_ref,
-        class,
-        role,
-    )
-    .await
+    match crate::playbooks::providers::clear_default(state.db.pool(), scope_kind, &scope_ref, role)
+        .await
     {
         Ok(true) => {}
         Ok(false) => {
             return not_found(format!(
-                "{} {scope_ref:?} has no {} {} default",
+                "{} {scope_ref:?} has no {} default",
                 scope_kind.as_str(),
-                class.as_str(),
                 role.as_str()
             ));
         }
@@ -1447,9 +1415,8 @@ pub(crate) async fn delete_dispatch_default(
                 "config",
                 "config",
                 Some(&format!(
-                    "{} {scope_ref} dispatches of {:?} inherit their {} again",
+                    "{} {scope_ref} dispatches inherit their {} again",
                     scope_kind.as_str(),
-                    class.as_str(),
                     role.as_str()
                 )),
                 None,

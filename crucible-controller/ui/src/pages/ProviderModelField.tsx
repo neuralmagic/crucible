@@ -7,7 +7,6 @@ import { ProviderIcon } from './ProviderIcon';
 
 type ProviderDto = components['schemas']['ProviderDto'];
 type DispatchDefaultDto = components['schemas']['DispatchDefaultDto'];
-type WorkloadClass = components['schemas']['WorkloadClass'];
 
 const OTHER = '__other__';
 
@@ -25,21 +24,14 @@ function describe(provider: ProviderDto) {
   );
 }
 
-/// The default a launch of this class inherits by picking nothing. Domain defaults are keyed by a
-/// domain the form does not know yet, so only the platform row can be shown here.
-function platformDefault(
-  defaults: readonly DispatchDefaultDto[],
-  workloadClass: WorkloadClass
-): DispatchDefaultDto | undefined {
-  return defaults.find(
-    (d) => d.scope_kind === 'platform' && d.workload_class === workloadClass && d.role === 'agent',
-  );
+/// The default a launch inherits by picking nothing. Domain defaults are keyed by a domain the
+/// form does not know yet, so only the platform row can be shown here.
+function platformDefault(defaults: readonly DispatchDefaultDto[]): DispatchDefaultDto | undefined {
+  return defaults.find((d) => d.scope_kind === 'platform' && d.role === 'agent');
 }
 
 interface ProviderModelFieldProps {
   idPrefix: string;
-  /// Which set of defaults this form's dispatches resolve through.
-  workloadClass: WorkloadClass;
   value: AgentPick;
   onChange: (next: AgentPick) => void;
 }
@@ -49,7 +41,6 @@ interface ProviderModelFieldProps {
 /// control whose only option is that.
 export function ProviderModelField({
   idPrefix,
-  workloadClass,
   value,
   onChange,
 }: ProviderModelFieldProps) {
@@ -60,7 +51,7 @@ export function ProviderModelField({
   const providers = registry.data.providers.filter((p) => p.roles.includes('agent'));
   if (providers.length === 0) return null;
 
-  const inherited = platformDefault(registry.data.defaults, workloadClass);
+  const inherited = platformDefault(registry.data.defaults);
   const inheritedProvider = providers.find((p) => p.id === inherited?.provider);
   const selected = providers.find((p) => p.id === value.provider);
 

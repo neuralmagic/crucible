@@ -32,7 +32,6 @@ import { optionValue } from './pickList';
 import { ProviderIcon } from './ProviderIcon';
 import { SharesSection } from './SharesSection';
 import {
-  CLASS_OPTIONS,
   ROLE_OPTIONS,
   servesRole,
   defaultBody,
@@ -436,7 +435,7 @@ function DetailSection({ provider, onClose }: { provider: ProviderDetailDto; onC
 const defaultsHelper = createDataColumnHelper<DispatchDefaultDto>();
 
 function defaultKey(row: DispatchDefaultDto): string {
-  return `${row.scope_kind}:${row.scope_ref}:${row.workload_class}:${row.role}`;
+  return `${row.scope_kind}:${row.scope_ref}:${row.role}`;
 }
 
 function defaultColumns(onEdit: ((row: DispatchDefaultDto) => void) | null, onClear: ((row: DispatchDefaultDto) => void) | null) {
@@ -453,11 +452,6 @@ function defaultColumns(onEdit: ((row: DispatchDefaultDto) => void) | null, onCl
             {row.original.scope_kind === 'platform' ? 'platform' : row.original.scope_ref}
           </Button>
         ),
-    }),
-    defaultsHelper.accessor('workload_class', {
-      header: 'Class',
-      enableSorting: false,
-      meta: { shrink: true, className: 'font-mono text-data text-ink-2' },
     }),
     defaultsHelper.accessor('role', {
       header: 'Role',
@@ -542,15 +536,6 @@ function DefaultFormFields({
           error={form.scopeRef.length > 0 ? error('scopeRef') : null}
         />
       )}
-      <SelectField
-        id="default-class"
-        label="Class"
-        value={form.workloadClass}
-        onChange={(workloadClass) => {
-          onChange({ ...form, workloadClass: optionValue(CLASS_OPTIONS, workloadClass, 'playbook') });
-        }}
-        options={CLASS_OPTIONS}
-      />
       <SelectField
         id="default-role"
         label="Role"
@@ -640,7 +625,6 @@ function DefaultsSection({ admin }: { admin: boolean }) {
         params: {
           query: {
             scope_kind: row.scope_kind,
-            workload_class: row.workload_class,
             role: row.role,
             ...(row.scope_kind === 'domain' ? { scope_ref: row.scope_ref } : {}),
           },

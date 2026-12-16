@@ -1425,13 +1425,8 @@ async fn an_empty_registry_renders_the_pod_it_always_did(pool: sqlx::PgPool) -> 
     let cfg = pod_cfg(&profile);
     let pack = crate::testing::fixtures::write_loop_pack(tmp.path());
 
-    let resolved = crate::playbooks::providers::resolve_dispatch(
-        &pool,
-        None,
-        Some("owner/repo"),
-        crate::playbooks::providers::WorkloadClass::Autoresearch,
-    )
-    .await?;
+    let resolved =
+        crate::playbooks::providers::resolve_dispatch(&pool, None, Some("owner/repo")).await?;
     assert_eq!(resolved, None, "nothing registered, nothing resolved");
 
     // The pre-registry render, reproduced from the engine's own options rather than from anything
@@ -1533,7 +1528,6 @@ async fn a_resolved_provider_reaches_the_loop_wrapper(pool: sqlx::PgPool) -> Res
         &crate::playbooks::providers::DispatchDefault {
             scope_kind: crate::playbooks::providers::DefaultScope::Platform,
             scope_ref: String::new(),
-            workload_class: crate::playbooks::providers::WorkloadClass::Autoresearch,
             role: crate::playbooks::providers::ModelRole::Agent,
             provider_id: "openai-plat".to_string(),
             model: None,
@@ -1542,13 +1536,8 @@ async fn a_resolved_provider_reaches_the_loop_wrapper(pool: sqlx::PgPool) -> Res
         },
     )
     .await?;
-    let resolved = crate::playbooks::providers::resolve_dispatch(
-        &pool,
-        None,
-        Some("owner/repo"),
-        crate::playbooks::providers::WorkloadClass::Autoresearch,
-    )
-    .await?;
+    let resolved =
+        crate::playbooks::providers::resolve_dispatch(&pool, None, Some("owner/repo")).await?;
 
     let db = Db::new(pool);
     let (dispatcher, pods) = WrapperRecorder::new();
@@ -1611,7 +1600,6 @@ async fn a_resolved_provider_reaches_the_playbook_wrapper(pool: sqlx::PgPool) ->
             model: Some("gpt-5.6-luna"),
         }),
         Some("owner/repo"),
-        crate::playbooks::providers::WorkloadClass::Playbook,
     )
     .await?;
 
@@ -3000,7 +2988,6 @@ async fn a_custom_provider_delivers_its_endpoint_and_price_beside_its_key(
             model: None,
         }),
         None,
-        crate::playbooks::providers::WorkloadClass::Autoresearch,
     )
     .await?;
 

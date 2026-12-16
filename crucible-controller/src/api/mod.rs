@@ -405,7 +405,6 @@ pub(crate) mod tests;
         crate::playbooks::api::providers::DispatchDefaultBody,
         crate::playbooks::api::providers::DispatchProvidersDto,
         crate::playbooks::providers::ProviderKind,
-        crate::playbooks::providers::WorkloadClass,
         crate::playbooks::providers::DefaultScope,
         crate::secrets::api::SecretDto,
         crate::secrets::api::SecretDetailDto,
