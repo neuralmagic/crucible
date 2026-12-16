@@ -2317,7 +2317,6 @@ impl KueueMcp {
                     "ownership": self.config.ownership,
                     "allowlist_profile": self.config.profile.name,
                     "results_max_bytes": self.config.results.as_ref().map(|r| r.max_bytes),
-                    "results_namespace_max_bytes": self.config.results.as_ref().map(|r| r.namespace_max_bytes),
                 }))
             }
             .await)

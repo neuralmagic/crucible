@@ -38,8 +38,7 @@ decision = """
 3. **Finish.** `POST` to the location with the part count and the whole archive's SHA-256. The server completes the multipart upload into an object of its own under namespace, Job, Job uid and pod, reads it back to check it against the digest and the manifest (every file, in order, at its size, no path leaving the directory, nothing after the gzip trailer), and only then writes the pod's collected record naming it. A damaged archive is deleted and recorded as failed. `DELETE` aborts the upload.
 
 - An upload is reached by its id and the token it was opened with, or one the same pod was issued since. A failure affects only its own upload: each upload completes into its own object, the collected record is written only if absent and read before any failure record, so once a pod's files are collected opening another upload answers their receipt and no later failure or upload replaces them.
-- Opening a new upload for a pod aborts the pod's earlier one. A periodic sweep aborts uploads opened longer ago than the upload window and a margin; a bucket lifecycle rule aborts any incomplete multipart upload the server lost track of.
-- Each namespace has a quota (32 GiB by default): its archives, its environments' and the room its open uploads may take. The server counts them by listing the bucket when an upload opens, under a lock that makes the check and the opening one step. An upload that would pass it is answered 507, which the sidecar retries like a 5xx.
+- A periodic sweep aborts uploads opened longer ago than the upload window and a margin; a bucket lifecycle rule aborts any incomplete multipart upload the server lost track of.
 - `workload_results` answers the stored list, paged, and file contents within a byte budget, naming every file it leaves out. A download endpoint under the same token and `pods/log` access check streams the whole archive from the bucket with its digest, and the client library writes it to a directory, checking the digest before it unpacks and refusing a path that leaves the directory.
 - The server refuses a pod's files whole, loudly, when they total more than its setting (8 GiB by default). It takes any number of files. Nothing is truncated or sampled.
 - The store keeps a Job's files until the Job is deleted, by `workload_delete` or its finished retention; a periodic sweep removes those of Jobs that are gone or recreated.
@@ -69,10 +68,6 @@ A Job's containers that exit within their own grace period leave the sidecar the
 A broken connection costs at most one part. A server restart costs nothing: open uploads and their parts live in the bucket.
 
 Finishing reads the archive back once from the bucket, so the receipt states what is stored, not what the collector claimed. The bucket must honor `If-None-Match` on PUT; one that ignores it would let a second upload of the same pod, finishing at the same moment, replace the first's record with its own whole archive.
-
-Quota is counted from the bucket itself, with no second record of usage that could drift from it. Opening an upload costs a listing of its namespace's prefixes. Two server replicas, during a rollout, each hold their own lock, so a namespace can pass its quota by the uploads they open at the same moment.
-
-One namespace cannot fill the bucket for the others. A namespace at its quota waits, retrying, until Jobs' results are deleted or its other uploads finish, and loses the files when the window closes first.
 
 A file the sidecar's user cannot read, or a directory nested past 64 levels, is listed as unread with the reason, not dropped.
 

@@ -180,7 +180,6 @@ the host (see the `crucible-kueue` README). It opens the upload at
 - **Review:** the server reviews the token with the guest's API server, through the guest
   kubeconfig it already holds, and reads the pod and its Job from the guest. A host token, or a
   token bound to another environment, is refused.
-- **Quota:** the environment's files count against the namespace it is in.
 - **Retention:** the files are kept until the Job is deleted, or the environment is deleted or
   expires. `client.results(..., environment=env_name)` downloads them.
 

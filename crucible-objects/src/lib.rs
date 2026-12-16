@@ -130,13 +130,6 @@ pub struct Part {
     pub etag: Option<String>,
 }
 
-/// An object [`ObjectStore::list_sized`] found.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Listed {
-    pub key: String,
-    pub bytes: u64,
-}
-
 /// An in-progress multipart upload in the bucket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InProgressUpload {
@@ -393,17 +386,7 @@ impl ObjectStore {
     }
 
     pub async fn list(&self, prefix: &str) -> Result<Vec<String>> {
-        Ok(self
-            .list_sized(prefix)
-            .await?
-            .into_iter()
-            .map(|o| o.key)
-            .collect())
-    }
-
-    /// Every object under `prefix`, with its size.
-    pub async fn list_sized(&self, prefix: &str) -> Result<Vec<Listed>> {
-        let mut objects = Vec::new();
+        let mut keys = Vec::new();
         let mut token: Option<String> = None;
         loop {
             let mut req = self
@@ -420,10 +403,7 @@ impl ObjectStore {
                 .map_err(|e| op_err("ListObjectsV2", prefix, e))?;
             for obj in out.contents() {
                 if let Some(key) = obj.key() {
-                    objects.push(Listed {
-                        key: key.to_string(),
-                        bytes: obj.size().and_then(|n| u64::try_from(n).ok()).unwrap_or(0),
-                    });
+                    keys.push(key.to_string());
                 }
             }
             if out.is_truncated() == Some(true) {
@@ -435,7 +415,7 @@ impl ObjectStore {
                 break;
             }
         }
-        Ok(objects)
+        Ok(keys)
     }
 
     pub async fn delete_prefix(&self, prefix: &str) -> Result<()> {

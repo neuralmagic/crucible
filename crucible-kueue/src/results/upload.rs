@@ -57,8 +57,6 @@ pub struct Uploads {
     pub audience: String,
     /// The most bytes of files one pod's upload may hold.
     pub max_bytes: u64,
-    /// The most bytes of results one namespace and its environments may hold.
-    pub namespace_max_bytes: u64,
     pub guest_api: GuestApi,
 }
 
@@ -462,7 +460,7 @@ async fn open(
         open.key.job().to_string(),
         open.pod.as_str().to_string(),
     );
-    match uploads.store.begin(open, uploads.namespace_max_bytes).await {
+    match uploads.store.begin(open).await {
         Ok(Begin::Opened(id)) => {
             tracing::info!(
                 environment,
@@ -486,29 +484,6 @@ async fn open(
         Ok(Begin::Collected(stored)) => collected(&stored).unwrap_or_else(|| {
             storage(std::io::Error::other("a collected record holds no receipt"))
         }),
-        Ok(Begin::OverQuota {
-            namespace,
-            used,
-            wanted,
-            limit,
-        }) => {
-            tracing::warn!(
-                environment,
-                namespace,
-                job = %job,
-                pod = %pod_str,
-                used,
-                wanted,
-                limit,
-                "results upload deferred over the namespace quota"
-            );
-            error(
-                StatusCode::INSUFFICIENT_STORAGE,
-                format!(
-                    "namespace {namespace} holds {used} bytes of results and open uploads, and this upload may take {wanted} more, over its {limit}-byte quota; try again once Jobs' results are deleted or other uploads finish"
-                ),
-            )
-        }
         Err(e) => storage(e),
     }
 }

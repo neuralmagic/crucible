@@ -176,7 +176,6 @@ async fn serve_environment() -> Served {
     let collector = Collector {
         image: "kueue".into(),
         max_bytes: u64::MAX,
-        namespace_max_bytes: u64::MAX,
         url: format!("http://{address}").parse().unwrap(),
         ca: None,
         upload_seconds: 60,

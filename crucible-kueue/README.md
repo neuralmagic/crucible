@@ -151,10 +151,7 @@ The server opens an upload only for the pod its token was issued to: a TokenRevi
 server's audience names the pod, which must be live, carry the collector and belong to a Job
 planned with results in a served namespace. Parts and the finishing call need the same token, or
 one the same pod was issued since. The server refuses files totalling more than
-`--results-max-bytes` (default 8 GiB) with HTTP 413. It answers 507 while the namespace's
-archives, its environments' and the room its open uploads reserve would pass
-`--results-namespace-max-bytes` (default 32 GiB); it counts them by listing the bucket when an
-upload opens, so there is no second record of usage to drift. It stores the archive in an
+`--results-max-bytes` (default 8 GiB) with HTTP 413. It stores the archive in an
 S3-compatible bucket (`--results-bucket s3://bucket[/prefix]`, or `--results-store <dir>` for
 local dev) under namespace, Job, Job uid and pod. Once a pod's files are collected nothing
 replaces them: the record naming them is written only if absent (`If-None-Match: *`), opening
@@ -188,8 +185,8 @@ past the budget are in `omitted`. `GET /results/<namespace>/<job>/<pod>`, or
 `/results/<namespace>/environments/<environment>/<job>/<pod>` (the reply's `download`, relative to
 the MCP URL), streams the whole archive with its digest in `x-crucible-sha256`, under
 the same token and access check; the client library's `results()` downloads it to disk, checks
-the digest, then unpacks every file. `whoami` answers `results_max_bytes` and
-`results_namespace_max_bytes`, or null on a server that collects none.
+the digest, then unpacks every file. `whoami` answers `results_max_bytes`, or null on a server
+that collects none.
 
 ## Environments
 
@@ -368,7 +365,6 @@ crucible-kueue \
 | `--cluster-domain` (`CLUSTER_DOMAIN`) | `cluster.local` | The cluster's DNS domain, for the host of an exposed workload's Service |
 | `--results-image` (`RESULTS_IMAGE`) | unset | An image holding this binary, run as the collector beside a Job planned with `results`. Workload namespaces must be able to pull it; name its pull secret with `--pull-secret name=registry`. Unset, or on a cluster older than Kubernetes 1.29, `results` is refused |
 | `--results-max-bytes` (`RESULTS_MAX_BYTES`) | `8589934592` | The most bytes of files collected from one pod. Past it they are listed and not collected |
-| `--results-namespace-max-bytes` (`RESULTS_NAMESPACE_MAX_BYTES`) | `34359738368` | The most bytes of results one namespace and its environments hold, counting what open uploads may take. Past it an upload is answered 507 and retries |
 | `--results-bucket` (`RESULTS_BUCKET`) | unset | `s3://bucket[/prefix]` uploaded results are kept in; credentials and `AWS_ENDPOINT_URL` come from the standard AWS chain |
 | `--accelerator-resource` (`ACCELERATOR_RESOURCES`) | `nvidia.com/gpu`, `nvidia.com/mig-*`, `amd.com/gpu`, `habana.ai/gaudi`, `google.com/tpu` | Resources `hardware_describe` counts; `*` matches a prefix |
 | `--accelerator-product-label` (`ACCELERATOR_PRODUCT_LABELS`) | `nvidia.com/gpu.product`, `amd.com/gpu.product-name`, `habana.ai/gaudi.product`, `cloud.google.com/gke-tpu-accelerator` | Node labels naming the product |

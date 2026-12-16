@@ -2047,7 +2047,6 @@ async fn serve_collecting(env: &Env, max_bytes: u64) -> String {
     config.results = Some(crucible_kueue::collector::Collector {
         image,
         max_bytes,
-        namespace_max_bytes: crucible_kueue::collector::DEFAULT_NAMESPACE_MAX_BYTES,
         url,
         ca: None,
         upload_seconds: crucible_kueue::collector::DEFAULT_UPLOAD_SECONDS,

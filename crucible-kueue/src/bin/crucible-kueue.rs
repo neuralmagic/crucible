@@ -279,14 +279,6 @@ struct Cli {
         default_value_t = collector::DEFAULT_MAX_BYTES
     )]
     results_max_bytes: u64,
-    /// The most bytes of results the server keeps for one namespace, its environments' included,
-    /// counting the most its open uploads may take. An upload past it waits, retrying, for room.
-    #[arg(
-        long,
-        env = "CRUCIBLE_KUEUE_RESULTS_NAMESPACE_MAX_BYTES",
-        default_value_t = collector::DEFAULT_NAMESPACE_MAX_BYTES
-    )]
-    results_namespace_max_bytes: u64,
     /// Seconds a collector may spend uploading after its Job's containers exit; a pod's
     /// terminationGracePeriodSeconds is raised by it.
     #[arg(
@@ -448,7 +440,6 @@ impl Cli {
                 (Some(image), Some(url), Some(store)) => Some(Collector {
                     image: image.clone(),
                     max_bytes: self.results_max_bytes,
-                    namespace_max_bytes: self.results_namespace_max_bytes,
                     url: url.clone(),
                     ca: self
                         .results_ca
@@ -973,8 +964,6 @@ mod tests {
             "/var/lib/crucible-kueue/results",
             "--results-max-bytes",
             "1048576",
-            "--results-namespace-max-bytes",
-            "4194304",
             "--results-upload-seconds",
             "120",
         ])
@@ -986,7 +975,6 @@ mod tests {
             Some(Collector {
                 image: "quay.io/example/crucible-kueue:1".into(),
                 max_bytes: 1_048_576,
-                namespace_max_bytes: 4_194_304,
                 url: "https://crucible-kueue.crucible-system.svc.cluster.local:8850"
                     .parse()
                     .unwrap(),

@@ -6,12 +6,12 @@
 //! `<upload>.tar.gz`, `collected.json` naming the one archive that was collected, and
 //! `outcome.json` for a refusal or failure. `collected.json` is written only when absent and read
 //! before `outcome.json`, so once a pod's files are collected nothing replaces them. Open uploads
-//! sit under `uploads/<namespace>/`, the namespace whose quota they count against.
+//! sit under `uploads/<upload>/`.
 
 use crate::config::GuestApi;
 use crate::results::{Damaged, Manifest, Receipt};
 use bytes::Bytes;
-use crucible_objects::{Listed, ObjectError, ObjectStore, Part};
+use crucible_objects::{ObjectError, ObjectStore, Part};
 use futures_util::{Stream, StreamExt};
 use k8s_openapi::api::batch::v1::Job;
 use kube::Api;
@@ -21,7 +21,6 @@ use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
@@ -198,13 +197,6 @@ impl JobKey {
     pub fn job(&self) -> &str {
         &self.job
     }
-
-    /// The namespace whose quota this Job's files count against: an environment's home.
-    pub fn charged_to(&self) -> &str {
-        self.environment
-            .as_ref()
-            .map_or(self.namespace.as_str(), |e| e.home.as_str())
-    }
 }
 
 /// A pod's name, checked to be one path component.
@@ -236,7 +228,7 @@ impl PodName {
     }
 }
 
-/// An upload's id: the namespace it is charged to, a dot, and 128 random bits in hex.
+/// An upload's id: 128 random bits in hex.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadId(String);
 
@@ -247,29 +239,20 @@ fn random_hex() -> io::Result<String> {
 }
 
 impl UploadId {
-    fn new(namespace: &str) -> io::Result<Self> {
-        Ok(Self(format!("{namespace}.{}", random_hex()?)))
+    fn new() -> io::Result<Self> {
+        Ok(Self(random_hex()?))
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        let (namespace, random) = raw.rsplit_once('.')?;
-        let fine = random.len() == 32
-            && random
+        let fine = raw.len() == 32
+            && raw
                 .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            && !namespace.contains('.')
-            && name("namespace", namespace).is_ok();
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
         fine.then(|| Self(raw.to_string()))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    fn namespace(&self) -> &str {
-        self.0
-            .rsplit_once('.')
-            .map_or("", |(namespace, _)| namespace)
     }
 }
 
@@ -348,11 +331,6 @@ impl Open {
         let parts = cap.div_ceil(part_bytes).clamp(1, MAX_PARTS);
         (part_bytes, u32::try_from(parts).unwrap_or(u32::MAX))
     }
-
-    /// The most bytes this upload's archive may take.
-    pub fn reserved(&self) -> u64 {
-        self.part_bytes.saturating_mul(u64::from(self.max_parts))
-    }
 }
 
 /// One received part recorded alongside an open upload.
@@ -368,12 +346,6 @@ pub struct StoredPart {
 pub enum Begin {
     Opened(UploadId),
     Collected(Stored),
-    OverQuota {
-        namespace: String,
-        used: u64,
-        wanted: u64,
-        limit: u64,
-    },
 }
 
 /// What [`Store::publish`] did.
@@ -519,23 +491,17 @@ impl Backend {
         }
     }
 
-    async fn list(&self, prefix: &str) -> io::Result<Vec<Listed>> {
+    async fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
         match self {
             Self::S3(s) => {
-                let raw = s
-                    .list_sized(&s.key(prefix))
-                    .await
-                    .map_err(io::Error::other)?;
+                let raw = s.list(&s.key(prefix)).await.map_err(io::Error::other)?;
                 let base = match s.location().prefix() {
                     "" => String::new(),
                     p => format!("{p}/"),
                 };
                 Ok(raw
                     .into_iter()
-                    .map(|o| Listed {
-                        key: o.key.strip_prefix(&base).unwrap_or(&o.key).to_string(),
-                        bytes: o.bytes,
-                    })
+                    .map(|k| k.strip_prefix(&base).unwrap_or(&k).to_string())
                     .collect())
             }
             Self::Local(root) => {
@@ -663,35 +629,22 @@ impl Backend {
 }
 
 /// Results store backed by S3 or a local directory.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Store {
     backend: Backend,
-    /// Serializes opening uploads, so a quota check and the upload it admits are one step.
-    opening: Arc<tokio::sync::Mutex<()>>,
 }
-
-impl PartialEq for Store {
-    fn eq(&self, other: &Self) -> bool {
-        self.backend == other.backend
-    }
-}
-
-impl Eq for Store {}
 
 impl Store {
-    fn new(backend: Backend) -> Self {
+    pub fn s3(objects: ObjectStore) -> Self {
         Self {
-            backend,
-            opening: Arc::default(),
+            backend: Backend::S3(objects),
         }
     }
 
-    pub fn s3(objects: ObjectStore) -> Self {
-        Self::new(Backend::S3(objects))
-    }
-
     pub fn local(root: impl Into<PathBuf>) -> Self {
-        Self::new(Backend::Local(root.into()))
+        Self {
+            backend: Backend::Local(root.into()),
+        }
     }
 
     /// A fresh prefix of a bucket on the S3-compatible server at `CRUCIBLE_TEST_S3_ENDPOINT`
@@ -758,13 +711,8 @@ impl Store {
         format!("{}{OUTCOME}", Self::pod_prefix(key, pod))
     }
 
-    fn uploads_of(namespace: &str) -> String {
-        format!("{UPLOADS}/{namespace}/")
-    }
-
     fn upload_prefix(id: &UploadId) -> String {
-        let random = id.0.rsplit_once('.').map_or("", |(_, r)| r);
-        format!("{}{random}/", Self::uploads_of(id.namespace()))
+        format!("{UPLOADS}/{}/", id.0)
     }
 
     fn upload_open_key(id: &UploadId) -> String {
@@ -839,8 +787,8 @@ impl Store {
     pub async fn pods(&self, key: &JobKey) -> io::Result<Vec<PodName>> {
         let prefix = Self::job_prefix(key);
         let mut pods = BTreeSet::new();
-        for object in self.backend.list(&prefix).await? {
-            if let Some(rest) = object.key.strip_prefix(&prefix)
+        for key in self.backend.list(&prefix).await? {
+            if let Some(rest) = key.strip_prefix(&prefix)
                 && let Some((pod, record)) = rest.split_once('/')
                 && (record == COLLECTED || record == OUTCOME)
                 && let Ok(pod) = PodName::parse(pod)
@@ -851,68 +799,12 @@ impl Store {
         Ok(pods.into_iter().collect())
     }
 
-    async fn open_uploads(&self, namespace: &str) -> io::Result<Vec<(UploadId, Open)>> {
-        let mut open = Vec::new();
-        for object in self.backend.list(&Self::uploads_of(namespace)).await? {
-            let Some(random) = object
-                .key
-                .strip_prefix(&Self::uploads_of(namespace))
-                .and_then(|rest| rest.strip_suffix(&format!("/{OPEN}")))
-            else {
-                continue;
-            };
-            if let Some(id) = UploadId::parse(&format!("{namespace}.{random}"))
-                && let Some(upload) = self.upload(&id).await?
-            {
-                open.push((id, upload));
-            }
-        }
-        Ok(open)
-    }
-
-    /// The bytes namespace `namespace` holds: its archives, its environments', and the most its
-    /// open uploads may take.
-    pub async fn used(&self, namespace: &str) -> io::Result<u64> {
-        let mut used = 0u64;
-        for prefix in [
-            format!("{NAMESPACES}/{namespace}/"),
-            format!("{ENVIRONMENTS}/{namespace}/"),
-        ] {
-            for object in self.backend.list(&prefix).await? {
-                if object.key.ends_with(ARCHIVE) {
-                    used = used.saturating_add(object.bytes);
-                }
-            }
-        }
-        for (_, upload) in self.open_uploads(namespace).await? {
-            used = used.saturating_add(upload.reserved());
-        }
-        Ok(used)
-    }
-
-    /// Opens an upload, in place of any other the same pod opened, when the pod's files are not
-    /// collected and its namespace has room for it under `quota` bytes.
-    pub async fn begin(&self, mut open: Open, quota: u64) -> io::Result<Begin> {
-        let _opening = self.opening.lock().await;
+    /// Opens an upload when the pod's files are not collected.
+    pub async fn begin(&self, mut open: Open) -> io::Result<Begin> {
         if let Some(collected) = self.collected(&open.key, &open.pod).await? {
             return Ok(Begin::Collected(collected));
         }
-        let namespace = open.key.charged_to().to_string();
-        for (id, other) in self.open_uploads(&namespace).await? {
-            if other.key == open.key && other.pod == open.pod {
-                self.abort(&id).await?;
-            }
-        }
-        let used = self.used(&namespace).await?;
-        if used.saturating_add(open.reserved()) > quota {
-            return Ok(Begin::OverQuota {
-                namespace,
-                used,
-                wanted: open.reserved(),
-                limit: quota,
-            });
-        }
-        let id = UploadId::new(&namespace)?;
+        let id = UploadId::new()?;
         let archive_key = Self::archive_key(&open.key, &open.pod, id.as_str());
         open.backend_upload_id = self.backend.create_multipart(&archive_key).await?;
         let raw = serde_json::to_vec(&open).map_err(io::Error::other)?;
@@ -963,11 +855,11 @@ impl Store {
     pub async fn parts(&self, id: &UploadId) -> io::Result<Vec<StoredPart>> {
         let prefix = Self::upload_prefix(id);
         let mut parts = Vec::new();
-        for object in self.backend.list(&prefix).await? {
-            if let Some(name) = object.key.strip_prefix(&prefix)
+        for key in self.backend.list(&prefix).await? {
+            if let Some(name) = key.strip_prefix(&prefix)
                 && name.starts_with(PART_PREFIX)
                 && name.ends_with(JSON)
-                && let Some(raw) = self.backend.get(&object.key).await?
+                && let Some(raw) = self.backend.get(&key).await?
                 && let Ok(part) = serde_json::from_slice::<StoredPart>(&raw)
             {
                 parts.push(part);
@@ -1125,10 +1017,10 @@ impl Store {
     async fn sweep_uploads(&self, abandon: Duration) -> io::Result<()> {
         let now = SystemTime::now();
         let mut ids = BTreeSet::new();
-        for object in self.backend.list(&format!("{UPLOADS}/")).await? {
-            let mut parts = object.key.split('/').skip(1);
-            if let (Some(namespace), Some(random)) = (parts.next(), parts.next())
-                && let Some(id) = UploadId::parse(&format!("{namespace}.{random}"))
+        for key in self.backend.list(&format!("{UPLOADS}/")).await? {
+            if let Some(rest) = key.strip_prefix(&format!("{UPLOADS}/"))
+                && let Some((id_str, _)) = rest.split_once('/')
+                && let Some(id) = UploadId::parse(id_str)
             {
                 ids.insert(id.0);
             }
@@ -1160,8 +1052,8 @@ impl Store {
     ) -> io::Result<()> {
         self.sweep_uploads(abandon).await?;
         let mut host_jobs = BTreeSet::new();
-        for object in self.backend.list(&format!("{NAMESPACES}/")).await? {
-            let mut parts = object.key.split('/');
+        for key in self.backend.list(&format!("{NAMESPACES}/")).await? {
+            let mut parts = key.split('/');
             if parts.next() == Some(NAMESPACES)
                 && let (Some(ns), Some(job), Some(uid), Some(_)) =
                     (parts.next(), parts.next(), parts.next(), parts.next())
@@ -1188,8 +1080,8 @@ impl Store {
     ) -> io::Result<()> {
         let mut envs: BTreeSet<EnvironmentKey> = BTreeSet::new();
         let mut guest_jobs: BTreeSet<JobKey> = BTreeSet::new();
-        for object in self.backend.list(&format!("{ENVIRONMENTS}/")).await? {
-            let mut parts = object.key.split('/');
+        for key in self.backend.list(&format!("{ENVIRONMENTS}/")).await? {
+            let mut parts = key.split('/');
             if parts.next() == Some(ENVIRONMENTS)
                 && let (Some(home), Some(env_name), Some(env_uid)) =
                     (parts.next(), parts.next(), parts.next())
@@ -1307,15 +1199,15 @@ fn nanos() -> u128 {
         .as_nanos()
 }
 
-fn local_list(root: &Path, prefix: &str) -> io::Result<Vec<Listed>> {
+fn local_list(root: &Path, prefix: &str) -> io::Result<Vec<String>> {
     let base = root.join(prefix.trim_end_matches('/'));
     let mut keys = Vec::new();
     walk_local(root, &base, &mut keys)?;
-    keys.sort_by(|a, b| a.key.cmp(&b.key));
+    keys.sort();
     Ok(keys)
 }
 
-fn walk_local(root: &Path, dir: &Path, out: &mut Vec<Listed>) -> io::Result<()> {
+fn walk_local(root: &Path, dir: &Path, out: &mut Vec<String>) -> io::Result<()> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1327,10 +1219,7 @@ fn walk_local(root: &Path, dir: &Path, out: &mut Vec<Listed>) -> io::Result<()> 
         if entry.file_type()?.is_dir() {
             walk_local(root, &path, out)?;
         } else if let Ok(rel) = path.strip_prefix(root) {
-            out.push(Listed {
-                key: rel.to_string_lossy().replace('\\', "/"),
-                bytes: entry.metadata()?.len(),
-            });
+            out.push(rel.to_string_lossy().replace('\\', "/"));
         }
     }
     Ok(())
@@ -1346,11 +1235,6 @@ mod tests {
 
     fn key(uid: &str) -> JobKey {
         JobKey::new("team-a", "bench", uid).unwrap()
-    }
-
-    fn guest_key(uid: &str) -> JobKey {
-        let env = EnvironmentKey::new("team-a", "dev", "env-uid").unwrap();
-        JobKey::in_environment(env, "default", "bench", uid).unwrap()
     }
 
     fn pod(name: &str) -> PodName {
@@ -1381,7 +1265,7 @@ mod tests {
             Outcome::Collected {
                 sha256: "ab".into(),
                 archive_bytes: 3,
-                upload: "team-a.00000000000000000000000000000000".into(),
+                upload: "0".repeat(32),
             },
             Manifest::default(),
         )
@@ -1414,7 +1298,7 @@ mod tests {
     ) -> (UploadId, Open, Vec<u8>) {
         let (manifest, archive) = archived(bytes);
         let Begin::Opened(id) = store
-            .begin(open(job.clone(), pod_name, manifest), u64::MAX)
+            .begin(open(job.clone(), pod_name, manifest))
             .await
             .unwrap()
         else {
@@ -1460,7 +1344,7 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .filter(|o| o.key.ends_with(ARCHIVE))
+            .filter(|k| k.ends_with(ARCHIVE))
             .count()
     }
 
@@ -1475,23 +1359,9 @@ mod tests {
             );
         }
         assert!(JobKey::new("team-a", "bench.v1", "0b6f2c1e-aaaa").is_ok());
-        let random = "0".repeat(32);
-        for bad in [
-            "",
-            "../../../../etc",
-            &"0".repeat(32),
-            &format!("team-a.{}", "A".repeat(32)),
-            &format!("../x.{random}"),
-            &format!("a.b.{random}"),
-        ] {
+        for bad in ["", "../../../../etc", &"A".repeat(32), &"0".repeat(31)] {
             assert_eq!(UploadId::parse(bad), None, "{bad}");
         }
-        assert_eq!(
-            UploadId::parse(&format!("team-a.{random}"))
-                .unwrap()
-                .namespace(),
-            "team-a"
-        );
     }
 
     #[tokio::test]
@@ -1523,10 +1393,7 @@ mod tests {
         );
         let (manifest, _) = archived(3);
         assert_eq!(
-            store
-                .begin(open(key("u1"), "p", manifest), u64::MAX)
-                .await
-                .unwrap(),
+            store.begin(open(key("u1"), "p", manifest)).await.unwrap(),
             Begin::Collected(record.clone())
         );
         let got = archive_of(&store, &key("u1"), "p", &record).await;
@@ -1652,11 +1519,7 @@ mod tests {
 
         let (_, other) = archived(6);
         let (manifest, _) = archived(5);
-        let Begin::Opened(id) = store
-            .begin(open(key("u1"), "p", manifest), u64::MAX)
-            .await
-            .unwrap()
-        else {
+        let Begin::Opened(id) = store.begin(open(key("u1"), "p", manifest)).await.unwrap() else {
             panic!("opened");
         };
         let opened = store.upload(&id).await.unwrap().unwrap();
@@ -1681,58 +1544,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_namespaces_archives_environments_and_open_uploads_count_against_its_quota() {
-        let (store, _root) = store().await;
-        let a = published(&store, &key("u1"), "p", 100).await;
-        let b = published(&store, &guest_key("e1"), "p", 50).await;
-        published(
-            &store,
-            &JobKey::new("team-b", "bench", "u").unwrap(),
-            "p",
-            1000,
-        )
-        .await;
-        let stored = [a, b]
-            .iter()
-            .map(|s| s.receipt().unwrap().archive_bytes)
-            .sum::<u64>();
-        assert_eq!(store.used("team-a").await.unwrap(), stored);
-
-        let (manifest, _) = archived(10);
-        let first = open(key("u2"), "q", manifest.clone());
-        let reserved = first.reserved();
-        let quota = stored + reserved;
-        let Begin::Opened(id) = store.begin(first.clone(), quota).await.unwrap() else {
-            panic!("the first upload fits");
-        };
-        assert_eq!(store.used("team-a").await.unwrap(), quota);
-        assert_eq!(
-            store
-                .begin(open(key("u2"), "r", manifest), quota)
-                .await
-                .unwrap(),
-            Begin::OverQuota {
-                namespace: "team-a".into(),
-                used: quota,
-                wanted: reserved,
-                limit: quota,
-            }
-        );
-        let Begin::Opened(again) = store.begin(first, quota).await.unwrap() else {
-            panic!("a pod's new upload takes the place of its old one");
-        };
-        assert_eq!(store.upload(&id).await.unwrap(), None);
-        store.abort(&again).await.unwrap();
-        assert_eq!(store.used("team-a").await.unwrap(), stored);
-    }
-
-    #[tokio::test]
-    async fn an_abandoned_upload_is_swept_and_its_room_returned() {
+    async fn an_abandoned_upload_is_swept() {
         let (store, _root) = store().await;
         let (manifest, archive) = archived(3);
         let mut stale = open(key("live"), "p", manifest.clone());
         stale.opened -= 3600;
-        let Begin::Opened(stale_id) = store.begin(stale, u64::MAX).await.unwrap() else {
+        let Begin::Opened(stale_id) = store.begin(stale).await.unwrap() else {
             panic!("opened");
         };
         let stale_open = store.upload(&stale_id).await.unwrap().unwrap();
@@ -1740,9 +1557,8 @@ mod tests {
             .put_part(&stale_id, &stale_open, 1, archive)
             .await
             .unwrap();
-        let fresh_open = open(key("live"), "q", manifest);
-        let fresh_reserved = fresh_open.reserved();
-        let Begin::Opened(fresh) = store.begin(fresh_open, u64::MAX).await.unwrap() else {
+        let Begin::Opened(fresh) = store.begin(open(key("live"), "q", manifest)).await.unwrap()
+        else {
             panic!("opened");
         };
 
@@ -1757,7 +1573,6 @@ mod tests {
         assert_eq!(store.upload(&stale_id).await.unwrap(), None);
         assert!(store.parts(&stale_id).await.unwrap().is_empty());
         assert!(store.upload(&fresh).await.unwrap().is_some());
-        assert_eq!(store.used("team-a").await.unwrap(), fresh_reserved);
     }
 
     fn cluster(job_uid: Option<&'static str>) -> kube::Client {
