@@ -223,10 +223,6 @@ jobs:
       - name: Build tests
         run: cargo nextest run $PACKAGES --all-features --locked --no-run
 
-      - name: Build model tests
-        if: needs.changes.outputs.plan_model_tests == 'true'
-        run: cargo nextest run -p crucible --lib --all-features --locked --cargo-profile model --no-run
-
       - name: Wait for Keycloak
         if: needs.changes.outputs.keycloak == 'true'
         run: |
@@ -256,12 +252,6 @@ jobs:
           [ "$KEYCLOAK" = true ] || filter="$filter - test(keycloak_e2e::)"
           cargo nextest run $PACKAGES --all-features --locked --no-tests=pass -E "$filter"
 
-      - name: Model tests
-        if: needs.changes.outputs.plan_model_tests == 'true'
-        run: |
-          cargo nextest run -p crucible --lib --all-features --locked --cargo-profile model \
-            -E 'test(every_three_task_graph_keeps_the_model_invariants)'
-
       - name: Stop Keycloak
         if: always() && env.KEYCLOAK_CONTAINER != ''
         run: docker rm -f "$KEYCLOAK_CONTAINER" || true
@@ -281,6 +271,45 @@ jobs:
       - name: sccache stats
         if: runner.environment == 'self-hosted' && always()
         run: sccache --show-stats
+
+  # The executor against the plan model on every three-task graph, optimized.
+  model-tests:
+    needs: changes
+    if: needs.changes.outputs.plan_model_tests == 'true'
+    timeout-minutes: 30
+    runs-on: ${{ needs.changes.outputs.trusted == 'true' && fromJSON('["self-hosted", "beefy", "rust"]') || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 # v1.16.1
+        with:
+          cache: ${{ runner.environment == 'github-hosted' }}
+
+      - name: Install cargo-nextest (hosted only)
+        if: runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@9e1e5806d4a4822de933115878265be9aaa786d9 # v2.82.2
+        with:
+          tool: cargo-nextest
+
+      - name: Enable sccache + mold
+        if: runner.environment == 'self-hosted'
+        run: |
+          {
+            echo "SCCACHE_BUCKET=llm-d-sccache-783952637884"
+            echo "SCCACHE_REGION=us-east-1"
+            echo "SCCACHE_S3_KEY_PREFIX=crucible"
+            echo "RUSTC_WRAPPER=sccache"
+            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold"
+          } >> "$GITHUB_ENV"
+
+      - name: Model tests
+        env:
+          SQLX_OFFLINE: "true"
+        run: |
+          cargo nextest run -p crucible --lib --all-features --locked --cargo-profile model \
+            -E 'test(every_three_task_graph_keeps_the_model_invariants)'
 
   # Formatting, guards, clippy, and generated docs; beside the test jobs, fmt first.
   lint:
@@ -596,7 +625,7 @@ jobs:
   # The required check: green only when `changes` picked the jobs and every job it needs
   # passed or was not picked.
   build-and-test:
-    needs: [changes, lint, gov, test-all-features, test-default-features, ui, audit, kueue-python]
+    needs: [changes, lint, gov, test-all-features, model-tests, test-default-features, ui, audit, kueue-python]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -607,6 +636,7 @@ jobs:
             ran "${{ needs.lint.result }}" &&
             ran "${{ needs.gov.result }}" &&
             ran "${{ needs.test-all-features.result }}" &&
+            ran "${{ needs.model-tests.result }}" &&
             ran "${{ needs.test-default-features.result }}" &&
             ran "${{ needs.ui.result }}" &&
             ran "${{ needs.audit.result }}" &&
