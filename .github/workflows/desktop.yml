@@ -241,19 +241,13 @@ jobs:
             crucible-desktop -> target
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Enable sccache + mold
-        if: runner.environment == 'self-hosted'
-        run: |
-          {
-            echo "SCCACHE_BUCKET=llm-d-sccache-783952637884"
-            echo "SCCACHE_REGION=us-east-1"
-            echo "SCCACHE_S3_KEY_PREFIX=crucible"
-            echo "RUSTC_WRAPPER=sccache"
-            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold"
-          } >> "$GITHUB_ENV"
-
       - name: Rune
         run: sh crucible-desktop/rune-patches.sh
+
+      - if: runner.environment == 'self-hosted'
+        uses: ./.github/actions/self-hosted-rust
+        with:
+          lockfiles: Cargo.lock crucible-desktop/Cargo.lock
 
       # The engine JavaScript view plugins run in, which the app is built with.
       - name: JavaScript engine

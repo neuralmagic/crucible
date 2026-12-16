@@ -1,0 +1,37 @@
+name: Self-hosted Rust
+description: "Point cargo at the shared sccache bucket and mold, and restore cargo's git dependency databases from the same bucket."
+inputs:
+  lockfiles:
+    description: Space-separated Cargo.lock paths whose git sources key the cache.
+    default: Cargo.lock
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        {
+          echo "SCCACHE_BUCKET=llm-d-sccache-783952637884"
+          echo "SCCACHE_REGION=us-east-1"
+          echo "SCCACHE_S3_KEY_PREFIX=crucible"
+          echo "RUSTC_WRAPPER=sccache"
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold"
+        } >> "$GITHUB_ENV"
+
+    - shell: bash
+      env:
+        LOCKFILES: ${{ inputs.lockfiles }}
+      run: |
+        home=${CARGO_HOME:-$HOME/.cargo}
+        sum=$({ grep -h '^source = "git+' $LOCKFILES || true; } | sort -u | sha256sum | cut -c1-16)
+        url=s3://llm-d-sccache-783952637884/crucible/cargo-git/$sum.tar
+        mkdir -p "$home"
+        if aws s3 cp --region us-east-1 --only-show-errors "$url" - | tar -x -C "$home"; then
+          echo "restored $url"
+        else
+          for lock in $LOCKFILES; do
+            cargo fetch --locked --manifest-path "$(dirname "$lock")/Cargo.toml"
+          done
+          if [ -d "$home/git/db" ]; then
+            tar -c -C "$home" git/db | aws s3 cp --region us-east-1 --only-show-errors - "$url"
+          fi
+        fi
