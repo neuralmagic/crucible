@@ -229,8 +229,23 @@ impl PodName {
 }
 
 /// An upload's id: 128 random bits in hex.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct UploadId(String);
+
+impl TryFrom<String> for UploadId {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<Self, String> {
+        Self::parse(&raw).ok_or_else(|| format!("{raw:?} is not an upload id"))
+    }
+}
+
+impl From<UploadId> for String {
+    fn from(id: UploadId) -> Self {
+        id.0
+    }
+}
 
 fn random_hex() -> io::Result<String> {
     let mut bytes = [0u8; 16];
@@ -264,7 +279,7 @@ pub enum Outcome {
     Collected {
         sha256: String,
         archive_bytes: u64,
-        upload: String,
+        upload: UploadId,
     },
     Refused {
         reason: String,
@@ -634,6 +649,67 @@ pub struct Store {
     backend: Backend,
 }
 
+/// Where each record lives in the store; the layout is described at the top of this module.
+impl JobKey {
+    fn prefix(&self) -> String {
+        match &self.environment {
+            None => format!("{NAMESPACES}/{}/{}/{}/", self.namespace, self.job, self.uid),
+            Some(env) => format!(
+                "{}{}/{}/{}/",
+                env.prefix(),
+                self.namespace,
+                self.job,
+                self.uid
+            ),
+        }
+    }
+}
+
+impl EnvironmentKey {
+    fn prefix(&self) -> String {
+        format!("{ENVIRONMENTS}/{}/{}/{}/", self.home, self.name, self.uid)
+    }
+}
+
+/// The records of one pod's files.
+struct PodRecords(String);
+
+impl PodRecords {
+    fn of(key: &JobKey, pod: &PodName) -> Self {
+        Self(format!("{}{}/", key.prefix(), pod.0))
+    }
+
+    fn archive(&self, upload: &UploadId) -> String {
+        format!("{}{}{ARCHIVE}", self.0, upload.0)
+    }
+
+    fn collected(&self) -> String {
+        format!("{}{COLLECTED}", self.0)
+    }
+
+    fn outcome(&self) -> String {
+        format!("{}{OUTCOME}", self.0)
+    }
+}
+
+impl UploadId {
+    fn prefix(&self) -> String {
+        format!("{UPLOADS}/{}/", self.0)
+    }
+
+    fn open_record(&self) -> String {
+        format!("{}{OPEN}", self.prefix())
+    }
+
+    fn completed_record(&self) -> String {
+        format!("{}{COMPLETED}", self.prefix())
+    }
+
+    fn part_record(&self, part: u32) -> String {
+        format!("{}{PART_PREFIX}{part:05}{JSON}", self.prefix())
+    }
+}
+
 impl Store {
     pub fn s3(objects: ObjectStore) -> Self {
         Self {
@@ -680,53 +756,6 @@ impl Store {
         self.backend.check().await
     }
 
-    fn job_prefix(key: &JobKey) -> String {
-        match &key.environment {
-            None => format!("{NAMESPACES}/{}/{}/{}/", key.namespace, key.job, key.uid),
-            Some(env) => format!(
-                "{ENVIRONMENTS}/{}/{}/{}/{}/{}/{}/",
-                env.home, env.name, env.uid, key.namespace, key.job, key.uid
-            ),
-        }
-    }
-
-    #[cfg(feature = "environments")]
-    fn env_prefix(env: &EnvironmentKey) -> String {
-        format!("{ENVIRONMENTS}/{}/{}/{}/", env.home, env.name, env.uid)
-    }
-
-    fn pod_prefix(key: &JobKey, pod: &PodName) -> String {
-        format!("{}{}/", Self::job_prefix(key), pod.0)
-    }
-
-    fn archive_key(key: &JobKey, pod: &PodName, upload: &str) -> String {
-        format!("{}{upload}{ARCHIVE}", Self::pod_prefix(key, pod))
-    }
-
-    fn collected_key(key: &JobKey, pod: &PodName) -> String {
-        format!("{}{COLLECTED}", Self::pod_prefix(key, pod))
-    }
-
-    fn outcome_key(key: &JobKey, pod: &PodName) -> String {
-        format!("{}{OUTCOME}", Self::pod_prefix(key, pod))
-    }
-
-    fn upload_prefix(id: &UploadId) -> String {
-        format!("{UPLOADS}/{}/", id.0)
-    }
-
-    fn upload_open_key(id: &UploadId) -> String {
-        format!("{}{OPEN}", Self::upload_prefix(id))
-    }
-
-    fn upload_completed_key(id: &UploadId) -> String {
-        format!("{}{COMPLETED}", Self::upload_prefix(id))
-    }
-
-    fn upload_part_key(id: &UploadId, part: u32) -> String {
-        format!("{}{PART_PREFIX}{part:05}{JSON}", Self::upload_prefix(id))
-    }
-
     async fn get_record(&self, key: &str) -> io::Result<Option<Stored>> {
         match self.backend.get(key).await? {
             Some(raw) => serde_json::from_slice(&raw)
@@ -737,14 +766,14 @@ impl Store {
     }
 
     async fn collected(&self, key: &JobKey, pod: &PodName) -> io::Result<Option<Stored>> {
-        self.get_record(&Self::collected_key(key, pod)).await
+        self.get_record(&PodRecords::of(key, pod).collected()).await
     }
 
     /// The pod's record in force: what was collected, else its last refusal or failure.
     pub async fn read(&self, key: &JobKey, pod: &PodName) -> io::Result<Option<Stored>> {
         match self.collected(key, pod).await? {
             Some(collected) => Ok(Some(collected)),
-            None => self.get_record(&Self::outcome_key(key, pod)).await,
+            None => self.get_record(&PodRecords::of(key, pod).outcome()).await,
         }
     }
 
@@ -762,7 +791,7 @@ impl Store {
             ));
         };
         self.backend
-            .get_stream(&Self::archive_key(key, pod, upload))
+            .get_stream(&PodRecords::of(key, pod).archive(upload))
             .await
     }
 
@@ -773,19 +802,21 @@ impl Store {
         if matches!(stored.outcome, Outcome::Collected { .. }) {
             if self
                 .backend
-                .put_if_absent(&Self::collected_key(key, pod), raw)
+                .put_if_absent(&PodRecords::of(key, pod).collected(), raw)
                 .await?
             {
                 return Ok(stored.clone());
             }
         } else if self.collected(key, pod).await?.is_none() {
-            self.backend.put(&Self::outcome_key(key, pod), raw).await?;
+            self.backend
+                .put(&PodRecords::of(key, pod).outcome(), raw)
+                .await?;
         }
         Ok(self.read(key, pod).await?.unwrap_or_else(|| stored.clone()))
     }
 
     pub async fn pods(&self, key: &JobKey) -> io::Result<Vec<PodName>> {
-        let prefix = Self::job_prefix(key);
+        let prefix = key.prefix();
         let mut pods = BTreeSet::new();
         for key in self.backend.list(&prefix).await? {
             if let Some(rest) = key.strip_prefix(&prefix)
@@ -805,10 +836,10 @@ impl Store {
             return Ok(Begin::Collected(collected));
         }
         let id = UploadId::new()?;
-        let archive_key = Self::archive_key(&open.key, &open.pod, id.as_str());
+        let archive_key = PodRecords::of(&open.key, &open.pod).archive(&id);
         open.backend_upload_id = self.backend.create_multipart(&archive_key).await?;
         let raw = serde_json::to_vec(&open).map_err(io::Error::other)?;
-        if let Err(e) = self.backend.put(&Self::upload_open_key(&id), raw).await {
+        if let Err(e) = self.backend.put(&id.open_record(), raw).await {
             let _ = self
                 .backend
                 .abort_multipart(&archive_key, &open.backend_upload_id)
@@ -819,7 +850,7 @@ impl Store {
     }
 
     pub async fn upload(&self, id: &UploadId) -> io::Result<Option<Open>> {
-        match self.backend.get(&Self::upload_open_key(id)).await? {
+        match self.backend.get(&id.open_record()).await? {
             Some(raw) => serde_json::from_slice(&raw)
                 .map(Some)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
@@ -836,7 +867,7 @@ impl Store {
     ) -> io::Result<()> {
         let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
         let part_number = i32::try_from(part).map_err(io::Error::other)?;
-        let archive_key = Self::archive_key(&open.key, &open.pod, id.as_str());
+        let archive_key = PodRecords::of(&open.key, &open.pod).archive(id);
         let uploaded = self
             .backend
             .upload_part(&archive_key, &open.backend_upload_id, part_number, data)
@@ -847,13 +878,11 @@ impl Store {
             etag: uploaded.etag,
         };
         let raw = serde_json::to_vec(&record).map_err(io::Error::other)?;
-        self.backend
-            .put(&Self::upload_part_key(id, part), raw)
-            .await
+        self.backend.put(&id.part_record(part), raw).await
     }
 
     pub async fn parts(&self, id: &UploadId) -> io::Result<Vec<StoredPart>> {
-        let prefix = Self::upload_prefix(id);
+        let prefix = id.prefix();
         let mut parts = Vec::new();
         for key in self.backend.list(&prefix).await? {
             if let Some(name) = key.strip_prefix(&prefix)
@@ -906,7 +935,7 @@ impl Store {
         parts: &[StoredPart],
         sha256: &str,
     ) -> io::Result<Published> {
-        let archive_key = Self::archive_key(&open.key, &open.pod, id.as_str());
+        let archive_key = PodRecords::of(&open.key, &open.pod).archive(id);
         if let Some(collected) = self.collected(&open.key, &open.pod).await? {
             self.abort(id).await?;
             return Ok(Published::Stored(collected));
@@ -920,7 +949,7 @@ impl Store {
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
-        let completed_key = Self::upload_completed_key(id);
+        let completed_key = id.completed_record();
         if self.backend.get(&completed_key).await?.is_none() {
             self.backend
                 .complete_multipart(&archive_key, &open.backend_upload_id, &s3_parts)
@@ -938,7 +967,7 @@ impl Store {
                     Outcome::Collected {
                         sha256: read.sha256,
                         archive_bytes: read.bytes,
-                        upload: id.as_str().to_string(),
+                        upload: id.clone(),
                     },
                     open.manifest.clone(),
                 );
@@ -966,23 +995,18 @@ impl Store {
     }
 
     async fn forget_upload(&self, id: &UploadId) {
-        if let Err(e) = self.backend.delete_prefix(&Self::upload_prefix(id)).await {
+        if let Err(e) = self.backend.delete_prefix(&id.prefix()).await {
             tracing::warn!(upload = id.as_str(), error = %e, "could not remove a finished upload's metadata");
         }
     }
 
     pub async fn abort(&self, id: &UploadId) -> io::Result<()> {
         if let Some(open) = self.upload(id).await? {
-            let archive_key = Self::archive_key(&open.key, &open.pod, id.as_str());
-            if self
-                .backend
-                .get(&Self::upload_completed_key(id))
-                .await?
-                .is_some()
-            {
-                let kept = self.collected(&open.key, &open.pod).await?.is_some_and(|c| {
-                    matches!(&c.outcome, Outcome::Collected { upload, .. } if upload == id.as_str())
-                });
+            let archive_key = PodRecords::of(&open.key, &open.pod).archive(id);
+            if self.backend.get(&id.completed_record()).await?.is_some() {
+                let kept = self.collected(&open.key, &open.pod).await?.is_some_and(
+                    |c| matches!(&c.outcome, Outcome::Collected { upload, .. } if upload == id),
+                );
                 if !kept {
                     self.backend.delete(&archive_key).await?;
                 }
@@ -994,11 +1018,11 @@ impl Store {
                 tracing::warn!(upload = id.as_str(), error = %e, "could not abort multipart upload");
             }
         }
-        self.backend.delete_prefix(&Self::upload_prefix(id)).await
+        self.backend.delete_prefix(&id.prefix()).await
     }
 
     pub async fn forget(&self, key: &JobKey) -> io::Result<()> {
-        self.backend.delete_prefix(&Self::job_prefix(key)).await
+        self.backend.delete_prefix(&key.prefix()).await
     }
 
     pub async fn forget_environment(&self, home: &str, name_: &str) -> io::Result<()> {
@@ -1011,7 +1035,7 @@ impl Store {
 
     #[cfg(feature = "environments")]
     async fn forget_environment_uid(&self, env: &EnvironmentKey) -> io::Result<()> {
-        self.backend.delete_prefix(&Self::env_prefix(env)).await
+        self.backend.delete_prefix(&env.prefix()).await
     }
 
     async fn sweep_uploads(&self, abandon: Duration) -> io::Result<()> {
@@ -1022,13 +1046,10 @@ impl Store {
                 && let Some((id_str, _)) = rest.split_once('/')
                 && let Some(id) = UploadId::parse(id_str)
             {
-                ids.insert(id.0);
+                ids.insert(id);
             }
         }
-        for raw in ids {
-            let Some(id) = UploadId::parse(&raw) else {
-                continue;
-            };
+        for id in ids {
             let Ok(Some(open)) = self.upload(&id).await else {
                 continue;
             };
@@ -1265,7 +1286,7 @@ mod tests {
             Outcome::Collected {
                 sha256: "ab".into(),
                 archive_bytes: 3,
-                upload: "0".repeat(32),
+                upload: UploadId::parse(&"0".repeat(32)).unwrap(),
             },
             Manifest::default(),
         )
@@ -1340,7 +1361,7 @@ mod tests {
     async fn archives(store: &Store, job: &JobKey) -> usize {
         store
             .backend
-            .list(&Store::job_prefix(job))
+            .list(&job.prefix())
             .await
             .unwrap()
             .iter()
@@ -1418,7 +1439,7 @@ mod tests {
                 etag: p.etag,
             })
             .collect();
-        let archive_key = Store::archive_key(&opened.key, &opened.pod, id.as_str());
+        let archive_key = PodRecords::of(&opened.key, &opened.pod).archive(id);
         store
             .backend
             .complete_multipart(&archive_key, &opened.backend_upload_id, &parts)
@@ -1426,7 +1447,7 @@ mod tests {
             .unwrap();
         store
             .backend
-            .put(&Store::upload_completed_key(id), b"{}".to_vec())
+            .put(&id.completed_record(), b"{}".to_vec())
             .await
             .unwrap();
     }
@@ -1470,7 +1491,7 @@ mod tests {
                     outcome: Outcome::Collected {
                         sha256: "first".into(),
                         archive_bytes: 1,
-                        upload: "team-a.11111111111111111111111111111111".into(),
+                        upload: UploadId::parse(&"1".repeat(32)).unwrap(),
                     },
                     ..collected()
                 },
