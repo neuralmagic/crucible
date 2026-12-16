@@ -10,6 +10,7 @@ import {
   INSTANCE_INDENT,
   isPill,
   LAYER_GAP,
+  REGION_HEAD,
   REGION_PAD,
   layoutWorkflow,
   mappedFrom,
@@ -1129,9 +1130,33 @@ describe('blocks', () => {
       expectOutlined(layout, 'trial/judge#revise', ['trial/draft-a', 'trial/draft-b', 'trial/judge']);
       const [outer, loop] = [box(layout, 'trial'), box(layout, 'trial/judge#revise')];
       expect(loop.left - outer.left).toBeGreaterThanOrEqual(REGION_PAD);
-      expect(loop.top - outer.top).toBeGreaterThanOrEqual(REGION_PAD);
+      // Both labels straddle the top edge.
+      expect(loop.top - outer.top).toBeGreaterThanOrEqual(REGION_HEAD);
+    });
+
+    /// Where the ensure list starts, the block's outline steps clear of the list's own outline.
+    it(`steps an outline clear of a region starting inside it (${direction})`, () => {
+      const layout = layoutWorkflow(doc, direction);
+      const along = (point: number[]) => (direction === 'LR' ? point[0] : point[1]) ?? 0;
+      const path = layout.regions.find((r) => r.id === 'trial')?.path ?? '';
+      const points = [...path.matchAll(/(-?[\d.]+) (-?[\d.]+)/g)].map((m) => [Number(m[1]), Number(m[2])]);
+      const ensure = box(layout, 'trial#ensure');
+      const start = direction === 'LR' ? ensure.left : ensure.top;
+      for (const point of points) expect(Math.abs(along(point) - start)).toBeGreaterThanOrEqual(6);
     });
   }
+
+  /// A join label after a block sits between the block's outline and the task that waits.
+  it('fits a join label in the gutter past an outline', () => {
+    const settled = { ...doc, edges: doc.edges.map((e) => (e.from === 'trial' ? { ...e, join: 'settled' as const } : e)) };
+    const layout = layoutWorkflow(settled);
+    const laid = layout.edges.find((e) => e.from === 'trial/teardown' && e.to === 'after');
+    const after = layout.nodes.find((n) => n.node.name === 'after');
+    const half = ('settled'.length * 6.1) / 2;
+    expect(laid?.label).toBe('settled');
+    expect((laid?.labelX ?? 0) - half).toBeGreaterThanOrEqual(box(layout, 'trial').right);
+    expect((laid?.labelX ?? 0) + half).toBeLessThanOrEqual(after?.x ?? 0);
+  });
 
   const label = (layout: ReturnType<typeof layoutWorkflow>, name: string) =>
     layout.nodes.find((n) => n.node.name === name)?.label;
