@@ -180,7 +180,6 @@ controller-local port="8870" user=env_var("USER"):
         CONTROLLER_CALLS_GITHUB_TOKEN=person \
         CONTROLLER_CALLS_GITLAB_TOKEN=person \
         CONTROLLER_GITLAB_HOSTS="${CONTROLLER_GITLAB_HOSTS:-gitlab.com}" \
-        CONTROLLER_SCOPE_EXECUTOR=disabled \
         CONTROLLER_STATE_DIR="$state" \
         CRUCIBLE_BIN="$bin/crucible" \
         RUST_LOG="${RUST_LOG:-info}" \

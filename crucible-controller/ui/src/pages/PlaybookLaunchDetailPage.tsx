@@ -22,7 +22,7 @@ import {
   statusTone,
 } from '../ui';
 import type { SpecItem } from '../ui';
-import { absoluteTime, relativeTime } from './journeyView';
+import { absoluteTime, relativeTime } from './time';
 import {
   dispatchFailure,
   dispatchTone,

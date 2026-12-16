@@ -74,7 +74,6 @@ impl Route {
             ["blueprints"] => Route::Page(crate::Page::Blueprints),
             ["clusters"] => Route::Page(crate::Page::Clusters),
             ["activity"] => Route::Page(crate::Page::Activity),
-            ["issues"] | ["issues", _] => Route::Page(crate::Page::Issues),
             ["admin" | "policy"] => Route::Page(crate::Page::Admin),
             _ => Route::Home,
         }

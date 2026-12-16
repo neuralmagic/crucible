@@ -42,7 +42,7 @@ pub(crate) async fn gauge_state(
     ceiling: Option<f64>,
 ) -> anyhow::Result<crate::metrics::GaugeState> {
     let today = crate::clock::today_utc();
-    let (daily_spend_usd, rows, awaiting) = tokio::try_join!(
+    let (daily_spend_usd, rows) = tokio::try_join!(
         crate::ledger::ledger_day_total(db.pool(), &today),
         crate::runs::work_pods::work_pods_in_states(
             db.pool(),
@@ -55,21 +55,16 @@ pub(crate) async fn gauge_state(
                 crate::runs::workpod::WorkPodState::Swept,
             ],
         ),
-        crate::issues::store::awaiting_approval_scopes(db.pool()),
     )?;
     let mut workpods: std::collections::BTreeMap<(String, &'static str), i64> =
         std::collections::BTreeMap::new();
     for row in rows {
         *workpods.entry((row.kind, row.state.as_str())).or_insert(0) += 1;
     }
-    let approvals_pending = i64::try_from(awaiting.len()).unwrap_or(i64::MAX);
-    let builds = std::collections::BTreeMap::new();
     Ok(crate::metrics::GaugeState {
         daily_spend_usd,
         daily_ceiling_usd: ceiling,
         workpods: workpods.into_iter().map(|((k, s), n)| (k, s, n)).collect(),
-        approvals_pending,
-        builds: builds.into_iter().map(|((b, s), n)| (b, s, n)).collect(),
     })
 }
 

@@ -33,29 +33,6 @@ fn whoami() {
 }
 
 #[test]
-fn issues() {
-    let op = same::<ops::issues::Issues>(
-        &[
-            "--kind", "scenario", "--status", "parked", "--limit", "7", "--json",
-        ],
-        json!({"kind": "scenario", "status": "parked", "limit": 7, "json": true}),
-    );
-    assert_eq!(op.limit, Some(7));
-    same::<ops::issues::Issues>(&[], json!({}));
-}
-
-#[test]
-fn issue() {
-    let op = same::<ops::issues::Issue>(
-        &["owner/repo#12", "--body-max", "40"],
-        json!({"key": "owner/repo#12", "body_max": 40}),
-    );
-    assert_eq!(op.body_max, 40);
-    let defaulted = same::<ops::issues::Issue>(&["k"], json!({"key": "k"}));
-    assert_eq!(defaulted.body_max, 6000);
-}
-
-#[test]
 fn park() {
     same::<ops::issues::Park>(
         &["k", "--reason", "why", "--json"],
@@ -73,55 +50,14 @@ fn unpark() {
 }
 
 #[test]
-fn bump() {
-    let op = same::<ops::issues::Bump>(
-        &["k", "--priority", "7", "--reason", "r"],
-        json!({"key": "k", "priority": 7, "reason": "r"}),
-    );
-    assert_eq!(op.priority, 7);
-    same::<ops::issues::Bump>(&["k"], json!({"key": "k", "priority": 100}));
-}
-
-#[test]
 fn reconcile() {
     same::<ops::issues::Reconcile>(&["--json"], json!({"json": true}));
     same::<ops::issues::Reconcile>(&[], json!({}));
 }
 
 #[test]
-fn redispatch() {
-    same::<ops::issues::Redispatch>(
-        &["k", "--justification", "j"],
-        json!({"key": "k", "justification": "j"}),
-    );
-}
-
-#[test]
-fn turns() {
-    same::<ops::issues::Turns>(
-        &["--issue", "k", "--kind", "scope", "--state", "failed"],
-        json!({"issue": "k", "kind": "scope", "state": "failed"}),
-    );
-}
-
-#[test]
-fn turn() {
-    same::<ops::issues::Turn>(&["pod-1", "--json"], json!({"pod": "pod-1", "json": true}));
-}
-
-#[test]
 fn contracts() {
     same::<ops::issues::Contracts>(&["--json"], json!({"json": true}));
-}
-
-#[test]
-fn approve() {
-    same::<ops::issues::Approve>(&["k"], json!({"key": "k"}));
-}
-
-#[test]
-fn approval_detail() {
-    same::<ops::issues::ApprovalDetail>(&["k", "--json"], json!({"key": "k", "json": true}));
 }
 
 #[test]

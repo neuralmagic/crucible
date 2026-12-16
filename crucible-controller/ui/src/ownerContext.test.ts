@@ -23,7 +23,6 @@ function whoami(overrides: Partial<Whoami> = {}): Whoami {
     role: 'viewer',
     groups: ['/groups/x', '/groups/x', ' '],
     proves_groups: true,
-    entitlements: [],
     features: { agent_tools: false, identities: false },
     teams: [
       { team: 'zeta', role: 'member', via: [{ kind: 'direct', role: 'member' }] },

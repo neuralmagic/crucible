@@ -1,6 +1,5 @@
 //! The management pages' picks and half-filled forms.
 
-use crate::admin::InStatus;
 use crate::admin::forms::{SecretForm, TestFireForm};
 use crux::dto;
 use rune::TextEdit;
@@ -46,10 +45,6 @@ pub struct Desk {
     pub policy: Option<String>,
     /// A new policy set's text, while its editor is open.
     pub policy_draft: Option<TextEdit>,
-    /// The status the Issues page lists; none lists every one.
-    pub issue_status: InStatus,
-    /// The issue picked on the Issues page.
-    pub issue: Option<String>,
     /// The scratch copy of a policy set open in the user's own editor.
     pub policy_file: Option<std::path::PathBuf>,
     /// The login, action and resource to explain a decision for.
@@ -58,8 +53,6 @@ pub struct Desk {
     pub knob: Option<(String, TextEdit)>,
     /// Why an admin change is made, which the controller records.
     pub why: TextEdit,
-    /// The repo typed to start watching.
-    pub new_repo: TextEdit,
     /// The blueprint being used, with the new draft's id and description, while its form is open.
     pub use_blueprint: Option<(String, TextEdit, TextEdit)>,
     /// The provider the Providers page shows, and its form while open.
@@ -109,12 +102,9 @@ impl Default for Desk {
             policy: None,
             policy_draft: None,
             policy_file: None,
-            issue_status: Some(crate::issues::FIRST.to_string()),
-            issue: None,
             explain: (TextEdit::new(""), TextEdit::new(""), TextEdit::new("")),
             knob: None,
             why: TextEdit::new(""),
-            new_repo: TextEdit::new(""),
             use_blueprint: None,
             provider: None,
             provider_form: None,

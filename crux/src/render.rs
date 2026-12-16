@@ -659,118 +659,32 @@ pub fn contracts(c: &dto::BrokerContracts) -> String {
     )
 }
 
-/// The approval queue: the open approvals, and the PRs already kept.
 pub fn approvals(d: &dto::Approvals) -> String {
-    let mut out = String::new();
-    if d.awaiting_approval.is_empty() {
-        out.push_str("no scopes awaiting approval\n");
-    } else {
-        let rows: Vec<Vec<String>> = d
-            .awaiting_approval
-            .iter()
-            .map(|a| {
-                vec![
-                    a.key.clone(),
-                    a.scope_id.to_string(),
-                    if a.stale { "STALE".into() } else { "-".into() },
-                    a.approval_pr.clone(),
-                ]
-            })
-            .collect();
-        out.push_str(&format!(
-            "{} awaiting approval\n{}",
-            d.awaiting_approval.len(),
-            table(&["KEY", "SCOPE", "STALE", "APPROVAL PR"], &rows)
-        ));
+    if d.pending_imports.is_empty() {
+        return "no pending imports\n".into();
     }
-    if !d.pending_imports.is_empty() {
-        let rows: Vec<Vec<String>> = d
-            .pending_imports
-            .iter()
-            .map(|i| {
-                vec![
-                    i.id.clone(),
-                    format!("{}/{}", i.repo, i.path),
-                    i.rev.chars().take(12).collect(),
-                    i.proposed_by.clone().unwrap_or_else(|| "-".into()),
-                    if i.compiles {
-                        "yes".into()
-                    } else {
-                        "no".into()
-                    },
-                ]
-            })
-            .collect();
-        out.push_str(&format!(
-            "\n{} pending imports\n{}",
-            d.pending_imports.len(),
-            table(&["ID", "PACK", "REV", "BY", "COMPILES"], &rows)
-        ));
-    }
-    if !d.kept_prs.is_empty() {
-        out.push_str(&format!("\n{} kept PRs\n", d.kept_prs.len()));
-        for p in &d.kept_prs {
-            out.push_str(&format!("{}  {}\n", p.issue, p.pr_url));
-        }
-    }
-    out
-}
-
-/// One approval for one issue: the PR to click and the pack digest under it.
-pub fn approval_detail(key: &str, d: &dto::IssueDetail) -> String {
-    let open: Vec<&dto::ScopeDetail> = d
-        .scopes
+    let rows: Vec<Vec<String>> = d
+        .pending_imports
         .iter()
-        .filter(|s| s.scope.approval_pr.is_some())
+        .map(|i| {
+            vec![
+                i.id.clone(),
+                format!("{}/{}", i.repo, i.path),
+                i.rev.chars().take(12).collect(),
+                i.proposed_by.clone().unwrap_or_else(|| "-".into()),
+                if i.compiles {
+                    "yes".into()
+                } else {
+                    "no".into()
+                },
+            ]
+        })
         .collect();
-    if open.is_empty() {
-        return format!(
-            "{key}: no scope has an approval PR (status {})\n",
-            d.issue.status
-        );
-    }
-    let mut out = String::new();
-    for s in open {
-        let sc = &s.scope;
-        out.push_str(&format!(
-            "{key}  scope {}  pack {}\n{}\n",
-            sc.id,
-            or_dash(sc.pack_digest.as_deref()),
-            sc.approval_pr.as_deref().unwrap_or("-")
-        ));
-        match (&sc.approved_by, &sc.approved_at) {
-            (Some(by), Some(at)) => out.push_str(&format!("approved: {by} at {at}\n")),
-            _ => out.push_str("approved: NOT YET\n"),
-        }
-        out.push_str(&exposure_block(sc));
-    }
-    out
-}
-
-/// What approving this scope accepts: the outputs a run may spend, the reach it holds, and the
-/// digest an approval binds to.
-fn exposure_block(sc: &dto::Scope) -> String {
-    let mut out = String::new();
-    if sc.exposure.lines.is_empty() {
-        out.push_str("exposure: not reported by this controller\n");
-        return out;
-    }
-    out.push_str("exposure");
-    match &sc.exposure.digest {
-        Some(digest) => out.push_str(&format!(" {digest}")),
-        None => out.push_str(" (none stored)"),
-    }
-    out.push('\n');
-    for line in &sc.exposure.lines {
-        out.push_str(&format!("  {line}\n"));
-    }
-    if let Some(bound) = &sc.exposure.approved_digest {
-        out.push_str(&format!("approval bound to exposure {bound}\n"));
-        if sc.exposure.digest.as_deref() != Some(bound.as_str()) {
-            out.push_str("WARNING: the stored exposure has changed since that approval\n");
-        }
-    }
-    out
+    format!(
+        "{} pending imports\n{}",
+        d.pending_imports.len(),
+        table(&["ID", "PACK", "REV", "BY", "COMPILES"], &rows)
+    )
 }
 
 /// A proposed import: what got pinned, what the engine made of it, and the link a human opens to
@@ -2669,92 +2583,23 @@ mod tests {
     }
 
     #[test]
-    fn approvals_list_the_open_ones_and_the_kept_prs() {
+    fn approvals_list_the_pending_imports() {
         let d: dto::Approvals = serde_json::from_str(
-            r#"{"awaiting_approval":[{"key":"owner/repo#12","repo":"owner/repo","scope_id":7,
-                 "approval_pr":"https://github.com/owner/repo/pull/9","stale":true}],
-                "pending_imports":[{"id":"01a1a85b","repo":"o/domains","path":"domains/backport",
+            r#"{"pending_imports":[{"id":"01a1a85b","repo":"o/domains","path":"domains/backport",
                  "rev":"9866066da67cc9c461eeeadaa7122b91de06bf03","proposed_by":"weaton",
-                 "created_at":"2026-11-04T20:58:28Z","compiles":true,"diagnostics":1,"draft_id":null}],
-                "kept_prs":[{"issue":"owner/repo#3","pr_url":"https://github.com/owner/repo/pull/4"}]}"#,
+                 "created_at":"2026-11-04T20:58:28Z","compiles":true,"diagnostics":1,"draft_id":null}]}"#,
         )
         .expect("parse");
-        assert_eq!(d.waiting(), 2, "a scope to approve and an import to settle");
+        assert_eq!(d.waiting(), 1);
         let out = approvals(&d);
-        assert!(out.starts_with("1 awaiting approval\n"), "{out}");
-        assert!(out.contains("1 pending imports\n"), "{out}");
+        assert!(out.starts_with("1 pending imports\n"), "{out}");
         assert!(
             out.contains("01a1a85b") && out.contains("o/domains/domains/backport  9866066da67c"),
             "{out}"
         );
-        assert!(
-            out.contains("STALE"),
-            "a stale pack must not look approvable: {out}"
-        );
-        assert!(
-            out.contains("1 kept PRs\nowner/repo#3  https://github.com/owner/repo/pull/4"),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn approval_for_one_issue_prints_the_pr_and_the_pack() {
-        let out = approval_detail("owner/repo#12", &detail());
-        assert!(out.contains("scope 7  pack sha256:abcd"), "{out}");
-        assert!(
-            out.contains("https://github.com/owner/repo/pull/9"),
-            "{out}"
-        );
-        assert!(out.contains("approved: NOT YET"), "{out}");
-    }
-
-    /// Approving a scope accepts its exposure, so the approval surface prints it.
-    #[test]
-    fn approval_prints_the_exposure_it_binds_to() {
-        let mut d = detail();
-        {
-            let scope = &mut d.scopes[0].scope;
-            scope.exposure.lines = vec![
-                "outputs:".to_string(),
-                "  draft-pr x1 -> owner/repo".to_string(),
-                "capabilities:".to_string(),
-                "  credential GH_TOKEN (agent) github".to_string(),
-            ];
-            scope.exposure.digest = Some("sha256:expo".to_string());
-        }
-        let out = approval_detail("owner/repo#12", &d);
-        assert!(out.contains("exposure sha256:expo"), "{out}");
-        assert!(out.contains("  draft-pr x1 -> owner/repo"), "{out}");
-
-        d.scopes[0].scope.exposure.approved_digest = Some("sha256:older".to_string());
-        let out = approval_detail("owner/repo#12", &d);
-        assert!(
-            out.contains("approval bound to exposure sha256:older")
-                && out.contains("WARNING: the stored exposure has changed"),
-            "an approval that bound to a different blast radius says so: {out}"
-        );
-    }
-
-    /// A revision registered by an engine with no exposure extraction renders the controller's
-    /// undeclared marker rather than a blank section.
-    #[test]
-    fn approval_prints_the_undeclared_marker_for_a_legacy_revision() {
-        let mut d = detail();
-        d.scopes[0].scope.exposure.lines = vec![
-            "outputs undeclared (registered by an engine with no exposure extraction)".to_string(),
-        ];
-        let out = approval_detail("owner/repo#12", &d);
-        assert!(out.contains("exposure (none stored)"), "{out}");
-        assert!(out.contains("outputs undeclared"), "{out}");
-    }
-
-    #[test]
-    fn approval_says_so_when_there_is_none() {
-        let mut d = detail();
-        d.scopes.clear();
         assert_eq!(
-            approval_detail("owner/repo#12", &d),
-            "owner/repo#12: no scope has an approval PR (status parked)\n"
+            approvals(&serde_json::from_str("{}").expect("parse")),
+            "no pending imports\n"
         );
     }
 

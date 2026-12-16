@@ -255,8 +255,8 @@ export const SCOPE_OPTIONS: readonly { value: DefaultScope; label: string }[] = 
 ];
 
 export const CLASS_OPTIONS: readonly { value: WorkloadClass; label: string }[] = [
-  { value: 'autoresearch', label: 'autoresearch' },
   { value: 'playbook', label: 'playbook' },
+  { value: 'autoresearch', label: 'autoresearch' },
 ];
 
 export const ROLE_OPTIONS: readonly { value: ModelRole; label: string }[] = [
@@ -285,7 +285,7 @@ export function emptyDefaultForm(): DefaultForm {
   return {
     scopeKind: 'platform',
     scopeRef: '',
-    workloadClass: 'autoresearch',
+    workloadClass: 'playbook',
     role: 'agent',
     provider: '',
     model: '',

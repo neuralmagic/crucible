@@ -179,7 +179,7 @@ const DEPLOY_PROFILE: &str = concat!(
     "pull_secret = \"example-pull\"\n",
 );
 
-fn test_cfg(state_dir: &Path, repos: Vec<String>) -> ControllerCfg {
+fn test_cfg(state_dir: &Path) -> ControllerCfg {
     std::fs::create_dir_all(state_dir).expect("state dir");
     std::fs::write(state_dir.join("deploy-profile.toml"), DEPLOY_PROFILE).expect("deploy profile");
     ControllerCfg {
@@ -201,7 +201,6 @@ fn test_cfg(state_dir: &Path, repos: Vec<String>) -> ControllerCfg {
         scratch_dir: None,
         db: test_ledger_url(),
         evidence_bucket: None,
-        repos,
         pod_namespace: "default".to_string(),
         dispatch_cluster: "hub".to_string(),
         cluster_policy: Vec::new(),
@@ -530,7 +529,7 @@ async fn a_pinned_pack_dispatches_every_launch_to_its_cluster() -> Result<()> {
         SPOKE_KUBECONFIG,
     )?;
 
-    let mut cfg = test_cfg(&state_dir, Vec::new());
+    let mut cfg = test_cfg(&state_dir);
     cfg.admins = vec!["wren".to_string()];
     cfg.profile.max_concurrent_pods = 3;
     cfg.clusters_dir = Some(clusters_dir.clone());
@@ -862,7 +861,7 @@ async fn standing_launches_fire_through_one_sweep() -> Result<()> {
         .mount(&jira)
         .await;
 
-    let mut cfg = test_cfg(&state_dir, Vec::new());
+    let mut cfg = test_cfg(&state_dir);
     cfg.admins = vec!["wren".to_string()];
     // Three launches fire in one sweep; a capped launch waits for a slot rather than failing, and
     // the cap is not what this test exercises.
@@ -1143,7 +1142,7 @@ impl Default for RigOpts {
 async fn launch_rig(opts: RigOpts) -> Result<LaunchRig> {
     let root = tempfile::tempdir()?;
     let state_dir = root.path().join("state");
-    let mut cfg = test_cfg(&state_dir, Vec::new());
+    let mut cfg = test_cfg(&state_dir);
     cfg.admins = vec!["wren".to_string()];
     cfg.profile.max_concurrent_pods = opts.max_concurrent_pods;
     let db = Db::open(cfg.db_url()).await?;

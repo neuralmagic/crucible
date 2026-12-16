@@ -124,15 +124,6 @@ enum Command {
     /// Run a transform on a sample delivery from a JSON body; nothing is stored.
     WebhookPreview(ops::launches::WebhookPreview),
 
-    /// List issues. One line each: key, status, tier, git ref, codegen contract, upstream, title.
-    Issues(ops::issues::Issues),
-
-    /// One issue in full: provenance, the whole park reason, scopes, runs, and the event trail.
-    Issue(ops::issues::Issue),
-
-    /// Adopt a scenario: a controller issue with no upstream.
-    Adopt(AdoptArgs),
-
     /// Cancel a playbook launch: park it and delete its running pods.
     Cancel(ops::playbooks::Cancel),
     /// Park an issue: stop working it, and record why.
@@ -141,20 +132,8 @@ enum Command {
     /// Unpark an issue so the controller picks it up again.
     Unpark(ops::issues::Unpark),
 
-    /// Change an issue's priority. Higher runs sooner.
-    Bump(ops::issues::Bump),
-
     /// Wake the controller's reconcile loop. A full pass, not one issue.
     Reconcile(ops::issues::Reconcile),
-
-    /// Re-dispatch an issue's run. Costs money.
-    Redispatch(ops::issues::Redispatch),
-
-    /// List work-pod turns.
-    Turns(ops::issues::Turns),
-
-    /// One turn, with its result and error text intact.
-    Turn(ops::issues::Turn),
 
     /// A run's task graph in dependency order, each task with its latest status.
     Graph(ops::runs::Graph),
@@ -181,13 +160,7 @@ enum Command {
     /// The broker contract names this controller accepts.
     Contracts(ops::issues::Contracts),
 
-    /// Approve a scenario or jira issue's scope pack.
-    Approve(ops::issues::Approve),
-
-    /// One issue's approval gate: the PR to act on and the pack digest under it.
-    ApprovalDetail(ops::issues::ApprovalDetail),
-
-    /// Every scope currently awaiting approval, plus the PRs already kept.
+    #[command(about = "Pack imports waiting to be registered or discarded.")]
     Approvals(ops::issues::Approvals),
 
     /// Propose a playbook pack import: fetch, compile, and store the preview an admin registers.
@@ -292,53 +265,6 @@ enum Command {
         about = "Attach the current terminal directly to a running runner pod's tmux session."
     )]
     Attach(crate::attach::AttachArgs),
-}
-
-/// The flags of `adopt`. The body comes from a file or stdin rather than an argument by default:
-/// a scenario body is the prose a paid agent turn will read, and anything worth adopting is
-/// longer than a shell argument wants to be.
-#[derive(Debug, clap::Args)]
-pub struct AdoptArgs {
-    #[arg(long)]
-    title: String,
-    /// The ask, as prose. `-` reads stdin; otherwise it is a path to read.
-    #[arg(long, conflicts_with = "body_text")]
-    body: Option<String>,
-    /// The ask, inline. Use --body for anything longer than a sentence.
-    #[arg(long)]
-    body_text: Option<String>,
-    /// A repo this touches. Repeat for several; the first is the clone target.
-    #[arg(long = "repo", required = true)]
-    repos: Vec<String>,
-    /// Why the controller should spend money on this.
-    #[arg(long)]
-    justification: String,
-    /// Treat the body as authoritative (skips grounded ranking).
-    #[arg(long)]
-    authoritative: bool,
-    /// Branch or tag to clone. Omit for the repo's default branch.
-    #[arg(long)]
-    git_ref: Option<String>,
-    /// A configured broker contract (see `contracts`). Omit for local measure.
-    #[arg(long)]
-    codegen_contract: Option<String>,
-    #[arg(long)]
-    json: bool,
-}
-
-impl AdoptArgs {
-    fn into_op(self) -> Result<ops::issues::Adopt> {
-        Ok(ops::issues::Adopt {
-            title: self.title,
-            body: read_body(self.body, self.body_text)?,
-            affected_repos: self.repos,
-            justification: self.justification,
-            authoritative: self.authoritative,
-            git_ref: self.git_ref,
-            codegen_contract: self.codegen_contract,
-            json: self.json,
-        })
-    }
 }
 
 /// The flags of `draft-save`: the file map comes from a file or stdin, since a save is the whole
@@ -519,17 +445,10 @@ pub async fn run() -> Result<()> {
         Command::WebhookRotate(op) => op.run(&c).await?,
         Command::WebhookDelete(op) => op.run(&c).await?,
         Command::WebhookPreview(op) => op.run(&c).await?,
-        Command::Issues(op) => op.run(&c).await?,
-        Command::Issue(op) => op.run(&c).await?,
-        Command::Adopt(args) => args.into_op()?.run(&c).await?,
         Command::Cancel(op) => op.run(&c).await?,
         Command::Park(op) => op.run(&c).await?,
         Command::Unpark(op) => op.run(&c).await?,
-        Command::Bump(op) => op.run(&c).await?,
         Command::Reconcile(op) => op.run(&c).await?,
-        Command::Redispatch(op) => op.run(&c).await?,
-        Command::Turns(op) => op.run(&c).await?,
-        Command::Turn(op) => op.run(&c).await?,
         Command::Graph(op) => op.run(&c).await?,
         Command::Deployed(op) => op.run(&c).await?,
         Command::RunLog(op) if op.follow => {
@@ -546,8 +465,6 @@ pub async fn run() -> Result<()> {
         Command::RunFiles(op) => op.run(&c).await?,
         Command::RunFile(op) => op.run(&c).await?,
         Command::Contracts(op) => op.run(&c).await?,
-        Command::Approve(op) => op.run(&c).await?,
-        Command::ApprovalDetail(op) => op.run(&c).await?,
         Command::Approvals(op) => op.run(&c).await?,
         Command::PlaybookImport(op) => op.run(&c).await?,
         Command::DraftFiles(op) => op.run(&c).await?,
@@ -619,30 +536,6 @@ fn read_secret_value(mut input: impl Read, terminal: bool) -> Result<ops::secret
     ops::secrets::SecretValue::new(raw)
 }
 
-/// `--body -` reads stdin, `--body PATH` reads a file, `--body-text` is inline.
-fn read_body(path: Option<String>, inline: Option<String>) -> Result<String> {
-    if let Some(text) = inline {
-        return Ok(text);
-    }
-    let Some(path) = path else {
-        bail!("adopt needs a body: pass --body <file|-> or --body-text <text>");
-    };
-    let body = if path == "-" {
-        let mut buf = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .context("reading the body from stdin")?;
-        buf
-    } else {
-        std::fs::read_to_string(&path).with_context(|| format!("reading {path}"))?
-    };
-    let body = body.trim_end().to_string();
-    if body.trim().is_empty() {
-        bail!("the adopt body is empty (the controller will 422 on it)");
-    }
-    Ok(body)
-}
-
 /// `--files -` reads stdin, `--files PATH` reads a file. Either way it is one JSON object of path
 /// to content.
 fn read_files(source: &str) -> Result<std::collections::BTreeMap<String, String>> {
@@ -677,59 +570,6 @@ mod tests {
     #[test]
     fn a_bare_invocation_is_a_usage_error() {
         assert!(Cli::try_parse_from(["crux"]).is_err());
-    }
-
-    #[test]
-    fn connection_flags_are_global_and_reach_every_subcommand() {
-        let cli = Cli::try_parse_from([
-            "crux",
-            "issues",
-            "--url",
-            "https://crucible.example.com",
-            "--kind",
-            "scenario",
-        ])
-        .expect("a global flag after the subcommand parses");
-        assert_eq!(
-            cli.connect.url.as_deref(),
-            Some("https://crucible.example.com")
-        );
-        match cli.command {
-            Command::Issues(op) => {
-                assert_eq!(op.kind.as_deref(), Some("scenario"));
-                assert_eq!(op.status, None);
-                assert_eq!(op.limit, None);
-                assert!(!op.json);
-            }
-            _ => panic!("expected issues"),
-        }
-    }
-
-    /// Issue keys carry `/` and `#`. clap must take one as a positional value, not mistake it for
-    /// anything else, and the client encodes it later.
-    #[test]
-    fn an_issue_key_survives_the_parser_verbatim() {
-        let cli = Cli::try_parse_from(["crux", "issue", "owner/repo#12"]).expect("parses");
-        match cli.command {
-            Command::Issue(op) => {
-                assert_eq!(op.key, "owner/repo#12");
-                assert_eq!(op.body_max, 6000);
-            }
-            _ => panic!("expected issue"),
-        }
-    }
-
-    #[test]
-    fn park_requires_a_reason_and_bump_defaults_its_priority() {
-        assert!(
-            Cli::try_parse_from(["crux", "park", "owner/repo#1"]).is_err(),
-            "parking without a recorded reason must not be possible"
-        );
-        let cli = Cli::try_parse_from(["crux", "bump", "owner/repo#1"]).expect("parses");
-        match cli.command {
-            Command::Bump(op) => assert_eq!(op.priority, 100),
-            _ => panic!("expected bump"),
-        }
     }
 
     #[test]
@@ -928,99 +768,6 @@ mod tests {
             .is_err(),
             "two projections is a parse error"
         );
-    }
-
-    #[test]
-    fn redispatch_requires_a_justification() {
-        assert!(Cli::try_parse_from(["crux", "redispatch", "k"]).is_err());
-        assert!(Cli::try_parse_from(["crux", "redispatch", "k", "--justification", "why"]).is_ok());
-    }
-
-    #[test]
-    fn adopt_takes_repeated_repos_and_rejects_none() {
-        let cli = Cli::try_parse_from([
-            "crux",
-            "adopt",
-            "--title",
-            "t",
-            "--body-text",
-            "b",
-            "--repo",
-            "owner/one",
-            "--repo",
-            "owner/two",
-            "--justification",
-            "j",
-            "--git-ref",
-            "nv_dev",
-        ])
-        .expect("parses");
-        match cli.command {
-            Command::Adopt(args) => {
-                let op = args.into_op().expect("an inline body");
-                assert_eq!(op.affected_repos, vec!["owner/one", "owner/two"]);
-                assert_eq!(op.git_ref.as_deref(), Some("nv_dev"));
-                assert!(!op.authoritative);
-                assert_eq!(op.body, "b");
-            }
-            _ => panic!("expected adopt"),
-        }
-        assert!(
-            Cli::try_parse_from([
-                "crux",
-                "adopt",
-                "--title",
-                "t",
-                "--body-text",
-                "b",
-                "--justification",
-                "j"
-            ])
-            .is_err(),
-            "affected_repos is required by the API, so require it here"
-        );
-    }
-
-    /// `--body` and `--body-text` are two ways to say the same thing; accepting both would leave
-    /// the precedence to chance.
-    #[test]
-    fn the_two_body_sources_are_mutually_exclusive() {
-        assert!(
-            Cli::try_parse_from([
-                "crux",
-                "adopt",
-                "--title",
-                "t",
-                "--body",
-                "-",
-                "--body-text",
-                "b",
-                "--repo",
-                "o/r",
-                "--justification",
-                "j"
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn a_body_file_is_read_and_an_empty_one_is_refused() {
-        let dir = std::env::temp_dir().join(format!("crux-body-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let path = dir.join("body.md");
-        std::fs::write(&path, "the ask\n\n").expect("write");
-        let text = read_body(Some(path.display().to_string()), None).expect("read");
-        assert_eq!(text, "the ask");
-
-        std::fs::write(&path, "   \n").expect("write");
-        assert!(read_body(Some(path.display().to_string()), None).is_err());
-        assert!(read_body(None, None).is_err(), "no body at all is an error");
-        assert_eq!(
-            read_body(Some("ignored".into()), Some("inline".into())).expect("inline wins"),
-            "inline"
-        );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1399,5 +1146,25 @@ mod tests {
             };
             assert!(err.to_string().contains("--provider"), "{surface}: {err}");
         }
+    }
+
+    #[test]
+    fn connection_flags_are_global_and_reach_every_subcommand() {
+        let cli =
+            Cli::try_parse_from(["crux", "approvals", "--url", "https://crucible.example.com"])
+                .expect("a global flag after the subcommand parses");
+        assert_eq!(
+            cli.connect.url.as_deref(),
+            Some("https://crucible.example.com")
+        );
+        assert!(matches!(cli.command, Command::Approvals(_)));
+    }
+
+    #[test]
+    fn park_requires_a_reason() {
+        assert!(
+            Cli::try_parse_from(["crux", "park", "owner/repo#1"]).is_err(),
+            "parking without a recorded reason must not be possible"
+        );
     }
 }

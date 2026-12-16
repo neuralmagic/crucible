@@ -21,7 +21,7 @@ import {
   statusTone,
 } from '../ui';
 import { issueStatusColor } from './issueStatus';
-import { relativeTime } from './journeyView';
+import { relativeTime } from './time';
 import { launchPath } from './launchView';
 import { isDraftRun, runInContext } from './playbookRunsView';
 import { formatCost } from './runReport';

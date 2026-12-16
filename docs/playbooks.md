@@ -6,7 +6,6 @@ sends the draft back for a second round. The first run uses a stand-in for the a
 costs nothing. The second run uses a real agent.
 
 You need a `crucible` binary on `PATH` ([installation](https://github.com/neuralmagic/crucible#installation)).
-Every build includes the playbook lane. Only the scored loop needs `--features autoresearch`.
 
 ## The pack
 

@@ -498,22 +498,6 @@ impl OutputTarget {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct AwaitingApproval {
-    pub key: String,
-    pub scope_id: i64,
-    #[serde(default)]
-    pub approval_pr: String,
-    #[serde(default)]
-    pub stale: bool,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct KeptPr {
-    pub issue: String,
-    pub pr_url: String,
-}
-
 /// `POST /api/playbook-runs/{key}/cancel`: the launch, who asked, and the reason it is parked under.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct CancelAck {
@@ -613,44 +597,6 @@ pub struct Access {
     pub admins: Vec<String>,
     #[serde(default)]
     pub operators: Vec<String>,
-    #[serde(default)]
-    pub allowed_orgs: Vec<String>,
-}
-
-/// Whether the controller dispatches on its own, and who last changed that.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Autopilot {
-    pub enabled: bool,
-    #[serde(default)]
-    pub changed_by: Option<String>,
-    #[serde(default)]
-    pub changed_at: Option<String>,
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
-/// A repo discovery sweeps, with how many of its issues sit in each state.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct WatchedRepo {
-    pub repo: String,
-    #[serde(default)]
-    pub running: i64,
-    #[serde(default)]
-    pub pr_open: i64,
-    #[serde(default)]
-    pub parked: i64,
-    #[serde(default)]
-    pub done: i64,
-    #[serde(default)]
-    pub total: i64,
-    #[serde(default)]
-    pub watermark: Option<String>,
-    #[serde(default)]
-    pub watched: bool,
-    #[serde(default)]
-    pub paused: bool,
-    #[serde(default)]
-    pub added_by: Option<String>,
 }
 
 /// One stored authorization policy set. Exactly one is active.
@@ -782,17 +728,12 @@ pub struct PendingImport {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Approvals {
     #[serde(default)]
-    pub awaiting_approval: Vec<AwaitingApproval>,
-    #[serde(default)]
     pub pending_imports: Vec<PendingImport>,
-    #[serde(default)]
-    pub kept_prs: Vec<KeptPr>,
 }
 
 impl Approvals {
-    /// What waits on a person: scope packs to approve and imports to settle.
     pub fn waiting(&self) -> usize {
-        self.awaiting_approval.len() + self.pending_imports.len()
+        self.pending_imports.len()
     }
 }
 
@@ -833,31 +774,6 @@ pub struct OverrideAck {
 pub struct ReconcileAck {
     #[serde(default)]
     pub actor: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ScenarioAck {
-    pub key: String,
-    #[serde(default)]
-    pub affected_repos: Vec<String>,
-    #[serde(default)]
-    pub tier: String,
-    #[serde(default)]
-    pub actor: Option<String>,
-    #[serde(default)]
-    pub git_ref: Option<String>,
-    #[serde(default)]
-    pub codegen_contract: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ApproveAck {
-    pub key: String,
-    pub scope_id: i64,
-    #[serde(default)]
-    pub approved_by: String,
-    #[serde(default)]
-    pub approved_at: String,
 }
 
 /// Which identity model the controller reports it is running.
@@ -912,9 +828,6 @@ pub struct Whoami {
     /// The teams the caller belongs to, which it may act and own things as.
     #[serde(default)]
     pub teams: Vec<WhoamiTeam>,
-    /// The lanes the caller may use, such as `autoresearch`.
-    #[serde(default)]
-    pub entitlements: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2168,80 +2081,9 @@ pub struct LaunchAck {
     pub exposure: Option<Exposure>,
 }
 
-/// The issue statuses the controller accepts, spelled as they go on the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IssueStatus {
-    New,
-    Scoped,
-    AwaitingApproval,
-    Building,
-    Running,
-    PrOpen,
-    Parked,
-    Done,
-}
-
-impl IssueStatus {
-    pub const ALL: [IssueStatus; 8] = [
-        IssueStatus::New,
-        IssueStatus::Scoped,
-        IssueStatus::AwaitingApproval,
-        IssueStatus::Building,
-        IssueStatus::Running,
-        IssueStatus::PrOpen,
-        IssueStatus::Parked,
-        IssueStatus::Done,
-    ];
-
-    pub fn wire(self) -> &'static str {
-        match self {
-            IssueStatus::New => "new",
-            IssueStatus::Scoped => "scoped",
-            IssueStatus::AwaitingApproval => "awaiting-approval",
-            IssueStatus::Building => "building",
-            IssueStatus::Running => "running",
-            IssueStatus::PrOpen => "pr-open",
-            IssueStatus::Parked => "parked",
-            IssueStatus::Done => "done",
-        }
-    }
-
-    /// The vocabulary, for an error message or a doc line.
-    pub fn accepted() -> String {
-        IssueStatus::ALL
-            .iter()
-            .map(|s| s.wire())
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-}
-
-impl std::fmt::Display for IssueStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.wire())
-    }
-}
-
-impl std::str::FromStr for IssueStatus {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        IssueStatus::ALL
-            .into_iter()
-            .find(|c| c.wire() == s)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "unknown issue status `{s}`; accepted: {}",
-                    IssueStatus::accepted()
-                )
-            })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::dto::*;
-    use std::str::FromStr;
 
     /// The controller flattens the playbook into its detail, beside the pinned files.
     #[test]
@@ -2289,27 +2131,6 @@ mod tests {
             "[whatever] from a newer controller",
             "an unrecognized kind is shown rather than failing the response"
         );
-    }
-
-    #[test]
-    fn every_controller_status_parses_and_round_trips() {
-        for s in IssueStatus::ALL {
-            assert_eq!(IssueStatus::from_str(s.wire()).expect("parses"), s);
-        }
-        assert_eq!(
-            IssueStatus::accepted(),
-            "new, scoped, awaiting-approval, building, running, pr-open, parked, done"
-        );
-    }
-
-    #[test]
-    fn a_status_the_controller_does_not_have_is_refused_with_the_vocabulary() {
-        for bogus in ["scoping", "awaiting_approval", "pr_open", "", "NEW"] {
-            let err = IssueStatus::from_str(bogus).expect_err("not a status");
-            let msg = format!("{err:#}");
-            assert!(msg.contains("awaiting-approval"), "{msg}");
-            assert!(msg.contains("pr-open"), "{msg}");
-        }
     }
 
     #[test]

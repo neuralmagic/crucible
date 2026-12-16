@@ -424,7 +424,7 @@ interface ExplainProps {
 function Explain({ rules, onRule }: ExplainProps) {
   const actions = $api.useQuery('get', '/api/authz/actions');
   const [login, setLogin] = useState('');
-  const [action, setAction] = useState('autoresearch:access');
+  const [action, setAction] = useState('playbook:launch');
   const [resource, setResource] = useState('');
   const [asked, setAsked] = useState<ExplainParams | null>(null);
   const answer = $api.useQuery(

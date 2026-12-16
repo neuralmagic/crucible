@@ -290,29 +290,6 @@ impl Scope {
     }
 }
 
-/// One `awaiting-approval` issue paired with its open approval PR (the approval poll: the rows
-/// whose approval might have just been opened by a human). `repo`/`number` are parsed from `key` by the
-/// poll; `approval_pr` is the PR the poll checks for the approval signal.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AwaitingApproval {
-    pub(crate) key: String,
-    pub(crate) repo: String,
-    pub(crate) scope_id: i64,
-    pub(crate) approval_pr: String,
-    pub(crate) stale: bool,
-    /// The digest of the exposure this revision discloses; `None` for a row that stored none.
-    pub(crate) exposure_digest: Option<String>,
-}
-
-/// One kept-candidate draft PR: a `candidates` row with `decision = 'keep'` and a
-/// `pr_url`, tied back to the issue that produced it. The review-comment poll watches these and
-/// reseeds fresh human comments into the issue's next run.
-#[derive(Debug, Clone, PartialEq)]
-pub struct KeptPr {
-    pub(crate) issue: String,
-    pub(crate) pr_url: String,
-}
-
 /// A surviving pack to record after a scope proposal passed check + selftest ([`crate::issues::reconcile`]).
 #[derive(Debug, Clone)]
 pub struct NewScope {
@@ -353,30 +330,6 @@ pub enum IssueKind {
 }
 
 impl IssueKind {}
-
-/// Per-repository health: issue counts by status + the poll watermark + the runtime watch state
-/// (Lane O3).
-#[derive(Debug, Clone, PartialEq)]
-pub struct RepoHealth {
-    pub(crate) repo: String,
-    pub(crate) new: i64,
-    pub(crate) scoped: i64,
-    pub(crate) awaiting_approval: i64,
-    pub(crate) running: i64,
-    pub(crate) pr_open: i64,
-    pub(crate) parked: i64,
-    pub(crate) done: i64,
-    pub(crate) total: i64,
-    pub(crate) watermark: Option<String>,
-    /// Discovery iterates this repo iff `watched && !paused` (see `Db::watched_repos`).
-    pub(crate) watched: bool,
-    /// A watched repo temporarily skipped by discovery, without unwatching it.
-    pub(crate) paused: bool,
-    /// `"env"` for the boot-time seed, else the admin login that added it via the API.
-    pub(crate) added_by: Option<String>,
-    /// RFC3339 UTC stamp of when the row was added/seeded.
-    pub(crate) added_at: Option<String>,
-}
 
 /// `owner/repo#N` -> `(owner/repo, N)`, the `scope.rs` `parse_issue` sibling for a key already
 /// known to be well-formed (every issue in the DB entered through triage's own upsert).

@@ -93,13 +93,6 @@ async fn crux_reads_a_zstd_response_whole(pool: PgPool) -> Result<()> {
     Ok(())
 }
 
-fn app_with_caps(db: Db, caps: Option<Caps>) -> Router {
-    router(ApiState {
-        caps,
-        ..ApiState::test(db)
-    })
-}
-
 fn app_with_admins(db: Db, admins: Vec<String>) -> Router {
     router(ApiState {
         roles: crate::identity::auth::Roles::new(admins, vec![], vec![]),
@@ -673,55 +666,6 @@ async fn ledger_summary_sums_by_day(pool: PgPool) -> Result<()> {
     Ok(())
 }
 
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn ledger_by_tag_groups_today_and_carries_the_ceiling(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    db.ledger_append(None, "rank-grounded", 0.52).await?;
-    db.ledger_append(None, "rank-grounded", 0.48).await?;
-    db.ledger_append(Some("run-1"), "run", 2.0).await?;
-    let app = app_with_caps(
-        db,
-        Some(Caps {
-            max_concurrent_pods: 2,
-            max_scopes_per_day: 3,
-            daily_cost_ceiling: 25.0,
-        }),
-    );
-
-    let res = app
-        .oneshot(HttpRequest::get("/api/ledger/by-tag").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(v["ceiling"], 25.0);
-    assert_eq!(v["day"].as_str().unwrap().len(), "2026-07-04".len());
-    let tags = v["tags"].as_array().unwrap();
-    assert_eq!(tags.len(), 2);
-    // Biggest spender first.
-    assert_eq!(tags[0]["tag"], "run");
-    assert!((tags[0]["total_usd"].as_f64().unwrap() - 2.0).abs() < 1e-9);
-    assert_eq!(tags[1]["tag"], "rank-grounded");
-    assert!((tags[1]["total_usd"].as_f64().unwrap() - 1.0).abs() < 1e-9);
-    Ok(())
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn ledger_by_tag_without_caps_has_null_ceiling(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app(db);
-
-    let res = app
-        .oneshot(HttpRequest::get("/api/ledger/by-tag").body(Body::empty())?)
-        .await?;
-    assert_eq!(res.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(res.into_body(), usize::MAX).await?;
-    let v: serde_json::Value = serde_json::from_slice(&body)?;
-    assert!(v["ceiling"].is_null());
-    assert_eq!(v["tags"].as_array().unwrap().len(), 0);
-    Ok(())
-}
-
 #[tokio::test]
 async fn auth_guard_rejects_without_bearer_and_allows_with_it() -> Result<()> {
     let pool = crate::connect(&crate::test_ledger_url()).await?;
@@ -805,42 +749,33 @@ async fn the_static_token_is_whoami_as_the_configured_identity(pool: PgPool) -> 
     Ok(())
 }
 
-/// With the lane off, its routes are not served and the version says so; the playbook surface
+/// The lane's routes are gone from the router and the spec; the playbook surface
 /// is untouched.
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn the_autoresearch_routes_are_served_only_with_the_lane_on(pool: PgPool) -> Result<()> {
+async fn the_autoresearch_routes_are_not_served(pool: PgPool) -> Result<()> {
     let (db, _d) = db_with(pool);
-    let state = ApiState::test(db.clone());
-    let off = router(state);
+    let app = app(db);
     for uri in [
         "/api/issues",
         "/api/autopilot",
         "/api/turns",
         "/api/repos",
         "/api/builds",
+        "/api/funnel",
+        "/api/ledger/by-tag",
+        "/api/export/runs.parquet",
     ] {
-        let (status, _) = get_json_object(&off, uri).await;
+        let (status, _) = get_json_object(&app, uri).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
     }
-    let (status, version) = get_json_object(&off, "/api/version").await;
+    let (status, version) = get_json_object(&app, "/api/version").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(version["autoresearch"], false);
-    let (_, spec) = get_json_object(&off, "/api/openapi.json").await;
+    assert!(version.get("autoresearch").is_none(), "{version:?}");
+    let (_, spec) = get_json_object(&app, "/api/openapi.json").await;
     assert!(spec["paths"].get("/api/issues").is_none());
     assert!(spec["paths"].get("/api/playbooks").is_some());
-    let (status, _) = get_json_object(&off, "/api/playbooks").await;
+    let (status, _) = get_json_object(&app, "/api/playbooks").await;
     assert_eq!(status, StatusCode::OK);
-
-    let on = app(db);
-    let (_, version) = get_json_object(&on, "/api/version").await;
-    assert_eq!(version["autoresearch"], false);
-    let (status, _) = get_json_object(&on, "/api/issues").await;
-    let expected = if false {
-        StatusCode::OK
-    } else {
-        StatusCode::NOT_FOUND
-    };
-    assert_eq!(status, expected);
     Ok(())
 }
 
@@ -1038,7 +973,6 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/prefs/editor",
         "/api/prefs/pickers",
         "/api/overview",
-        "/api/funnel",
         "/api/runs",
         "/api/clusters",
         "/api/runs/{run_id}",
@@ -1052,13 +986,10 @@ async fn openapi_spec_contains_all_api_routes(pool: PgPool) -> Result<()> {
         "/api/runs/{run_id}/artifacts",
         "/api/runs/{run_id}/artifacts/{path}",
         "/api/runs/{run_id}/flow-enriched",
-        "/api/export/runs.parquet",
-        "/api/export/iterations.parquet",
         "/api/runs/{run_id}/live",
         "/api/runs/{run_id}/rex",
         "/api/runs/{run_id}/attach",
         "/api/ledger/summary",
-        "/api/ledger/by-tag",
         "/api/events",
         "/api/events/stream",
         "/api/approvals",
@@ -8418,7 +8349,7 @@ async fn the_mcp_surface_speaks_mcp_to_a_key_and_nothing_to_anyone_else(
     assert_eq!(listed.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(listed.into_body(), usize::MAX).await?;
     let tools = String::from_utf8_lossy(&bytes);
-    assert!(tools.contains("crucible_issues"), "{tools}");
+    assert!(!tools.contains("crucible_issues"), "{tools}");
     assert!(tools.contains("crucible_whoami"), "{tools}");
     // The launching half: an agent that can only read is not one that can drive the controller.
     assert!(tools.contains("crucible_launch"), "{tools}");

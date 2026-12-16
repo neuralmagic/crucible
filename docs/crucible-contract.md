@@ -4,7 +4,6 @@ This is the specification of the interface between the engine (`crucible`) and a
 domain. The engine implements it, and a domain satisfies it. A minimal fake domain
 (`examples/counter/`) tests it end to end without EPP and without a cluster.
 
-Concept: [The loop in one read](./crucible.md).
 Trust line (engine hands the agent a World, never a Judge): [ADR-0001](./adr/ADR-0001.md).
 
 > **Contract status: NORMATIVE.** Words like *must* / *exactly one* are binding. The engine
@@ -120,7 +119,7 @@ pull_secrets = [                              # registry credentials this pack's
 Rules:
 - **Required:** `[agent]`. A scored run also requires `[repo]` (url xor path),
   `[judge].measure_cmd`, and `[judge].direction`. A playbook can omit `[repo]`. A manifest
-  without `[judge]` is a task ([the task lane](./task-lane.md)).
+  without `[judge]` is a task.
 - `[world]` with no commands ⇒ **GitWorld** (§5). Any command given ⇒ **CommandWorld** (§5),
   which still owns git memory and layers the given commands on top.
 - `[judge.selftest]`, if present, requires both `good_cmd` and `bad_cmd` (a self-test that only

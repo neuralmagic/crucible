@@ -261,14 +261,9 @@ Build and install from source:
 ```bash
 git clone https://github.com/neuralmagic/crucible.git
 cd crucible
-cargo build --release -p crucible --features autoresearch
+cargo build --release -p crucible
 install -m 755 target/release/crucible ~/.local/bin/crucible
 ```
-
-Without `--features autoresearch`, the binary is only the playbook workflow engine. The
-`init`, `check`, `ps`, `plan`, `deploy`, `build`, `flow`, and `fetch` commands work. The
-optimization loop, `scope`, `rank-grounded`, `watch-pr`, and `loop-states` are not built.
-Release binaries and images include the feature.
 
 Put the destination directory on `PATH`. The
 [GitHub releases page](https://github.com/neuralmagic/crucible/releases) lists published
@@ -285,29 +280,6 @@ shasum -a 256 -c crucible-nightly-*-"$target".tar.gz.sha256
 mkdir -p ~/.local/bin
 tar -xzf crucible-nightly-*-"$target".tar.gz -C ~/.local/bin
 ```
-
-## Local example
-
-The counter example runs workspace setup, proposal, measurement, acceptance, rollback, and
-Git history without a model or a cluster. Its `command` backend increments the integer in
-`value.txt`. The judge returns that integer as the score.
-
-From a source checkout:
-
-```bash
-cargo run -p crucible --features autoresearch -- \
-  --manifest examples/counter/crucible.toml \
-  --iterations 6
-```
-
-With an installed binary:
-
-```bash
-crucible --manifest examples/counter/crucible.toml --iterations 6
-```
-
-The example writes its workspace and run state under `examples/counter/`. The full
-configuration is in [examples/counter/crucible.toml](examples/counter/crucible.toml).
 
 ## Configure a repository
 
@@ -332,12 +304,6 @@ crucible check --manifest crucible.toml
 Commit both files before the first run. If `[workspace].setup_cmd` is not set, Crucible
 clones `[repo]` into `[workspace].dir`, so uncommitted files in the source repository are
 not included.
-
-Start a run with an explicit iteration limit:
-
-```bash
-crucible --manifest crucible.toml --iterations 6
-```
 
 Use `crucible --help` and `crucible <command> --help` to see all options.
 
@@ -392,8 +358,7 @@ Defaults when a section or key is absent:
 - No `[repo]`: a playbook workspace starts empty and holds only the files that
   `[workspace].inject` lists. A self-contained pack can set only `inject = ["*.py"]`.
 - No world commands: Crucible uses Git for snapshots and restores.
-- No `[judge]`: the run is a task. The engine keeps every completed turn
-  ([docs/task-lane.md](docs/task-lane.md)).
+- No `[judge]`: the run is a task. The engine keeps every completed turn.
 
 ### Workflow DSL
 
@@ -625,15 +590,12 @@ for deterministic tests and for integrations that supply their own proposer.
 
 ## CLI reference
 
-`crucible` without a subcommand starts an optimization loop and needs `--manifest`. The
-loop, `scope`, `watch-pr`, `rank-grounded`, and `loop-states` need a build with
-`--features autoresearch`. The main subcommands are:
+The main subcommands are:
 
 | Command | Function |
 | --- | --- |
 | `crucible init` | Creates a minimal manifest and measurement script. It does not overwrite existing files. |
 | `crucible check` | Parses and validates a manifest, resolves referenced files, probes the judge, and runs the configured gate self-tests. |
-| `crucible scope` | Reads a goal, optionally proposes a domain pack, validates it, and writes the frozen scope artifacts. |
 | `crucible ps` | Lists the rendered Crucible loop pods that the current Kubernetes client can see. |
 | `crucible deploy render` | Writes digest-pinned loop-pod YAML (plan-runner-pod YAML with `--playbook`) and RBAC YAML to stdout. |
 | `crucible deploy apply` | Renders the deployment and sends it to `kubectl apply`. |
@@ -641,20 +603,15 @@ loop, `scope`, `watch-pr`, `rank-grounded`, and `loop-states` need a build with
 | `crucible plan compile-workflow` | Compiles a Starlark workflow and can write it into a manifest. |
 | `crucible plan show` | Validates and shows a work-graph plan. |
 | `crucible plan run` | Executes a plan with the shell runner or a manifest-backed agent. `--rerun-of` reruns a finished run from its evidence. |
-| `crucible watch-pr` | Converts authorized pull-request review comments into live steering or a reseed file. |
 | `crucible fetch` | Downloads one exact S3 object URI to a local file. |
-| `crucible rank-grounded` | Runs one read-only, code-grounded ranking turn over an existing checkout. |
 | `crucible build` | Runs a named build configuration and prints the digest-pinned image reference. |
 | `crucible flow` | Converts a run's `session.jsonl` into a flow model as JSON, Graphviz, mermaid, or HTML. |
-
-Common loop options are `--iterations`, `--wide`, `--wide-keep`, `--max-cost`, `--max-time`,
-`--ui`, `--resume`, and `--no-early-stop`.
 
 ## Repository layout
 
 | Path | Contents |
 | --- | --- |
-| `crucible/` | CLI, plan executor, loop engine, manifest loading, agent backends, deployment rendering, and reporting. |
+| `crucible/` | CLI, plan executor, manifest loading, agent backends, deployment rendering, and reporting. |
 | `crucible-controller/` | The control plane: Postgres ledger, reconciling daemon, HTTP API, and the embedded React UI. |
 | `crux/` | CLI and MCP tool library for the controller API. |
 | `capability/` | The image capability vocabulary that the controller and the image feedstock share. |

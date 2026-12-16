@@ -1,87 +1,6 @@
 [
   {
-    "description": "Adopt a scenario: create a controller issue with no upstream. Returns the new key. A 422 names the field that failed, verbatim.",
-    "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "properties": {
-        "affected_repos": {
-          "description": "Repos this touches. The first is the clone target.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "authoritative": {
-          "default": false,
-          "description": "Whether the body is authoritative (skips grounded ranking).",
-          "type": "boolean"
-        },
-        "body": {
-          "description": "The full ask, as prose. This is what the scoping turn reads.",
-          "type": "string"
-        },
-        "codegen_contract": {
-          "default": null,
-          "description": "A configured broker contract name (see `crucible_contracts`). Omit for local measure.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "git_ref": {
-          "default": null,
-          "description": "Branch or tag to clone. Omit for the repo's default branch.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "json": {
-          "default": false,
-          "type": "boolean"
-        },
-        "justification": {
-          "description": "Why the controller should spend money on this.",
-          "type": "string"
-        },
-        "title": {
-          "description": "One-line title.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "title",
-        "body",
-        "affected_repos",
-        "justification"
-      ],
-      "type": "object"
-    },
-    "name": "crucible_adopt"
-  },
-  {
-    "description": "One issue's approval gate: the PR URL to act on and the pack digest under it, plus whether anyone has approved.",
-    "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "properties": {
-        "json": {
-          "default": false,
-          "type": "boolean"
-        },
-        "key": {
-          "description": "Issue key.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "key"
-      ],
-      "type": "object"
-    },
-    "name": "crucible_approval"
-  },
-  {
-    "description": "Every scope currently awaiting approval, plus the PRs already kept.",
+    "description": "Pack imports waiting to be registered or discarded.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -93,27 +12,6 @@
       "type": "object"
     },
     "name": "crucible_approvals"
-  },
-  {
-    "description": "Approve a scenario or jira issue's scope pack, opening the approval to a run. GitHub issues approve on their draft PR instead; use crucible_approval for that URL.",
-    "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "properties": {
-        "json": {
-          "default": false,
-          "type": "boolean"
-        },
-        "key": {
-          "description": "Issue key.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "key"
-      ],
-      "type": "object"
-    },
-    "name": "crucible_approve"
   },
   {
     "description": "Start a draft from a blueprint: version 1 is its pack. Bindings of the owning team's secrets carry when you are in that team; every other declared secret comes back as a placeholder with its reason. Bind each with crucible_secret_bind at scope_kind `playbook`, scope_id = draft_id; a launch with one unbound is refused. Author it from there like any draft, starting with crucible_draft_pull.",
@@ -164,40 +62,7 @@
     "name": "crucible_blueprints"
   },
   {
-    "description": "Change an issue's priority. Higher runs sooner.",
-    "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "properties": {
-        "json": {
-          "default": false,
-          "type": "boolean"
-        },
-        "key": {
-          "type": "string"
-        },
-        "priority": {
-          "description": "The new priority. Higher runs sooner.",
-          "format": "int64",
-          "type": "integer"
-        },
-        "reason": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "key",
-        "priority"
-      ],
-      "type": "object"
-    },
-    "name": "crucible_bump"
-  },
-  {
-    "description": "The broker contract names this controller accepts — the only legal values for crucible_adopt's codegen_contract.",
+    "description": "The broker contract names this controller accepts.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -661,74 +526,6 @@
     "name": "crucible_graph"
   },
   {
-    "description": "One issue in full: provenance, the whole park reason, every scope with its approval PR and pack digest, each run and candidate, and the state-transition trail.",
-    "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "properties": {
-        "body_max": {
-          "default": 6000,
-          "description": "Cut the issue body at this many chars. Default 6000.",
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "json": {
-          "default": false,
-          "type": "boolean"
-        },
-        "key": {
-          "description": "Issue key, e.g. `owner/repo#12` or `scenario:<uuid>`.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "key"
-      ],
-      "type": "object"
-    },
-    "name": "crucible_issue"
-  },
-  {
-    "description": "List controller issues as a compact table: KEY STATUS TIER REF CONTRACT UPSTREAM TITLE. Scenario issues have no upstream. Filter by kind/status; newest first, capped at `limit` rows (default 50).",
-    "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "properties": {
-        "json": {
-          "default": false,
-          "description": "Return the controller's raw JSON instead of the compact table.",
-          "type": "boolean"
-        },
-        "kind": {
-          "default": null,
-          "description": "Input kind: `github`, `scenario`, or `jira`. Omit for all.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "limit": {
-          "default": null,
-          "description": "Max rows. Default 50, applied by this server: the controller returns every match.",
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "status": {
-          "default": null,
-          "description": "Status, one of `new`, `scoped`, `awaiting-approval`, `building`, `running`, `pr-open`,\n`parked`, `done`. Omit for all.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "name": "crucible_issues"
-  },
-  {
     "description": "Launch a playbook. Costs money against max_cost, which the controller caps at the admin ceiling. Returns the issue key to watch it by with crucible_playbook_run, and a crucible-playbooks:// link that opens it in the user's desktop tracker. Pass provider (and optionally model) to run the pack's agent tasks on a registered inference provider instead of the crucible.toml [agent] harness and model.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1009,31 +806,6 @@
     "name": "crucible_reconcile"
   },
   {
-    "description": "Re-dispatch an issue's run. Costs money; the justification is recorded.",
-    "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "properties": {
-        "json": {
-          "default": false,
-          "type": "boolean"
-        },
-        "justification": {
-          "description": "Why this is worth the spend. Recorded against your identity.",
-          "type": "string"
-        },
-        "key": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "key",
-        "justification"
-      ],
-      "type": "object"
-    },
-    "name": "crucible_redispatch"
-  },
-  {
     "description": "One run with its candidates, as JSON.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1267,65 +1039,6 @@
       "type": "object"
     },
     "name": "crucible_secrets"
-  },
-  {
-    "description": "One turn with its result and error text intact.",
-    "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "properties": {
-        "json": {
-          "default": false,
-          "type": "boolean"
-        },
-        "pod": {
-          "description": "The turn's pod name.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "pod"
-      ],
-      "type": "object"
-    },
-    "name": "crucible_turn"
-  },
-  {
-    "description": "List work-pod turns: POD KIND STATE ISSUE CREATED. Filter by issue, kind, or state. Use crucible_turn for one turn's full failure chain.",
-    "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "properties": {
-        "issue": {
-          "default": null,
-          "description": "Only turns for this issue key.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "json": {
-          "default": false,
-          "type": "boolean"
-        },
-        "kind": {
-          "default": null,
-          "description": "Work kind: `grounded-rank`, `scope`, or `run`.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "state": {
-          "default": null,
-          "description": "Lifecycle state: `queued`, `running`, `succeeded`, `failed`, `collected`, `swept`.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
-    "name": "crucible_turns"
   },
   {
     "description": "Unpark an issue so the controller picks it up again.",

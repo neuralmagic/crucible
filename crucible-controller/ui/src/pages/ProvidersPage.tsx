@@ -547,7 +547,7 @@ function DefaultFormFields({
         label="Class"
         value={form.workloadClass}
         onChange={(workloadClass) => {
-          onChange({ ...form, workloadClass: optionValue(CLASS_OPTIONS, workloadClass, 'autoresearch') });
+          onChange({ ...form, workloadClass: optionValue(CLASS_OPTIONS, workloadClass, 'playbook') });
         }}
         options={CLASS_OPTIONS}
       />

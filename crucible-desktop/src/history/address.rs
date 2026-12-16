@@ -16,7 +16,6 @@ const PAGES: &[Page] = &[
     Page::Blueprints,
     Page::Clusters,
     Page::Activity,
-    Page::Issues,
     Page::Admin,
     Page::Keys,
     Page::Settings,
@@ -56,7 +55,6 @@ impl Place {
             Detail::Team(_) => Page::Teams,
             Detail::Provider(_) => Page::Providers,
             Detail::Webhook(_) => Page::Triggers,
-            Detail::Issue(_) => Page::Issues,
         };
         Self {
             detail: Some(detail),
@@ -93,8 +91,7 @@ impl Place {
                 | Detail::Secret(id)
                 | Detail::Team(id)
                 | Detail::Provider(id)
-                | Detail::Webhook(id)
-                | Detail::Issue(id),
+                | Detail::Webhook(id),
             ) => format!("{path}/{}", part(id)),
             None => path,
         }
@@ -152,7 +149,6 @@ impl Place {
                     Page::Teams => Detail::Team(id),
                     Page::Providers => Detail::Provider(id),
                     Page::Triggers => Detail::Webhook(id),
-                    Page::Issues => Detail::Issue(id),
                     _ => return None,
                 }))
             }
@@ -186,7 +182,6 @@ mod tests {
             Place::detail(Detail::Team("team".into())),
             Place::detail(Detail::Provider("provider".into())),
             Place::detail(Detail::Webhook("webhook".into())),
-            Place::detail(Detail::Issue("issue".into())),
         ]);
         places.push(Place {
             task: Some("loop/agent & λ".into()),

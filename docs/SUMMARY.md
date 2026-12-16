@@ -14,15 +14,6 @@
 - [Plan execution states](./plan-states.md)
 - [Example: build, run, measure, iterate](./examples/optimize-loop.md)
 
-# Autoresearch
-
-- [How the loop works](./how-it-works.md)
-- [The loop in one read](./crucible.md)
-- [Zero to a running loop](./getting-started.md)
-- [Tasks: the no-judge lane](./task-lane.md)
-- [Loop control states](./loop-states.md)
-- [Images for a new domain](./domain-images.md)
-
 # The control plane
 
 - [Running the controller locally](./controller-local.md)

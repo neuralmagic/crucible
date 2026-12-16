@@ -52,7 +52,6 @@ struct Inner {
     // --- report-site parity: artifact proxy + parquet exports ---------------------------------
     artifact_requests_total: IntCounterVec,
     flow_enriched_total: IntCounterVec,
-    exports_total: IntCounterVec,
 
     // --- runtime config overrides (Lane O2) ---------------------------------------------------
     config_override_active: IntGaugeVec,
@@ -62,8 +61,6 @@ struct Inner {
     daily_spend_usd: prometheus::Gauge,
     daily_ceiling_usd: prometheus::Gauge,
     workpods: IntGaugeVec,
-    approvals_pending: IntGaugeVec,
-    builds: IntGaugeVec,
 }
 
 /// Buckets sized minutes-to-hours: a loop run is a multi-minute-to-multi-hour affair.
@@ -164,13 +161,6 @@ impl Metrics {
             ),
             &["outcome"],
         )?;
-        let exports_total = IntCounterVec::new(
-            Opts::new(
-                "crucible_exports_total",
-                "On-demand parquet analytics exports served, by table (runs/iterations).",
-            ),
-            &["table"],
-        )?;
 
         let config_override_active = IntGaugeVec::new(
             Opts::new(
@@ -202,20 +192,6 @@ impl Metrics {
             ),
             &["kind", "state"],
         )?;
-        let approvals_pending = IntGaugeVec::new(
-            Opts::new(
-                "crucible_approvals_pending",
-                "Human approvals currently awaiting action.",
-            ),
-            &["approval"],
-        )?;
-        let builds = IntGaugeVec::new(
-            Opts::new(
-                "crucible_builds",
-                "Image builds tracked in the ledger, by backend and state (in-flight = pending+dispatched).",
-            ),
-            &["backend", "state"],
-        )?;
 
         registry.register(Box::new(runs_total.clone()))?;
         registry.register(Box::new(run_duration_seconds.clone()))?;
@@ -229,14 +205,11 @@ impl Metrics {
         registry.register(Box::new(live_relay_errors_total.clone()))?;
         registry.register(Box::new(artifact_requests_total.clone()))?;
         registry.register(Box::new(flow_enriched_total.clone()))?;
-        registry.register(Box::new(exports_total.clone()))?;
         registry.register(Box::new(config_override_active.clone()))?;
         registry.register(Box::new(config_reloads_total.clone()))?;
         registry.register(Box::new(daily_spend_usd.clone()))?;
         registry.register(Box::new(daily_ceiling_usd.clone()))?;
         registry.register(Box::new(workpods.clone()))?;
-        registry.register(Box::new(approvals_pending.clone()))?;
-        registry.register(Box::new(builds.clone()))?;
 
         Ok(Metrics(Arc::new(Inner {
             registry,
@@ -252,14 +225,11 @@ impl Metrics {
             live_relay_errors_total,
             artifact_requests_total,
             flow_enriched_total,
-            exports_total,
             config_override_active,
             config_reloads_total,
             daily_spend_usd,
             daily_ceiling_usd,
             workpods,
-            approvals_pending,
-            builds,
         })))
     }
 
@@ -279,11 +249,6 @@ impl Metrics {
             .flow_enriched_total
             .with_label_values(&[outcome])
             .inc();
-    }
-
-    /// A parquet analytics export for `table` (runs/iterations) was served.
-    pub(crate) fn record_export(&self, table: &str) {
-        self.0.exports_total.with_label_values(&[table]).inc();
     }
 
     // --- choke-point moves --------------------------------------------------------------------
@@ -398,18 +363,6 @@ impl Metrics {
                 .with_label_values(&[kind.as_str(), pod_state])
                 .set(*n);
         }
-        self.0.approvals_pending.reset();
-        self.0
-            .approvals_pending
-            .with_label_values(&["approval"])
-            .set(state.approvals_pending);
-        self.0.builds.reset();
-        for (backend, build_state, n) in &state.builds {
-            self.0
-                .builds
-                .with_label_values(&[backend, build_state])
-                .set(*n);
-        }
         let mut buf = Vec::new();
         let encoder = TextEncoder::new();
         encoder
@@ -442,9 +395,6 @@ pub(crate) struct GaugeState {
     pub(crate) daily_ceiling_usd: Option<f64>,
     /// `(kind, state, count)` for every observed work-pod pair.
     pub(crate) workpods: Vec<(String, &'static str, i64)>,
-    pub(crate) approvals_pending: i64,
-    /// `(backend, state, count)` for every observed build pair.
-    pub(crate) builds: Vec<(&'static str, &'static str, i64)>,
 }
 
 #[cfg(test)]

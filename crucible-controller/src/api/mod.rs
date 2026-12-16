@@ -47,7 +47,6 @@ pub(crate) mod tests;
         crate::identity::api::prefs::get_picker_prefs,
         crate::identity::api::prefs::put_picker_prefs,
         system::overview,
-        dto::funnel,
         crate::runs::api::runs::list_runs,
         crate::images::api::list_images,
         crate::images::api::refresh_images,
@@ -73,13 +72,10 @@ pub(crate) mod tests;
         crate::runs::api::runs::list_run_artifacts,
         crate::runs::api::runs::get_artifact,
         crate::runs::api::flow::get_run_flow_enriched,
-        crate::runs::api::runs::export_runs,
-        crate::runs::api::runs::export_iterations,
         crate::runs::api::runs::live_run,
         crate::runs::api::runs::rex_tunnel_run,
         crate::runs::api::runs::attach_run,
         system::ledger_summary,
-        system::ledger_by_tag,
         events::list_events,
         events::events_stream,
         crate::issues::api::approvals::get_approvals,
@@ -241,8 +237,6 @@ pub(crate) mod tests;
         dto::Overview,
         dto::StatusCount,
         dto::TierCount,
-        dto::FunnelDto,
-        dto::FunnelStage,
         dto::CapMetric,
         dto::CostMetric,
         dto::LongText,
@@ -285,13 +279,8 @@ pub(crate) mod tests;
         dto::EventDto,
         dto::LedgerSummaryDto,
         dto::LedgerDayDto,
-        system::LedgerByTagDto,
-        system::LedgerTagDto,
         dto::ApprovalsDto,
         dto::PendingImportDto,
-        dto::AwaitingApprovalDto,
-        dto::KeptPrDto,
-        dto::RepoHealthDto,
         crate::issues::api::overrides::OverrideAck,
         crate::playbooks::api::tags::SetPlaybookTags,
         crate::playbooks::api::tags::PlaybookTags,
@@ -498,7 +487,6 @@ pub fn router(state: ApiState) -> Router {
         .routes(routes!(crate::identity::api::keys::revoke_key))
         .routes(routes!(system::get_access))
         .routes(routes!(system::overview))
-        .routes(routes!(dto::funnel))
         .routes(routes!(crate::runs::api::runs::list_runs))
         .routes(routes!(crate::images::api::list_images))
         .routes(routes!(crate::images::api::refresh_images))
@@ -516,13 +504,10 @@ pub fn router(state: ApiState) -> Router {
         .routes(routes!(crate::runs::api::rerun::preview_rerun))
         .routes(routes!(crate::runs::api::runs::list_run_artifacts))
         .routes(routes!(crate::runs::api::flow::get_run_flow_enriched))
-        .routes(routes!(crate::runs::api::runs::export_runs))
-        .routes(routes!(crate::runs::api::runs::export_iterations))
         .routes(routes!(crate::runs::api::runs::live_run))
         .routes(routes!(crate::runs::api::runs::rex_tunnel_run))
         .routes(routes!(crate::runs::api::runs::attach_run))
         .routes(routes!(system::ledger_summary))
-        .routes(routes!(system::ledger_by_tag))
         .routes(routes!(events::list_events))
         .routes(routes!(events::events_stream))
         .routes(routes!(crate::issues::api::approvals::get_approvals))

@@ -571,7 +571,7 @@ mod tests {
         assert!(ids.contains(&"runs-never-attach".to_string()));
         assert!(ids.contains(&"everyone-read-public-blueprints".to_string()));
         assert!(ids.contains(&"team-member-bind-carried".to_string()));
-        assert_eq!(ids.len(), 30);
+        assert_eq!(ids.len(), 29);
     }
 
     #[test]

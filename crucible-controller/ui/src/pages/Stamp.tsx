@@ -1,5 +1,5 @@
 import { Mono } from '../ui';
-import { absoluteTime, relativeTime } from './journeyView';
+import { absoluteTime, relativeTime } from './time';
 
 /// Relative upstream-activity stamp with the full timestamp on hover.
 export function Stamp({ iso }: { iso: string | null | undefined }) {

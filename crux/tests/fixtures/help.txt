@@ -52,19 +52,10 @@ Commands:
   webhook-rotate        Replace a webhook's secret and print the new one, once
   webhook-delete        
   webhook-preview       Run a transform on a sample delivery from a JSON body; nothing is stored
-  issues                List issues. One line each: key, status, tier, git ref, codegen contract,
-                        upstream, title
-  issue                 One issue in full: provenance, the whole park reason, scopes, runs, and the
-                        event trail
-  adopt                 Adopt a scenario: a controller issue with no upstream
   cancel                Cancel a playbook launch: park it and delete its running pods
   park                  Park an issue: stop working it, and record why
   unpark                Unpark an issue so the controller picks it up again
-  bump                  Change an issue's priority. Higher runs sooner
   reconcile             Wake the controller's reconcile loop. A full pass, not one issue
-  redispatch            Re-dispatch an issue's run. Costs money
-  turns                 List work-pod turns
-  turn                  One turn, with its result and error text intact
   graph                 A run's task graph in dependency order, each task with its latest status
   deployed              Which build the controller is running, and whether it is the commit you
                         expected
@@ -75,9 +66,7 @@ Commands:
                         it narrated
   run-file              One captured file's content, by the key `run-files` listed it under
   contracts             The broker contract names this controller accepts
-  approve               Approve a scenario or jira issue's scope pack
-  approval-detail       One issue's approval gate: the PR to act on and the pack digest under it
-  approvals             Every scope currently awaiting approval, plus the PRs already kept
+  approvals             Pack imports waiting to be registered or discarded.
   playbook-import       Propose a playbook pack import: fetch, compile, and store the preview an
                         admin registers
   draft-files           A draft pack's files at one save, with the version a save must be based on
@@ -213,19 +202,10 @@ Commands:
   webhook-rotate        Replace a webhook's secret and print the new one, once
   webhook-delete        
   webhook-preview       Run a transform on a sample delivery from a JSON body; nothing is stored
-  issues                List issues. One line each: key, status, tier, git ref, codegen contract,
-                        upstream, title
-  issue                 One issue in full: provenance, the whole park reason, scopes, runs, and the
-                        event trail
-  adopt                 Adopt a scenario: a controller issue with no upstream
   cancel                Cancel a playbook launch: park it and delete its running pods
   park                  Park an issue: stop working it, and record why
   unpark                Unpark an issue so the controller picks it up again
-  bump                  Change an issue's priority. Higher runs sooner
   reconcile             Wake the controller's reconcile loop. A full pass, not one issue
-  redispatch            Re-dispatch an issue's run. Costs money
-  turns                 List work-pod turns
-  turn                  One turn, with its result and error text intact
   graph                 A run's task graph in dependency order, each task with its latest status
   deployed              Which build the controller is running, and whether it is the commit you
                         expected
@@ -236,9 +216,7 @@ Commands:
                         it narrated
   run-file              One captured file's content, by the key `run-files` listed it under
   contracts             The broker contract names this controller accepts
-  approve               Approve a scenario or jira issue's scope pack
-  approval-detail       One issue's approval gate: the PR to act on and the pack digest under it
-  approvals             Every scope currently awaiting approval, plus the PRs already kept
+  approvals             Pack imports waiting to be registered or discarded.
   playbook-import       Propose a playbook pack import: fetch, compile, and store the preview an
                         admin registers
   draft-files           A draft pack's files at one save, with the version a save must be based on
@@ -2008,214 +1986,6 @@ Options:
                                who minted it, or the controller's static token, which authenticates
                                as nobody [env: CONTROLLER_API_TOKEN]
   -h, --help                   Print help
-==== crux issues --help ====
-List issues. One line each: key, status, tier, git ref, codegen contract, upstream, title
-
-Usage: crux issues [OPTIONS]
-
-Options:
-      --config <CONFIG>
-          Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux` (else
-          `~/.config/crux`), which may be absent; a path given here must exist. A flag or env var
-          wins over the file
-          
-          [env: CONTROLLER_CONFIG=]
-
-      --kind <KIND>
-          Input kind: github | scenario | jira
-
-      --status <STATUS>
-          Status: new | scoped | awaiting-approval | building | running | pr-open | parked | done
-
-      --url <URL>
-          Controller base URL: the API route. Defaults to a controller on this machine,
-          `http://127.0.0.1:8870`
-          
-          [env: CONTROLLER_URL=]
-
-      --api-token <API_TOKEN>
-          The bearer: a minted `crk_` key, which authenticates as the person who minted it, or the
-          controller's static token, which authenticates as nobody
-          
-          [env: CONTROLLER_API_TOKEN]
-
-      --limit <LIMIT>
-          Max rows. Default 50, applied client-side
-
-      --json
-          
-
-  -h, --help
-          Print help
-==== crux issues -h ====
-List issues. One line each: key, status, tier, git ref, codegen contract, upstream, title
-
-Usage: crux issues [OPTIONS]
-
-Options:
-      --config <CONFIG>        Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux`
-                               (else `~/.config/crux`), which may be absent; a path given here must
-                               exist. A flag or env var wins over the file [env: CONTROLLER_CONFIG=]
-      --kind <KIND>            Input kind: github | scenario | jira
-      --status <STATUS>        Status: new | scoped | awaiting-approval | building | running |
-                               pr-open | parked | done
-      --url <URL>              Controller base URL: the API route. Defaults to a controller on this
-                               machine, `http://127.0.0.1:8870` [env: CONTROLLER_URL=]
-      --api-token <API_TOKEN>  The bearer: a minted `crk_` key, which authenticates as the person
-                               who minted it, or the controller's static token, which authenticates
-                               as nobody [env: CONTROLLER_API_TOKEN]
-      --limit <LIMIT>          Max rows. Default 50, applied client-side
-      --json                   
-  -h, --help                   Print help
-==== crux issue --help ====
-One issue in full: provenance, the whole park reason, scopes, runs, and the event trail
-
-Usage: crux issue [OPTIONS] <KEY>
-
-Arguments:
-  <KEY>
-          Issue key, e.g. owner/repo#12 or scenario:<uuid>. Encoding is handled for you
-
-Options:
-      --body-max <BODY_MAX>
-          Cut the issue body at this many chars
-          
-          [default: 6000]
-
-      --config <CONFIG>
-          Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux` (else
-          `~/.config/crux`), which may be absent; a path given here must exist. A flag or env var
-          wins over the file
-          
-          [env: CONTROLLER_CONFIG=]
-
-      --json
-          
-
-      --url <URL>
-          Controller base URL: the API route. Defaults to a controller on this machine,
-          `http://127.0.0.1:8870`
-          
-          [env: CONTROLLER_URL=]
-
-      --api-token <API_TOKEN>
-          The bearer: a minted `crk_` key, which authenticates as the person who minted it, or the
-          controller's static token, which authenticates as nobody
-          
-          [env: CONTROLLER_API_TOKEN]
-
-  -h, --help
-          Print help
-==== crux issue -h ====
-One issue in full: provenance, the whole park reason, scopes, runs, and the event trail
-
-Usage: crux issue [OPTIONS] <KEY>
-
-Arguments:
-  <KEY>  Issue key, e.g. owner/repo#12 or scenario:<uuid>. Encoding is handled for you
-
-Options:
-      --body-max <BODY_MAX>    Cut the issue body at this many chars [default: 6000]
-      --config <CONFIG>        Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux`
-                               (else `~/.config/crux`), which may be absent; a path given here must
-                               exist. A flag or env var wins over the file [env: CONTROLLER_CONFIG=]
-      --json                   
-      --url <URL>              Controller base URL: the API route. Defaults to a controller on this
-                               machine, `http://127.0.0.1:8870` [env: CONTROLLER_URL=]
-      --api-token <API_TOKEN>  The bearer: a minted `crk_` key, which authenticates as the person
-                               who minted it, or the controller's static token, which authenticates
-                               as nobody [env: CONTROLLER_API_TOKEN]
-  -h, --help                   Print help
-==== crux adopt --help ====
-Adopt a scenario: a controller issue with no upstream
-
-Usage: crux adopt [OPTIONS] --title <TITLE> --repo <REPOS> --justification <JUSTIFICATION>
-
-Options:
-      --config <CONFIG>
-          Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux` (else
-          `~/.config/crux`), which may be absent; a path given here must exist. A flag or env var
-          wins over the file
-          
-          [env: CONTROLLER_CONFIG=]
-
-      --title <TITLE>
-          
-
-      --body <BODY>
-          The ask, as prose. `-` reads stdin; otherwise it is a path to read
-
-      --url <URL>
-          Controller base URL: the API route. Defaults to a controller on this machine,
-          `http://127.0.0.1:8870`
-          
-          [env: CONTROLLER_URL=]
-
-      --api-token <API_TOKEN>
-          The bearer: a minted `crk_` key, which authenticates as the person who minted it, or the
-          controller's static token, which authenticates as nobody
-          
-          [env: CONTROLLER_API_TOKEN]
-
-      --body-text <BODY_TEXT>
-          The ask, inline. Use --body for anything longer than a sentence
-
-      --repo <REPOS>
-          A repo this touches. Repeat for several; the first is the clone target
-
-      --justification <JUSTIFICATION>
-          Why the controller should spend money on this
-
-      --authoritative
-          Treat the body as authoritative (skips grounded ranking)
-
-      --git-ref <GIT_REF>
-          Branch or tag to clone. Omit for the repo's default branch
-
-      --codegen-contract <CODEGEN_CONTRACT>
-          A configured broker contract (see `contracts`). Omit for local measure
-
-      --json
-          
-
-  -h, --help
-          Print help
-==== crux adopt -h ====
-Adopt a scenario: a controller issue with no upstream
-
-Usage: crux adopt [OPTIONS] --title <TITLE> --repo <REPOS> --justification <JUSTIFICATION>
-
-Options:
-      --config <CONFIG>
-          Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux` (else
-          `~/.config/crux`), which may be absent; a path given here must exist. A flag or env var
-          wins over the file [env: CONTROLLER_CONFIG=]
-      --title <TITLE>
-          
-      --body <BODY>
-          The ask, as prose. `-` reads stdin; otherwise it is a path to read
-      --url <URL>
-          Controller base URL: the API route. Defaults to a controller on this machine,
-          `http://127.0.0.1:8870` [env: CONTROLLER_URL=]
-      --api-token <API_TOKEN>
-          The bearer: a minted `crk_` key, which authenticates as the person who minted it, or the
-          controller's static token, which authenticates as nobody [env: CONTROLLER_API_TOKEN]
-      --body-text <BODY_TEXT>
-          The ask, inline. Use --body for anything longer than a sentence
-      --repo <REPOS>
-          A repo this touches. Repeat for several; the first is the clone target
-      --justification <JUSTIFICATION>
-          Why the controller should spend money on this
-      --authoritative
-          Treat the body as authoritative (skips grounded ranking)
-      --git-ref <GIT_REF>
-          Branch or tag to clone. Omit for the repo's default branch
-      --codegen-contract <CODEGEN_CONTRACT>
-          A configured broker contract (see `contracts`). Omit for local measure
-      --json
-          
-  -h, --help
-          Print help
 ==== crux cancel --help ====
 Cancel a playbook launch: park it and delete its running pods
 
@@ -2383,67 +2153,6 @@ Options:
                                who minted it, or the controller's static token, which authenticates
                                as nobody [env: CONTROLLER_API_TOKEN]
   -h, --help                   Print help
-==== crux bump --help ====
-Change an issue's priority. Higher runs sooner
-
-Usage: crux bump [OPTIONS] <KEY>
-
-Arguments:
-  <KEY>
-          
-
-Options:
-      --config <CONFIG>
-          Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux` (else
-          `~/.config/crux`), which may be absent; a path given here must exist. A flag or env var
-          wins over the file
-          
-          [env: CONTROLLER_CONFIG=]
-
-      --priority <PRIORITY>
-          [default: 100]
-
-      --reason <REASON>
-          
-
-      --url <URL>
-          Controller base URL: the API route. Defaults to a controller on this machine,
-          `http://127.0.0.1:8870`
-          
-          [env: CONTROLLER_URL=]
-
-      --api-token <API_TOKEN>
-          The bearer: a minted `crk_` key, which authenticates as the person who minted it, or the
-          controller's static token, which authenticates as nobody
-          
-          [env: CONTROLLER_API_TOKEN]
-
-      --json
-          
-
-  -h, --help
-          Print help
-==== crux bump -h ====
-Change an issue's priority. Higher runs sooner
-
-Usage: crux bump [OPTIONS] <KEY>
-
-Arguments:
-  <KEY>  
-
-Options:
-      --config <CONFIG>        Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux`
-                               (else `~/.config/crux`), which may be absent; a path given here must
-                               exist. A flag or env var wins over the file [env: CONTROLLER_CONFIG=]
-      --priority <PRIORITY>    [default: 100]
-      --reason <REASON>        
-      --url <URL>              Controller base URL: the API route. Defaults to a controller on this
-                               machine, `http://127.0.0.1:8870` [env: CONTROLLER_URL=]
-      --api-token <API_TOKEN>  The bearer: a minted `crk_` key, which authenticates as the person
-                               who minted it, or the controller's static token, which authenticates
-                               as nobody [env: CONTROLLER_API_TOKEN]
-      --json                   
-  -h, --help                   Print help
 ==== crux reconcile --help ====
 Wake the controller's reconcile loop. A full pass, not one issue
 
@@ -2478,177 +2187,6 @@ Options:
 Wake the controller's reconcile loop. A full pass, not one issue
 
 Usage: crux reconcile [OPTIONS]
-
-Options:
-      --config <CONFIG>        Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux`
-                               (else `~/.config/crux`), which may be absent; a path given here must
-                               exist. A flag or env var wins over the file [env: CONTROLLER_CONFIG=]
-      --json                   
-      --url <URL>              Controller base URL: the API route. Defaults to a controller on this
-                               machine, `http://127.0.0.1:8870` [env: CONTROLLER_URL=]
-      --api-token <API_TOKEN>  The bearer: a minted `crk_` key, which authenticates as the person
-                               who minted it, or the controller's static token, which authenticates
-                               as nobody [env: CONTROLLER_API_TOKEN]
-  -h, --help                   Print help
-==== crux redispatch --help ====
-Re-dispatch an issue's run. Costs money
-
-Usage: crux redispatch [OPTIONS] --justification <JUSTIFICATION> <KEY>
-
-Arguments:
-  <KEY>
-          
-
-Options:
-      --config <CONFIG>
-          Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux` (else
-          `~/.config/crux`), which may be absent; a path given here must exist. A flag or env var
-          wins over the file
-          
-          [env: CONTROLLER_CONFIG=]
-
-      --justification <JUSTIFICATION>
-          
-
-      --json
-          
-
-      --url <URL>
-          Controller base URL: the API route. Defaults to a controller on this machine,
-          `http://127.0.0.1:8870`
-          
-          [env: CONTROLLER_URL=]
-
-      --api-token <API_TOKEN>
-          The bearer: a minted `crk_` key, which authenticates as the person who minted it, or the
-          controller's static token, which authenticates as nobody
-          
-          [env: CONTROLLER_API_TOKEN]
-
-  -h, --help
-          Print help
-==== crux redispatch -h ====
-Re-dispatch an issue's run. Costs money
-
-Usage: crux redispatch [OPTIONS] --justification <JUSTIFICATION> <KEY>
-
-Arguments:
-  <KEY>  
-
-Options:
-      --config <CONFIG>                Config file. Defaults to `config.toml` under
-                                       `$XDG_CONFIG_HOME/crux` (else `~/.config/crux`), which may be
-                                       absent; a path given here must exist. A flag or env var wins
-                                       over the file [env: CONTROLLER_CONFIG=]
-      --justification <JUSTIFICATION>  
-      --json                           
-      --url <URL>                      Controller base URL: the API route. Defaults to a controller
-                                       on this machine, `http://127.0.0.1:8870` [env:
-                                       CONTROLLER_URL=]
-      --api-token <API_TOKEN>          The bearer: a minted `crk_` key, which authenticates as the
-                                       person who minted it, or the controller's static token, which
-                                       authenticates as nobody [env: CONTROLLER_API_TOKEN]
-  -h, --help                           Print help
-==== crux turns --help ====
-List work-pod turns
-
-Usage: crux turns [OPTIONS]
-
-Options:
-      --config <CONFIG>
-          Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux` (else
-          `~/.config/crux`), which may be absent; a path given here must exist. A flag or env var
-          wins over the file
-          
-          [env: CONTROLLER_CONFIG=]
-
-      --issue <ISSUE>
-          Only turns for this issue key
-
-      --kind <KIND>
-          Work kind: grounded-rank | scope | run
-
-      --url <URL>
-          Controller base URL: the API route. Defaults to a controller on this machine,
-          `http://127.0.0.1:8870`
-          
-          [env: CONTROLLER_URL=]
-
-      --api-token <API_TOKEN>
-          The bearer: a minted `crk_` key, which authenticates as the person who minted it, or the
-          controller's static token, which authenticates as nobody
-          
-          [env: CONTROLLER_API_TOKEN]
-
-      --state <STATE>
-          Lifecycle state: queued | running | succeeded | failed | collected | swept
-
-      --json
-          
-
-  -h, --help
-          Print help
-==== crux turns -h ====
-List work-pod turns
-
-Usage: crux turns [OPTIONS]
-
-Options:
-      --config <CONFIG>        Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux`
-                               (else `~/.config/crux`), which may be absent; a path given here must
-                               exist. A flag or env var wins over the file [env: CONTROLLER_CONFIG=]
-      --issue <ISSUE>          Only turns for this issue key
-      --kind <KIND>            Work kind: grounded-rank | scope | run
-      --url <URL>              Controller base URL: the API route. Defaults to a controller on this
-                               machine, `http://127.0.0.1:8870` [env: CONTROLLER_URL=]
-      --api-token <API_TOKEN>  The bearer: a minted `crk_` key, which authenticates as the person
-                               who minted it, or the controller's static token, which authenticates
-                               as nobody [env: CONTROLLER_API_TOKEN]
-      --state <STATE>          Lifecycle state: queued | running | succeeded | failed | collected |
-                               swept
-      --json                   
-  -h, --help                   Print help
-==== crux turn --help ====
-One turn, with its result and error text intact
-
-Usage: crux turn [OPTIONS] <POD>
-
-Arguments:
-  <POD>
-          The turn's pod name
-
-Options:
-      --config <CONFIG>
-          Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux` (else
-          `~/.config/crux`), which may be absent; a path given here must exist. A flag or env var
-          wins over the file
-          
-          [env: CONTROLLER_CONFIG=]
-
-      --json
-          
-
-      --url <URL>
-          Controller base URL: the API route. Defaults to a controller on this machine,
-          `http://127.0.0.1:8870`
-          
-          [env: CONTROLLER_URL=]
-
-      --api-token <API_TOKEN>
-          The bearer: a minted `crk_` key, which authenticates as the person who minted it, or the
-          controller's static token, which authenticates as nobody
-          
-          [env: CONTROLLER_API_TOKEN]
-
-  -h, --help
-          Print help
-==== crux turn -h ====
-One turn, with its result and error text intact
-
-Usage: crux turn [OPTIONS] <POD>
-
-Arguments:
-  <POD>  The turn's pod name
 
 Options:
       --config <CONFIG>        Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux`
@@ -3059,114 +2597,8 @@ Options:
                                who minted it, or the controller's static token, which authenticates
                                as nobody [env: CONTROLLER_API_TOKEN]
   -h, --help                   Print help
-==== crux approve --help ====
-Approve a scenario or jira issue's scope pack
-
-Usage: crux approve [OPTIONS] <KEY>
-
-Arguments:
-  <KEY>
-          
-
-Options:
-      --config <CONFIG>
-          Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux` (else
-          `~/.config/crux`), which may be absent; a path given here must exist. A flag or env var
-          wins over the file
-          
-          [env: CONTROLLER_CONFIG=]
-
-      --json
-          
-
-      --url <URL>
-          Controller base URL: the API route. Defaults to a controller on this machine,
-          `http://127.0.0.1:8870`
-          
-          [env: CONTROLLER_URL=]
-
-      --api-token <API_TOKEN>
-          The bearer: a minted `crk_` key, which authenticates as the person who minted it, or the
-          controller's static token, which authenticates as nobody
-          
-          [env: CONTROLLER_API_TOKEN]
-
-  -h, --help
-          Print help
-==== crux approve -h ====
-Approve a scenario or jira issue's scope pack
-
-Usage: crux approve [OPTIONS] <KEY>
-
-Arguments:
-  <KEY>  
-
-Options:
-      --config <CONFIG>        Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux`
-                               (else `~/.config/crux`), which may be absent; a path given here must
-                               exist. A flag or env var wins over the file [env: CONTROLLER_CONFIG=]
-      --json                   
-      --url <URL>              Controller base URL: the API route. Defaults to a controller on this
-                               machine, `http://127.0.0.1:8870` [env: CONTROLLER_URL=]
-      --api-token <API_TOKEN>  The bearer: a minted `crk_` key, which authenticates as the person
-                               who minted it, or the controller's static token, which authenticates
-                               as nobody [env: CONTROLLER_API_TOKEN]
-  -h, --help                   Print help
-==== crux approval-detail --help ====
-One issue's approval gate: the PR to act on and the pack digest under it
-
-Usage: crux approval-detail [OPTIONS] <KEY>
-
-Arguments:
-  <KEY>
-          
-
-Options:
-      --config <CONFIG>
-          Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux` (else
-          `~/.config/crux`), which may be absent; a path given here must exist. A flag or env var
-          wins over the file
-          
-          [env: CONTROLLER_CONFIG=]
-
-      --json
-          
-
-      --url <URL>
-          Controller base URL: the API route. Defaults to a controller on this machine,
-          `http://127.0.0.1:8870`
-          
-          [env: CONTROLLER_URL=]
-
-      --api-token <API_TOKEN>
-          The bearer: a minted `crk_` key, which authenticates as the person who minted it, or the
-          controller's static token, which authenticates as nobody
-          
-          [env: CONTROLLER_API_TOKEN]
-
-  -h, --help
-          Print help
-==== crux approval-detail -h ====
-One issue's approval gate: the PR to act on and the pack digest under it
-
-Usage: crux approval-detail [OPTIONS] <KEY>
-
-Arguments:
-  <KEY>  
-
-Options:
-      --config <CONFIG>        Config file. Defaults to `config.toml` under `$XDG_CONFIG_HOME/crux`
-                               (else `~/.config/crux`), which may be absent; a path given here must
-                               exist. A flag or env var wins over the file [env: CONTROLLER_CONFIG=]
-      --json                   
-      --url <URL>              Controller base URL: the API route. Defaults to a controller on this
-                               machine, `http://127.0.0.1:8870` [env: CONTROLLER_URL=]
-      --api-token <API_TOKEN>  The bearer: a minted `crk_` key, which authenticates as the person
-                               who minted it, or the controller's static token, which authenticates
-                               as nobody [env: CONTROLLER_API_TOKEN]
-  -h, --help                   Print help
 ==== crux approvals --help ====
-Every scope currently awaiting approval, plus the PRs already kept
+Pack imports waiting to be registered or discarded.
 
 Usage: crux approvals [OPTIONS]
 
@@ -3196,7 +2628,7 @@ Options:
   -h, --help
           Print help
 ==== crux approvals -h ====
-Every scope currently awaiting approval, plus the PRs already kept
+Pack imports waiting to be registered or discarded.
 
 Usage: crux approvals [OPTIONS]
 
@@ -5124,19 +4556,10 @@ Commands:
   webhook-rotate        Replace a webhook's secret and print the new one, once
   webhook-delete        
   webhook-preview       Run a transform on a sample delivery from a JSON body; nothing is stored
-  issues                List issues. One line each: key, status, tier, git ref, codegen contract,
-                        upstream, title
-  issue                 One issue in full: provenance, the whole park reason, scopes, runs, and the
-                        event trail
-  adopt                 Adopt a scenario: a controller issue with no upstream
   cancel                Cancel a playbook launch: park it and delete its running pods
   park                  Park an issue: stop working it, and record why
   unpark                Unpark an issue so the controller picks it up again
-  bump                  Change an issue's priority. Higher runs sooner
   reconcile             Wake the controller's reconcile loop. A full pass, not one issue
-  redispatch            Re-dispatch an issue's run. Costs money
-  turns                 List work-pod turns
-  turn                  One turn, with its result and error text intact
   graph                 A run's task graph in dependency order, each task with its latest status
   deployed              Which build the controller is running, and whether it is the commit you
                         expected
@@ -5147,9 +4570,7 @@ Commands:
                         it narrated
   run-file              One captured file's content, by the key `run-files` listed it under
   contracts             The broker contract names this controller accepts
-  approve               Approve a scenario or jira issue's scope pack
-  approval-detail       One issue's approval gate: the PR to act on and the pack digest under it
-  approvals             Every scope currently awaiting approval, plus the PRs already kept
+  approvals             Pack imports waiting to be registered or discarded.
   playbook-import       Propose a playbook pack import: fetch, compile, and store the preview an
                         admin registers
   draft-files           A draft pack's files at one save, with the version a save must be based on
@@ -5259,19 +4680,10 @@ Commands:
   webhook-rotate        Replace a webhook's secret and print the new one, once
   webhook-delete        
   webhook-preview       Run a transform on a sample delivery from a JSON body; nothing is stored
-  issues                List issues. One line each: key, status, tier, git ref, codegen contract,
-                        upstream, title
-  issue                 One issue in full: provenance, the whole park reason, scopes, runs, and the
-                        event trail
-  adopt                 Adopt a scenario: a controller issue with no upstream
   cancel                Cancel a playbook launch: park it and delete its running pods
   park                  Park an issue: stop working it, and record why
   unpark                Unpark an issue so the controller picks it up again
-  bump                  Change an issue's priority. Higher runs sooner
   reconcile             Wake the controller's reconcile loop. A full pass, not one issue
-  redispatch            Re-dispatch an issue's run. Costs money
-  turns                 List work-pod turns
-  turn                  One turn, with its result and error text intact
   graph                 A run's task graph in dependency order, each task with its latest status
   deployed              Which build the controller is running, and whether it is the commit you
                         expected
@@ -5282,9 +4694,7 @@ Commands:
                         it narrated
   run-file              One captured file's content, by the key `run-files` listed it under
   contracts             The broker contract names this controller accepts
-  approve               Approve a scenario or jira issue's scope pack
-  approval-detail       One issue's approval gate: the PR to act on and the pack digest under it
-  approvals             Every scope currently awaiting approval, plus the PRs already kept
+  approvals             Pack imports waiting to be registered or discarded.
   playbook-import       Propose a playbook pack import: fetch, compile, and store the preview an
                         admin registers
   draft-files           A draft pack's files at one save, with the version a save must be based on

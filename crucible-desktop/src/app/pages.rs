@@ -67,11 +67,6 @@ impl App {
         matches!(&*self.remote.live, LiveView::Ready { identity, .. } if identity.role == "admin")
     }
 
-    /// Whether the signed-in caller may use the controller's own issue lane.
-    pub fn has_autoresearch(&self) -> bool {
-        matches!(&*self.remote.live, LiveView::Ready { identity, .. } if identity.autoresearch)
-    }
-
     pub fn owners(&self) -> Vec<String> {
         match &*self.remote.live {
             LiveView::Ready { identity, .. } if !identity.owners.is_empty() => {
@@ -96,7 +91,6 @@ impl App {
         let controller = self.backend == Backend::Controller;
         match page {
             Page::Runs | Page::Settings => true,
-            Page::Issues => controller && self.has_autoresearch(),
             Page::Admin => controller && self.is_admin(),
             Page::Keys => controller && SESSION_AUTH,
             _ => controller,

@@ -1,10 +1,9 @@
 use crate::api::state::*;
 use crate::client::Db;
 use crate::dto::dto;
-use crate::issues::model::{AwaitingApproval, InputKind, Issue, KeptPr, RepoHealth, Scope};
+use crate::issues::model::{InputKind, Issue, Scope};
 use crate::model::LedgerDay;
 use crate::runs::model::{Candidate, Run, TaskName};
-use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -811,31 +810,6 @@ pub struct TierCount {
 }
 
 dto! {
-    /// One awaiting-approval scope pack: the issue key, repo, scope id, approval PR, staleness flag,
-    /// and the digest of the exposure approving it would bind to.
-    #[derive(Deserialize)]
-    pub struct AwaitingApprovalDto: From<a: AwaitingApproval> {
-        pub key: String,
-        pub repo: String,
-        pub scope_id: i64,
-        pub approval_pr: String,
-        pub stale: bool,
-        /// `null` when the revision stored no document, so nothing is enforced against it. The full
-        /// block is on the issue's own page.
-        pub exposure_digest: Option<String>,
-    }
-}
-
-dto! {
-    /// One kept-candidate PR: the issue key and the PR URL awaiting review.
-    #[derive(Deserialize)]
-    pub struct KeptPrDto: From<k: KeptPr> {
-        pub issue: String,
-        pub pr_url: String,
-    }
-}
-
-dto! {
     /// One pending pack import, as the rail lists it: who proposed what, pinned where, and whether
     /// the pinned engine had anything to say about it.
     #[derive(Deserialize)]
@@ -854,35 +828,10 @@ dto! {
     }
 }
 
-/// The approvals queue: scope packs awaiting approval, pack imports awaiting a registration, and
-/// kept-candidate PRs awaiting review.
+/// The approvals queue: pack imports awaiting a registration.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ApprovalsDto {
-    pub awaiting_approval: Vec<AwaitingApprovalDto>,
     pub pending_imports: Vec<PendingImportDto>,
-    pub kept_prs: Vec<KeptPrDto>,
-}
-
-dto! {
-    /// Per-repository health: issue counts by status, the upstream poll watermark, and the runtime
-    /// watch state (Lane O3).
-    #[derive(Deserialize)]
-    pub struct RepoHealthDto: From<r: RepoHealth> {
-        pub repo: String,
-        pub new: i64,
-        pub scoped: i64,
-        pub awaiting_approval: i64,
-        pub running: i64,
-        pub pr_open: i64,
-        pub parked: i64,
-        pub done: i64,
-        pub total: i64,
-        pub watermark: Option<String>,
-        pub watched: bool,
-        pub paused: bool,
-        pub added_by: Option<String>,
-        pub added_at: Option<String>,
-    }
 }
 
 /// One cap metric: current value and optional cap/ceiling.
@@ -909,95 +858,6 @@ pub struct Overview {
     pub running: CapMetric,
     pub scopes_today: CapMetric,
     pub cost_today: CostMetric,
-}
-
-/// One box in the fleet-wide pipeline funnel strip: a stage's wire key, display label, current
-/// count, and a hint for where the dashboard should link a click (an `/issues?...` or
-/// `/runs?...` query the UI's existing filters already understand).
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct FunnelStage {
-    pub key: String,
-    pub label: String,
-    pub count: i64,
-    pub href_hint: String,
-}
-
-/// The fleet-wide pipeline funnel (`GET /api/funnel`): `stages` in pipeline order —
-/// `discovered`, `ranked`, `awaiting_approval`, `running`, `pr_open`, `done` — followed by the two
-/// out-of-band call-outs `parked` and `stale` (a `parked` sub-population, not additional volume).
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct FunnelDto {
-    pub stages: Vec<FunnelStage>,
-}
-
-/// Assemble the funnel DTO. Shared by `GET /api/funnel` and (future) dashboard-side rendering so
-/// stage order/labels/links live in exactly one place.
-pub async fn funnel_dto(db: &Db) -> anyhow::Result<FunnelDto> {
-    let c = crate::issues::store::funnel_counts(db.pool()).await?;
-    let stages = vec![
-        FunnelStage {
-            key: "discovered".to_string(),
-            // The bucket is the not-yet-ranked slice of `new` (the funnel is a strict partition),
-            // NOT cumulative discovery volume — labeled accordingly so a healthy pipeline's small
-            // number here doesn't read as a broken discovery counter.
-            label: "Awaiting rank".to_string(),
-            count: c.discovered,
-            href_hint: "/issues?status=new".to_string(),
-        },
-        FunnelStage {
-            key: "ranked".to_string(),
-            label: "Ranked".to_string(),
-            count: c.ranked,
-            href_hint: "/issues?status=scoped".to_string(),
-        },
-        FunnelStage {
-            key: "awaiting_approval".to_string(),
-            label: "Awaiting approval".to_string(),
-            count: c.awaiting_approval,
-            href_hint: "/issues?status=awaiting-approval".to_string(),
-        },
-        FunnelStage {
-            key: "running".to_string(),
-            label: "Running".to_string(),
-            count: c.running,
-            href_hint: "/runs?status=running".to_string(),
-        },
-        FunnelStage {
-            key: "pr_open".to_string(),
-            label: "PR open".to_string(),
-            count: c.pr_open,
-            href_hint: "/issues?status=pr-open".to_string(),
-        },
-        FunnelStage {
-            key: "done".to_string(),
-            label: "Done".to_string(),
-            count: c.done,
-            href_hint: "/issues?status=done".to_string(),
-        },
-        FunnelStage {
-            key: "parked".to_string(),
-            label: "Parked".to_string(),
-            count: c.parked,
-            href_hint: "/issues?status=parked".to_string(),
-        },
-        FunnelStage {
-            key: "stale".to_string(),
-            label: "Stale".to_string(),
-            count: c.stale,
-            href_hint: "/issues?status=parked".to_string(),
-        },
-    ];
-    Ok(FunnelDto { stages })
-}
-
-#[utoipa::path(
-    get,
-    path = "/api/funnel",
-    responses((status = 200, description = "Fleet-wide pipeline funnel stage counts", body = FunnelDto))
-)]
-pub(crate) async fn funnel(State(state): State<ApiState>) -> Result<Json<FunnelDto>, ApiError> {
-    let dto = funnel_dto(&state.db).await?;
-    Ok(Json(dto))
 }
 
 #[derive(Debug, Serialize, ToSchema)]

@@ -26,7 +26,6 @@ mod graph_find;
 mod graph_fx;
 mod graph_source;
 mod history_find;
-mod issues;
 mod keys;
 mod launch;
 mod launcher;

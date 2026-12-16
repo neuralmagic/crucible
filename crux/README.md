@@ -5,8 +5,8 @@ The crucible controller as a CLI, over its HTTP API.
 It exists to replace `curl | jq` against the controller. Every operation is a subcommand that
 encodes issue keys for you, carries the controller's error body through verbatim, and prints a
 line where the API prints kilobytes. The same operations are the MCP tools the controller hosts
-at `/mcp`: same `ops` code, same bytes, so an agent can loop over `crux issues` in a shell when
-that is cheaper than a tool call per issue and get exactly what the tool would have returned.
+at `/mcp`: same `ops` code, same bytes, so an agent can loop over `crux playbook-runs` in a shell
+when that is cheaper than a tool call per run and get exactly what the tool would have returned.
 
 The controller hosts the same tools at `/mcp`. **This file is the single source for the flags,
 environment variables, and config file below.**
@@ -95,56 +95,11 @@ The first command to run when a mutation 403s. `endpoint` is where the requests 
 is what they carried, and the rest is who the controller says that makes you; the interesting case
 is when they disagree.
 
-### `issues` — the backlog, one line each
+### `park` / `unpark` / `reconcile`
 
 ```
-$ crux issues --kind scenario --status awaiting-approval
-2 issues
-KEY                                            STATUS             TIER  REF     CONTRACT     UPSTREAM       TITLE
-owner/repo#12                                  awaiting-approval  T1    -       -            owner/repo#12  Cache-aware request routing
-scenario:0192f4a1-8c3e-7000-9abc-1234567890ab  awaiting-approval  T1    nv_dev  epp-measure  -              Adopt the EPP calibration scenario
-```
-
-Scenario issues have no upstream, so that column is a dash — which is the fact you want visible,
-since it means there is no GitHub thread to go read.
-
-### `issue <key>` — one issue in full
-
-```
-$ crux issue 'owner/repo#12'
-```
-
-Provenance, the **untruncated** park reason, every scope with its approval PR and pack digest, each
-run and candidate, and the state-transition trail with actors. Keys carry `/` and `#`; encoding is
-handled for you, so paste them raw (quoted against your shell).
-
-### `adopt` — create a scenario issue with no upstream
-
-```
-$ crux adopt --title "Calibrate the EPP scorer" \
-    --body ./ask.md \
-    --repo neuralmagic/crucible --repo llm-d/epp \
-    --justification "blocks the Q3 routing measurement" \
-    --git-ref nv_dev --codegen-contract epp-measure
-adopt scenario:0192f4a1-8c3e-7000-9abc-1234567890ab: accepted
-tier: T1
-repos: neuralmagic/crucible, llm-d/epp
-git_ref: nv_dev
-codegen_contract: epp-measure
-actor: wren
-```
-
-`--body -` reads stdin. The first `--repo` is the clone target. The ack echoes what the controller
-*stored*, not what was sent: it trims and validates both, and a silently-normalized ref is worth
-seeing before a turn clones the wrong branch.
-
-### `park` / `unpark` / `bump` / `redispatch` / `reconcile`
-
-```
-$ crux park 'owner/repo#12' --reason "flaky measure harness, see ACME-1234"
-$ crux unpark 'owner/repo#12' --reason "harness fixed"
-$ crux bump 'owner/repo#12' --priority 200
-$ crux redispatch 'owner/repo#12' --justification "the first run OOMed on the judge"
+$ crux park 'playbook:survey:0199' --reason "flaky measure harness, see ACME-1234"
+$ crux unpark 'playbook:survey:0199' --reason "harness fixed"
 $ crux reconcile
 ```
 

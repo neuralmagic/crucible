@@ -1,6 +1,6 @@
 //! Raw SQL over the issue, scope, comment and adoption tables.
 
-use crate::issues::model::{AwaitingApproval, InputKind, Issue, NewIssue, NewScope, Scope};
+use crate::issues::model::{InputKind, Issue, NewIssue, NewScope, Scope};
 
 use crate::model::{ParkedBy, Status};
 
@@ -389,43 +389,6 @@ pub async fn latest_scope_for_issue(ex: impl PgExecutor<'_>, issue: &str) -> Res
         .transpose()
 }
 
-/// Every `awaiting-approval` issue whose latest scope carries an open, not-yet-approved approval PR
-/// — the working set the approval poll checks each PR against for the approval signal.
-#[tracing::instrument(name = "db.awaiting_approval_scopes", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
-pub(crate) async fn awaiting_approval_scopes(
-    ex: impl PgExecutor<'_>,
-) -> Result<Vec<AwaitingApproval>> {
-    let rows = sqlx::query!(
-        r#"
-        SELECT i.key AS "key!", i.repo AS "repo!", s.id AS "scope_id!",
-               s.approval_pr AS "approval_pr!", s.stale AS "stale!",
-               s.exposure_digest
-        FROM issues i
-        JOIN scopes s ON s.id = (
-            SELECT id FROM scopes WHERE issue = i.key ORDER BY id DESC LIMIT 1
-        )
-        WHERE i.status = 'awaiting-approval'
-          AND s.approval_pr IS NOT NULL
-          AND s.approved_at IS NULL
-        ORDER BY i.key
-        "#,
-    )
-    .fetch_all(ex)
-    .await
-    .context("awaiting_approval_scopes")?;
-    Ok(rows
-        .into_iter()
-        .map(|r| AwaitingApproval {
-            key: r.key,
-            repo: r.repo,
-            scope_id: r.scope_id,
-            approval_pr: r.approval_pr,
-            stale: r.stale,
-            exposure_digest: r.exposure_digest,
-        })
-        .collect())
-}
-
 /// Unpark an issue (human override or machine stale-revival): `parked` → its pre-park status
 /// (`pre_park_status`, stamped by the park writers; a legacy NULL row falls back to `new`),
 /// clearing the park reason + authority + stamp. Guarded by `status = 'parked'` so it never
@@ -521,65 +484,6 @@ pub(crate) async fn tier_counts(ex: impl PgExecutor<'_>) -> Result<Vec<(String, 
             Ok((tier, count))
         })
         .collect()
-}
-
-/// Raw stage counts for the fleet-wide pipeline funnel (`GET /api/funnel`), one row for the
-/// whole fleet (no `GROUP BY`). Every issue lands in exactly one of the six in-band buckets
-/// (`discovered`..`done`); `parked`/`stale` are an out-of-band call-out over the same `parked`
-/// status issues (`stale` is the subset of `parked` whose `parked_reason` starts with `stale`,
-/// per the grounded ranker's "already implemented" disposition — see `journey.rs`'s `Ranked`
-/// step doc). `scoped` has no separate DTO stage: a `scoped` row is definitionally already
-/// tiered, so it folds into `ranked` alongside tiered `new` rows rather than vanishing from the
-/// funnel.
-pub(crate) struct FunnelCounts {
-    pub(crate) discovered: i64,
-    pub(crate) ranked: i64,
-    pub(crate) awaiting_approval: i64,
-    pub(crate) running: i64,
-    pub(crate) pr_open: i64,
-    pub(crate) done: i64,
-    pub(crate) parked: i64,
-    pub(crate) stale: i64,
-}
-
-/// Compute [`FunnelCounts`] over the whole `issues` table in one aggregate query. The `stale`
-/// bucket's `parked_reason LIKE 'stale%'` counts exactly [`crate::model::ParkReason::StaleRankHorizon`]
-/// and [`crate::model::ParkReason::StaleAlreadyImplemented`] rows — both variants' `Display`
-/// renderings start with `"stale"` (guarded by a unit test in `model.rs`, since a whole-table
-/// aggregate isn't worth a Rust-side parse loop over every row for one COUNT).
-#[tracing::instrument(name = "db.funnel_counts", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
-pub(crate) async fn funnel_counts(ex: impl PgExecutor<'_>) -> Result<FunnelCounts> {
-    let row = sqlx::query(
-        r#"
-        SELECT
-            COALESCE(SUM(CASE WHEN status = 'new' AND tier IS NULL THEN 1 ELSE 0 END), 0)
-                AS discovered,
-            COALESCE(SUM(CASE WHEN (status = 'new' AND tier IS NOT NULL) OR status = 'scoped'
-                     THEN 1 ELSE 0 END), 0) AS ranked,
-            COALESCE(SUM(CASE WHEN status = 'awaiting-approval' THEN 1 ELSE 0 END), 0)
-                AS awaiting_approval,
-            COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0) AS running,
-            COALESCE(SUM(CASE WHEN status = 'pr-open' THEN 1 ELSE 0 END), 0) AS pr_open,
-            COALESCE(SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END), 0) AS done,
-            COALESCE(SUM(CASE WHEN status = 'parked' THEN 1 ELSE 0 END), 0) AS parked,
-            COALESCE(SUM(CASE WHEN status = 'parked' AND parked_reason LIKE 'stale%'
-                     THEN 1 ELSE 0 END), 0) AS stale
-        FROM issues
-        "#,
-    )
-    .fetch_one(ex)
-    .await
-    .context("funnel_counts")?;
-    Ok(FunnelCounts {
-        discovered: row.try_get("discovered")?,
-        ranked: row.try_get("ranked")?,
-        awaiting_approval: row.try_get("awaiting_approval")?,
-        running: row.try_get("running")?,
-        pr_open: row.try_get("pr_open")?,
-        done: row.try_get("done")?,
-        parked: row.try_get("parked")?,
-        stale: row.try_get("stale")?,
-    })
 }
 
 /// Record that `actor` (a login) asked for `key`'s next dispatch, so the run it gets is dispatched
@@ -824,20 +728,6 @@ pub(crate) mod tests {
         assert_eq!(issue.dispatch_target.as_deref(), Some("wharf"));
         assert_eq!(issue.agent_provider.as_deref(), Some("openai"));
         assert_eq!(issue.agent_model.as_deref(), Some("gpt-5"));
-        Ok(())
-    }
-
-    #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-    async fn funnel_counts_is_zero_on_an_empty_fleet(pool: PgPool) -> Result<()> {
-        let counts = funnel_counts(&pool).await?;
-        assert_eq!(counts.discovered, 0);
-        assert_eq!(counts.ranked, 0);
-        assert_eq!(counts.awaiting_approval, 0);
-        assert_eq!(counts.running, 0);
-        assert_eq!(counts.pr_open, 0);
-        assert_eq!(counts.done, 0);
-        assert_eq!(counts.parked, 0);
-        assert_eq!(counts.stale, 0);
         Ok(())
     }
 }

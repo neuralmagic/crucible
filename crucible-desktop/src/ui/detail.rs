@@ -14,8 +14,8 @@ use crate::ui::settings::settings_pane;
 use crate::ui::sidebar::{draft_meta, verdict_color, verdict_icon};
 use crate::ui::{
     Flight, Paint, Pane, SECTION, TITLE, TITLE_BAND, admin, approvals, banner, blueprints,
-    decisions, dock, issues, keys, launcher, live_mark, meter, providers, report, runs, secrets,
-    shares, tasks, teams, title_flight, triggers,
+    decisions, dock, keys, launcher, live_mark, meter, providers, report, runs, secrets, shares,
+    tasks, teams, title_flight, triggers,
 };
 use crate::{App, Backend, MAX_TIME, Selection};
 use crucible_contract::session::TaskStatus;
@@ -246,7 +246,6 @@ pub(crate) fn detail(app: &App, p: &Paint, layer: &mut Vec<El>) -> El {
         crate::Page::Blueprints => return blueprints::page(app, p),
         crate::Page::Clusters => return crate::ui::clusters::page(app, p),
         crate::Page::Activity => return crate::ui::activity::page(app, p),
-        crate::Page::Issues => return issues::page(app, p),
         crate::Page::Admin => return admin::page(app, p),
         crate::Page::Keys => return keys::page(app, p),
         crate::Page::Runs => {}

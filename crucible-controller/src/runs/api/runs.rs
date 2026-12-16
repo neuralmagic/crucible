@@ -6,7 +6,7 @@ use crate::runs::model::{RunKindFilter, RunQuery, RunRow, RunSort};
 use crate::wire_enum::{parse_opt, parse_or_default};
 use anyhow::Context;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, header};
+use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -752,56 +752,6 @@ pub(crate) async fn get_artifact(
         if_none_match,
     )
     .await
-}
-
-/// Build a parquet download response: octet-typed body + an attachment `Content-Disposition`.
-fn parquet_response(bytes: Vec<u8>, filename: &str) -> Response {
-    let mut resp = bytes.into_response();
-    let h = resp.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/vnd.apache.parquet"),
-    );
-    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
-        h.insert(header::CONTENT_DISPOSITION, v);
-    }
-    resp
-}
-
-/// `GET /api/export/runs.parquet` — the runs analytics table, generated on demand from the ledger
-/// (replacing the SSG's `runs.parquet` sidecar so DuckDB reads it off the API).
-#[utoipa::path(
-    get,
-    path = "/api/export/runs.parquet",
-    responses(
-        (status = 200, description = "runs.parquet (Apache Parquet)", content_type = "application/vnd.apache.parquet")
-    )
-)]
-pub(crate) async fn export_runs(State(state): State<ApiState>) -> ApiResult<Response> {
-    let rows = crate::runs::store::export_run_rows(state.db.pool()).await?;
-    let bytes = crate::runs::export::write_run_parquet(&rows)?;
-    if let Some(m) = state.db.metrics() {
-        m.record_export("runs");
-    }
-    Ok(parquet_response(bytes, "runs.parquet"))
-}
-
-/// `GET /api/export/iterations.parquet` — the per-iteration analytics table (replacing the SSG's
-/// `iterations.parquet` sidecar).
-#[utoipa::path(
-    get,
-    path = "/api/export/iterations.parquet",
-    responses(
-        (status = 200, description = "iterations.parquet (Apache Parquet)", content_type = "application/vnd.apache.parquet")
-    )
-)]
-pub(crate) async fn export_iterations(State(state): State<ApiState>) -> ApiResult<Response> {
-    let rows = crate::runs::store::export_iteration_rows(state.db.pool()).await?;
-    let bytes = crate::runs::export::write_iter_parquet(&rows)?;
-    if let Some(m) = state.db.metrics() {
-        m.record_export("iterations");
-    }
-    Ok(parquet_response(bytes, "iterations.parquet"))
 }
 
 #[cfg(test)]

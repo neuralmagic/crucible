@@ -34,7 +34,6 @@ crux draft-launch notes --max-cost 1 --max-time 5m
 | `CONTROLLER_DEV_IDENTITY` | `$USER` | Every request uses this login. |
 | `CONTROLLER_ADMINS` | `$USER` | Makes that login an admin, so you can launch and edit in the UI. |
 | `CONTROLLER_PLAYBOOK_EXECUTOR` | `local` | Launches run as a local subprocess, not as a work pod. |
-| `CONTROLLER_SCOPE_EXECUTOR` | `disabled` | Disables autopilot scoping, which would otherwise run `crucible scope` automatically. |
 | `CONTROLLER_SESSION_SECURE` | `false` | The UI is plain http. |
 | `KUBECONFIG` | `/dev/null` | The controller does not connect to the cluster in your kubeconfig. |
 | `OPENSHELL_PODMAN_SOCKET` | the API socket of the podman machine | The engine starts OpenShell sandboxes here. Set it to use a different socket. |

@@ -99,7 +99,6 @@ impl ResourceType {
         }
     }
 
-    /// The verbs the type defines: the six every type has, then the RFC's per-type additions.
     pub fn verbs(self) -> Vec<Verb> {
         let mut verbs = vec![
             Verb::Read,
@@ -301,7 +300,7 @@ mod tests {
             Err(ActionError::Malformed { .. })
         ));
         let all = Action::all();
-        assert_eq!(all.len(), 18 * 6 + 19 + 1);
+        assert_eq!(all.len(), 18 * 6 + 19);
         let mut sorted = all.clone();
         sorted.dedup();
         assert_eq!(sorted.len(), all.len());

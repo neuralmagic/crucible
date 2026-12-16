@@ -44,10 +44,6 @@ pub struct Watch {
     pub policy: bool,
     /// The Settings page is shown, with the controller's version on it.
     pub about: bool,
-    /// The Issues page is shown, listing this status or every one.
-    pub issues: Option<InStatus>,
-    /// The issue the Issues page shows in full.
-    pub issue: Option<String>,
 }
 
 /// A change to make on the controller.
@@ -190,23 +186,7 @@ pub enum Action {
         overrides: serde_json::Map<String, serde_json::Value>,
         justification: String,
     },
-    SetAutopilot {
-        enabled: bool,
-        reason: String,
-    },
     Reconcile,
-    AddRepo {
-        repo: String,
-        justification: String,
-    },
-    /// Pause discovery for a repo, or resume it.
-    PauseRepo {
-        repo: String,
-        paused: bool,
-    },
-    UnwatchRepo {
-        repo: String,
-    },
     /// Start draft `to` from blueprint `id`.
     UseBlueprint {
         id: String,
@@ -218,13 +198,6 @@ pub enum Action {
         body: Box<dto::WebhookBody>,
         sample: serde_json::Value,
         headers: BTreeMap<String, String>,
-    },
-    ParkIssue {
-        key: String,
-        reason: String,
-    },
-    UnparkIssue {
-        key: String,
     },
 }
 
@@ -262,16 +235,10 @@ pub enum Did {
     DeleteProvider,
     UseBlueprint,
     SetOverrides,
-    SetAutopilot,
     Reconcile,
-    AddRepo,
-    PauseRepo,
-    UnwatchRepo,
     CreatePolicy,
     ActivatePolicy,
     Explain,
-    ParkIssue,
-    UnparkIssue,
 }
 
 impl Action {
@@ -308,16 +275,10 @@ impl Action {
             Action::DeleteProvider { .. } => Did::DeleteProvider,
             Action::UseBlueprint { .. } => Did::UseBlueprint,
             Action::SetOverrides { .. } => Did::SetOverrides,
-            Action::SetAutopilot { .. } => Did::SetAutopilot,
             Action::Reconcile => Did::Reconcile,
-            Action::AddRepo { .. } => Did::AddRepo,
-            Action::PauseRepo { .. } => Did::PauseRepo,
-            Action::UnwatchRepo { .. } => Did::UnwatchRepo,
             Action::CreatePolicy { .. } => Did::CreatePolicy,
             Action::ActivatePolicy { .. } => Did::ActivatePolicy,
             Action::Explain { .. } => Did::Explain,
-            Action::ParkIssue { .. } => Did::ParkIssue,
-            Action::UnparkIssue { .. } => Did::UnparkIssue,
         }
     }
 
@@ -364,18 +325,10 @@ impl Action {
             Action::DeleteProvider { id } => format!("Deregistered {id}"),
             Action::UseBlueprint { to, .. } => format!("Started draft {to}"),
             Action::SetOverrides { .. } => "Saved the overrides".to_string(),
-            Action::SetAutopilot { enabled: true, .. } => "Autopilot on".to_string(),
-            Action::SetAutopilot { .. } => "Autopilot off".to_string(),
             Action::Reconcile => "Reconcile asked for".to_string(),
-            Action::AddRepo { repo, .. } => format!("Watching {repo}"),
-            Action::PauseRepo { repo, paused: true } => format!("Paused {repo}"),
-            Action::PauseRepo { repo, .. } => format!("Resumed {repo}"),
-            Action::UnwatchRepo { repo } => format!("Stopped watching {repo}"),
             Action::CreatePolicy { .. } => "Stored the policy set".to_string(),
             Action::ActivatePolicy { .. } => "Activated the policy set".to_string(),
             Action::Explain { .. } => "Explained".to_string(),
-            Action::ParkIssue { key, .. } => format!("Parked {key}"),
-            Action::UnparkIssue { key } => format!("Unparked {key}"),
         }
     }
 }
@@ -424,16 +377,11 @@ pub struct AdminView {
     pub blueprints: Loaded<Vec<dto::Blueprint>>,
     /// The build the controller is running.
     pub version: Loaded<dto::Version>,
-    /// The issues in the status they were asked for.
-    pub issues: Option<(InStatus, Loaded<Vec<dto::Issue>>)>,
-    pub issue: Option<(String, Loaded<dto::IssueDetail>)>,
     /// The draft the last blueprint use started, while the Blueprints page stays open.
     pub used: Option<dto::BlueprintUsed>,
     pub events: Loaded<Vec<dto::Event>>,
     pub config: Loaded<dto::ControllerConfig>,
     pub access: Loaded<dto::Access>,
-    pub autopilot: Loaded<dto::Autopilot>,
-    pub repos: Loaded<Vec<dto::WatchedRepo>>,
     pub policy_sets: Loaded<Vec<dto::PolicySet>>,
     /// The set just stored, to show it once the list has it.
     pub stored_policy: Option<String>,
@@ -445,9 +393,6 @@ pub struct AdminView {
     pub minted: Option<dto::MintedKey>,
     pub acted: Option<Acted>,
 }
-
-/// The status an issue list is asked for; none is every status.
-pub type InStatus = Option<String>;
 
 /// `in 3h`, `in 12m` or `5d ago` from Unix seconds `now` to the RFC 3339 `stamp`; empty when it
 /// does not parse.
@@ -1052,9 +997,7 @@ mod tests {
         let (client, requests, _keys) = worker(|line| match line {
             ["GET", "/api/decisions"] => r#"{"open":[]}"#.into(),
             ["GET", "/api/approvals"] => "{}".into(),
-            ["GET", "/api/version"] => {
-                r#"{"git_sha":"abc123def456","version":"0.6.1","autoresearch":true}"#.into()
-            }
+            ["GET", "/api/version"] => r#"{"git_sha":"abc123def456","version":"0.6.1"}"#.into(),
             _ => "[]".into(),
         });
         let elsewhere = Watch {
@@ -1084,89 +1027,6 @@ mod tests {
         assert_eq!(reads(), 1);
         client.reconnect();
         until(&client, |view| reads() == 2 && view.version.is_some());
-    }
-
-    #[test]
-    fn issues_are_read_in_the_status_shown_and_one_is_parked_and_unparked() {
-        const ISSUE: &str = r#"{"key":"github:acme/engine#7","repo":"acme/engine",
-            "kind":{"type":"github","owner":"acme","repo":"engine","number":7},
-            "status":"running","title":"Slow start","updated_at":"2026-11-10T18:01:39Z"}"#;
-        let (client, requests, _keys) = worker(|line| match line {
-            ["GET", "/api/decisions"] => r#"{"open":[]}"#.into(),
-            ["GET", "/api/approvals"] => "{}".into(),
-            ["GET", "/api/issues?exclude_kind=playbook&status=running"] => format!("[{ISSUE}]"),
-            ["GET", "/api/issues?exclude_kind=playbook"] => format!("[{ISSUE},{ISSUE}]"),
-            ["GET", "/api/issues/github%3Aacme%2Fengine%237"] => format!(
-                r#"{{"issue":{ISSUE},"body":"It is slow","events":[{{"ts":"2026-11-10T18:00:00Z",
-                "key":"github:acme/engine#7","from":"scoped","to":"running"}}]}}"#
-            ),
-            ["POST", _] => "{}".into(),
-            _ => "[]".into(),
-        });
-        let elsewhere = Watch {
-            controller: true,
-            ..Watch::default()
-        };
-
-        client.watch(elsewhere.clone());
-        let view = until(&client, |view| view.decisions.is_some());
-        assert!(view.issues.is_none() && view.issue.is_none());
-
-        let running = Some("running".to_string());
-        client.watch(Watch {
-            issues: Some(running.clone()),
-            ..elsewhere.clone()
-        });
-        let view = until(&client, |view| view.issues.is_some());
-        let (status, issues) = view.issues.unwrap();
-        assert_eq!(status, running);
-        assert_eq!(
-            issues.unwrap().unwrap()[0].title.as_deref(),
-            Some("Slow start")
-        );
-
-        client.watch(Watch {
-            issues: Some(None),
-            issue: Some("github:acme/engine#7".into()),
-            ..elsewhere.clone()
-        });
-        let view = until(&client, |view| {
-            view.issue.is_some() && matches!(&view.issues, Some((None, _)))
-        });
-        assert_eq!(view.issues.unwrap().1.unwrap().unwrap().len(), 2);
-        let (key, detail) = view.issue.unwrap();
-        let detail = detail.unwrap().unwrap();
-        assert_eq!(key, "github:acme/engine#7");
-        assert_eq!(detail.body.as_deref(), Some("It is slow"));
-        assert_eq!(detail.events[0].to, "running");
-
-        client.act(Action::ParkIssue {
-            key: key.clone(),
-            reason: "needs a repro".into(),
-        });
-        let view = until(&client, |view| view.acted.is_some());
-        assert_eq!(
-            view.acted.map(|a| a.result),
-            Some(Ok("Parked github:acme/engine#7".to_string()))
-        );
-        client.act(Action::UnparkIssue { key });
-        until(&client, |view| {
-            view.acted.as_ref().map(|a| &a.result)
-                == Some(&Ok("Unparked github:acme/engine#7".to_string()))
-        });
-        let asked = requests.lock().unwrap();
-        for post in [
-            "POST /api/issues/github%3Aacme%2Fengine%237/park",
-            "POST /api/issues/github%3Aacme%2Fengine%237/unpark",
-        ] {
-            assert!(asked.iter().any(|r| r == post), "{post} in {asked:?}");
-        }
-        drop(asked);
-
-        client.watch(elsewhere);
-        until(&client, |view| {
-            view.issues.is_none() && view.issue.is_none()
-        });
     }
 
     #[test]
@@ -1242,7 +1102,7 @@ mod tests {
     }
 
     #[test]
-    fn the_admin_page_reads_settings_access_autopilot_and_repos_and_sends_each_change() {
+    fn the_admin_page_reads_settings_and_access_and_sends_each_change() {
         const CONFIG: &str = r#"{"knobs":[{"name":"max_concurrent_pods","value":10,
             "source":"override","overridable":true,"description":"Pods at once."},
             {"name":"allow_t3","value":false,"source":"env","overridable":true}]}"#;
@@ -1251,8 +1111,6 @@ mod tests {
             ["GET", "/api/approvals"] => "{}".into(),
             ["GET", "/api/config"] | ["PUT", "/api/config/overrides"] => CONFIG.into(),
             ["GET", "/api/access"] => r#"{"admins":["wynn"],"operators":[]}"#.into(),
-            ["GET", "/api/autopilot"] | ["POST", "/api/autopilot"] => r#"{"enabled":true}"#.into(),
-            ["GET", "/api/repos"] => r#"[{"repo":"llm-d/llm-d","total":9,"watched":true}]"#.into(),
             _ => "{}".into(),
         });
         let elsewhere = Watch {
@@ -1262,7 +1120,7 @@ mod tests {
 
         client.watch(elsewhere.clone());
         let view = until(&client, |view| view.decisions.is_some());
-        assert!(view.config.is_none() && view.repos.is_none());
+        assert!(view.config.is_none() && view.access.is_none());
 
         client.watch(Watch {
             admin: true,
@@ -1271,8 +1129,6 @@ mod tests {
         let view = until(&client, |view| view.config.is_some());
         let knobs = view.config.unwrap().unwrap().knobs;
         assert_eq!(view.access.unwrap().unwrap().admins, ["wynn"]);
-        assert!(view.autopilot.unwrap().unwrap().enabled);
-        assert_eq!(view.repos.unwrap().unwrap()[0].total, 9);
 
         let steps = [
             (
@@ -1284,40 +1140,9 @@ mod tests {
                 "PUT /api/config/overrides",
             ),
             (
-                Action::SetAutopilot {
-                    enabled: false,
-                    reason: "deploy".into(),
-                },
-                "Autopilot off",
-                "POST /api/autopilot",
-            ),
-            (
                 Action::Reconcile,
                 "Reconcile asked for",
                 "POST /api/reconcile",
-            ),
-            (
-                Action::AddRepo {
-                    repo: "llm-d/new".into(),
-                    justification: "asked".into(),
-                },
-                "Watching llm-d/new",
-                "POST /api/repos",
-            ),
-            (
-                Action::PauseRepo {
-                    repo: "llm-d/llm-d".into(),
-                    paused: true,
-                },
-                "Paused llm-d/llm-d",
-                "POST /api/repos/llm-d%2Fllm-d/pause",
-            ),
-            (
-                Action::UnwatchRepo {
-                    repo: "llm-d/llm-d".into(),
-                },
-                "Stopped watching llm-d/llm-d",
-                "DELETE /api/repos/llm-d%2Fllm-d",
             ),
         ];
         for (action, said, sent) in steps {

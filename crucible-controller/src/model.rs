@@ -28,13 +28,6 @@ pub struct LedgerDay {
     pub(crate) total_usd: f64,
 }
 
-/// One cost tag's summed ledger cost within a day (`ledger_day_by_tag`), biggest spender first.
-#[derive(Debug, Clone)]
-pub struct LedgerTagTotal {
-    pub(crate) tag: String,
-    pub(crate) total_usd: f64,
-}
-
 /// Ascending or descending — the `dir=` query param paired with [`SortKey`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, strum::EnumIter)]
 pub enum SortDir {

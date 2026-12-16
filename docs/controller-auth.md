@@ -49,17 +49,6 @@ edit it. A provider uses its key on every dispatch, so each user who can select 
 spends with that key. Move a provider to a team only if the whole team must use it.
 `email-domain:<domain>` rules match the email that the controller records at each login.
 
-### The autoresearch lane
-
-On a deployment that runs autoresearch (`CONTROLLER_AUTORESEARCH=true`), only entitled
-callers see the pages and routes of the lane (issues, inbox, turns, builds, repos, explore,
-the autopilot switch). Other callers get a 404, and their navigation does not show these
-pages. The entitlement is `read` on the lane, which the `autoresearch` team owns. Its members
-have the entitlement, platform administrators have all entitlements, and a policy set can give
-it to other users. The controller seeds the team with `platform-operators` as a nested team.
-To give a person access to the lane, add a group rule or the person to the team.
-`/api/whoami` reports the entitlements of the caller under `entitlements`.
-
 ### Viewing as another user
 
 A platform administrator (`platform:impersonate`) can view the controller as any user who has
@@ -250,7 +239,7 @@ The controller refuses to start when one of these is set, and the error names th
 | `CONTROLLER_KUBE_USER_AUTH` | An API key. Cluster tokens are not bearers. |
 | `CONTROLLER_OIDC_DEVICE_CLIENT_ID` | An API key. Device-flow access tokens are not bearers. |
 | `CONTROLLER_TLS_ADDR` | TLS at the Route. The controller serves plain HTTP. |
-| `CONTROLLER_MLFLOW_TRACKING_URI`, `CONTROLLER_MLFLOW_EXPERIMENT`, `CONTROLLER_MLFLOW_EXPERIMENT_MAP`, `CONTROLLER_MLFLOW_TOKEN`, `CONTROLLER_MLFLOW_SWEEP_SECS` | `GET /api/export/runs.parquet` and the run evidence routes. The MLflow run exporter was removed. |
+| `CONTROLLER_MLFLOW_TRACKING_URI`, `CONTROLLER_MLFLOW_EXPERIMENT`, `CONTROLLER_MLFLOW_EXPERIMENT_MAP`, `CONTROLLER_MLFLOW_TOKEN`, `CONTROLLER_MLFLOW_SWEEP_SECS` | The run evidence routes. The MLflow run exporter was removed. |
 
 ## API keys
 

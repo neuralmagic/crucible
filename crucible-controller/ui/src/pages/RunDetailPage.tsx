@@ -75,7 +75,7 @@ import { RunTaskGraph, type RunGraph } from './RunTaskGraph';
 import { latestResults, toneOf } from './taskGraph';
 import { RunTaskGrid } from './RunTaskGrid';
 import { planOrder } from './runGrid';
-import { absoluteTime, relativeTime } from './journeyView';
+import { absoluteTime, relativeTime } from './time';
 import { detailPath, isLaunchKey, launchPath, launchVersion } from './launchView';
 import {
   downloadName,

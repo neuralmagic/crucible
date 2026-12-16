@@ -148,13 +148,6 @@ impl crate::App {
             activity: on(crate::Page::Activity),
             admin: on(crate::Page::Admin) && !self.remote.desk.policy_tab,
             policy: on(crate::Page::Admin) && self.remote.desk.policy_tab,
-            issues: on(crate::Page::Issues).then(|| self.remote.desk.issue_status.clone()),
-            issue: self
-                .remote
-                .desk
-                .issue
-                .clone()
-                .filter(|_| on(crate::Page::Issues)),
             about: on(crate::Page::Settings),
             teams: controller,
             team_audit: self.owned_team().filter(|_| on(crate::Page::Teams)),
@@ -282,7 +275,6 @@ impl crate::App {
                         }
                     }
                     Did::UseBlueprint => self.remote.desk.use_blueprint = None,
-                    Did::ParkIssue => self.remote.desk.why = TextEdit::new(""),
                     Did::CreatePolicy => {
                         self.remote.desk.policy_draft = None;
                         self.remote.desk.policy_file = None;
@@ -290,11 +282,6 @@ impl crate::App {
                     }
                     Did::SetOverrides => {
                         self.remote.desk.knob = None;
-                        self.remote.desk.why = TextEdit::new("");
-                    }
-                    Did::SetAutopilot => self.remote.desk.why = TextEdit::new(""),
-                    Did::AddRepo => {
-                        self.remote.desk.new_repo = TextEdit::new("");
                         self.remote.desk.why = TextEdit::new("");
                     }
                     Did::DeleteProvider => {
@@ -336,9 +323,6 @@ impl crate::App {
                     | Did::CheckWebhook
                     | Did::PreviewWebhook
                     | Did::Reconcile
-                    | Did::UnparkIssue
-                    | Did::PauseRepo
-                    | Did::UnwatchRepo
                     | Did::ActivatePolicy
                     | Did::Explain => {}
                 }

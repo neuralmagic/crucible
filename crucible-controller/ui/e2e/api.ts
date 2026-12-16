@@ -2,73 +2,6 @@ import type { Page, Route } from '@playwright/test';
 
 type Json = Record<string, unknown> | unknown[];
 
-const ISSUES = [
-  {
-    key: 'GH-1489',
-    kind: 'github',
-    repo: 'vllm-project/vllm',
-    cluster: 'hub',
-    namespace: 'autoresearch',
-    title: 'PreRequest path skips cost accounting, scorer under-reports spend',
-    status: 'running',
-    tier: 'T0',
-    priority: 3,
-    author: 'kylesayrs',
-    labels: ['bug'],
-    stale_closable: false,
-    updated_at: '2026-08-20T09:00:00Z',
-    upstream_updated_at: '2026-08-20T08:00:00Z',
-    pr_url: null,
-  },
-  {
-    key: 'SCN-0042',
-    kind: 'scenario',
-    repo: 'llm-d/llm-d-inference-scheduler',
-    title: 'Converge P/D disaggregation rollout across NIXL generations',
-    status: 'awaiting-approval',
-    tier: 'T0',
-    priority: 2,
-    author: 'wren',
-    labels: [],
-    stale_closable: false,
-    updated_at: '2026-08-20T08:30:00Z',
-    upstream_updated_at: null,
-    pr_url: null,
-  },
-  {
-    key: 'GH-1109',
-    kind: 'github',
-    repo: 'neuralmagic/crucible',
-    title: 'Engine-side candidate builds leak layer cache between digests',
-    status: 'pr-open',
-    tier: 'T1',
-    priority: 1,
-    author: 'robertgshaw2',
-    labels: [],
-    stale_closable: false,
-    updated_at: '2026-08-20T06:00:00Z',
-    upstream_updated_at: '2026-08-20T05:00:00Z',
-    pr_url: 'https://github.com/neuralmagic/crucible/pull/1839',
-  },
-  {
-    key: 'INF-8332',
-    kind: 'jira',
-    repo: 'neuralmagic/crucible',
-    title: 'Team self-serve rig backend so squads can register their own clusters',
-    status: 'parked',
-    tier: 'T2',
-    priority: 0,
-    author: 'wren',
-    labels: [],
-    parked_by: 'wren',
-    parked_reason: { text: 'waiting on the core pin to land', truncated: false },
-    stale_closable: true,
-    updated_at: '2026-08-19T12:00:00Z',
-    upstream_updated_at: null,
-    pr_url: null,
-  },
-];
-
 const RUNS = [
   {
     run_id: 'RUN-0412',
@@ -611,8 +544,8 @@ export const POLICY_ACTIVE = `// The shipped set.
 permit(principal, action, resource)
 when { principal.platform_admin };
 
-@id("operators-access-autoresearch")
-permit(principal is UserPrincipal, action == Action::"autoresearch:access", resource)
+@id("operators-activate-policy")
+permit(principal is UserPrincipal, action == Action::"policy_set:activate", resource)
 when { principal.hasTag("team:platform-operators") };
 `;
 
@@ -620,10 +553,10 @@ const POLICY_SCHEMA = `entity UserPrincipal { id: String, platform_admin: Bool, 
 entity TeamPrincipal { id: String, platform_admin: Bool, proves_groups: Bool } tags String;
 entity RunPrincipal { id: String, platform_admin: Bool, proves_groups: Bool } tags String;
 entity Playbook { id: String, owner: String, owner_kind: String, owner_role?: String, share?: String, run?: String };
-entity Autoresearch { id: String, owner: String, owner_kind: String, owner_role?: String, share?: String, run?: String };
-action "access";
+entity PolicySet { id: String, owner: String, owner_kind: String, owner_role?: String, share?: String, run?: String };
+action "activate";
 action "launch";
-action "autoresearch:access" in [Action::"access"] appliesTo { principal: [UserPrincipal, TeamPrincipal, RunPrincipal], resource: [Autoresearch], context: { now: Long } };
+action "policy_set:activate" in [Action::"activate"] appliesTo { principal: [UserPrincipal, TeamPrincipal, RunPrincipal], resource: [PolicySet], context: { now: Long } };
 action "playbook:launch" in [Action::"launch"] appliesTo { principal: [UserPrincipal, TeamPrincipal, RunPrincipal], resource: [Playbook], context: { now: Long } };
 `;
 
@@ -655,40 +588,6 @@ const POLICY_SETS = [
 export const ROUTES: Record<string, Json> = {
   '/api/agent-tools': { revision: '', changelog: '', tools: [] },
   '/api/prefs/notices': { prefs: {} },
-  '/api/issues': ISSUES,
-  '/api/issues/facets': {
-    total: 4,
-    kind: [
-      { value: 'github', count: 2 },
-      { value: 'jira', count: 1 },
-      { value: 'scenario', count: 1 },
-    ],
-    status: [
-      { value: 'awaiting-approval', count: 1 },
-      { value: 'parked', count: 1 },
-      { value: 'pr-open', count: 1 },
-      { value: 'running', count: 1 },
-    ],
-    tier: [
-      { value: 'T0', count: 2 },
-      { value: 'T1', count: 1 },
-      { value: 'T2', count: 1 },
-    ],
-    affinity: [
-      { value: 'perf', count: 2 },
-      { value: 'perf-adjacent', count: 1 },
-    ],
-    repo: [
-      { value: 'llm-d/llm-d-inference-scheduler', count: 4 },
-      { value: 'neuralmagic/crucible', count: 13 },
-      { value: 'vllm-project/vllm', count: 9 },
-      { value: 'deepseek-ai/DeepGEMM', count: 3 },
-      { value: 'neuralmagic/crucible', count: 2 },
-      { value: 'neuralmagic/epp-mcp', count: 2 },
-      { value: 'llm-d/llm-d', count: 1 },
-      { value: 'vllm-project/vllm-ascend', count: 1 },
-    ],
-  },
   // The provider picker reads the registry on every page that can launch; an empty one hides it.
   '/api/config/providers': { providers: [], defaults: [] },
   '/api/runs': RUNS,
@@ -744,29 +643,6 @@ export const ROUTES: Record<string, Json> = {
   [`/api/runs/${TRIAGE_RUN}/log`]: TRIAGE_LOG,
   [`/api/runs/${TRIAGE_RUN}/tasks/triage[1027]/evidence`]: TRIAGE_EVIDENCE,
   [`/api/runs/${TRIAGE_RUN}/tasks/scan/evidence`]: SCAN_EVIDENCE,
-  '/api/repos': [
-    { repo: 'vllm-project/vllm', paused: false, new: 2, scoped: 1, awaiting_approval: 1, running: 1, pr_open: 0, parked: 0, done: 4 },
-    { repo: 'neuralmagic/crucible', paused: false, new: 1, scoped: 0, awaiting_approval: 0, running: 0, pr_open: 1, parked: 1, done: 9 },
-  ],
-  '/api/funnel': {
-    stages: [
-      { key: 'new', label: 'New', count: 3, href_hint: '/issues?status=new' },
-      { key: 'scoped', label: 'Scoped', count: 2, href_hint: '/issues?status=scoped' },
-      { key: 'awaiting_approval', label: 'Awaiting', count: 1, href_hint: '/approvals' },
-      { key: 'running', label: 'Running', count: 1, href_hint: '/runs' },
-      { key: 'pr_open', label: 'PR open', count: 1, href_hint: '/issues?status=pr-open' },
-      { key: 'done', label: 'Done', count: 9, href_hint: '/issues?status=done' },
-    ],
-  },
-  '/api/ledger/by-tag': {
-    day: '2026-08-20',
-    ceiling: 1500,
-    tags: [
-      { tag: 'agent.propose', total_usd: 71.4 },
-      { tag: 'agent.measure', total_usd: 28.9 },
-      { tag: 'build', total_usd: 14.2 },
-    ],
-  },
   '/api/ledger/summary': {
     days: [
       { day: '2026-08-18', total_usd: 288.1 },
@@ -1072,7 +948,6 @@ export const ROUTES: Record<string, Json> = {
     runs: [],
   },
   '/api/playbook-runs': PLAYBOOK_RUNS,
-  '/api/turns': [],
   '/api/whoami': {
     user: 'wren',
     admin: true,
@@ -1080,7 +955,6 @@ export const ROUTES: Record<string, Json> = {
     groups: ['/groups/platform'],
     proves_groups: true,
     acting_as: null,
-    entitlements: ['autoresearch'],
     features: { agent_tools: true, identities: true },
     teams: [
       { team: 'llm-d', role: 'maintainer', via: [{ kind: 'group', group: '/groups/platform', role: 'maintainer' }] },
@@ -1089,7 +963,7 @@ export const ROUTES: Record<string, Json> = {
   },
   '/api/teams': TEAMS,
   '/api/authz/actions': [
-    { action: 'autoresearch:access', resource: 'autoresearch', verb: 'access' },
+    { action: 'policy_set:activate', resource: 'policy_set', verb: 'activate' },
     { action: 'playbook:launch', resource: 'playbook', verb: 'launch' },
   ],
   '/api/teams/llm-d': TEAMS[0],
@@ -1144,10 +1018,8 @@ export const ROUTES: Record<string, Json> = {
       updated_at: '2026-08-22T09:00:00Z',
     },
   ],
-  '/api/autopilot': { enabled: true, changed_at: '2026-08-20T07:00:00Z', changed_by: 'wren', reason: null },
   '/api/decisions': { open: [] },
   '/api/approvals': {
-    awaiting_approval: [],
     pending_imports: [
       {
         id: IMPORT_ID,
@@ -1161,7 +1033,6 @@ export const ROUTES: Record<string, Json> = {
         draft_id: null,
       },
     ],
-    kept_prs: [],
   },
   '/api/overview': {
     statuses: [
@@ -1333,7 +1204,7 @@ export async function stubApi(page: Page): Promise<void> {
             body: JSON.stringify({ error: `you are not a member of ${actingAs}` }),
           });
         }
-        const body = { ...whoami, acting_as: slug, role: 'viewer', admin: false, entitlements: [] };
+        const body = { ...whoami, acting_as: slug, role: 'viewer', admin: false };
         return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
       }
       // Shares on the studio draft and the llm-d member list are the two stateful stubs the
@@ -1491,17 +1362,17 @@ export async function stubApi(page: Page): Promise<void> {
             body: JSON.stringify({ error: 'no one with login ghost has signed in here' }),
           });
         }
-        const granted = policySets.find((set) => set.active)?.text.includes('llm-d-devs-autoresearch') ?? false;
+        const granted = policySets.find((set) => set.active)?.text.includes('llm-d-devs-launch') ?? false;
         return route.fulfill({
           status: 200,
           contentType: 'application/json',
           body: JSON.stringify({
             login,
             action: query.get('action'),
-            resource: query.get('resource') ?? 'autoresearch',
+            resource: query.get('resource') ?? 'playbook',
             owner: 'team:platform-administrators',
             allowed: granted,
-            rules: granted ? ['llm-d-devs-autoresearch'] : [],
+            rules: granted ? ['llm-d-devs-launch'] : [],
             policy: policySets.find((set) => set.active)?.digest ?? '',
             groups: ['/groups/inference-eng-llm-d-devs'],
             groups_at: '2026-09-27T12:00:00Z',

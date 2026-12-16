@@ -83,20 +83,20 @@ test.describe('the sidebar', () => {
   /// keyboard toggles it, and this device remembers the choice.
   test('collapses to an icon rail and stays that way', async ({ page }) => {
     await stubApi(page);
-    await ready(page, '/runs');
+    await ready(page, '/playbook-runs');
 
     const rail = page.getByTestId('category-rail');
     await expect(rail).toHaveAttribute('data-collapsed', 'false');
-    await expect(rail.getByRole('link', { name: 'Issues' })).toContainText('Issues');
+    await expect(rail.getByRole('link', { name: 'Approvals' })).toContainText('Approvals');
 
     await page.getByRole('button', { name: 'Collapse sidebar' }).click();
     await expect(rail).toHaveAttribute('data-collapsed', 'true');
-    const icon = rail.getByRole('link', { name: 'Issues' });
-    await expect(icon).toHaveText('IS');
+    const icon = rail.getByRole('link', { name: 'Approvals' });
+    await expect(icon).toHaveText('AP');
     await icon.hover();
-    await expect(page.getByText('Issues · 5', { exact: true })).toBeVisible();
+    await expect(page.getByText('Approvals · 1', { exact: true })).toBeVisible();
 
-    await ready(page, '/runs');
+    await ready(page, '/playbook-runs');
     await expect(page.getByTestId('category-rail')).toHaveAttribute('data-collapsed', 'true');
 
     await page.keyboard.press('ControlOrMeta+b');

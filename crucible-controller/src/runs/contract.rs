@@ -910,15 +910,8 @@ mod tests {
     fn configured_targets_names_the_loop_image_and_binary_but_no_sandbox() {
         let dir = tempfile::tempdir().expect("tmp");
         let profile = crate::testing::fixtures::write_deploy_profile(dir.path());
-        let cfg = crate::testing::cfg_from_args([
-            "ctl",
-            "--deploy-profile",
-            &profile.to_string_lossy(),
-            "--grounded-sandbox-image",
-            "quay.io/x/sandbox:g",
-            "--scope-sandbox-image",
-            "quay.io/x/sandbox:s",
-        ]);
+        let cfg =
+            crate::testing::cfg_from_args(["ctl", "--deploy-profile", &profile.to_string_lossy()]);
         let targets = configured_targets(
             cfg.deploy_profile.as_deref(),
             crate::runs::engine::resolve_bin(),

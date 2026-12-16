@@ -294,14 +294,12 @@ impl PodDispatcher for FakeDispatcher {
     }
 }
 
-fn pod_cfg(profile: &Path, sandbox: &str) -> ControllerCfg {
+fn pod_cfg(profile: &Path) -> ControllerCfg {
     crate::testing::cfg_from_args([
         "ctl",
         "--deploy-profile",
         &profile.to_string_lossy(),
         "--render-no-pin",
-        "--grounded-sandbox-image",
-        sandbox,
     ])
 }
 
@@ -808,7 +806,7 @@ async fn a_pack_sandbox_image_without_the_label_still_launches_the_run(
         .expect("the fixture pack names a sandbox image");
     let reader = Arc::new(TableReader::new([(pack_sandbox.clone(), Ok(None))]));
     let db = Db::new(pool);
-    let mut cfg = pod_cfg(&profile, "img");
+    let mut cfg = pod_cfg(&profile);
     cfg.runtime.contracts = Some(Arc::new(ContractRegistry::new(reader)));
     let created_pods = Arc::new(Mutex::new(Vec::new()));
     let created_cms = Arc::new(Mutex::new(Vec::new()));
@@ -858,7 +856,7 @@ async fn dispatch_run_creates_and_stamps_both_docs_and_owner_refs_the_cm(
     let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
 
     let db = Db::new(pool);
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
     let created_pods = Arc::new(Mutex::new(Vec::new()));
     let created_cms = Arc::new(Mutex::new(Vec::new()));
     let dispatcher = Arc::new(RunBundleDispatcher {
@@ -940,7 +938,7 @@ async fn dispatch_delivers_the_stored_tree_with_steering_beside_it(
     let tmp = tempfile::tempdir()?;
     let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
     let db = Db::new(pool);
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
     let created_pods = Arc::new(Mutex::new(Vec::new()));
     let created_cms = Arc::new(Mutex::new(Vec::new()));
     let dispatcher = Arc::new(RunBundleDispatcher {
@@ -1076,7 +1074,7 @@ async fn dispatch_run_launches_tracks_and_returns_the_stamped_pod(
     let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
 
     let db = Db::new(pool);
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
     let created = Arc::new(Mutex::new(Vec::new()));
     let dispatcher = Arc::new(FakeDispatcher {
         phase: TurnPhase::Succeeded,
@@ -1206,7 +1204,7 @@ async fn a_loop_run_exports_its_item_and_a_playbook_launch_exports_none(
     let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
 
     let db = Db::new(pool);
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
     let (dispatcher, pods) = WrapperRecorder::new();
     let out = dispatch_run(
         &db,
@@ -1292,7 +1290,7 @@ async fn dispatch_run_forwards_iteration_and_budget_knobs(pool: sqlx::PgPool) ->
 
     let db = Db::new(pool);
     // pod_cfg leaves the run knobs at their defaults (6 iterations, $25 budget).
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
     let (dispatcher, pods) = WrapperRecorder::new();
 
     let out = dispatch_run(
@@ -1335,7 +1333,7 @@ async fn dispatch_run_forwards_the_mapped_pr_repo(pool: sqlx::PgPool) -> Result<
     let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
 
     let db = Db::new(pool);
-    let mut cfg = pod_cfg(&profile, "img");
+    let mut cfg = pod_cfg(&profile);
     cfg.pr_repo_map = vec!["owner/repo=wren/repo-fork".to_string()];
     let (dispatcher, pods) = WrapperRecorder::new();
 
@@ -1367,7 +1365,7 @@ async fn dispatch_run_forwards_the_mapped_pr_repo(pool: sqlx::PgPool) -> Result<
 fn scenario_run_resolves_the_mapped_pr_repo_from_its_repo() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
-    let mut cfg = pod_cfg(&profile, "img");
+    let mut cfg = pod_cfg(&profile);
     cfg.pr_repo_map = vec!["neuralmagic/crucible=wren/crucible".to_string()];
 
     assert_eq!(
@@ -1391,7 +1389,7 @@ async fn dispatch_run_omits_pr_repo_when_unmapped(pool: sqlx::PgPool) -> Result<
     let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
 
     let db = Db::new(pool);
-    let cfg = pod_cfg(&profile, "img"); // no pr_repo_map
+    let cfg = pod_cfg(&profile); // no pr_repo_map
     let (dispatcher, pods) = WrapperRecorder::new();
 
     let out = dispatch_run(
@@ -1424,7 +1422,7 @@ async fn an_empty_registry_renders_the_pod_it_always_did(pool: sqlx::PgPool) -> 
     let _g = crate::ENV_LOCK.lock().await;
     let tmp = tempfile::tempdir()?;
     let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
     let pack = crate::testing::fixtures::write_loop_pack(tmp.path());
 
     let resolved = crate::playbooks::providers::resolve_dispatch(
@@ -1508,7 +1506,7 @@ async fn a_resolved_provider_reaches_the_loop_wrapper(pool: sqlx::PgPool) -> Res
     let _g = crate::ENV_LOCK.lock().await;
     let tmp = tempfile::tempdir()?;
     let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
 
     crate::playbooks::providers::upsert(
         &pool,
@@ -1584,7 +1582,7 @@ async fn a_resolved_provider_reaches_the_playbook_wrapper(pool: sqlx::PgPool) ->
     let _g = crate::ENV_LOCK.lock().await;
     let tmp = tempfile::tempdir()?;
     let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
 
     crate::playbooks::providers::upsert(
         &pool,
@@ -1662,7 +1660,7 @@ async fn dispatch_run_caps_at_the_concurrency_limit(pool: sqlx::PgPool) -> Resul
     let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
 
     let db = Db::new(pool);
-    let mut cfg = pod_cfg(&profile, "img");
+    let mut cfg = pod_cfg(&profile);
     cfg.profile.max_concurrent_pods = 2;
     // Two runs already in flight (two issues at `running`) → the cap is full.
     seed_running_issue(&db, "owner/repo#1").await?;
@@ -1719,7 +1717,7 @@ async fn dispatch_run_honors_a_runtime_override_tightening_the_cap(
     let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
 
     let db = Db::new(pool);
-    let mut cfg = pod_cfg(&profile, "img");
+    let mut cfg = pod_cfg(&profile);
     // Base cap of 2 WOULD admit a third-slot check with one running, but a runtime override
     // tightens it to 1 — so with one run already in flight the dispatch must decline. This proves
     // the migrated read site (`cfg.effective().max_concurrent_pods`) honors the override.
@@ -1777,7 +1775,7 @@ async fn dispatch_run_renders_a_playbook_launch_from_its_stored_row(
     let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
 
     let db = Db::new(pool);
-    let mut cfg = pod_cfg(&profile, "img");
+    let mut cfg = pod_cfg(&profile);
     // Mapped, to prove a playbook takes no `--pr-repo` even when the map would answer.
     cfg.pr_repo_map = vec!["survey=wren/repo-fork".to_string()];
     let (dispatcher, pods) = WrapperRecorder::new();
@@ -1862,7 +1860,7 @@ async fn dispatch_run_mints_the_run_token_into_its_secret(pool: sqlx::PgPool) ->
         ),
     )?;
     let db = Db::new(pool);
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
     let created = Arc::new(Mutex::new(Vec::new()));
     let secrets = Arc::new(Mutex::new(Vec::new()));
     let dispatcher = Arc::new(SpecCapturingDispatcher {
@@ -2563,7 +2561,7 @@ async fn a_dispatch_with_bindings_records_the_created_pods_uid(pool: sqlx::PgPoo
     )
     .await?;
     let db = Db::new(pool);
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
     let created_pods = Arc::new(Mutex::new(Vec::new()));
     let created_cms = Arc::new(Mutex::new(Vec::new()));
     let dispatcher = Arc::new(RunBundleDispatcher {
@@ -2615,7 +2613,7 @@ async fn a_redeemed_agent_visible_controller_key_refuses_the_dispatch(
     )
     .await?;
     let db = Db::new(pool);
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
     let dispatcher = Arc::new(RunBundleDispatcher {
         created_pods: Arc::new(Mutex::new(Vec::new())),
         created_cms: Arc::new(Mutex::new(Vec::new())),
@@ -2668,7 +2666,7 @@ async fn the_pod_spec_carries_a_secret_reference_and_no_value(pool: sqlx::PgPool
     )
     .await?;
     let db = Db::new(pool);
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
     let created = Arc::new(Mutex::new(Vec::new()));
     let created_cms = Arc::new(Mutex::new(Vec::new()));
     let created_secrets = Arc::new(Mutex::new(Vec::new()));
@@ -2812,7 +2810,7 @@ async fn the_resolved_providers_key_is_delivered_with_the_scopes_bindings(
         .expect("the registered provider");
 
     let db = Db::new(pool);
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
     let created = Arc::new(Mutex::new(Vec::new()));
     let created_secrets = Arc::new(Mutex::new(Vec::new()));
     let dispatcher = Arc::new(SpecCapturingDispatcher {
@@ -3007,7 +3005,7 @@ async fn a_custom_provider_delivers_its_endpoint_and_price_beside_its_key(
     .await?;
 
     let db = Db::new(pool);
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
     let created = Arc::new(Mutex::new(Vec::new()));
     let created_secrets = Arc::new(Mutex::new(Vec::new()));
     let dispatcher = Arc::new(SpecCapturingDispatcher {
@@ -3149,7 +3147,7 @@ async fn a_provider_key_the_dispatch_cannot_resolve_refuses_the_run(
     };
 
     let db = Db::new(pool);
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
     let pack = crate::testing::fixtures::write_loop_pack(tmp.path());
     for (provider, expected) in [
         (missing, "which the registry does not hold"),
@@ -3288,7 +3286,7 @@ async fn an_already_exists_create_fails_the_dispatch(pool: sqlx::PgPool) -> Resu
     )
     .await?;
     let db = Db::new(pool);
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
     let err = dispatch_run(
         &db,
         &cfg,
@@ -3340,7 +3338,7 @@ async fn a_launcher_who_does_not_own_a_bound_secret_is_refused_before_anything_i
     )
     .await?;
     let db = Db::new(pool);
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
     let created = Arc::new(Mutex::new(Vec::new()));
     let dispatcher = Arc::new(FakeDispatcher {
         phase: TurnPhase::Succeeded,
@@ -3384,7 +3382,7 @@ async fn a_run_pod_carries_its_id_and_its_display_name(pool: sqlx::PgPool) -> Re
     let tmp = tempfile::tempdir()?;
     let profile = crate::testing::fixtures::write_deploy_profile(tmp.path());
     let db = Db::new(pool);
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
     let created = Arc::new(Mutex::new(Vec::new()));
     let dispatcher = Arc::new(SpecCapturingDispatcher {
         created_secrets: Arc::new(Mutex::new(Vec::new())),
@@ -3533,8 +3531,6 @@ async fn dispatch_with_kueue(db: &Db, tmp: &Path, issuer: Option<&str>) -> Vec<K
         "--deploy-profile",
         profile_arg.as_str(),
         "--render-no-pin",
-        "--grounded-sandbox-image",
-        "img",
     ];
     if let Some(issuer) = issuer {
         args.extend([
@@ -3747,8 +3743,6 @@ async fn dispatch_bringing_registries(
         "--deploy-profile",
         &profile.to_string_lossy(),
         "--render-no-pin",
-        "--grounded-sandbox-image",
-        "img",
         "--agent-issuer",
         AGENT_ISSUER,
         "--agent-spire",
@@ -4190,7 +4184,7 @@ async fn dispatch_isolated(
     profile: &Path,
     dispatcher: Arc<GatewayDispatcher>,
 ) -> Result<RunAdmission> {
-    let cfg = pod_cfg(profile, "img");
+    let cfg = pod_cfg(profile);
     dispatch_run(
         db,
         &cfg,
@@ -4446,7 +4440,7 @@ async fn a_playbook_runs_gateway_certificates_cover_its_max_time_and_max_queue(
     let tmp = tempfile::tempdir()?;
     let db = Db::new(pool);
     let profile = isolated_profile(tmp.path());
-    let cfg = pod_cfg(&profile, "img");
+    let cfg = pod_cfg(&profile);
     let max_time = crate::model::MaxTime::parse("30m").expect("duration");
     let max_queue = crate::model::MaxQueue::parse("72h").expect("duration");
     let day = jiff::SignedDuration::from_hours(24);
@@ -4979,7 +4973,7 @@ async fn an_isolated_dispatch_to_a_push_only_cluster_is_refused_before_anything_
     let tmp = tempfile::tempdir()?;
     let db = Db::new(pool);
     let profile = isolated_profile(tmp.path());
-    let mut cfg = pod_cfg(&profile, "img");
+    let mut cfg = pod_cfg(&profile);
     let cluster = "edge".to_string();
     cfg.dispatch_cluster = cluster.clone();
     unsafe {

@@ -398,9 +398,11 @@ pub struct ControllerCfg {
         default_value_t = 0
     )]
     pub rank_horizon_days: u32,
-    /// The deploy profile the WorkPod render reads (namespaces, secrets, images). Mirrors the loop
-    /// launch path's `CONTROLLER_DEPLOY_PROFILE`.
-    #[arg(long = "deploy-profile", env = "CONTROLLER_DEPLOY_PROFILE")]
+    #[arg(
+        long = "deploy-profile",
+        env = "CONTROLLER_DEPLOY_PROFILE",
+        help = "The deploy profile the WorkPod render reads (namespaces, secrets, images)."
+    )]
     pub deploy_profile: Option<PathBuf>,
     /// Render pod image tags verbatim instead of resolving them to `@sha256:…` digests through the
     /// registry (an air-gapped cluster, or a test with no registry to reach).
