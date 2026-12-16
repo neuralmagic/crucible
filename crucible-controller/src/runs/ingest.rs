@@ -1514,19 +1514,12 @@ mod tests {
         .await?;
         assert_eq!(cand_count.n, 4);
 
-        let today = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
-        // The run cost lands as a `run` ledger row (kept out of the scope-count cap).
         let run_ledger = sqlx::query!(
             r#"SELECT COALESCE(SUM(cost_usd),0.0) AS "t!: f64" FROM ledger WHERE kind='run' AND run_id='run-xyz'"#
         )
         .fetch_one(db.pool())
         .await?;
         assert!((run_ledger.t - 2.5).abs() < 1e-9);
-        assert_eq!(
-            crate::issues::store::count_scopes_on_day(db.pool(), &today).await?,
-            0,
-            "a run isn't a scope"
-        );
         Ok(())
     }
 

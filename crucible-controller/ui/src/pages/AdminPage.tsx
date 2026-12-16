@@ -25,8 +25,6 @@ import {
 } from '../ui';
 import type { StatusTone } from '../ui';
 import {
-  ALL_TIERS,
-  DEPRECATED_KNOBS,
   KNOB_KINDS,
   currentOverrideSet,
   formatKnobValue,
@@ -69,23 +67,18 @@ function KnobEditDialog({ knob, allKnobs, onClose }: { knob: KnobView; allKnobs:
   const rawValue: unknown = knob.value;
   const [boolVal, setBoolVal] = useState<boolean>(typeof rawValue === 'boolean' ? rawValue : false);
   const [numVal, setNumVal] = useState<number>(typeof rawValue === 'number' ? rawValue : 0);
-  const [tiersVal, setTiersVal] = useState<string[]>(
-    Array.isArray(rawValue) ? rawValue.filter((t): t is string => typeof t === 'string') : [],
-  );
   const [justification, setJustification] = useState('');
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const canSubmit =
     kind !== null &&
     justification.trim().length > 0 &&
-    (kind !== 'tiers' || tiersVal.length > 0) &&
     !mutation.isPending;
 
   const handleSubmit = async () => {
     setSubmitError(null);
     if (!isKnobKey(knob.name) || kind === null) return;
-    const value: number | boolean | string[] =
-      kind === 'bool' ? boolVal : kind === 'tiers' ? tiersVal : numVal;
+    const value = kind === 'bool' ? boolVal : numVal;
     const nextSet = withKnobValue(currentOverrideSet(allKnobs), knob.name, value);
     const body: ConfigOverridesBody = { ...nextSet, justification: justification.trim() };
     try {
@@ -126,29 +119,6 @@ function KnobEditDialog({ knob, allKnobs, onClose }: { knob: KnobView; allKnobs:
                     checked={boolVal}
                     onChange={setBoolVal}
                   />
-                ) : kind === 'tiers' ? (
-                  <div className="grid gap-1.5">
-                    <span className="font-mono text-label font-semibold uppercase tracking-group text-ink-3">
-                      Value
-                    </span>
-                    <div className="flex w-fit border border-rule-hard [&>*]:border-r [&>*]:border-rule [&>*:last-child]:border-r-0">
-                      {ALL_TIERS.map((tier) => (
-                        <Button
-                          key={tier}
-                          selected={tiersVal.includes(tier)}
-                          onClick={() => {
-                            setTiersVal((prev) =>
-                              prev.includes(tier)
-                                ? prev.filter((t) => t !== tier)
-                                : ALL_TIERS.filter((t) => prev.includes(t) || t === tier),
-                            );
-                          }}
-                        >
-                          {tier}
-                        </Button>
-                      ))}
-                    </div>
-                  </div>
                 ) : (
                   <NumberInputField
                     id="knob-value"
@@ -200,16 +170,9 @@ function knobColumns(isAdmin: boolean, onEdit: (knob: KnobView) => void) {
       enableSorting: false,
       meta: { shrink: true },
       cell: ({ row }) => (
-        <span className="flex items-center gap-2">
-          <Mono weight="semibold" tone="ink">
-            {row.original.name}
-          </Mono>
-          {isKnobKey(row.original.name) && DEPRECATED_KNOBS.has(row.original.name) && (
-            <Mono size="micro" uppercase tone="amber" className="border border-amber px-1">
-              deprecated
-            </Mono>
-          )}
-        </span>
+        <Mono weight="semibold" tone="ink">
+          {row.original.name}
+        </Mono>
       ),
     }),
     knobHelper.accessor('value', {

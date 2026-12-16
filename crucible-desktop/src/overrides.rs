@@ -101,8 +101,8 @@ mod tests {
         vec![
             knob("max_concurrent_pods", json!(10), "override"),
             knob("daily_cost_ceiling", json!(1000.0), "override"),
-            knob("allow_t3", json!(false), "env"),
-            knob("allowed_tiers", json!(["t0", "t1"]), "default"),
+            knob("allow_draft_head_schedules", json!(false), "env"),
+            knob("failed_pod_keep", json!(20), "default"),
             knob("locked", json!(1), "env"),
         ]
     }
@@ -115,8 +115,8 @@ mod tests {
             json!({ "max_concurrent_pods": 10, "daily_cost_ceiling": 1000.0 })
         );
         assert_eq!(
-            Value::Object(with(&knobs, "allow_t3", "true").unwrap()),
-            json!({ "max_concurrent_pods": 10, "daily_cost_ceiling": 1000.0, "allow_t3": true })
+            Value::Object(with(&knobs, "allow_draft_head_schedules", "true").unwrap()),
+            json!({ "max_concurrent_pods": 10, "daily_cost_ceiling": 1000.0, "allow_draft_head_schedules": true })
         );
         assert_eq!(
             Value::Object(with(&knobs, "max_concurrent_pods", " 4 ").unwrap()),

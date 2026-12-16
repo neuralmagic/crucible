@@ -7,7 +7,6 @@ use crate::issues::reconcile::*;
 use crate::model::{ParkReason, ParkedBy};
 use crate::runs::completion::*;
 use crate::runs::model::NewRun;
-use crucible_contract::Tier;
 use sqlx::PgPool;
 use std::path::{Path, PathBuf};
 
@@ -1326,38 +1325,6 @@ async fn ingest_completion_parks_a_truncated_session_without_shutdown(pool: PgPo
 
 // --- allowed_tiers (the tier-gate matrix) -----------------------------------------------------
 
-/// `allowed_tiers` defaults to `[t0, t1]` — confirmed directly against
-/// `EffectiveConfig::resolve`, independent of the reconcile plumbing above.
-#[test]
-fn allowed_tiers_defaults_to_t0_and_t1() {
-    let base = cfg_with(Path::new("/tmp/allowed-tiers-default"), Profile::default()).base_config();
-    assert_eq!(base.allowed_tiers, vec![Tier::T0, Tier::T1]);
-    let eff = crate::daemon::overrides_store::EffectiveConfig::resolve(
-        &base,
-        &crate::daemon::overrides_store::OverrideSet::default(),
-    );
-    assert_eq!(eff.allowed_tiers, vec![Tier::T0, Tier::T1]);
-}
-
-/// The `allow_t3` alias still works after `allowed_tiers` lands: it unions `t3` into whatever
-/// `allowed_tiers` already resolved to, rather than replacing it.
-#[test]
-fn allow_t3_alias_unions_t3_without_dropping_the_rest() {
-    let mut base = cfg_with(Path::new("/tmp/allow-t3-alias"), Profile::default()).base_config();
-    base.allow_t3 = true;
-    let eff = crate::daemon::overrides_store::EffectiveConfig::resolve(
-        &base,
-        &crate::daemon::overrides_store::OverrideSet::default(),
-    );
-    assert!(eff.allowed_tiers.contains(&Tier::T0));
-    assert!(eff.allowed_tiers.contains(&Tier::T1));
-    assert!(
-        eff.allowed_tiers.contains(&Tier::T3),
-        "allow_t3 = true must union T3 in: {:?}",
-        eff.allowed_tiers
-    );
-}
-
 // --- code-grounded escalation (the T3-aware openshell tier) ---------------------------------
 
 // --- the pod executor arm (the WorkPod primitive driven through reconcile) ------------------
@@ -1365,23 +1332,6 @@ fn allow_t3_alias_unions_t3_without_dropping_the_rest() {
 // --- adopt-first: orphaned turns are collected before any spend gate -------------------------
 
 // --- stale disposition + the pre-scope grounded confirmation gate ---------------------------
-
-#[tokio::test]
-async fn config_env_parse_rank_horizon_days() {
-    let _g = crate::ENV_LOCK.lock().await;
-    unsafe {
-        std::env::set_var("CONTROLLER_RANK_HORIZON_DAYS", "120");
-    }
-    let cfg = crate::testing::cfg_from_args(["crucible-controller"]);
-    assert_eq!(cfg.rank_horizon_days, 120);
-    unsafe {
-        std::env::remove_var("CONTROLLER_RANK_HORIZON_DAYS");
-    }
-
-    // Default value (no env)
-    let cfg_default = crate::testing::cfg_from_args(["crucible-controller"]);
-    assert_eq!(cfg_default.rank_horizon_days, 0);
-}
 
 // --- burst guard (Lane O3): a newly-watched repo's whole backlog lands in one discovery
 // sweep, but the tight runtime-override cap (PR #85) still throttles ranking one issue at a

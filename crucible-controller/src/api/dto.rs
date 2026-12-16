@@ -795,20 +795,6 @@ impl EventDto {
     }
 }
 
-/// One status bucket with its count.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct StatusCount {
-    pub status: String,
-    pub count: i64,
-}
-
-/// One tier bucket with its count.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct TierCount {
-    pub tier: String,
-    pub count: i64,
-}
-
 dto! {
     /// One pending pack import, as the rail lists it: who proposed what, pinned where, and whether
     /// the pinned engine had anything to say about it.
@@ -850,13 +836,10 @@ pub struct CostMetric {
     pub ceiling: Option<f64>,
 }
 
-/// Dashboard overview: status/tier counts plus running/scopes/cost vs caps.
+/// Dashboard overview: running pods and today's cost against their caps.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct Overview {
-    pub statuses: Vec<StatusCount>,
-    pub tiers: Vec<TierCount>,
     pub running: CapMetric,
-    pub scopes_today: CapMetric,
     pub cost_today: CostMetric,
 }
 
@@ -885,42 +868,19 @@ pub async fn ledger_summary_dto(db: &Db) -> anyhow::Result<LedgerSummaryDto> {
 /// Assemble the overview dashboard DTO for `GET /api/overview`.
 pub async fn overview_dto(db: &Db, caps: Option<&Caps>) -> anyhow::Result<Overview> {
     let today = crate::clock::today_utc();
-    let (statuses_raw, tiers_raw, running_count, scopes_count, cost) = tokio::try_join!(
-        crate::issues::store::status_counts(db.pool()),
-        crate::issues::store::tier_counts(db.pool()),
+    let (running_count, cost) = tokio::try_join!(
         crate::runs::store::count_running(db.pool()),
-        crate::issues::store::count_scopes_on_day(db.pool(), &today),
         crate::ledger::ledger_day_total(db.pool(), &today),
     )?;
-
-    let statuses = statuses_raw
-        .into_iter()
-        .map(|(status, count)| StatusCount { status, count })
-        .collect();
-    let tiers = tiers_raw
-        .into_iter()
-        .map(|(tier, count)| TierCount { tier, count })
-        .collect();
-
-    let running = CapMetric {
-        current: running_count,
-        cap: caps.map(|c| c.max_concurrent_pods),
-    };
-    let scopes_today = CapMetric {
-        current: scopes_count,
-        cap: caps.map(|c| c.max_scopes_per_day),
-    };
-    let cost_today = CostMetric {
-        current: cost,
-        ceiling: caps.map(|c| c.daily_cost_ceiling),
-    };
-
     Ok(Overview {
-        statuses,
-        tiers,
-        running,
-        scopes_today,
-        cost_today,
+        running: CapMetric {
+            current: running_count,
+            cap: caps.map(|c| c.max_concurrent_pods),
+        },
+        cost_today: CostMetric {
+            current: cost,
+            ceiling: caps.map(|c| c.daily_cost_ceiling),
+        },
     })
 }
 

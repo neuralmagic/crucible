@@ -39,7 +39,6 @@
 
 use crate::metrics::Metrics;
 use anyhow::{Context, Result};
-use crucible_contract::Tier;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,20 +67,9 @@ pub enum Source {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Knob {
     DiscoverySecs,
-    PerReconcileCost,
     MaxConcurrentPods,
-    MaxScopesPerDay,
     DailyCostCeiling,
-    RankCostFallbackUsd,
-    GroundedRankPodCap,
-    GroundedRankDailyTurns,
     FailedPodKeep,
-    ScopeGamingRounds,
-    ScopeSkipGamingReview,
-    AllowT3,
-    PrescopeGrounded,
-    RankHorizonDays,
-    AllowedTiers,
     RunIterations,
     RunMaxCost,
     AllowDraftHeadSchedules,
@@ -89,22 +77,11 @@ pub enum Knob {
 
 impl Knob {
     /// Every knob, for iterating the API view + the override-active gauge.
-    pub(crate) const ALL: [Knob; 18] = [
+    pub(crate) const ALL: [Knob; 7] = [
         Knob::DiscoverySecs,
-        Knob::PerReconcileCost,
         Knob::MaxConcurrentPods,
-        Knob::MaxScopesPerDay,
         Knob::DailyCostCeiling,
-        Knob::RankCostFallbackUsd,
-        Knob::GroundedRankPodCap,
-        Knob::GroundedRankDailyTurns,
         Knob::FailedPodKeep,
-        Knob::ScopeGamingRounds,
-        Knob::ScopeSkipGamingReview,
-        Knob::AllowT3,
-        Knob::PrescopeGrounded,
-        Knob::RankHorizonDays,
-        Knob::AllowedTiers,
         Knob::RunIterations,
         Knob::RunMaxCost,
         Knob::AllowDraftHeadSchedules,
@@ -115,20 +92,9 @@ impl Knob {
     fn name(self) -> &'static str {
         match self {
             Knob::DiscoverySecs => "discovery_secs",
-            Knob::PerReconcileCost => "per_reconcile_cost",
             Knob::MaxConcurrentPods => "max_concurrent_pods",
-            Knob::MaxScopesPerDay => "max_scopes_per_day",
             Knob::DailyCostCeiling => "daily_cost_ceiling",
-            Knob::RankCostFallbackUsd => "rank_cost_fallback_usd",
-            Knob::GroundedRankPodCap => "grounded_rank_pod_cap",
-            Knob::GroundedRankDailyTurns => "grounded_rank_daily_turns",
             Knob::FailedPodKeep => "failed_pod_keep",
-            Knob::ScopeGamingRounds => "scope_gaming_rounds",
-            Knob::ScopeSkipGamingReview => "scope_skip_gaming_review",
-            Knob::AllowT3 => "allow_t3",
-            Knob::PrescopeGrounded => "prescope_grounded",
-            Knob::RankHorizonDays => "rank_horizon_days",
-            Knob::AllowedTiers => "allowed_tiers",
             Knob::RunIterations => "run_iterations",
             Knob::RunMaxCost => "run_max_cost",
             Knob::AllowDraftHeadSchedules => "allow_draft_head_schedules",
@@ -140,20 +106,9 @@ impl Knob {
     fn env_var(self) -> &'static str {
         match self {
             Knob::DiscoverySecs => "CONTROLLER_DISCOVERY_CADENCE_SECS",
-            Knob::PerReconcileCost => "CONTROLLER_PER_RECONCILE_COST_USD",
             Knob::MaxConcurrentPods => "CONTROLLER_MAX_CONCURRENT_PODS",
-            Knob::MaxScopesPerDay => "CONTROLLER_MAX_SCOPES_PER_DAY",
             Knob::DailyCostCeiling => "CONTROLLER_DAILY_COST_CEILING_USD",
-            Knob::RankCostFallbackUsd => "CONTROLLER_RANK_COST_FALLBACK_USD",
-            Knob::GroundedRankPodCap => "CONTROLLER_GROUNDED_RANK_POD_CAP",
-            Knob::GroundedRankDailyTurns => "CONTROLLER_GROUNDED_RANK_DAILY_TURNS",
             Knob::FailedPodKeep => "CONTROLLER_FAILED_POD_KEEP",
-            Knob::ScopeGamingRounds => "CONTROLLER_SCOPE_GAMING_ROUNDS",
-            Knob::ScopeSkipGamingReview => "CONTROLLER_SCOPE_SKIP_GAMING_REVIEW",
-            Knob::AllowT3 => "CONTROLLER_ALLOW_T3",
-            Knob::PrescopeGrounded => "CONTROLLER_PRESCOPE_GROUNDED",
-            Knob::RankHorizonDays => "CONTROLLER_RANK_HORIZON_DAYS",
-            Knob::AllowedTiers => "CONTROLLER_ALLOWED_TIERS",
             Knob::RunIterations => "CONTROLLER_RUN_ITERATIONS",
             Knob::RunMaxCost => "CONTROLLER_RUN_MAX_COST_USD",
             Knob::AllowDraftHeadSchedules => "CONTROLLER_ALLOW_DRAFT_HEAD_SCHEDULES",
@@ -164,42 +119,13 @@ impl Knob {
     fn description(self) -> &'static str {
         match self {
             Knob::DiscoverySecs => "Seconds between discovery sweeps.",
-            Knob::PerReconcileCost => "Per-reconcile cost ceiling in USD (scope + rank turns).",
             Knob::MaxConcurrentPods => "Max concurrent loop pods admitted at once.",
-            Knob::MaxScopesPerDay => "Max new scopes started per UTC day.",
             Knob::DailyCostCeiling => {
                 "Global daily cost ceiling in USD; crossing it parks autopilot."
             }
-            Knob::RankCostFallbackUsd => {
-                "Fallback USD ledgered for a tier-ranking call with no self-reported cost."
-            }
-            Knob::GroundedRankPodCap => "Max concurrent grounded-rank work pods.",
-            Knob::GroundedRankDailyTurns => "Max grounded-rank turns dispatched per UTC day.",
             Knob::FailedPodKeep => {
                 "Max retained failed work pods kept for debugging (newest first); the rest are \
                  swept immediately. 0 keeps none."
-            }
-            Knob::ScopeGamingRounds => {
-                "Max concern→refine→re-review cycles a scope turn's gaming review may spend \
-                 (the last look is always final). 1 = one cycle, the historical behavior."
-            }
-            Knob::ScopeSkipGamingReview => {
-                "Skip the adversarial gaming review entirely on a scope turn, overriding \
-                 scope_gaming_rounds. Operator escape hatch for demo/bring-up; off by default."
-            }
-            Knob::AllowT3 => {
-                "DEPRECATED alias: true unions t3 into allowed_tiers. Include T3 \
-                 (multi-component-live-rig) issues in the autopilot's pick."
-            }
-            Knob::PrescopeGrounded => {
-                "Require a code-grounded confirmation before every scope turn."
-            }
-            Knob::RankHorizonDays => {
-                "Only consider issues with upstream activity in the last N days (0 = off)."
-            }
-            Knob::AllowedTiers => {
-                "The tiers the autopilot's pick will scope (comma-separated t0|t1|t2|t3); \
-                 everything else is deferred."
             }
             Knob::RunIterations => "Agent iterations a controller-dispatched loop run gets (>= 1).",
             Knob::RunMaxCost => {
@@ -220,48 +146,46 @@ impl Knob {
 #[serde(deny_unknown_fields, default)]
 pub struct OverrideSet {
     pub(crate) discovery_secs: Option<u64>,
-    pub(crate) per_reconcile_cost: Option<f64>,
     pub(crate) max_concurrent_pods: Option<u32>,
-    pub(crate) max_scopes_per_day: Option<u32>,
     pub(crate) daily_cost_ceiling: Option<f64>,
-    pub(crate) rank_cost_fallback_usd: Option<f64>,
-    pub(crate) grounded_rank_pod_cap: Option<u32>,
-    pub(crate) grounded_rank_daily_turns: Option<u32>,
     pub(crate) failed_pod_keep: Option<u32>,
-    pub(crate) scope_gaming_rounds: Option<u32>,
-    pub(crate) scope_skip_gaming_review: Option<bool>,
-    pub(crate) allow_t3: Option<bool>,
-    pub(crate) prescope_grounded: Option<bool>,
-    pub(crate) rank_horizon_days: Option<u32>,
     pub(crate) run_iterations: Option<u32>,
     pub(crate) run_max_cost: Option<f64>,
     pub(crate) allow_draft_head_schedules: Option<bool>,
-    /// The lowercase `t0|t1|t2|t3` spelling ([`Tier::as_str_lower`]/[`Tier::parse_lower`]) — kept
-    /// as raw strings (not `Vec<Tier>`) so the wire format needs nothing more than
-    /// `serde`/`utoipa` already derive on this struct; [`OverrideSet::validate`] is what rejects a
-    /// garbage tier, same as every other knob's bound.
-    pub(crate) allowed_tiers: Option<Vec<String>>,
 }
 
+const RETIRED_KEYS: &[&str] = &[
+    "per_reconcile_cost",
+    "max_scopes_per_day",
+    "rank_cost_fallback_usd",
+    "grounded_rank_pod_cap",
+    "grounded_rank_daily_turns",
+    "scope_gaming_rounds",
+    "scope_skip_gaming_review",
+    "allow_t3",
+    "prescope_grounded",
+    "rank_horizon_days",
+    "allowed_tiers",
+];
+
 impl OverrideSet {
+    fn parse_stored(raw: &str) -> Result<Self, String> {
+        let mut value: serde_json::Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        if let Some(obj) = value.as_object_mut() {
+            for key in RETIRED_KEYS {
+                obj.remove(*key);
+            }
+        }
+        serde_json::from_value(value).map_err(|e| e.to_string())
+    }
+
     /// Whether `knob` is currently overridden (drives the source tag + the `override_active` gauge).
     fn is_set(&self, knob: Knob) -> bool {
         match knob {
             Knob::DiscoverySecs => self.discovery_secs.is_some(),
-            Knob::PerReconcileCost => self.per_reconcile_cost.is_some(),
             Knob::MaxConcurrentPods => self.max_concurrent_pods.is_some(),
-            Knob::MaxScopesPerDay => self.max_scopes_per_day.is_some(),
             Knob::DailyCostCeiling => self.daily_cost_ceiling.is_some(),
-            Knob::RankCostFallbackUsd => self.rank_cost_fallback_usd.is_some(),
-            Knob::GroundedRankPodCap => self.grounded_rank_pod_cap.is_some(),
-            Knob::GroundedRankDailyTurns => self.grounded_rank_daily_turns.is_some(),
             Knob::FailedPodKeep => self.failed_pod_keep.is_some(),
-            Knob::ScopeGamingRounds => self.scope_gaming_rounds.is_some(),
-            Knob::ScopeSkipGamingReview => self.scope_skip_gaming_review.is_some(),
-            Knob::AllowT3 => self.allow_t3.is_some(),
-            Knob::PrescopeGrounded => self.prescope_grounded.is_some(),
-            Knob::RankHorizonDays => self.rank_horizon_days.is_some(),
-            Knob::AllowedTiers => self.allowed_tiers.is_some(),
             Knob::RunIterations => self.run_iterations.is_some(),
             Knob::RunMaxCost => self.run_max_cost.is_some(),
             Knob::AllowDraftHeadSchedules => self.allow_draft_head_schedules.is_some(),
@@ -299,13 +223,7 @@ impl OverrideSet {
         {
             errs.push("discovery_secs must be >= 1 (0 would busy-loop discovery)".to_string());
         }
-        finite_nonneg(&mut errs, "per_reconcile_cost", self.per_reconcile_cost);
         finite_nonneg(&mut errs, "daily_cost_ceiling", self.daily_cost_ceiling);
-        finite_nonneg(
-            &mut errs,
-            "rank_cost_fallback_usd",
-            self.rank_cost_fallback_usd,
-        );
         finite_nonneg(&mut errs, "run_max_cost", self.run_max_cost);
         if let Some(i) = self.run_iterations
             && !(1..=1000).contains(&i)
@@ -320,30 +238,10 @@ impl OverrideSet {
         {
             errs.push(format!("max_concurrent_pods must be <= 100 (got {p})"));
         }
-        if let Some(s) = self.max_scopes_per_day
-            && s > 10_000
-        {
-            errs.push(format!("max_scopes_per_day must be <= 10000 (got {s})"));
-        }
         if let Some(k) = self.failed_pod_keep
             && k > 10_000
         {
             errs.push(format!("failed_pod_keep must be <= 10000 (got {k})"));
-        }
-        if let Some(r) = self.scope_gaming_rounds
-            && !(0..=10).contains(&r)
-        {
-            errs.push(format!(
-                "scope_gaming_rounds must be within 0..=10 (0 = review once, reject on first \
-                 concern) (got {r})"
-            ));
-        }
-        if let Some(tiers) = &self.allowed_tiers {
-            for t in tiers {
-                if let Err(e) = Tier::parse_lower(t) {
-                    errs.push(format!("allowed_tiers: {e}"));
-                }
-            }
         }
         if errs.is_empty() { Ok(()) } else { Err(errs) }
     }
@@ -355,20 +253,9 @@ impl OverrideSet {
 #[derive(Debug, Clone)]
 pub struct BaseConfig {
     pub(crate) discovery_secs: u64,
-    pub(crate) per_reconcile_cost: f64,
     pub(crate) max_concurrent_pods: u32,
-    pub(crate) max_scopes_per_day: u32,
     pub(crate) daily_cost_ceiling: f64,
-    pub(crate) rank_cost_fallback_usd: f64,
-    pub(crate) grounded_rank_pod_cap: u32,
-    pub(crate) grounded_rank_daily_turns: u32,
     pub(crate) failed_pod_keep: u32,
-    pub(crate) scope_gaming_rounds: u32,
-    pub(crate) scope_skip_gaming_review: bool,
-    pub(crate) allow_t3: bool,
-    pub(crate) prescope_grounded: bool,
-    pub(crate) rank_horizon_days: u32,
-    pub(crate) allowed_tiers: Vec<Tier>,
     pub(crate) run_iterations: u32,
     pub(crate) run_max_cost: f64,
     pub(crate) allow_draft_head_schedules: bool,
@@ -380,23 +267,9 @@ pub struct BaseConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectiveConfig {
     discovery_secs: u64,
-    pub(crate) per_reconcile_cost: f64,
     pub(crate) max_concurrent_pods: u32,
-    pub(crate) max_scopes_per_day: u32,
     pub(crate) daily_cost_ceiling: f64,
-    pub(crate) rank_cost_fallback_usd: f64,
-    pub(crate) grounded_rank_pod_cap: u32,
-    pub(crate) grounded_rank_daily_turns: u32,
     pub failed_pod_keep: u32,
-    pub(crate) scope_gaming_rounds: u32,
-    pub(crate) scope_skip_gaming_review: bool,
-    pub(crate) allow_t3: bool,
-    pub(crate) prescope_grounded: bool,
-    pub(crate) rank_horizon_days: u32,
-    /// The tiers the autopilot's pick will scope. Always includes `T3` when `allow_t3` resolves
-    /// true — the deprecated alias is a union over whatever `allowed_tiers` itself resolved to,
-    /// never a separate gate consulted on its own (see [`EffectiveConfig::resolve`]).
-    pub(crate) allowed_tiers: Vec<Tier>,
     pub(crate) run_iterations: u32,
     pub(crate) run_max_cost: f64,
     pub(crate) allow_draft_head_schedules: bool,
@@ -405,44 +278,11 @@ pub struct EffectiveConfig {
 impl EffectiveConfig {
     /// Fold the override layer over the base: an override wins per field, else the base value stands.
     pub(crate) fn resolve(base: &BaseConfig, ov: &OverrideSet) -> Self {
-        let allow_t3 = ov.allow_t3.unwrap_or(base.allow_t3);
-        let mut allowed_tiers: Vec<Tier> = match &ov.allowed_tiers {
-            Some(strs) => strs
-                .iter()
-                .filter_map(|s| Tier::parse_lower(s).ok())
-                .collect(),
-            None => base.allowed_tiers.clone(),
-        };
-        // The deprecated `allow_t3` alias unions T3 in rather than being a second, independently
-        // consulted gate — `allowed_tiers.contains(&Tier::T3)` is the one place callers need to
-        // check.
-        if allow_t3 && !allowed_tiers.contains(&Tier::T3) {
-            allowed_tiers.push(Tier::T3);
-        }
         EffectiveConfig {
             discovery_secs: ov.discovery_secs.unwrap_or(base.discovery_secs),
-            per_reconcile_cost: ov.per_reconcile_cost.unwrap_or(base.per_reconcile_cost),
             max_concurrent_pods: ov.max_concurrent_pods.unwrap_or(base.max_concurrent_pods),
-            max_scopes_per_day: ov.max_scopes_per_day.unwrap_or(base.max_scopes_per_day),
             daily_cost_ceiling: ov.daily_cost_ceiling.unwrap_or(base.daily_cost_ceiling),
-            rank_cost_fallback_usd: ov
-                .rank_cost_fallback_usd
-                .unwrap_or(base.rank_cost_fallback_usd),
-            grounded_rank_pod_cap: ov
-                .grounded_rank_pod_cap
-                .unwrap_or(base.grounded_rank_pod_cap),
-            grounded_rank_daily_turns: ov
-                .grounded_rank_daily_turns
-                .unwrap_or(base.grounded_rank_daily_turns),
             failed_pod_keep: ov.failed_pod_keep.unwrap_or(base.failed_pod_keep),
-            scope_gaming_rounds: ov.scope_gaming_rounds.unwrap_or(base.scope_gaming_rounds),
-            scope_skip_gaming_review: ov
-                .scope_skip_gaming_review
-                .unwrap_or(base.scope_skip_gaming_review),
-            allow_t3,
-            prescope_grounded: ov.prescope_grounded.unwrap_or(base.prescope_grounded),
-            rank_horizon_days: ov.rank_horizon_days.unwrap_or(base.rank_horizon_days),
-            allowed_tiers,
             run_iterations: ov.run_iterations.unwrap_or(base.run_iterations),
             run_max_cost: ov.run_max_cost.unwrap_or(base.run_max_cost),
             allow_draft_head_schedules: ov
@@ -461,25 +301,9 @@ impl EffectiveConfig {
         use serde_json::Value;
         match knob {
             Knob::DiscoverySecs => Value::from(self.discovery_secs),
-            Knob::PerReconcileCost => Value::from(self.per_reconcile_cost),
             Knob::MaxConcurrentPods => Value::from(self.max_concurrent_pods),
-            Knob::MaxScopesPerDay => Value::from(self.max_scopes_per_day),
             Knob::DailyCostCeiling => Value::from(self.daily_cost_ceiling),
-            Knob::RankCostFallbackUsd => Value::from(self.rank_cost_fallback_usd),
-            Knob::GroundedRankPodCap => Value::from(self.grounded_rank_pod_cap),
-            Knob::GroundedRankDailyTurns => Value::from(self.grounded_rank_daily_turns),
             Knob::FailedPodKeep => Value::from(self.failed_pod_keep),
-            Knob::ScopeGamingRounds => Value::from(self.scope_gaming_rounds),
-            Knob::ScopeSkipGamingReview => Value::from(self.scope_skip_gaming_review),
-            Knob::AllowT3 => Value::from(self.allow_t3),
-            Knob::PrescopeGrounded => Value::from(self.prescope_grounded),
-            Knob::RankHorizonDays => Value::from(self.rank_horizon_days),
-            Knob::AllowedTiers => Value::from(
-                self.allowed_tiers
-                    .iter()
-                    .map(|t| t.as_str_lower().to_string())
-                    .collect::<Vec<_>>(),
-            ),
             Knob::RunIterations => Value::from(self.run_iterations),
             Knob::RunMaxCost => Value::from(self.run_max_cost),
             Knob::AllowDraftHeadSchedules => Value::from(self.allow_draft_head_schedules),
@@ -756,7 +580,7 @@ impl ConfigStore {
         let parsed: Result<OverrideSet, String> = match payload {
             None => Ok(OverrideSet::default()),
             Some(raw) if raw.trim().is_empty() => Ok(OverrideSet::default()),
-            Some(raw) => serde_json::from_str::<OverrideSet>(raw).map_err(|e| e.to_string()),
+            Some(raw) => OverrideSet::parse_stored(raw),
         };
         let next = match parsed {
             Ok(set) => set,
@@ -1095,9 +919,7 @@ mod tests {
         assert_eq!(eff.discovery_secs, 300);
         assert_eq!(eff.max_concurrent_pods, 2);
         assert_eq!(eff.daily_cost_ceiling, 50.0);
-        assert!(!eff.allow_t3);
-        assert!(eff.prescope_grounded);
-        assert_eq!(eff.rank_horizon_days, 0);
+        assert_eq!(eff.failed_pod_keep, 20);
         assert_eq!(eff.run_iterations, 6);
         assert_eq!(eff.run_max_cost, 25.0);
     }
@@ -1145,7 +967,7 @@ mod tests {
             std::env::set_var("CONTROLLER_MAX_CONCURRENT_PODS", "5");
         }
         let api = Arc::new(FakeCm::with(
-            r#"{"max_concurrent_pods": 1, "allow_t3": true}"#,
+            r#"{"max_concurrent_pods": 1, "failed_pod_keep": 3}"#,
         ));
         let store = ConfigStore::new(
             cfg.base_config(),
@@ -1165,11 +987,11 @@ mod tests {
         assert_eq!(eff.max_concurrent_pods, 1);
         assert_eq!(store.source_of(Knob::MaxConcurrentPods), Source::Override);
         // override over default
-        assert!(eff.allow_t3);
-        assert_eq!(store.source_of(Knob::AllowT3), Source::Override);
+        assert_eq!(eff.failed_pod_keep, 3);
+        assert_eq!(store.source_of(Knob::FailedPodKeep), Source::Override);
         // untouched + never env-set: the default value, source default
-        assert_eq!(eff.max_scopes_per_day, 20);
-        assert_eq!(store.source_of(Knob::MaxScopesPerDay), Source::Default);
+        assert_eq!(eff.run_iterations, 6);
+        assert_eq!(store.source_of(Knob::RunIterations), Source::Default);
         assert_eq!(store.source_of(Knob::DailyCostCeiling), Source::Default);
     }
 
@@ -1250,44 +1072,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scope_gaming_rounds_overrides_and_rejects_out_of_bounds() {
-        let fake = Arc::new(FakeCm::with(r#"{"scope_gaming_rounds": 3}"#));
-        let store = store_with(fake.clone());
-        assert_eq!(store.reload_once().await, ReloadOutcome::Ok);
-        assert_eq!(store.effective().scope_gaming_rounds, 3);
-        assert_eq!(store.source_of(Knob::ScopeGamingRounds), Source::Override);
-
-        // 0 is a real posture (review once, reject on first concern), not unset.
-        fake.set_payload(r#"{"scope_gaming_rounds": 0}"#);
-        assert_eq!(store.reload_once().await, ReloadOutcome::Ok);
-        assert_eq!(store.effective().scope_gaming_rounds, 0);
-
-        // 11 is a fat-fingered runaway; the whole set keeps last-good.
-        fake.set_payload(r#"{"scope_gaming_rounds": 11}"#);
-        assert_eq!(store.reload_once().await, ReloadOutcome::Invalid);
-        assert_eq!(store.effective().scope_gaming_rounds, 0, "kept last-good");
-    }
-
-    #[tokio::test]
-    async fn scope_skip_gaming_review_overrides() {
-        let fake = Arc::new(FakeCm::with(r#"{"scope_skip_gaming_review": true}"#));
-        let store = store_with(fake.clone());
-        assert_eq!(store.reload_once().await, ReloadOutcome::Ok);
-        assert!(store.effective().scope_skip_gaming_review);
-        assert_eq!(
-            store.source_of(Knob::ScopeSkipGamingReview),
-            Source::Override
-        );
-
-        fake.set_payload("{}");
-        assert_eq!(store.reload_once().await, ReloadOutcome::Ok);
-        assert!(
-            !store.effective().scope_skip_gaming_review,
-            "clearing the override falls back to the off-by-default base"
-        );
-    }
-
-    #[tokio::test]
     async fn out_of_bounds_value_keeps_last_good() {
         let fake = Arc::new(FakeCm::with(r#"{"daily_cost_ceiling": 25.0}"#));
         let store = store_with(fake.clone());
@@ -1305,12 +1089,12 @@ mod tests {
         let store = store_with(fake.clone());
         // A second handle (the "reader") shares the same Arc-backed cache.
         let reader = store.clone();
-        assert_eq!(reader.effective().max_scopes_per_day, 20);
+        assert_eq!(reader.effective().failed_pod_keep, 20);
 
-        fake.set_payload(r#"{"max_scopes_per_day": 2}"#);
+        fake.set_payload(r#"{"failed_pod_keep": 2}"#);
         assert_eq!(store.reload_once().await, ReloadOutcome::Ok);
         // The swap the watch performed is visible through the independent reader handle.
-        assert_eq!(reader.effective().max_scopes_per_day, 2);
+        assert_eq!(reader.effective().failed_pod_keep, 2);
     }
 
     #[tokio::test]
@@ -1331,16 +1115,26 @@ mod tests {
         let store = store_with(fake.clone());
         let next = OverrideSet {
             max_concurrent_pods: Some(4),
-            allow_t3: Some(true),
+            allow_draft_head_schedules: Some(true),
             ..Default::default()
         };
         let eff = store.write_overrides(&next).await.expect("write");
         // Read-your-writes: the effective config reflects the write immediately (before any watch).
         assert_eq!(eff.max_concurrent_pods, 4);
-        assert!(eff.allow_t3);
+        assert!(eff.allow_draft_head_schedules);
         // And it landed in the CM, so a fresh reload confirms the same thing.
         assert_eq!(store.reload_once().await, ReloadOutcome::Ok);
         assert_eq!(store.effective().max_concurrent_pods, 4);
+    }
+
+    #[tokio::test]
+    async fn a_stored_set_with_retired_keys_still_applies_its_live_knobs() {
+        let fake = Arc::new(FakeCm::with(
+            r#"{"max_concurrent_pods": 3, "allow_t3": true, "allowed_tiers": ["t0"], "prescope_grounded": false}"#,
+        ));
+        let store = store_with(fake);
+        assert_eq!(store.reload_once().await, ReloadOutcome::Ok);
+        assert_eq!(store.effective().max_concurrent_pods, 3);
     }
 
     #[test]
@@ -1351,12 +1145,15 @@ mod tests {
         };
         let next = OverrideSet {
             max_concurrent_pods: Some(5),
-            allow_t3: Some(true),
+            allow_draft_head_schedules: Some(true),
             ..Default::default()
         };
         let mut changed = next.changed_keys(&prev);
         changed.sort_unstable();
-        assert_eq!(changed, vec!["allow_t3", "max_concurrent_pods"]);
+        assert_eq!(
+            changed,
+            vec!["allow_draft_head_schedules", "max_concurrent_pods"]
+        );
     }
 
     #[test]
@@ -1377,7 +1174,7 @@ mod tests {
     fn validate_collects_all_rejections() {
         let bad = OverrideSet {
             discovery_secs: Some(0),
-            per_reconcile_cost: Some(-1.0),
+            daily_cost_ceiling: Some(-1.0),
             max_concurrent_pods: Some(1000),
             ..Default::default()
         };
@@ -1385,74 +1182,20 @@ mod tests {
         assert_eq!(errs.len(), 3, "one message per bad field: {errs:?}");
     }
 
-    #[test]
-    fn validate_rejects_a_garbage_tier_in_allowed_tiers() {
-        let bad = OverrideSet {
-            allowed_tiers: Some(vec!["t0".to_string(), "t9".to_string()]),
-            ..Default::default()
-        };
-        let errs = bad.validate().expect_err("should reject");
-        assert_eq!(errs.len(), 1, "{errs:?}");
-        assert!(errs[0].contains("allowed_tiers"), "{errs:?}");
-        assert!(errs[0].contains("t9"), "{errs:?}");
-    }
-
-    #[test]
-    fn validate_accepts_every_parseable_tier_case_insensitively() {
-        let ok = OverrideSet {
-            allowed_tiers: Some(vec!["t0".to_string(), "T1".to_string(), "t2".to_string()]),
-            ..Default::default()
-        };
-        ok.validate().expect("t0/T1/t2 all parse");
-    }
-
-    #[test]
-    fn resolve_parses_allowed_tiers_override_and_falls_back_to_base_when_unset() {
-        let base = BaseConfig {
-            allow_draft_head_schedules: false,
-            discovery_secs: 300,
-            per_reconcile_cost: 10.0,
-            max_concurrent_pods: 2,
-            max_scopes_per_day: 20,
-            daily_cost_ceiling: 50.0,
-            rank_cost_fallback_usd: 0.05,
-            grounded_rank_pod_cap: 4,
-            grounded_rank_daily_turns: 50,
-            failed_pod_keep: 20,
-            scope_gaming_rounds: 1,
-            scope_skip_gaming_review: false,
-            allow_t3: false,
-            prescope_grounded: true,
-            rank_horizon_days: 0,
-            allowed_tiers: vec![Tier::T0, Tier::T1],
-            run_iterations: 6,
-            run_max_cost: 25.0,
-        };
-        // No override: the base's allowed_tiers stands.
-        let eff = EffectiveConfig::resolve(&base, &OverrideSet::default());
-        assert_eq!(eff.allowed_tiers, vec![Tier::T0, Tier::T1]);
-
-        // An override narrows it to t0 only.
-        let narrowed = OverrideSet {
-            allowed_tiers: Some(vec!["t0".to_string()]),
-            ..Default::default()
-        };
-        let eff = EffectiveConfig::resolve(&base, &narrowed);
-        assert_eq!(eff.allowed_tiers, vec![Tier::T0]);
-    }
-
     #[tokio::test]
     async fn views_tag_every_knob_overridable_with_a_source() {
-        let store = store_with(Arc::new(FakeCm::with(r#"{"allow_t3": true}"#)));
+        let store = store_with(Arc::new(FakeCm::with(
+            r#"{"allow_draft_head_schedules": true}"#,
+        )));
         assert_eq!(store.reload_once().await, ReloadOutcome::Ok);
         let views = store.views();
         assert_eq!(views.len(), Knob::ALL.len());
         assert!(views.iter().all(|v| v.overridable));
-        let t3 = views
+        let draft = views
             .iter()
-            .find(|v| v.name == "allow_t3")
-            .expect("t3 view");
-        assert_eq!(t3.source, Source::Override);
-        assert_eq!(t3.value, serde_json::Value::Bool(true));
+            .find(|v| v.name == "allow_draft_head_schedules")
+            .expect("draft-head view");
+        assert_eq!(draft.source, Source::Override);
+        assert_eq!(draft.value, serde_json::Value::Bool(true));
     }
 }

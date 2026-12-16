@@ -1105,7 +1105,7 @@ mod tests {
     fn the_admin_page_reads_settings_and_access_and_sends_each_change() {
         const CONFIG: &str = r#"{"knobs":[{"name":"max_concurrent_pods","value":10,
             "source":"override","overridable":true,"description":"Pods at once."},
-            {"name":"allow_t3","value":false,"source":"env","overridable":true}]}"#;
+            {"name":"allow_draft_head_schedules","value":false,"source":"env","overridable":true}]}"#;
         let (client, requests, _keys) = worker(|line| match line {
             ["GET", "/api/decisions"] => r#"{"open":[]}"#.into(),
             ["GET", "/api/approvals"] => "{}".into(),
@@ -1133,7 +1133,8 @@ mod tests {
         let steps = [
             (
                 Action::SetOverrides {
-                    overrides: crate::overrides::with(&knobs, "allow_t3", "true").unwrap(),
+                    overrides: crate::overrides::with(&knobs, "allow_draft_head_schedules", "true")
+                        .unwrap(),
                     justification: "trial".into(),
                 },
                 "Saved the overrides",

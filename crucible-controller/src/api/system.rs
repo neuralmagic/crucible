@@ -156,7 +156,7 @@ pub(crate) async fn get_access(State(state): State<ApiState>) -> Json<AccessDto>
     get,
     path = "/api/overview",
     responses(
-        (status = 200, description = "Dashboard overview with status/tier counts and caps", body = Overview)
+        (status = 200, description = "Running pods and today's cost against their caps", body = Overview)
     )
 )]
 pub(crate) async fn overview(State(state): State<ApiState>) -> Result<Json<Overview>, ApiError> {

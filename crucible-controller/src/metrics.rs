@@ -415,7 +415,6 @@ mod tests {
         let state = crate::api::state::ApiState {
             caps: Some(crate::api::state::Caps {
                 max_concurrent_pods: 2,
-                max_scopes_per_day: 20,
                 daily_cost_ceiling: 50.0,
             }),
             ..crate::api::state::ApiState::test(db)

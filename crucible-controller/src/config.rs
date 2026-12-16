@@ -8,7 +8,6 @@
 #![allow(clippy::disallowed_macros)]
 
 use anyhow::{Context, Result, bail};
-use crucible_contract::Tier;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -52,44 +51,16 @@ pub struct Profile {
     /// Seconds between discovery sweeps (the timer source's interval).
     #[arg(long = "discovery-cadence-secs", env = "CONTROLLER_DISCOVERY_CADENCE_SECS", default_value_t = default_discovery_secs())]
     pub(crate) discovery_secs: u64,
-    /// Per-reconcile cost ceiling in USD (scope turns + launched runs for one reconcile).
-    #[arg(long, env = "CONTROLLER_PER_RECONCILE_COST_USD", default_value_t = default_per_reconcile_cost())]
-    pub(crate) per_reconcile_cost: f64,
     /// Max concurrent loop pods admitted at once.
     #[arg(long, env = "CONTROLLER_MAX_CONCURRENT_PODS", default_value_t = default_max_concurrent_pods())]
     pub max_concurrent_pods: u32,
-    /// Max new scopes started per day.
-    #[arg(long, env = "CONTROLLER_MAX_SCOPES_PER_DAY", default_value_t = default_max_scopes_per_day())]
-    pub max_scopes_per_day: u32,
     /// Global daily cost ceiling in USD; crossing it parks the autopilot entirely.
     #[arg(long, env = "CONTROLLER_DAILY_COST_CEILING_USD", default_value_t = default_daily_cost_ceiling())]
     pub daily_cost_ceiling: f64,
-    /// Fallback cost (USD) ledgered for one tier-ranking call when neither
-    /// the verdict JSON nor the ranking command's output self-reports one.
-    #[arg(long, env = "CONTROLLER_RANK_COST_FALLBACK_USD", default_value_t = default_rank_cost_fallback())]
-    pub(crate) rank_cost_fallback_usd: f64,
-    /// Max concurrent grounded-rank WorkPods (the per-kind concurrency cap, layered under the global
-    /// `daily_cost_ceiling`). Over it, a grounded turn queues in the ledger and drains as a slot frees.
-    #[arg(long, env = "CONTROLLER_GROUNDED_RANK_POD_CAP", default_value_t = default_grounded_rank_pod_cap())]
-    pub(crate) grounded_rank_pod_cap: u32,
-    /// Max grounded-rank turns dispatched per UTC day (the per-kind daily turn budget). Over it, a
-    /// grounded turn queues until the next day rolls the count over.
-    #[arg(long, env = "CONTROLLER_GROUNDED_RANK_DAILY_TURNS", default_value_t = default_grounded_rank_daily_turns())]
-    pub(crate) grounded_rank_daily_turns: u32,
     /// Max retained failed work pods kept for debugging, newest first. Anything past the newest N
     /// is swept immediately, even inside the 24h retention window. 0 keeps none.
     #[arg(long, env = "CONTROLLER_FAILED_POD_KEEP", default_value_t = default_failed_pod_keep())]
     pub(crate) failed_pod_keep: u32,
-    /// Max concern→refine→re-review cycles a scope turn's gaming review may spend
-    /// (`crucible scope --gaming-refine-rounds`). 1 is the historical one-cycle behavior.
-    #[arg(long, env = "CONTROLLER_SCOPE_GAMING_ROUNDS", default_value_t = default_scope_gaming_rounds())]
-    pub(crate) scope_gaming_rounds: u32,
-    /// Skip the adversarial gaming review entirely on a scope turn (`crucible scope
-    /// --skip-gaming-review`), overriding `scope_gaming_rounds` — an operator escape hatch for
-    /// demo/bring-up postures where the review's fail-closed loop blocks the first e2e run through
-    /// a new rig. Off by default: the review stays the standing policy.
-    #[arg(long, env = "CONTROLLER_SCOPE_SKIP_GAMING_REVIEW", default_value_t = default_scope_skip_gaming_review())]
-    pub(crate) scope_skip_gaming_review: bool,
     /// Max concurrent image builds in flight (the per-kind concurrency cap). Builds are compute,
     /// not LLM spend, so this is their only budget — no daily-turn cap and no `$` ledger row.
     /// Over it, a pack that needs a build waits at `building` and dispatches when a slot frees.
@@ -112,35 +83,14 @@ pub struct Profile {
 fn default_discovery_secs() -> u64 {
     300
 }
-fn default_per_reconcile_cost() -> f64 {
-    10.0
-}
 fn default_max_concurrent_pods() -> u32 {
     2
-}
-fn default_max_scopes_per_day() -> u32 {
-    20
 }
 fn default_daily_cost_ceiling() -> f64 {
     50.0
 }
-fn default_rank_cost_fallback() -> f64 {
-    0.05
-}
-fn default_grounded_rank_pod_cap() -> u32 {
-    4
-}
-fn default_grounded_rank_daily_turns() -> u32 {
-    50
-}
 fn default_failed_pod_keep() -> u32 {
     20
-}
-fn default_scope_gaming_rounds() -> u32 {
-    1
-}
-fn default_scope_skip_gaming_review() -> bool {
-    false
 }
 fn default_build_pod_cap() -> u32 {
     2
@@ -221,16 +171,9 @@ impl Default for Profile {
     fn default() -> Self {
         Profile {
             discovery_secs: default_discovery_secs(),
-            per_reconcile_cost: default_per_reconcile_cost(),
             max_concurrent_pods: default_max_concurrent_pods(),
-            max_scopes_per_day: default_max_scopes_per_day(),
             daily_cost_ceiling: default_daily_cost_ceiling(),
-            rank_cost_fallback_usd: default_rank_cost_fallback(),
-            grounded_rank_pod_cap: default_grounded_rank_pod_cap(),
-            grounded_rank_daily_turns: default_grounded_rank_daily_turns(),
             failed_pod_keep: default_failed_pod_keep(),
-            scope_gaming_rounds: default_scope_gaming_rounds(),
-            scope_skip_gaming_review: default_scope_skip_gaming_review(),
             build_pod_cap: default_build_pod_cap(),
             run_iterations: default_run_iterations(),
             run_max_cost: default_run_max_cost(),
@@ -352,52 +295,6 @@ pub struct ControllerCfg {
         help = "Interactive multiplexer for playbook runner pods (`auto`, `tmux`, or `rex`)."
     )]
     pub interactive_mux: InteractiveMuxMode,
-    /// DEPRECATED alias for `allowed_tiers`: `true` behaves exactly like adding `t3` to
-    /// `allowed_tiers` (a union, not a replacement) — kept working this release so an existing
-    /// `CONTROLLER_ALLOW_T3=true` deploy doesn't silently regress, but new deploys should set
-    /// `allowed_tiers`/`CONTROLLER_ALLOWED_TIERS` directly. Off by default: v1 has no composite
-    /// GPU rig to scope a T3 issue's gate against.
-    #[arg(
-        long = "allow-t3",
-        env = "CONTROLLER_ALLOW_T3",
-        default_value_t = false
-    )]
-    pub allow_t3: bool,
-    /// The tiers the autopilot's pick will scope: everything else is deferred (never spends a
-    /// scope turn) regardless of what the ranker confirmed. Default `t0,t1`: T1 has a real
-    /// propose+refine+adversary pipeline, so it's scopeable out of the box; T2/T3 have no working
-    /// propose path yet (see `scope-propose.md`'s "v1 targets T0 and T1"), so they stay excluded
-    /// until a real rig backend lands. `allow_t3 = true` unions T3 into this set (the deprecated
-    /// alias above) rather than being consulted separately.
-    #[arg(
-        long = "allowed-tier",
-        env = "CONTROLLER_ALLOWED_TIERS",
-        value_delimiter = ',',
-        default_value = "t0,t1"
-    )]
-    pub allowed_tiers: Vec<Tier>,
-    /// Require a code-grounded confirmation before every scope-turn spend, on top of the cheap
-    /// API tier. On by default: a 20-issue comparison found grounded ranking runs ~9x the API
-    /// arm's cost but catches the failure mode that matters most — an already-implemented fix or
-    /// an unattackable issue the text-only ranker mistiered T0/T1/T2 — before a scope turn (~20x
-    /// the grounded turn's own cost) gets wasted proposing against it. Turn off for GPU-free /
-    /// quick-loop scenarios where eating an occasional wasted scope turn is cheaper than the
-    /// grounded checkout + turn on every issue.
-    #[arg(
-        long = "prescope-grounded",
-        env = "CONTROLLER_PRESCOPE_GROUNDED",
-        default_value_t = true
-    )]
-    pub prescope_grounded: bool,
-    /// Rank horizon in days: only consider issues with upstream activity in the last N days.
-    /// A NULL or older upstream_updated_at gets machine-parked with "stale: no upstream activity
-    /// in {N} days". 0 disables the gate.
-    #[arg(
-        long = "rank-horizon-days",
-        env = "CONTROLLER_RANK_HORIZON_DAYS",
-        default_value_t = 0
-    )]
-    pub rank_horizon_days: u32,
     #[arg(
         long = "deploy-profile",
         env = "CONTROLLER_DEPLOY_PROFILE",
@@ -881,20 +778,9 @@ impl ControllerCfg {
     pub fn base_config(&self) -> crate::daemon::overrides_store::BaseConfig {
         crate::daemon::overrides_store::BaseConfig {
             discovery_secs: self.profile.discovery_secs,
-            per_reconcile_cost: self.profile.per_reconcile_cost,
             max_concurrent_pods: self.profile.max_concurrent_pods,
-            max_scopes_per_day: self.profile.max_scopes_per_day,
             daily_cost_ceiling: self.profile.daily_cost_ceiling,
-            rank_cost_fallback_usd: self.profile.rank_cost_fallback_usd,
-            grounded_rank_pod_cap: self.profile.grounded_rank_pod_cap,
-            grounded_rank_daily_turns: self.profile.grounded_rank_daily_turns,
             failed_pod_keep: self.profile.failed_pod_keep,
-            scope_gaming_rounds: self.profile.scope_gaming_rounds,
-            scope_skip_gaming_review: self.profile.scope_skip_gaming_review,
-            allow_t3: self.allow_t3,
-            prescope_grounded: self.prescope_grounded,
-            rank_horizon_days: self.rank_horizon_days,
-            allowed_tiers: self.allowed_tiers.clone(),
             run_iterations: self.profile.run_iterations,
             run_max_cost: self.profile.run_max_cost,
             allow_draft_head_schedules: false,
@@ -1301,7 +1187,7 @@ mod tests {
         let p = Profile::default();
         assert_eq!(p.discovery_interval(), Duration::from_secs(300));
         assert_eq!(p.max_concurrent_pods, 2);
-        assert_eq!(p.max_scopes_per_day, 20);
+        assert_eq!(p.failed_pod_keep, 20);
     }
 
     #[test]
@@ -1557,55 +1443,6 @@ mod tests {
     }
 
     #[test]
-    fn prescope_grounded_defaults_on_and_the_env_var_turns_it_off() {
-        // Serialize on the crate-wide env lock: two tests setting the same env var would race.
-        let _g = crate::ENV_LOCK.blocking_lock();
-
-        assert!(
-            crate::testing::cfg_from_args(["ctl"]).prescope_grounded,
-            "on by default — grounded confirmation gates every scope spend unless opted out"
-        );
-
-        unsafe {
-            std::env::set_var("CONTROLLER_PRESCOPE_GROUNDED", "false");
-        }
-        assert!(!crate::testing::cfg_from_args(["ctl"]).prescope_grounded);
-        unsafe {
-            std::env::set_var("CONTROLLER_PRESCOPE_GROUNDED", "true");
-        }
-        assert!(crate::testing::cfg_from_args(["ctl"]).prescope_grounded);
-        unsafe {
-            std::env::remove_var("CONTROLLER_PRESCOPE_GROUNDED");
-        }
-    }
-
-    #[test]
-    fn scope_gaming_rounds_defaults_to_one_and_reads_the_env_var() {
-        let _g = crate::ENV_LOCK.blocking_lock();
-
-        assert_eq!(
-            crate::testing::cfg_from_args(["ctl"])
-                .profile
-                .scope_gaming_rounds,
-            1,
-            "one concern→refine→re-review cycle by default (the historical behavior)"
-        );
-
-        unsafe {
-            std::env::set_var("CONTROLLER_SCOPE_GAMING_ROUNDS", "3");
-        }
-        assert_eq!(
-            crate::testing::cfg_from_args(["ctl"])
-                .profile
-                .scope_gaming_rounds,
-            3
-        );
-        unsafe {
-            std::env::remove_var("CONTROLLER_SCOPE_GAMING_ROUNDS");
-        }
-    }
-
-    #[test]
     fn run_iteration_and_budget_knobs_default_and_read_env_vars() {
         let _g = crate::ENV_LOCK.blocking_lock();
 
@@ -1634,30 +1471,6 @@ mod tests {
         }
         unsafe {
             std::env::remove_var("CONTROLLER_RUN_MAX_COST_USD");
-        }
-    }
-
-    #[test]
-    fn scope_skip_gaming_review_defaults_off_and_reads_the_env_var() {
-        let _g = crate::ENV_LOCK.blocking_lock();
-
-        assert!(
-            !crate::testing::cfg_from_args(["ctl"])
-                .profile
-                .scope_skip_gaming_review,
-            "the gaming review stays the standing policy by default"
-        );
-
-        unsafe {
-            std::env::set_var("CONTROLLER_SCOPE_SKIP_GAMING_REVIEW", "true");
-        }
-        assert!(
-            crate::testing::cfg_from_args(["ctl"])
-                .profile
-                .scope_skip_gaming_review
-        );
-        unsafe {
-            std::env::remove_var("CONTROLLER_SCOPE_SKIP_GAMING_REVIEW");
         }
     }
 

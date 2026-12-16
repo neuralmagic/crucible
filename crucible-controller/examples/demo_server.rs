@@ -43,7 +43,6 @@ async fn main() -> anyhow::Result<()> {
     cfg.state_dir = dir.path().to_path_buf();
     cfg.admins = vec!["demo".to_string()];
     cfg.profile.max_concurrent_pods = 4;
-    cfg.profile.max_scopes_per_day = 10;
     cfg.profile.daily_cost_ceiling = 50.0;
 
     let clusters = Arc::new(crucible_controller::runs::clusters::ClusterClients::new(

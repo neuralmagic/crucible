@@ -1035,18 +1035,7 @@ export const ROUTES: Record<string, Json> = {
     ],
   },
   '/api/overview': {
-    statuses: [
-      { status: 'new', count: 3 },
-      { status: 'running', count: 1 },
-      { status: 'pr-open', count: 1 },
-    ],
-    tiers: [
-      { tier: 'T0', count: 2 },
-      { tier: 'T1', count: 1 },
-      { tier: 'T2', count: 1 },
-    ],
     running: { current: 1, cap: 3 },
-    scopes_today: { current: 2, cap: 10 },
     cost_today: { current: 412.8, ceiling: 1500 },
   },
 };

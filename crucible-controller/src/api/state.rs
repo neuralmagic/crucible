@@ -58,7 +58,6 @@ impl<T: Serialize> IntoResponse for Json<T> {
 #[derive(Debug, Clone)]
 pub struct Caps {
     pub max_concurrent_pods: u32,
-    pub max_scopes_per_day: u32,
     pub daily_cost_ceiling: f64,
 }
 
@@ -221,7 +220,6 @@ impl ApiState {
             queue,
             caps: Some(Caps {
                 max_concurrent_pods: cfg.profile.max_concurrent_pods,
-                max_scopes_per_day: cfg.profile.max_scopes_per_day,
                 daily_cost_ceiling: cfg.profile.daily_cost_ceiling,
             }),
             roles: crate::identity::auth::Roles::new(

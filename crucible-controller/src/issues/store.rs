@@ -437,55 +437,6 @@ pub(crate) async fn set_priority(
     Ok(res.rows_affected() >= 1)
 }
 
-/// Count scope turns ledgered on a UTC day (`YYYY-MM-DD`) — the `max_scopes_per_day` cap. Every
-/// scope appends one `kind = 'scope'` ledger row, so the cap is a COUNT over the ledger.
-#[tracing::instrument(name = "db.count_scopes_on_day", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql", day = %day), err)]
-pub(crate) async fn count_scopes_on_day(ex: impl PgExecutor<'_>, day: &str) -> Result<i64> {
-    let row = sqlx::query!(
-        r#"SELECT COUNT(*) AS "n!: i64" FROM ledger WHERE kind = 'scope' AND substr(ts, 1, 10) = $1"#,
-        day,
-    )
-    .fetch_one(ex)
-    .await
-    .context("count_scopes_on_day")?;
-    Ok(row.n)
-}
-
-/// Count issues by status, returned as (status_str, count) pairs.
-#[tracing::instrument(name = "db.status_counts", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
-pub(crate) async fn status_counts(ex: impl PgExecutor<'_>) -> Result<Vec<(String, i64)>> {
-    let rows = sqlx::query("SELECT status, COUNT(*) AS n FROM issues GROUP BY status")
-        .fetch_all(ex)
-        .await
-        .context("status_counts")?;
-    rows.into_iter()
-        .map(|r| {
-            let status: String = r.try_get("status")?;
-            let count: i64 = r.try_get("n")?;
-            Ok((status, count))
-        })
-        .collect()
-}
-
-/// Count non-terminal issues by tier (NULL tier → "unranked"), returned as (tier, count) pairs.
-#[tracing::instrument(name = "db.tier_counts", skip_all, fields(otel.kind = "client", span.type = "sql", db.system = "postgresql"), err)]
-pub(crate) async fn tier_counts(ex: impl PgExecutor<'_>) -> Result<Vec<(String, i64)>> {
-    let rows = sqlx::query(
-        "SELECT COALESCE(tier, 'unranked') AS tier, COUNT(*) AS n \
-         FROM issues WHERE status NOT IN ('done') GROUP BY tier",
-    )
-    .fetch_all(ex)
-    .await
-    .context("tier_counts")?;
-    rows.into_iter()
-        .map(|r| {
-            let tier: String = r.try_get("tier")?;
-            let count: i64 = r.try_get("n")?;
-            Ok((tier, count))
-        })
-        .collect()
-}
-
 /// Record that `actor` (a login) asked for `key`'s next dispatch, so the run it gets is dispatched
 /// for them; [`crate::runs::store::stamp_dispatcher`] consumes it. A name that is not
 /// login-shaped (a service account, a free-text label) clears any earlier request instead, so that

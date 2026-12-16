@@ -50,9 +50,7 @@ The admission caps limit what the daemon can spend without a person:
 | Variable | Default | Bounds |
 | --- | --- | --- |
 | `CONTROLLER_MAX_CONCURRENT_PODS` | 2 | loop pods running at once |
-| `CONTROLLER_MAX_SCOPES_PER_DAY` | 20 | scopes admitted per UTC day |
 | `CONTROLLER_DAILY_COST_CEILING_USD` | 50 | agent spend per UTC day |
-| `CONTROLLER_PER_RECONCILE_COST_USD` | 10 | spend one reconcile may commit |
 
 You can disable autopilot at run time on the admin page. This pauses only the spend that the
 daemon starts.

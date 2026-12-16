@@ -235,8 +235,6 @@ pub(crate) mod tests;
         crate::identity::api::prefs::PickerPrefsDto,
         crate::runs::agent_tools::AgentTool,
         dto::Overview,
-        dto::StatusCount,
-        dto::TierCount,
         dto::CapMetric,
         dto::CostMetric,
         dto::LongText,

@@ -1336,13 +1336,6 @@ async fn get_config_lists_every_knob_with_source(pool: PgPool) -> Result<()> {
         .expect("daily_cost_ceiling");
     assert_eq!(dcc["source"], "default");
     assert_eq!(dcc["value"], 50.0);
-    // allowed_tiers is exposed too, defaulting to t0,t1.
-    let at = knobs
-        .iter()
-        .find(|k| k["name"] == "allowed_tiers")
-        .expect("allowed_tiers");
-    assert_eq!(at["source"], "default");
-    assert_eq!(at["value"], serde_json::json!(["t0", "t1"]));
     Ok(())
 }
 
@@ -1460,24 +1453,6 @@ async fn put_config_overrides_rejects_bad_values(pool: PgPool) -> Result<()> {
 }
 
 #[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
-async fn put_config_overrides_rejects_a_garbage_tier(pool: PgPool) -> Result<()> {
-    let (db, _d) = db_with(pool);
-    let app = app_with_config(db, vec!["wren".to_string()], test_store());
-    let res = app
-        .oneshot(
-            HttpRequest::put("/api/config/overrides")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-auth-request-user", "wren")
-                .body(Body::from(
-                    r#"{"allowed_tiers":["t0","t9"],"justification":"oops"}"#,
-                ))?,
-        )
-        .await?;
-    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-    Ok(())
-}
-
-#[sqlx::test(migrator = "crucible_controller::MIGRATOR")]
 async fn put_config_overrides_requires_justification(pool: PgPool) -> Result<()> {
     let (db, _d) = db_with(pool);
     let app = app_with_config(db, vec!["wren".to_string()], test_store());
@@ -1506,7 +1481,7 @@ async fn put_config_overrides_writes_and_audits(pool: PgPool) -> Result<()> {
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("x-auth-request-user", "wren")
                 .body(Body::from(
-                    r#"{"max_concurrent_pods":4,"allow_t3":true,"justification":"scale up for the sprint"}"#,
+                    r#"{"max_concurrent_pods":4,"failed_pod_keep":3,"justification":"scale up for the sprint"}"#,
                 ))?,
         )
         .await?;
@@ -1524,7 +1499,7 @@ async fn put_config_overrides_writes_and_audits(pool: PgPool) -> Result<()> {
     assert_eq!(mcp["source"], "override");
     // The store's effective config reflects the write.
     assert_eq!(store.effective().max_concurrent_pods, 4);
-    assert!(store.effective().allow_t3);
+    assert_eq!(store.effective().failed_pod_keep, 3);
 
     // The audit event names the actor, justification, and changed keys.
     let events = db.events().read_for_key("config").await?;
@@ -1532,7 +1507,7 @@ async fn put_config_overrides_writes_and_audits(pool: PgPool) -> Result<()> {
     assert_eq!(events[0].actor.as_deref(), Some("wren"));
     let reason = events[0].reason.as_deref().unwrap_or_default();
     assert!(reason.contains("scale up for the sprint"), "{reason}");
-    assert!(reason.contains("allow_t3"), "{reason}");
+    assert!(reason.contains("failed_pod_keep"), "{reason}");
     assert!(reason.contains("max_concurrent_pods"), "{reason}");
     Ok(())
 }
